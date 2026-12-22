@@ -46,10 +46,31 @@ export type Routed = Omit<Announce, "route"> & { route: WireRoute };
  *
  * @public
  */
-export type Event = { kind: "present" | "absent" } & Announce;
+export type Event = {
+	/** Whether a route now covers the path (`present`) or no longer does (`absent`). */
+	kind: "present" | "absent";
+} & Announce;
 
 /**
- * Coalesced changes to a route, for code that forwards or routes them.
+ * How the route covering a prefix changed, as {@link Routes} reports it.
+ *
+ * `start`: a route now covers the prefix. `update`: the route covering it changed in place: its
+ * cost, its availability, whether it drains, or something it does not show, such as the path it
+ * takes. `restart`: another identity now serves the
+ * prefix, so drop what was resolved there and request afresh. `end`: its origin withdrew it, and
+ * no route covers the prefix any more. `offline`: this side let go of it, and no route covers the
+ * prefix any more; its origin may still serve it.
+ *
+ * @public
+ */
+export type RouteEvent = {
+	/** How the route covering the prefix changed, as listed above. */
+	kind: "start" | "update" | "restart" | "end" | "offline";
+} & Announce;
+
+/**
+ * Coalesced changes to a route as the origin and sessions carry them, for code that forwards or
+ * routes them.
  *
  * `start`: a route now covers the prefix. `update`: the route covering it changed hops, cost,
  * or availability, in place. `restart`: another identity now serves the prefix. `end`: the
@@ -58,7 +79,7 @@ export type Event = { kind: "present" | "absent" } & Announce;
  *
  * @internal
  */
-export type RouteEvent = Routed &
+export type WireRouteEvent = Routed &
 	({ kind: "start" | "update" } | { kind: "restart"; old: WireRoute; lost: boolean } | { kind: "end" | "offline" });
 
 /**
@@ -110,9 +131,9 @@ export interface RouteOptions extends Options {
 }
 
 // An explicit withdrawal must still reach the reader before a fresh start.
-type Pending = RouteEvent | (Routed & { kind: "reannounce"; gone: "end" | "offline"; old: WireRoute });
+type Pending = WireRouteEvent | (Routed & { kind: "reannounce"; gone: "end" | "offline"; old: WireRoute });
 
-function coalesce(prev: Pending | undefined, event: RouteEvent): Pending | undefined {
+function coalesce(prev: Pending | undefined, event: WireRouteEvent): Pending | undefined {
 	if (!prev) return event;
 	const { prefix, route, kind } = event;
 	if (kind === "end" || kind === "offline") {
@@ -212,20 +233,20 @@ export class Producer {
 	}
 
 	/** A read handle for this announcement stream. */
-	consume(): Routes {
-		return makeRoutes(this.#state);
+	consume(): WireRoutes {
+		return makeWireRoutes(this.#state);
 	}
 
 	/**
 	 * Whether any consumer still holds the stream: false before the first {@link consume} and
-	 * once the last one {@link Routes.close}s, which is how a reader cancels it.
+	 * once the last one {@link WireRoutes.close}s, which is how a reader cancels it.
 	 */
 	get wanted(): Getter<boolean> {
 		return this.#state.wanted;
 	}
 
 	/** Writes an event to the queue. */
-	append(event: RouteEvent) {
+	append(event: WireRouteEvent) {
 		if (this.#state.closed.peek() !== undefined) throw new Error("announcements are closed");
 		const state = this.#state;
 		// Lite-07 forwarders follow each identity independently at the same prefix.
@@ -278,16 +299,16 @@ export class Producer {
 	}
 }
 
-// Constructs a Routes from within this module without exposing a public constructor
+// Constructs a WireRoutes from within this module without exposing a public constructor
 // that would leak the unexported AnnounceState. Assigned in the class's static block.
-let makeRoutes: (state: AnnounceState) => Routes;
+let makeWireRoutes: (state: AnnounceState) => WireRoutes;
 
 /**
  * The read side of a route stream: coalesced changes, for code that forwards or routes them.
  *
  * @internal
  */
-export class Routes {
+export class WireRoutes {
 	#state: AnnounceState;
 	// Set once this handle closes, ending its own reads and guarding the consumer count.
 	#released = false;
@@ -304,7 +325,7 @@ export class Routes {
 	}
 
 	static {
-		makeRoutes = (state) => new Routes(state);
+		makeWireRoutes = (state) => new WireRoutes(state);
 	}
 
 	/**
@@ -321,7 +342,7 @@ export class Routes {
 	}
 
 	/** The events as they arrive, until the stream closes. */
-	async *[Symbol.asyncIterator](): AsyncGenerator<RouteEvent, void, undefined> {
+	async *[Symbol.asyncIterator](): AsyncGenerator<WireRouteEvent, void, undefined> {
 		for (;;) {
 			const event = await this.next();
 			if (!event) return;
@@ -330,36 +351,44 @@ export class Routes {
 	}
 
 	/** Returns the next event, or undefined once the stream or this handle closes. */
-	async next(): Promise<RouteEvent | undefined> {
-		const state = this.#state;
-		state.reading = false;
-		settle(state);
+	async next(): Promise<WireRouteEvent | undefined> {
 		for (;;) {
-			if (this.#released) return undefined;
-			const queue = state.queue;
-			if (queue.size) {
-				const next = state.cursor.next();
-				if (next.done) throw new Error("pending route missing from queue");
-				const [key, announce] = next.value;
-				if (!state.synced.peek()) state.reading = true;
-				if (announce.kind === "reannounce") {
-					const { prefix, old, gone, route } = announce;
-					queue.set(key, { prefix, kind: "start", route });
-					state.cursor = queue.entries();
-					return { prefix, kind: gone, route: old };
-				}
-				queue.delete(key);
-				state.owed?.delete(key);
-				return announce;
-			}
+			const event = this.poll();
+			if (event || this.#released) return event;
 
 			const closed = this.#state.closed.peek();
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) return undefined;
 
-			state.waiting ??= Promise.withResolvers<void>();
-			await state.waiting.promise;
+			this.#state.waiting ??= Promise.withResolvers<void>();
+			await this.#state.waiting.promise;
 		}
+	}
+
+	/**
+	 * The next event already queued, without waiting, or undefined when none is. Lets a reader
+	 * apply a burst, such as every route of a session that started draining, in one turn.
+	 */
+	poll(): WireRouteEvent | undefined {
+		const state = this.#state;
+		state.reading = false;
+		settle(state);
+		if (this.#released) return undefined;
+		const queue = state.queue;
+		if (!queue.size) return undefined;
+		const next = state.cursor.next();
+		if (next.done) throw new Error("pending route missing from queue");
+		const [key, announce] = next.value;
+		if (!state.synced.peek()) state.reading = true;
+		if (announce.kind === "reannounce") {
+			const { prefix, old, gone, route } = announce;
+			queue.set(key, { prefix, kind: "start", route });
+			state.cursor = queue.entries();
+			return { prefix, kind: gone, route: old };
+		}
+		queue.delete(key);
+		state.owed?.delete(key);
+		return announce;
 	}
 
 	/**
@@ -377,7 +406,76 @@ export class Routes {
 
 // Constructs a listing over a route stream without a public constructor. Declared before the
 // class, whose static block assigns it.
-let makeConsumer: (routes: Routes) => Consumer;
+let makeConsumer: (routes: WireRoutes) => Consumer;
+
+// Constructs a route reader over a route stream without a public constructor. Declared before
+// the class, whose static block assigns it.
+let makeRoutes: (routes: WireRoutes) => Routes;
+
+/**
+ * Every change to the route serving each prefix announced under a scope: a route starting,
+ * changing in place, such as starting or stopping to drain, another identity taking it over,
+ * and its end. Changes coalesce per prefix until read, so a reader sees where each prefix's
+ * route stands, not every transition it passed through. For code that ranks, forwards, or reports routes; an application listing what
+ * it can play wants {@link Consumer}.
+ *
+ * Created internally: obtain one from an origin's `routes(scope)`.
+ *
+ * @public
+ */
+export class Routes {
+	#routes: WireRoutes;
+
+	private constructor(routes: WireRoutes) {
+		this.#routes = routes;
+	}
+
+	static {
+		makeRoutes = (routes) => new Routes(routes);
+	}
+
+	/** Settles once the stream closes: `null` on a clean close, or the abort {@link Error}. */
+	// fallow-ignore-next-line unused-class-member
+	get closed(): GetPromise<Error | null> {
+		return this.#routes.closed;
+	}
+
+	/**
+	 * Whether the stream has delivered its source's initial routes and the reader has taken
+	 * them, as for {@link Consumer.synced}.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	get synced(): Getter<boolean> {
+		return this.#routes.synced;
+	}
+
+	/** The events as they arrive, until the stream closes. */
+	async *[Symbol.asyncIterator](): AsyncGenerator<RouteEvent, void, undefined> {
+		for (;;) {
+			const event = await this.next();
+			if (!event) return;
+			yield event;
+		}
+	}
+
+	/** Returns the next change to a route, or undefined once the stream or this handle closes. */
+	async next(): Promise<RouteEvent | undefined> {
+		const event = await this.#routes.next();
+		if (!event) return undefined;
+		// A takeover that came back to the identity the reader holds, at a later epoch, is the
+		// same stream continuing, as the origin treats it: only another identity restarts.
+		const kind = event.kind === "restart" && event.old.identity === event.route.identity ? "update" : event.kind;
+		return { kind, prefix: event.prefix, route: routeInfo(event.route) };
+	}
+
+	/**
+	 * Release this handle, like dropping a Rust handle: the source sees the stream as no longer
+	 * wanted. Idempotent.
+	 */
+	close() {
+		this.#routes.close();
+	}
+}
 
 /**
  * The paths announced under a scope, each reported as it becomes present or absent.
@@ -388,9 +486,9 @@ let makeConsumer: (routes: Routes) => Consumer;
  * @public
  */
 export class Consumer {
-	#routes: Routes;
+	#routes: WireRoutes;
 
-	private constructor(routes: Routes) {
+	private constructor(routes: WireRoutes) {
 		this.#routes = routes;
 	}
 
@@ -451,6 +549,15 @@ export class Consumer {
  *
  * @internal
  */
-export function list(routes: Routes): Consumer {
+export function list(routes: WireRoutes): Consumer {
 	return makeConsumer(routes);
+}
+
+/**
+ * The public reader over a route stream: every change, each route as {@link RouteInfo}.
+ *
+ * @internal
+ */
+export function routes(wire: WireRoutes): Routes {
+	return makeRoutes(wire);
 }

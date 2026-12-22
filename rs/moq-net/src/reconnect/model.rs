@@ -234,6 +234,9 @@ impl Signer<Url, Failed, Signature, bool> for World {
 		assert_eq!(presented, Some(&(self.mode == Mode::Dials)));
 		assert!(!std::mem::replace(&mut self.committed, true), "double commit");
 	}
+	fn expired(&mut self, failure: Failure) -> Failed {
+		failure.into()
+	}
 	fn close(&mut self) {
 		self.closed = true;
 	}
@@ -243,6 +246,7 @@ fn endpoint(url: &Url) -> &'static str {
 	match url.as_str() {
 		A => A,
 		B => B,
+		#[expect(clippy::panic, reason = "the model must never dial a refused address")]
 		_ => panic!("dial to a refused address"),
 	}
 }
@@ -284,6 +288,9 @@ impl Model {
 			restart,
 			..Config::default()
 		};
+		// One delay instead of a doubling ladder: only its expiry matters here, and each
+		// extra step would multiply the graph without adding a behavior.
+		config.backoff.initial = config.backoff.healthy;
 		config.backoff.max = Some(config.backoff.healthy);
 		let io = World {
 			links: Default::default(),

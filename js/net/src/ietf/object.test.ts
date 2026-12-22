@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { FrameTooLarge, ProtocolViolation, StreamCode, Stream as StreamError } from "../error.ts";
 import { Cursor, concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -127,6 +128,7 @@ test("an object or fetched object declaring more than 32 MiB is refused at its h
 });
 
 test("a data stream's header goes out in one write, stream type included", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const version of [Version.DRAFT_22, Version.DRAFT_23]) {
 		const chunks: Uint8Array[] = [];
 		const writer = new Writer(

@@ -193,6 +193,13 @@ macro_rules! common_set_tests {
 common_set_tests!(range_set, RangeSet);
 common_set_tests!(array_range_set, ArrayRangeSet);
 
+#[test]
+fn array_insert_one_max_is_rejected() {
+	let mut set = ArrayRangeSet::new();
+	assert!(!set.insert_one(u64::MAX));
+	assert!(set.is_empty());
+}
+
 /// A very simple reference implementation of a RangeSet
 struct RefRangeSet {
 	data: Vec<bool>,

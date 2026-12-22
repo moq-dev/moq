@@ -16,6 +16,5 @@ Public API: additive `watch` and `publish` modules across `moq-ffi` and every la
 
 ## Required
 
-- [Extract reusable rs/moq-watch synced player crate](/quest/0.24/mobile-sdk/watch-crate.md) - Rust player engine wrapped by `moq-ffi`
 - [Extract reusable rs/moq-publish capture and publisher crate](/quest/0.24/mobile-sdk/publish-crate.md) - Rust publisher engine wrapped by `moq-ffi`
 - [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - zero-copy surfaces and AEC handles exposed alongside watch/publish

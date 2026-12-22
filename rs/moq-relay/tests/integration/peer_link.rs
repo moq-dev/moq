@@ -112,10 +112,10 @@ impl Node {
 		let link = self.cluster.peer_link(dialed);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
-			.with_publisher(link.publisher.clone())
-			.with_subscriber(link.subscriber.clone())
-			.with_limits(link.limits)
-			.with_stats(link.stats.clone());
+			.with_publisher(link.publisher().clone())
+			.with_subscriber(link.subscriber().clone())
+			.with_limits(link.limits())
+			.with_stats(link.stats().clone());
 		let (session, driver) = client
 			.connect(moq_net::clock::Instant::now(), dialing)
 			.await
@@ -257,7 +257,7 @@ async fn embedded_live_prefixes() {
 async fn an_embedder_link_carries_broadcasts_both_ways() {
 	let (a, b) = (Node::new(), Node::new());
 	let (link, _session, accepted) = a.dial(Link::Peer, &b, Some(Link::Peer)).await;
-	assert_eq!(link.limits.announces, PEER_ANNOUNCES);
+	assert_eq!(link.limits().announces, PEER_ANNOUNCES);
 	assert_eq!(accepted.announces, PEER_ANNOUNCES);
 
 	let broadcast = a.publish("live/cam");
@@ -991,6 +991,38 @@ async fn unlisted_direct_reads_follow_each_viewers_source_grant() {
 		kio::wait(|waiter| routes.poll_synced(waiter)).await;
 		assert!(routes.poll_next(&kio::Waiter::noop()).is_pending());
 	}
+}
+
+/// A served session keeps its cluster: with the caller's handle gone, a subscriber's
+/// unlisted read still reaches the resolver and its frames.
+#[kio::test]
+async fn unlisted_reads_outlive_the_callers_cluster_handle() {
+	use moq_net::{Path, broadcast, origin, track};
+	let recording = broadcast::Info::new().produce();
+	let video = recording
+		.create_track(
+			"video",
+			track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
+		.unwrap();
+	let answer = origin::Unlisted::new(Path::from_static("camera/a"), &recording);
+	let cluster = crate::memory::cluster();
+	cluster.on_unlisted(move |request| {
+		if request.path().as_str() == "replay/a" {
+			request.serve_unlisted(answer.clone());
+		}
+	});
+	let (session, _lease) = viewer(&cluster, newest(), read_grant("camera/a")).await;
+	drop(cluster);
+	let replay = session.consume_broadcast("replay/a").unwrap();
+	let mut sub = replay.track("video").unwrap().subscribe(None).await.unwrap();
+	video
+		.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"first"))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = sub.recv_group().await.unwrap().unwrap();
+	assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"first".as_ref());
 }
 
 #[kio::test]

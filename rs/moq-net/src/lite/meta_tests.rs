@@ -10,7 +10,7 @@ use crate::frame::Frame;
 use std::time::Duration;
 
 use crate::model::ProduceTest;
-use crate::{Timestamp, Version, stats};
+use crate::{Error, StreamError, Timestamp, Version, stats};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -182,7 +182,14 @@ async fn meta(
 	broadcast: &crate::broadcast::Consumer,
 	subscription: impl Into<Option<crate::track::Subscription>>,
 ) -> crate::meta::Subscriber {
-	kio::clock::timeout(TIMEOUT, broadcast.meta("video").unwrap().subscribe(subscription))
+	open(broadcast.meta("video").unwrap(), subscription).await
+}
+
+async fn open(
+	track: crate::meta::Consumer,
+	subscription: impl Into<Option<crate::track::Subscription>>,
+) -> crate::meta::Subscriber {
+	kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
 		.await
 		.expect("subscribe timeout")
 		.expect("subscribe")
@@ -245,6 +252,9 @@ async fn metadata_pulls_payload_only_across_an_older_hop() {
 	let mut sub = meta(&chain.remote, None).await;
 	// A lite-06 hop drops timestamps: each frame takes its group's key.
 	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 0)]));
+	// Reading the group wakes the publisher to bill its ACK. The relay can forward
+	// every header before that ready task runs, so give it its turn before sampling.
+	kio::clock::sim::yield_now().await;
 	assert_eq!(
 		sent(&chain.upstream),
 		(BIG as u64, 2),
@@ -571,7 +581,8 @@ async fn lite08_carries_frame_timing_without_lengths_or_payload() {
 		group.finish_at(12).unwrap();
 		track
 	};
-	let (mut reader, headers) = futures::join!(meta(&chain.remote, None), serve);
+	let timing = chain.remote.timestamps("video").unwrap();
+	let (mut reader, headers) = futures::join!(open(timing, None), serve);
 	let mut group = recv(&mut reader).await;
 	assert_eq!(group.start, 10);
 	for at in [10, 11] {
@@ -599,25 +610,49 @@ async fn lite08_carries_frame_timing_without_lengths_or_payload() {
 	assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), BIG);
 }
 
+/// An application reads metadata the same way whatever each hop negotiated: sizes always arrive,
+/// from the payload across a lite-08 hop, and timing never costs a payload or names a size.
 #[kio::test]
-async fn a_lite07_reader_needs_sizes_even_across_a_lite08_hop() {
-	for (up, down) in [("moq-lite-08-wip", "moq-lite-07"), ("moq-lite-07", "moq-lite-08-wip")] {
-		let chain = chain(up, down).await;
-		chain.broadcast.broadcast().serve_timestamps();
-		write_group(&chain.track, 0);
-		let mut reader = meta(&chain.remote, None).await;
+async fn metadata_reads_alike_on_every_version() {
+	const LITE_07: &str = "moq-lite-07";
+	const LITE_08: &str = "moq-lite-08-wip";
+	let payload = |version| if version == LITE_08 { (BIG as u64, 2) } else { (0, 0) };
+	for (up, down) in [
+		(LITE_07, LITE_07),
+		(LITE_08, LITE_07),
+		(LITE_07, LITE_08),
+		(LITE_08, LITE_08),
+	] {
+		let sized = chain(up, down).await;
+		write_group(&sized.track, 0);
+		let mut reader = meta(&sized.remote, None).await;
+		assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+		// Reading the group wakes the publisher to bill its ACK.
+		settle().await;
+		// A payload subscription downstream takes the payload across the hop above it too.
+		let above = if down == LITE_08 { (BIG as u64, 2) } else { payload(up) };
+		assert_eq!(sent(&sized.upstream), above, "{up} {down}");
+		assert_eq!(sent(&sized.downstream), payload(down), "{up} {down}");
+
+		let timed = chain(up, down).await;
+		write_group(&timed.track, 0);
+		let mut reader = open(timed.remote.timestamps("video").unwrap(), None).await;
 		let mut group = recv(&mut reader).await;
-		for (at, size) in [(0, BIG as u64), (1, 0)] {
+		let unsized_header = group.clone().next_header().await;
+		assert!(
+			matches!(unsized_header, Err(Error::Stream(StreamError::NotSupported))),
+			"{unsized_header:?}"
+		);
+		for at in [0, 1] {
 			let frame = group.next_frame().await.unwrap().unwrap();
 			assert_eq!(frame.timestamp.value(), at);
-			assert_eq!(frame.size, (down == "moq-lite-07").then_some(size));
 		}
 		assert!(group.next_frame().await.unwrap().is_none());
-		assert_eq!(
-			sent(&chain.upstream),
-			if up == "moq-lite-07" { (0, 0) } else { (BIG as u64, 2) }
-		);
-		assert_eq!(sent(&chain.downstream), (0, 0));
+		settle().await;
+		assert_eq!(sent(&timed.downstream), (0, 0), "{up} {down}");
+		// A lite-07 reader downstream always asks for sizes.
+		let above = if down == LITE_07 { payload(up) } else { (0, 0) };
+		assert_eq!(sent(&timed.upstream), above, "{up} {down}");
 	}
 }
 
@@ -640,4 +675,40 @@ async fn metadata_can_seed_the_edge_before_older_groups() {
 	assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 20);
 	assert!(track.append_header(header(0)).is_err());
 	history.create_header(header(0)).unwrap().finish().unwrap();
+}
+
+#[kio::test]
+async fn timestamp_metadata_groups_open_in_any_order_at_their_first_frame() {
+	let publisher = crate::broadcast::Info::new().produce();
+	publisher.serve_timestamps();
+	let mut requests = publisher.requests();
+	let pending = publisher.consume().timestamps("video").unwrap().subscribe(None);
+	let request = requests.requested_track().await.unwrap();
+	let history = request.requests();
+	let track = request.accept(timed());
+	let at = |ms| Timestamp::from_millis(ms).unwrap();
+	let mismatch = |res: crate::Result<()>| {
+		assert!(
+			matches!(res, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
+	};
+	history.create_metadata(at(20)).unwrap().finish_at(30).unwrap();
+	history.create_metadata(at(10)).unwrap().finish_at(20).unwrap();
+	let mut reader = pending.await.unwrap();
+	let group = reader.recv_group().await.unwrap().unwrap();
+	assert_eq!((group.start, group.end()), (20, Some(30)));
+	assert!(track.append_metadata(at(0)).is_err(), "an append never goes back");
+	// A group starts at its first frame, checked here rather than on the wire.
+	mismatch(history.create_metadata(at(0)).unwrap().write_timestamp(at(1)));
+	mismatch(track.append_metadata(at(40)).unwrap().write_timestamp(at(41)));
+	// Each kind of metadata track refuses the other's groups.
+	assert!(
+		history
+			.create_header(crate::frame::Info {
+				timestamp: at(5),
+				size: 3
+			})
+			.is_err()
+	);
 }

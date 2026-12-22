@@ -102,32 +102,58 @@ const AUDIOTOOLBOX_MP3: Errors = Errors {
 	peak: power(15),
 };
 const AUDIOTOOLBOX_FLAC: Errors = Errors { rms: 0.0, peak: 0.0 };
+/// oxideav-ac3, an independent A/52 implementation, which agrees with FFmpeg as closely
+/// as AudioToolbox does. Measured on x86-64 Linux.
+const OXIDEAV: Errors = Errors {
+	rms: power(13),
+	peak: power(10),
+};
+/// oxideav-aac, an independent AAC implementation, as far from FFmpeg's AAC-LC as the
+/// platform decoders are.
+const OXIDEAV_AAC: Errors = Errors {
+	rms: power(9),
+	peak: power(6),
+};
+const OXIDEAV_HE: Errors = Errors {
+	rms: power(18),
+	peak: power(14),
+};
 
 /// Plain AAC-LC mono or stereo, which Media Foundation leaves to symphonia.
 const LC: &[(&str, Expect)] = &[
 	("symphonia", Expect::Matches(Bound::exact(SYMPHONIA))),
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_AAC))),
 	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
 ];
-/// Multichannel AAC-LC, which only a platform decoder opens.
+/// Multichannel AAC-LC, which symphonia refuses.
 const SURROUND: &[(&str, Expect)] = &[
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_AAC))),
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_LC))),
 	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
 ];
-/// HE-AAC signaled in its config, which only a platform decoder opens. AudioToolbox
-/// pads the 962 frames of SBR delay FFmpeg emits as warmup.
+/// HE-AAC signaled in its config, which symphonia refuses. AudioToolbox pads the 962
+/// frames of SBR delay FFmpeg emits as warmup.
 const HE: &[(&str, Expect)] = &[
+	("oxideav-aac", Expect::Matches(Bound::exact(OXIDEAV_HE))),
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_HE))),
 	("audiotoolbox", Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0))),
 ];
-/// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so every
+/// HE-AAC signaled only in band: its config looks like plain AAC-LC, so every
 /// backend that takes it plays the core.
-const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core), ("audiotoolbox", Expect::Core)];
-/// AC-3 and E-AC-3, which AudioToolbox opens. Media Foundation's Dolby decoder is only
-/// probed, since Windows 11's offers passthrough alone.
-const DOLBY: &[(&str, Expect)] = &[(
-	"audiotoolbox",
-	Expect::Matches(Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32)),
-)];
+const HE_IN_BAND: &[(&str, Expect)] = &[
+	("symphonia", Expect::Core),
+	("oxideav-aac", Expect::Core),
+	("audiotoolbox", Expect::Core),
+];
+/// AC-3 and E-AC-3, which AudioToolbox and oxideav open. Media Foundation's Dolby decoder
+/// is only probed, since Windows 11's offers passthrough alone.
+const DOLBY: &[(&str, Expect)] = &[
+	("oxideav", Expect::Matches(Bound::exact(OXIDEAV))),
+	(
+		"audiotoolbox",
+		Expect::Matches(Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32)),
+	),
+];
 
 #[derive(Clone, Copy)]
 enum Container {
@@ -457,6 +483,12 @@ async fn packets(vector: &Vector) -> (hang::catalog::AudioConfig, Vec<bytes::Byt
 	(config, packets)
 }
 
+/// The named vector's catalog rendition and packets, for a backend's own tests.
+pub(super) async fn fixture(name: &str) -> (hang::catalog::AudioConfig, Vec<bytes::Bytes>) {
+	let vector = VECTORS.iter().find(|vector| vector.name == name).expect("a vector");
+	packets(vector).await
+}
+
 /// Each packet readies one output of the same length after a flush or a reset as from a
 /// fresh decoder, so a backend that restarts its codec, as AudioToolbox does on either,
 /// pads its warmup again rather than shifting the timeline.
@@ -506,10 +538,11 @@ async fn restarts_ready_the_same_outputs() {
 	}
 }
 
-/// A reduced-block E-AC-3 packet is refused alone: the decoder takes the next packet as if
-/// it never came, so `moq play` and OBS drop one packet instead of ending playback.
+/// A syncframe whose header no longer matches its CRC (here its block count, rewritten in place)
+/// is refused alone: the decoder takes the next packet as if it never came, so `moq play` and OBS
+/// drop one packet instead of ending playback.
 #[tokio::test(start_paused = true)]
-async fn reduced_block_eac3_is_a_packet_error() {
+async fn a_corrupted_header_is_a_packet_error() {
 	let vector = VECTORS.iter().find(|vector| vector.name == "eac3-surround").unwrap();
 	let (config, packets) = packets(vector).await;
 	// numblkscod 0 (one block) in byte 4 of the first syncframe, which has bsid 16.

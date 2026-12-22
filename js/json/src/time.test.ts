@@ -1,7 +1,17 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Time, Track } from "@moq/net";
 import { Producer } from "./snapshot/producer.ts";
 import { next } from "./time.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 test("next compares and bumps in the track's timescale", () => {
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO });

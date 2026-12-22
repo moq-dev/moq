@@ -69,7 +69,7 @@ if [[ "$name" == carla ]]; then
         exit 1
     fi
 else
-    worker="$tmp/units/voice-demo.service"
+    worker="$tmp/units/${name}-worker.service"
 fi
 grep -Fxq "ExecStart=$command worker" "$worker"
 grep -Fxq "EnvironmentFile=$env_file" "$worker"

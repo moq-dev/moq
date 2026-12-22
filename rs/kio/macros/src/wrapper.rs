@@ -174,7 +174,7 @@ pub(crate) fn expand(args: TokenStream, method: &ImplItemFn) -> syn::Result<Toke
 	};
 	// A deprecated wrapper calls its deprecated poll without a warning of its own.
 	let allow = match attrs.iter().any(|attr| attr.path().is_ident("deprecated")) {
-		true => quote! { #[allow(deprecated, reason = "a deprecated wrapper of a deprecated poll")] },
+		true => quote! { #[expect(deprecated, reason = "a deprecated wrapper of a deprecated poll")] },
 		false => quote! {},
 	};
 	let vis = &method.vis;

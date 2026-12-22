@@ -6,7 +6,8 @@ description: Run the MoQ demo locally or against the public relay
 # Quick Start
 
 The default demo starts a relay, publishes a test video, and opens the web
-player. Everything runs on your machine.
+player. Everything runs on your machine, but the relay listens on every network
+interface with anonymous access, so other devices on your network can reach it.
 
 ```bash
 git clone https://github.com/moq-dev/moq
@@ -64,11 +65,7 @@ for a hang catalog or `.msf` for [MSF](/concept/standard#msf).
 ## Next steps
 
 - Find an [example](/setup/examples) to adapt, or use [Troubleshooting](/setup/troubleshooting) if the demo fails.
-
 - [Install](/setup/install) the relay and CLI as packages instead of building them.
-
 - Publish from [OBS](/bin/obs), [GStreamer](/bin/gstreamer), or an [RTMP, SRT, or WebRTC gateway](/bin/#gateways).
-
-- Embed a player with the [web components](/lib/js/) or pick a [library](/lib/).
-
-- [Deploy](/setup/prod) a relay with real TLS and authentication.
+- Embed a player with the [web components](/lib/js/) ([React/Vue/Svelte](/lib/js/frameworks)) or pick a [library](/lib/).
+- Set up [Authentication](/guide/auth), tune [Media & latency](/guide/media), and check [Hosting & proxies](/setup/hosting) before [deploying](/setup/prod).

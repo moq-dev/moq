@@ -30,6 +30,8 @@ pub(super) mod id {
 	pub const CODEC_ID: u32 = 0x86;
 	pub const CODEC_PRIVATE: u32 = 0x63A2;
 	pub const DEFAULT_DURATION: u32 = 0x23_E383;
+	pub const LANGUAGE: u32 = 0x22_B59C;
+	pub const LANGUAGE_IETF: u32 = 0x22_B59D;
 
 	pub const VIDEO: u32 = 0xE0;
 	pub const PIXEL_WIDTH: u32 = 0xB0;
@@ -227,6 +229,7 @@ impl Reader {
 	fn take_pending(&mut self) -> Header {
 		match std::mem::replace(&mut self.body, Body::Between) {
 			Body::Pending(header) => header,
+			#[expect(clippy::panic, reason = "only a Start event allows a choice of body handling")]
 			_ => panic!("no started element awaits a choice"),
 		}
 	}

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,10 +53,14 @@ class SelectionTest(unittest.TestCase):
     def test_dispatcher_passes_only_js_impact_paths(self):
         sh = self.root / "sh"
         shutil.copy(selector.ROOT / "sh/dispatch.sh", sh / "dispatch.sh")
+        shutil.copy(selector.ROOT / "sh/jq.sh", sh / "jq.sh")
         shutil.copy(selector.ROOT / "sh/quest.sh", sh / "quest.sh")
         (sh / "js").mkdir()
         (sh / "js/install.py").write_text("# Dependency setup is outside this selector fixture.\n")
         (sh / "coverage-tables.py").write_text("# Coverage validation is outside this selector fixture.\n")
+        snippets = self.root / "doc/lib/snippets"
+        snippets.mkdir(parents=True)
+        (snippets / "check.py").write_text("import pathlib, sys\npathlib.Path('checked').write_text(sys.argv[1])\n")
         changed = sh / "changed.sh"
         changed.write_text("#!/bin/sh\nprintf '%s\\n' js/auth/src/token.ts demo/pub/worker.ts quest/unrelated.md\n")
         changed.chmod(0o755)
@@ -97,6 +101,7 @@ class SelectionTest(unittest.TestCase):
         just.chmod(0o755)
         subprocess.run(["bash", "sh/dispatch.sh", "ci", "base"], cwd=self.root, env=env, check=True)
         self.assertEqual(calls.read_text().splitlines(), ["js test-changed", "js/auth/src/token.ts"])
+        self.assertEqual((self.root / "checked").read_text(), "ts")
         self.assertFalse(summary.exists())
 
     def test_cli_loads_without_shadowing_standard_library_modules(self):
@@ -187,6 +192,37 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(list(self.plan(["doc/index.md"])["packages"]), ["docs"])
         self.assertEqual(selector.unmapped(self.root, ["doc/corpus", "js/view/src/index", "missing"]), [])
 
+    def test_windows_separators_still_match_readers(self):
+        self.reader('const corpus = join(import.meta.dir, "../../../doc/corpus");\nimport "./own";\n')
+        relpath = os.path.relpath
+        with patch.object(selector.os.path, "relpath", lambda *args: relpath(*args).replace("/", "\\")):
+            self.assertEqual(self.plan(None)["inputs"], ["doc/corpus"])
+            self.assertEqual(set(self.plan(["doc/corpus/case.json"])["packages"]), {"docs", "reader"})
+
+    def test_the_launcher_path_keeps_its_directory_on_windows(self):
+        # sh/local.sh finds local.ts by stripping its own path at the last `/`.
+        with (
+            patch.object(selector, "ROOT", PureWindowsPath("D:\\moq")),
+            patch.object(selector, "selection", return_value={"packages": {"@example/core": {}}}),
+            patch.object(selector, "launch", side_effect=SystemExit) as launch,
+            patch.object(sys, "argv", ["workspace.py", "check", "--all"]),
+            patch.dict(os.environ, GITHUB_ACTIONS="", LOCAL_SUPERVISED=""),
+            self.assertRaises(SystemExit),
+        ):
+            selector.main()
+        self.assertEqual(launch.call_args.args[0][:2], ["bash", "D:/moq/sh/local.sh"])
+
+    def test_a_windows_launch_exits_with_its_childs_status(self):
+        with (
+            patch.object(selector.os, "name", "nt"),
+            patch.object(selector.shutil, "which", return_value="bash.exe"),
+            patch.object(selector.subprocess, "run", return_value=MagicMock(returncode=3)) as run,
+            self.assertRaises(SystemExit) as exit,
+        ):
+            selector.launch(["bash", "script"])
+        run.assert_called_once_with(["bash.exe", "script"])
+        self.assertEqual(exit.exception.code, 3)
+
     def test_deleted_cross_tree_inputs_keep_their_readers(self):
         # The diff removed the directory and the file, but the reader still names them.
         self.reader(
@@ -258,7 +294,7 @@ class SelectionTest(unittest.TestCase):
                 # The real subprocess.run, as for git, starts its process through here.
                 return popen(args, **kwargs)
             # A package script, named by its directory.
-            directory = str(Path(kwargs["cwd"]).relative_to(self.root))
+            directory = Path(kwargs["cwd"]).relative_to(self.root).as_posix()
             calls.append([*args, directory])
             process = MagicMock(stdout=[b"output\n"], returncode=1 if (args[2], directory) in failing else 0)
             process.__enter__.return_value = process
@@ -350,9 +386,79 @@ class SelectionTest(unittest.TestCase):
         self.write()
         calls = self.calls(None)
         self.assertEqual(calls.count(["bun", "js/common/api.ts", "check", "-"]), 1)
-        self.assertCountEqual([c[1] for c in calls if c[0] == "report"], ["js/core", "js/view", "js/libav"])
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertCountEqual(reports, ["js/core", "js/view", "js/libav"])
+        # A report follows its own build and its workspace dependencies', which it names.
+        # Exactly the dependencies a report reads, whatever else finished first.
+        self.assertEqual(reports["js/core"], [])
+        self.assertEqual(reports["js/view"], ["js/core"])
+
+    def test_dispatch_reuses_dependency_builds_but_runs_each_units_checks(self):
         for directory in ("js/core", "js/view"):
-            self.assertLess(calls.index(["bun", "run", "build", directory]), calls.index(["report", directory]))
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.write()
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            record = self.root / "moq-js-built"
+            record.touch()
+            self.calls(None, units=["@example/view"])
+            self.assertEqual(record.read_text().splitlines(), ["@example/view"])
+            core = self.calls(None, units=["@example/core"])
+            self.assertNotIn(["bun", "run", "build", "js/core"], core)
+            self.assertIn(["bun", "run", "check", "js/core"], core)
+            view = self.calls(None, units=["@example/view"])
+            self.assertIn(["report", {"dir": "js/view", "built": ["js/core"]}], view)
+            self.assertFalse(any(c[:3] == ["bun", "run", "build"] for c in view))
+
+    def test_dispatch_retries_only_failed_builds(self):
+        self.packages["js/view"]["scripts"]["release"] = "fixture"
+        self.write()
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            (self.root / "moq-js-built").touch()
+            with self.assertRaisesRegex(RuntimeError, "build failed in @example/view"):
+                self.calls(None, units=["@example/view"], failing={("build", "js/view")})
+            core = self.calls(None, units=["@example/core"])
+            self.assertNotIn(["bun", "run", "build", "js/core"], core)
+            retry = self.calls(None, units=["@example/view"])
+            self.assertIn(["bun", "run", "build", "js/view"], retry)
+
+    def test_clean_checks_ignore_prior_dispatch_builds(self):
+        with patch.dict(os.environ, TMPDIR=str(self.root)):
+            marker = self.root / "moq-js-built"
+            marker.touch()
+            self.calls(None, units=["@example/core"])
+            build = ["bun", "run", "build", "js/core"]
+            self.assertIn(build, self.calls(None, units=["@example/core"], github_actions=True))
+            marker.unlink()
+            self.assertIn(build, self.calls(None, units=["@example/core"]))
+
+    def test_a_report_names_only_published_builds(self):
+        # The report waits for its private dependency's build, but only published ones emit the
+        # declarations its cache can key on.
+        self.packages["js/view"]["scripts"]["release"] = "fixture"
+        self.write()
+        calls = self.calls(None)
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertEqual(reports["js/view"], [])
+
+    def test_a_report_builds_its_unselected_published_dependencies(self):
+        # Vite builds, so the Node check loads neither: only the report needs core's declarations.
+        for directory in ("js/core", "js/view"):
+            self.packages[directory]["scripts"].update(build="vite build", release="fixture")
+        self.write()
+        calls = self.calls(None, units=["@example/view"])
+        self.assertIn(["bun", "run", "build", "js/core"], calls)
+        reports = {c[1]["dir"]: c[1]["built"] for c in calls if c[0] == "report"}
+        self.assertEqual(reports, {"js/view": ["js/core"]})
+
+    def test_a_failed_dependency_build_leaves_its_dependents_unreported(self):
+        # Rendering a dependent against its failed dependency's sources would describe what no consumer installs.
+        for directory in ("js/core", "js/view", "test/browser"):
+            self.packages[directory]["scripts"]["release"] = "fixture"
+        self.write()
+        with self.assertRaisesRegex(RuntimeError, "build failed in @example/core"):
+            self.calls(None, failing={("build", "js/core")})
+        reports = [c[1]["dir"] for c in self.ran if c[0] == "report"]
+        self.assertEqual(reports, ["test/browser"])
 
     def test_early_reporter_failure_preserves_build_errors(self):
         self.packages["js/core"]["scripts"]["release"] = "fixture"

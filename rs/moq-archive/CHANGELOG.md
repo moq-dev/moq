@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A growing archive nobody reads is no longer listed: `Config::refresh` paces listing only while something reads the broadcast, and a reader arriving after a pause lists it at once and starts at the newest stored group. A track added while nobody reads appears with the next reader.
+- A completed archive's track recorded without an end now drops just past its newest stored group rather than ending cleanly there: a read past it ends with `Error::Dropped`, while the track stays listed and its history stays served until the broadcast closes. A name the archive does not hold now fails its lookup with `NotFound`.
+
+### Fixed
+
+- A completed archive's track recorded without an end ends cleanly just past its newest stored group again, rather than dropping there as 0.0.30 did, so a player plays out what is stored and then reports the end.
+
+## [0.0.29](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.28...moq-archive-v0.0.29) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.28](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.27...moq-archive-v0.0.28) - 2026-12-11
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.27](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.26...moq-archive-v0.0.27) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, kio
+
 ## [0.0.25](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.24...moq-archive-v0.0.25) - 2026-11-23
 
 ### Other

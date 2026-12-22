@@ -646,7 +646,9 @@ async fn quic_client_close_stands_over_a_dropped_dial() {
 	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
 	params.serial_number = Some(1u64.into());
 	let cert = params.self_signed(&key).expect("self-signed cert");
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(
 			vec![cert.der().clone()],

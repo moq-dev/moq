@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use str0m::ice::TransId;
 
 use super::*;
@@ -22,14 +22,9 @@ fn addr(port: u16) -> SocketAddr {
 	([127, 0, 0, 1], port).into()
 }
 
-/// A session's route over `registry`, sending on a socket the model never uses.
+/// A session's route over `registry`.
 fn route(ufrag: &str, registry: Registry) -> Route {
-	static STATE: LazyLock<Arc<UdpSocketState>> = LazyLock::new(|| {
-		let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-		Arc::new(UdpSocketState::new((&socket).into()).unwrap())
-	});
 	Route {
-		state: STATE.clone(),
 		paths: VecDeque::new(),
 		ufrag: ufrag.into(),
 		registry: Arc::new(Mutex::new(registry)),
@@ -140,16 +135,11 @@ impl State {
 		}
 	}
 
-	// Rebuild channels instead of sharing mutable inboxes between kla branches.
+	// Rebuild channels instead of sharing mutable inboxes between klaw branches.
 	// Keep the reverse index even for closed sessions. A later Registration
 	// drop may see stale entries after lazy promotion to a new holder.
 	fn registry(&self) -> (Registry, Vec<mpsc::Receiver<Packet>>) {
-		let mut r = Registry {
-			hmac: rind_str0m::default_provider().sha1_hmac_provider,
-			by_ufrag: HashMap::new(),
-			by_addr: HashMap::new(),
-			claims: HashMap::new(),
-		};
+		let mut r = Registry::new();
 		let mut receivers = Vec::new();
 		for (i, inbox) in self.inboxes.iter().enumerate() {
 			if *inbox == Inbox::Absent {
@@ -436,9 +426,9 @@ impl Explore for State {
 #[test]
 fn routing() {
 	let initial = State::new(Fault::None);
-	kla::checker(initial.clone()).exact().check().unwrap();
+	klaw::checker(initial.clone()).exact().check().unwrap();
 	assert!(
-		kla::checker(initial)
+		klaw::checker(initial)
 			.find(|s, _| s.holder == Some(1)
 				&& s.claim == Some(A)
 				&& s.gate.as_ref().is_some_and(|g| g.proved == Some(1)))
@@ -453,7 +443,7 @@ fn guards_matter() {
 		(Fault::ConfirmOnRequest, "NoUnconfirmedHijack"),
 		(Fault::SkipCheck, "ConfirmRequiresValidCheck"),
 	] {
-		let Err(kla::Error::Violation(v)) = kla::checker(State::new(fault)).check() else {
+		let Err(klaw::Error::Violation(v)) = klaw::checker(State::new(fault)).check() else {
 			panic!("missed {fault:?}");
 		};
 		assert_eq!(v.rule, rule);

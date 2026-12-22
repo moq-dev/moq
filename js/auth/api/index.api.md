@@ -139,6 +139,8 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 export type Grant = infer<typeof GrantSchema>;
 
 export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
+	accept: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	dial: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	expires: ZodMiniOptional<ZodMiniInt>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	link: ZodMiniOptional<ZodMiniEnum<{
@@ -174,6 +176,8 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	}>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strict>, ZodMiniTransform<{
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
@@ -192,6 +196,8 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	};
 	tier?: string | undefined;
 }, {
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
@@ -714,6 +720,10 @@ export const OperationSchema: ZodMiniEnum<{
 	verify: "verify";
 }>;
 
+export namespace Path {
+	export function normalize(path: string): string;
+}
+
 export type Peer = infer<typeof PeerSchema>;
 
 export const PeerSchema: ZodMiniObject<{
@@ -760,7 +770,10 @@ export const PublishSchema: ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodM
 
 export type Refusal = infer<typeof RefusalSchema>;
 
+export const RefusalDetailSchema: ZodMiniString<string>;
+
 export const RefusalSchema: ZodMiniObject<{
+	detail: ZodMiniOptional<ZodMiniCatch<ZodMiniOptional<ZodMiniString<string>>>>;
 	reason: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
 		expired: "expired";
 		forbidden: "forbidden";
@@ -911,6 +924,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		received: ZodMiniInt;
 		sent: ZodMiniInt;
 	}, $strip>;
+	detail: ZodMiniOptional<ZodMiniString<string>>;
 	duration: ZodMiniNumber<number>;
 	event: ZodMiniLiteral<"end">;
 	host: ZodMiniOptional<ZodMiniString<string>>;
@@ -1031,8 +1045,4 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
-
-export namespace path {
-	export function normalize(path: string): string;
-}
 ```

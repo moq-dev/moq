@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
 import type { Credential, Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { countReads } from "../claim.test-util.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -20,7 +21,8 @@ import {
 import { type Hop, toHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, SessionBroadcast, settlesWithin } from "../mock.ts";
+import { ALPN_07 } from "../lite/version.ts";
+import { createMockTransportPair, SessionBroadcast, settlesWithin } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
@@ -49,6 +51,8 @@ import { GroupOrder, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
@@ -155,6 +159,7 @@ function publisher(
 		grant,
 		activeCount,
 		auth,
+		consume = (origin) => origin.consume(),
 	}: {
 		requiresSolicitation?: boolean;
 		session?: Session;
@@ -162,6 +167,7 @@ function publisher(
 		grant?: Signal<Grant | undefined>;
 		activeCount?: boolean;
 		auth?: Tokens;
+		consume?: (origin: OriginProducer) => ReturnType<OriginProducer["consume"]>;
 	} = {},
 ): { pub: Publisher; origin: OriginProducer } {
 	const origin = new OriginProducer();
@@ -170,7 +176,7 @@ function publisher(
 		pub: new Publisher({
 			quic: transport,
 			session: inner,
-			publish: origin.consume(),
+			publish: consume(origin),
 			requiresSolicitation,
 			cluster,
 			grant,
@@ -273,6 +279,73 @@ test("TRACK_STATUS is answered on every draft without subscribing", async () => 
 			expect(ok.properties).toEqual(expected);
 			origin.close();
 		}
+	}
+});
+
+// A name with only a datagram track is answered from it, published here or relayed from a
+// lite-07 upstream that answers the stream track's lookup with NOT_FOUND.
+test("TRACK_STATUS answers a datagram-only name", async () => {
+	for (const relayed of [false, true]) {
+		using _clock = manual();
+		const version = Version.DRAFT_22;
+		const pair = createMockTransportPair(ALPNS[version]);
+		const session = new NativeSession(pair.server, version, true);
+		const { pub, origin } = publisher(pair.server, { session });
+		const source = relayed ? new OriginProducer() : origin;
+		const path = Path.from("room");
+		const route = relayed ? source.route(path, { hidden: true }) : source.route(path);
+		defined(route.broadcast.createDatagrams("video", { timescale: Timescale.MILLI, priority: 2 }));
+		const cleanup: (() => Promise<void> | void)[] = [];
+		if (relayed) {
+			route.announce();
+			const upstream = createMockTransportPair(ALPN_07);
+			const url = new URL("https://localhost/room");
+			const peers = await Promise.all([
+				connect({ url, transport: upstream.client }),
+				accept({ url, transport: upstream.server, publish: source.consume() }),
+			]);
+			const requests = origin.claim(path);
+			const cursor = requests.requested();
+			const routing = (async () => {
+				for await (const request of cursor) request.serve(wireOf(peers[0]).consume(path));
+			})();
+			cleanup.push(async () => {
+				requests.close();
+				await routing;
+				for (const peer of peers) await peer.close();
+				source.close();
+			});
+		}
+		try {
+			const { stream, wire } = requestStream(version);
+			await pub.runTrackStatusRequest(trackStatus("room"), stream);
+			const r = wire();
+			expect(await r.u53()).toBe(TrackStatusOk.id);
+			const ok = await TrackStatusOk.decode(r, version);
+			expect(ok.largest).toBeUndefined();
+			expect(ok.properties.timescale).toBe(Timescale.MILLI);
+			expect(ok.properties.priority).toBe(toWire(2));
+		} finally {
+			for (const step of cleanup) await step();
+			origin.close();
+		}
+	}
+});
+
+// A session that cannot carry datagrams could not SUBSCRIBE to a datagram-only name, so its
+// TRACK_STATUS keeps the stream track's refusal instead of advertising the datagram track.
+test("TRACK_STATUS refuses a datagram-only name on a session without datagrams", async () => {
+	const version = Version.DRAFT_22;
+	const pair = createMockTransportPair(ALPNS[version], { datagrams: false });
+	const session = new NativeSession(pair.server, version, true);
+	const { pub, origin } = publisher(pair.server, { session });
+	defined(origin.route(Path.from("room")).broadcast.createDatagrams("video", { timescale: Timescale.MILLI }));
+	try {
+		const { stream, wire } = requestStream(version);
+		await pub.runTrackStatusRequest(trackStatus("room"), stream);
+		expect(await refusalCode(wire(), version)).toBe(toRequestCode("does_not_exist", "track_status", version));
+	} finally {
+		origin.close();
 	}
 });
 
@@ -934,8 +1007,7 @@ test("a blocked group header is reset when the group expires", async () => {
 test.each([false, true])(
 	"a group stream whose FIN never completes resets at expiry only with bytes unacknowledged (bytes acked=%p)",
 	async (acked) => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
 		acknowledging(pair.server);
 
@@ -1020,7 +1092,6 @@ test.each([false, true])(
 			client.close();
 			broadcast.close();
 			origin.close();
-			installed.close();
 		}
 	},
 );
@@ -1048,8 +1119,7 @@ function withAcks(stream: WritableStream<Uint8Array>, acked: boolean, asked: Pro
 // arrival plus the budget, not for whichever newer group the cache holds, and PUBLISH_DONE
 // follows the reset.
 test("a group stream whose FIN never completes is reset after the cache evicts it", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 
 	let closing!: () => void;
@@ -1129,7 +1199,6 @@ test("a group stream whose FIN never completes is reset after the cache evicts i
 		client.close();
 		broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -1354,6 +1423,100 @@ test("a subscription outside a covering route's claim does not hear it", async (
 });
 
 /**
+ * A handle limited to exact `room` never reaches `room/private`, so a subscription there must not
+ * hear the claim at `room`; one between nested exact paths does, since the claim serves the deeper.
+ */
+test("a subscription beneath an exact path does not hear the claim covering it", async () => {
+	const cases: [string[], string, number][] = [
+		[["room"], "room/private", 0],
+		[["room"], "room", 1],
+		[["room", "room/a/b"], "room/a", 1],
+		[["room", "room/a/b"], "room/a/b/c", 0],
+	];
+	for (const [paths, asked, count] of cases) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const { pub, origin } = publisher(pair.server, {
+			requiresSolicitation: true,
+			consume: (origin) =>
+				origin
+					.scopeExact(
+						Path.empty(),
+						paths.map((path) => Path.from(path)),
+					)
+					.consume(),
+		});
+		const room = origin.claim(Path.from("room"));
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+		await yieldNow();
+		// Closing the origin ends the request, after an end for each entry it sent.
+		origin.close();
+		let heard = 0;
+		while (!(await subscription.reader.done())) {
+			if ((await subscription.reader.u53()) !== SubscribeNamespaceEntry.id) break;
+			await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+			heard++;
+		}
+		expect([paths, asked, heard]).toEqual([paths, asked, count]);
+		room.close();
+		subscription.close();
+	}
+});
+
+/**
+ * A claim from an exact scope covering the subscribed namespace from above is heard only when it
+ * serves a path there the publishing scope may ask for.
+ */
+test("a subscription hears a covering exact claim only where it serves the publishing scope", async () => {
+	const cases: [string[], number][] = [
+		[["room", "room/a/b"], 0],
+		[["room", "room/a"], 1],
+	];
+	for (const [publishing, count] of cases) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const { pub, origin } = publisher(pair.server, {
+			requiresSolicitation: true,
+			consume: (origin) =>
+				origin
+					.scopeExact(
+						Path.empty(),
+						publishing.map((path) => Path.from(path)),
+					)
+					.consume(),
+		});
+		const room = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a")]).claim(Path.from("room"));
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from("room/a") }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+		await yieldNow();
+		// Closing the origin ends the request, after an end for each entry it sent.
+		origin.close();
+		let heard = 0;
+		while (!(await subscription.reader.done())) {
+			if ((await subscription.reader.u53()) !== SubscribeNamespaceEntry.id) break;
+			await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+			heard++;
+		}
+		expect([publishing, heard]).toEqual([publishing, count]);
+		room.close();
+		subscription.close();
+	}
+});
+
+/**
  * A cheaper route claiming `room/chat` does not hide a costlier `room/video` route at the
  * same prefix from a subscription at `room/video`.
  */
@@ -1459,6 +1622,91 @@ test("a covering route's claim is compared relative to the served root", async (
 	dynamic.close();
 	subscription.close();
 	origin.close();
+});
+
+/**
+ * Claimed at `room` itself through a scope of exactly `room` and `room/a/b`, the claim is filed
+ * at both: a subscription at either hears it, and one at a path neither covers does not.
+ */
+test("a subscription hears a claim from an exact scope at each exact path it serves", async () => {
+	for (const [root, asked, told] of [
+		["", "room/a/b", true],
+		["room/a", "b", true],
+		["", "room", true],
+		["", "room/a/x", false],
+		["room/a", "x", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: origin.scope(Path.from(root), Path.Prefixes.all()).consume(),
+			requiresSolicitation: true,
+		});
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+
+		// A broadcast beneath the prefix follows, so a subscription told nothing hears it first.
+		publish(origin, Path.join(Path.join(Path.from(root), Path.from(asked)), Path.from("cam")));
+		expect(await subscription.reader.u53()).toBe(SubscribeNamespaceEntry.id);
+		const { suffix } = await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+		expect([root, asked, suffix]).toEqual([root, asked, told ? Path.empty() : Path.from("cam")]);
+		claim.close();
+		subscription.close();
+		origin.close();
+	}
+});
+
+/**
+ * Unsolicited, a served root is advertised by the claim a request for it takes: not by one from
+ * an exact scope that serves only a path beneath the root.
+ */
+test("a served root is not advertised by a claim that serves only a path beneath it", async () => {
+	for (const [root, own] of [
+		["room/a/b", true],
+		["room/a", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const broad = origin.claim(Path.empty());
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all()).consume();
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: served,
+			requiresSolicitation: false,
+		});
+		void pub.runPublishNamespaces();
+		// The root's stream, whichever order the rows beneath it are announced in.
+		let first = await nextStream(pair.client);
+		while ((await readPublishNamespace(first)) !== Path.empty()) {
+			await acceptPublishNamespace(first);
+			first = await nextStream(pair.client);
+		}
+		await acceptPublishNamespace(first);
+		// Withdrawn, the claim that was advertised ends its stream; the other leaves it open.
+		const ended = first.reader.closed.then(() => true);
+		(own ? broad : claim).close();
+		for (let i = 0; i < 20; i++) await yieldNow();
+		expect([root, await Promise.race([ended, yieldNow().then(() => false)])]).toEqual([root, false]);
+		origin.close();
+		pair.client.close();
+		pair.server.close();
+	}
 });
 
 /**
@@ -1753,8 +2001,7 @@ async function readUpdate(stream: Stream): Promise<Cluster.Update> {
 
 /** A clustered publisher on a manual clock, with every stream it opens collected. */
 function clustered(requiresSolicitation = false, auth?: Tokens) {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const self: Hop = toHop(7n);
 	const peer: Hop = toHop(9n);
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
@@ -1762,7 +2009,6 @@ function clustered(requiresSolicitation = false, auth?: Tokens) {
 	const streams = accepted(pair.client);
 	const close = () => {
 		origin.close();
-		installed.close();
 	};
 	return { clock, self, pair, pub, origin, streams, close };
 }
@@ -3071,6 +3317,75 @@ test("LARGEST_OBJECT is the live edge", async () => {
 	}
 });
 
+/**
+ * A draft-18 subscription that joined partway through a group leaves that group's head to its
+ * joining FETCH even once an update widens its range below the join: the subscriber already
+ * reads the head there. The FETCH arrives before the joined group does, so it reads the group
+ * through the track's source rather than refusing it. Mirrors the Rust
+ * `a_widening_update_leaves_the_joined_head_to_the_joining_fetch`.
+ */
+test("draft-18: a widening update leaves the joined head to the joining FETCH", async () => {
+	using clock = manual();
+	const fx = fixture(Version.DRAFT_18);
+	const track = defined(fx.broadcast.createTrack("video"));
+	// A handler leaves a fetched group past the newest unanswered until it is written.
+	const requests = track.requests();
+	const write = (group: ReturnType<typeof hooks.createEmpty>, count: number) => {
+		for (let index = 0; index < count; index++) {
+			group.writeFrame({
+				payload: new TextEncoder().encode(`${group.start}.${index}`),
+				timestamp: Timestamp.unscaled(group.start),
+			});
+		}
+		group.finish();
+	};
+	write(hooks.createEmpty(track, 0n), 1);
+	// Largest names object 0 of a group that has yet to land.
+	hooks.reportedLargest(track, { group: 1n, frame: 0 }, false);
+	const { client, ok } = await runSubscribe(fx, nextObject());
+	try {
+		expect(ok.largest).toEqual({ groupId: 1n, objectId: 0n });
+		const parameters = new Parameters();
+		parameters.subscriptionFilter = { kind: "unfiltered" };
+		await client.writer.u53(SubscribeUpdate.id);
+		await new SubscribeUpdate({ requestId: 4n, parameters }).encode(client.writer, fx.version);
+		expect(await client.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(client.reader, fx.version);
+
+		const request = fetchRequest(fx, joinHead);
+		// The FETCH waits on the group through the track's source, not refused as missing.
+		expect(await settlesWithin(request.task, clock)).toBeFalse();
+		write(hooks.createEmpty(track, 1n), 2);
+		await request.task;
+		const wire = request.wire();
+		expect(await wire.u53()).toBe(FetchOk.id);
+		expect((await FetchOk.decode(wire, fx.version)).endLocation).toEqual({ group: 1n, object: 1n });
+
+		// The widened subscription serves group 0 whole and group 1 past the head; the FETCH, the head.
+		const firsts = new Map<bigint, number>();
+		let fetched: ServedFill | undefined;
+		for (let streams = 0; streams < 3; streams++) {
+			const reader = new Reader(await nextUni(fx.uni), undefined, fx.version);
+			if ((await reader.peekU62()) === BigInt(FetchHeader.type)) {
+				fetched = await readFill(reader, "ascending");
+				continue;
+			}
+			const header = await GroupMessage.decode(reader, fx.version);
+			expect(firsts.has(header.groupId)).toBeFalse();
+			// The first Object ID delta is its absolute Object ID.
+			firsts.set(header.groupId, header.flags.firstObject ? 0 : await reader.u53());
+		}
+		expect(Object.fromEntries(firsts)).toEqual({ 0: 0, 1: 1 });
+		expect(fetched).toEqual({ requestId: 2n, objects: [{ group: 1, id: 0, payload: "1.0" }], reset: undefined });
+	} finally {
+		client.close();
+		requests.close();
+		track.finish();
+		track.close();
+		fx.close();
+	}
+});
+
 /** INCLUDE_PROPERTIES=0 opts the response out of Track Properties; Object IDs stay timestamps either way. */
 test.each([
 	[ALPN.DRAFT_20, Version.DRAFT_20],
@@ -3965,6 +4280,8 @@ test("a SUBSCRIBE pauses without demand and resumes as a new subscriber", async 
 // The source here is a datagram-only name: one with a stream track of the same name answers with
 // that track alone, as its kinds are kept apart.
 test("a paused relay subscription reacquires its upstream datagrams", async () => {
+	// Held still, so a slow host never ages datagrams past MAX_AGE before they are sent.
+	using _clock = manual();
 	const source = new OriginProducer();
 	const route = source.route(Path.from("test"));
 	const datagrams = defined(route.broadcast.createDatagrams("audio", {}));
@@ -4036,6 +4353,7 @@ test("a paused relay subscription reacquires its upstream datagrams", async () =
 test.each(["writable", "createWritable"] as const)(
 	"concurrent IETF subscriptions share the %s datagram transport",
 	async (datagramWritable) => {
+		using _clock = manual();
 		const fx = fixture(V22, undefined, createMockTransportPair(ALPN.DRAFT_22, { datagramWritable }));
 		const producers = ["audio", "video"].map((name) => defined(fx.broadcast.createDatagrams(name, {})));
 		const received = fx.pair.client.datagrams.readable.getReader();
@@ -4072,6 +4390,7 @@ test.each(["writable", "createWritable"] as const)(
 );
 
 test("a paused IETF subscription leaves a blocked datagram write", async () => {
+	using _clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_22);
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -4148,6 +4467,7 @@ test.each([false, true])(
 );
 
 test("a resume looks its datagram track up again once its stream track aborted", async () => {
+	using _clock = manual();
 	const fx = fixture(V22);
 	const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
 	const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
@@ -4188,6 +4508,7 @@ test("a resume looks its datagram track up again once its stream track aborted",
 });
 
 test("a datagram-only SUBSCRIBE releases demand on pause and resumes", async () => {
+	using _clock = manual();
 	for (const startPaused of [false, true]) {
 		const fx = fixture(V22);
 		const datagrams = defined(fx.broadcast.createDatagrams("audio", {}));
@@ -5165,7 +5486,10 @@ test.each([
 			await RequestOk.decode(client.reader, fx.version);
 		}
 		expect(await reading).toMatchObject({ code: StreamCode.Cancel });
-		open.writeFrame({ payload: new TextEncoder().encode("1.1"), timestamp: Timestamp.now() });
+		open.writeFrame({
+			payload: new TextEncoder().encode("1.1"),
+			timestamp: Timestamp.fromMillis(Number(open.start) + 1),
+		});
 		open.finish();
 		expect((await readServed(fx.uni, 2)).sort()).toEqual(["1.0", "1.1"]);
 	} finally {

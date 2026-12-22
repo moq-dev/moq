@@ -757,10 +757,7 @@ async fn viewer_lag_follows_frame_offsets_across_reports() {
 		let json = serde_json::to_value(last).unwrap();
 		if peer_acks {
 			assert_eq!(last.lag.buckets(), &[10, 20, 0, 30, 0, 0, 0, 0]);
-			assert_eq!(
-				json["dropped"],
-				serde_json::json!({"groups":1, "frames":2, "bytes":14,"datagrams":0})
-			);
+			assert_eq!(json["dropped"], serde_json::json!({"groups":1, "frames":2, "bytes":14}));
 			assert_eq!((last.frames, last.bytes), (4, 40));
 		} else {
 			assert!(json.get("lag").is_none() && json.get("dropped").is_none());

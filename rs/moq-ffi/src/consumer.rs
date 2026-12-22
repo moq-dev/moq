@@ -523,7 +523,7 @@ fn map_fetch_mux_error(err: moq_mux::Error) -> MoqError {
 
 pub(crate) fn map_fetch_error(err: moq_net::Error) -> MoqError {
 	match err {
-		moq_net::Error::Stream(moq_net::StreamError::NotFound) => MoqError::NotFound,
+		moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip) => MoqError::NotFound,
 		moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => MoqError::Unsupported,
 		err => err.into(),
 	}

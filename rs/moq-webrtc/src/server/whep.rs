@@ -71,7 +71,7 @@ async fn handle(
 			if let Some(loc) = crate::server::session_location(&uri, &resource_id) {
 				response_headers.insert(header::LOCATION, loc);
 			}
-			tokio::spawn(async move {
+			crate::task::detach(async move {
 				let _ = session.run().await;
 			});
 			(StatusCode::CREATED, response_headers, answer).into_response()
@@ -170,7 +170,11 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		offer,
 		rate,
 	} = request;
-	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
+	let sdp::Offer {
+		sdp: offer,
+		refused,
+		password,
+	} = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
 
 	let source = resolve(subscriber, broadcast).await?;
 	let codecs = source.catalog_codecs();
@@ -183,7 +187,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.enable_raw_packets(raw_packets)
@@ -199,6 +203,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let socket =
 		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(subscriber.stats());
 	let mut session = session::Session::egress(rtc, socket, source, raw_packets)?;
+	session.set_peer_password(password);
 	if let Some(limit) = rate {
 		session.pace(limit);
 	}
@@ -211,13 +216,14 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		resource_id: resource_id.clone(),
 		answer: sdp::render_answer(&answer, &refused),
 		session: crate::server::AcceptedSession {
-			server: server.clone(),
-			resource_id,
-			session: Some(session),
-			registration: Some(registration),
-			cancel: Some(cancel),
-			linger: Duration::ZERO,
-			role: "whep server",
+			session,
+			registration,
+			cancel,
+			kind: super::Kind::Whep,
+			_resource: super::Resource {
+				server: server.clone(),
+				resource_id,
+			},
 		},
 	})
 }

@@ -1,5 +1,89 @@
 # Release performance comparison
 
+## 0.22.x audit (2026-12-20)
+
+From [moq-dev/moq#12746](https://github.com/moq-dev/moq/pull/12746), comparing
+`main` at `e2d3444b40` with `origin/release` at `e26c130011` (code
+`7e4dd98109`). Every number is from a fresh run.
+
+**Instructions** (`azure-x64`, swole `0.2.0` on both sides, 1,797 benches):
+60 rose more than 1% and 24 fell. The largest rise was +5.9%. All are flat
+per-operation costs, each paying for a feature:
+
+- `claims::token_moving` up to +5.9% and auth retirement +2 to 6%:
+  `auth::map::Map` ([moq-dev/moq#12701](https://github.com/moq-dev/moq/pull/12701)
+  cut idle session auth heap by 59%). `retirement::route_only` +5.7% is the
+  origin's `RouteEntry` insert. `claims::limit` fell 14% and `grant` fell 6%.
+- `backing` and `evicted` are +5 to 8% in estimated cycles at equal
+  instructions. Simulated L1i misses doubled (code layout); the relay rows
+  below show no matching wall-clock cost.
+
+**Relay** (`azure-arm`, quic and ws, load 9 to 30): RSS was 1 to 6% lower on
+`main` in every workload. Delivery, loss, and p99 latency were unchanged. In 3
+rounds, CPU per frame looked higher for `ws/fanout` (+20.5%), `ws/chat`
+(+9.7%), and `quic/chat` (+3.2%). None held over 6 alternating rounds
+(-9.9%, -2.8%, and -5.3%, every sign varying), so there is nothing to count.
+
+**Browser** (`azure-arm`, `bun bench/browser/micro.ts --bench frames`, 3
+rounds): every row's change from `release` falls inside the `aa` spread. Each
+round ran `current` second. `aa` is the same tree and read 2 to 14% faster
+than `current`, and within 1% of `release` on the lite rows. IETF
+`16,1200,50` was 28% faster.
+
+**kuic** against `708a56dd79` (before
+[moq-dev/moq#10378](https://github.com/moq-dev/moq/pull/10378)), counted at
+`fadaccd590`: `receive` median +0% (max +7.3%) and `streams` median +1%.
+`group_churn` rose 10 to 13% in `recv::Stream::poll_lease` (lease receive),
+and `send_priority` rose 7 to 8% in per-path `transmit_on`. Both are accepted.
+Between `main` and `release`, kuic moved by under 1%. The hardware pass
+against `origin/release` still needs the quiet measurement host.
+
+### 0.22.0 recheck
+
+The `0.22.0` cut `925010b252` against the release it replaced, `d9b8f66b6c`.
+
+- Rust benchmarks: the pre-cut side's Criterion benches cannot be counted
+  through swole, and `just bench` at the cut compares only swole targets, so
+  instructions cannot be paired across the cut.
+- Relay: `just bench-relay d9b8f66b6c "quic ws"` on `azure-arm` (64 cores, shared
+  runtime, load 9 to 16, 3 alternating rounds). The cut's harness ran
+  unchanged except for one setting: `public = "**"` for the pre-cut relay,
+  which rejects `""`. 0.22.0 rejects `"**"`. Against the pre-cut relay,
+  0.22.0 used more relay CPU per frame in every pair: `chat` +43% (quic and
+  ws), `fanout` +154% on quic and +128% on ws. In return it lost no groups
+  where the pre-cut relay lost 12 to 14% over each run, and p99 latency fell
+  15 to 30%. `video` used 21% less CPU per frame, and the pre-cut relay
+  delivered more frames than were offered (1,020 to 1,056/s against 960).
+  RSS fell 15% in quic `chat`. The CPU matches, without a profile here, the cost
+  the cut accepted for forwarding drops and filling gaps (see
+  [Relay CPU](#relay-cpu-2026-11-16)): contention on the track lock, which
+  grows with workers. On 32 cores it read +8.7% and +18.8%. Here, with 64
+  shared-runtime workers, it is far larger. `main` and `release` still carry
+  it (they are at parity above). The
+  [track-lock quest](/quest/0.22.x/relay-track-lock.md) owns it.
+- Nightly [45242597151](https://github.com/moq-dev/moq/actions/runs/45242597151)
+  (`628ff8199` to `b29b90be2`): the 11 Rust export regressions (+12 to 28.5%)
+  come from [moq-dev/moq#9089](https://github.com/moq-dev/moq/pull/9089). It
+  froze the bench clock, so a slow host's export no longer skips its work. That
+  is a measurement change. The rest come from the consumer rewrite for Max Age
+  staleness in [moq-dev/moq#9409](https://github.com/moq-dev/moq/pull/9409).
+  The six relay session rows (+12 to 23%) fall in the same feature batch
+  ([moq-dev/moq#9406](https://github.com/moq-dev/moq/pull/9406),
+  [#9409](https://github.com/moq-dev/moq/pull/9409),
+  [#9446](https://github.com/moq-dev/moq/pull/9446)). They are attributed by
+  source only; the old commits cannot be profiled with today's harness.
+- Nightly [45459585582](https://github.com/moq-dev/moq/actions/runs/45459585582):
+  `fetch_frames` and `fetch_range` (+5 to 7%) bisect to
+  [moq-dev/moq#9422](https://github.com/moq-dev/moq/pull/9422), a correctness
+  fix: a pool held over capacity still serves its live edges. lite-07 has
+  since replaced FETCH with bounded subscriptions, whose cost is accepted
+  under [lite-07 bounded reads](#lite-07-bounded-reads-2026-12-13).
+  `dash_projects` is noise. Video-reorder `flat` +11% was the flat bail-out,
+  since fixed: `flat` used to export nothing (about 394k instructions) and now
+  costs what `pyramid` does
+  ([moq-dev/moq#12265](https://github.com/moq-dev/moq/pull/12265),
+  [#12531](https://github.com/moq-dev/moq/pull/12531)).
+
 ## lite-07 bounded reads (2026-12-13)
 
 Decided 2026-12-13 (maintainer, on
@@ -580,7 +664,7 @@ Accepted, flat per operation:
 - e2ee `protect` is 1.5x release on grouped frames and 1.21x on datagrams. The
   crypto is unchanged; the rest is the per-group model cost accepted above.
   Both branches expand the AES-GCM key on every frame, about a quarter of
-  `protect`, which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
+  `protect`, which the [performance audit](/quest/0.24/audit-perf.md) owns.
 - gst `moqsink/eos` is +12% instructions per event, from
   [moq-dev/moq#5512](https://github.com/moq-dev/moq/pull/5512) and the gstreamer-rs 0.25
   bump in [moq-dev/moq#6169](https://github.com/moq-dev/moq/pull/6169).
@@ -593,7 +677,7 @@ Accepted, flat per operation:
   frame) and the IETF `/fetch` delivery rows also reappear unchanged.
 - The TS export still grows with track count (1.50x at `1x1` to 2.24x at
   `16x64`). The T-STD schedule scans and sorts every queued unit per PCR slot,
-  which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
+  which the [performance audit](/quest/0.24/audit-perf.md) owns.
 
 Noise: `frame_recv/upfront/size=262144/streams=64` is 3 to 4x in wall time at
 0.96x instructions. Its 1.6M page faults (against 192k) are glibc returning
@@ -619,7 +703,7 @@ Decided 2026-10-25 (maintainer), in
   the cut; [moq-dev/moq#6921](https://github.com/moq-dev/moq/pull/6921)
   flattened it.
 - The TS schedule's growth is left to the
-  [performance audit](/quest/0.22.x/audit-perf.md); it does not block the cut.
+  [performance audit](/quest/0.24/audit-perf.md); it does not block the cut.
 - ✅ Completed 2026-11-05 (see Final relay pairing): re-run the relay fanout pairing on a
   quiet host, recording `/proc/loadavg`, with
   `BENCH_ARTIFACTS=<scratch> just bench origin/release` (it also re-checks
@@ -756,4 +840,4 @@ live read is accepted, per delivered group through the session (see the
 
 ## Related
 
-- [Performance audit](/quest/0.22.x/audit-perf.md) - compares nightly to nightly; this report compares main to release
+- [Performance audit](/quest/0.24/audit-perf.md) - compares nightly to nightly; this report compares main to release

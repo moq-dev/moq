@@ -12,6 +12,10 @@ rust-version.workspace = true
 keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
+[features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = []
+
 [dependencies]
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
@@ -20,6 +24,13 @@ serde_with = { workspace = true }
 [dev-dependencies]
 swole = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "catalog"

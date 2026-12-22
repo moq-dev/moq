@@ -8,9 +8,7 @@ use std::time::Duration;
 use hang::catalog::Include;
 use moq_mux::catalog::hang::Catalog;
 
-#[cfg(feature = "server")]
-use super::Rendition;
-use super::{Kind, driver, master, renditions};
+use super::{Kind, Rendition, driver, master, renditions};
 
 #[derive(Clone)]
 pub(super) struct Producer {
@@ -43,6 +41,11 @@ struct Context {
 	/// [`Sources::named`]).
 	named: bool,
 	window: Duration,
+	/// The catalog every include is read from, else the one its name picks (see
+	/// [`Config::catalog_format`](super::Config::catalog_format)).
+	catalog_format: Option<moq_mux::catalog::CatalogFormat>,
+	/// The root's grid, which an include's renditions are numbered on too.
+	grid: super::Grid,
 	spawner: driver::Spawner,
 	/// The root catalog's `sync`. An include is part of the root broadcast, so its
 	/// renditions share the root's timeline and segment on the root's grid.
@@ -69,7 +72,7 @@ enum Current {
 	Failed(
 		#[cfg_attr(
 			not(feature = "server"),
-			allow(dead_code, reason = "only the `server` feature answers a lookup")
+			expect(dead_code, reason = "only the `server` feature answers a lookup")
 		)]
 		crate::Error,
 	),
@@ -90,13 +93,21 @@ impl Drop for Identity {
 }
 
 impl Producer {
-	pub fn new(sources: Sources, window: Duration, spawner: driver::Spawner) -> Self {
+	pub fn new(
+		sources: Sources,
+		window: Duration,
+		grid: super::Grid,
+		catalog_format: Option<moq_mux::catalog::CatalogFormat>,
+		spawner: driver::Spawner,
+	) -> Self {
 		Self {
 			state: kio::Producer::default(),
 			context: Context {
 				origin: sources.origin,
 				named: sources.named,
 				window,
+				grid,
+				catalog_format,
 				spawner,
 				root: kio::Producer::default(),
 			},
@@ -105,7 +116,7 @@ impl Producer {
 
 	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
 		let Ok(mut state) = self.state.write() else { return };
-		// Republished estimates leave the root sync section as is, so only a change wakes the children.
+		// A catalog edit that leaves the root sync section as is wakes no children.
 		if *self.context.root.read() != catalog.sync
 			&& let Ok(mut root) = self.context.root.write()
 		{
@@ -183,9 +194,27 @@ impl Producer {
 		query: Option<&str>,
 		sources: &mut super::Sources,
 	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
-		let state = self.state.read();
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		for (rendition, uri, id) in self.playlists(parent, query) {
+			rendition.add_sources(sources);
+			match rendition.kind {
+				Kind::Video => video.push(master::VideoVariant {
+					uri,
+					bandwidth: rendition.bandwidth(),
+					width: rendition.width,
+					height: rendition.height,
+					codec: rendition.codec.clone(),
+				}),
+				Kind::Audio => audio.push(rendition.audio_variant(uri, Some(&id))),
+			}
+		}
+		(video, audio)
+	}
+
+	pub(super) fn playlists(&self, parent: &str, query: Option<&str>) -> Vec<(Arc<Rendition>, String, String)> {
+		let mut listed = Vec::new();
+		let state = self.state.read();
 		for (id, entry) in &state.entries {
 			let current = entry.current.read();
 			let Current::Online(identity) = &*current else { continue };
@@ -199,23 +228,12 @@ impl Producer {
 				{
 					continue;
 				}
-				rendition.add_sources(sources);
 				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
-				match rendition.kind {
-					Kind::Video => video.push(master::VideoVariant {
-						uri,
-						bandwidth: rendition.bandwidth(),
-						width: rendition.width,
-						height: rendition.height,
-						codec: rendition.codec.clone(),
-					}),
-					Kind::Audio => audio.push(rendition.audio_variant(uri, Some(id))),
-				}
+				listed.push((rendition, uri, id.to_string()));
 			}
 		}
-		(video, audio)
+		listed
 	}
-
 	#[cfg(feature = "server")]
 	#[kio::wrapper]
 	pub fn poll_rendition(
@@ -289,12 +307,17 @@ impl Context {
 		}
 		let id = identity.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
-		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone());
+		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone(), self.named);
+		let format = super::catalog_format(self.catalog_format, &broadcast);
 		let owner = self.spawner.lead(super::WatchCatalog::new(
 			source,
 			broadcast,
 			renditions.clone(),
-			super::Role::Include(self.root.consume()),
+			super::Role::Include {
+				root: self.root.consume(),
+				grid: self.grid.clone(),
+			},
+			format,
 			None,
 		));
 		Current::Online(Arc::new(Identity {
@@ -380,6 +403,8 @@ mod tests {
 				named: false,
 			},
 			Duration::from_secs(16),
+			super::super::Grid::new(None),
+			None,
 			spawner,
 		);
 		include.clear();
@@ -424,6 +449,8 @@ mod tests {
 				named: false,
 			},
 			Duration::from_secs(16),
+			super::super::Grid::new(None),
+			None,
 			spawner,
 		);
 		include.sync(&source, &catalog);

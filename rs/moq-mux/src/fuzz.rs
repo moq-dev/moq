@@ -1,5 +1,6 @@
 //! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
+//! untrusted publisher reaches (LOC frames included), for the exporters that serve its broadcast,
+//! and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
@@ -12,6 +13,9 @@
 
 use moq_net::frame::Frame;
 use std::task::Poll;
+
+mod export;
+pub use export::mux_export;
 
 use bytes::Bytes;
 
@@ -34,6 +38,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("catalog", catalog),
 	("mp4_repair", mp4_repair),
 	("loc", loc),
+	("mux_export", mux_export),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -282,6 +287,7 @@ fn repair_chapters(selector: u8) -> Vec<crate::container::mp4::Chapter> {
 ///
 /// A repair that rebuilds a finish leaves a file that repairs as already finished, whose boxes
 /// all decode and end with the `moov` it appended.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn mp4_repair(data: &[u8]) -> bool {
 	use crate::container::mp4;
 	use mp4_atom::DecodeMaybe;
@@ -330,6 +336,7 @@ fn crashed_recording() -> Vec<u8> {
 ///
 /// A frame that decodes encodes to one that decodes to the same timestamp, timescale, and
 /// payload.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn loc(data: &[u8]) -> bool {
 	use crate::container::loc;
 
@@ -479,6 +486,8 @@ pub fn seeds() -> Vec<Seed> {
 		data: vec![6, 0x0d, 2, 0xaa, 0xbb, 3, 1, b'x'],
 	});
 
+	seeds.extend(export::seeds());
+
 	seeds
 }
 
@@ -493,6 +502,7 @@ fn imported(passthrough: bool) -> crate::catalog::hang::Catalog<()> {
 }
 
 /// The moov of an MP4 fixture.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn moov(mp4: &[u8]) -> mp4_atom::Moov {
 	use mp4_atom::DecodeMaybe;
 
@@ -516,6 +526,7 @@ fn start_codes(nals: &[&[u8]]) -> Vec<u8> {
 }
 
 /// An H.264 access unit: bbb.mp4's SPS and PPS, then an IDR slice.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn h264_stream() -> Vec<u8> {
 	let mp4_atom::Codec::Avc1(avc1) = codec(include_bytes!("container/fmp4/test_data/bbb.mp4")) else {
 		panic!("bbb.mp4 opens with its H.264 track");
@@ -534,6 +545,7 @@ fn h265_stream() -> Vec<u8> {
 }
 
 /// An AV1 temporal unit: a temporal delimiter, av1.mp4's sequence header, and a key frame.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn av1_stream() -> Vec<u8> {
 	let mp4_atom::Codec::Av01(av01) = codec(include_bytes!("container/fmp4/test_data/av1.mp4")) else {
 		panic!("av1.mp4 carries AV1");

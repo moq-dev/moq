@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "derive_more",
@@ -735,6 +735,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "isolang"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe50d48c77760c55188549098b9a7f6e37ae980c586a24693d6b01c3b2010c3c"
+dependencies = [
+ "phf",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -863,12 +872,13 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
  "libc",
  "nix",
+ "parking_lot",
  "rand",
  "smallvec",
  "tokio",
@@ -897,18 +907,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.4.0"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "578d54892f0d0edb849c35a72fd16b55eede915f9342bbb643805046b807d7c5"
+checksum = "0fc19611b132c0c25814b9cdaf9a97360323609132a05c2f8e0eadca5b1ef22c"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.6"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4bf844f19d6a6b2c7590afcdc9e0a603ab9721c5883dde0e4c2809fe827488e"
+checksum = "72100f1356657dddce5b8e99850ccfc7811e73647f2c25593776e830bf2e5919"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -916,9 +926,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdfacf51fec23ce39878d56051aa287616338536dae6ffd4f3f97aff45707c85"
+checksum = "a6174751d712a09b4258479ea98b5d94ca72e3c34891eb6ce3832f2241e00880"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -1028,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "kio",
@@ -1051,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.0"
+version = "0.22.4"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1059,6 +1069,7 @@ dependencies = [
  "crc",
  "ebml-iterable",
  "hang",
+ "isolang",
  "kio",
  "kodecs-h264",
  "kodecs-h265",
@@ -1083,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1104,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.0"
+version = "0.22.4"
 dependencies = [
  "anyhow",
  "ash",
@@ -1581,6 +1592,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phf"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+dependencies = [
+ "phf_shared",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1928,6 +1957,12 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "siphasher"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "slab"

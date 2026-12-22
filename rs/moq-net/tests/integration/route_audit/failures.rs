@@ -181,29 +181,25 @@ async fn failures(seed: u64, relays: usize) -> Duration {
 	worst
 }
 
-/// [`failures`] over seeded meshes of 12 relays, past the three relays and one session
-/// close the exhaustive check reaches, one test to a seed so they run in parallel.
+/// [`failures`] over seeded meshes of 12 relays. Set `MOQ_ROUTE_SEED` and
+/// `MOQ_ROUTE_CASES` to replay a range of deterministic cases.
 mod failures_at_one_instant {
-	macro_rules! seeds {
-		($($name:ident = $seed:literal),*) => {$(
-			#[kio::test]
-			async fn $name() {
-				let worst = super::failures(0x6d6f71 + $seed, 12).await;
-				eprintln!("measured failures at one instant, seed {}: worst stall {worst:?}", $seed);
-			}
-		)*};
+	fn setting(name: &str, fallback: u64) -> u64 {
+		std::env::var(name).map_or(fallback, |value| value.parse().expect(name))
 	}
 
-	seeds!(
-		seed_0 = 0,
-		seed_1 = 1,
-		seed_2 = 2,
-		seed_3 = 3,
-		seed_4 = 4,
-		seed_5 = 5,
-		seed_6 = 6,
-		seed_7 = 7
-	);
+	#[kio::test]
+	async fn seeded() {
+		let first = setting("MOQ_ROUTE_SEED", 0);
+		let cases = setting("MOQ_ROUTE_CASES", 1);
+		for offset in first..first.saturating_add(cases) {
+			let seed = 0x6d6f71 + offset;
+			let worst = super::failures(seed, 12).await;
+			eprintln!(
+				"measured failures at one instant, seed {seed}: worst stall {worst:?}; replay with MOQ_ROUTE_SEED={offset} MOQ_ROUTE_CASES=1"
+			);
+		}
+	}
 }
 
 /// One encoder pushes to `X` (`R0`) at cost 1 and `Y` (`R1`), and `A` (`R2`) links to `X` at

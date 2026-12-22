@@ -149,6 +149,7 @@ import (
 )
 
 route, _ := client.Route("room", moq.RouteOptions{Hidden: true})
+defer route.Cancel() // Keeps the route reachable: once collected, it is retracted.
 broadcast := route.Broadcast()
 // Every JSON write is stamped, so the track is timed. JSON is small and repetitive, so
 // compress it on the wire.

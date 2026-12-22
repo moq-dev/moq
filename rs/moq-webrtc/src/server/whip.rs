@@ -54,6 +54,15 @@ async fn handle(
 	headers: HeaderMap,
 	body: Bytes,
 ) -> HttpResponse {
+	// Keep post-stop traffic out of the drain. Recheck after registering so a
+	// racing drain either waits for us or sees a request that cannot publish.
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
+	let active = state.server.inner.ingests.consume();
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
 	match accept_offer(&state, &path, &headers, body).await {
 		Ok(response) => {
 			let Response {
@@ -67,7 +76,8 @@ async fn handle(
 			if let Some(loc) = crate::server::session_location(&uri, &resource_id) {
 				response_headers.insert(header::LOCATION, loc);
 			}
-			tokio::spawn(async move {
+			crate::task::detach(async move {
+				let _active = active;
 				let _ = session.run().await;
 			});
 			(StatusCode::CREATED, response_headers, answer).into_response()
@@ -168,7 +178,8 @@ impl<'a> Request<'a> {
 /// publisher only as far as that TIAS allows.
 ///
 /// A peer that ends the session with a `DELETE` or DTLS close_notify leaves its finished broadcast up for the
-/// ingest's [linger](moq_mux::Ingest::linger).
+/// ingest's [linger](moq_mux::Ingest::linger). [Stop](moq_mux::Ingest::stop) finishes the
+/// tracks immediately and interrupts any linger.
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
 		publisher,
@@ -177,11 +188,18 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		ingest,
 		rate,
 	} = request;
-	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::Every)?;
+	let sdp::Offer {
+		sdp: offer,
+		refused,
+		password,
+	} = sdp::parse_offer(offer, sdp::Lines::Every)?;
 
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
 	// any mux work. It announces only once negotiation succeeds (below).
 	// The session's sink holds the route, so it stays announced until the session ends.
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (ingest.live_edges).map(|limit| publisher.clone().with_live_edges(Some(limit)));
+	let publisher = limited.as_ref().unwrap_or(publisher);
 	let route = publisher.route(&broadcast, moq_net::origin::RouteOptions::hidden())?;
 	let sink = Box::new(IngestSink::routed(route.clone(), ingest.catalog())?);
 
@@ -189,7 +207,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
 		.enable_raw_packets(raw_packets)
@@ -214,6 +232,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let socket =
 		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
 	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
+	session.set_peer_password(password);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();
@@ -233,13 +252,17 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		resource_id: resource_id.clone(),
 		answer,
 		session: crate::server::AcceptedSession {
-			server: server.clone(),
-			resource_id,
-			session: Some(session),
-			registration: Some(registration),
-			cancel: Some(cancel),
-			linger: ingest.linger,
-			role: "whip server",
+			session,
+			registration,
+			cancel,
+			kind: super::Kind::Whip {
+				stop: ingest.stop,
+				linger: ingest.linger,
+			},
+			_resource: super::Resource {
+				server: server.clone(),
+				resource_id,
+			},
 		},
 	})
 }

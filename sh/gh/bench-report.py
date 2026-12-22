@@ -67,7 +67,7 @@ def write(path, entries):
 def swole_reports(directory):
     """Each label's swole `--report`, by the label its file is named for.
 
-    swole's `bench` reports are schema version 2 or 3; `quick` and `sim` stay at 1.
+    swole's `bench` reports are schema version 2, 3, or 4; `quick` and `sim` stay at 1.
     """
     paths = sorted((directory / "swole").glob("*.json"))
     if not paths:
@@ -75,8 +75,8 @@ def swole_reports(directory):
     reports = {}
     for path in paths:
         data = json.loads(path.read_text())
-        if data.get("schema_version") not in (2, 3) or data.get("mode") != "bench":
-            raise ValueError(f"not a swole bench report of schema version 2 or 3: {path}")
+        if data.get("schema_version") not in (2, 3, 4) or data.get("mode") != "bench":
+            raise ValueError(f"not a swole bench report of schema version 2, 3, or 4: {path}")
         reports[path.stem] = data
     return reports
 
@@ -123,15 +123,20 @@ def verdict(change):
     return "unchanged"
 
 
+# The verdict of a label timed alone, by why nightly.sh says its pair failed: `swole` when the base
+# builds with its own swole but not with this commit's.
+UNPAIRED = {"failed": "unpaired", "swole": "mismatched"}
+
+
 def unpaired(directory):
-    """The base of each label whose pair failed and whose head nightly.sh then timed alone."""
+    """The base and verdict of each label whose pair failed and whose head nightly.sh then timed alone."""
     path = directory / "unpaired"
     if not path.exists():
         return {}
     labels = {}
     for line in path.read_text().splitlines():
-        base, label = line.split()
-        labels[label] = base
+        base, label, reason = line.split()
+        labels[label] = base, UNPAIRED[reason]
     return labels
 
 
@@ -141,7 +146,11 @@ def paired(directory, commit):
     alone = unpaired(directory)
     if missing := alone.keys() - reports.keys():
         raise ValueError(f"no swole report for unpaired labels: {sorted(missing)}")
-    bases = {data.get("base") for label, data in reports.items() if label not in alone} | set(alone.values())
+    # A base paired with this commit's swole was timed as another commit, which stands for it.
+    path = directory / "rebuilt"
+    rebuilt = dict([path.read_text().split()]) if path.exists() else {}
+    bases = {rebuilt.get(data.get("base"), data.get("base")) for label, data in reports.items() if label not in alone}
+    bases |= {base for base, _ in alone.values()}
     if bases == {None}:
         return None
     if len(bases) != 1:
@@ -161,7 +170,7 @@ def paired(directory, commit):
                         "name": f"rust/{label}/{name}",
                         "base_ns": None,
                         "current_ns": nanoseconds(head, label),
-                        "verdict": "unpaired",
+                        "verdict": alone[label][1],
                     }
                 )
             continue
@@ -174,7 +183,14 @@ def paired(directory, commit):
             }
             if "change" in benchmark:
                 change = {key: value(benchmark["change"][key]) for key in ("value", "lower", "upper")}
-                case.update(change=change, verdict=verdict(change))
+                if benchmark["change"].get("verdict") == "unresolved":
+                    case.update(
+                        change=change,
+                        verdict="unresolved",
+                        reason=benchmark["change"].get("reason"),
+                    )
+                else:
+                    case.update(change=change, verdict=verdict(change))
             elif base is None:
                 case["verdict"] = "new"
             elif head is None:
@@ -190,20 +206,26 @@ def change_pct(ratio):
 
 
 def gate(directory):
-    """Print paired regressions and failed pairs; nonzero on any."""
+    """Print paired regressions, failed pairs and skipped ones; nonzero on any."""
     path = directory / "paired.json"
     if not path.exists():
         raise ValueError(f"no paired comparison in {directory}")
     comparison = json.loads(path.read_text())
     regressions = [case for case in comparison["cases"] if case["verdict"] == "regression"]
     alone = [case for case in comparison["cases"] if case["verdict"] == "unpaired"]
+    mismatched = [case for case in comparison["cases"] if case["verdict"] == "mismatched"]
     lines = [
         f"Paired comparison of {comparison['commit'][:9]} against {comparison['base'][:9]}: "
         f"{len(regressions)} regressions beyond {comparison['threshold_pct']}%"
-        + (f", {len(alone)} benchmarks whose pair failed and whose head timed alone" if alone else ""),
+        + (f", {len(alone)} benchmarks whose pair failed and whose head timed alone" if alone else "")
+        + (f", {len(mismatched)} benchmarks whose pair was skipped for a swole version mismatch" if mismatched else ""),
         "",
     ]
     lines += [f"- `{case['name']}`: its pair failed" for case in alone]
+    lines += [
+        f"- `{case['name']}`: its pair was skipped, since the base cannot build with this commit's swole"
+        for case in mismatched
+    ]
     for case in regressions:
         change = case["change"]
         lines.append(
@@ -215,7 +237,7 @@ def gate(directory):
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as stream:
             stream.write(text)
-    return 1 if regressions or alone else 0
+    return 1 if regressions or alone or mismatched else 0
 
 
 def measurement_unit(column):
@@ -534,39 +556,6 @@ def record(path, report, commit, timestamp, date=None):
     save(path, stored)
 
 
-# Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
-# delete with migrate once gh-pages is gone.
-MOVED = {
-    f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
-    for label in ("qmux", "msf", "gst", "auth")
-}
-DATA_PREFIX = "window.BENCHMARK_DATA = "
-
-
-def renamed(name):
-    for old, new in MOVED.items():
-        if name.startswith(old):
-            return new + name[len(old) :]
-    return name
-
-
-def migrate(sources, path):
-    """Convert github-action-benchmark's data.js files into the compact history. Temporary: delete with gh-pages."""
-    runs = []
-    for source in sources:
-        text = source.read_text()
-        if not text.startswith(DATA_PREFIX):
-            raise ValueError(f"unrecognized benchmark history: {source}")
-        for stored_runs in json.loads(text[len(DATA_PREFIX) :])["entries"].values():
-            runs += stored_runs
-    stored = {"commits": {}, "series": {}}
-    # Oldest run first, so a re-run's later points replace its earlier ones.
-    for run in sorted(runs, key=lambda run: order({"timestamp": run["commit"]["timestamp"], "date": run["date"]})):
-        entries = [{**bench, "name": renamed(bench["name"])} for bench in run["benches"]]
-        store(stored, run["commit"]["id"], run["commit"]["timestamp"], run["date"], entries)
-    save(path, stored)
-
-
 def history(path):
     """Read the stored history into each series' points, oldest first."""
     stored = load(path)
@@ -659,6 +648,9 @@ def paired_table(cases):
             )
         else:
             median, interval = case["verdict"], ""
+        if case["verdict"] == "unresolved":
+            median = f"unresolved ({case.get('reason') or 'unknown reason'})"
+            interval = f"{change_pct(case['change']['lower'])} to {change_pct(case['change']['upper'])}"
         body.append(
             f'<tr class="paired"><td>{html.escape(case["name"])}<td>{sides[0]}<td>{sides[1]}'
             f'<td class="{status}">{median}<td>{interval}'
@@ -674,9 +666,11 @@ def paired_table(cases):
 PAIRED_SECTIONS = [
     ({"regression"}, "Regressions", True),
     ({"unpaired"}, "Pair failed, timed alone", True),
+    ({"mismatched"}, "Pair skipped for a swole version mismatch, timed alone", True),
     ({"faster"}, "Faster", True),
     ({"new", "removed"}, "Measured on one side only", False),
     ({"unchanged"}, "Unchanged", False),
+    ({"unresolved"}, "Unresolved", True),
 ]
 
 
@@ -701,7 +695,8 @@ def paired_section(path):
 <p>Each source built the previous benchmark's commit beside this one and timed both on one runner with swole,
 in alternating pairs of samples. A change is the median of the pairs' ratios with its 95% interval, and fails
 the weekly run when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
-times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>"""
+times alone, as unpaired, or as mismatched when the previous commit cannot build with this one's swole, and fails the
+weekly run too. {"; ".join(notes)}</p>"""
     ]
     for verdicts, label, flagged in PAIRED_SECTIONS:
         rows = [case for case in cases if case["verdict"] in verdicts]
@@ -857,9 +852,6 @@ def main():
     sub.add_argument("--paired", type=Path, help="the night's prepared paired comparisons")
     sub = commands.add_parser("root", help="write the site's landing page")
     sub.add_argument("site", type=Path)
-    sub = commands.add_parser("migrate", help="convert github-action-benchmark data.js files into the history")
-    sub.add_argument("history", type=Path)
-    sub.add_argument("sources", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "rust":
         write(args.output, rust(args.directory))
@@ -893,10 +885,8 @@ def main():
         record(args.history, args.report, args.commit, args.timestamp)
     elif args.command == "index":
         index(args.history, args.output, args.commit, args.paired)
-    elif args.command == "root":
-        root(args.site)
     else:
-        migrate(args.sources, args.history)
+        root(args.site)
 
 
 if __name__ == "__main__":

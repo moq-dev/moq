@@ -11,12 +11,11 @@ def fixture(root, version):
     for name in [
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.so",
-        "go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+        "go-lib-x86_64-pc-windows-gnu/libmoq_ffi.a",
         "default-lib-aarch64-linux-android/libmoq_ffi.so",
         f"libmoq-aarch64-unknown-linux-gnu/moq-{version}-aarch64-unknown-linux-gnu.tar.gz",
         f"moq-c-generated-x86_64-pc-windows-msvc/moq-c-{version}-x86_64-pc-windows-msvc.zip",
         f"moq-cli-x86_64-unknown-linux-gnu/moq-cli-v{version}-x86_64-unknown-linux-gnu.tar.gz",
-        f"moq-cli-x86_64-unknown-linux-gnu/moq-cli-v{version}-x86_64-unknown-linux-gnu",
         f"moq-cli-x86_64-unknown-linux-gnu/moq_{version}_amd64.deb",
         f"moq-relay-x86_64-pc-windows-msvc/moq-relay-v{version}-x86_64-pc-windows-msvc.zip",
         f"moq-relay-x86_64-unknown-linux-gnu/moq-relay-{version}-1.x86_64.rpm",
@@ -42,7 +41,7 @@ class Release(unittest.TestCase):
                 sorted(sizes(a)),
                 [
                     "release/default-lib-aarch64-linux-android/libmoq_ffi.so.deflated",
-                    "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+                    "release/go-lib-x86_64-pc-windows-gnu/libmoq_ffi.a",
                     "release/go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
                     "release/kotlin-package/moq-ffi-android.aar",
                     "release/kotlin-package/moq-ffi-jvm.jar",

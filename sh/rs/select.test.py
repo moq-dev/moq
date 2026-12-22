@@ -16,7 +16,8 @@ import parallel_tests
 
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE_FEATURES = (
-    "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-cli/play moq-cli/openh264"
+    "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback "
+    "moq-audio/filter moq-cli/play moq-cli/openh264"
 )
 
 
@@ -247,10 +248,10 @@ class SelectTest(unittest.TestCase):
                 self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
         self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
-    def test_gate_proves_send_depth_for_net(self):
-        # moq-net and its dependencies can deepen the session driver's Send proof.
+    def test_gate_proves_send_depth_for_spawned_tasks(self):
+        # Changes to spawned tasks or their dependencies can deepen their Send proofs.
         # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertNotIn("rs send-depth", self.selected(path, strict=False))
                 calls = self.selected(path, strict=True)
@@ -259,7 +260,7 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
         self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-archive/src/lib.rs", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
         # The relay spawns cluster dials and accepted sessions, its deepest futures.
@@ -314,8 +315,10 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
 
     def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so the
-        # strict gate compiles moq-net without them, for moq-net and its dependencies.
+        # Every other build unifies `async` and `test-support` back in, so
+        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
+        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
+        # dependencies.
         recipes = ("rs no-async", "rs net-fuzz")
         for path, action in (
             ("rs/moq-net/src/lib.rs", "check"),
@@ -326,8 +329,9 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path, action=action):
                 non_strict = self.selected(path, action=action, strict=False)
                 calls = self.selected(path, action=action, strict=True)
+                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
+                self.assertNotIn("rs net-fuzz", non_strict)
                 for recipe in recipes:
-                    self.assertNotIn(recipe, non_strict)
                     self.assertEqual(calls.count(recipe), 1, calls)
         # A crate with no moq-net dependents needs no extra compile, and the
         # test and fix lanes build the default features only.
@@ -371,10 +375,6 @@ class SelectTest(unittest.TestCase):
         self.assertIn(" --exclude moq-gst ", call)
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
         self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
-        # The plugin host's tests load an example library, built only when they run.
-        calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
-        self.assertEqual(calls[0], "rs test-plugins", calls)
-        self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
 
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"
@@ -694,6 +694,11 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_shared_resume_regressions_select_net(self):
+        path = "vectors/resume-model/regressions.json"
+        self.assertRegex(path, dispatch_scope())
+        self.assertIn("moq-net", self.selected_crates(path))
+
     def test_shared_json_regressions_select_the_codec(self):
         for codec in ("snapshot", "window"):
             path = f"vectors/json/{codec}-regressions.json"
@@ -905,6 +910,7 @@ class MetadataTest(unittest.TestCase):
             'count_file="$TEST_METADATA.count"\nlock_dir="$TEST_METADATA.lock"\n'
             # Pipeline stages (e.g. reads.sh | jq) invoke this wrapper concurrently;
             # serialize counter updates with an atomic mkdir lock before exec.
+            f'if [[ "$*" == "--binary -n null" ]]; then exec "{shutil.which("jq")}" "$@"; fi\n'
             'while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.005; done\n'
             "count=0\n"
             'if [[ -f "$count_file" ]]; then read -r count <"$count_file"; fi\n'
@@ -1073,8 +1079,8 @@ class FeatureTest(unittest.TestCase):
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
         exhaustive = self.trace("media-features", "--all")
-        self.assertEqual(sum(call.startswith("check ") for call in boundary), 4)
-        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 10)
+        self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
+        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
         self.assertTrue(any(" --all-targets " in call for call in exhaustive))
         self.assertEqual(
@@ -1098,6 +1104,10 @@ elif [[ $1 == tree ]]; then
   exit 0
  fi
  echo 'root v1'
+ # The default features a contract pins, by package.
+ if [[ "$*" == *'-p moq-watch'* && "$*" != *'--no-default-features'* ]]; then
+  echo 'kodecs-nvenc v1'
+ fi
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;

@@ -5,7 +5,7 @@ use super::{Index, Listing, confirmation};
 use crate::consumer::track::Hole;
 use crate::layout::{Entry, Frame, Name, Object};
 use crate::{Info, layout};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use object_store::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,7 +261,7 @@ fn check_hole(index: &mut Index, left: u64, right: u64, recorded: bool) -> Resul
 
 #[test]
 fn retention_and_read_faults() {
-	kla::checker(Reader::new(Mutation::None))
+	klaw::checker(Reader::new(Mutation::None))
 		.exact()
 		.live(&[Property::settles("FillsRecover", Reader::caught_up)])
 		.unwrap();
@@ -292,7 +292,7 @@ fn catches_unconfirmed_pruning_and_invented_skips() {
 		(Mutation::DropOnGetError, "PrunedConfirmedByList"),
 		(Mutation::InventSkip, "NoInventedContent"),
 	] {
-		let Err(kla::Error::Violation(v)) = kla::checker(Reader::new(mutation)).check() else {
+		let Err(klaw::Error::Violation(v)) = klaw::checker(Reader::new(mutation)).check() else {
 			panic!("missed {mutation:?}")
 		};
 		assert_eq!(v.rule, rule);

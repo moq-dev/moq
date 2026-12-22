@@ -67,8 +67,9 @@ pub trait MediaSink: Send {
 /// What the session does with the negotiated media stream.
 #[non_exhaustive]
 pub enum MediaRole {
-	/// RTP-in: dispatch peer frames into a [`MediaSink`].
-	Ingest(Box<dyn MediaSink>),
+	/// RTP-in: dispatch peer frames into a [`MediaSink`], through the [`Ingest`] that decides
+	/// which reach it and where on the session timeline.
+	Ingest(Box<dyn MediaSink>, Ingest),
 	/// RTP-out: pull frames from a [`crate::egress::EgressSource`] and forward to the peer.
 	Egress(Box<EgressSource>),
 }
@@ -104,17 +105,12 @@ pub struct Session {
 	writes_rx: Option<Writes>,
 	/// Where an egress source's catalog stands.
 	catalog: Catalog,
-	/// Rebases each ingested track's raw RTP timestamps onto one session
-	/// timeline so audio and video stay in sync. Unused by egress sessions.
-	ingest_clock: IngestClock,
 	/// Maps the shared MoQ presentation timeline to str0m's sender-report
 	/// wallclock. Unused by ingest sessions.
 	egress_clock: EgressClock,
 	/// The ingest's cap, metered and steered through REMB. `None` until
 	/// [`Session::with_rate`], so always for egress sessions.
 	rate: Option<IngestRate>,
-	/// Which ingested frames may reach the sink. Unused by egress sessions.
-	ingest_order: IngestOrder,
 }
 
 impl Session {
@@ -123,14 +119,12 @@ impl Session {
 	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>, raw_packets: bool) -> Result<Self> {
 		Ok(Self {
 			agent: crate::ice::Agent::with_raw_packets(rtc, socket, raw_packets)?,
-			role: MediaRole::Ingest(sink),
+			role: MediaRole::Ingest(sink, Ingest::default()),
 			opened_media: HashSet::new(),
 			writes_rx: None,
 			catalog: Catalog::Settled,
-			ingest_clock: IngestClock::default(),
 			egress_clock: EgressClock::default(),
 			rate: None,
-			ingest_order: IngestOrder::default(),
 		})
 	}
 
@@ -145,16 +139,25 @@ impl Session {
 			opened_media: HashSet::new(),
 			writes_rx: Some(writes_rx),
 			catalog: Catalog::Following(catalog_end),
-			ingest_clock: IngestClock::default(),
 			egress_clock: EgressClock::default(),
 			rate: None,
-			ingest_order: IngestOrder::default(),
 		})
+	}
+
+	/// Watch for ICE connecting; closes once the session releases its transport.
+	pub(crate) fn connected(&self) -> kio::Consumer<bool> {
+		self.agent.connected()
 	}
 
 	/// Pace a viewer, including str0m's autonomous repairs.
 	pub(crate) fn pace(&mut self, limit: moq_net::bandwidth::Limit) {
 		self.agent.egress = Some(Box::new(rate::Egress::new(limit, Instant::now())));
+	}
+
+	/// Accept the peer's answers to ICE checks that leave out XOR-MAPPED-ADDRESS, once
+	/// signed with `password`, its ICE password from its offer.
+	pub(crate) fn set_peer_password(&mut self, password: Option<String>) {
+		self.agent.set_peer_password(password);
 	}
 
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
@@ -178,12 +181,25 @@ impl Session {
 		self.handle_media(mid)
 	}
 
-	/// Finish an ingest and return its owner so a server can keep serving the tracks.
+	/// Release the transport and return the finished tracks for late readers.
 	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
 		match self.role {
-			MediaRole::Ingest(mut sink) => Ok(Some((sink.finish()?, sink))),
+			MediaRole::Ingest(mut sink, _) => Ok(Some((sink.finish()?, sink))),
 			MediaRole::Egress(_) => Ok(None),
 		}
+	}
+
+	/// A stop also cuts short an ongoing linger.
+	pub async fn finish_ingest(self, stop: &moq_mux::Stop, linger: Duration) -> Result<()> {
+		if let Some((broadcast, sink)) = self.finish()? {
+			let tail = moq_mux::Linger::new([broadcast], sink, linger);
+			tokio::select! {
+				biased;
+				_ = stop.stopped() => {},
+				_ = tail.wait() => {},
+			}
+		}
+		Ok(())
 	}
 
 	/// Only a peer close_notify or a drained local close ends cleanly.
@@ -207,11 +223,11 @@ impl Session {
 				// writes, which could otherwise stay ready and starve it; it completes once.
 				ended = async {
 					match &mut self.catalog {
-						Catalog::Following(end) => end.await,
+						Catalog::Following(end) => end.join().await,
 						_ => std::future::pending().await,
 					}
 				} => {
-					if let Ok(Err(err)) = ended {
+					if let Some(Err(err)) = ended {
 						return Err(err);
 					}
 					self.catalog = Catalog::Ended;
@@ -349,48 +365,24 @@ impl Session {
 				}
 			}
 			Event::MediaData(data) => {
-				// `ingest_clock` and `role` are disjoint fields, so the borrow checker lets
-				// us rebase the (random, per-track) RTP base and feed the sink in one
-				// block; egress sessions never get here so the clock stays untouched.
-				if let MediaRole::Ingest(sink) = &mut self.role {
-					let arrival = Instant::from_std(data.network_time);
-					// Ordered on the line's own RTP time: the session timeline keeps each line
-					// strictly increasing, which would hide a late frame.
-					let media_us = media_time_to_micros(&data.time);
-					match self
-						.ingest_order
-						.admit(data.mid, data.is_keyframe(), media_us, Instant::now())
-					{
-						Admit::Forward => {}
-						Admit::Drop => return Ok(()),
-						Admit::Request => {
-							request_keyframe(&mut self.agent, data.mid, data.rid)?;
-							return Ok(());
-						}
+				// Egress sessions never get here.
+				if let MediaRole::Ingest(sink, ingest) = &mut self.role {
+					let (mid, rid) = (data.mid, data.rid);
+					let frame = Ingested {
+						mid,
+						keyframe: data.is_keyframe(),
+						media_us: media_time_to_micros(&data.time),
+						arrival: Instant::from_std(data.network_time),
+						payload: bytes::Bytes::from_owner(data.data),
+					};
+					if ingest.frame(sink.as_mut(), frame, Instant::now())? {
+						request_keyframe(&mut self.agent, mid, rid)?;
 					}
-					let opens_group = data.is_keyframe() || self.ingest_order.is_audio(data.mid);
-					let mapped = self.ingest_clock.normalize(data.mid, arrival, media_us, opens_group);
-					// A video step waits for a keyframe, which a publisher that sends one only
-					// when asked never volunteers.
-					if mapped.deferred && self.ingest_order.keyframe_due(data.mid, Instant::now()) {
-						request_keyframe(&mut self.agent, data.mid, data.rid)?;
-					}
-					if mapped.stepped {
-						sink.on_discontinuity(data.mid)?;
-					}
-					let timestamp_us = mapped.timestamp_us;
-					sink.on_frame(
-						data.mid,
-						codec::Frame {
-							timestamp_us,
-							payload: bytes::Bytes::from_owner(data.data),
-						},
-					)?;
 				}
 			}
 			Event::SenderFeedback(feedback) => {
-				if matches!(&self.role, MediaRole::Ingest(_)) {
-					self.ingest_clock.observe(feedback.mid, feedback.sender_info);
+				if let MediaRole::Ingest(_, ingest) = &mut self.role {
+					ingest.observe(feedback.mid, feedback.sender_info);
 				}
 			}
 			Event::EgressBitrateEstimate(str0m::bwe::BweKind::Remb { estimate, mid }) => {
@@ -421,7 +413,7 @@ impl Session {
 		};
 		let kind = media.kind();
 		let flow = match &self.role {
-			MediaRole::Ingest(_) => MediaFlow::Ingest,
+			MediaRole::Ingest(..) => MediaFlow::Ingest,
 			MediaRole::Egress(_) => MediaFlow::Egress,
 		};
 		if !flow.accepts(media.direction()) {
@@ -448,17 +440,22 @@ impl Session {
 		self.opened_media.insert(mid);
 
 		match &mut self.role {
-			MediaRole::Ingest(sink) => {
+			MediaRole::Ingest(sink, ingest) => {
 				let codec = spec.codec;
 				let audio_params = if codec.is_audio() {
 					Some((spec.clock_rate.get(), spec.channels.unwrap_or(1) as u32))
 				} else {
 					None
 				};
-				sink.on_track(mid, kind, codec, audio_params)?;
-				let video = kind == str0m::media::MediaKind::Video;
 				let pli = negotiated.iter().any(|params| params.fb_pli());
-				self.ingest_order.open(mid, video, pli, Instant::now());
+				let line = Line {
+					mid,
+					kind,
+					codec,
+					audio_params,
+					pli,
+				};
+				ingest.open(sink.as_mut(), line, Instant::now())?;
 				// REMB only where the publisher negotiated it; str0m offers it on video alone.
 				if let Some(rate) = &mut self.rate
 					&& negotiated.iter().any(|params| params.fb_remb())
@@ -520,7 +517,7 @@ impl Session {
 /// Where an egress source's catalog stands.
 enum Catalog {
 	/// Followed until it stops, for why.
-	Following(tokio::task::JoinHandle<Result<()>>),
+	Following(crate::task::Task<Result<()>>),
 	/// Ended cleanly, with the source still opening lines until the peer connects.
 	Ended,
 	/// Opening no more lines: an ingest, or an egress whose catalog ended.
@@ -560,6 +557,87 @@ fn request_keyframe(
 			.map_err(Error::rtc)?;
 	}
 	Ok(())
+}
+
+/// A negotiated line an ingest session opens: what [`MediaSink::on_track`] is told, and whether the
+/// publisher answers a keyframe request.
+pub(crate) struct Line {
+	pub mid: str0m::media::Mid,
+	pub kind: str0m::media::MediaKind,
+	pub codec: str0m::format::Codec,
+	pub audio_params: Option<(u32, u32)>,
+	/// Whether the line negotiated PLI.
+	pub pli: bool,
+}
+
+/// One frame str0m depacketized on an ingest line.
+pub(crate) struct Ingested {
+	pub mid: str0m::media::Mid,
+	pub keyframe: bool,
+	/// The line's own RTP time, in microseconds from its random base.
+	pub media_us: u64,
+	/// When its first packet arrived.
+	pub arrival: Instant,
+	pub payload: bytes::Bytes,
+}
+
+/// The ingest half of a session: which of str0m's frames reach the [`MediaSink`], and where on the
+/// session timeline.
+#[derive(Default)]
+pub(crate) struct Ingest {
+	order: IngestOrder,
+	clock: IngestClock,
+}
+
+impl Ingest {
+	/// Open a negotiated line on `sink`.
+	pub(crate) fn open(&mut self, sink: &mut dyn MediaSink, line: Line, now: Instant) -> Result<()> {
+		let Line {
+			mid,
+			kind,
+			codec,
+			audio_params,
+			pli,
+		} = line;
+		sink.on_track(mid, kind, codec, audio_params)?;
+		self.order.open(mid, kind == str0m::media::MediaKind::Video, pli, now);
+		Ok(())
+	}
+
+	/// Record a line's sender report.
+	pub(crate) fn observe(&mut self, mid: str0m::media::Mid, sender: str0m::rtp::rtcp::SenderInfo) {
+		self.clock.observe(mid, sender);
+	}
+
+	/// Hand `frame` to `sink` if its line admits it, on the session timeline, returning whether to
+	/// ask the line's publisher for a keyframe.
+	pub(crate) fn frame(&mut self, sink: &mut dyn MediaSink, frame: Ingested, now: Instant) -> Result<bool> {
+		let Ingested {
+			mid,
+			keyframe,
+			media_us,
+			arrival,
+			payload,
+		} = frame;
+		// Ordered on the line's own RTP time: the session timeline keeps each line strictly
+		// increasing, which would hide a late frame.
+		match self.order.admit(mid, keyframe, media_us, now) {
+			Admit::Forward => {}
+			Admit::Drop => return Ok(false),
+			Admit::Request => return Ok(true),
+		}
+		let opens_group = keyframe || self.order.is_audio(mid);
+		let mapped = self.clock.normalize(mid, arrival, media_us, opens_group);
+		// A video step waits for a keyframe, which a publisher that sends one only when asked
+		// never volunteers.
+		let request = mapped.deferred && self.order.keyframe_due(mid, now);
+		if mapped.stepped {
+			sink.on_discontinuity(mid)?;
+		}
+		let timestamp_us = mapped.timestamp_us;
+		sink.on_frame(mid, codec::Frame { timestamp_us, payload })?;
+		Ok(request)
+	}
 }
 
 /// Which ingested frames may reach the sink, line by line.
@@ -691,8 +769,14 @@ impl IngestClock {
 	/// Record the newest RTP-to-NTP correlation for a track.
 	///
 	/// A report outside the wall range is ignored, keeping the track on arrival
-	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero.
+	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero. So is
+	/// one ahead of the track's first packet, as FFmpeg sends: str0m learns the clock
+	/// rate from that packet, and until then counts the RTP ticks as seconds.
 	fn observe(&mut self, mid: str0m::media::Mid, sender: str0m::rtp::rtcp::SenderInfo) {
+		if sender.rtp_time.frequency() == str0m::media::Frequency::SECONDS {
+			tracing::debug!(?mid, "ignoring a sender report ahead of its media");
+			return;
+		}
 		let Ok(anchor) = SenderAnchor::new(sender) else {
 			tracing::debug!(?mid, "ignoring a sender report outside the wall range");
 			return;
@@ -956,7 +1040,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
-pub async fn bind_udp(policy: moq_net::DialPolicy) -> Result<crate::ice::Socket> {
+pub async fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
 	let udp = UdpSocket::bind(("0.0.0.0", 0)).await?;
 	#[cfg(windows)]
 	ignore_icmp_unreachable(&udp)?;
@@ -1037,7 +1121,7 @@ pub(crate) fn advertised_candidates(advertise: &[SocketAddr], local: SocketAddr)
 
 #[cfg(test)]
 mod tests {
-	use std::time::{Duration, SystemTime, UNIX_EPOCH};
+	use std::time::{Duration, UNIX_EPOCH};
 
 	use str0m::media::Mid;
 	use str0m::rtp::Ssrc;
@@ -1341,6 +1425,32 @@ mod tests {
 		}
 	}
 
+	/// FFmpeg reports before its first packet, when str0m still counts the RTP ticks as seconds.
+	/// Reading those would put the tracks years apart.
+	#[test]
+	fn a_report_ahead_of_its_media_is_ignored() {
+		let mut clock = IngestClock::default();
+		let (audio, video) = (Mid::from("0"), Mid::from("1"));
+		let t0 = Instant::now();
+		let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+		// (track, RTP clock rate, first RTP timestamp).
+		let tracks = [(audio, 48_000, 1_152_523_129), (video, 90_000, 4_000_000_000)];
+		for (mid, _, ticks) in tracks {
+			let mut early = sender_info(1, start, 0);
+			early.rtp_time = str0m::media::MediaTime::from_secs(ticks);
+			clock.observe(mid, early);
+		}
+		for second in 0..3 {
+			for (mid, rate, ticks) in tracks {
+				let media_us = ticks * 1_000_000 / rate + second * 1_000_000;
+				let arrival = t0.saturating_add(Duration::from_secs(second));
+				assert_eq!(normalize(&mut clock, mid, arrival, media_us), second * 1_000_000);
+				let report = sender_info(1, start + Duration::from_secs(second), media_us);
+				clock.observe(mid, report);
+			}
+		}
+	}
+
 	/// A video line with its timeline stepping forward keeps it through the deltas of its group and
 	/// takes it, saying so, at the keyframe that opens the next.
 	#[test]
@@ -1425,7 +1535,8 @@ mod tests {
 		assert_eq!(times(&mut clock, [200, 266, 233]), [100_000, 166_000, 133_000]);
 	}
 
-	fn sender_info(ssrc: u32, ntp_time: SystemTime, rtp_us: u64) -> SenderInfo {
+	#[expect(clippy::disallowed_types, reason = "str0m sender reports carry SystemTime")]
+	fn sender_info(ssrc: u32, ntp_time: std::time::SystemTime, rtp_us: u64) -> SenderInfo {
 		SenderInfo {
 			ssrc: Ssrc::from(ssrc),
 			ntp_time,

@@ -96,13 +96,14 @@
 //! instant.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in the scale arithmetic's
 // proof (`model/time.rs`). Only Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
 	test,
-	allow(
+	expect(
 		clippy::redundant_closure,
 		reason = "`Decode`'s buffer lifetime is a trait parameter, so `T::decode` names one lifetime, and only a closure passes where a test helper takes any"
 	)
@@ -113,12 +114,11 @@
 #[cfg(feature = "async")]
 pub mod auth;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod auth;
 #[cfg(feature = "async")]
 mod client;
 mod coding;
-mod dial;
 #[cfg(feature = "async")]
 mod discovery;
 #[cfg(feature = "async")]
@@ -129,10 +129,9 @@ pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod goaway;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, reason = "async-only")]
 mod goaway;
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
-pub(crate) use kixel_net::identity;
+pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
 mod lite;
@@ -146,7 +145,7 @@ mod route;
 #[cfg(feature = "async")]
 pub mod setup;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod setup;
 #[cfg(feature = "async")]
 mod tail;
@@ -170,7 +169,6 @@ pub mod transport;
 #[cfg(feature = "async")]
 pub use client::*;
 pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
-pub use dial::DialPolicy;
 #[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;

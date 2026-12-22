@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server::Response::connected` returns a cloneable `server::Connected` handle whose `wait` returns `true` once the session's ICE connects, or `false` if it ended first.
+- `Server::feed` serves WHIP and WHEP on a UDP port shared with other stacks, from a QUIC listener's `moq_tokio::quic::demux::WebRtc` (`moq_relay::Relay::webrtc`): replies leave from that port, its address is advertised for a candidate with port 0, and each session pins the remote its ICE selected to WebRTC until it ends or ICE moves. Once the feed ends, every session closes and new ones are refused.
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.3...moq-webrtc-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.2...moq-webrtc-v0.22.3) - 2026-12-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, moq-tokio, hang
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.1...moq-webrtc-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-tokio, kio, moq-mux
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.0...moq-webrtc-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-rtc-v0.3.28...moq-webrtc-v0.22.0) - 2026-12-06
 
 ### Changed

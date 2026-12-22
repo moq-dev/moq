@@ -95,13 +95,12 @@ pub(super) enum Event {
 		track: track::Key,
 		source: u64,
 		closing: bool,
-		result: Result<track::Info, Error>,
-		/// The Retry Interval an upstream refusal asked for, kept with the refusal.
-		retry: Option<Duration>,
+		result: Result<track::Info, track::Refusal>,
 	},
 	/// The spliced copy of a track ended: completed, or died. `delivered` is
-	/// whether it produced anything since it was spliced in; a copy that died
-	/// without delivering refused the track.
+	/// whether it was written past every copy of the track that failed before it; a
+	/// copy that died without delivering refused the track, even one replaying what
+	/// failed.
 	TrackEnded {
 		track: track::Key,
 		source: u64,
@@ -139,6 +138,9 @@ pub(super) enum Event {
 	Lagged { track: track::Key },
 	/// Neither the copy `track` reads nor its standby showed progress for the standby's patience.
 	Quiet { track: track::Key },
+	/// `track`'s standby examined the route it watches for a judge's sweep ([`super::rival`]):
+	/// on to the next, with its patience as it stands.
+	Sweep { track: track::Key },
 }
 
 /// What the driver does in the world.
@@ -175,13 +177,8 @@ pub(super) enum Action {
 	Conclude { track: track::Key },
 	/// The logical track completed.
 	Finish { track: track::Key },
-	/// The logical track failed for good, with the Retry Interval of the upstream refusal it
-	/// carries, if any.
-	Abort {
-		track: track::Key,
-		err: Error,
-		retry: Option<Duration>,
-	},
+	/// The logical track failed for good, with the refusal it carries.
+	Abort { track: track::Key, refusal: track::Refusal },
 	/// Arm (or clear) the deadline the front wants to be woken at.
 	Arm { at: Option<Instant> },
 	/// Nothing needs the front: close its broadcast unless a consumer took hold of it
@@ -202,6 +199,7 @@ pub(super) enum Action {
 	/// never answers gives way to the next.
 	Watch {
 		track: track::Key,
+		route: u64,
 		source: Option<u64>,
 		patience: u32,
 	},
@@ -246,9 +244,8 @@ struct Track {
 	/// for it again while it stands. By route, since standbys detach an alternate's source and
 	/// ask it afresh as they come and go.
 	shunned: BTreeSet<u64>,
-	/// The most recent refusal, reported when every source has refused, with the Retry
-	/// Interval an upstream refusal asked for.
-	refusal: Option<(Error, Option<Duration>)>,
+	/// The most recent refusal, reported when every source has refused.
+	refusal: Option<track::Refusal>,
 	/// Why the serving copy died mid-serve, or what a closing source answered, while a
 	/// re-splice is awaited. A refusal of that re-splice, or the front ending first, reports
 	/// this instead: the source closing is what ended the track.
@@ -280,7 +277,10 @@ struct Track {
 	detour: Option<u64>,
 	/// The routes the track moved off: none serves it again while the route it moved to does.
 	demoted: BTreeSet<u64>,
-	/// How many times its standby moved on because neither route showed progress.
+	/// How many times its standby moved on, which picks the route it watches.
+	turn: u32,
+	/// How many times its standby moved on because neither route showed progress, which doubles
+	/// its patience.
 	explore: u32,
 	/// The alternate route its standby watches, and that route's source once attached, as last
 	/// told to the driver.
@@ -480,7 +480,8 @@ impl Front {
 			| Event::Unwanted { track, .. }
 			| Event::Forgotten { track }
 			| Event::Lagged { track }
-			| Event::Quiet { track } => Some(track.clone()),
+			| Event::Quiet { track }
+			| Event::Sweep { track } => Some(track.clone()),
 			_ => None,
 		};
 		let before = touched.as_ref().and_then(|name| self.parked_at(name));
@@ -515,6 +516,7 @@ impl Front {
 						asked: self.moves,
 						detour: None,
 						demoted: BTreeSet::new(),
+						turn: 0,
 						explore: 0,
 						watching: None,
 						needs: Vec::new(),
@@ -529,8 +531,7 @@ impl Front {
 				source,
 				closing,
 				result,
-				retry,
-			} => self.track_info(track, source, closing, result.map_err(|err| (err, retry)), &mut actions),
+			} => self.track_info(track, source, closing, result, &mut actions),
 			Event::TrackEnded {
 				track,
 				source,
@@ -566,7 +567,18 @@ impl Front {
 				if let Some(track) = self.tracks.get_mut(&name)
 					&& track.watching.take().is_some()
 				{
+					track.turn = track.turn.saturating_add(1);
 					track.explore = track.explore.saturating_add(1);
+					actions.push(Action::Unwatch { track: name });
+				}
+			}
+			// A sweep moves the standby on without doubling its patience: the route it left
+			// proved nothing about how long the next takes.
+			Event::Sweep { track: name } => {
+				if let Some(track) = self.tracks.get_mut(&name)
+					&& track.watching.take().is_some()
+				{
+					track.turn = track.turn.saturating_add(1);
 					actions.push(Action::Unwatch { track: name });
 				}
 			}
@@ -808,11 +820,17 @@ impl Front {
 		name: track::Key,
 		source: u64,
 		closing: bool,
-		result: Result<track::Info, (Error, Option<Duration>)>,
+		result: Result<track::Info, track::Refusal>,
 		actions: &mut Vec<Action>,
 	) {
 		if self.alternate_route(source).is_some() {
-			self.alternate_info(name, source, closing, result.map_err(|(err, _)| err), actions);
+			self.alternate_info(
+				name,
+				source,
+				closing,
+				result.map_err(|refusal| refusal.error().clone()),
+				actions,
+			);
 			return;
 		}
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
@@ -834,7 +852,7 @@ impl Front {
 			let verdict = match result {
 				Ok(info) if self.info.get(&name) == Some(&info) => Ok(()),
 				Ok(_) => Err(Error::Stream(crate::StreamError::NotSupported)),
-				Err((err, _)) => Err(err),
+				Err(refusal) => Err(refusal.error().clone()),
 			};
 			match verdict {
 				Ok(()) => {
@@ -861,7 +879,7 @@ impl Front {
 			// A copy of the same identity claims identical content, so any difference
 			// in its metadata is refused rather than reinterpreted.
 			Ok(info) => match self.info.get(&name) {
-				Some(expected) if *expected != info => Err((Error::Stream(crate::StreamError::NotSupported), None)),
+				Some(expected) if *expected != info => Err(Error::Stream(crate::StreamError::NotSupported).into()),
 				Some(_) => Ok(()),
 				None => {
 					self.info.insert(name.clone(), info);
@@ -1006,12 +1024,11 @@ impl Front {
 				track.ended = Some(Ended::Aborted);
 				actions.push(Action::Abort {
 					track: name,
-					err,
-					retry: None,
+					refusal: err.into(),
 				});
 			}
 			// Died before producing anything: a refusal.
-			Err(err) => self.refuse(name, source, closing, (err, None), actions),
+			Err(err) => self.refuse(name, source, closing, err.into(), actions),
 		}
 	}
 
@@ -1022,7 +1039,7 @@ impl Front {
 		name: track::Key,
 		source: u64,
 		closing: bool,
-		refusal: (Error, Option<Duration>),
+		refusal: track::Refusal,
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
@@ -1038,7 +1055,7 @@ impl Front {
 		// replacement is asked afresh. It is still what ended the track if nothing replaces
 		// the source, unless an earlier loss did.
 		if closing {
-			track.lost.get_or_insert(refusal.0);
+			track.lost.get_or_insert_with(|| refusal.error().clone());
 			return;
 		}
 		// A route that lost the content says nothing of the track: wait for another of its
@@ -1047,7 +1064,7 @@ impl Front {
 		// Unless the claim's identity lost the path: a claim's refusal is final, and nothing
 		// else of the identity answers for it. A track that delivered still waits, as
 		// [`Self::refuse_stranded`] leaves it.
-		if refusal.0.unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
+		if refusal.error().unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
 			if let Some(draining) = track.draining {
 				track.state = TrackState::Spliced { source: draining };
 				track.detour = back;
@@ -1064,7 +1081,7 @@ impl Front {
 		}
 		track.refused.insert(source);
 		track.refusal = Some(match track.lost.take() {
-			Some(lost) => (lost, None),
+			Some(lost) => lost.into(),
 			None => refusal,
 		});
 		// A source being replaced still serves it: keep reading that copy, and the
@@ -1124,16 +1141,9 @@ impl Front {
 			return;
 		}
 		if track.refused.contains(&source) {
-			let (err, retry) = track
-				.refusal
-				.clone()
-				.unwrap_or((Error::Stream(crate::StreamError::NotFound), None));
+			let refusal = track.refusal.clone().unwrap_or(track::Refusal::Absent);
 			track.ended = Some(Ended::Aborted);
-			actions.push(Action::Abort {
-				track: name,
-				err,
-				retry,
-			});
+			actions.push(Action::Abort { track: name, refusal });
 			return;
 		}
 		if self.serving_closing && source == serving {
@@ -1179,7 +1189,7 @@ impl Front {
 			track.refused.insert(source);
 			track
 				.refusal
-				.get_or_insert((Error::Stream(crate::StreamError::Unroutable), None));
+				.get_or_insert_with(|| Error::Stream(crate::StreamError::Unroutable).into());
 			if track.state == TrackState::Idle {
 				idle.push(name.clone());
 			}
@@ -1270,19 +1280,32 @@ impl Front {
 	/// track has a payload subscription, so a relay whose only reader of the track is a
 	/// downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
+		let candidates = self.standby_routes(name, track);
+		let index = usize::try_from(track.turn).unwrap_or(usize::MAX) % candidates.len().max(1);
+		candidates.get(index).copied()
+	}
+
+	/// The routes `track`'s standby takes turns on, in turn; see [`Self::standby_route`].
+	fn standby_routes(&self, name: &track::Key, track: &Track) -> Vec<u64> {
 		if !self.standby || name.meta.is_some() || !track.wanted || track.ended.is_some() || self.serving_closing {
-			return None;
+			return Vec::new();
 		}
-		let serving = self.serving_route()?;
+		let Some(serving) = self.serving_route() else {
+			return Vec::new();
+		};
 		let reading = track.detour.unwrap_or(serving);
 		let (fresh, demoted): (Vec<u64>, Vec<u64>) = std::iter::once(serving)
 			.chain((self.alternates.iter().map(|candidate| candidate.route)).filter(|route| *route != serving))
 			.filter(|route| *route != reading && !track.shunned.contains(route))
 			.filter(|route| self.held_alternates.get(route) != Some(&Alternate::Spent))
 			.partition(|route| !track.demoted.contains(route));
-		let candidates: Vec<u64> = fresh.into_iter().chain(demoted).collect();
-		let index = usize::try_from(track.explore).unwrap_or(usize::MAX) % candidates.len().max(1);
-		candidates.get(index).copied()
+		fresh.into_iter().chain(demoted).collect()
+	}
+
+	/// The routes `name`'s standby takes turns on: what a judge's sweep waits for it to examine
+	/// ([`super::rival::Examined`]).
+	pub(super) fn standby_candidates(&self, name: &track::Key) -> Vec<u64> {
+		(self.tracks.get(name)).map_or_else(Vec::new, |track| self.standby_routes(name, track))
 	}
 
 	/// What `track`'s standby watches: its route, and that route's source once attached, while
@@ -1396,6 +1419,7 @@ impl Front {
 		track.demoted.remove(&route);
 		track.demoted.insert(from);
 		track.detour = Some(route);
+		track.turn = 0;
 		track.explore = 0;
 		track.state = TrackState::Querying { source };
 		actions.push(Action::Query { track: name, source });
@@ -1468,8 +1492,7 @@ impl Front {
 				track.ended = Some(Ended::Aborted);
 				actions.push(Action::Abort {
 					track: name,
-					err,
-					retry: None,
+					refusal: err.into(),
 				});
 			}
 			Err(_) => {
@@ -1594,8 +1617,9 @@ impl Front {
 			if track.watching != want {
 				track.watching = want;
 				actions.push(match want {
-					Some((_, source)) => Action::Watch {
+					Some((route, source)) => Action::Watch {
 						track: name,
+						route,
 						source,
 						patience: track.explore,
 					},
@@ -1808,7 +1832,6 @@ impl StandbyBench {
 			source: 1,
 			closing: false,
 			result: Ok(track::Info::timed()),
-			retry: None,
 		});
 		name
 	}

@@ -593,7 +593,7 @@ Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 
 Fixed in this triage's PR:
 - `Nightly (JS audit)`: `ws` below 8.23.0 (GHSA-37g9-w4hg-h9qr, high), pinned exactly by miniflare (even its newest beta) under wrangler in all eight Bun projects, plus the root's minimatch, glob, and terser advisories. Each project now overrides `ws@8`, the root's minimatch and glob overrides start past their advisories, and terser updated within its range.
-- `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large subscribe configs now run in two legs of their own, `SubscribeDedupThree` alone since its CI time is only estimated.
+- `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large configs ran in two separate legs until [the Rust subscription checks](https://github.com/moq-dev/moq/pull/12197) replaced them.
 - Release FFI's Kotlin publish ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905) called it without `secrets: inherit`), which kept `moq-ffi` 0.4.29 off maven.moq.dev and failed Smoke's Kotlin cells. Decided (maintainer): ✅ republish 0.4.29 now (rejected: Kotlin only; skipping 0.4.29): `release-kt-ffi.yml` dispatched on `release` with `tag=moq-ffi-v0.4.29`, and the 0.4.29 run's Go bindings job, which hung 50 minutes in `cargo install uniffi-bindgen-go` with no log, re-run. The `release` port landed as [moq-dev/moq#10393](https://github.com/moq-dev/moq/pull/10393).
 
 New children (outside m0, by the questline's routing):
@@ -659,7 +659,7 @@ four crates; Drop).
   (`c0dd38ba69`). That change hands crate2nix builds their target features, so `rind` now builds its native backend.
   `libmoq.a`'s `rind` symbols went from 0.64 MB to 3.86 MB, almost all of it `rind::low::x86_64` replacing
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
-  comparison belongs to the [first shipping size comparison](https://github.com/moq-dev/moq/issues/12035).
+  comparison belongs to the [first shipping size comparison](https://github.com/moq-dev/moq/pull/12859).
 
 Triaged 2026-12-04 (agent, scheduled /quest-plan run), from Nightly
 [47365344448](https://github.com/moq-dev/moq/actions/runs/47365344448) (`01c79c6a8a`, read while its release
@@ -841,12 +841,41 @@ Filed (no owner):
   ([moq-dev/moq#12368](https://github.com/moq-dev/moq/issues/12368)).
 
 Owned elsewhere:
-- `Tests (rs sweep)`: the lane widened by [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648) fails by
-  design until [sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) land; `quic_sim::one_relay` was
+- `Tests (rs sweep)`: the lane widened by [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648)
+  passed both schedules in [moq-dev/moq#12780](https://github.com/moq-dev/moq/pull/12780). `quic_sim::one_relay` was
   added to [moq-dev/moq#12052](https://github.com/moq-dev/moq/issues/12052).
 - `Tests (rs quic-sim)`: `competing_cubic`, [moq-dev/moq#12060](https://github.com/moq-dev/moq/issues/12060) and
-  [its quest](/quest/0/kuic-probe-competing-cubic.md).
+  its quest.
 - `x11 / SHM and GetImage`: the unfulfilled `large_enum_variant` expectation on `PipelinedState`, changed to `allow`
   by [moq-dev/moq#12254](https://github.com/moq-dev/moq/pull/12254).
-- `Media (Firefox player and publisher)`: the channel-count switch's 20.3 ms gap, added to
-  [moq-dev/moq#12273](https://github.com/moq-dev/moq/issues/12273).
+- `Media (Firefox player and publisher)`: the channel-count switch left 20.3 ms of silence
+  ([audio gap report](https://github.com/moq-dev/moq/issues/12273)).
+
+Rechecked the first scheduled runs after [the December 3 change](https://github.com/moq-dev/moq/pull/10386).
+On December 4, [Nightly](https://github.com/moq-dev/moq/actions/runs/47365344448) passed
+`rs features test` and Gate's `test js`. The macOS DNS and `check py` failures are detailed above.
+[TS](https://github.com/moq-dev/moq/actions/runs/47377602237) passed long recovery and congested path.
+
+On December 20, [Instructions](https://github.com/moq-dev/moq/actions/runs/50629354437),
+[TS](https://github.com/moq-dev/moq/actions/runs/50634415786) and
+[Video](https://github.com/moq-dev/moq/actions/runs/50636117076) passed.
+[Nightly](https://github.com/moq-dev/moq/actions/runs/50628006375) had 112 passes, 27 skips,
+no cancellations and six release-check failures.
+
+- Gate passed `check py`, but [WatchingLiveAliases](https://github.com/moq-dev/moq/issues/12659)
+  timed out in `test js` after 5.13 s.
+- [Firefox publishing to Chromium](https://github.com/moq-dev/moq/issues/12776) left 29 ms of silence
+  on a channel-count change after [the switch fix](https://github.com/moq-dev/moq/pull/12555).
+- `rs sweep` still failed in `cross_identity` and `subscribe_ranges`, among others.
+- [Media TSan](https://github.com/moq-dev/moq/issues/12773) reported a worker thread leak in
+  `a_minted_identity_pins_request_and_follow`. Two other moq-ffi tests timed out.
+- [Relay TSan](https://github.com/moq-dev/moq/issues/12775) timed out waiting for `from-dialer`
+  despite [serial execution](https://github.com/moq-dev/moq/pull/12564).
+- [macOS](https://github.com/moq-dev/moq/issues/12774) failed during Rust cache setup because
+  the runner's Cargo home did not exist.
+
+## Waiting
+
+- moq-dev/moq: Recheck scheduled results on `main` after the five issue-tracked failures above clear.
+  Resume when the latest executed result for each release-check member passes, carrying forward
+  earlier results for skipped members. Never dispatch Nightly.

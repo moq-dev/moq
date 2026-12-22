@@ -911,6 +911,7 @@ fn late_packets_of_freed_path_zero_are_dropped() {
 		now: pair.time,
 		arrival: None,
 		remote: pair.client.addr,
+		local_ip: None,
 		ecn: None,
 		first_decode,
 		remaining,
@@ -2104,6 +2105,66 @@ fn rebinding_on_a_second_path() {
 	assert_eq!(pair.client_conn_mut(client_ch).observed_address(), Some(client_addr));
 }
 
+/// A path that moves before the client's first connection ID for it arrives cannot challenge the new
+/// address yet, so waiting for that ID spends none of its validation window
+#[test]
+fn rebinding_before_the_first_connection_id() {
+	let _guard = subscribe();
+	let (mut pair, mut config) = pair(Some(2), Some(2));
+	pair.latency = Duration::from_millis(20);
+	// The client's own validation of path 1 outlasts the wait, as only the server's is under test
+	config.transport.initial_rtt = Duration::from_secs(3);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = PathId(1);
+	// The server has none of the client's connection IDs for path 1, and path 0 loses the datagram
+	// that issues more as the path opens
+	pair.server_conn_mut(server_ch).forget_remote_cids(id);
+	pair.to_server.loss = 1.0;
+	let (now, open) = (pair.time, to_server(&pair, SECOND));
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(id));
+	pair.drive_client();
+	pair.to_server.loss = 0.0;
+	pair.time = pair.time.saturating_add(pair.latency);
+	pair.drive_server();
+	let first = pair.extra[0].addr;
+	assert_eq!(pair.server_conn_mut(server_ch).path_remote(id), Some(first));
+
+	// The client's NAT rebinds, and a PING, which is not probing, comes from the new port
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.extra[0].addr = moved;
+	let (now, server_addr) = (pair.time, pair.server.addr);
+	let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, id, &[0x01; 32]);
+	pair.rules.received(now, moved, server_addr, &packet);
+	pair.server.receive_from(now, None, &packet, moved);
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_remote(id), Some(moved));
+	assert_eq!(server.path_state(id), Some(State::Validating));
+
+	// Beyond three probe timeouts, while path 0 answers and so could carry a PATH_ABANDON
+	for _ in 0..50 {
+		pair.time = pair.time.saturating_add(Duration::from_millis(100));
+		let mut frames = vec![0x01];
+		if let Some((newest, _)) = pair.server_conn_mut(server_ch).newest_sent(PathId::ZERO) {
+			let mut ranges = ArrayRangeSet::new();
+			ranges.insert(newest..newest + 1);
+			PathAck::encode(PathId::ZERO, 0, &ranges, None, &mut frames);
+		}
+		client_sends(&mut pair, client_ch, &frames);
+	}
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.has_remote_cid(id));
+	assert_eq!(server.path_state(id), Some(State::Validating));
+
+	// The client sends its connection IDs again, and the server validates the new address
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_state(id), Some(State::Live));
+	assert_eq!(server.path_remote(id), Some(moved));
+}
+
 /// A live path that moves to a new address validates it anew, which the server reports as the path
 /// validating, then live again
 #[test]
@@ -2968,7 +3029,7 @@ fn another_paths_paced_send_keeps_the_data_paths_pacing() {
 
 /// Deliver `frames` to the client in a 1-RTT packet of the server's on its data path, now, and
 /// let the client take it alone
-fn server_sends(pair: &mut Pair, server_ch: ConnectionHandle, frames: &[u8]) {
+pub(super) fn server_sends(pair: &mut Pair, server_ch: ConnectionHandle, frames: &[u8]) {
 	let now = pair.time;
 	let packet = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Data, frames);
 	let at = pair.client.inbound.partition_point(|&(arrival, ..)| arrival <= now);
@@ -4511,4 +4572,132 @@ fn early_payload_counts_the_path_frames_it_receives() {
 	assert_eq!(transport_error(client), Some(TransportErrorCode::PROTOCOL_VIOLATION));
 	let (_, rx) = client.path_frame_stats().unwrap();
 	assert_eq!(rx.path_status, 1);
+}
+
+/// A single failed send direction should move data to the answering path.
+/// Only losing both send directions should make the connection stale.
+#[test]
+fn one_way_cut_across_paths() {
+	let _guard = subscribe();
+	let interval = Duration::from_secs(1);
+	for active in [false, true] {
+		for first in [true, false] {
+			let (mut pair, client, server) = connected(2, Link::default());
+			let second = open_second(&mut pair, client, server);
+			pair.client_conn_mut(client)
+				.set_limits(Limits {
+					ping_interval: Some(interval),
+					..Limits::default()
+				})
+				.unwrap();
+			let mut flow = Trickle::new(&mut pair, client);
+			let woken = Counter::new();
+			assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+			let len = if active { 160 } else { 0 };
+			let every = Duration::from_millis(20);
+			if first {
+				pair.to_server = super::keep_alive::collapsed();
+			} else {
+				pair.extra[0].to_server = super::keep_alive::collapsed();
+			}
+			let end = pair.time.saturating_add(5 * interval);
+			flow.run(&mut pair, [client, server], end, len, every);
+			assert_eq!(woken.wakes(), 0);
+			assert_eq!(
+				pair.client_conn_mut(client).data_path_id(),
+				if first { second } else { PathId::ZERO }
+			);
+			pair.to_server = super::keep_alive::collapsed();
+			pair.extra[0].to_server = super::keep_alive::collapsed();
+			let end = pair.time.saturating_add(3 * interval);
+			flow.run(&mut pair, [client, server], end, len, every);
+			assert!(pair.client_conn_mut(client).is_stale(), "active={active} first={first}");
+		}
+	}
+}
+
+/// Push the client a small datagram every 10 ms until `until`, which it only acknowledges
+fn receive_only(pair: &mut Pair, [client, server]: [ConnectionHandle; 2], until: Instant) {
+	while pair.time < until {
+		pair.server_datagrams(server)
+			.send(Bytes::from_static(&[0; 160]), Default::default())
+			.unwrap();
+		pair.drive_server();
+		pair.drive_client();
+		while pair.client_datagrams(client).recv().is_some() {}
+		pair.time = pair.time.saturating_add(Duration::from_millis(10));
+	}
+}
+
+/// Data leaving a silent path with a PING unanswered, for one that only receives, leaves the
+/// connection live: the new path is probed rather than judged on what the old one lost
+#[test]
+fn data_path_taking_over_only_receiving_is_probed() {
+	let _guard = subscribe();
+	let interval = Duration::from_secs(1);
+	// Up to a round trip whose two probe timeouts take most of the time before the peer turns stale
+	for latency in [20, 100, 150, 200] {
+		for phase in (0..1_000).step_by(100) {
+			let (mut pair, client, server) = connected(2, Link::default());
+			let second = open_second(&mut pair, client, server);
+			pair.latency = Duration::from_millis(latency);
+			// Settle the RTT
+			for _ in 0..20 {
+				pair.client_conn_mut(client).ping();
+				pair.drive();
+			}
+			pair.client_conn_mut(client)
+				.set_limits(Limits {
+					ping_interval: Some(interval),
+					..Limits::default()
+				})
+				.unwrap();
+			let end = pair.time.saturating_add(3 * interval + Duration::from_millis(phase));
+			receive_only(&mut pair, [client, server], end);
+			let woken = Counter::new();
+			assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+			pair.to_server = super::keep_alive::collapsed();
+			pair.client_conn_mut(client).ping();
+			let end = pair.time.saturating_add(5 * interval);
+			receive_only(&mut pair, [client, server], end);
+			assert_eq!(pair.client_conn_mut(client).data_path_id(), second);
+			assert_eq!(woken.wakes(), 0, "{latency} ms, phase {phase} ms");
+		}
+	}
+}
+
+/// Backups answering probes of their own don't put off the data path's, so a cut of the one path
+/// that only receives is found within an interval and its probe timeouts
+#[test]
+fn answering_backups_do_not_hide_a_cut_data_path() {
+	let _guard = subscribe();
+	let interval = Duration::from_secs(1);
+	let (mut pair, client, server) = connected(4, Link::default());
+	pair.client_conn_mut(client)
+		.set_limits(Limits {
+			ping_interval: Some(interval),
+			..Limits::default()
+		})
+		.unwrap();
+	// Opened a third of an interval apart, and probed that far apart from then on.
+	let mut backups = vec![open_second(&mut pair, client, server)];
+	for local in [Local(2), Local(3)] {
+		let end = pair.time.saturating_add(interval / 3);
+		receive_only(&mut pair, [client, server], end);
+		pair.add_path(local);
+		let open = to_server(&pair, local);
+		let now = pair.time;
+		backups.push(pair.client_conn_mut(client).open_path(now, open).unwrap());
+	}
+	let end = pair.time.saturating_add(3 * interval);
+	receive_only(&mut pair, [client, server], end);
+	assert_eq!(pair.client_conn_mut(client).data_path_id(), PathId::ZERO);
+
+	let woken = Counter::new();
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+	pair.to_server = super::keep_alive::collapsed();
+	let end = pair.time.saturating_add(3 * interval);
+	receive_only(&mut pair, [client, server], end);
+	assert!(backups.contains(&pair.client_conn_mut(client).data_path_id()));
+	assert_eq!(woken.wakes(), 0);
 }

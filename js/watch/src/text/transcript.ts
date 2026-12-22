@@ -1,8 +1,6 @@
 import { type Transcript, TranscriptSchema } from "@moq/hang/catalog";
 import { Stream } from "@moq/json";
-
-// Allow late recognition results before the publisher has advertised its rendition delay.
-const DEFAULT_DELAY_MS = 3000;
+import { DEFAULT_DELAY_MS } from "./source.ts";
 
 /**
  * The most characters one caption shows at a time. A longer revision pages through its text as its

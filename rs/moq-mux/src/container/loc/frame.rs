@@ -145,20 +145,27 @@ pub fn decode(mut buf: Bytes) -> Result<Frame, Error> {
 /// Encode a LOC frame: its 0x10 Timestamp property, preceded by a 0x08 Timescale
 /// property when [`Frame::timescale`] is set.
 pub fn encode(frame: &Frame) -> Result<Bytes, Error> {
+	// Built on the stack, so the frame is one allocation of its exact size. Two single-byte ids
+	// and two values of at most eight bytes always fit.
+	let mut props = [0; 18];
+	let mut rest = &mut props[..];
+
 	// Properties are delta-encoded in ascending type order.
-	let mut props = BytesMut::with_capacity(16);
 	let mut prev_type = 0;
 	if let Some(timescale) = frame.timescale {
-		varint::encode_quic(PROP_TIMESCALE, &mut props)?;
-		varint::encode_quic(timescale.as_u64(), &mut props)?;
+		varint::encode_quic(PROP_TIMESCALE, &mut rest)?;
+		varint::encode_quic(timescale.as_u64(), &mut rest)?;
 		prev_type = PROP_TIMESCALE;
 	}
-	varint::encode_quic(PROP_TIMESTAMP - prev_type, &mut props)?;
-	varint::encode_quic(frame.timestamp, &mut props)?;
+	varint::encode_quic(PROP_TIMESTAMP - prev_type, &mut rest)?;
+	varint::encode_quic(frame.timestamp, &mut rest)?;
+	let unused = rest.len();
+	let props = &props[..props.len() - unused];
 
-	let mut out = BytesMut::with_capacity(props.len() + frame.payload.len() + 8);
+	// The length of at most 18 property bytes is itself one byte.
+	let mut out = BytesMut::with_capacity(1 + props.len() + frame.payload.len());
 	varint::encode_quic(props.len() as u64, &mut out)?;
-	out.extend_from_slice(&props);
+	out.extend_from_slice(props);
 	out.extend_from_slice(&frame.payload);
 
 	Ok(out.freeze())
@@ -190,6 +197,21 @@ mod tests {
 			assert_eq!(decoded.timescale, input.timescale);
 			assert_eq!(decoded.payload, input.payload);
 		}
+	}
+
+	/// The widest properties still fit, and a value past the varint range is refused.
+	#[test]
+	fn roundtrip_widest_properties() {
+		let max = (1 << 62) - 1;
+		let input = frame(max, Some(max), b"payload");
+		let decoded = decode(encode(&input).unwrap()).unwrap();
+		assert_eq!(decoded.timestamp, input.timestamp);
+		assert_eq!(decoded.timescale, input.timescale);
+		assert_eq!(decoded.payload, input.payload);
+		assert!(matches!(
+			encode(&frame(max + 1, None, b"payload")),
+			Err(Error::OutOfRange(_))
+		));
 	}
 
 	#[test]

@@ -3,7 +3,8 @@ import type * as Catalog from "@moq/hang/catalog";
 
 // How far the incoming rendition may still trail the picture it replaces when we promote it,
 // absorbing scheduling noise so the switch doesn't hinge on landing inside a single frame
-// interval. This is also the largest step backwards a switch can make visible.
+// interval. The decoder holds the old picture until the promoted rendition has one as new, so this
+// also bounds how long a switch can freeze the picture at normal delivery, never a visible step back.
 const SLACK = Duration.millis(100);
 
 /**
@@ -16,12 +17,23 @@ const SLACK = Duration.millis(100);
  * none of them.
  */
 export function renditionJitter(config: Catalog.VideoConfig): Duration | undefined {
-	let spread: Duration | undefined;
-	if (config.jitter !== undefined) spread = Duration.millis(config.jitter);
-	else if (config.framerate) spread = Duration.millis(Math.ceil(1000 / config.framerate));
+	const delay = renditionDelay(config);
+	return delay?.network.add(delay.extra);
+}
 
-	if (config.delay === undefined) return spread;
-	return Duration.millis(config.delay).add(spread ?? Duration.ZERO);
+/** A rendition's network spread and catalog presentation offset. */
+export interface RenditionDelay {
+	network: Duration;
+	extra: Duration;
+}
+
+/** Split a rendition's jitter target into network and catalog portions. */
+export function renditionDelay(config: Catalog.VideoConfig): RenditionDelay | undefined {
+	let network: Duration | undefined;
+	if (config.jitter !== undefined) network = Duration.millis(config.jitter);
+	else if (config.framerate) network = Duration.millis(Math.ceil(1000 / config.framerate));
+	if (network === undefined && config.delay === undefined) return undefined;
+	return { network: network ?? Duration.ZERO, extra: Duration.millis(config.delay ?? 0) };
 }
 
 /** The playheads involved in promoting a new rendition. */
@@ -65,4 +77,13 @@ export function switchJitter(props: SwitchJitter): Duration | undefined {
 	if (props.active === undefined) return props.pending;
 	if (props.pending === undefined) return props.active;
 	return props.active.max(props.pending);
+}
+
+/** The larger split target required while a rendition switch is in flight. */
+export function switchDelay(props: { active?: RenditionDelay; pending?: RenditionDelay }): RenditionDelay | undefined {
+	if (props.active === undefined) return props.pending;
+	if (props.pending === undefined) return props.active;
+	return props.active.network.add(props.active.extra).ge(props.pending.network.add(props.pending.extra))
+		? props.active
+		: props.pending;
 }

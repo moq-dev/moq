@@ -25,9 +25,10 @@ async fn http_error_redacts_url() {
 }
 
 async fn pull(client: &Client, url: Url) -> crate::Result<()> {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-	client.pull(url, &broadcast, &catalog).await
+	let origin = moq_tokio::origin::spawn();
+	client
+		.pull_ingest(Pull::new(url, &origin, moq_net::Path::from_static("output")))
+		.await
 }
 
 #[tokio::test]

@@ -1,12 +1,13 @@
 import { expect, jest, onTestFinished, test } from "bun:test";
 import { Duration, now } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import * as Connection from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode } from "../error.ts";
 import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
-import { createMockTransportPair, manual, settlesWithin, textFrame } from "../mock.ts";
+import { createMockTransportPair, settlesWithin, textFrame } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
@@ -25,6 +26,8 @@ import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { ALPN, type IetfVersion, Version, versionName } from "./version.ts";
+
+const manual = useManualClock();
 
 const VERSIONS = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23] as const;
 const VERSION = Version.DRAFT_18;
@@ -411,10 +414,9 @@ test("a whole group for a headed sequence is refused, with its head", async () =
 	await accept(fetching);
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
-	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
-
 	const group = await consumer.ordered().nextGroup();
 	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -424,9 +426,9 @@ test("a head that does not meet its tail is refused", async () => {
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
 	// Object 2 is missing.
-	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
-
 	const group = await consumer.ordered().nextGroup();
+	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -467,8 +469,9 @@ test("a head that repeats an Object ID is dropped", async () => {
 
 	await subscriber.handleFetch(await deltaHead(fetch.requestId, ["h0", "h0"], 0));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 test("a tail that is only an End of Group finishes the head", async () => {
@@ -505,8 +508,9 @@ test("a joining FETCH spanning another group drops the head", async () => {
 	});
 	await subscriber.handleFetch(new Reader(undefined, bytes, VERSION));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 // Drafts 20 and 22 fill the current group; only draft 18 sends a joining FETCH.
@@ -667,9 +671,7 @@ for (const version of VERSIONS) {
 
 // A completed join must not remain a gate on the group's later cache misses.
 test("an evicted joined group is fetched again as standalone history", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	onTestFinished(() => installed.close());
+	const clock = manual();
 	const { subscriber, consumer, fetching, fetch, client } = await join();
 	await accept(fetching);
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));

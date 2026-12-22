@@ -99,7 +99,9 @@ fn restart(reset_secret: bool) -> Result<driver::connection::Error, kio::clock::
 	let (_endpoint, conn) = client.block_on(async {
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(fixture.cert.clone()).expect("root");
-		let mut tls = rustls::ClientConfig::builder()
+		let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];

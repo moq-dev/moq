@@ -44,12 +44,12 @@ export type Clock = "viewer" | "render" | "media" | "publisher" | "relay";
  *
  * - `total`: summed over the graded window.
  * - `per_min`: `total` divided by the graded window's length in minutes.
- * - `p50`, `p95`: nearest-rank percentile of the window's samples.
+ * - `p5`, `p50`, `p95`: nearest-rank percentile of the window's samples.
  * - `max`: the largest value in the window.
  * - `share`: the fraction of the window for which the condition held.
  * - `last`: the value at the end of the window.
  */
-export type Aggregation = "total" | "per_min" | "p50" | "p95" | "max" | "share" | "last";
+export type Aggregation = "total" | "per_min" | "p5" | "p50" | "p95" | "max" | "share" | "last";
 
 /** What one metric is: enough to read a number off a summary without guessing. */
 export type MetricSpec = {
@@ -124,6 +124,20 @@ export const METRICS = {
 		aggregations: ["total", "per_min"],
 		description: "The player's own count of media its time stretch removed by playing faster.",
 	},
+	clicks: {
+		unit: "count",
+		clock: "render",
+		aggregations: ["total", "per_min"],
+		description:
+			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Reported, not yet budgeted, until the playout fixes remove the known ones.",
+	},
+	buzz_ms: {
+		unit: "ms",
+		clock: "render",
+		aggregations: ["total"],
+		description:
+			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Reported, not yet budgeted.",
+	},
 	stalled: {
 		unit: "share",
 		clock: "viewer",
@@ -185,12 +199,33 @@ export const METRICS = {
 		aggregations: ["total", "max"],
 		description: "How long the picture stood still in those freezes, summed, and the longest one as `max`.",
 	},
+	video_cadence_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["p95", "max"],
+		description:
+			"Inter-frame paint cadence deviation (`|dt - frame interval|`) for consecutive pictures in the window, catching micro-stutters shorter than a freeze and burst dumps.",
+	},
+	video_bursts: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total", "per_min"],
+		description:
+			"Consecutive pictures painted less than half a frame interval apart, such as parked frames dumped after an unpaced delay drop.",
+	},
+	video_late: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total", "per_min"],
+		description:
+			"The player's own count of video frames that arrived past their playout deadline across the window.",
+	},
 	video_skew_ms: {
 		unit: "ms",
 		clock: "media",
-		aggregations: ["p50", "p95"],
+		aggregations: ["p5", "p50", "p95"],
 		description:
-			"Each picture's gap to audio as it went up: the audio playhead minus the picture's timestamp. Positive is video behind audio.",
+			"Each picture's gap to audio as it went up: the audio playhead minus the picture's timestamp. Positive is video behind audio, so `p5` is the most it led.",
 	},
 	video_recover_ms: {
 		unit: "ms",
@@ -235,6 +270,23 @@ export const METRIC_KEYS: string[] = Object.entries(METRICS).flatMap(([name, spe
 
 /** A quantum whose RMS at the player's output is under this is quiet. About -60 dBFS. */
 export const SILENCE_RMS = 0.001;
+
+/** Channels a browser recording keeps, interleaved: the player's output mixed to stereo. */
+export const RECORD_CHANNELS = 2;
+
+/** The listening lane's push-to-talk row: each press talks this long, in ms... */
+export const PTT_TALK_MS = 3000;
+/** ...and is released this long before the next. */
+export const PTT_RELEASE_MS = 1500;
+
+/** How a recording's `<tag>.f32` is laid out: interleaved float32, little endian. */
+export type PcmLayout = {
+	/** Frames per second. */
+	rate: number;
+	channels: number;
+	/** The render frame its first frame played at, on the context's clock. Natively absent. */
+	frame?: number;
+};
 
 /** How often the page samples. */
 export const SAMPLE_INTERVAL_MS = 250;
@@ -358,9 +410,13 @@ export function parseRow(key: string): Row {
 
 /**
  * One audio frame reaching the viewer's container consumer: when, on the `viewer` clock; its
- * timestamp, on the `media` clock; the group that carried it; and its encoded duration.
+ * timestamp, on the `media` clock; the group that carried it; and its encoded duration. A fifth
+ * `true` marks the publisher's declared end at `timestamp` instead (the container's empty marker),
+ * whose duration is zero: what follows it is declared silence, not an outage.
  */
-export type Arrival = [at: Ms, timestamp: Ms, group: number, duration: Ms];
+export type Arrival =
+	| [at: Ms, timestamp: Ms, group: number, duration: Ms]
+	| [at: Ms, timestamp: Ms, group: number, duration: 0, end: true];
 
 /** A recorded arrival trace, as checked in under `traces/`. The file name is its profile. */
 export type Trace = {
@@ -438,12 +494,18 @@ export type Frame = {
 /** A video rendition the catalog advertised: one rung of the ladder. */
 export type Rung = {
 	name: string;
-	/** Its advertised bitrate, bits per second. */
+	/** Its advertised bitrate, bits per second, or absent when the publisher declared none. */
 	bitrate?: number;
 	/** Its coded height in pixels. */
 	height?: number;
 	/** Its advertised frame rate, frames per second. */
 	framerate?: number;
+};
+
+/** What the harness's own publisher encoded, as `ladder.json` holds it. Bitrates are bits per second. */
+export type Encoded = {
+	audio: number;
+	video: { width: number; height: number; bitrate: number }[];
 };
 
 /** One shaped downlink rate, from `at` until the next, on the `viewer` clock. */
@@ -533,12 +595,18 @@ export type Sample = {
 	quanta?: number;
 	/** The tap's cumulative quanta under {@link SILENCE_RMS}. */
 	quiet?: number;
+	/** The tap's cumulative clicks at the player's output. Unset natively. */
+	clicks?: number;
+	/** The tap's cumulative output inside buzzing blocks, in ms. Unset natively. */
+	buzz?: Ms;
 	/** Gaps the tap closed since the previous sample. */
 	gaps?: Gap[];
 	/** Stall changes since the previous sample. */
 	stalls?: Stall[];
 	/** Video pictures put up since the previous sample. */
 	frames?: Frame[];
+	/** `video.out.stats.late`, cumulative: video frames received past their playout deadline. */
+	videoLate?: number;
 	/** Native only: cumulative device time filled with comfort noise for a declared silence. */
 	comfort?: Ms;
 	/** Native only: utterances resumed since the previous sample. */
@@ -629,4 +697,6 @@ export type Budgets = {
 	/** How the ceilings were arrived at. */
 	note: string;
 	rows: Budget[];
+	/** Optional listening row MOS-LQO floors, always advisory. */
+	mosFloors?: Record<string, number>;
 };

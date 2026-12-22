@@ -21,8 +21,8 @@ pub enum Error {
 	#[error("unsupported catalog version {0}: upgrade to read it")]
 	UnsupportedVersion(u64),
 
-	/// A catalog broadcast reference escapes its root.
-	#[error("catalog broadcast reference escapes the root: {0}")]
+	/// A catalog or composition broadcast reference escapes its root.
+	#[error("broadcast reference escapes the root: {0}")]
 	EscapingBroadcast(String),
 
 	/// The specified codec is invalid or malformed.

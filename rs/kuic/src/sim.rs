@@ -15,6 +15,25 @@ pub mod udp;
 
 pub use rules::{Rules, Violation};
 
+#[cfg(feature = "_retransmits")]
+std::thread_local! {
+	static RETRANSMITTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// STREAM payload bytes every connection on this thread has sent again, once QUIC declared
+/// them lost or a probe timeout requeued them; fresh sends and other frames never count. A
+/// simulated run drives every endpoint on one thread, so a difference of two readings is the
+/// whole topology's retransmission between them.
+#[cfg(feature = "_retransmits")]
+pub fn retransmitted_stream_bytes() -> u64 {
+	RETRANSMITTED.get()
+}
+
+#[cfg(feature = "_retransmits")]
+pub(crate) fn retransmitted(bytes: u64) {
+	RETRANSMITTED.set(RETRANSMITTED.get() + bytes);
+}
+
 /// The ambient clock for a driver that hands endpoints explicit instants, so the wall time they
 /// stamp and check tokens with moves with those instants rather than with the host's.
 #[cfg(any(test, feature = "_fuzz"))]

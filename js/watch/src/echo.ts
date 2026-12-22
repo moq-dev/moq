@@ -3,7 +3,7 @@ import { Report, Echo as Schema } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "./broadcast.ts";
-import type { Received } from "./feedback.ts";
+import { collect, type Feedback } from "./feedback.ts";
 
 /** Signals the reporter reads. */
 export type EchoInput = {
@@ -18,12 +18,6 @@ export type EchoInput = {
 	/** Transport counters observed while the report has a subscriber. */
 	sample: Getter<Moq.Connection.Sample | undefined>;
 };
-
-/** What a decoder received of each rendition in a catalog, keyed by rendition ID. */
-export interface Feedback {
-	/** Report what was received of the renditions in the catalog of the broadcast at `path`. */
-	feedback(path: Moq.Path.Valid): Record<string, Received>;
-}
 
 /** Constructor properties for {@link Echo}. */
 export type EchoProps = Inputs<EchoInput> & {
@@ -167,13 +161,9 @@ export class Echo {
 
 	// What the decoders received of the renditions in the catalog of the broadcast at `base`.
 	#report(base: Moq.Path.Valid): Schema.SnapshotInput {
-		// Not Object.assign, which sets the prototype for an ID like `__proto__` instead of copying it.
-		const renditions: Record<string, Received> = Object.fromEntries(
-			this.#sources.flatMap((source) => Object.entries(source.feedback(base))),
-		);
 		return {
 			transport: Report.transport("receive", this.#started, this.in.probe.peek(), this.in.sample.peek()),
-			renditions,
+			renditions: collect(this.#sources, base),
 		};
 	}
 

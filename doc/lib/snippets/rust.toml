@@ -1,0 +1,31 @@
+[workspace]
+[package]
+name = "doc-snippets"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false }
+object_store = { version = "0.14", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tracing = "0.1"
+url = "2"
+hang = { path = "../../rs/hang", features = ["async"] }
+kio = { path = "../../rs/kio", features = ["sim"] }
+moq-archive = { path = "../../rs/moq-archive" }
+moq-audio = { path = "../../rs/moq-audio" }
+moq-e2ee = { path = "../../rs/moq-e2ee" }
+moq-mux = { path = "../../rs/moq-mux", features = ["async"] }
+moq-net = { path = "../../rs/moq-net", features = ["async"] }
+moq-relay = { path = "../../rs/moq-relay" }
+moq-rtmp = { path = "../../rs/moq-rtmp" }
+moq-rtsp = { path = "../../rs/moq-rtsp" }
+moq-srt = { path = "../../rs/moq-srt", features = ["demux"] }
+moq-tokio = { path = "../../rs/moq-tokio" }
+moq-transcode = { path = "../../rs/moq-transcode", default-features = false }
+moq-video = { path = "../../rs/moq-video", default-features = false, features = ["capture"] }
+
+[lib]
+path = "lib.rs"

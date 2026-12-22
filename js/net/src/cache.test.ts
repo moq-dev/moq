@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode } from "./error.ts";
+import { Skipped, StreamCode } from "./error.ts";
 import { dropHole, hooks, staleHole } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
@@ -124,14 +124,505 @@ test("the sweep forgets runs past the idle window", async () => {
 	});
 });
 
-// A local skip kept above the track's edge is dated once the edge passes it, or once the track
-// closes, so an expiry scan past its window forgets it with no other drop to rearm it. Mirrors Rust `a_kept_local_skip_expires_once_the_edge_passes_it`; Rust
-// frees a closed track's drops with its state.
-test("a kept local skip expires once the edge passes it or the track closes", async () => {
+const historyFrame = (key: bigint) => ({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) });
+
+function historyReader(producer: TrackProducer, key: bigint) {
+	return producer.subscribe(withMax({ ranges: [{ start: key, end: key }], delay: { max: null } })).ordered();
+}
+
+test("publisher skip boundary restores ancient groups and answers at capacity", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(1) });
+		const producer = pooled(pool);
+		using requests = producer.requests();
+		for (let key = 0n; key <= 6146n; key += 2n) producer.appendGroup(historyFrame(key)).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		const groupReader = historyReader(producer, 0n);
+		expect(groupReader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		const group = fill?.accept(0n);
+		expect(group).toBeDefined();
+		group?.writeFrame(historyFrame(0n));
+		group?.finish();
+		fill?.close();
+		groupReader.close();
+		requests.createGroup(historyFrame(2n)).finish();
+		for (let key = 6148n; key <= 8194n; key += 2n) producer.appendGroup(historyFrame(key)).finish();
+		const reader = historyReader(producer, 1n);
+		expect(reader.tryNextItem()).toBeUndefined();
+		const skip = await requests.requestedFill();
+		requests.skipGroups(1n, 2n);
+		skip?.close();
+		expect(reader.tryNextSkip()).toEqual({ start: 1n, end: 2n });
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary keeps every answer of one fill at capacity", async () => {
+	await withClock(async () => {
+		const producer = pooled(new cache.Pool());
+		using requests = producer.requests();
+		requests.createGroup(historyFrame(5000n)).finish();
+		for (let key = 5n; key <= 2051n; key += 2n) requests.skipGroups(key, key + 1n);
+		requests.createGroup(historyFrame(4n)).finish();
+		const reader = producer
+			.subscribe(withMax({ ranges: [{ start: 0n, end: 4n }], delay: { max: null } }))
+			.ordered();
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end]).toEqual([0n, 4n]);
+		requests.skipGroups(0n, 2n);
+		const group = fill?.accept(2n);
+		group?.writeFrame(historyFrame(2n));
+		group?.finish();
+		requests.skipGroups(3n, 4n);
+		fill?.close();
+		expect(reader.tryNextSkip()).toEqual({ start: 0n, end: 2n });
+		expect(reader.tryNextSkip()).toEqual({ start: 3n, end: 4n });
+		expect(reader.tryNextItem()?.kind).toBe("group");
+		expect(reader.tryNextItem()?.kind).toBe("group");
+		expect(await reader.nextItem()).toBeUndefined();
+		reader.close();
+		producer.close();
+	});
+});
+
+// A fill's drop at capacity spares the skips it answered earlier until its reader takes them,
+// so the reader never asks for the dropped group again. Mirrors the Rust
+// `publisher_skip_boundary_keeps_a_fill_drop_and_its_earlier_skips`.
+test("publisher skip boundary keeps a fill's drop and its earlier skips at capacity", async () => {
+	await withClock(async () => {
+		const producer = pooled(new cache.Pool());
+		using requests = producer.requests();
+		requests.createGroup(historyFrame(5000n)).finish();
+		for (let key = 5n; key <= 2051n; key += 2n) requests.skipGroups(key, key + 1n);
+		requests.createGroup(historyFrame(4n)).finish();
+		const reader = producer
+			.subscribe(withMax({ ranges: [{ start: 0n, end: 4n }], delay: { max: null } }))
+			.ordered();
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end]).toEqual([0n, 4n]);
+		requests.skipGroups(0n, 2n);
+		const group = fill?.accept(2n);
+		group?.writeFrame(historyFrame(2n));
+		group?.finish();
+		fill?.dropGroups(3n, 4n);
+		fill?.close();
+		expect(reader.tryNextSkip()).toEqual({ start: 0n, end: 2n });
+		expect(reader.tryNextItem()?.group?.start).toBe(2n);
+		expect(reader.tryNextItem()).toMatchObject({ kind: "gap", start: 3n, end: 4n });
+		expect(reader.tryNextItem()?.group?.start).toBe(4n);
+		reader.close();
+		producer.close();
+	});
+});
+
+// A drop the publisher later calls a skip is a fresh skip, even below its last append, so the
+// window keeps refusing it through Max Age. Mirrors the Rust
+// `publisher_skip_boundary_protects_a_drop_corrected_to_a_skip`.
+test("publisher skip boundary protects a drop corrected to a skip", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(1) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(3600) });
+		hooks.poolTrack(producer, pool);
+		using requests = producer.requests();
+		requests.dropGroups(0n, 1n);
+		producer.appendGroup(historyFrame(1n)).finish();
+		requests.skipGroups(0n, 1n);
+		for (let key = 3n; key <= 2051n; key += 2n) producer.appendGroup(historyFrame(key)).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		expect(() => requests.createGroup(historyFrame(0n))).toThrow(Skipped);
+		producer.close();
+	});
+});
+
+// Once the last handler leaves, the skips the read window retired for it go back to readers,
+// whether they retired before or after it left. Mirrors the Rust
+// `publisher_skip_boundary_restores_retired_skips_when_the_handler_leaves`.
+for (const releaseFirst of [false, true]) {
+	test(`publisher skip boundary restores retired skips when the handler leaves (release first: ${releaseFirst})`, async () => {
+		await withClock(async (clock) => {
+			const pool = new cache.Pool({ expiry: Duration.secs(1) });
+			const producer = pooled(pool);
+			const requests = producer.requests();
+			producer.appendGroup(historyFrame(4n)).finish();
+			if (releaseFirst) requests.close();
+			await clock.advance(3000);
+			pool.sweep();
+			const skipped = () => {
+				const reader = producer.subscribe(withMax({ delay: { max: null } }));
+				const result = reader.isSkipped(0n, 4n);
+				reader.close();
+				return result;
+			};
+			if (!releaseFirst) {
+				expect(skipped()).toBe(false);
+				requests.close();
+			}
+			expect(skipped()).toBe(true);
+			producer.close();
+		});
+	});
+}
+
+// A closed track without a handler keeps every skip, dated or not, as Rust does, and still
+// releases its pool account.
+test("publisher skip boundary keeps a closed live-only track's skips", async () => {
+	await withClock(async (clock) => {
+		let registered = false;
+		const pool = new (class extends cache.Pool {
+			override register(track: cache.Track<cache.Entry>): void {
+				super.register(track);
+				registered = true;
+			}
+			override unregister(track: cache.Track<cache.Entry>): void {
+				super.unregister(track);
+				registered = false;
+			}
+		})({ expiry: Duration.secs(1) });
+		const producer = pooled(pool);
+		for (const key of [0n, 2n, 4n]) producer.appendGroup(historyFrame(key)).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		for (const key of [6n, 8n]) producer.appendGroup(historyFrame(key)).finish();
+		producer.close();
+		await clock.advance(3000);
+		pool.sweep();
+		expect(registered).toBe(false);
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		for (const key of [1n, 3n, 5n, 7n]) expect(reader.isSkipped(key, key + 1n)).toBe(true);
+		reader.close();
+	});
+});
+
+test("publisher skip boundary protects a newly retracted group at capacity", async () => {
+	await withClock(() => {
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(3600) });
+		for (let key = 0n; key <= 2048n; key += 2n) producer.appendGroup(historyFrame(key)).finish();
+		producer.appendGroup(historyFrame(2049n)).skip();
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(2049n, 2050n)).toBe(true);
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary releases a closed track after idle expiry", async () => {
+	await withClock(async (clock) => {
+		let registered = false;
+		const pool = new (class extends cache.Pool {
+			override register(track: cache.Track<cache.Entry>): void {
+				super.register(track);
+				registered = true;
+			}
+			override unregister(track: cache.Track<cache.Entry>): void {
+				super.unregister(track);
+				registered = false;
+			}
+		})({ expiry: Duration.secs(1) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(3600) });
+		hooks.poolTrack(producer, pool);
+		producer.appendGroup(historyFrame(4n)).finish();
+		expect(registered).toBe(true);
+		producer.close();
+		await clock.advance(3000);
+		pool.sweep();
+		expect(registered).toBe(false);
+	});
+});
+
+test("publisher skip boundary prunes coalesced deadlines while idle", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(10) });
+		const producer = new TrackProducer("test", { maxAge: Duration.millis(640) });
+		hooks.poolTrack(producer, pool);
+		using requests = producer.requests();
+		for (let key = 0n; key < 2048n; key++) {
+			requests.skipGroups(key, key + 1n);
+			await clock.advance(1);
+		}
+		expect(hooks.skipHistory(producer).fresh).toBeLessThanOrEqual(65);
+		await clock.advance(1280);
+		pool.sweep();
+		expect(hooks.skipHistory(producer).fresh).toBe(0);
+		expect(dropsHeld(producer)).toEqual([0n]);
+		producer.close();
+	});
+});
+
+test("publisher skip boundary trims around a fresh first skip and a coalesced tail", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(10) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(1) });
+		hooks.poolTrack(producer, pool);
+		using requests = producer.requests();
+		requests.createGroup(historyFrame(5000n)).finish();
+		for (let key = 10n; key <= 2070n; key += 2n) requests.skipGroups(key, key + 1n);
+		await clock.advance(500);
+		requests.skipGroups(1n, 2n);
+		requests.skipGroups(11n, 12n);
+		await clock.advance(500);
+		pool.sweep();
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(1n, 2n)).toBe(true);
+		expect(reader.isSkipped(10n, 11n)).toBe(false);
+		expect(reader.isSkipped(11n, 12n)).toBe(true);
+		expect(reader.isSkipped(12n, 13n)).toBe(false);
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary bounds archive replay starting above zero", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(1) });
+		const producer = pooled(pool);
+		using requests = producer.requests();
+		for (let key = 101n; key <= 4201n; key += 2n) {
+			requests.skipGroups(key - 1n, key);
+			requests.createGroup(historyFrame(key)).finish();
+		}
+		await clock.advance(3000);
+		pool.sweep();
+		expect(hooks.skipHistory(producer).retired).toBe(1024);
+		requests.createGroup(historyFrame(10n)).finish();
+		requests.createGroup(historyFrame(101n)).finish();
+		expect(() => requests.createGroup(historyFrame(4200n))).toThrow(Skipped);
+		producer.close();
+	});
+});
+
+test("publisher skip boundary transfers the original deadline on a partial restore", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(1) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(8) });
+		hooks.poolTrack(producer, pool);
+		using requests = producer.requests();
+		producer.appendGroup(historyFrame(4n)).finish();
+		await clock.advance(4000);
+		pool.sweep();
+		expect(hooks.skipHistory(producer)).toEqual({ fresh: 1, retired: 1 });
+		requests.skipGroups(1n, 2n);
+		expect(hooks.skipHistory(producer)).toEqual({ fresh: 3, retired: 2 });
+		await clock.advance(4000);
+		pool.sweep();
+		expect(hooks.skipHistory(producer)).toEqual({ fresh: 0, retired: 1 });
+		expect(() => requests.createGroup(historyFrame(1n))).toThrow(Skipped);
+		producer.close();
+	});
+});
+
+test("publisher skip boundary does not revive a retired group span on eviction", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(2) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(1) });
+		hooks.poolTrack(producer, pool);
+		using requests = producer.requests();
+		requests.createGroup(historyFrame(0n)).finishAt(4n);
+		requests.createGroup(historyFrame(5000n)).finish();
+		requests.skipGroups(1n, 2n);
+		for (let key = 10n; key <= 2056n; key += 2n) requests.skipGroups(key, key + 1n);
+		await clock.advance(1100);
+		pool.sweep();
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(1n, 2n)).toBe(false);
+		await clock.advance(1000);
+		pool.sweep();
+		expect(reader.isSkipped(1n, 2n)).toBe(false);
+		expect(hooks.skipHistory(producer).fresh).toBe(0);
+		expect(() => requests.createGroup(historyFrame(1n))).toThrow(Skipped);
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary settles a retired skip inside a lost span", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.secs(1) });
+		const producer = pooled(pool);
+		const requests = producer.requests();
+		requests.createGroup(historyFrame(10n)).finish();
+		requests.skipGroups(5n, 6n);
+		for (const key of [3n, 7n]) {
+			const reader = historyReader(producer, key);
+			expect(reader.tryNextItem()).toBeUndefined();
+			const fill = await requests.requestedFill();
+			fill?.dropGroups(key, key + 1n);
+			fill?.close();
+			reader.close();
+		}
+		await clock.advance(3000);
+		pool.sweep();
+		requests.close();
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(5n, 6n)).toBe(true);
+		expect(reader.isSkipped(4n, 5n)).toBe(true);
+		expect(reader.isSkipped(6n, 7n)).toBe(true);
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary survives expiry while a handler owes lower keys", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = pooled(pool);
+		const requests = producer.requests();
+		const frame = (key: bigint) => ({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) });
+		requests.createGroup(frame(30n)).finish();
+		requests.skipGroups(20n, 21n);
+		await clock.advance(3000);
+		pool.sweep();
+
+		const reader = producer
+			.subscribe(withMax({ ranges: [{ start: 20n, end: 20n }], delay: { max: null } }))
+			.ordered();
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end]).toEqual([20n, 21n]);
+		expect(() => requests.createGroup(frame(20n))).toThrow(Skipped);
+		requests.createGroup(frame(10n)).finish();
+		requests.skipGroups(20n, 21n);
+		fill?.close();
+		expect(reader.tryNextSkip()).toEqual({ start: 20n, end: 21n });
+		expect(await reader.nextItem()).toBeUndefined();
+		reader.close();
+		requests.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary protects fresh skips beyond the unbounded history cap", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(3600) });
+		hooks.poolTrack(producer, pool);
+		for (let key = 0n; key <= 2050n; key += 2n)
+			producer.appendGroup({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) }).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(1n, 2n)).toBe(true);
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary preserves fresh writes after idle expiry", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = new TrackProducer("test", { maxAge: Duration.secs(3600) });
+		hooks.poolTrack(producer, pool);
+		const requests = producer.requests();
+		const frame = (key: bigint) => ({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) });
+		for (let key = 0n; key <= 2050n; key += 2n) producer.appendGroup(frame(key)).finish();
+		for (let i = 0; i < 2; i++) {
+			await clock.advance(3000);
+			pool.sweep();
+		}
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		expect(reader.isSkipped(1n, 2n)).toBe(false);
+		requests.createGroup(frame(0n)).finish();
+		expect(() => requests.createGroup(frame(1n))).toThrow(Skipped);
+		reader.close();
+		requests.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary keeps drops writable and refuses skipped fills", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = pooled(pool);
+		const requests = producer.requests();
+		const frame = (key: bigint) => ({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) });
+		requests.dropGroups(0n, 1n);
+		producer.appendGroup(frame(3n)).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		requests.createGroup(frame(0n)).finish();
+		const reader = producer
+			.subscribe(withMax({ ranges: [{ start: 1n, end: 1n }], delay: { max: null } }))
+			.ordered();
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		expect(() => fill?.accept(1n)).toThrow(Skipped);
+		fill?.close();
+		reader.close();
+		requests.close();
+		producer.close();
+	});
+});
+
+test("an expired local drop stays missing while the next group is the live edge", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = pooled(pool);
+		const requests = producer.requests();
+		requests.dropGroups(0n, 1n);
+		producer.appendGroup({ timestamp: Timestamp.unscaled(1n), payload: new Uint8Array(1) }).finish();
+		requests.close();
+		await clock.advance(3000);
+		pool.sweep();
+		const reader = producer.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: null } })).ordered();
+		expect(reader.tryNextItem()).toMatchObject({ kind: "gap", start: 0n, end: 1n });
+		reader.close();
+		producer.close();
+	});
+});
+
+test("publisher skip boundary retires in key order regardless of cached groups", async () => {
+	await withClock(async (clock) => {
+		const pool = new cache.Pool({ expiry: Duration.millis(1000) });
+		const producer = pooled(pool);
+		const frame = (key: bigint) => ({ timestamp: Timestamp.unscaled(key), payload: new Uint8Array(1) });
+		// One more than the 1024-run window, with every group still cached.
+		for (let key = 0n; key <= 2050n; key += 2n) producer.appendGroup(frame(key)).finish();
+		const check = () => {
+			const reader = producer.subscribe(withMax({ delay: { max: null } }));
+			expect(reader.isSkipped(1n, 2n)).toBe(false);
+			expect(reader.isSkipped(3n, 4n)).toBe(true);
+			reader.close();
+		};
+		check();
+		producer.appendGroup(frame(2051n)).finish();
+		await clock.advance(3000);
+		pool.sweep();
+		check();
+		const requests = producer.requests();
+		requests.createGroup(frame(0n)).finish();
+		expect(() => requests.createGroup(frame(1n))).toThrow(Skipped);
+
+		// A handler answering the oldest miss must reach its reader even at the cap.
+		const reader = producer
+			.subscribe(withMax({ ranges: [{ start: 1n, end: 1n }], delay: { max: null } }))
+			.ordered();
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end]).toEqual([1n, 2n]);
+		requests.skipGroups(1n, 2n);
+		fill?.close();
+		expect(reader.tryNextSkip()).toEqual({ start: 1n, end: 2n });
+		reader.close();
+		requests.close();
+		producer.close();
+	});
+});
+
+// A history-backed skip kept above the track's edge is dated once the edge passes it, so an expiry
+// scan past its window forgets it with no other drop to rearm it. A closed track with no handler
+// keeps its skip for late readers, as a live-only one does. Mirrors Rust
+// `a_kept_local_skip_expires_once_the_edge_passes_it`.
+test("a kept local skip expires once the edge passes it, but not once a live-only track closes", async () => {
 	await withClock(async (clock) => {
 		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
 		const passed = pooled(pool);
 		const closed = pooled(pool, "closed");
+		using _requests = passed.requests();
 		hooks.skipTrackGroups(passed, 0n, 10n);
 		hooks.skipTrackGroups(closed, 0n, 10n);
 		await clock.advance(3_000);
@@ -144,13 +635,14 @@ test("a kept local skip expires once the edge passes it or the track closes", as
 
 		closed.close();
 		await clock.advance(1_500);
-		expect(dropsHeld(closed)).toEqual([]);
+		expect(dropsHeld(closed)).toEqual([0n]);
 	});
 });
 
 // A final drop ends a group still arriving, but leaves one that finished here to every reader, as a
 // group arriving after its drop replaces it. Mirrors Rust `a_final_drop_leaves_a_finished_group`.
 test("a final drop leaves a finished group", async () => {
+	onTestFinished(new Manual().install().close);
 	const producer = pooled(new cache.Pool());
 	hooks.receiveTrack(producer);
 	hooks.createEmpty(producer, 0n).finish();
@@ -357,9 +849,9 @@ test("only a whole fill clears an unscoped drop", async () => {
 		for (const hole of [dropHole(), { reason: "old" } as const]) {
 			const producer = new TrackProducer("test", { maxAge: null });
 			hooks.dropTrackGroups(producer, 0n, 1n, hole);
-			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([0n]);
-			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([]);
 			expect(await cached(producer)).toEqual([0n]);
 			producer.close();
@@ -423,7 +915,7 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
 		hooks.abortGroup(
-			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }),
+			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY }),
 			new Error("archive failed"),
 		);
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
@@ -442,11 +934,12 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 // A failed fill answer a reader still holds stays readable, and reclaimable by the pool: it leaves
 // delivery, not the cache, as Rust keeps a spent fetch-only slot until its scan reclaims it.
 test("a held failed fill answer stays readable", async () => {
+	onTestFinished(new Manual().install().close);
 	const pool = new cache.Pool({});
 	const producer = pooled(pool);
 	hooks.receiveTrack(producer);
 	const reader = producer.subscribe({ ranges: [{}] });
-	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true });
+	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY });
 	answer.writeFrame({ payload: new Uint8Array(10_000), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(1n);

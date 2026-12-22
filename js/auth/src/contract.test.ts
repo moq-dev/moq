@@ -249,6 +249,24 @@ test("hidden exclusions nest under publish, written as the Rust crate writes the
 	}
 });
 
+test("a tunnel-only grant is useful, spelled as the Rust crate writes it", () => {
+	const grant: Grant = { dial: ["svc"], accept: [""] };
+	expect(GrantSchema.parse(grant)).toEqual(grant);
+	// An older relay refuses even an empty verb, so parsing drops it.
+	const media = GrantSchema.parse({ publish: ["a"], dial: [], accept: [] });
+	expect(Object.keys(media)).toEqual(["publish"]);
+	for (const bad of [
+		{ dial: [], accept: [] },
+		{ dial: ["svc/**"] },
+		{ accept: ["**"] },
+		{ dial: "svc" },
+		{ accept: { path: ["svc"], rate: 1000 } },
+		{ publish: [""], dial: null },
+	]) {
+		expect(GrantSchema.safeParse(bad).success).toBe(false);
+	}
+});
+
 test("a grant with a field the relay does not know is refused", () => {
 	for (const extra of [{ publish_rate: 8000 }, { upstream: true }, { future: {} }, { link: "downstream" }]) {
 		expect(GrantSchema.safeParse({ publish: [""], ...extra }).success).toBe(false);
@@ -293,6 +311,37 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 	}
 	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
+});
+
+test("a refusal detail reads as absent when invalid, keeping the reason", () => {
+	expect(RefusalSchema.parse({ reason: "forbidden", detail: "plan-limit", tier: "edge" })).toEqual({
+		reason: "forbidden",
+		detail: "plan-limit",
+		tier: "edge",
+	});
+	for (const detail of ["Quota", "", "a".repeat(33), 42, null]) {
+		const parsed = RefusalSchema.parse({ reason: "forbidden", detail, tier: "edge" });
+		expect(parsed.reason).toBe("forbidden");
+		expect(parsed.tier).toBe("edge");
+		expect(parsed.detail).toBeUndefined();
+	}
+	expect(RefusalSchema.parse({ reason: "forbidden" }).detail).toBeUndefined();
+});
+
+test("a forbidden end parses as the Rust vector, with the refusal detail", () => {
+	// What `moq_auth::Request` serializes a session a re-check forbade to.
+	const request = RequestSchema.parse(
+		JSON.parse(
+			'{"id":"00ff","event":"end","reason":"forbidden","duration":1.5,"bytes":{"sent":1,"received":2},"node":"relay-1","transport":"quic","path":"/room","detail":"plan-limit"}',
+		),
+	);
+	if (request.event !== "end") throw new Error("expected an end");
+	expect(request.reason).toBe("forbidden");
+	expect(request.detail).toBe("plan-limit");
+
+	// A relay that predates the field sends none.
+	const { detail: _, ...older } = request;
+	expect(RequestSchema.parse(older)).toEqual(older);
 });
 
 test("a refusal root reads normalized, and as absent when no path can spell it", () => {

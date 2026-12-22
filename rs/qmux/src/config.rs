@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "native")]
 use kio::clock::Instant;
 use kuic::{Limits, VarInt, connection::mux};
 
@@ -47,7 +48,7 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data. A rate cap is refused: QMux never paces.
+	/// unacknowledged outgoing data. A rate cap is refused: use the session pacer instead.
 	pub limits: Limits,
 
 	/// Close the session after this long without hearing from the peer, or `None` to never time
@@ -119,6 +120,7 @@ impl Config {
 	}
 
 	/// This config with the out-of-band negotiation's outcome applied.
+	#[cfg(feature = "native")]
 	pub(crate) fn with_negotiated(self, version: Version, protocol: Option<String>) -> Self {
 		Self {
 			version,
@@ -143,6 +145,7 @@ impl Config {
 	///
 	/// Refuses a zero timeout here, before the transport's own handshake starts, as
 	/// [`to_mux`](Self::to_mux) does for the wait on the peer's parameters.
+	#[cfg(feature = "native")]
 	pub(crate) fn handshake_deadline(&self) -> Result<Option<Instant>, crate::Error> {
 		match self.handshake_timeout {
 			Some(timeout) if timeout.is_zero() => Err(crate::Error::InvalidConfig("zero handshake_timeout")),
@@ -152,6 +155,7 @@ impl Config {
 
 	/// This config with only what is left of `deadline` to wait for the peer's parameters,
 	/// failing as [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once none is left
+	#[cfg(feature = "native")]
 	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Self, crate::Error> {
 		if let Some(deadline) = deadline {
 			let left = deadline.saturating_duration_since(kio::clock::now());
@@ -165,6 +169,7 @@ impl Config {
 
 	/// Refuse this config if any of the `offered` wire-format ALPNs would, before the peer
 	/// picks one
+	#[cfg(feature = "native")]
 	pub(crate) fn check_offered(&self, offered: &[String]) -> Result<(), crate::Error> {
 		for alpn in offered {
 			let (version, _) = crate::alpn::parse(Some(alpn))?;
@@ -216,7 +221,7 @@ impl Config {
 	}
 }
 
-/// Refuse limits a peer would refuse, a rate cap (QMux never paces, so only
+/// Refuse limits a peer would refuse, a rate cap (only
 /// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
 /// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
 /// smaller one could stall the session.
@@ -224,9 +229,7 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
 	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
 	if capped(limits.receive_rate) || capped(limits.send_rate) {
-		return Err(crate::Error::InvalidConfig(
-			"qmux does not pace, so it takes no rate cap",
-		));
+		return Err(crate::Error::InvalidConfig("use Session::pacer for rate caps"));
 	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
@@ -240,6 +243,7 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 
 /// Run one step of a handshake bounded by `deadline`, failing as
 /// [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once it passes
+#[cfg(feature = "native")]
 pub(crate) async fn within<F: IntoFuture>(deadline: Option<Instant>, step: F) -> Result<F::Output, crate::Error> {
 	match deadline {
 		Some(deadline) => kio::clock::timeout_at(deadline, step)
@@ -312,7 +316,7 @@ mod tests {
 		assert!(config.to_mux().is_ok());
 	}
 
-	/// QMux never paces, so a rate cap is refused at construction as `Session::set_limits` refuses
+	/// A rate cap is refused at construction as `Session::set_limits` refuses
 	/// it later, while an explicit "no cap" is fine.
 	#[test]
 	fn a_rate_cap_is_refused() {

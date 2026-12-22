@@ -79,7 +79,7 @@ pub struct Connect {
 	pub url: Url,
 
 	/// Which resolved destinations to dial. Defaults to every address.
-	pub policy: moq_net::DialPolicy,
+	pub policy: kuic_sock::DialPolicy,
 
 	/// The TLS client configuration for `rtmps://`, which requires one.
 	pub tls: Option<std::sync::Arc<rustls::ClientConfig>>,
@@ -505,7 +505,8 @@ impl<S: Stream> Client<S> {
 	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`, at a
 	/// non-error level) ends cleanly: the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
-	/// future ends the linger early. A connection that drops first closes the broadcast at once.
+	/// future ends the linger early. A connection that drops first, or the ingest's
+	/// [stop](moq_mux::Ingest::stop), finishes the broadcast and closes it at once.
 	pub async fn pull(mut self, pull: Pull<'_>) -> Result<()> {
 		let Pull {
 			stream_key,
@@ -519,15 +520,22 @@ impl<S: Stream> Client<S> {
 			.map_err(|e| crate::Error::Session(format!("rtmp request play: {e:?}")))?;
 		self.work.push_back(request);
 		self.metadata = crate::metadata::Dropped::new(path.as_str());
-		self.await_event(Direction::Play).await?;
+		tokio::select! {
+			biased;
+			() = ingest.stop.stopped() => return Ok(()),
+			result = self.await_event(Direction::Play) => result?,
+		}
 
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (ingest.live_edges).map(|limit| origin.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(origin);
 		let mut publisher = Publisher::new(origin, path.as_str(), ingest.catalog())?;
 
 		// The stream key is the ingest credential (`rtmp://host/<app>/<key>`), so the
 		// app and broadcast path stand in for it.
 		tracing::info!(app = %self.app, %path, identity = %publisher.route.identity(), "rtmp play accepted by remote");
 
-		let result = self.pull_media(&mut publisher).await;
+		let result = self.pull_media(&mut publisher, &ingest.stop).await;
 		match result {
 			// A clean end: serve the finished broadcast for the linger, so a subscriber that
 			// arrives after the end still gets the tail. The remote is done, so hang up first.
@@ -537,12 +545,16 @@ impl<S: Stream> Client<S> {
 				match publisher.finish(linger) {
 					Ok(publisher) => {
 						tracing::info!(%path, ?linger, "rtmp play completed, serving the finished broadcast");
-						publisher.wait().await;
+						tokio::select! {
+							() = publisher.wait() => {}
+							() = ingest.stop.stopped() => {}
+						}
 					}
 					Err(err) => tracing::debug!(%err, "error finishing RTMP pull"),
 				}
 			}
-			// The connection dropped without completing the play: flush, then close at once.
+			// The connection dropped without completing the play, or the ingest stopped: flush,
+			// then close at once.
 			Ok(false) => {
 				if let Err(err) = publisher.close() {
 					tracing::debug!(%err, "error closing RTMP pull");
@@ -556,21 +568,22 @@ impl<S: Stream> Client<S> {
 	}
 
 	/// Read FLV tags from the remote and feed them to `publisher` until the remote
-	/// completes the play (`true`) or the connection closes (`false`).
+	/// completes the play (`true`), or the connection closes or `stop` fires (`false`).
 	///
 	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller, which
 	/// drops the publisher unfinished rather than finishing it.
-	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<bool> {
+	async fn pull_media(&mut self, publisher: &mut Publisher, stop: &moq_mux::Stop) -> anyhow::Result<bool> {
 		let mut buffer = [0u8; READ_BUFFER];
 
 		// Drain anything queued alongside the play-accepted event (the server can bundle
 		// the first media messages in the same read), then keep reading.
 		let queued = std::mem::take(&mut self.work);
-		if self.pull_results(queued, publisher).await? {
+		if self.pull_results(queued, publisher, stop).await? {
 			return Ok(true);
 		}
 		loop {
 			let n = tokio::select! {
+				() = stop.stopped() => return Ok(false),
 				result = self.stream.read(&mut buffer) => result?,
 				_ = kio::clock::sleep_until(publisher.media_deadline) => anyhow::bail!("remote sent no RTMP media before timeout"),
 			};
@@ -581,7 +594,7 @@ impl<S: Stream> Client<S> {
 				.session
 				.handle_input(&buffer[..n])
 				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-			if self.pull_results(results, publisher).await? {
+			if self.pull_results(results, publisher, stop).await? {
 				return Ok(true);
 			}
 		}
@@ -594,15 +607,18 @@ impl<S: Stream> Client<S> {
 		&mut self,
 		results: impl IntoIterator<Item = ClientSessionResult>,
 		publisher: &mut Publisher,
+		stop: &moq_mux::Stop,
 	) -> Result<bool> {
 		for result in results {
 			match result {
 				ClientSessionResult::OutboundResponse(packet) => {
-					kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes))
-						.await
-						.map_err(|_| {
-							crate::Error::Session("remote blocked RTMP control output before the media deadline".into())
-						})??;
+					tokio::select! {
+						() = stop.stopped() => return Ok(false),
+						result = kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes)) => {
+							result
+								.map_err(|_| crate::Error::Session("remote blocked RTMP control output before the media deadline".into()))??;
+						}
+					}
 				}
 				ClientSessionResult::RaisedEvent(event) => match event {
 					// A timestamp restart ends this publisher; isolated malformed tags are skipped.
@@ -616,10 +632,13 @@ impl<S: Stream> Client<S> {
 							.push(flv::TAG_AUDIO, timestamp.value, &data)
 							.map_err(crate::Error::session)?;
 					}
-					// Codec config arrives in the sequence-header tags, so script
-					// data isn't forwarded.
-					ClientSessionEvent::StreamMetadataReceived { .. }
-					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// Codec config arrives in the sequence-header tags, so only the rates are read.
+					ClientSessionEvent::StreamMetadataReceived { metadata } => {
+						if !publisher.describe(&metadata).map_err(crate::Error::session)? {
+							self.metadata.record();
+						}
+					}
+					ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
 					// An error level or failure code fails the play, even on a completion code.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
 						if error || is_status_failure(&code) =>
@@ -649,19 +668,33 @@ impl<S: Stream> Client<S> {
 	async fn await_event(&mut self, direction: Direction) -> Result<()> {
 		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, async {
 			let mut buffer = [0u8; READ_BUFFER];
+			let mut described = None;
 			loop {
 				while let Some(result) = self.work.pop_front() {
 					match result {
 						ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
 						ClientSessionResult::RaisedEvent(event) => match (direction, event) {
 							(Direction::Publish, ClientSessionEvent::PublishRequestAccepted)
-							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => return Ok(()),
-							// Script data can precede Play.Start; count it without keeping the payload.
-							(
-								Direction::Play,
-								ClientSessionEvent::StreamMetadataReceived { .. }
-								| ClientSessionEvent::UnhandleableAmf0Data { .. },
-							) => self.metadata.record(),
+							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => {
+								// Read again ahead of the media it describes.
+								if let Some(metadata) = described {
+									let event = ClientSessionEvent::StreamMetadataReceived { metadata };
+									self.work.push_front(ClientSessionResult::RaisedEvent(event));
+								}
+								return Ok(());
+							}
+							// Script data can precede Play.Start: keep only the last description stating a
+							// rate, and count the rest without its payload.
+							(Direction::Play, ClientSessionEvent::StreamMetadataReceived { metadata }) => {
+								if crate::metadata::Rates::of(&metadata).is_none()
+									|| described.replace(metadata).is_some()
+								{
+									self.metadata.record();
+								}
+							}
+							(Direction::Play, ClientSessionEvent::UnhandleableAmf0Data { .. }) => {
+								self.metadata.record()
+							}
 							// A refused publish/play arrives as an `_error`, or as an onStatus
 							// *failure* code; surface it instead of hanging until the peer closes.
 							(Direction::Publish, ClientSessionEvent::PublishRequestRejected { code, description })
@@ -972,6 +1005,16 @@ impl Publisher {
 		flv::import(&mut self.importer, tag_type, timestamp, body)
 	}
 
+	/// Declare the rates the remote's `onMetaData` states, returning whether it states any. Not media,
+	/// so it leaves the deadline alone.
+	fn describe(&mut self, metadata: &kodecs_rtmp::sessions::StreamMetadata) -> anyhow::Result<bool> {
+		let Some(rates) = crate::metadata::Rates::of(metadata) else {
+			return Ok(false);
+		};
+		flv::import(&mut self.importer, flv::TAG_SCRIPT, 0, &rates.script())?;
+		Ok(true)
+	}
+
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
 	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
@@ -1131,7 +1174,8 @@ mod tests {
 				client.work.push_back(ClientSessionResult::OutboundResponse(packet));
 			}
 			let start = kio::clock::Instant::now();
-			let mut pull = Box::pin(client.pull_media(&mut publisher));
+			let stop = moq_mux::Stop::default();
+			let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
 			assert!(futures::poll!(pull.as_mut()).is_pending());
 			tokio::time::advance(crate::server::PUBLISH_IDLE_TIMEOUT).await;
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
@@ -1140,6 +1184,56 @@ mod tests {
 			drop(publisher);
 		}
 	}
+	/// A stop ends a pull's media as a closed connection does, which finishes and closes the
+	/// broadcast at once rather than lingering.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_ends_the_pull_at_once() {
+		let (stream, _peer) = tokio::io::duplex(1024);
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session: ClientSession::new(ClientSessionConfig::new()),
+			work: VecDeque::new(),
+			app: "live".into(),
+			metadata: Default::default(),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "stopped", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
+		let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
+		assert!(futures::poll!(pull.as_mut()).is_pending());
+		stop.stop();
+		assert!(matches!(
+			futures::poll!(pull.as_mut()),
+			std::task::Poll::Ready(Ok(false))
+		));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_interrupts_a_blocked_pull_control_write() {
+		let (stream, _peer) = tokio::io::duplex(1);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let (packet, _) = session.send_ping_request().unwrap();
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session,
+			work: VecDeque::from([ClientSessionResult::OutboundResponse(packet)]),
+			app: "live".into(),
+			metadata: Default::default(),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "blocked", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
+		let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
+		assert!(futures::poll!(pull.as_mut()).is_pending());
+		stop.stop();
+		assert!(matches!(
+			futures::poll!(pull.as_mut()),
+			std::task::Poll::Ready(Ok(false))
+		));
+	}
+
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
@@ -1166,9 +1260,10 @@ mod tests {
 		};
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
 		client.await_event(Direction::Play).await.unwrap();
 		let queued = std::mem::take(&mut client.work);
-		client.pull_results(queued, &mut publisher).await.unwrap();
+		client.pull_results(queued, &mut publisher, &stop).await.unwrap();
 		assert_eq!(client.metadata.count, 2);
 		drop(publisher.finish(Duration::ZERO).unwrap());
 		drop(client);
@@ -1206,11 +1301,12 @@ mod tests {
 			};
 			let origin = moq_tokio::origin::spawn();
 			let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+			let stop_signal = moq_mux::Stop::default();
 			let stop = ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode {
 				code: "NetStream.Play.Stop".into(),
 				error,
 			});
-			let result = client.pull_results([stop], &mut publisher).await;
+			let result = client.pull_results([stop], &mut publisher, &stop_signal).await;
 			assert_eq!(result.ok(), clean.then_some(true));
 			drop(publisher);
 		}
@@ -1231,8 +1327,9 @@ mod tests {
 		};
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
 		let finished = ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackFinished);
-		let result = client.pull_results([finished], &mut publisher).await;
+		let result = client.pull_results([finished], &mut publisher, &stop).await;
 		assert_eq!(result.ok(), Some(true));
 		drop(publisher);
 	}
@@ -1353,6 +1450,95 @@ mod tests {
 			assert_eq!(start.elapsed(), linger, "push={push}");
 			assert!(copy.is_closed());
 		}
+	}
+
+	/// Accepting a push, pulling a play, and opening an importer each give the publisher the
+	/// ingest's `live_edges` in place of the caller's budget, which `None` keeps.
+	#[tokio::test(start_paused = true)]
+	async fn every_ingest_applies_its_live_edge_limit() {
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let path = || moq_net::Path::from_static("live/cam0");
+		let wait = Duration::from_secs(1);
+		let bounded = moq_mux::Ingest::default();
+		let mut inherited = moq_mux::Ingest::default();
+		inherited.live_edges = None;
+		for (ingest, push) in [
+			(&bounded, true),
+			(&bounded, false),
+			(&inherited, true),
+			(&inherited, false),
+		] {
+			let upstream = moq_tokio::origin::spawn();
+			let downstream = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let (_broadcast, _catalog, _importer) = source(&upstream);
+			let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+			let (served, publisher, config) = (upstream.consume(), downstream.clone(), ingest.clone());
+			let server = tokio::spawn(async move {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
+					Request::Publish(publish) => {
+						let mut import = Import::new(&publisher, path());
+						import.ingest = config;
+						publish.accept(import).await
+					}
+					Request::Play(play) => play.accept(Export::new(&served, path())).await,
+				}
+			});
+			let (origin, publisher, config) = (upstream.consume(), downstream.clone(), ingest.clone());
+			let client = tokio::spawn(async move {
+				let client = Client::with_stream(client_io, &live_url()).await.unwrap();
+				match push {
+					true => client.publish(Push::new("cam0", exported(origin).await)).await,
+					false => {
+						let mut pull = Pull::new("cam0", &publisher, path());
+						pull.ingest = config;
+						client.pull(pull).await
+					}
+				}
+			});
+			let kept = cached(&downstream.consume(), "live/cam0", wait).await;
+			assert_eq!(kept, ingest.live_edges.is_some(), "push {push}");
+			server.abort();
+			client.abort();
+		}
+		for ingest in [bounded, inherited] {
+			let origin = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let applied = ingest.live_edges.is_some();
+			let mut import = Import::new(&origin, path());
+			import.ingest = ingest;
+			let mut importer = import.open().unwrap();
+			let mut header = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+			header.extend_from_slice(&[0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x1f]);
+			header.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]);
+			let keyframe = vec![0x17, 0x01, 0, 0, 0, 0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+			for data in [header, keyframe] {
+				importer
+					.push(&Message::new(MessageKind::Video, data.into(), 0))
+					.unwrap();
+			}
+			let kept = cached(&origin.consume(), "live/cam0", wait).await;
+			assert_eq!(kept, applied, "an opened importer");
+		}
+	}
+
+	/// Whether the publisher at `path` still caches its catalog and its first rendition's newest group
+	/// once it settles, looked for until `wait`. With a budget of nothing, each frame written sheds
+	/// what the other tracks hold.
+	async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) -> bool {
+		async fn first(broadcast: &moq_net::broadcast::Consumer, name: &str) -> Option<bytes::Bytes> {
+			let mut track = broadcast.track(name).ok()?.subscribe(None).await.ok()?;
+			let frame = track.recv_group().await.ok()??.read_frame().await.ok()??;
+			Some(frame.payload)
+		}
+		let probe = async {
+			let broadcast = origin.follow(path, None).ok()?.available().await.ok()??;
+			kio::clock::sleep(Duration::from_millis(300)).await;
+			let listed = first(&broadcast, hang::Catalog::DEFAULT_NAME).await?;
+			let catalog = hang::Catalog::<()>::from_slice(&listed).unwrap();
+			let mut names = catalog.video.renditions.keys().chain(catalog.audio.renditions.keys());
+			first(&broadcast, names.next()?).await
+		};
+		matches!(kio::clock::timeout(wait, probe).await, Ok(Some(_)))
 	}
 
 	/// A server that answers the publish or play with `_error` fails the client with

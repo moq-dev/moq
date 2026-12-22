@@ -82,8 +82,8 @@ pub(super) fn depth(codec: Codec, sps: &[u8]) -> usize {
 			.map(|sps| usize::from(h264_depth(&sps))),
 		// The reorder depth precedes the VUI, so a VUI this parser refuses
 		// leaves it readable.
-		Codec::H265 => kodecs_h265::Sps::parse(sps)
-			.or_else(|_| kodecs_h265::Sps::parse_without_vui(sps))
+		Codec::H265 => kodecs_h265::Sps::parse(sps, usize::MAX)
+			.or_else(|_| kodecs_h265::Sps::parse_without_vui(sps, usize::MAX))
 			.ok()
 			.map(|sps| sps.max_num_reorder_pics[usize::from(sps.max_sub_layers_minus1)].into()),
 		Codec::Av1 | Codec::Vp8 | Codec::Vp9 => Some(0),
@@ -263,3 +263,6 @@ mod tests {
 		assert_eq!(Vec::from(ready), [1, 2, 3]);
 	}
 }
+
+#[cfg(test)]
+mod history;

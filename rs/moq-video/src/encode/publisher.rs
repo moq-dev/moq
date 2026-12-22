@@ -40,9 +40,13 @@ enum Codecs {
 		split: moq_mux::codec::h265::Split,
 		import: moq_mux::codec::h265::Import,
 	},
+	Av1 {
+		split: moq_mux::codec::av1::Split,
+		import: moq_mux::codec::av1::Import,
+	},
 }
 
-/// Publishes already-encoded video frames as a moq track (avc3 / hev1 depending on the
+/// Publishes already-encoded video frames as a moq track (avc3 / hev1 / av01 depending on the
 /// codec), for a caller that runs its own encoder.
 ///
 /// The `moq_mux::codec` importer for the codec handles catalog registration and framing.
@@ -80,6 +84,10 @@ impl Publisher {
 				split: moq_mux::codec::h265::Split::new(),
 				import: moq_mux::codec::h265::Import::new(track, reserved, rendition_hint(rendition))?,
 			},
+			hang::catalog::VideoCodec::AV1(_) => Codecs::Av1 {
+				split: moq_mux::codec::av1::Split::new(),
+				import: moq_mux::codec::av1::Import::new(track, reserved, rendition_hint(rendition))?,
+			},
 			// Unreachable via `Config::probe`, which only encodes what `Codec` covers.
 			other => {
 				return Err(Error::codec(anyhow::anyhow!(
@@ -103,12 +111,16 @@ impl Publisher {
 		match &self.codecs {
 			Codecs::H264 { import, .. } => import.track(),
 			Codecs::H265 { import, .. } => import.track(),
+			Codecs::Av1 { import, .. } => import.track(),
 		}
 	}
 
 	/// The group past the largest published while a subscriber asks for one, which the next
 	/// frame should open with a keyframe, or `None` while the largest serves.
-	#[cfg_attr(not(feature = "capture"), allow(dead_code, reason = "only capture forces keyframes"))]
+	#[cfg_attr(
+		not(feature = "capture"),
+		expect(dead_code, reason = "only capture forces keyframes")
+	)]
 	pub(crate) fn wanted(&self) -> Option<u64> {
 		let track = self.track();
 		let asked = track.demand().poll_refresh(&kio::Waiter::noop());
@@ -134,6 +146,11 @@ impl Publisher {
 				frames.extend(split.flush(timestamp)?);
 				import.decode(frames)?;
 			}
+			Codecs::Av1 { split, import } => {
+				let mut frames = split.decode(&encoded.payload, timestamp)?;
+				frames.extend(split.flush(timestamp)?);
+				import.decode(frames)?;
+			}
 		}
 		Ok(())
 	}
@@ -149,6 +166,7 @@ impl Publisher {
 		match &mut self.codecs {
 			Codecs::H264 { import, .. } => import.discontinuity()?,
 			Codecs::H265 { import, .. } => import.discontinuity()?,
+			Codecs::Av1 { import, .. } => import.discontinuity()?,
 		}
 		Ok(())
 	}
@@ -166,16 +184,18 @@ impl Publisher {
 		match &mut self.codecs {
 			Codecs::H264 { import, .. } => import.set_enabled(enabled)?,
 			Codecs::H265 { import, .. } => import.set_enabled(enabled)?,
+			Codecs::Av1 { import, .. } => import.set_enabled(enabled)?,
 		}
 		Ok(())
 	}
 
 	/// Report capture frames the encoder never saw, in the catalog's stats.
-	#[cfg_attr(not(feature = "capture"), allow(dead_code, reason = "only capture skips frames"))]
+	#[cfg_attr(not(feature = "capture"), expect(dead_code, reason = "only capture skips frames"))]
 	pub(crate) fn report_skipped(&self, frames: u64) {
 		match &self.codecs {
 			Codecs::H264 { import, .. } => import.report_skipped(frames),
 			Codecs::H265 { import, .. } => import.report_skipped(frames),
+			Codecs::Av1 { import, .. } => import.report_skipped(frames),
 		}
 	}
 
@@ -184,6 +204,7 @@ impl Publisher {
 		match &self.codecs {
 			Codecs::H264 { import, .. } => import.report_bitrate(bitrate),
 			Codecs::H265 { import, .. } => import.report_bitrate(bitrate),
+			Codecs::Av1 { import, .. } => import.report_bitrate(bitrate),
 		}
 	}
 
@@ -197,6 +218,7 @@ impl Publisher {
 		let track = match self.codecs {
 			Codecs::H264 { import, .. } => import.finish()?,
 			Codecs::H265 { import, .. } => import.finish()?,
+			Codecs::Av1 { import, .. } => import.finish()?,
 		};
 		Ok(Finished { track })
 	}

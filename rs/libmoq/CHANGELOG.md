@@ -7,13 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `moq_decode_audio_read_format` reports the decoded PCM rate and channel count for a read until you free it, even after the terminal callback.
-
 ### Changed
 
+- `moq_encode_video_frame` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - A metadata reader also reads in start order and reports the groups it skipped as gaps, as a raw reader does.
+- A `moq_publish_track_requests` handler no longer ends when its track is freed: it goes on serving the groups below where the track ended until the broadcast closes, or a reader still on the track renews it, which ends it with code 0. Call `moq_publish_requests_cancel` to stop it sooner.
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/libmoq-v0.22.3...libmoq-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/libmoq-v0.22.2...libmoq-v0.22.3) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/libmoq-v0.22.1...libmoq-v0.22.2) - 2026-12-08
+
+### Fixed
+
+- *(moq-net)* lite-07 honors a local() consumer's horizon ([#10935](https://github.com/moq-dev/moq/pull/10935))
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/libmoq-v0.22.0...libmoq-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
 
 ## [0.22.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.28...libmoq-v0.22.0) - 2026-12-06
 

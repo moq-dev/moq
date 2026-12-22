@@ -316,7 +316,7 @@ pub struct MoqDatagram {
 /// Caller-provided video catalog fields for [`MoqVideoInit`].
 ///
 /// Every field is optional and fills only a gap the stream leaves; a value the stream detects wins.
-/// The MSF catalog declares a bitrate or frame rate only when it is hinted here.
+/// The catalog declares a bitrate or frame rate only when it is hinted here.
 /// Publishing the catalog before the first keyframe needs at least the codec, which comes from the
 /// [`MoqVideoInit`] format. Audio has no equivalent: it resolves entirely from its init bytes.
 #[derive(Clone, Default, uniffi::Record)]
@@ -584,6 +584,17 @@ impl MoqMediaTimebase {
 		})?;
 		Ok(handle)
 	}
+
+	/// Release this timebase, as dropping the handle does but without waiting for a garbage
+	/// collector. Existing imports keep their offset, a later import naming it fails with
+	/// `Closed`, and closing again is a no-op.
+	pub fn close(&self) {
+		if let Some(broadcast) = self.broadcast.upgrade()
+			&& let Some(state) = broadcast.state.lock().unwrap().open()
+		{
+			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
+		}
+	}
 }
 
 impl MoqMediaTimebase {
@@ -608,11 +619,7 @@ impl MoqMediaTimebase {
 
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
-		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().open()
-		{
-			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
-		}
+		self.close();
 	}
 }
 
@@ -1356,6 +1363,12 @@ impl MoqMediaTrackProducer {
 		))
 	}
 
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
+	}
+
 	/// Write `frame` to this track.
 	///
 	/// The importer derives keyframe status from the bitstream, so a [`MoqFrame`] carries only the
@@ -1521,6 +1534,12 @@ impl MoqMediaTrackStreamProducer {
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
 	/// Push raw stream bytes (e.g. Annex-B H.264 from an encoder). The importer frames whole access
@@ -2393,6 +2412,24 @@ mod timebase_tests {
 				"shared={shared}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_closed_timebase_is_refused() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let timebase = MoqMediaTimebase::new(broadcast.clone()).unwrap();
+		timebase.close();
+		timebase.close();
+		let init = MoqContainerInit {
+			format: MoqContainerFormat::fmp4(),
+			data: Vec::new(),
+			timebase: Some(timebase),
+		};
+		assert!(matches!(
+			MoqMediaContainerProducer::new(&broadcast, init),
+			Err(MoqError::Closed)
+		));
+		assert!(broadcast.with_state(|state| Ok(state.timebases.is_empty())).unwrap());
 	}
 
 	#[test]

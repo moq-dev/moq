@@ -4,7 +4,7 @@ description = "Sans-IO QUIC state machine for MoQ, forked from quinn-proto"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -31,6 +31,11 @@ _quiesce = []
 # `_` keeps it out of the API diff, and the public path API replaces it. Needs `_fuzz`.
 _multipath = []
 
+# Exposes `sim::retransmitted_stream_bytes`, this thread's count of STREAM payload bytes sent
+# again, with which moq-relay's simulated benches measure retransmission across a fault. Private:
+# the leading `_` keeps it out of the API diff, and any release may change it. Needs `sim`.
+_retransmits = ["sim"]
+
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
 # provider, so its token secrets run on rind, and `sim::Clock`, the wall clock its harness and
@@ -50,12 +55,15 @@ lru-slab = "0.1.2"
 moq-crypto = { workspace = true, features = ["provider"] }
 qlog = { workspace = true }
 rand = { workspace = true }
-# The Retry integrity tag, which rustls offers no other provider's AES-128 for.
+# The Retry integrity tag, which rustls offers no other provider's AES-128 for, and the
+# reset key's HMAC on a rind provider, which keeps the padded key's midstates rustls has no
+# type for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
 # 0.23.47 added `read_hs_in_space`, which refuses a handshake message split across spaces
 # (0.23.33 added the per-path packet key methods RFC 10069 multipath seals with).
 rustls = { version = "0.23.47", default-features = false, features = ["std"] }
+siphasher = { workspace = true }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
@@ -68,9 +76,10 @@ cpu-time = "1.0.0"
 hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
-kla = { workspace = true }
-# The candidate controllers and BBR3's delay bound the simulated comparisons run.
-kongest = { path = "../kongest", features = ["lab"] }
+klaw = { workspace = true }
+# The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
+# ablations the probe suite's nightly guards hold KBR against.
+kongest = { path = "../kongest", features = ["lab", "_ablation"] }
 # The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
 # tests drive, and the path limit the benches set.
 kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }
@@ -148,6 +157,7 @@ required-features = ["_fuzz"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"

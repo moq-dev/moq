@@ -482,7 +482,6 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		);
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
-	transport.address_discovery = quic.address_discovery.into();
 	transport.idle_timeout = quic.idle_timeout;
 	transport.limits.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;

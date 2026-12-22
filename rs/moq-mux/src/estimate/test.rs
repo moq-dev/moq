@@ -4,6 +4,43 @@ fn at(ms: u64) -> Instant {
 	Instant::ZERO.saturating_add(Duration::from_millis(ms))
 }
 
+#[derive(serde::Deserialize)]
+struct SwitchCase {
+	every: u64,
+	warm: u64,
+	joining: u64,
+	replacement: u64,
+	expected: u64,
+}
+
+#[test]
+fn switch_during_join_conforms_to_shared_corpus() {
+	let case: SwitchCase = serde_json::from_str(include_str!(
+		"../../../../doc/concept/audio-jitter/estimator/switch-during-join.json"
+	))
+	.unwrap();
+	let target = || Target::new(Mode::Auto(Duration::ZERO), None);
+	let media = |i| Duration::from_millis(i * case.every);
+	let mut warm = target();
+	for i in 0..case.warm {
+		warm.observe(at(i * case.every), media(i));
+	}
+	let mut joining = target();
+	joining.continue_from(&warm);
+	for i in 0..case.joining {
+		let arrival = at((case.warm + i) * case.every);
+		joining.backlog(arrival);
+		joining.observe(arrival, media(i));
+	}
+	let mut replacement = target();
+	replacement.continue_from(&joining);
+	for i in 0..case.replacement {
+		replacement.observe(at((case.warm + case.joining + i) * case.every), media(i));
+	}
+	assert_eq!(replacement.delay(), Duration::from_millis(case.expected));
+	assert_eq!(joining.delay(), Duration::from_millis(case.expected));
+}
+
 /// A newest-first replay lands the newer group first, so a backlog given up before
 /// anything was observed can land after the first observed frame. The join lasts until
 /// it did either way, so the frames held behind it fold nothing.

@@ -12,6 +12,7 @@ import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
 	MAX_SEGMENTS,
+	PrefixListSchema,
 	paths,
 	UnixSecondsSchema,
 	WireAccessSchema,
@@ -58,6 +59,9 @@ const RefusalRootSchema = z.pipe(
 		}
 	}),
 );
+
+/** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
+export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
 
 // A relay renders the tier as a metrics label; empty is the default tier.
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
@@ -253,6 +257,8 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
+		/** On a `forbidden` end, the detail of the refusal that ended it. Absent otherwise, and from a relay that predates it. */
+		detail: z.optional(RefusalDetailSchema),
 	}),
 ]);
 /** A value parsed by {@link RequestSchema}. */
@@ -268,6 +274,18 @@ const GrantWireSchema = z.strictObject({
 	publish: z.optional(PublishSchema),
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
 	subscribe: z.optional(WrittenAccessSchema),
+	/**
+	 * Where the session may dial 1:1 tunnels, as prefixes relative to the root. Never implied by
+	 * `publish` or `subscribe`, and written as bare prefixes (`svc`, never `svc/**`).
+	 *
+	 * A relay holds `dial` and `accept` for a transport that carries tunnels; a MoQ session has none.
+	 * A 0.22 relay that predates them, as every release up to 0.22.4 does, refuses a grant that names
+	 * one, and a relay before 0.22 ignores them, so send them only when the request's `relay` names a
+	 * release that carries them.
+	 */
+	dial: z.optional(PrefixListSchema),
+	/** Where the session may accept 1:1 tunnels, as prefixes relative to the root. Never implied by `publish` or `subscribe`. */
+	accept: z.optional(PrefixListSchema),
 	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
 	root: z.optional(GrantPathSchema),
 	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
@@ -308,8 +326,9 @@ const GrantWireSchema = z.strictObject({
  * the grant, and a reader that skipped it would widen the session. Read the request's
  * `relay` before sending a field newer than the relay that asks.
  *
- * TEMPORARY MIGRATION: parsing spells each prefix as the subtree pattern a relay before 0.22
- * reads (`foo/**`, `**`), and reads one spelled that way back as its prefix, so answer with
+ * TEMPORARY MIGRATION: parsing spells each `publish` and `subscribe` prefix as the subtree
+ * pattern a relay before 0.22 reads (`foo/**`, `**`), and reads one spelled that way back as its
+ * prefix, while `dial` and `accept` stay bare and refuse it, so answer with
  * the parsed grant: such a relay reads a bare `foo` as the one path `foo`. Any other wildcard
  * is refused. Removed with `readPrefix` in `wire.ts` over the next two version migrations.
  *
@@ -318,9 +337,13 @@ const GrantWireSchema = z.strictObject({
  */
 export const GrantSchema = z.pipe(
 	GrantWireSchema.check(
-		z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
-			message: "a grant must name something",
-		}),
+		z.refine(
+			(grant) =>
+				[grant.publish, grant.subscribe, grant.dial, grant.accept].some((role) => paths(role).length > 0),
+			{
+				message: "a grant must name something",
+			},
+		),
 		z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
 			message: "a grant that asks to be revalidated must expire",
 		}),
@@ -328,13 +351,24 @@ export const GrantSchema = z.pipe(
 			message: "a grant that names a link must not say it is not a peer",
 		}),
 	),
-	z.transform(linked),
+	z.transform(spelled),
 );
 /** A value parsed by {@link GrantSchema}. */
 export type Grant = z.infer<typeof GrantSchema>;
 
-/** TEMPORARY(0.22): `grant` with a legacy `peer: true` read as its link, and `peer: true` beside any link. */
-function linked<T extends { link?: Link; peer?: boolean }>({ link, peer, ...rest }: T): T {
+/**
+ * `grant` as the Rust crate writes it: without an empty `dial` or `accept`, which a relay that
+ * predates them refuses, and TEMPORARY(0.22) with a legacy `peer: true` read as its link, and
+ * `peer: true` beside any link.
+ */
+function spelled<T extends { dial?: string[]; accept?: string[]; link?: Link; peer?: boolean }>({
+	link,
+	peer,
+	...rest
+}: T): T {
+	const kept: Pick<T, "dial" | "accept"> = rest;
+	if (kept.dial?.length === 0) delete kept.dial;
+	if (kept.accept?.length === 0) delete kept.accept;
 	const read = link ?? (peer ? "peer" : undefined);
 	return (read === undefined ? rest : { ...rest, link: read, peer: true }) as T;
 }
@@ -347,6 +381,11 @@ export const RefusalSchema = z.object({
 	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
+	/**
+	 * The application's name for the refusal. An invalid detail is ignored,
+	 * preserving the reason.
+	 */
+	detail: z.optional(z.catch(z.optional(RefusalDetailSchema), undefined)),
 });
 /** A typed refusal returned by an admission decider. */
 export type Refusal = z.infer<typeof RefusalSchema>;

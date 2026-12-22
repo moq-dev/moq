@@ -30,7 +30,7 @@ just infra nix push nix-ci-moq-dev "${profiles[@]}"
 tools=(.#moq-libav .#moq-libav.wasm .#moq-libav.sources)
 # Instructions counts on x86_64 Linux and the weekly benchmarks time on ARM Linux.
 if [[ $system == *-linux ]]; then
-    tools+=(.#swole)
+    tools+=(.#swole .#visqol)
 fi
 nix build "${tools[@]}" --out-link "$roots/tools"
 just infra nix push nix-ci-moq-dev "$roots"/tools*
@@ -38,4 +38,4 @@ just infra nix push nix-ci-moq-dev "$roots"/tools*
 # `nix copy` skipped paths already uploaded, possibly weeks ago, so restart
 # their age now, while this commit is the newest Smoke may pin.
 just infra nix roots nix-ci-moq-dev "${GITHUB_SHA:?not set}" "dev-$system" "${profiles[@]}" "$roots"/tools*
-just infra nix refresh nix-ci-moq-dev "$GITHUB_SHA"
+just infra nix refresh nix-ci-moq-dev "$GITHUB_SHA" "dev-$system"

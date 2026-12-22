@@ -93,6 +93,12 @@ pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = moq_net::server::DEFAULT
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Declarative admission policy applied before a QUIC TLS handshake, for `moq-relay`'s
+	/// cluster listener via the private `_relay` feature.
+	#[cfg(any(feature = "_relay", test))]
+	#[usage(skip)]
+	#[serde(skip)]
+	pub pre_handshake: Option<PreHandshake>,
 	/// Listen for QUIC (UDP) on the given address. Defaults to `[::]:443`.
 	///
 	/// Text configuration accepts socket addresses and `host:port` names. Hostnames
@@ -245,6 +251,17 @@ pub struct Config {
 	#[usage(skip)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) quic: Option<crate::quic::Config>,
+}
+
+/// Bounds work that an untrusted QUIC source can hold before TLS completes.
+///
+/// Exposed via the private `_relay` feature for `moq-relay`'s cluster listener.
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Copy, Debug)]
+pub struct PreHandshake {
+	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
+	/// IPv6 /64 prefix.
+	pub max_per_source: std::num::NonZeroUsize,
 }
 
 /// QUIC stateless reset settings (`[listen.reset]`, `--listen-reset-*`).
@@ -540,6 +557,10 @@ impl Config {
 				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.reload.is_some(),
+				"tls.reload needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				self.preferred_v4.is_some(),
 				"--listen-preferred-v4 needs a QUIC listener (--listen)",
 			),
@@ -608,6 +629,8 @@ impl Config {
 			listen: _,
 			legacy: _,
 			quic: _,
+			#[cfg(any(feature = "_relay", test))]
+				pre_handshake: _,
 		} = self;
 
 		Ok(Resolved {
@@ -933,11 +956,14 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 9] = [
+		let cases: [(&str, Set); 10] = [
 			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+			("tls.reload", |c| {
+				c.tls.reload = Some(crate::tls::ReloadTrigger::default())
+			}),
 			("tls.resolver", |c| {
 				#[derive(Debug)]
 				struct NoCert;

@@ -3,7 +3,7 @@ import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "
 import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
-import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
+import { error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
@@ -108,8 +108,11 @@ export type WireReply = { grant: WireGrant } | { refused: Error; undecided: bool
  * @internal
  */
 export interface AuthWire {
-	/** Open a stream and present the token on it. */
-	present(token: Uint8Array): Promise<Stream>;
+	/**
+	 * Open a stream and present the token on it, or undefined once `signal` aborts first: a
+	 * withdrawal leaves the line, or resets a stream still writing the token.
+	 */
+	present(token: Uint8Array, signal: AbortSignal): Promise<Stream | undefined>;
 	/** The next reply on a presented token's stream, or undefined once the acceptor finished it. */
 	read(stream: Stream): Promise<WireReply | undefined>;
 	/** The token the peer presents on a stream it opened. */
@@ -144,6 +147,8 @@ class Presented {
 
 	#grant?: Grant;
 	stream?: Stream;
+	/** Abandons opening the stream or writing the token once the presentation is no longer wanted. */
+	opening?: AbortController;
 	/** Wakes a retry backoff early once the presentation is no longer wanted. */
 	retry?: AbortController;
 	withdrawn = false;
@@ -917,10 +922,11 @@ export class AuthSession {
 		if (!presented || presented.withdrawn) return;
 		presented.withdrawn = true;
 		this.#grant(presented, undefined);
-		// The stream's loop notices and ends the presentation; one still opening checks on
-		// arrival, and one waiting to retry wakes. One without a stream to come (carried only by
-		// requests) ends here.
+		// The stream's loop notices and ends the presentation; one still opening or writing its
+		// token gives up, and one waiting to retry wakes. One without a stream to come (carried
+		// only by requests) ends here.
 		if (presented.stream) presented.stream.abort(cancel());
+		else if (presented.opening) presented.opening.abort();
 		else if (presented.retry) presented.retry.abort();
 		else if (!this.#wire) {
 			presented.ended = true;
@@ -1059,6 +1065,7 @@ export class AuthSession {
 			// Losing the session takes away the grant without revoking a peer's answer.
 			if (presented.owner?.scope === this) presented.owner.end(presented.owner.inband ? null : err);
 			this.#answer(presented, true);
+			presented.opening?.abort();
 			presented.retry?.abort();
 			this.#delete(presented);
 		}
@@ -1090,7 +1097,11 @@ export class AuthSession {
 			// a grant on this stream, or a reply to an earlier one that this retry follows.
 			let answered = replied;
 			try {
-				const stream = await wire.present(presented.token);
+				presented.opening = new AbortController();
+				const stream = await wire.present(presented.token, presented.opening.signal).finally(() => {
+					presented.opening = undefined;
+				});
+				if (!stream) throw cancel();
 				presented.stream = stream;
 				if (presented.withdrawn || presented.ended) throw cancel();
 
@@ -1330,8 +1341,8 @@ export class AuthSession {
 }
 
 /**
- * Close the session when our origin publishes a broadcast our grant does not cover,
- * instead of leaving it to wait for a subscription that never comes.
+ * Log an error naming each broadcast our origin publishes that our grant does not cover. The
+ * announcement paths withhold it until a later grant covers it, and the session stays up.
  *
  * Starts once the tokens the session presented at setup are answered, then checks each
  * broadcast when it first appears. A grant that later shrinks withdraws what it no longer
@@ -1364,8 +1375,9 @@ export async function enforceGrant({
 	const ended = new AbortController();
 	void closed.then(() => ended.abort());
 
-	// Every broadcast admitted so far that is still published.
-	const live = new Set<Path.Valid>();
+	// Every broadcast admitted or reported so far that is still published. Each is judged once: the
+	// publisher announces and withdraws it as the grant changes, with nothing more to report.
+	const judged = new Set<Path.Valid>();
 	const cursor = new RouteCursor();
 	for (;;) {
 		// After the first answer only new advertisements need judging. A pending
@@ -1389,18 +1401,18 @@ export async function enforceGrant({
 		if (current) {
 			const paths = cursor.read(table);
 			if (!paths) {
-				for (const path of live) if (!table.has(path)) live.delete(path);
+				for (const path of judged) if (!table.has(path)) judged.delete(path);
 			}
 			// The tally mutates in place while ready waits. Admit every covered sibling
 			// against the same grant before yielding to a possible revocation.
 			const pending: Path.Valid[] = [];
 			for (const path of paths ?? table.keys()) {
 				if (!table.has(path)) {
-					live.delete(path);
+					judged.delete(path);
 					continue;
 				}
-				if (live.has(path)) continue;
-				if (current.matches(path)) live.add(path);
+				if (judged.has(path)) continue;
+				if (current.matches(path)) judged.add(path);
 				else pending.push(path);
 			}
 			for (const path of pending) {
@@ -1418,17 +1430,9 @@ export async function enforceGrant({
 				}
 				// A broadcast withdrawn during the wait is no longer ours to judge.
 				if (!advertised.peek()?.has(path)) continue;
-				if (members(grant, "publish")?.matches(path)) {
-					live.add(path);
-					continue;
-				}
-				console.error(`publishing outside our grant; closing the session: broadcast=${path}`);
-				quic.close({
-					closeCode: SessionCode.Unauthorized,
-					reason: closeReason(`unauthorized: ${path}`),
-				});
-				dispose();
-				return;
+				judged.add(path);
+				if (members(grant, "publish")?.matches(path)) continue;
+				console.error(`publishing outside our grant: broadcast=${path}`);
 			}
 		}
 

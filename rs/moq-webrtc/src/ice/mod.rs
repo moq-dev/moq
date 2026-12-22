@@ -16,7 +16,10 @@
 //! candidates by address family, and outbound destinations are mapped back.
 
 mod agent;
+mod answer;
 mod wire;
+#[cfg(feature = "test-support")]
+pub(crate) use wire::Receive;
 
 /// str0m 0.26 debug-logs raw events with their entire plaintext payload before
 /// returning them. Scope suppression to the synchronous poll, including the
@@ -32,7 +35,7 @@ pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str
 #[cfg(test)]
 pub(crate) use agent::Driver;
 pub(crate) use agent::{Agent, Error, SocketError, canonical};
-pub(crate) use wire::{INBOX, Inbound, Packet, Sender, Socket, reader};
+pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};
 
 /// Only answers to connectivity checks can belong to a pending claimant.
 /// A Binding Indication is a keepalive for the current address holder.

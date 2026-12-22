@@ -49,7 +49,7 @@ async function render(packages: Record<string, Package>) {
 		for (const other of Object.keys(packages)) {
 			if (other === name) continue;
 			mkdirSync(join(root, name, "node_modules/@test"), { recursive: true });
-			symlinkSync(join(root, other), join(root, name, "node_modules/@test", other));
+			symlinkSync(join(root, other), join(root, name, "node_modules/@test", other), "junction");
 		}
 	}
 	const out = join(root, "out");
@@ -98,7 +98,13 @@ export { Thing as First, Thing as Second } from "dep";
 export * as Error from "./errors";
 export * from "./value";
 `,
-				"src/errors.ts": `/** Return the builtin error. */
+				"src/errors.ts": `/**
+ * Errors.
+ *
+ * @module
+ */
+
+/** Return the builtin error. */
 export function fail(): Error {
 	return new Error("fail");
 }
@@ -119,12 +125,26 @@ export function read(input: Value): Renamed {
 
 /** Plays against a clock, rendered before it, so its \`sync\` option must not take the clock's anchor. */
 export class Player {
-	constructor(options: { sync: Sync }) {
+	constructor(options: {
+		/** The clock to play against. */
+		sync: Sync;
+	}) {
 		void options;
 	}
 }
 /** A clock. */
 export class Sync {}
+
+/** A wrapper, as a schema library types its schemas. */
+export interface Box<T> {
+	/** The wrapped value. */
+	value: T;
+}
+/** A schema whose fields appear only in its type argument. */
+export const Shape: Box<{
+	/** The width in pixels. */
+	width: number;
+}> = { value: { width: 1 } };
 
 /** Constructors for {@link Read}, whose default is {@link Read.make}. */
 export const Read: {
@@ -189,6 +209,16 @@ export declare class Thing {}
 		expect(user).not.toContain("Error_2");
 	});
 
+	test("a variable lists the documented fields its type wraps", () => {
+		const user = page("user.md");
+		const shape = user.slice(
+			user.indexOf("### Shape {#shape}"),
+			user.indexOf("\n## Functions", user.indexOf("### Shape")),
+		);
+		expect(shape).toContain("#### Type Declaration");
+		expect(shape).toMatch(/^\| `width` \| `number` \| The width in pixels\. \|/m);
+	});
+
 	test("a hidden declaration is documented under the alias that re-exports it", () => {
 		const user = page("user.md");
 		expect(user).toMatch(/### Named \{#named\}\n\n.*\n\nThe declaration\./);
@@ -199,7 +229,7 @@ export declare class Thing {}
 });
 
 // Rendered at module load, which bun does not time out, so TypeDoc's run never races the test timeout.
-const [hidden, broken, mistyped] = await Promise.all([
+const [hidden, broken, bare, mistyped] = await Promise.all([
 	settle(
 		render({
 			hidden: {
@@ -226,6 +256,34 @@ export function read(): Value {
 		}),
 	),
 	settle(render({ broken: { files: { "src/index.ts": "/** See {@link Missing}. */\nexport const value = 1;\n" } } })),
+	settle(
+		render({
+			bare: {
+				files: {
+					"src/index.ts": `/** A documented record. */
+export interface Record {
+	text: string;
+	/** Documented. */
+	count: number;
+}
+/** A documented class. */
+export class Reader {
+	#hidden = 1;
+	private secret = 2;
+	constructor() {}
+	read(): number {
+		return this.#hidden + this.secret;
+	}
+	/** Documented. */
+	get size(): number {
+		return 0;
+	}
+}
+`,
+				},
+			},
+		}),
+	),
 	// An error inside a body, which no rendered declaration shows.
 	settle(
 		render({
@@ -257,6 +315,14 @@ test("an unexported declaration that a public one names fails the run", () => {
 test("a link that does not resolve fails the run", () => {
 	expect(broken).toBeInstanceOf(Error);
 	expect((broken as Error).message).toMatch(/^TypeDoc: 0 errors and \d+ warnings$/);
+});
+
+test("an undocumented public member fails the run with its source location", () => {
+	expect(bare).toBeInstanceOf(Error);
+	// Private members and the constructor are documented by their class, so only these two count.
+	expect((bare as Error).message).toBe(
+		"TypeDoc: 2 undocumented:\nbare/src/index.ts:3:2 text\nbare/src/index.ts:12:2 read",
+	);
 });
 
 test("a type error fails the run", () => {

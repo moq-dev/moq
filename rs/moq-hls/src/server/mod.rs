@@ -503,7 +503,10 @@ impl Server {
 		};
 		// Boxed so the cold path's large state stays off the hot path, whose future every request
 		// builds and moves through each layer of its handler.
-		Box::pin(self.resolve(name, lingering)).await
+		// Prove Send here so HTTP handlers need not traverse the entire resolver.
+		let resolve: Pin<Box<dyn Future<Output = Result<Leased, Unserved>> + Send + '_>> =
+			Box::pin(self.resolve(name, lingering));
+		resolve.await
 	}
 
 	/// Resolve whatever serves `name` now and follow it, falling back to `lingering`, the ended
@@ -545,8 +548,8 @@ impl Server {
 			if self.inner.config.named && !named(&broadcast) {
 				return Err(Unserved::Minted);
 			}
-			let mut subscribing =
-				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+			let format = crate::export::catalog_format(self.inner.config.export.catalog_format, &broadcast);
+			let mut subscribing = moq_mux::catalog::Subscribing::<()>::new(&broadcast, format);
 			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
 			match answer {
 				Ok(Ok(catalog)) => break Some(crate::export::InitialCatalog::Ready(Box::new(catalog))),

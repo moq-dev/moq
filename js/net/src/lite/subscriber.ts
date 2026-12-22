@@ -6,6 +6,7 @@ import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
@@ -28,7 +29,7 @@ import {
 } from "../error.ts";
 import { isFlight } from "../fill.ts";
 import * as netGroup from "../group.ts";
-import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
+import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute, withDraining } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import {
 	type Arriving,
@@ -268,6 +269,8 @@ interface SubscribeEntry {
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
+	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
+	startsChanged: Signal<number>;
 	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
 	// for a placed range. That max may have bounded the relay's own copy, so its answer
 	// places only readers within it.
@@ -293,6 +296,8 @@ interface SubscribeEntry {
 	// A recovery's own subscription. A time probe holds its group until it can place the reader
 	// that wants it.
 	filling?: "range" | "probe";
+	// The budget in milliseconds that recovery asks under, infinite for none.
+	fillBudget?: number;
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -315,13 +320,15 @@ interface SubscribeEntry {
 	// Active subscription identity for D2 fetchGroup deduplication.
 	broadcast?: Path.Valid;
 	consumedId?: number;
-	// Standalone one-shot SUBSCRIBE fetch target (lite-07 fetchGroup with no active subscription).
-	fillGroup?: FetchTarget;
+}
+
+// A standalone lite-07 fetch delivers directly into a group, without a track subscription.
+interface FetchEntry extends Pick<SubscribeEntry, "compress" | "timescale" | "tail" | "stream"> {
+	fillGroup: FetchTarget;
 }
 
 type GroupRead =
-	| { key: bigint; stop: (cause: Error) => void }
-	| { key: bigint; producer: netGroup.Producer; lost: Error };
+	{ key: bigint; stop: (cause: Error) => void } | { key: bigint; producer: netGroup.Producer; lost: Error };
 
 // The group a lite-07 one-shot fetch delivers into.
 interface FetchTarget {
@@ -446,7 +453,7 @@ export class Subscriber {
 
 	// Registered only after immutable TRACK_INFO or the older drafts' defaults resolve,
 	// so every incoming group and datagram already knows its timestamp framing.
-	#subscribes = new Map<bigint, SubscribeEntry>();
+	#subscribes = new Map<bigint, SubscribeEntry | FetchEntry>();
 	#datagrams = new Map<bigint, DatagramEntry>();
 	#legacyDatagrams = new Map<string, DatagramEntry>();
 	#legacyRequests = new Map<string, datagram.Request>();
@@ -462,10 +469,10 @@ export class Subscriber {
 	datagramsUnrouted = 0;
 	// A SUBSCRIBE sent alongside its TRACK, until its TRACK_INFO lands: settles with the
 	// entry, or `undefined` if it never does.
-	#pending = new Map<bigint, Promise<SubscribeEntry | undefined>>();
+	#pending = new Map<bigint, Promise<SubscribeEntry | FetchEntry | undefined>>();
 	#subscribeNext = 0n;
 
-	// Lite-07: the claims the peer sends, shared by every `routes()` reader.
+	// Lite-07: the claims the peer sends, shared by every `wireRoutes()` reader.
 	#routed?: Routed;
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
@@ -484,8 +491,10 @@ export class Subscriber {
 	// stream on the peer having advertised Probe >= Report.
 	#peerSetup?: Signal<Setup | undefined>;
 
-	// Settles when the peer sends GOAWAY, ranking this session's routes last.
+	// Settles when the peer sends GOAWAY, after which no PROBE opens.
 	#goaway?: GetPromise<Received>;
+	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	#draining: Getter<boolean>;
 
 	// Our price and rank for this link; see {@link Link}.
 	#link: Link;
@@ -514,6 +523,7 @@ export class Subscriber {
 	 * @param grant - The union of our tokens' grants, which bounds what we subscribe to
 	 * @param limits - How many live requests the peer may hold
 	 * @param link - Our price and rank for this link
+	 * @param liveness - The peer's liveness, on a transport that probes it: stale ranks routes last
 	 *
 	 * @internal
 	 */
@@ -528,6 +538,7 @@ export class Subscriber {
 		limits: Limits = LIMITS,
 		auth?: AuthSession,
 		link: Link = { cost: Cost.link, priority: 0 },
+		liveness?: Getter<Liveness>,
 	) {
 		this.#quic = quic;
 		this.#link = link;
@@ -543,6 +554,7 @@ export class Subscriber {
 		this.#probe = probe;
 		this.#peerSetup = peerSetup;
 		this.#goaway = goaway;
+		this.#draining = draining(goaway, liveness);
 		this.#grant = grant;
 		this.#auth = auth;
 		if (hasRoutes(version)) {
@@ -553,10 +565,9 @@ export class Subscriber {
 				consumes: this.#consumes,
 				slots: this.#announces,
 				bytes,
-				drained: (route) => this.#drained(route),
 				cost: () => this.#cost(),
 				priority: link.priority,
-				goaway,
+				draining: this.#draining,
 				grant,
 				send: (msg) => stream.send(msg),
 			});
@@ -591,12 +602,6 @@ export class Subscriber {
 		return this.#goaway?.peek() !== undefined;
 	}
 
-	// A route ranks below every available one once the peer has asked us to leave. A later announce on a
-	// draining session must not win selection, however cheap the path it advertises.
-	#drained(route: WireRoute): WireRoute {
-		return this.#goingAway() ? { ...route, draining: true } : route;
-	}
-
 	// Whether our grant no longer lets us subscribe to `broadcast`.
 	#denied(broadcast: Path.Valid, source: Consumed): boolean {
 		// A direct name may be authorized by its source, known only to the peer.
@@ -619,7 +624,7 @@ export class Subscriber {
 	 * those above it. A lite-07 stream reports the best claim at each path, or each identity's
 	 * with `options.claims`.
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -702,7 +707,24 @@ export class Subscriber {
 			this.#minted.release(path, identity, true);
 		};
 
-		let stopDrain: Dispose | undefined;
+		// The drain state this stream's routes carry: what a new route takes and what a change is
+		// compared against, so a flip between the two never strands a route. A draining peer
+		// usually stops announcing and a stale one says nothing, so the session's state moves
+		// every route it advertised, not the next message. Lite before 07 carries no drain of its
+		// own, so a route drains exactly while the session does.
+		let drain = this.#draining.peek();
+		const stopDrain = this.#draining.subscribe(() => {
+			const now = this.#draining.peek();
+			if (now === drain || announced.closed.peek() !== undefined) return;
+			drain = now;
+			for (const [path, ad] of advertised) {
+				const route = withDraining(ad.route, drain);
+				advertised.set(path, { ...ad, route });
+				if (!ad.live) continue;
+				this.#consumes.announce(path, announced, route);
+				announced.append({ prefix: path, kind: "update", route });
+			}
+		});
 		try {
 			// Send the announce interest.
 			await stream.writer.u53(StreamId.Announce);
@@ -755,13 +777,16 @@ export class Subscriber {
 						if (advertised.has(path)) {
 							throw new ProtocolViolation(`duplicate announce for ${path}`);
 						}
-						const route = this.#drained({
-							identity: mint(path),
-							epoch: 0n,
-							hops: [UNKNOWN_HOP],
-							cost: Cost.zero,
-							priority: this.#link.priority,
-						});
+						const route = withDraining(
+							{
+								identity: mint(path),
+								epoch: 0n,
+								hops: [UNKNOWN_HOP],
+								cost: Cost.zero,
+								priority: this.#link.priority,
+							},
+							drain,
+						);
 						const live = visible(path);
 						advertised.set(path, { live, route });
 						if (!live) continue;
@@ -775,23 +800,6 @@ export class Subscriber {
 					// Draft03+: no AnnounceInit, initial state comes via Announce messages.
 					break;
 			}
-
-			// A draining peer usually stops announcing, so rank its routes last from the GOAWAY
-			// itself. Waiting for another message would leave the route primary until the
-			// session closed. Idempotent: a route already draining emits nothing. A GOAWAY that
-			// already arrived needs no listener, since `#drained()` marked every route above.
-			const drainAdvertised = () => {
-				if (announced.closed.peek() !== undefined) return;
-				for (const [path, ad] of advertised) {
-					if (!ad.live) continue;
-					const route = { ...ad.route, draining: true };
-					if (routesEqual(ad.route, route)) continue;
-					advertised.set(path, { ...ad, route });
-					this.#consumes.announce(path, announced, route);
-					announced.append({ prefix: path, kind: "update", route });
-				}
-			};
-			stopDrain = this.#goaway?.changed(() => drainAdvertised());
 
 			// Lite06+: announce ids. Each received `active` implicitly assigns the next
 			// per-stream ordinal; `endedId`/`update`/`restart` reference it, and lite-07 bases
@@ -974,13 +982,16 @@ export class Subscriber {
 				const link = await race([this.#cost(), announced.closed]);
 				if (link instanceof Error) throw link;
 				if (typeof link !== "bigint") break;
-				const route = this.#drained({
-					identity,
-					epoch,
-					hops: fullHops,
-					cost: Cost.charged(cost ?? Cost.zero, link),
-					priority: this.#link.priority,
-				});
+				const route = withDraining(
+					{
+						identity,
+						epoch,
+						hops: fullHops,
+						cost: Cost.charged(cost ?? Cost.zero, link),
+						priority: this.#link.priority,
+					},
+					drain,
+				);
 				if (!visible(path)) {
 					advertised.set(path, { live: false, route });
 					continue;
@@ -1041,7 +1052,7 @@ export class Subscriber {
 			// The stream closing ends none of its advertisements, which another may still carry.
 			for (const [path, identity] of minted) this.#minted.release(path, identity, false);
 			minted.clear();
-			stopDrain?.();
+			stopDrain();
 		}
 	}
 
@@ -1566,7 +1577,7 @@ export class Subscriber {
 			const e = state.revoked ?? (left.signal.aborted ? left.signal.reason : await sessionCause(this.#quic, err));
 			state.cancel.abort(e);
 			valid?.removeEventListener("abort", retire);
-			request.reject(e);
+			hooks.failRequest(request, e);
 			this.#subscribes.delete(id);
 			console.warn(`subscribe error: id=${id} broadcast=${broadcast} track=${request.name} error=${reason(e)}`);
 			// Close the streams open now, since a write blocked on flow control may never let
@@ -1923,6 +1934,7 @@ export class Subscriber {
 		// may never finish.
 		const fitted = await this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed));
 		const info = this.#trackInfo(msg.broadcast, msg, msg.track, state.cancel.signal, deadline).then((answered) => {
+			if (answered === undefined) throw new NotFound(`track ${msg.track}`);
 			state.track = answered.stream;
 			// Cancelled as it was answered: the caller may already have left.
 			if (state.cancel.signal.aborted) answered.stream.close();
@@ -2070,6 +2082,7 @@ export class Subscriber {
 			askedPlaced: asked.placed,
 			live,
 			starts: new Map(),
+			startsChanged: new Signal(0),
 			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
@@ -2149,20 +2162,30 @@ export class Subscriber {
 	}
 
 	// Opens a TRACK stream and reads the single TRACK_INFO. Lite-05+ only. The stream
-	// stays open, as interest in the track, until the caller closes it.
+	// stays open, as interest in the track, until the caller closes it. `undefined` when the
+	// publisher resets it with the not-found code, having no track of the name.
 	async #trackInfo(
 		broadcast: Path.Valid,
 		{ identity }: Pin,
 		track: string,
 		signal: AbortSignal | undefined,
 		deadline: Deadline,
-	): Promise<{ info: TrackInfo; stream: Stream }> {
+	): Promise<{ info: TrackInfo; stream: Stream } | undefined> {
 		return this.#exchange(
 			{ version: this.version },
 			async (stream) => {
 				await stream.writer.u53(StreamId.Track);
 				await new TrackMessage(broadcast, track, identity).encode(stream.writer, this.version);
-				const info = await TrackInfo.decode(stream.reader, this.version);
+				let info: TrackInfo;
+				try {
+					info = await TrackInfo.decode(stream.reader, this.version);
+				} catch (err) {
+					// The reader decoded the peer's reset into its stream code, the wire's answer.
+					if (!(err instanceof StreamError && err.code === StreamCode.NotFound && !signal?.aborted))
+						throw err;
+					stream.close();
+					return undefined;
+				}
 				return { info, stream };
 			},
 			signal,
@@ -2227,7 +2250,7 @@ export class Subscriber {
 		track: string,
 		pin: Pin = {},
 		hold?: AbortSignal,
-	): Promise<track.Info> {
+	): Promise<track.Info | undefined> {
 		if (!hasTrackStream(this.version)) {
 			throw new Error("track info requires moq-lite-05 or newer");
 		}
@@ -2235,7 +2258,9 @@ export class Subscriber {
 		hold?.throwIfAborted();
 		if (this.#denied(broadcast, pin)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
-		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
+		const answered = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
+		if (answered === undefined) return undefined;
+		const { info, stream } = answered;
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });
 		else stream.close();
 		return this.#toModelInfo(info);
@@ -2250,8 +2275,8 @@ export class Subscriber {
 	canDeduplicateFetch(broadcast: Path.Valid, consumed: Consumed, track: string, key: bigint): boolean {
 		for (const entry of this.#subscribes.values()) {
 			if (
+				!("fillGroup" in entry) &&
 				!entry.filling &&
-				!entry.fillGroup &&
 				// A metadata copy holds no payload a payload fetch could take.
 				!entry.meta &&
 				entry.broadcast === broadcast &&
@@ -2335,7 +2360,7 @@ export class Subscriber {
 	): Promise<void> {
 		const refused = unauthorized(broadcast);
 		const id = this.#subscribeNext++;
-		const pending = Promise.withResolvers<SubscribeEntry | undefined>();
+		const pending = Promise.withResolvers<FetchEntry | undefined>();
 		this.#pending.set(id, pending.promise);
 		const arrived = Promise.withResolvers<void>();
 		let registered = false;
@@ -2361,7 +2386,10 @@ export class Subscriber {
 			void group.closed.then((err) => cancel.abort(err ?? new StreamError(StreamCode.Cancel)));
 			const signal = valid ? AbortSignal.any([valid, cancel.signal]) : cancel.signal;
 			const deadline = new Deadline();
-			const answered = this.#trackInfo(broadcast, consumed, trackName, signal, deadline);
+			const answered = this.#trackInfo(broadcast, consumed, trackName, signal, deadline).then((answered) => {
+				if (answered === undefined) throw new NotFound(`track ${trackName}`);
+				return answered;
+			});
 			answered.then(
 				({ stream: trackStream }) => trackStream.close(),
 				(err: unknown) => cancel.abort(error(err)),
@@ -2419,35 +2447,16 @@ export class Subscriber {
 			}
 
 			hooks.bindGroupCompression(group, info.compress);
-			const live = new LiveRanges(this.version, ranges);
 			const target: FetchTarget = {
 				producer: group,
 				taken: false,
 				arrived: () => arrived.resolve(),
 			};
-			const entry: SubscribeEntry = {
-				// Unused for fillGroup entries; satisfies the shared SubscribeEntry shape.
-				track: undefined as unknown as track.Producer,
-				meta: false,
-				staleCap: key + 1n,
+			const entry: FetchEntry = {
 				compress: info.compress,
 				timescale: wireTimescale(this.version, info.timescale) ?? 0,
 				tail: new Tail({ grace: () => undefined, proven: true }),
-				requested: key,
-				floor: key,
-				asked: [],
-				askedPlaced: new Map(),
-				live,
-				starts: new Map(),
-				joinTicks: new Map(),
-				joinBudgets: new Map(),
-				sent: 0,
 				stream: { kind: "setup" },
-				filling: "range",
-				fillIds: new Set(),
-				probeIds: new Set(),
-				fillGroups: [],
-				fillsChanged: new Signal(0),
 				fillGroup: target,
 			};
 			this.#subscribes.set(id, entry);
@@ -2455,7 +2464,7 @@ export class Subscriber {
 			pending.resolve(entry);
 			registered = true;
 
-			const responses = this.#readFetchSubscribe(stream, entry, key, target);
+			const responses = this.#readFetchSubscribe(stream, entry, key);
 			entry.stream = { kind: "fin", responses: responses.catch(() => {}) };
 			void responses.catch((err: unknown) => {
 				if (!target.taken) arrived.reject(error(err));
@@ -2483,7 +2492,8 @@ export class Subscriber {
 
 	// Read a standalone lite-07 one-shot SUBSCRIBE's responses until publisher FIN, waiting for any
 	// in-flight uni Group Stream before concluding the group was not delivered.
-	async #readFetchSubscribe(stream: Stream, entry: SubscribeEntry, key: bigint, target: FetchTarget): Promise<void> {
+	async #readFetchSubscribe(stream: Stream, entry: FetchEntry, key: bigint): Promise<void> {
+		const target = entry.fillGroup;
 		let started = false;
 		let ended = false;
 		let refused: Error | undefined;
@@ -2569,8 +2579,8 @@ export class Subscriber {
 	// own per run, as the Rust serve loop's `range_fills` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const requests = entry.track.requests();
-		const fills = new RangeFills(entry.track, this.version, (groups, priority) =>
-			this.#recover(broadcast, consumed, entry, groups, priority),
+		const fills = new RangeFills(entry.track, this.version, (groups, priority, maxAge) =>
+			this.#recover(broadcast, consumed, entry, groups, priority, maxAge),
 		);
 		entry.fills = fills;
 		const driving = this.#driveFills(entry, fills);
@@ -2627,7 +2637,7 @@ export class Subscriber {
 		entry.fillsChanged.update((revision) => revision + 1);
 	}
 
-	// Ask `asked` of `copy` on a SUBSCRIBE of their own with no max delay, as the Rust `Recovery`
+	// Ask `asked` of `copy` on a SUBSCRIBE of their own, as the Rust `Recovery`
 	// does: on lite-07 `copy`'s subscription dropped them as stale, or delivered them before and they
 	// were since evicted, so it never sends them again, and before lite-07 every run is asked this
 	// way. Its groups land in the copy as a subscription's do. It FINs once every group is accounted
@@ -2638,6 +2648,7 @@ export class Subscriber {
 		copy: SubscribeEntry,
 		asked: Run | { time: bigint; start: TimeProbe["start"] },
 		priority: number,
+		maxAge: number | null = null,
 	): TimeProbe["recovery"] {
 		const producer = copy.track;
 		const id = this.#subscribeNext++;
@@ -2661,7 +2672,10 @@ export class Subscriber {
 					"time" in asked
 						? probe(asked.time)
 						: {
-								start: { absolute: groups.start, frame: 0 },
+								start:
+									maxAge === null
+										? { absolute: groups.start, frame: 0 }
+										: { joined: { absolute: groups.start, frame: 0, max: maxAge } },
 								end: { absolute: groups.end, frame: 0 },
 							},
 					msg,
@@ -2685,12 +2699,18 @@ export class Subscriber {
 			askedPlaced: new Map(),
 			live,
 			starts: new Map(),
+			startsChanged: new Signal(0),
 			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
 			filling: "time" in asked ? "probe" : "range",
+			// Only lite-07 carries one, and no probe does.
+			fillBudget:
+				"time" in asked || !hasRanges(this.version)
+					? Number.POSITIVE_INFINITY
+					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
@@ -2803,6 +2823,7 @@ export class Subscriber {
 					giveUp,
 					unanswered,
 					() => fin,
+					maxAge !== null,
 				).finally(() => this.#endVerdicts(entry));
 				// FIN once every group is accounted for and read, as a subscriber does once its tail
 				// settles, and the publisher FINs in reply.
@@ -2926,6 +2947,7 @@ export class Subscriber {
 		giveUp: (start: bigint, end: bigint, refusal: Refusal) => void,
 		unanswered: (end: bigint) => Run[],
 		fin: () => boolean,
+		joined: boolean,
 	): Promise<void> {
 		let started = false;
 		let finished = false;
@@ -2938,7 +2960,13 @@ export class Subscriber {
 				if (fin() || finished) {
 					if (hasSkip(this.version) && groups.start < prefixEnd) {
 						for (const gap of unanswered(prefixEnd))
-							giveUp(gap.start, gap.end, passing(new NotFound(`group ${gap.start}`)));
+							giveUp(
+								gap.start,
+								gap.end,
+								joined
+									? stale(new StreamError(StreamCode.Old))
+									: passing(new NotFound(`group ${gap.start}`)),
+							);
 					}
 					return;
 				}
@@ -2960,8 +2988,8 @@ export class Subscriber {
 			} else if ("drop" in resp || "old" in resp) {
 				const { start, end } = "drop" in resp ? resp.drop : resp.old;
 				// Before lite-07 a drop only ever named staleness.
-				const stale = "old" in resp || !hasSkip(this.version);
-				const cause = stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
+				const expired = "old" in resp || !hasSkip(this.version);
+				const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
 				this.#dropped(entry, start, end, cause);
 				if ("old" in resp) {
 					const from = max(start, groups.start);
@@ -2969,7 +2997,11 @@ export class Subscriber {
 					if (from < to)
 						hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
 				}
-				giveUp(hasSkip(this.version) ? start : max(start, prefixEnd), end, passing(cause));
+				giveUp(
+					hasSkip(this.version) ? start : max(start, prefixEnd),
+					end,
+					joined && "old" in resp ? stale(cause) : passing(cause),
+				);
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
@@ -3137,6 +3169,7 @@ export class Subscriber {
 		// One retired since is owed nothing.
 		if (range) {
 			entry.starts.set(id, start);
+			entry.startsChanged.update((revision) => revision + 1);
 			// A fill's range starting past where it asked skips groups it will not deliver.
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
 			if (asked) {
@@ -3343,20 +3376,30 @@ export class Subscriber {
 			startFrame: msg.startFrame,
 			endFrame: msg.endFrame,
 		});
+		// Reading `asked` marks the request sent, so the loop watches `pending` and reads `asked` only
+		// once it lets the request go.
 		const asked = hooks.demandAsked(track.demand());
+		const pending = hooks.demandPending(track.demand());
+		// A newer wanted group held back, and the Range ID next assigned once the update that saw it
+		// was edited: the live joins below it answer before that request goes out, so later joins
+		// don't hold it. Each request keeps its own cutoff.
+		let held: { wanted: bigint; before: bigint } | undefined;
 		const edge = hooks.producerLargest(track);
 		while (entry.stream.kind === "reading") {
 			const largest = edge.peek()?.group;
-			const wanted = asked.peek();
-			const refresh =
-				hasRefresh(this.version) &&
-				largest !== undefined &&
-				wanted !== undefined &&
-				wanted > largest &&
-				wanted !== sentWanted
+			const wanted = pending.peek();
+			const fresh =
+				hasRefresh(this.version) && largest !== undefined && wanted !== undefined && wanted > largest
 					? wanted
 					: undefined;
-			const current = hooks.requested(track).peek();
+			const newer = fresh !== undefined && fresh !== sentWanted ? fresh : undefined;
+			if (held !== undefined && held.wanted !== newer) held = undefined;
+			// One already sent, or none: reading it settles a request coalesced into it.
+			if (newer === undefined && wanted !== undefined && largest !== undefined) asked.peek();
+			// A new request waits on the live joins out when it was first seen, so the joiners read the
+			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
+			// marks where those joins end, it counts as due.
+			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
 			// Lite-07 asks upstream to place each time start and live join the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
 			const joins = hasRanges(this.version) ? hooks.requested(track).joins() : [];
@@ -3365,6 +3408,12 @@ export class Subscriber {
 			// fills'.
 			const fills = entry.fills?.ask;
 			const fillGroups = fills?.groups ?? [];
+			// Demand leaving while fills are out, as when only fetches apart from it still read the copy,
+			// keeps what it last asked until they are answered, rather than retire the live feed's ranges
+			// under a subscription that still runs. Mirrors the Rust `begin_subscription`.
+			const current =
+				hooks.requested(track).peek() ??
+				(hasRanges(this.version) && fillGroups.length > 0 ? lastSent : undefined);
 			const demandPolicy = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges);
 			const priority = Math.max(demandPolicy.priority, fills?.priority ?? -128);
 			if (
@@ -3379,7 +3428,7 @@ export class Subscriber {
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
 				const next = await race([
-					Signal.race(hooks.requested(track), asked, edge, entry.fillsChanged),
+					Signal.race(hooks.requested(track), pending, edge, entry.fillsChanged, entry.startsChanged),
 					stopped,
 				]);
 				if (next === null) return;
@@ -3476,6 +3525,11 @@ export class Subscriber {
 				// Pending while a range the update adds awaits SUBSCRIBE_START, if it may start lower.
 				this.#reportStarts(entry);
 				this.#declareFeed(entry);
+				// The joins this update adds answer before a request seen with them goes out.
+				if (newer !== undefined) {
+					held ??= { wanted: newer, before: entry.live.next() };
+					refresh = joining(entry, held.before) ? undefined : newer;
+				}
 			} else {
 				const budget = maxAge(ranges);
 				if (budget !== null) entry.dropBudget = Math.min(entry.dropBudget ?? budget, budget);
@@ -3525,7 +3579,11 @@ export class Subscriber {
 				console.debug(`subscribe update: id=${id} broadcast=${broadcast} track=${track.name}`);
 			}
 			live = update;
-			if (refresh !== undefined) sentWanted = refresh;
+			// The next pass reads the request as sent, only if it is still this one.
+			if (refresh !== undefined) {
+				sentWanted = refresh;
+				held = undefined;
+			}
 			lastSent = { ...current };
 			sentFills = fillGroups;
 			sentFillOrder = fills?.order;
@@ -3702,7 +3760,7 @@ export class Subscriber {
 			return;
 		}
 
-		if (entry.fillGroup) {
+		if ("fillGroup" in entry) {
 			const target = entry.fillGroup;
 			// The header names where the stream starts, which must be where the copy does.
 			const offset = hooks.groupOffset(target.producer);
@@ -3820,7 +3878,7 @@ export class Subscriber {
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling !== undefined,
+				fill: entry.fillBudget,
 			});
 			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
 				entry.writers ??= new Set();
@@ -4196,12 +4254,12 @@ export class Subscriber {
 		this.#routed?.close(err);
 
 		for (const entry of this.#subscribes.values()) {
-			const { track, stream, end, datagrams, fillGroup } = entry;
-			this.#endVerdicts(entry);
-			if (fillGroup) {
-				hooks.abortGroup(fillGroup.producer, err);
+			if ("fillGroup" in entry) {
+				hooks.abortGroup(entry.fillGroup.producer, err);
 				continue;
 			}
+			const { track, stream, end, datagrams } = entry;
+			this.#endVerdicts(entry);
 			if (stream.kind === "finished") track.finish();
 			hooks.abortTrack(track, err);
 			// Lite-05/06: the stream track's end is its datagrams' end. An abort after the declared
@@ -4298,7 +4356,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 			},
 			// On lite-07, fetchGroup deduplicates onto an active SUBSCRIBE when it covers or caches
 			// `key`, else opens a one-shot bounded SUBSCRIBE + FIN. On lite-05/06 it reads a copy, whose
-			// fill asks a missing group on a SUBSCRIBE of its own. Older drafts have no fill to ask.
+			// fill asks a missing whole group on a SUBSCRIBE of its own; part of a group, which that
+			// wire cannot ask, is served only from the cache, as in Rust. Older drafts have no fill.
 			fetchGroup: hasRanges(subscriber.version)
 				? (name, key, options) => {
 						if (baseFetchGroup && subscriber.canDeduplicateFetch(path, consumed, name, key)) {
@@ -4306,8 +4365,13 @@ class ConsumeBroadcast extends broadcast.Consumer {
 						}
 						return subscriber.fetchGroup(path, name, key, options, consumed);
 					}
-				: hasTrackStream(subscriber.version)
-					? baseFetchGroup
+				: hasTrackStream(subscriber.version) && baseFetchGroup
+					? (name, key, options) =>
+							baseFetchGroup(
+								name,
+								key,
+								options?.frameEnd === undefined ? options : { ...options, cached: true },
+							)
 					: undefined,
 		});
 		this.#subscriber = subscriber;
@@ -4536,4 +4600,14 @@ function through(end: WireAnchor | undefined): bigint | undefined {
 	if (end?.absolute === undefined) return undefined;
 	if (end.frame) return end.absolute;
 	return end.absolute > 0n ? end.absolute - 1n : undefined;
+}
+
+// Whether a live join with a Range ID below `before` still awaits its SUBSCRIBE_START. A refresh
+// asked meanwhile can land its fresh group here ahead of that answer, superseding the cached group
+// the joiner is owed first. A join already placed needs no answer. Mirrors the Rust
+// `SubStream::joining`.
+function joining(entry: SubscribeEntry, before: bigint): boolean {
+	for (const [id, range] of entry.live.entries())
+		if (id < before && range.start?.live !== undefined && !entry.starts.has(id)) return true;
+	return false;
 }

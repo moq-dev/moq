@@ -16,15 +16,16 @@
 
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { type Getter, Once, Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { RouteTable } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
 import { GrantView, Tally } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
 import { routesEqual, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { type Claim, Producer } from "../origin.ts";
 import * as Path from "../path.ts";
-import type { Advertised, Advertisements } from "../wire.ts";
+import { type Advertised, type Advertisements, type OriginConsumer, wireOf } from "../wire.ts";
 import type { AnnounceBroadcast } from "./announce.ts";
 import type { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
@@ -191,7 +192,7 @@ function answer(
 	return new Answer({
 		version: Version.DRAFT_07,
 		advertised,
-		origin: { covers: () => true, allowed, root: Path.empty() },
+		origin: { covers: () => true, shows: () => true, allowed, root: Path.empty() },
 		grant,
 		ready: Promise.resolve(),
 		closing: new Once<true>(),
@@ -522,4 +523,184 @@ test("a grant change and its acknowledgement leave unrelated reads alone", async
 		await running;
 		snapshots.mockRestore();
 	}
+});
+
+// Narrowing the grant from `a` to `a/live` ends only what lies beside `a/live` and presents the
+// claim of `a` there instead; widening it back undoes just that. Nothing beneath `a/live`, which
+// both grants show, is sent again: the same moves the Rust answer makes when it reshapes its reads
+// in place (`a_grant_moving_within_a_read_sends_only_what_moves`), in whatever order.
+test("a grant moving within a read sends only what moves", async () => {
+	const claim = (identity: string) => ({
+		ref: {},
+		route: WireRoute.normalize({ identity: Identity.parse(identity), epoch: 0n }),
+	});
+	const table: Advertisements = new Map([
+		[Path.from("a"), [claim("i1")]],
+		[Path.from("a/live/x"), [claim("i2")]],
+		[Path.from("a/other"), [claim("i3")]],
+	]);
+	const grant = (path: string) => ({ publish: patterns([path]), subscribe: patterns([]) });
+	const granted = new Signal<Grant | undefined>(grant("a"));
+	const peer = new Peer();
+	let moves: string[] = [];
+	const { stream: fake } = stream((msgs) => {
+		for (const msg of msgs) {
+			if (msg.status === "start") {
+				peer.start(msg.suffix, msg.identity);
+				moves.push(`+${msg.suffix}`);
+			} else if (msg.status === "endedId") {
+				const [path] = peer.end(msg.id);
+				expect(msg.lost).toBe(true);
+				moves.push(`-${path}`);
+			} else if (msg.status === "change") {
+				moves.push(`~${peer.live.get(msg.id)?.[0]}`);
+			}
+		}
+	}, false);
+	const subject = answer(new Signal<Advertisements | undefined>(table), granted, undefined, fake);
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	const regrant = async (path: string) => {
+		moves = [];
+		granted.set(grant(path));
+		await settle();
+		return moves;
+	};
+	try {
+		await settle();
+		expect(moves.sort()).toEqual(["+a", "+a/live/x", "+a/other"]);
+		// What goes, goes before what comes, as the Rust answer sends it.
+		expect(await regrant("a/live")).toEqual(["-a", "-a/other", "+a/live"]);
+		expect(await regrant("a")).toEqual(["-a/live", "+a", "+a/other"]);
+		expect(peer.holds()).toEqual(new Set(["a i1", "a/live/x i2", "a/other i3"]));
+	} finally {
+		subject.close();
+		await running;
+	}
+});
+
+/** A running answer from `advertised` through `origin`, for a peer asking for everything. */
+async function follow(advertised: Getter<Advertisements | undefined>, origin: OriginConsumer) {
+	const peer = new Peer();
+	const { stream: fake } = stream((msgs) => {
+		for (const msg of msgs) {
+			if (msg.status === "start") peer.start(msg.suffix, msg.identity);
+			else if (msg.status === "endedId") peer.end(msg.id);
+		}
+	}, false);
+	const subject = new Answer({
+		version: Version.DRAFT_07,
+		advertised,
+		origin,
+		ready: Promise.resolve(),
+		closing: new Once<true>(),
+		stream: fake,
+	});
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	await settle();
+	return {
+		holds: () => peer.holds(),
+		close: async () => {
+			subject.close();
+			await running;
+		},
+	};
+}
+
+// Each filing is judged by its own row, so no other copy of its identity, nor its Above, moves what
+// it is told by: Rust's answer judges a claim by every route of the identity covering it, and so
+// judges it again when any changes.
+test("a claim is judged again when another copy of its identity comes, goes, or moves", async () => {
+	const origin = new Producer();
+	const exact = (...paths: string[]) =>
+		origin.scopeExact(
+			Path.empty(),
+			paths.map((path) => Path.from(path)),
+		);
+	const reader = wireOf(exact("room/a/b").consume());
+	// The rows a claim limited to `room/a` and `room/a/b` leaves.
+	const holder = exact("room/a", "room/a/b").claim(Path.from("room/a"));
+	const only = wireOf(origin.consume()).advertised.peek()?.get(Path.from("room/a"))?.[0]?.only;
+	if (!only) throw new Error("the claim carries its limit");
+	holder.close();
+
+	const table = new RouteTable();
+	const signal = new Signal<Advertisements | undefined>(table);
+	const write = async (at: string, row: Partial<Advertised> | undefined, above = 0n) => {
+		const route = WireRoute.normalize({ identity: Identity.parse("i1"), epoch: 0n, above });
+		table.write(Path.from(at), row && [{ ref: {}, route, only, ...row }]);
+		signal.set(table, true);
+		await settle();
+	};
+	const running = await follow(signal, reader);
+	try {
+		// Filed alone at `room/a`, it serves nothing the peer may ask for, whatever covers it.
+		await write("room/a", { alone: Path.from("room/a") }, 1n);
+		expect(running.holds()).toEqual(new Set());
+		await write("room", {});
+		expect(running.holds()).toEqual(new Set(["room i1"]));
+		// Its Above starts, then stops, limiting the covering copy to its own path.
+		await write("room", { alone: Path.from("room") }, 1n);
+		expect(running.holds()).toEqual(new Set());
+		await write("room", {});
+		expect(running.holds()).toEqual(new Set(["room i1"]));
+		await write("room", undefined);
+		expect(running.holds()).toEqual(new Set());
+	} finally {
+		await running.close();
+		origin.close();
+	}
+});
+
+// Whatever claims of two identities come and go over nested exact paths, a running answer tells
+// just what a fresh one does: the table is all it is told from, so nothing is judged before the
+// origin holds it. Mirrors Rust's `a_running_answer_tells_what_a_fresh_one_does`.
+test("a running answer tells what a fresh one does", async () => {
+	const at = ["", "room", "room/a", "room/a/b"];
+	const limits = [undefined, ["room/a/b"], ["room/a", "room/a/b"], ["room", "room/a", "room/a/b"]];
+	const step = fc.record({
+		slot: fc.nat(2 * at.length - 1),
+		leaves: fc.boolean(),
+		limit: fc.nat(limits.length - 1),
+	});
+	const paths = (members: string[]) => members.map((member) => Path.from(member));
+	const property = fc.asyncProperty(
+		fc.nat(2),
+		fc.array(step, { minLength: 1, maxLength: 16 }),
+		async (reader, steps) => {
+			const origin = new Producer();
+			const scoped = [
+				() => origin.scopeExact(Path.empty(), paths(["room/a/b"])),
+				() => origin.scope(Path.empty(), patterns(["room/a"])),
+				() => origin.scopeExact(Path.from("room"), paths(["a/b"])),
+			][reader]();
+			const consumer = wireOf(scoped.consume());
+			const running = await follow(consumer.advertised, consumer);
+			const claims = new Map<number, Claim>();
+			try {
+				for (const { slot, leaves, limit } of steps) {
+					const members = limits[limit];
+					const path = at[slot % at.length];
+					if (leaves || claims.has(slot)) {
+						claims.get(slot)?.close();
+						claims.delete(slot);
+					} else if (
+						!members ||
+						members.some((member) => Path.hasPrefix(Path.from(path), Path.from(member)))
+					) {
+						const handle = members ? origin.scopeExact(Path.empty(), paths(members)) : origin;
+						const id = Identity.parse(`i${Math.floor(slot / at.length)}`);
+						claims.set(slot, handle.claim(Path.from(path), { identity: { id, epoch: 0n } }));
+					}
+					await settle();
+					const fresh = await follow(consumer.advertised, consumer);
+					expect(running.holds()).toEqual(fresh.holds());
+					await fresh.close();
+				}
+			} finally {
+				await running.close();
+				origin.close();
+			}
+		},
+	);
+	await fc.assert(property, { seed: 0x116d, numRuns: 256 });
 });

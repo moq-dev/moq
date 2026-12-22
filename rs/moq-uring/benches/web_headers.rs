@@ -7,6 +7,7 @@ use std::fmt;
 use swole::bench;
 
 #[cfg(target_os = "linux")]
+#[expect(dead_code, reason = "the benchmark drives the fixture directly")]
 #[path = "../tests/integration/web_headers.rs"]
 mod headers;
 #[cfg(target_os = "linux")]

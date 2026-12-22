@@ -14,16 +14,26 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
-//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `serves` asks
+//! whether one of the stacked claims serves a path a lite-07 peer may ask for, as an answer does
+//! for each claim it tells: it should not grow with how many share the path. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `nested` changes the cost of one claim
+//! on an origin limited to exact paths, filed at each of the paths beneath it, which keeps it
+//! filed at each: the cost should grow with the paths no faster than telling each of the change. `grant` adds and removes a peer
 //! grant region beside the one holding every interest, each asked of the peer. Both pairs start
 //! with the computed permit, after the session combines tokens.
 //!
 //! `revoke` revokes and restores the grant of a region holding claims, as the publisher answers a
 //! peer reading the root: each claim ends and starts once per change, so the cost should grow with
 //! them. `narrow` moves the grant from that region to the one beneath it holding every claim, and
-//! back: the peer is sent nothing, but the publisher re-reads every claim through the narrowed read,
-//! so the cost still grows with them until the grant carries its delta.
+//! back: the peer is sent nothing, and the publisher reshapes its read in place, so the cost should
+//! not grow with them.
+//!
+//! `regions` adds and drops one region of a root reader's grant beside the one region each of
+//! its tokens grants, all beneath one mount that a single key reads: only that region moves, so
+//! the cost should not grow with the others. `pending` drops and restores the grant of a region
+//! while the peer's edit adding the prefixes it holds is still in flight, then removes them: the
+//! cost should grow with them no faster than the edits do.
 //!
 //! `token` re-grants one of the session's tokens, each granted its own region, with a region
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
@@ -127,9 +137,20 @@ fn reader(bench: &mut ClaimBench) {
 	std::hint::black_box(bench.reader());
 }
 
+#[bench(args = CLAIMS, setup = stacked)]
+fn serves(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.serves());
+}
+
 #[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
 fn limit(bench: &mut ClaimBench) {
 	bench.limit();
+}
+
+/// Exact paths beneath one claim, each a filing of it.
+#[bench(args = CLAIMS, setup = ClaimBench::nested, items = |paths: usize| paths)]
+fn nested(bench: &mut ClaimBench) {
+	bench.reprice();
 }
 
 /// Interests the session asks the peer for, each a prefix of its own: up to about the most that
@@ -152,6 +173,24 @@ fn token(bench: &mut TokenBench) {
 #[bench(args = TOKENS, setup = TokenBench::moving)]
 fn token_moving(bench: &mut TokenBench) {
 	bench.regrant();
+}
+
+fn spread(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::regions(tokens))
+}
+
+#[bench(args = TOKENS, setup = spread)]
+fn regions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn in_flight(prefixes: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::pending(prefixes))
+}
+
+#[bench(args = PREFIXES, setup = in_flight, items = |prefixes: usize| 2 * prefixes)]
+fn pending(bench: &mut Box<dyn FnMut()>) {
+	bench();
 }
 
 fn attached(tokens: usize) -> Box<dyn FnMut()> {
@@ -183,6 +222,29 @@ fn revoke(bench: &mut GrantBench) {
 #[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
 fn narrow(bench: &mut GrantBench) {
 	bench.narrow();
+}
+
+/// Peers of one origin.
+const SESSIONS: [usize; 3] = [1, 10, 100];
+
+fn limited_by_sessions(sessions: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(sessions, 100))
+}
+
+/// One change to a route limited to exact paths, moving two claims of each peer.
+#[bench(args = SESSIONS, setup = limited_by_sessions, items = |sessions: usize| 2 * sessions)]
+fn limited_sessions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn limited_by_claims(claims: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(1, claims))
+}
+
+/// The same change for one peer, over the unrelated claims it was told.
+#[bench(args = CLAIMS, setup = limited_by_claims, items = |_: usize| 2)]
+fn limited_claims(bench: &mut Box<dyn FnMut()>) {
+	bench();
 }
 
 fn main() {

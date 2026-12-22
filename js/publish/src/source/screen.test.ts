@@ -1,4 +1,5 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { Screen } from "./screen.ts";
 
@@ -60,6 +61,7 @@ function install() {
 
 for (const cancel of ["close", "disable"] as const) {
 	test(`a screen picked after ${cancel} releases every track`, async () => {
+		onTestFinished(new Manual().install().close);
 		using env = install();
 		const enabled = new Signal(true);
 		const screen = new Screen({ enabled });

@@ -51,13 +51,13 @@ use crate::subscribe::{CatalogFormatArg, SubscribeFormat};
                         connection and one Origin. Every `--` starts a stage, so it is not an \
                         end-of-options marker: write a path starting with `-` as `./-name`.")]
 pub struct Cli {
-	/// Logging configuration.
-	#[usage(flatten)]
-	pub log: moq_tokio::Log,
-
 	/// The MoQ attachment, shared by both directions.
 	#[usage(flatten)]
 	pub moq: MoqSide,
+
+	/// Logging configuration.
+	#[usage(flatten, help_heading = "Tuning")]
+	pub log: moq_tokio::Log,
 
 	/// The verb and endpoint.
 	#[usage(subcommand)]
@@ -131,7 +131,7 @@ pub struct ParseError {
 
 impl ParseError {
 	/// The broad failure category.
-	#[cfg_attr(not(test), allow(dead_code, reason = "only tests use it"))]
+	#[cfg_attr(not(test), expect(dead_code, reason = "only tests use it"))]
 	pub fn kind(&self) -> ParseErrorKind {
 		self.kind
 	}
@@ -309,7 +309,7 @@ impl Invocation {
 				_ => continue,
 			};
 			endpoint
-				.resolve_passphrase()
+				.resolve_encryption()
 				.map_err(|err| ParseError::new(ParseErrorKind::ValueValidation, format!("error: {err}\n")))?;
 		}
 
@@ -335,7 +335,6 @@ impl Invocation {
 		}
 
 		for command in &self.stages {
-			#[cfg(feature = "capture")]
 			if let Command::Import(import) = command
 				&& let ImportSource::Capture(capture) = &import.source
 			{
@@ -488,14 +487,8 @@ fn parse_error(
 	spec: &usage_rs::argv::spec::Spec<'_>,
 	root: &usage_rs::Command<'_>,
 	argv: &[&OsStr],
-	mut err: usage_rs::Error<'_, '_>,
+	err: usage_rs::Error<'_, '_>,
 ) -> ParseError {
-	// Usage echoes a failed conversion's input, including secrets in malformed URLs.
-	if let usage_rs::Error::InvalidValue(value) = &mut err
-		&& matches!(value.name, "passphrase" | "srt-connect")
-	{
-		value.value = "[redacted]".into();
-	}
 	let kind = match &err {
 		usage_rs::Error::Help { .. } | usage_rs::Error::HelpAll { .. } => ParseErrorKind::DisplayHelp,
 		usage_rs::Error::Version { .. } => ParseErrorKind::DisplayVersion,
@@ -506,7 +499,35 @@ fn parse_error(
 		usage_rs::Error::InvalidValue(_) | usage_rs::Error::InvalidChoice { .. } => ParseErrorKind::ValueValidation,
 		_ => ParseErrorKind::Other,
 	};
-	ParseError::new(kind, moq_tokio::cli::answer(spec, root, argv, err).message())
+	// Change only the rendered root page. Parsing and completion still use the shared listener.
+	let mut flags = spec.root.flags.to_vec();
+	for flag in &mut flags {
+		let name = flag.flag.longs.first().copied().unwrap_or_default();
+		flag.hide |= name.starts_with("listen-lb-") || name.starts_with("listen-preferred-");
+		if matches!(
+			&err,
+			usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }
+		) {
+			flag.hide_env = true;
+			flag.help = match name {
+				"broadcast" | "connect" | "connect-token" => flag.help,
+				"cluster-lan" => Some("Discover peers on the LAN."),
+				"listen" | "listen-tls-cert" | "listen-tls-key" => flag.help,
+				"listen-tls-generate" => Some("Generate a self-signed certificate for these hosts."),
+				"auth-url" => Some("Ask this server to authorize sessions."),
+				"auth-public" => Some("Allow anonymous access under this prefix."),
+				_ => {
+					flag.hide_short_help |= !flag.builtin;
+					flag.help
+				}
+			};
+		}
+	}
+	let mut page = *spec.root;
+	page.flags = &flags;
+	let mut spec = *spec;
+	spec.root = &page;
+	ParseError::new(kind, moq_tokio::cli::answer(&spec, root, argv, err).message())
 }
 
 /// The MoQ attachment: a relay dial, a server listener, a LAN mesh, or any
@@ -528,7 +549,7 @@ pub struct MoqSide {
 	/// `--connect` dials), which default to the root broadcast at the connection
 	/// path; required by the `--listen` endpoints and `hls export`, which bridge one
 	/// named broadcast.
-	#[usage(long, help_heading = "MoQ")]
+	#[usage(long, help_heading = "Connect")]
 	pub broadcast: Option<String>,
 
 	/// The released spelling of [`Self::broadcast`].
@@ -536,36 +557,36 @@ pub struct MoqSide {
 	name: Option<String>,
 
 	/// The peer to dial (`--connect`, `--connect-token`).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Connect")]
 	pub target: moq_tokio::connect::Target,
 
 	/// How to dial it, and the template cluster dials share (`--connect-bind`, `--connect-tls-*`, ...).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Connect")]
 	pub client: moq_tokio::connect::Config,
-
-	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides.
-	#[usage(flatten)]
-	pub quic: moq_tokio::quic::Config,
 
 	/// MoQ server transport config (`--listen`, `--listen-tcp-bind`,
 	/// `--listen-unix-bind`, `--listen-tls-*`).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Listen")]
 	pub server: moq_tokio::listen::Config,
-
-	/// Clustering config (`--cluster-*`, including LAN). The same flags as
-	/// `moq-relay`, so a CLI process and a relay on the same network mesh
-	/// through one implementation.
-	#[usage(flatten)]
-	pub cluster: moq_relay::cluster::Config,
 
 	/// Who a `--listen` endpoint admits: `--auth-url` asks an auth server per
 	/// session, `--auth-public` grants anonymous patterns. The same flags as
 	/// `moq-relay`; a listener needs exactly one.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Auth")]
 	pub auth: moq_relay::auth::Config,
 
+	/// Clustering config (`--cluster-*`, including LAN). The same flags as
+	/// `moq-relay`, so a CLI process and a relay on the same network mesh
+	/// through one implementation.
+	#[usage(flatten, help_heading = "Cluster")]
+	pub cluster: moq_relay::cluster::Config,
+
+	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides.
+	#[usage(flatten, help_heading = "Tuning")]
+	pub quic: moq_tokio::quic::Config,
+
 	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM; defaults to 10s.
-	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "MoQ")]
+	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "Tuning", hide_short_help)]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 }
 
@@ -586,8 +607,25 @@ impl MoqSide {
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
-	pub fn cluster(&self) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
-		moq_relay::cluster::Cluster::new(moq_relay::cluster::Options::new(self.cluster.clone()))
+	///
+	/// Its cache keeps what `stages` import for at least their `--max-age`: nobody downstream
+	/// holds media that no player asked for yet, so this process has the only copy.
+	pub fn cluster(
+		&self,
+		stages: &[Command],
+	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		let max_age = stages.iter().filter_map(|stage| match stage {
+			Command::Import(import) => import.max_age.map(std::time::Duration::from),
+			_ => None,
+		});
+		let mut cache = moq_relay::cache::Config::default();
+		cache.duration = max_age
+			.max()
+			.filter(|max_age| *max_age > moq_net::cache::DEFAULT_EXPIRY)
+			.map(Into::into);
+		moq_relay::cluster::Cluster::new(
+			moq_relay::cluster::Options::new(self.cluster.clone()).with_cache(cache.init()?),
+		)
 	}
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.
@@ -715,8 +753,7 @@ pub enum Command {
 	Fetch(crate::fetch::Args),
 	/// Finish a recording that a crash or second signal left unfinished.
 	Repair(crate::repair::Args),
-	/// Play a broadcast in a native window and speaker.
-	#[cfg(feature = "play")]
+	/// Play a broadcast in a window, in a terminal, or as audio only.
 	Play(crate::play::Args),
 	/// Re-encode `--broadcast` into a lower ladder, published next to it and
 	/// only encoded while watched (just-in-time).
@@ -737,7 +774,7 @@ impl Command {
 	/// The globals are only half the command line: a stage can flatten a
 	/// `moq-tokio` config of its own, and `export hls` does. Its TLS section is the
 	/// sharp case, because the listener decides whether to serve TLS at all from the
-	/// canonical `cert`/`generate` fields, so a released `--tls-cert` would leave it
+	/// canonical `cert`/`key`/`generate` fields, so a released `--tls-cert` would leave it
 	/// serving plaintext rather than reaching the builder that refuses.
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		match self {
@@ -775,7 +812,6 @@ impl Command {
 			Self::Announced(_) => "announced",
 			Self::Fetch(_) => "fetch",
 			Self::Repair(_) => "repair",
-			#[cfg(feature = "play")]
 			Self::Play(_) => "play",
 			#[cfg(feature = "transcode")]
 			Self::Transcode(_) => "transcode",
@@ -833,7 +869,8 @@ pub struct Import {
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
 	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
-	/// advertise segments that are still fetchable; lower it when nothing reads history. Media
+	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
+	/// 30s, this process also caches groups nobody reads for that long, memory permitting. Media
 	/// tracks only -- the catalog and HLS records keep moq-net's zero default, since they are read at the
 	/// live edge, which never goes stale.
 	#[usage(long)]
@@ -844,8 +881,9 @@ pub struct Import {
 	///
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
-	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, or an HLS
-	/// playlist's `EXT-X-ENDLIST`. A failure, and Ctrl-C, close the broadcast at once.
+	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
+	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import capture`'s
+	/// `--video-file`/`--audio-file`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
 
@@ -860,7 +898,8 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
+	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -881,7 +920,6 @@ impl Import {
 		if let ImportSource::Rtc(_) = &self.source {
 			found.flag("import rtc", None, "import webrtc");
 		}
-		#[cfg(feature = "capture")]
 		if let ImportSource::Capture(capture) = &self.source {
 			found.extend(capture.deprecated());
 		}
@@ -919,13 +957,21 @@ pub enum ImportSource {
 	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
 	Archive(crate::archive::ImportArgs),
-	/// Capture a local source (camera, display, window, app, microphone) and
-	/// encode natively. Run `moq devices` to list them.
-	#[cfg(feature = "capture")]
+	/// Capture a local source (camera, display, window, app, microphone, or Y4M/WAV
+	/// files) and encode natively. Run `moq devices` to list them.
 	Capture(crate::publish::CaptureArgs),
 }
 
 impl ImportSource {
+	/// Whether this source expands one configured broadcast into numbered program broadcasts.
+	pub(crate) fn is_program_all(&self) -> bool {
+		match self {
+			Self::Ts(args) => args.program == Some(TsProgram::All),
+			Self::Srt(args) => args.program == Some(TsProgram::All),
+			_ => false,
+		}
+	}
+
 	/// The stdin container format, when this source is one of the container formats.
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {
@@ -944,11 +990,7 @@ impl ImportSource {
 	}
 
 	pub(crate) fn is_capture(&self) -> bool {
-		#[cfg(feature = "capture")]
-		if matches!(self, Self::Capture(_)) {
-			return true;
-		}
-		false
+		matches!(self, Self::Capture(_))
 	}
 
 	/// Why this source cannot add a section to its published catalog.
@@ -969,12 +1011,10 @@ impl ImportSource {
 			// Every run is followed by a redial publishing the next one, so a run's end is not
 			// the end of the content, and its finished catalog would tell readers to stop.
 			Self::Rtsp(_) => Some("`import rtsp` redials after every session, so a run's end is not the content's"),
-			Self::Webrtc(webrtc) | Self::Rtc(webrtc) if webrtc.connect.is_some() => {
-				Some("a WHEP pull has no clean end")
-			}
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
-			#[cfg(feature = "capture")]
-			Self::Capture(_) => Some("`import capture` has no clean end"),
+			Self::Capture(capture) if !capture.files() => Some("`import capture` of a device has no clean end"),
+			Self::Capture(capture) if capture.looping => Some("`import capture --loop` has no clean end"),
+			Self::Capture(_) => None,
 			Self::H264
 			| Self::Fmp4(_)
 			| Self::Mp4
@@ -1212,8 +1252,6 @@ pub enum ExportSink {
 	Report,
 	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Health,
-	/// Inspect one broadcast for a bounded window and print a JSON report.
-	Preflight(Preflight),
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
 	Echo,
 }
@@ -1231,7 +1269,6 @@ impl ExportSink {
 			Self::Archive(_) => "archive",
 			Self::Report => "report",
 			Self::Health => "health",
-			Self::Preflight(_) => "preflight",
 			Self::Echo => "echo",
 		})
 	}
@@ -1252,7 +1289,6 @@ impl ExportSink {
 		self.container()
 			.is_some_and(|container| container.output.is_none() && container.rtp.is_none())
 			|| self.report().is_some()
-			|| matches!(self, Self::Preflight(_))
 	}
 
 	/// The container format and its options, when this sink is one. The fragment cap is
@@ -1318,23 +1354,6 @@ impl ExportSink {
 			_ => return None,
 		})
 	}
-}
-
-/// Limits for one media preflight.
-#[derive(usage_rs::Args, Clone)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub struct Preflight {
-	/// Total observation time including broadcast discovery.
-	#[usage(long, default = "10s")]
-	pub window: moq_tokio::cli::Duration,
-
-	/// Maximum difference between audio and video live edges.
-	#[usage(long, default = "125ms")]
-	pub max_skew: moq_tokio::cli::Duration,
-
-	/// Maximum forward step between consecutive media timestamps.
-	#[usage(long, default = "1s")]
-	pub max_jump: moq_tokio::cli::Duration,
 }
 
 /// A container sink's format and the options that apply to it.
@@ -1475,7 +1494,8 @@ pub struct Transport {
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
 	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
-	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
+	/// packets verbatim from its first group, behind added packets that declare the
+	/// seam on each PID buffered across it.
 	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
 
@@ -1564,8 +1584,70 @@ pub struct Fragmented {
 }
 
 #[cfg(test)]
+mod retention_test;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn grouped_help() {
+		let help = |flag| Invocation::try_parse_from(["moq", flag]).err().unwrap().to_string();
+		let full = help("--help");
+		let mut lines = full.lines();
+		for title in ["Connect:", "Listen:", "Auth:", "Cluster:", "Tuning:"] {
+			assert!(lines.any(|line| line == title), "{title}");
+		}
+		let short = help("-h");
+		// Optional commands change the command list above the flags.
+		assert_eq!(
+			short.lines().skip_while(|line| *line != "Flags:").count(),
+			30,
+			"{short}"
+		);
+		for page in [&short, &full] {
+			assert!(!page.contains("--listen-lb-") && !page.contains("--listen-preferred-"));
+		}
+		let flags: Vec<_> = short
+			.lines()
+			.filter_map(|line| line.trim_start().strip_prefix("--")?.split_whitespace().next())
+			.collect();
+		assert_eq!(
+			flags,
+			[
+				"broadcast",
+				"connect",
+				"connect-token",
+				"listen",
+				"listen-tls-cert",
+				"listen-tls-key",
+				"listen-tls-generate",
+				"auth-url",
+				"auth-public",
+				"cluster-lan"
+			]
+		);
+		Invocation::try_parse_from([
+			"moq",
+			"--listen-lb-id",
+			"01",
+			"--listen-lb-nonce",
+			"8",
+			"--listen-lb-forward-bind",
+			"127.0.0.1:9000",
+			"--listen-lb-forward-key",
+			"key",
+			"--listen-lb-forward-peers",
+			"peers",
+			"--listen-preferred-v4",
+			"127.0.0.1:443",
+			"--listen-preferred-v6",
+			"[::1]:443",
+			"import",
+			"ts",
+		])
+		.unwrap();
+	}
 
 	// Materializing the spec catches invalid relationships, duplicate selectors,
 	// and flattened arguments colliding with an existing one.
@@ -1625,6 +1707,91 @@ mod tests {
 			};
 			assert!(err.to_string().contains(&format!("{old} -> --delay")), "{err}");
 		}
+	}
+
+	/// A value that fails to parse never reaches `RedactedUrl`, so the parse diagnostic
+	/// must hide it whole while still naming the flag and the parse reason.
+	#[test]
+	fn malformed_value_diagnostics_hide_secrets() {
+		let url = "https://user:fixture-pass@example:bad/?jwt=fixture-query#fixture-frag";
+		let at_in_query = "https://example:bad/?email=a@b&jwt=fixture";
+		let rtmp_key = "rtmp://live.example:bad/app/fixture-key";
+		for (argv, flag, reason) in [
+			(
+				vec!["moq", "--connect", url, "import", "ts"],
+				"connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "--connect", at_in_query, "import", "ts"],
+				"connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "rtsp", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "rtmp", "--connect", rtmp_key],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "export", "rtmp", "--connect", rtmp_key],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "srt", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(
+				vec!["moq", "import", "webrtc", "--connect", url],
+				"--connect",
+				"invalid port number",
+			),
+			(vec!["moq", "import", "archive", url], "<STORE>", "invalid port number"),
+			(vec!["moq", "export", "archive", url], "<STORE>", "invalid port number"),
+			(
+				vec![
+					"moq",
+					"import",
+					"srt",
+					"--listen",
+					"127.0.0.1:1",
+					"--passphrase",
+					"fixture",
+				],
+				"--passphrase",
+				"10 to 79 bytes",
+			),
+		] {
+			let Err(err) = Invocation::try_parse_from(&argv) else {
+				panic!("{argv:?} parsed");
+			};
+			let err = err.to_string();
+			assert!(!err.contains("fixture"), "{argv:?} leaked: {err}");
+			assert!(err.contains(&format!("'[redacted]' for '{flag}': ")), "{argv:?}: {err}");
+			assert!(err.contains(reason), "{argv:?}: {err}");
+		}
+	}
+
+	#[test]
+	fn malformed_url_environment_diagnostics_hide_secrets() {
+		if !test_env::Env::default()
+			.set("MOQ_CONNECT", "https://example:bad/?jwt=fixture")
+			.isolate()
+		{
+			return;
+		}
+		let Err(err) = Invocation::try_parse_from(["moq", "import", "ts"]) else {
+			panic!("a malformed MOQ_CONNECT parsed");
+		};
+		let err = err.to_string();
+		assert!(!err.contains("fixture"), "{err}");
+		assert!(err.contains("'[redacted]' for 'connect': invalid port number"), "{err}");
 	}
 
 	#[test]
@@ -1907,13 +2074,11 @@ mod tests {
 	fn media_modes_are_command_specific() {
 		// Each command and the arguments that follow its flags: export's selection flags
 		// come before the sink.
-		let mut commands = vec![(vec!["export"], vec!["fmp4"])];
-		if cfg!(feature = "play") {
-			commands.push((vec!["play"], vec![]));
-		}
-		if cfg!(feature = "capture") {
-			commands.push((vec!["import", "capture"], vec![]));
-		}
+		let commands = vec![
+			(vec!["export"], vec!["fmp4"]),
+			(vec!["play"], vec![]),
+			(vec!["import", "capture"], vec![]),
+		];
 		for (command, rest) in commands {
 			let argv = |flags: &[&'static str]| [vec!["moq"], command.clone(), flags.to_vec(), rest.clone()].concat();
 			for flag in ["--video", "--audio"] {
@@ -1939,8 +2104,22 @@ mod tests {
 		}
 	}
 
+	#[cfg(feature = "transcode")]
+	#[test]
+	fn transcode_thumbnail_is_opt_out() {
+		for disabled in [false, true] {
+			let mut argv = vec!["moq", "transcode"];
+			if disabled {
+				argv.push("--no-thumbnail");
+			}
+			let Command::Transcode(args) = Invocation::try_parse_from(argv).unwrap().stages.remove(0) else {
+				panic!()
+			};
+			assert_eq!(args.no_thumbnail, disabled);
+		}
+	}
+
 	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
-	#[cfg(feature = "capture")]
 	#[test]
 	fn capture_names_the_released_spellings() {
 		for (old, new) in [("--no-video", "--video off"), ("--no-audio", "--audio off")] {
@@ -2222,6 +2401,21 @@ mod tests {
 		}
 	}
 
+	/// `export hls` reads the catalog `--catalog-format` names.
+	#[test]
+	fn export_hls_takes_a_catalog_format() {
+		use moq_mux::catalog::CatalogFormat;
+		for (flag, format) in [("hang", CatalogFormat::Hang), ("msf", CatalogFormat::Msf)] {
+			let cli = export(&["--catalog-format", flag, "hls", "--hls-listen", "127.0.0.1:8080"]).unwrap();
+			cli.validate().unwrap();
+			let Command::Export(export) = &cli.stages[0] else {
+				panic!("an export stage");
+			};
+			assert!(matches!(export.sink, ExportSink::Hls(_)));
+			assert_eq!(export.catalog_format.map(CatalogFormat::from), Some(format), "{flag}");
+		}
+	}
+
 	/// `--echo` reports what a stdout container export reads from a hang catalog, under one
 	/// path segment, and the report sinks read no media to report on.
 	#[test]
@@ -2473,7 +2667,7 @@ mod tests {
 	/// A stage carries config of its own, and the check has to reach it.
 	///
 	/// `export hls` adapts its TLS arguments. Its listener decides whether to serve
-	/// TLS at all from the canonical `cert`/`generate` fields, so a released
+	/// TLS at all from the canonical `cert`/`key`/`generate` fields, so a released
 	/// `--tls-cert` left it serving plaintext HTTP without ever reaching the builder
 	/// that refuses: the certificate and the mTLS roots both silently gone.
 	#[test]
@@ -2633,7 +2827,6 @@ mod tests {
 		assert!(cli.unserved().unwrap_err().to_string().contains("--drain-timeout"));
 	}
 
-	#[cfg(feature = "play")]
 	#[test]
 	fn listening_lifecycle_settings_do_not_apply_to_playback() {
 		let cli = Invocation::try_parse_from([
@@ -3486,7 +3679,6 @@ mod tests {
 		assert!(cli.moq.validate().is_ok());
 	}
 
-	#[cfg(feature = "play")]
 	#[test]
 	fn play_verb() {
 		let cli = Invocation::try_parse_from([
@@ -3513,7 +3705,6 @@ mod tests {
 
 	/// The selection flags are shared with exports, which pass every codec
 	/// through. Playback validates them against the codecs it can decode.
-	#[cfg(feature = "play")]
 	#[test]
 	fn play_rejects_undecodable_codecs() {
 		for codec in ["vp8", "vp9"] {

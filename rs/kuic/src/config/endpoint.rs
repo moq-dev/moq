@@ -156,33 +156,45 @@ impl Config {
 			return Err(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
 		}
 
-		let (reset_key, cid_key, min_reset_interval): (Arc<dyn HmacKey>, _, _) = match &self.reset_secret {
+		let (reset_key, min_reset_interval): (Arc<dyn HmacKey>, _) = match &self.reset_secret {
 			Some(secret) => {
 				// The labels keep the crate's old name: a rename must not change the tokens and CIDs a
 				// restarted endpoint derives from the same secret.
 				let prk = sha.extract(secret);
 				let reset_key = prk.expand_block(&[b"moq-quic reset key"]);
 
-				let mut cid_key = [0; 8];
-				prk.expand_slice(&[b"moq-quic cid key"], &mut cid_key)
-					.expect("8 bytes fit HKDF-SHA256");
 				(
-					Arc::new(Hmac::new(sha, reset_key.as_ref())),
-					Some(u64::from_le_bytes(cid_key)),
+					Arc::new(Hmac::new(&provider, sha, reset_key.as_ref())),
 					Duration::from_millis(1),
 				)
 			}
 			None => {
 				let mut reset_key = [0; 64];
 				crate::entropy::secret(&provider, &mut reset_key);
-				(Arc::new(Hmac::new(sha, &reset_key)), None, Duration::from_millis(20))
+				(
+					Arc::new(Hmac::new(&provider, sha, &reset_key)),
+					Duration::from_millis(20),
+				)
 			}
 		};
 
 		let cid_generator = match &self.cid_generator {
 			Some(generator) => generator(),
-			None => match cid_key {
-				Some(key) => Box::new(HashedConnectionIdGenerator::from_key(key)),
+			None => match &self.reset_secret {
+				Some(secret) => {
+					let prk = sha.extract(secret);
+					// Temporary rolling-upgrade shim. Remove the legacy key with #12548.
+					let mut legacy_cid_key = [0; 8];
+					prk.expand_slice(&[b"moq-quic cid key"], &mut legacy_cid_key)
+						.expect("8 bytes fit HKDF-SHA256");
+					let mut sip_cid_key = [0; 16];
+					prk.expand_slice(&[b"moq-quic cid siphash key"], &mut sip_cid_key)
+						.expect("16 bytes fit HKDF-SHA256");
+					Box::new(HashedConnectionIdGenerator::from_reset_keys(
+						sip_cid_key,
+						u64::from_le_bytes(legacy_cid_key),
+					))
+				}
 				None => Box::<HashedConnectionIdGenerator>::default(),
 			},
 		};

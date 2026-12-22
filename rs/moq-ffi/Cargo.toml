@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.4"
 edition = "2024"
 rust-version.workspace = true
 
@@ -17,10 +17,10 @@ name = "moq_ffi"
 crate-type = ["staticlib", "cdylib"]
 
 [features]
-# The OpenH264 software H.264 fallback (vendored C++) for video. Off for
+# The faster OpenH264 software H.264 fallback (vendored C++) for video. Off for
 # development and linting; `cargo build-ffi` (.cargo/config.toml), maturin, and
 # CI's tests turn it on. Automatic selection reaches it only when no hardware
-# codec opens, and it is the only encoder on the Apple simulators, so every
+# codec opens, and the Apple simulators have no hardware encoder, so every
 # release build carries it.
 openh264 = ["moq-video/openh264"]
 # Test-only hooks for the host suites: control of the runtime clock (`just py test`).

@@ -154,6 +154,13 @@ fn hidden(window: HWND) -> bool {
 	unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() }
 }
 
+// WGC can deliver a minimized frame after restore and then go quiet. At the
+// deadline, let the live item cancel, restart or confirm the pending resize.
+fn window_resized(settle: &mut Settle<Size>, item: windows::Graphics::SizeInt32, now: Instant) -> bool {
+	let size = Size::new(item.Width.cast_unsigned(), item.Height.cast_unsigned());
+	settle.observe(&size, now) == Settled::Changed
+}
+
 fn run(config: &Config, chan: &Arc<FrameChannel>, signal: &Arc<Signal>) -> Result<(), Error> {
 	join_mta()?;
 	if !ApiInformation::IsPropertyPresent(
@@ -385,18 +392,25 @@ impl Capture {
 				}
 				match settle.as_mut().unwrap().observe(&size, now) {
 					Settled::Open => {}
-					Settled::Waiting => {
+					Settled::Waiting | Settled::Changed => {
 						pending = None;
 						chan.forget();
 					}
-					Settled::Changed => return Ok(()),
 				}
 			}
-			if settle
-				.as_ref()
-				.and_then(Settle::deadline)
-				.is_some_and(|deadline| now >= deadline)
+			if let Some(settle) = &mut settle
+				&& settle.deadline().is_some_and(|deadline| now >= deadline)
 			{
+				if self.window.is_some() {
+					let item = self.item.Size().map_err(|e| error("get WGC item size", e))?;
+					if item.Width < 2 || item.Height < 2 {
+						*settle = Settle::new(opened.unwrap());
+						continue;
+					}
+					if !window_resized(settle, item, now) {
+						continue;
+					}
+				}
 				tracing::info!(source = %config.source.label(), "WGC source resized; ending capture for reopen");
 				return Ok(());
 			}
@@ -715,11 +729,16 @@ mod tests {
 
 	use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, WPARAM};
 	use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+	use windows::Win32::UI::Accessibility::MOUSEKEYS;
+	use windows::Win32::UI::Input::KeyboardAndMouse::{
+		INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+	};
 	use windows::Win32::UI::WindowsAndMessaging::{
-		CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostThreadMessageW,
-		RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOZORDER, SetCursorPos,
-		SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_MINIMIZE,
-		WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+		CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorInfo, GetMessageW,
+		GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostThreadMessageW, RegisterClassW,
+		SM_MOUSEPRESENT, SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOMOVE,
+		SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_ACTION, SetCursorPos, SetWindowPos, ShowWindow, SystemParametersInfoW,
+		TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 	};
 
 	/// The test window's solid client color, so captures can be checked by value.
@@ -738,6 +757,7 @@ mod tests {
 				lpfnWndProc: Some(test_window_proc),
 				// COLORREF is 0x00BBGGRR.
 				hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x0000_00ff)) },
+				hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.expect("load arrow cursor"),
 				lpszClassName: name,
 				..Default::default()
 			};
@@ -752,6 +772,54 @@ mod tests {
 		hwnd: usize,
 		thread: u32,
 		pump: Option<JoinHandle<()>>,
+	}
+
+	// winuser.h flags the windows crate does not bind.
+	const MKF_MOUSEKEYSON: u32 = 0x1;
+	const MKF_AVAILABLE: u32 = 0x2;
+
+	/// Keeps a mouse present, since Windows hides the cursor on a desktop without one.
+	/// MouseKeys counts as a mouse; the user's own setting returns on drop.
+	struct Mouse {
+		restore: Option<MOUSEKEYS>,
+	}
+
+	impl Mouse {
+		fn present() -> Self {
+			if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0 {
+				return Self { restore: None };
+			}
+			let mut keys = MOUSEKEYS {
+				cbSize: std::mem::size_of::<MOUSEKEYS>() as u32,
+				..Default::default()
+			};
+			Self::parameters(SPI_GETMOUSEKEYS, &mut keys).expect("read MouseKeys");
+			let restore = Some(keys);
+			keys.dwFlags |= MKF_AVAILABLE | MKF_MOUSEKEYSON;
+			Self::parameters(SPI_SETMOUSEKEYS, &mut keys).expect("turn on MouseKeys");
+			Self { restore }
+		}
+
+		fn parameters(action: SYSTEM_PARAMETERS_INFO_ACTION, keys: &mut MOUSEKEYS) -> windows::core::Result<()> {
+			// SAFETY: both actions take a MOUSEKEYS of cbSize bytes and keep no reference.
+			// No update flags, so nothing is written to the user's profile.
+			unsafe {
+				SystemParametersInfoW(
+					action,
+					keys.cbSize,
+					Some((keys as *mut MOUSEKEYS).cast()),
+					Default::default(),
+				)
+			}
+		}
+	}
+
+	impl Drop for Mouse {
+		fn drop(&mut self) {
+			if let Some(mut keys) = self.restore.take() {
+				let _ = Self::parameters(SPI_SETMOUSEKEYS, &mut keys);
+			}
+		}
 	}
 
 	impl TestWindow {
@@ -813,6 +881,47 @@ mod tests {
 			let _dpi = DpiContext::enter().unwrap();
 			unsafe { SetWindowPos(self.hwnd(), None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER) }
 				.expect("resize test window");
+		}
+
+		/// Rest the visible mouse cursor over the red client area.
+		async fn hover(&self) {
+			{
+				let _dpi = DpiContext::enter().unwrap();
+				unsafe { SetCursorPos(100 + 320, 100 + 260) }.expect("move cursor");
+			}
+			// Windows suppresses the cursor until the mouse moves, which SetCursorPos
+			// does not count as and a desktop without a mouse never sees.
+			let motion = INPUT {
+				r#type: INPUT_MOUSE,
+				Anonymous: INPUT_0 {
+					mi: MOUSEINPUT {
+						dx: 1,
+						dy: 1,
+						dwFlags: MOUSEEVENTF_MOVE,
+						..Default::default()
+					},
+				},
+			};
+			assert_eq!(
+				unsafe { SendInput(&[motion], std::mem::size_of::<INPUT>() as i32) },
+				1,
+				"inject mouse motion: {}",
+				windows::core::Error::from_thread()
+			);
+			let mut last = None;
+			for _ in 0..100 {
+				let mut info = CURSORINFO {
+					cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+					..Default::default()
+				};
+				unsafe { GetCursorInfo(&mut info) }.expect("read cursor state");
+				if info.flags == CURSOR_SHOWING {
+					return;
+				}
+				last = Some(info);
+				kio::clock::sleep(Duration::from_millis(20)).await;
+			}
+			panic!("the cursor never showed over the test window: {last:?}");
 		}
 
 		fn show(&self, command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
@@ -1047,10 +1156,8 @@ mod tests {
 	#[ignore = "requires a Windows desktop; moves the mouse cursor over a test window"]
 	async fn wgc_cursor_is_drawn_only_when_asked() {
 		let window = TestWindow::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, 641, 481);
-		{
-			let _dpi = DpiContext::enter().unwrap();
-			unsafe { SetCursorPos(100 + 320, 100 + 260) }.expect("move cursor");
-		}
+		let _mouse = Mouse::present();
+		window.hover().await;
 		let mut off = Vec::new();
 		for cursor in [crate::capture::Cursor::Drawn, crate::capture::Cursor::Hidden] {
 			let config = Config {
@@ -1071,7 +1178,8 @@ mod tests {
 	#[ignore = "requires a Windows desktop and a Media Foundation hardware H.264 encoder"]
 	async fn wgc_window_color_survives_capture_encode_and_decode() {
 		// Heights either side of 576 lines, so the capture picks BT.601 then BT.709.
-		for (width, height, color) in [(641, 481, crate::Color::BT601), (1281, 801, crate::Color::BT709)] {
+		// Windows clamps a window to the desktop, so both fit a 1024x768 one.
+		for (width, height, color) in [(641, 481, crate::Color::BT601), (801, 601, crate::Color::BT709)] {
 			let window = TestWindow::odd(width, height);
 			let visible = window.visible();
 			let config = Config {

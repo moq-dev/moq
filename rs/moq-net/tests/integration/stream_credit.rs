@@ -625,7 +625,7 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 
 		let mut options = MockConnectOptions::new(version);
 		options.transport.max_concurrent_uni_streams = Some(2 + crate::support::held_uni_streams(version));
-		options.latency = LATENCY;
+		options.transport.latency = LATENCY;
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(viewer.clone());
 		let _pair = connect_mock(options).await;
@@ -640,17 +640,19 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.unwrap();
 		let prefs = track::Subscription::default()
 			.ordered(track::Order::Descending)
-			.with_max(Duration::from_secs(30));
+			.with_max(None);
 		let mut subscriber = remote.track("0").unwrap().subscribe(prefs).await.unwrap();
 
-		// Group 7 finishes, so its stream waits for the acknowledgement; group 10 holds the other.
+		// Group 7 finishes while 10 is still serving. Its FIN lands first, so the
+		// preferred group takes that credit and the other waits for the reset of 10.
+		let held = writer
+			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
+			.unwrap();
+		assert_eq!(subscriber.recv_group().await.unwrap().unwrap().start, 10, "{version}");
 		let closing = writer
 			.create_group(Frame::new(track.key_time(7), b"closing".as_slice()))
 			.unwrap();
 		closing.finish().unwrap();
-		let held = writer
-			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
-			.unwrap();
 		kio::clock::sleep(SETTLE).await;
 
 		// Ranked above group 7 but below group 10: it can only wait for group 7's credit.
@@ -665,15 +667,23 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.unwrap();
 		newer.finish().unwrap();
 
+		let mut newer_at = None;
 		loop {
 			let group = kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
 				.await
-				.unwrap_or_else(|_| panic!("{version}: the newer group never arrives"))
+				.unwrap_or_else(|_| panic!("{version}: expected groups 11 then 8"))
 				.unwrap()
 				.unwrap();
-			assert_ne!(group.start, 8, "{version}: the newer group waits behind the late one");
-			if group.start == 11 {
-				break;
+			match group.start {
+				11 => newer_at = Some(kio::clock::now()),
+				8 => {
+					assert!(
+						newer_at.is_some_and(|at| at < kio::clock::now()),
+						"{version}: group 11 must arrive strictly before 8"
+					);
+					break;
+				}
+				_ => {}
 			}
 		}
 		drop(held);
@@ -851,4 +861,47 @@ async fn a_lite07_subscription_after_its_info_fails_once_credit_stops_returning(
 	let _info = lite.remote.track("t1").unwrap().info().await.unwrap();
 	let result = lite.first_group(1).await;
 	assert!(refused(&result), "{:?}", result.err());
+}
+
+/// Each catalog revision replaces an empty auxiliary track. The relay must return the
+/// viewer's SUBSCRIBE credit even though the publisher never sent a SUBSCRIBE_START.
+#[kio::test]
+async fn lite07_empty_revisions_return_stream_credit() {
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let publisher = origin(1);
+	let relay = origin(2);
+	let viewer = origin(3);
+	let broadcast = publisher.route("live", origin::RouteOptions::default()).unwrap();
+	let mut upstream = MockConnectOptions::new(version);
+	upstream.server_publish = Some(publisher.consume());
+	upstream.client_subscribe = Some(relay.clone());
+	let _upstream = connect_mock(upstream).await;
+	let mut downstream = MockConnectOptions::new(version);
+	// AUTH plus exactly one TRACK and SUBSCRIBE pair.
+	downstream.transport.max_concurrent_bi_streams = Some(3);
+	downstream.server_publish = Some(relay.consume());
+	downstream.client_subscribe = Some(viewer.clone());
+	let _downstream = connect_mock(downstream).await;
+	let remote = viewer
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+
+	for revision in 0..4 {
+		let name = format!("{revision}.ts");
+		let info = track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let track = broadcast.broadcast().create_track(name.clone(), info).unwrap();
+		let join = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: Some(WAITING),
+			max: Some(WAITING),
+		})]);
+		let mut sub = remote.track(&name).unwrap().subscribe(join).await.unwrap();
+		crate::support::harness::subscribed(&track).await;
+		let _finished = track.finish().unwrap();
+		assert!(sub.recv_group().await.unwrap().is_none());
+	}
 }

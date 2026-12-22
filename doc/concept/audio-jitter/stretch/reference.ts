@@ -1,5 +1,5 @@
 // A reference implementation of the received-audio time stretch described in
-// /concept/audio-jitter, used only to generate the conformance corpus beside it.
+// doc/concept/audio-jitter/SPEC.md, used only to generate the conformance corpus beside it.
 //
 // It is not normative and is not shipped in any package. The document is normative:
 // when the two disagree the document wins, this file is corrected, and the corpus is
@@ -160,6 +160,7 @@ export function play(
 	// every eighth of a millisecond, then each shift within that stride of the best.
 	function search(low: number, high: number, sign: number): number {
 		if (low > high) return 0;
+		if (sign < 0 && input.subarray(playhead * channels, (playhead + h) * channels).every((x) => x === 0)) return 0;
 		const step = Math.max(1, Math.floor(rate / 8000));
 		const near = sign > 0 ? low : high;
 		const nearer = (a: number, b: number) => Math.abs(a - near) < Math.abs(b - near);

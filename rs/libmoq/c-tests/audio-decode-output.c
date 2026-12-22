@@ -149,12 +149,7 @@ int main(void) {
             CHECK(c.frames == 960);
             pthread_mutex_unlock(&c.mutex);
             CHECK(moq_decode_audio_cancel((uint32_t)decoder) < 0); // A completed task is already released.
-            moq_audio_read_format resolved;
-            CHECK(moq_decode_audio_read_format(c.retained, NULL) == MOQ_ERROR_INVALID_POINTER);
-            CHECK(moq_decode_audio_read_format(c.retained, &resolved) == 0);
-            CHECK(resolved.sample_rate == 48000 && resolved.channels == channels);
             CHECK(moq_decode_audio_read_free(c.retained) == 0);
-            CHECK(moq_decode_audio_read_format(c.retained, &resolved) == MOQ_ERROR_NOT_FOUND);
             moq_audio_read read;
             CHECK(moq_decode_audio_read(c.retained, &read) < 0);
             CHECK(moq_decode_audio_read_free(c.retained) < 0);

@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.4"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,8 +13,7 @@ keywords = ["quic", "http3", "webtransport", "media", "video"]
 categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 
 [features]
-# On by default: everything that costs the build nothing beyond cargo. Off by
-# default: every feature that needs libclang or a system library on the build
+# Keep expensive builds opt-in, along with features that need libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
 # it turns it on. `capture` no longer costs anything on Linux (kodecs-v4l checks its
@@ -28,7 +27,7 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
+default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
 # Native camera and screen capture. Costs the build nothing on any platform:
 # Linux goes through kodecs-v4l (bindings checked in), macOS, iOS, and Windows
 # use OS frameworks (Windows display/window capture requires Windows 10 2004+
@@ -60,11 +59,11 @@ mediacodec = ["dep:ndk"]
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
-# Vulkan Video encoding of external images on Linux. The driver is loaded at
-# runtime and the compute shader compiles with pure Rust.
+# Vulkan Video encoding of external images on Linux. Opt in to compile the
+# compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
-# release builds and CI's test jobs enable it; hardware-only builds leave it off.
+# release builds and CI's test jobs enable it; other builds fall back to the slower kodecs-h264.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
 # Software VP8 and VP9 decode through libvpx, on every platform. Off by default
 # because libvpx comes from the build host: libvpx-native-sys finds it through
@@ -136,15 +135,15 @@ jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
-kodecs-h264 = { workspace = true }
+kodecs-h264 = { workspace = true, features = ["decode", "encode"] }
 kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Vendored, statically linked software H.264 fallback (no system dependency).
-# Hardware encoders are preferred, but an `openh264` build falls back when
+# Vendored, statically linked software H.264 fallback (no system dependency),
+# faster than kodecs-h264. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }
 # For the raw `ENCODER_OPTION_BITRATE` set_option: openh264 takes a bitrate only
@@ -338,6 +337,7 @@ ash = { workspace = true }
 futures = { workspace = true }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
 kio = { path = "../kio", features = ["manual"] }
+klaw = { workspace = true }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }
@@ -352,6 +352,10 @@ tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 # Decode published JPEG thumbnails independently of the encoder.
 zune-jpeg = "0.5"
+
+# Mouse motion and presence for the WGC cursor test.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # A static library the SwiftUI shell beside it calls, since iOS capture needs
 # an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.

@@ -1,6 +1,6 @@
 #![cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+	expect(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
 )]
 
 use moq_mux::catalog::Stream as _;
@@ -20,40 +20,6 @@ async fn producer(
 	probe.backend = encoder::Backend::Software;
 	let rendition = probe.probe().await.unwrap();
 	Producer::with_track(track, catalog, config, rendition, bandwidth, None).unwrap()
-}
-
-/// A rendition takes a fraction strictly between nothing and the whole picture, under a name
-/// that is one track segment.
-#[test]
-fn a_rendition_refuses_what_it_cannot_publish() {
-	for (name, scale) in [
-		("sd", 0.0),
-		("sd", 1.0),
-		("sd", -0.5),
-		("sd", f64::NAN),
-		("", 0.5),
-		("a/b", 0.5),
-	] {
-		assert!(Rendition::new(name, scale).is_err(), "{name:?} at {scale}");
-	}
-	let parsed: Rendition = "sd=0.25".parse().unwrap();
-	assert_eq!(parsed, Rendition::new("sd", 0.25).unwrap());
-	assert_eq!(parsed.track(), "video/sd");
-	for arg in ["sd", "sd=", "sd=quarter", "=0.25", "sd=2"] {
-		assert!(arg.parse::<Rendition>().is_err(), "{arg}");
-	}
-}
-
-/// A scale is a fraction of the pixels, so each side takes its square root, rounded down to
-/// even, and a source too small to scale is refused rather than encoded at nothing.
-#[test]
-fn a_rendition_scales_its_pixels() {
-	let quarter = Rendition::new("sd", 0.25).unwrap();
-	assert_eq!(quarter.size(Size::new(1920, 1080)).unwrap(), Size::new(960, 540));
-	assert_eq!(quarter.size(Size::new(1279, 721)).unwrap(), Size::new(638, 360));
-	let half = Rendition::new("hd", 0.5).unwrap();
-	assert_eq!(half.size(Size::new(1920, 1080)).unwrap(), Size::new(1356, 762));
-	assert!(Rendition::new("tiny", 0.01).unwrap().size(Size::new(10, 10)).is_err());
 }
 
 /// The ladder's encoders run smallest first with the captured size last, each scaled one at
@@ -106,7 +72,7 @@ async fn the_ladder_registers_smallest_first() {
 		renditions: vec![Rendition::new("sd", 0.25).unwrap(), Rendition::new("ld", 0.1).unwrap()],
 		..Capture::default()
 	};
-	options.renditions.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 	let tracks = capture_tracks(broadcast, &catalog, &options).unwrap();
 	let names: Vec<_> = tracks.iter().map(|track| track.name().to_string()).collect();
 	assert_eq!(&names[..2], ["video/ld", "video/sd"]);
@@ -214,8 +180,9 @@ mod clock {
 					..Capture::default()
 				};
 				let state = starting();
+				let finish = moq_mux::Stop::default();
 				tokio::select! {
-					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
+					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, None, &finish) => res?,
 					_ = stopped => {}
 				}
 				producer.finish().await.map(drop)
@@ -1068,6 +1035,283 @@ mod publish {
 		.await
 	}
 
+	/// The driver holds the catalog from [`publish_capture`] until its probe registers the
+	/// rendition, so the lone hinted video opens it with its join interval declared at once, before
+	/// any frame is captured, rather than waiting a window it won't fill without a viewer.
+	#[tokio::test(start_paused = true)]
+	async fn a_capture_declares_its_join_interval_in_the_first_catalog() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let (_probed, probe) = camera();
+			let source = Streams::new([probe]);
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+			let snapshot = catalog.snapshot();
+			assert_eq!(snapshot.video.renditions.len(), 1);
+			assert!(
+				snapshot.sync.interval.is_some(),
+				"the join interval waits for no window"
+			);
+			run.abort();
+		})
+		.await;
+	}
+
+	/// Cancelling the driver while its probe waits on a camera nobody grants releases the catalog it
+	/// held: a viewer's first catalog lists the audio published meanwhile, and no video.
+	#[tokio::test(start_paused = true)]
+	async fn cancelling_a_stalled_probe_releases_the_catalog_to_concurrent_audio() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let source = Streams::new([]);
+			let opens = source.opens.clone();
+			let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			until(|| opens.load(Ordering::SeqCst) == 1).await;
+
+			// Audio joins while the probe stalls.
+			let reserved = catalog.reserve().with_interval(Duration::from_millis(20));
+			let track = broadcast
+				.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			let _audio = reserved
+				.audio(
+					track,
+					moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+				)
+				.unwrap();
+			drop(reserved);
+
+			let first = tokio::task::spawn_local(async move {
+				let mut catalogs =
+					moq_mux::catalog::Consumer::<()>::new(&consumer, moq_mux::catalog::CatalogFormat::Hang)
+						.await
+						.unwrap();
+				catalogs.next().await.unwrap().expect("a catalog").value
+			});
+			for _ in 0..100 {
+				tokio::task::yield_now().await;
+			}
+			assert!(!first.is_finished(), "the stalled probe withholds the catalog");
+
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+			let first = first.await.unwrap();
+			assert_eq!(
+				first.audio.renditions.keys().collect::<Vec<_>>(),
+				["audio"],
+				"the first catalog lists the audio"
+			);
+			assert!(first.video.renditions.is_empty(), "and no video: {:?}", first.video);
+		})
+		.await;
+	}
+
+	/// Finishing a live capture ends its track cleanly after what it already encoded, and
+	/// repeating the request changes nothing.
+	#[tokio::test(start_paused = true)]
+	async fn a_finished_capture_ends_its_track_cleanly() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				..Capture::default()
+			};
+			let (camera, stream) = camera();
+			let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([stream])));
+
+			let name = rendition_name(&consumer).await;
+			let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+			camera.push_native(surface(), us(0));
+			assert!(subscriber.recv_group().await.unwrap().is_some());
+
+			publication.finish();
+			publication.finish();
+			run.await.unwrap().unwrap();
+			while subscriber.recv_group().await.expect("finished cleanly").is_some() {}
+		})
+		.await
+	}
+
+	/// Finishing a capture whose camera never opens ends it at once rather than waiting on
+	/// the open.
+	#[tokio::test(start_paused = true)]
+	async fn finishing_a_stalled_open_ends_the_capture() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				..Capture::default()
+			};
+			let (publication, driver) = publish_capture(broadcast, catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([])));
+			tokio::task::yield_now().await;
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
+		.await
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn thumbnail_alone_wakes_and_releases_capture() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				thumbnail: true,
+				..Capture::default()
+			};
+			let (probed, probe) = camera();
+			let (camera, stream) =
+				Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+			let source = Streams::new([probe, stream]);
+			let opens = source.opens.clone();
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(probed.released());
+			assert_eq!(opens.load(Ordering::SeqCst), 1);
+			let snapshot = catalog.snapshot();
+			let (name, config) = snapshot.thumbnail.renditions.iter().next().unwrap();
+			assert_eq!(config.mime, "image/jpeg");
+			let mut reader = broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap();
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			camera.push_native(surface(), us(0));
+			let mut group = reader.recv_group().await.unwrap().unwrap();
+			assert!(
+				group
+					.read_frame()
+					.await
+					.unwrap()
+					.unwrap()
+					.payload
+					.starts_with(&[0xff, 0xd8])
+			);
+			assert!(group.read_frame().await.unwrap().is_none());
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			assert!(reader.recv_group().await.unwrap().is_none());
+			let turned = catalog.snapshot();
+			assert!(!turned.thumbnail.renditions.contains_key(name));
+			let preview = turned.thumbnail.renditions.values().next().unwrap();
+			assert_eq!((preview.width, preview.height), (240, 320));
+			drop(reader);
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(camera.released());
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+		})
+		.await;
+	}
+
+	/// Reading the orientation follows live flips and rotations under the camera's own turn, and
+	/// publishes nothing itself.
+	#[tokio::test(start_paused = true)]
+	async fn reading_the_preview_orientation_publishes_nothing() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut reader = catalog.consume().unwrap();
+		let size = Size::new(320, 240);
+		let read = |catalog: &mut moq_mux::catalog::Producer, degrees| {
+			let options = Preview::options(catalog, size, degrees).unwrap();
+			(options.rotation, options.flip)
+		};
+		use thumbnail::Rotation;
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R0, false));
+		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+
+		catalog
+			.mutate(
+				|catalog| {
+					// The video section goes out only with a rendition to describe.
+					let codec: hang::catalog::VideoCodec = "avc3.42c00d".parse().unwrap();
+					let config = hang::catalog::VideoConfig::new(codec);
+					catalog.video.renditions.insert("video".to_string(), config);
+					catalog.video.rotation = Some(180.0);
+					catalog.video.flip = Some(true);
+				},
+				None,
+			)
+			.unwrap();
+		assert_eq!(reader.next().await.unwrap().unwrap().value.video.flip, Some(true));
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R180, true));
+		assert_eq!(read(&mut catalog, Some(90)), (Rotation::R90, true));
+		// An upright camera is a turn too.
+		assert_eq!(read(&mut catalog, Some(0)), (Rotation::R0, true));
+		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+	}
+
+	/// A flip moves the thumbnail to a fresh track mid-capture. Once the catalog has closed, the
+	/// capture runs on with the track it has, even if the camera turns.
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_catalog_keeps_the_thumbnail() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut catalog =
+				moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				thumbnail: true,
+				..Capture::default()
+			};
+			let (camera, stream) =
+				Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([stream])));
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			let still = |catalog: &moq_mux::catalog::Producer| {
+				let snapshot = catalog.snapshot();
+				assert_eq!(snapshot.thumbnail.renditions.len(), 1);
+				snapshot.thumbnail.renditions.into_keys().next().unwrap()
+			};
+
+			let upright = still(&catalog);
+			catalog.mutate(|catalog| catalog.video.flip = Some(true), None).unwrap();
+			camera.push_native(surface(), us(0));
+			until(|| still(&catalog) != upright).await;
+
+			let flipped = still(&catalog);
+			catalog.finish().unwrap();
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			// The loop follows the turn in the same poll that takes the frame.
+			until(|| camera.taken()).await;
+			assert_eq!(still(&catalog), flipped);
+			assert!(matches!(publication.state().status(), Status::Live));
+			let track = broadcast.consume().track(&flipped).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let group = reader.recv_group().await.unwrap();
+			assert!(group.is_some(), "the thumbnail outlives the catalog");
+
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
+		.await;
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {
@@ -1122,6 +1366,40 @@ mod publish {
 			}
 			assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 			assert!(publication.is_finished());
+		})
+		.await
+	}
+
+	/// Finishing an on-demand capture while it is live ends directly, without returning to waiting.
+	#[tokio::test(start_paused = true)]
+	async fn finishing_an_on_demand_capture_ends_without_waiting() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let (probed, probe) = camera();
+			let (camera, stream) = camera();
+			let source = Streams::new([probe, stream]);
+			let (mut publication, driver) = publish_capture(broadcast, catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+
+			let name = rendition_name(&consumer).await;
+			until(|| probed.released()).await;
+			let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+			camera.push_native(surface(), us(0));
+			subscriber.recv_group().await.unwrap().expect("a group");
+			status(&mut publication, |status| matches!(status, Status::Live)).await;
+
+			publication.finish();
+			assert!(run.await.unwrap().is_ok());
+			let ended = publication.changed().await.expect("ended state");
+			assert!(matches!(ended.status(), Status::Ended));
+			assert!(publication.changed().await.is_none());
 		})
 		.await
 	}
@@ -1228,12 +1506,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 		let mut micros = 0;
 
@@ -1615,12 +1896,15 @@ mod publish {
 		let mut source = Streams::new([stream]);
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			&mut producers,
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 		let mut micros = 0;
 		let mut accepted = Vec::new();
@@ -1684,12 +1968,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			None,
+			&finish
 		));
 
 		// The probe holds its first frame back, so this one reaches the codec but not the track.
@@ -1745,12 +2032,15 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let run = capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
 			&state,
+			None,
+			&finish,
 		);
 
 		// Held back by one, the only frame reaches the track through the drain alone.

@@ -97,6 +97,10 @@ impl Live {
 		})
 	}
 
+	pub(crate) fn consumer(&self) -> moq_net::broadcast::Consumer {
+		self.consumer.clone()
+	}
+
 	pub(crate) async fn source(&self) -> crate::Source {
 		crate::source::announced(&self.consumer).await
 	}
@@ -161,8 +165,9 @@ pub(crate) struct Moving {
 	pub(crate) b: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// `other`'s track `a`.
 	pub(crate) other: crate::container::Producer<crate::catalog::hang::Wire>,
-	origin: moq_net::origin::Producer,
-	_broadcasts: [moq_net::origin::Route; 2],
+	pub(crate) origin: moq_net::origin::Producer,
+	/// `live`'s and `other`'s routes, which keep them announced.
+	pub(crate) routes: [moq_net::origin::Route; 2],
 }
 
 impl Moving {
@@ -188,7 +193,7 @@ impl Moving {
 			other: track(&mut other.broadcast().clone(), "a"),
 			catalog,
 			origin,
-			_broadcasts: [live, other],
+			routes: [live, other],
 		};
 		moving.point("a", None, SPS);
 		moving
@@ -221,6 +226,8 @@ impl Moving {
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
+		// Its pictures present in decode order, which the SPS leaves undeclared.
+		config.reorder = Some(0);
 		config.container = Container::Legacy;
 		config.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap());

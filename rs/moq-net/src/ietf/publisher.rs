@@ -1,4 +1,5 @@
 use crate::driver::Transport;
+use crate::path::Rejoin as _;
 use crate::transport::poll::Session as _;
 use crate::{frame, group, origin, track};
 use std::{
@@ -60,6 +61,19 @@ fn serving_subscription(subscriber_priority: u8) -> Subscription {
 		feed: true,
 		..Default::default()
 	}
+}
+
+/// A track of its own describing the datagram track `name` with `info`, through which a
+/// datagram-only name is answered as this draft answers any track.
+fn datagram_answer(name: &str, info: &crate::datagram::Info) -> track::Producer {
+	crate::broadcast::Producer::new(crate::broadcast::Info::default())
+		.create_track(
+			name,
+			track::Info::default()
+				.with_timescale(info.timescale)
+				.with_priority(info.priority),
+		)
+		.expect("a fresh broadcast holds no track")
 }
 
 /// Resolve the name's datagram half, holding demand only on a local publication.
@@ -181,12 +195,15 @@ impl FetchRange {
 	}
 }
 
-/// A FETCH resolved against its track, with the group it answers from, none of it read.
+/// A FETCH resolved against its track, with the group it ends with, none of it read.
 struct PreparedFetch {
 	range: FetchRange,
 	/// The track's info, which FETCH_OK describes and whose units stamp the objects.
 	info: track::Info,
-	group: group::Consumer,
+	/// The range's last group, settled: FETCH_OK says where the answer ends.
+	last: group::Consumer,
+	/// Where the groups below the last come from, read only once the stream reaches them.
+	below: Option<RangeSource>,
 	settled: FetchSettle,
 }
 
@@ -226,7 +243,7 @@ impl PrepareFetch {
 		priority: i8,
 		compression: bool,
 	) -> Self {
-		let ahead = largest_filter.is_none().then(|| {
+		let ahead = (largest_filter.is_none() && range.start.group == range.end.group).then(|| {
 			Ahead::Fetching(track.fetch_group(
 				range.start.group,
 				group::Fetch {
@@ -255,38 +272,64 @@ impl PrepareFetch {
 			self.info.poll_ok(waiter)
 		});
 		resolved.map_err(with_reason)?;
-		let range: FetchRange = self.judge(track)?;
-		let mut find: FindFetch = FindFetch::new(
-			track,
-			range.start.group,
-			range.start.object,
-			self.priority,
-			self.compression,
-			self.ahead.take(),
-		);
-		let found: (track::Info, group::Consumer) = wait!(Find => find.poll(waiter, track)).map_err(with_reason)?;
+		let judged: FetchRange = self.judge(track)?;
+		let mut find: FindLast =
+			FindLast::new(track, judged, self.priority, self.compression, self.ahead.take()).map_err(with_reason)?;
+		let (info, range, below, found): (track::Info, FetchRange, Option<RangeSource>, group::Consumer) =
+			wait!(Find => find.poll(waiter, track).map(|found| self.found(track, found))).map_err(with_reason)?;
 		// Parked past every frame, so the group's paced ingest runs on while this waits for
 		// its end rather than stalling on a reader that takes nothing.
-		let mut past: group::Consumer = found.1.clone().with_range(u64::MAX..);
+		let mut past: group::Consumer = found.clone().with_range(u64::MAX..);
 		let settled = wait!(Settle => {
 			let _ = past.poll_next_frame(waiter);
-			poll_settle(waiter, track, range, &found.1, self.joined, self.largest_filter.is_some())
+			poll_settle(waiter, track, range, found, self.joined, self.largest_filter.is_some())
 		})?;
-		let (info, group) = found;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
 			info,
-			group,
+			last: found.clone(),
+			below,
 			settled,
 		}))
+	}
+
+	/// The range as its last group ends it, and where the groups below that one come from.
+	fn found(
+		&self,
+		track: &track::Consumer,
+		found: Result<(track::Info, u64, group::Consumer), Error>,
+	) -> Result<(track::Info, FetchRange, Option<RangeSource>, group::Consumer), Error> {
+		let (info, last, group) = found?;
+		// `judge` left the range it judged here. One ending in keys never produced ends with
+		// its last group, read whole.
+		let range = match last < self.range.end.group {
+			true => FetchRange {
+				start: self.range.start,
+				end: Location { group: last, object: 0 },
+			},
+			false => self.range,
+		};
+		let below = RangeSource::new(track, range.start.group..last, self.priority, self.compression)?;
+		Ok((info, range, below, group))
 	}
 
 	/// Judge the range against the track, now that its info resolved.
 	fn judge(&mut self, track: &track::Consumer) -> Result<FetchRange, (Error, String)> {
 		let range = &mut self.range;
+		if self.joined && range.start.group != range.end.group {
+			return Err(with_reason(Error::Stream(StreamError::NotSupported)));
+		}
 		let largest = fetch_largest(track, self.joined);
 		let reported = self.largest_filter.and_then(|_| track.reported_frame());
 		if let Some(filter) = self.largest_filter {
+			// A moq-transport upstream's Largest Object moves past what this copy holds without
+			// saying so, so only a track ended at its newest group fixes it here.
+			if track.is_moq_transport_upstream() && !ends_at_latest(track) {
+				return Err((
+					Error::Stream(StreamError::NotSupported),
+					"FETCH relative to Largest Object of a live moq-transport upstream".into(),
+				));
+			}
 			let Some(largest) = largest else {
 				return Err((
 					Error::Stream(StreamError::NotSupported),
@@ -328,13 +371,6 @@ impl PrepareFetch {
 				object: 0,
 			};
 		}
-		if range.start.group != range.end.group {
-			return Err((
-				Error::Stream(StreamError::NotSupported),
-				"FETCH spans more than one group".into(),
-			));
-		}
-
 		if let Some(largest) = largest {
 			// A start past Largest Object in a group the cache holds is refused INVALID_RANGE
 			// (draft-22 section 9.11), rather than waiting on the live group. A group past every
@@ -379,13 +415,19 @@ impl PrepareFetch {
 /// newest group. A fetch-only copy retains its publisher's report independently. A joining
 /// FETCH ends where its subscription starts instead.
 fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
-	let finished = track.final_key();
-	let known = track.is_live() || finished.is_some_and(|end| Some(end) == track.latest_key().map(|latest| latest + 1));
+	let known = track.is_live() || ends_at_latest(track);
 	let has_reported = track.reported_object().is_some();
 	match !joined && (known || has_reported) {
 		true => live_edge(track).largest,
 		false => None,
 	}
+}
+
+/// Whether the track ended just past its newest group, so nothing newer can arrive.
+fn ends_at_latest(track: &track::Consumer) -> bool {
+	track
+		.final_key()
+		.is_some_and(|end| Some(end) == track.latest_key().map(|latest| latest + 1))
 }
 
 /// Whether every group in `after + 1..=upto` is proven to hold no objects: a whole group this
@@ -440,7 +482,7 @@ fn poll_settle(
 	joined: bool,
 	largest_filter: bool,
 ) -> Poll<Result<FetchSettle, (Error, String)>> {
-	let key = range.start.group;
+	let key = range.end.group;
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
 		Poll::Ready(Ok(())) => {
@@ -625,8 +667,342 @@ impl FindFetch {
 					let group = ready!(kio::Task::poll(&mut **fetching, waiter))?;
 					return Poll::Ready(Ok((info.clone(), group)));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FindFetchState::Done => panic!("polled after it resolved"),
 			}
+		}
+	}
+}
+
+/// Finds the group a range FETCH ends with, which FETCH_OK settles on before any group is
+/// written: the newest group the range reaches, past which its keys were never produced.
+#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+enum FindLast {
+	/// A one-group range, found as a one-group FETCH is.
+	Single(FindFetch),
+	/// Held already.
+	Held(track::Resolving, u64, group::Consumer),
+	/// One group fetched whole, as a fill joining the current group reads it.
+	Whole {
+		info: track::Resolving,
+		key: u64,
+		fetching: kio::Pending<track::Fetching>,
+		compression: bool,
+	},
+	/// Asking the serving copy for the range newest first, keeping the newest group it
+	/// gives, which starts as the newest one held.
+	Opening {
+		open: track::Subscribing,
+		range: FetchRange,
+		compression: bool,
+		best: Option<(u64, group::Consumer)>,
+	},
+	Reading {
+		reader: crate::util::SendBox<track::Subscriber>,
+		range: FetchRange,
+		compression: bool,
+		best: Option<(u64, group::Consumer)>,
+		/// The best group parked past every frame, so its paced ingest runs on while a
+		/// newer group behind it on the same stream is awaited.
+		past: Option<group::Consumer>,
+	},
+}
+
+impl FindLast {
+	fn new(
+		track: &track::Consumer,
+		range: FetchRange,
+		priority: i8,
+		compression: bool,
+		ahead: Option<Ahead>,
+	) -> Result<Self, Error> {
+		let (start, end) = (range.start.group, range.end.group);
+		if start == end {
+			return Ok(Self::Single(FindFetch::new(
+				track,
+				start,
+				range.start.object,
+				priority,
+				compression,
+				ahead,
+			)));
+		}
+		if start > end {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let held = |key: u64| {
+			track
+				.peek_group(key)
+				.filter(|group| group.first_frame() == 0)
+				.map(|group| match compression {
+					true => group.compressed(),
+					false => group,
+				})
+		};
+		// The newest group held, once every key past it through the end is proven never
+		// produced. Only the newest is judged: an older one has that group past it.
+		let newest = track
+			.cached_groups(start..end + 1)
+			.last()
+			.and_then(|key| Some((*key, held(*key)?)));
+		if let Some((key, group)) = &newest
+			&& tail_skipped(track, key + 1, end)
+		{
+			return Ok(Self::Held(track.info().into_inner(), *key, group.clone()));
+		}
+		if !track.has_range_source() {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		// Only keys past the newest group held can hold a newer one.
+		let from = newest.as_ref().map_or(start, |(key, _)| key + 1);
+		let subscription = track::Subscription {
+			history: true,
+			placed: [(0, from)].into(),
+			ranges: vec![track::Range {
+				start: track::Start::Time(from),
+				end: Some(end),
+				priority,
+				order: Order::Descending,
+			}],
+			..Default::default()
+		};
+		Ok(Self::Opening {
+			open: track.subscribe(subscription).into_inner(),
+			range,
+			compression,
+			best: newest,
+		})
+	}
+
+	/// Group `key` alone, fetched whole.
+	fn whole(track: &track::Consumer, key: u64, priority: i8, compression: bool) -> Self {
+		Self::Whole {
+			info: track.info().into_inner(),
+			key,
+			fetching: track.fetch_group(
+				key,
+				group::Fetch {
+					priority,
+					..Default::default()
+				},
+			),
+			compression,
+		}
+	}
+
+	fn poll(
+		&mut self,
+		waiter: &kio::Waiter,
+		track: &track::Consumer,
+	) -> Poll<Result<(track::Info, u64, group::Consumer), Error>> {
+		loop {
+			match self {
+				Self::Whole {
+					info,
+					key,
+					fetching,
+					compression,
+				} => {
+					let group = ready!(kio::Task::poll(&mut **fetching, waiter))?;
+					let group = match compression {
+						true => group.compressed(),
+						false => group,
+					};
+					return Poll::Ready(Ok((ready!(info.poll_ok(waiter))?, *key, group)));
+				}
+				Self::Single(find) => {
+					let (info, group) = ready!(find.poll(waiter, track))?;
+					return Poll::Ready(Ok((info, find.key, group)));
+				}
+				Self::Held(info, key, group) => {
+					return Poll::Ready(Ok((ready!(info.poll_ok(waiter))?, *key, group.clone())));
+				}
+				Self::Opening {
+					open,
+					range,
+					compression,
+					best,
+				} => {
+					let reader = ready!(open.poll_ok(waiter))?;
+					let best = best.take();
+					*self = Self::Reading {
+						reader: crate::util::SendBox::new(reader),
+						range: *range,
+						compression: *compression,
+						past: best.as_ref().map(|(_, group)| group.clone().with_range(u64::MAX..)),
+						best,
+					};
+				}
+				Self::Reading {
+					reader,
+					range,
+					compression,
+					best,
+					past,
+				} => {
+					// Groups arrive in any order: the newest one given is the range's last once
+					// the keys past it are proven never produced, which the read ending settles.
+					let ended = loop {
+						if let Some(past) = past {
+							let _ = past.poll_next_frame(waiter);
+						}
+						match ready!(reader.poll_recv_group(waiter))? {
+							Some(group) => {
+								let key = group.start;
+								if (range.start.group..=range.end.group).contains(&key)
+									&& best.as_ref().is_none_or(|(newest, _)| key > *newest)
+								{
+									*past = Some(group.clone().with_range(u64::MAX..));
+									*best = Some((key, group));
+								}
+								if best
+									.as_ref()
+									.is_some_and(|(key, _)| tail_skipped(track, key + 1, range.end.group))
+								{
+									break false;
+								}
+							}
+							None => break true,
+						}
+					};
+					let (key, group) = match best.take() {
+						Some((key, group)) if !ended || tail_skipped(track, key + 1, range.end.group) => (key, group),
+						_ => return Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
+					};
+					let group = match compression {
+						true => group.compressed(),
+						false => group,
+					};
+					return Poll::Ready(Ok((reader.info().clone(), key, group)));
+				}
+			}
+		}
+	}
+}
+
+/// Whether the keys from `next` through `end` were never produced: the track ended at
+/// `next`, or a declared skip run through `end` reaches back over them.
+fn tail_skipped(track: &track::Consumer, next: u64, end: u64) -> bool {
+	next > end
+		|| track.final_key().is_some_and(|last| last <= next)
+		|| end
+			.checked_add(1)
+			.is_some_and(|after| after - next <= track.skipped_below(after))
+}
+
+/// Where a range FETCH's groups below its last come from. Each is read only once the stream
+/// wrote the one before it, so a FETCH holds one group at a time however wide its range.
+enum RangeSource {
+	/// The cache held every group of the range when it was answered, each peeked as the
+	/// stream reaches it: an idle copy's history read waits on a resume this does not need.
+	Cached {
+		track: track::Consumer,
+		compression: bool,
+	},
+	/// A history read asking the serving copy for the groups it misses.
+	Opening(track::Subscribing, bool),
+	Reading(crate::util::SendBox<track::Ordered>, bool),
+}
+
+impl RangeSource {
+	/// The source of the groups in `groups`, or `None` when there are none to read. A copy
+	/// with no source to fill a miss from answers only a range it holds whole.
+	fn new(
+		track: &track::Consumer,
+		groups: std::ops::Range<u64>,
+		priority: i8,
+		compression: bool,
+	) -> Result<Option<Self>, Error> {
+		if groups.is_empty() {
+			return Ok(None);
+		}
+		let mut next = groups.start;
+		let mut whole = true;
+		for key in track.cached_groups(groups.clone()) {
+			if key - next > track.skipped_below(key)
+				|| track.peek_group(key).is_none_or(|group| group.first_frame() != 0)
+			{
+				whole = false;
+				break;
+			}
+			next = key + 1;
+		}
+		if whole && groups.end - next <= track.skipped_below(groups.end) {
+			return Ok(Some(Self::Cached {
+				track: track.clone(),
+				compression,
+			}));
+		}
+		if !track.has_range_source() {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let subscription = track::Subscription {
+			history: true,
+			placed: [(0, groups.start)].into(),
+			ranges: vec![track::Range {
+				start: track::Start::Time(groups.start),
+				end: Some(groups.end - 1),
+				priority,
+				order: Order::Ascending,
+			}],
+			..Default::default()
+		};
+		Ok(Some(Self::Opening(
+			track.subscribe(subscription).into_inner(),
+			compression,
+		)))
+	}
+
+	/// The next group from `next` below `end`, or `None` once there is none.
+	fn poll_next(
+		&mut self,
+		waiter: &kio::Waiter,
+		next: u64,
+		end: u64,
+	) -> Poll<Result<Option<(u64, group::Consumer)>, Error>> {
+		loop {
+			let (key, group, compression) = match self {
+				Self::Cached { track, compression } => {
+					// One evicted since is left out, for the stream to mark unknown.
+					let mut from = next;
+					let found = loop {
+						let Some(key) = track.key_from(from).filter(|key| *key < end) else {
+							break None;
+						};
+						match track.peek_group(key).filter(|group| group.first_frame() == 0) {
+							Some(group) => break Some((key, group)),
+							None => from = key + 1,
+						}
+					};
+					let Some((key, group)) = found else {
+						return Poll::Ready(Ok(None));
+					};
+					(key, group, *compression)
+				}
+				Self::Opening(open, compression) => {
+					let reader = ready!(open.poll_ok(waiter))?.ordered();
+					*self = Self::Reading(crate::util::SendBox::new(reader), *compression);
+					continue;
+				}
+				Self::Reading(reader, compression) => {
+					let Some(group) = ready!(reader.poll_next_group(waiter))? else {
+						return Poll::Ready(Ok(None));
+					};
+					let key = group.start;
+					if key < next {
+						continue;
+					}
+					if key >= end {
+						return Poll::Ready(Ok(None));
+					}
+					(key, group, *compression)
+				}
+			};
+			let group = match compression {
+				true => group.compressed(),
+				false => group,
+			};
+			return Poll::Ready(Ok(Some((key, group))));
 		}
 	}
 }
@@ -1094,7 +1470,7 @@ impl Drop for Serve {
 
 /// The snapshot a joining FETCH inherits from its subscription.
 #[derive(Clone)]
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per live subscription, and the small variants refuse at once; an allow, since the size gap varies by feature set"
 )]
@@ -1166,7 +1542,7 @@ impl<G> Drop for Join<G> {
 
 /// Serves a SUBSCRIBE on its bidi stream, from the checks on its first poll to the last
 /// message the request carries.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -1267,15 +1643,22 @@ impl SubscribeServe {
 		loop {
 			*self = match std::mem::replace(self, SubscribeServe::Done) {
 				SubscribeServe::Open { mut request, mut state } => match request.poll(waiter, &mut state) {
-					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => request.publish_done(finished),
+					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => {
+						tracing::debug!(id = %request.msg.request_id, streams = finished.streams, "subscribe finished");
+						request.publish_done(finished)
+					}
 					Poll::Ready(Ok(SubscribeEnd::Refuse)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe refused");
 						SubscribeServe::Refuse(super::request_stream::Reject::buffered(request.stream, Ok(())))
 					}
-					Poll::Ready(Ok(SubscribeEnd::Release)) => SubscribeServe::Release {
-						publisher: request.publisher,
-						credit: request.credit,
-						_stream: request.stream,
-					},
+					Poll::Ready(Ok(SubscribeEnd::Release)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe withdrawn");
+						SubscribeServe::Release {
+							publisher: request.publisher,
+							credit: request.credit,
+							_stream: request.stream,
+						}
+					}
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => {
 						*self = SubscribeServe::Open { request, state };
@@ -1319,6 +1702,7 @@ impl SubscribeServe {
 					}
 					return res;
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				SubscribeServe::Done => panic!("polled after it resolved"),
 			};
 		}
@@ -1392,6 +1776,7 @@ impl SubscribeRequest {
 					drop(serving);
 					self.served(subscribed, slot)?
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				SubscribeState::Done => panic!("polled after it resolved"),
 			};
 			match next {
@@ -1554,17 +1939,19 @@ impl SubscribeRequest {
 		})
 	}
 
-	/// Mark the subscription for joining FETCHes from the boundary it serves from: the
-	/// prefix ending right after `largest`.
+	/// Mark the subscription for joining FETCHes from the boundary `serve` serves from, as its
+	/// filter places it: the prefix ending right after `largest`, which `serve` then never
+	/// serves itself. Older drafts save it on every resume, from the filter updates left.
 	///
 	/// The end is exclusive, and End Object 0 reads the whole group, which is that prefix
 	/// when `largest` is the last Object ID a group can hold.
-	fn save_join(&self, filter: Filter, largest: Option<Location>, serve: &TrackServe) {
+	fn save_join(&self, largest: Option<Location>, serve: &mut TrackServe) {
 		let Some(join) = &self.join else {
 			return;
 		};
-		let joined = match (filter, largest) {
+		let joined = match (serve.filter, largest) {
 			(Filter::NextObject, Some(largest)) => {
+				serve.joined = Some(largest);
 				// A lookup by name can resolve to nothing once the producer drops.
 				let cache = serve.track.serving_copy();
 				Joined::Group {
@@ -1586,21 +1973,15 @@ impl SubscribeRequest {
 }
 
 /// Why subscribing to a track failed, with the Retry Interval an upstream refusal asked for.
-type Failed = (Error, Option<Duration>);
+type Failed = track::Refusal;
 
 /// An admitted SUBSCRIBE's serve, which ends however its authority does: dropping it
 /// releases everything it holds upstream.
 struct Serving {
-	/// The filter the SUBSCRIBE asked for, which every saved join boundary follows.
-	///
-	/// Draft-22 replaced joining FETCH with subscription fills. Older drafts save the same
-	/// boundary used by the subscription so the two streams never overlap, again on every
-	/// resume.
-	filter: Filter,
 	step: ServingStep,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one per subscription, boxed in its request; an allow, since the size gap varies by target"
 )]
@@ -1618,14 +1999,14 @@ struct Resolved {
 	step: ResolvedStep,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one per subscription, boxed in its request; an allow, since the size gap varies by target"
 )]
 enum ResolvedStep {
 	/// Subscribing to the track (initial SUBSCRIBE or resuming after pause).
 	Subscribe {
-		track: Result<track::Consumer, Error>,
+		track: Result<track::Consumer, crate::broadcast::Unserved>,
 		subscribe: SubscribeTrack,
 		datagrams: Option<crate::datagram::Consumer>,
 		/// Why subscribing to the track failed.
@@ -1671,7 +2052,6 @@ impl Serving {
 	fn new(publisher: &Publisher, msg: &ietf::Subscribe<'_>) -> Self {
 		let fin_cancels = super::request_stream::fin_cancels(publisher.version);
 		Self {
-			filter: msg.filter,
 			// We just received a subscribe for this exact namespace, so the peer must have
 			// already seen the announcement. The immediate lookup resolves it at once, or
 			// falls back to the route covering it (an `origin::Route`), if any.
@@ -1707,7 +2087,7 @@ impl Serving {
 							Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
 						};
 					let datagrams = serving_datagrams(request, &broadcast);
-					let track = broadcast.track(&request.msg.track_name);
+					let track = broadcast.lookup(&request.msg.track_name, None);
 					self.step = ServingStep::Resolved(Resolved {
 						broadcast,
 						step: ResolvedStep::Subscribe {
@@ -1735,11 +2115,29 @@ impl Serving {
 								Ok(track) => subscribe
 									.poll(waiter, &request.publisher, stream, track, &request.msg)
 									.map(|res| res.map(|res| res.map(|(serve, edge)| (serve, edge, track.clone())))),
-								Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
+								Err(unserved) => Poll::Ready(Some(Err((*unserved).into()))),
 							};
 							match result {
 								Poll::Ready(Some(Ok(found))) => Some(found),
 								Poll::Ready(Some(Err(err))) => {
+									// A relayed name's datagram track is asked for only once its stream
+									// track is not found at a source that keeps the kinds apart, as a
+									// lite-05/06 publisher does. A source that carries both kinds on one
+									// subscription already refused both, and any other refusal stands.
+									let broadcast = &resolved.broadcast;
+									if !broadcast.has_local_datagrams() {
+										*datagrams = None;
+										if err.is_absent()
+											&& broadcast.distinguishes_kinds()
+											&& request.publisher.session.max_datagram_size() > 0
+											&& let Ok(mut asked) = broadcast.datagrams(&request.msg.track_name)
+										{
+											asked.set_priority(super::priority::from_wire(
+												request.msg.subscriber_priority,
+											));
+											*datagrams = Some(asked);
+										}
+									}
 									*stream_error = Some(err);
 									None
 								}
@@ -1754,25 +2152,33 @@ impl Serving {
 							}
 						};
 						let broadcast = &resolved.broadcast;
-						let datagram_only =
-							broadcast.has_local_datagrams() && !broadcast.publishes_track(&request.msg.track_name);
+						// A local name's datagram track answers once no producer serves its stream
+						// track; a relayed one's only after the stream track was not found.
+						let datagram_only = match broadcast.has_local_datagrams() {
+							true => !broadcast.publishes_track(&request.msg.track_name),
+							// Only a not-found stream track left a reader to answer with.
+							false => stream_error.is_some(),
+						};
 						if !datagram_only && stream_error.is_some() {
 							*datagrams = None;
 						}
 						if selected.is_none()
 							&& datagram_only && let Some(dg) = datagrams.as_ref()
 						{
-							match dg.poll_info(waiter) {
-								Poll::Ready(Ok(info)) => {
-									let local = crate::broadcast::Producer::new(crate::broadcast::Info::default());
-									let producer = local
-										.create_track(
-											request.msg.track_name.as_ref(),
-											track::Info::default()
-												.with_timescale(info.timescale)
-												.with_priority(info.priority),
-										)
-										.expect("a fresh broadcast holds no track");
+							let fin_cancels = super::request_stream::fin_cancels(version);
+							let info = request
+								.publisher
+								.poll_until_withdrawn(stream, fin_cancels, waiter, |waiter| dg.poll_info(waiter));
+							match info {
+								Poll::Ready(None) => {
+									return Poll::Ready(Ok(if resuming {
+										Subscribed::Served(Served::Track(Ok(())), request.opened())
+									} else {
+										Subscribed::Withdrawn
+									}));
+								}
+								Poll::Ready(Some(Ok(info))) => {
+									let producer = datagram_answer(&request.msg.track_name, &info);
 									let cache = producer.consume();
 									let mut serve = TrackServe::new(
 										request.publisher.session.clone(),
@@ -1781,22 +2187,25 @@ impl Serving {
 										version,
 										ServeRange::default(),
 									);
+									// Placed for the join alone: a datagram track has no Largest group.
+									serve.filter = request.msg.filter;
 									serve.datagram_track = Some(producer);
 									selected = Some((serve, LiveEdge::default(), cache));
 								}
-								Poll::Ready(Err(_)) => *datagrams = None,
+								Poll::Ready(Some(Err(_))) => *datagrams = None,
 								Poll::Pending => {}
 							}
 						}
 						let Some((mut serve, edge, cache)) = selected else {
 							if datagrams.is_none()
-								&& let Some((err, retry)) = stream_error
+								&& let Some(refusal) = stream_error
 							{
+								let (err, retry) = (refusal.error().clone(), refusal.retry());
 								if resuming {
-									resolved.step = Self::resume_failed(request, err.clone(), *retry)?;
+									resolved.step = Self::resume_failed(request, err, retry)?;
 									continue;
 								}
-								return Poll::Ready(Ok(refused(err.clone(), request.msg.rendezvous, true, *retry)));
+								return Poll::Ready(Ok(refused(err, request.msg.rendezvous, true, retry)));
 							}
 							return Poll::Pending;
 						};
@@ -1809,12 +2218,14 @@ impl Serving {
 						if let Some(datagrams) = datagrams
 							&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
 						{
-							serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
+							// A datagram-only answer's reader is this subscription's own demand.
+							let demand = broadcast.has_local_datagrams() || serve.datagram_track.is_some();
+							serve = serve.with_datagrams(datagrams, demand);
 						}
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
 							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-							request.save_join(self.filter, edge.largest, &serve);
+							request.save_join(edge.largest, &mut serve);
 							resolved.step = ResolvedStep::Resumed { track: serve, cache };
 						} else {
 							resolved.step = ResolvedStep::Properties {
@@ -1828,11 +2239,12 @@ impl Serving {
 						let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
 						let ServingStep::Resolved(Resolved {
 							broadcast,
-							step: ResolvedStep::Properties {
-								track: serve,
-								cache,
-								edge,
-							},
+							step:
+								ResolvedStep::Properties {
+									track: mut serve,
+									cache,
+									edge,
+								},
 						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
@@ -1842,7 +2254,7 @@ impl Serving {
 								Ok(properties) => properties,
 								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
 							};
-						request.save_join(self.filter, edge.largest, &serve);
+						request.save_join(edge.largest, &mut serve);
 
 						// The fill (when one was requested) runs alongside on its own fetch stream;
 						// its failures reset that stream and never touch the subscription. Every
@@ -1950,7 +2362,7 @@ impl Serving {
 						}
 						let broadcast = &resolved.broadcast;
 						let datagrams = serving_datagrams(request, broadcast);
-						let track = broadcast.track(&request.msg.track_name);
+						let track = broadcast.lookup(&request.msg.track_name, None);
 						resolved.step = ResolvedStep::Subscribe {
 							track,
 							subscribe: SubscribeTrack::new(),
@@ -2015,6 +2427,7 @@ impl Serving {
 						return Poll::Ready(Ok(Self::ended(track, served)));
 					}
 				},
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				ServingStep::Done => panic!("polled after it resolved"),
 			}
 		}
@@ -2147,7 +2560,7 @@ impl SubscribeTrack {
 		// as a live join would; the resolved range trims below.
 		let fixed: ServeRange = match filter_range(msg.filter, LiveEdge::default()) {
 			Ok(fixed) => fixed,
-			Err(err) => return Poll::Ready(Some(Err((err, None)))),
+			Err(err) => return Poll::Ready(Some(Err(err.into()))),
 		};
 		match fixed.start {
 			Some(start) => ServeRange {
@@ -2173,7 +2586,7 @@ impl SubscribeTrack {
 		let mut subscribed: track::Subscriber = match answer {
 			// A peer reads the end of the subscription as the track's.
 			Some(Ok(found)) => found.parked(),
-			Some(Err(err)) => return Poll::Ready(Some(Err((err, subscribing.retry())))),
+			Some(Err(err)) => return Poll::Ready(Some(Err(subscribing.refusal().unwrap_or_else(|| err.into())))),
 			None => return Poll::Ready(None),
 		};
 
@@ -2196,7 +2609,7 @@ impl SubscribeTrack {
 		let edge = live_edge(track);
 		// Refused above, before subscribing, as anything else that counts groups back.
 		let Ok(mut range) = filter_range(msg.filter, edge) else {
-			return Poll::Ready(Some(Err((Error::Stream(StreamError::NotSupported), None))));
+			return Poll::Ready(Some(Err(Error::Stream(StreamError::NotSupported).into())));
 		};
 		let fill = msg
 			.fill
@@ -2627,6 +3040,7 @@ impl WritePublishDone {
 					self.state = PublishDoneState::Done;
 					return Poll::Ready(self.res.take().expect("resolves once"));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				PublishDoneState::Done => panic!("polled after it resolved"),
 			}
 		}
@@ -2675,10 +3089,7 @@ impl RunFill {
 		let priority: i8 = *ranking.priority.read();
 		let mut rank: Option<Rank<GroupOf<Transport>>> = match self.fill {
 			FillServe::Empty => return Poll::Ready(()),
-			FillServe::Group { key, skip, .. } => Some(ranking.rank(Location {
-				group: key,
-				object: skip,
-			})),
+			FillServe::Range { start, .. } => Some(ranking.rank(start)),
 			// Only the refusal goes out on its stream, so it competes with nothing.
 			FillServe::Unsupported => None,
 		};
@@ -2720,27 +3131,68 @@ impl RunFill {
 			Ok(info) => super::priority::to_wire(info.priority),
 			Err(err) => return self.fail(writer, err),
 		};
-		let FillServe::Group { key, skip, until } = self.fill else {
+		let FillServe::Range { start, last, until } = self.fill else {
 			return self.fail(writer, Error::Stream(StreamError::NotSupported));
 		};
-		let fetching: kio::Pending<track::Fetching> = self.track.fetch_group(
-			key,
-			group::Fetch {
-				priority,
-				..Default::default()
+		let start: Location = start;
+		let last: u64 = last;
+		let until: Option<u64> = until;
+		let setup = wait!(Setup => publisher.peer_setup.poll_get(waiter));
+		let flate: bool = setup.flate;
+		// The last group is found first, as a range FETCH's is, and the ones below it read
+		// as the stream reaches them.
+		let asked: FetchRange = FetchRange {
+			start,
+			end: Location {
+				group: last,
+				object: until.unwrap_or(0),
 			},
-		);
-		let filled: u64 = key;
-		let slice: GroupSlice = GroupSlice { skip, until };
-		let fetched = wait!(Fetch => kio::Task::poll(&mut **fetching, waiter));
-		let group: group::Consumer = match fetched {
-			Ok(group) => group,
+		};
+		// A fill capped inside its last group, as at Largest Object, or within one group reads
+		// that group whole, while a wider whole-group fill ends where a range does: with the
+		// last group it reaches.
+		let found_last = match start.group == last || until.is_some() {
+			true => Ok(FindLast::whole(&self.track, last, priority, flate)),
+			false => FindLast::new(&self.track, asked, priority, flate, None),
+		};
+		let mut find: FindLast = match found_last {
+			Ok(find) => find,
 			Err(err) => return self.fail(writer, err),
 		};
-		let setup = wait!(Setup => publisher.peer_setup.poll_get(waiter));
-		let compressed = if setup.flate { group.compressed() } else { group };
-		let started = FetchGroupWrite::new(compressed, filled, slice, publisher.version, publisher_priority);
-		let mut write: FetchGroupWrite = match started {
+		let found = wait!(Fetch => find.poll(waiter, &self.track));
+		let (last, compressed): (u64, group::Consumer) = match found {
+			Ok((_, key, group)) => (key, group),
+			Err(err) => return self.fail(writer, err),
+		};
+		// Keys past the last group reached were never produced, so it is read whole.
+		let until = until.filter(|_| last == asked.end.group);
+		let range: FetchRange = FetchRange {
+			start,
+			end: Location {
+				group: last,
+				object: until.unwrap_or(0),
+			},
+		};
+		let slice = GroupSlice {
+			skip: range.skip(last),
+			until,
+		};
+		// A whole group read to its end is known to end there (draft-23 section 3.2.2).
+		let tail = (ietf::FetchObject::has_group_end(publisher.version) && until.is_none())
+			.then_some(ietf::FetchObject::EndOfGroup { track: false });
+		let started =
+			FetchGroupWrite::new(compressed, last, slice, publisher.version, publisher_priority).and_then(|write| {
+				let below = RangeSource::new(&self.track, start.group..last, priority, flate)?;
+				Ok(FetchRangeWrite::new(
+					&self.track,
+					range,
+					below,
+					write.ending(tail),
+					publisher.version,
+					publisher_priority,
+				))
+			});
+		let mut write: FetchRangeWrite = match started {
 			Ok(write) => write,
 			Err(err) => return self.fail(writer, err),
 		};
@@ -2827,7 +3279,7 @@ impl Publisher {
 			session,
 			self_origin: crate::Hop::from(origin.node()),
 			// Serving the peer is not a local reader asking to discover anything.
-			origin: origin.serving(),
+			origin: origin.serving().ingress(peer_node),
 			control,
 			peer_node,
 			peer_setup,
@@ -2982,11 +3434,12 @@ impl Publisher {
 				}
 				tracing::debug!(message = ?msg, "received subscribe");
 				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
+				let id = msg.request_id;
 				let mut task = this.serve_subscribe_stream(stream, msg.into_owned(), gate);
 				let mut serve = serve;
 				Box::new(move |waiter: &kio::Waiter| {
 					if let Err(err) = ready!(task.poll(waiter)) {
-						tracing::debug!(%err, "subscribe stream error");
+						tracing::debug!(%id, %err, "subscribe stream error");
 					}
 					drop(serve.take());
 					Poll::Ready(())
@@ -4109,10 +4562,25 @@ impl Publisher {
 
 	/// Close out every open PUBLISH_NAMESPACE request. A no-op for a loop whose entries
 	/// ride the SUBSCRIBE_NAMESPACE stream itself, which retracts them by ending.
-	fn withdraw_requests(&self, target: &mut Target, requests: &mut HashMap<crate::Path, NamespaceRequest>) {
-		let suffixes: Vec<crate::Path> = requests.keys().cloned().collect();
+	fn withdraw_requests(
+		&self,
+		target: &mut Target,
+		requests: &mut HashMap<crate::Path, NamespaceRequest>,
+		watched: &mut HashMap<crate::Path, Watched>,
+	) {
+		let suffixes: Vec<crate::Path> = match target {
+			Target::Requests => requests.keys().cloned().collect(),
+			Target::Inline(_) => watched
+				.iter()
+				.filter(|(_, watch)| watch.sent.wanted())
+				.map(|(suffix, _)| suffix.clone())
+				.collect(),
+		};
 		for suffix in suffixes {
-			let _ = self.withdraw_namespace(target, requests, suffix);
+			let _ = self.withdraw_namespace(target, requests, suffix.clone());
+			if let Some(watch) = watched.get_mut(&suffix) {
+				watch.sent = Advert::None;
+			}
 		}
 	}
 
@@ -4643,7 +5111,7 @@ impl Admitted {
 /// Its highest group is read before replying: FETCH_OK names where the response ends, which
 /// a range running past the track only learns by reading it, and a refusal can still replace
 /// it until then.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -4667,6 +5135,8 @@ struct FetchOpen {
 	request_id: RequestId,
 	priority: i8,
 	properties_wanted: bool,
+	/// Whether the requester asked for groups newest first, which a range is not served in.
+	descending: bool,
 	/// Whether the requester finished its side, kept across every phase that watches it for a
 	/// cancel.
 	finished: bool,
@@ -4684,9 +5154,12 @@ enum FetchEnd {
 	Answered(track::Consumer),
 }
 
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+#[cfg_attr(
+	not(target_arch = "wasm32"),
+	expect(
+		clippy::large_enum_variant,
+		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	)
 )]
 enum FetchState {
 	Start {
@@ -4737,7 +5210,7 @@ enum FetchState {
 		ok: Option<ietf::FetchOk>,
 		/// Where the response starts, which ranks its stream.
 		start: Location,
-		write: FetchGroupWrite,
+		write: FetchRangeWrite,
 	},
 	/// The response on its own stream. Cancellation releases the buffered answer even while
 	/// its stream is flow controlled, and a joining one no longer ends with its subscription.
@@ -4763,6 +5236,7 @@ impl FetchServe {
 			request_id: msg.request_id,
 			priority: super::priority::from_wire(msg.subscriber_priority),
 			properties_wanted: msg.properties_wanted,
+			descending: msg.group_order == ietf::GroupOrder::Descending,
 			publisher,
 			stream,
 			finished: false,
@@ -4801,6 +5275,7 @@ impl FetchServe {
 					}
 					return Poll::Ready(Ok(()));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FetchServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -4960,13 +5435,6 @@ impl FetchOpen {
 			return self.reject(&Error::InvalidRange, "empty range");
 		}
 
-		if largest_filter.is_none() && start.group != end.group {
-			return self.reject(
-				&Error::Stream(StreamError::NotSupported),
-				"FETCH spans more than one group",
-			);
-		}
-
 		let resolve = Resolve::new(
 			self.publisher.session.clone(),
 			request.namespace.clone(),
@@ -4990,10 +5458,14 @@ impl FetchOpen {
 		let PreparedFetch {
 			range,
 			info,
-			group,
+			last: group,
+			below,
 			settled,
 		} = prepared;
-		let key = range.start.group;
+		let key = range.end.group;
+		if self.descending && range.start.group != key {
+			return self.reject(&Error::Stream(StreamError::NotSupported), "descending range");
+		}
 		let (skip, until) = (range.skip(key), range.until(key));
 		let properties = match track_properties(&info, self.properties_wanted, version, compression) {
 			Ok(properties) => properties,
@@ -5056,19 +5528,20 @@ impl FetchOpen {
 
 		// Capped only where the range ends inside the group: a finished group read to its end
 		// has nothing missing.
-		let slice = GroupSlice {
-			skip,
-			until: until.filter(|until| end.is_none_or(|end| *until < end)),
-		};
 		let priority = super::priority::to_wire(info.priority);
 		// Draft-23 has no End Of Track in the answer: the fetch stream says where the Track
 		// or the Group ends, after the last object (section 3.2.2).
 		let tail = (ietf::FetchObject::has_group_end(version) && complete)
 			.then_some(ietf::FetchObject::EndOfGroup { track: end_of_track });
-		let write = match FetchGroupWrite::new(group, key, slice, version, priority) {
+		let slice = GroupSlice {
+			skip,
+			until: until.filter(|until| end.is_none_or(|end| *until < end)),
+		};
+		let last = match FetchGroupWrite::new(group, key, slice, version, priority) {
 			Ok(write) => write.ending(tail),
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
+		let write = FetchRangeWrite::new(&track, range, below, last, version, priority);
 
 		// FETCH_OK through draft-22, never REQUEST_OK: section 5.2 allows exactly one FETCH_OK
 		// or REQUEST_ERROR in answer to a FETCH, and REQUEST_OK's own definition lists the
@@ -5372,6 +5845,7 @@ impl FetchOpen {
 					self.state = FetchState::Done;
 					return Poll::Ready(res.map(|()| FetchEnd::Done));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FetchState::Done => panic!("polled after it finished"),
 			}
 		}
@@ -5387,8 +5861,144 @@ struct FetchRespond {
 	/// Taken by the stream once it opens.
 	rank: Option<Rank<GroupOf<Transport>>>,
 	open: crate::transport::open::Open,
-	write: FetchGroupWrite,
+	write: FetchRangeWrite,
 	state: FetchRespondState,
+}
+
+/// Writes a range's groups in order on its one FETCH stream, reading each from its source
+/// only once the one before it is written, and the settled last group after them. Keys
+/// between two groups are marked with an End of Range: never produced when the track
+/// proves it, else unknown.
+struct FetchRangeWrite {
+	track: track::Consumer,
+	range: FetchRange,
+	version: Version,
+	priority: u8,
+	below: Option<RangeSource>,
+	/// The first key the stream has not accounted for.
+	next: u64,
+	/// The range's last group, written once every group below it is.
+	last: Option<FetchGroupWrite>,
+	last_key: u64,
+	/// The group being written, or once the range is written, the last.
+	current: Option<FetchGroupWrite>,
+	/// The group of the stream's prior entry, which the next one's Group ID counts from.
+	prior: Option<u64>,
+}
+
+impl FetchRangeWrite {
+	/// An End of Range's Object ID through the end of its group: the largest a varint spells.
+	const WHOLE_GROUP: u64 = (1 << 62) - 1;
+
+	fn new(
+		track: &track::Consumer,
+		range: FetchRange,
+		below: Option<RangeSource>,
+		last: FetchGroupWrite,
+		version: Version,
+		priority: u8,
+	) -> Self {
+		Self {
+			track: track.clone(),
+			range,
+			version,
+			priority,
+			below,
+			next: range.start.group,
+			last_key: last.key,
+			last: Some(last),
+			current: None,
+			prior: None,
+		}
+	}
+
+	/// Whether the group being written, or before the first, the last, expired.
+	fn poll_stale(&mut self, waiter: &kio::Waiter) -> bool {
+		self.current
+			.as_mut()
+			.or(self.last.as_mut())
+			.is_some_and(|write| write.poll_stale(waiter))
+	}
+
+	/// Mark the keys from `next` up to group `key` with an End of Range, if any lie between.
+	fn mark(
+		&mut self,
+		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+		key: u64,
+	) -> Result<(), Error> {
+		if key <= self.next {
+			return Ok(());
+		}
+		let reason = match key - self.next <= self.track.skipped_below(key) {
+			true => ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
+			false => ietf::FetchObject::END_OF_UNKNOWN_RANGE,
+		};
+		let group = key - 1;
+		// Draft-23 spells it against the prior entry (section 11.4.2.1).
+		let wire = match self.prior.filter(|_| ietf::FetchObject::has_group_end(self.version)) {
+			Some(prior) => group - prior,
+			None => group,
+		};
+		stream.buffer(&ietf::FetchObject::EndOfRange {
+			reason,
+			group: wire,
+			object: Self::WHOLE_GROUP,
+		})?;
+		self.prior = Some(group);
+		self.next = key;
+		Ok(())
+	}
+
+	fn poll(
+		&mut self,
+		waiter: &kio::Waiter,
+		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+	) -> Poll<Result<(), Error>> {
+		loop {
+			if let Some(write) = &mut self.current {
+				ready!(write.poll(waiter, stream))?;
+				if self.last.is_none() {
+					return Poll::Ready(Ok(()));
+				}
+				// A group that wrote no object leaves the prior entry where it was.
+				if write.prior.is_some() {
+					self.prior = Some(write.key);
+				}
+				self.current = None;
+			}
+			let found = match &mut self.below {
+				Some(below) => {
+					// Waiting on a group still arriving, a requester that cancels stops the read.
+					if stream.poll_closed(waiter).is_ready() {
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
+					}
+					ready!(below.poll_next(waiter, self.next, self.last_key))?
+				}
+				None => None,
+			};
+			let mut write = match found {
+				Some((key, group)) => {
+					let slice = GroupSlice {
+						skip: self.range.skip(key),
+						until: None,
+					};
+					let tail = ietf::FetchObject::has_group_end(self.version)
+						.then_some(ietf::FetchObject::EndOfGroup { track: false });
+					self.mark(stream, key)?;
+					self.next = key + 1;
+					FetchGroupWrite::new(group, key, slice, self.version, self.priority)?.ending(tail)
+				}
+				None => {
+					self.below = None;
+					self.mark(stream, self.last_key)?;
+					self.next = self.last_key + 1;
+					self.last.take().expect("the last group is written once")
+				}
+			};
+			write.previous_group = self.prior;
+			self.current = Some(write);
+		}
+	}
 }
 
 #[kio::machine(self.state: FetchRespondState)]
@@ -5398,7 +6008,7 @@ impl FetchRespond {
 		admitted: &Admitted,
 		start: Location,
 		request_id: RequestId,
-		write: FetchGroupWrite,
+		write: FetchRangeWrite,
 	) -> Self {
 		Self {
 			session: publisher.session.clone(),
@@ -5454,7 +6064,7 @@ impl FetchRespond {
 }
 
 /// Answer a TRACK_STATUS: see [`Publisher::serve_track_status_stream`].
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -5501,10 +6111,19 @@ enum TrackStatusState {
 	/// The requester abandoning the request is owed nothing. The track is held until the
 	/// request ends.
 	Info {
+		broadcast: crate::broadcast::Consumer,
 		query: kio::Pending<track::Resolving>,
 		finished: bool,
 		messages: super::request_stream::Messages,
 		track: track::Consumer,
+	},
+	/// The name has no stream track: waiting on its datagram track's info instead, refusing
+	/// with the stream track's `missing` should that fail too.
+	Datagrams {
+		datagrams: crate::datagram::Consumer,
+		missing: Error,
+		finished: bool,
+		messages: super::request_stream::Messages,
 	},
 	/// Waiting on the peer's SETUP, which says whether it reads compressed tracks.
 	Setup {
@@ -5579,6 +6198,7 @@ impl TrackStatusServe {
 					}
 					return Poll::Ready(Ok(()));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				TrackStatusServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -5586,6 +6206,28 @@ impl TrackStatusServe {
 }
 
 impl TrackStatusOpen {
+	/// Answer from the name's datagram track once a source that keeps the kinds apart has no
+	/// stream track of it, as a SUBSCRIBE is served, or `None` to refuse as `refusal` says.
+	fn datagrams(
+		&self,
+		broadcast: &crate::broadcast::Consumer,
+		refusal: &track::Refusal,
+		finished: bool,
+		messages: super::request_stream::Messages,
+	) -> Option<TrackStatusState> {
+		// Without datagrams on this session, a SUBSCRIBE could not be served from it either.
+		if !refusal.is_absent() || !broadcast.distinguishes_kinds() || self.publisher.session.max_datagram_size() == 0 {
+			return None;
+		}
+		let datagrams = broadcast.datagrams_lookup(&self.track_name).ok()?;
+		Some(TrackStatusState::Datagrams {
+			datagrams,
+			missing: refusal.error().clone(),
+			finished,
+			messages,
+		})
+	}
+
 	/// Refuse the TRACK_STATUS with `err`, delivered on the following polls.
 	fn reject(&mut self, err: &Error) -> Poll<Result<TrackStatusEnd, Error>> {
 		let (kind, reason) = (request::Kind::TrackStatus, err.to_string());
@@ -5633,17 +6275,19 @@ impl TrackStatusOpen {
 							return self.reject(track_failure(&err));
 						}
 					};
-					let track = match broadcast.track(&self.track_name) {
-						Ok(track) => track,
-						Err(err) => {
-							return self.reject(track_failure(&err));
-						}
-					};
-					self.state = TrackStatusState::Info {
-						query: track.info(),
-						finished: false,
-						messages: super::request_stream::Messages::new(self.publisher.session.clone()),
-						track,
+					let messages = super::request_stream::Messages::new(self.publisher.session.clone());
+					self.state = match broadcast.lookup(&self.track_name, None) {
+						Ok(track) => TrackStatusState::Info {
+							broadcast,
+							query: track.info(),
+							finished: false,
+							messages,
+							track,
+						},
+						Err(unserved) => match self.datagrams(&broadcast, &unserved.into(), false, messages) {
+							Some(state) => state,
+							None => return self.reject(track_failure(&unserved.error())),
+						},
 					};
 				}
 				TrackStatusState::Info {
@@ -5659,12 +6303,52 @@ impl TrackStatusOpen {
 						return self.reject(&Error::Stream(StreamError::Unauthorized));
 					}
 					let info = ready!(query.poll_ok(waiter));
-					let TrackStatusState::Info { track, .. } =
-						std::mem::replace(&mut self.state, TrackStatusState::Done)
+					let refusal = query.refusal();
+					let TrackStatusState::Info {
+						broadcast,
+						finished,
+						messages,
+						track,
+						..
+					} = std::mem::replace(&mut self.state, TrackStatusState::Done)
 					else {
 						unreachable!("querying");
 					};
-					self.state = TrackStatusState::Setup { info, track };
+					self.state = match info {
+						Err(err) => {
+							let refusal = refusal.unwrap_or_else(|| err.clone().into());
+							match self.datagrams(&broadcast, &refusal, finished, messages) {
+								Some(state) => state,
+								None => TrackStatusState::Setup { info: Err(err), track },
+							}
+						}
+						info => TrackStatusState::Setup { info, track },
+					};
+				}
+				TrackStatusState::Datagrams {
+					datagrams,
+					missing,
+					finished,
+					messages,
+				} => {
+					if super::request_stream::poll_cancel(stream, finished, messages, fin_cancels, waiter).is_ready() {
+						return Poll::Ready(Ok(TrackStatusEnd::Done));
+					}
+					if self.gate.auth.poll_denied(waiter).is_ready() {
+						return self.reject(&Error::Stream(StreamError::Unauthorized));
+					}
+					let info = match ready!(datagrams.poll_info(waiter)) {
+						Ok(info) => info,
+						Err(_) => {
+							let missing = missing.clone();
+							return self.reject(track_failure(&missing));
+						}
+					};
+					let track = datagram_answer(&self.track_name, &info);
+					self.state = TrackStatusState::Setup {
+						info: Ok(track.info().clone()),
+						track: track.consume(),
+					};
 				}
 				TrackStatusState::Setup { .. } => {
 					let negotiated = ready!(self.publisher.peer_setup.poll_get(waiter)).flate;
@@ -5712,6 +6396,7 @@ impl TrackStatusOpen {
 					};
 					return Poll::Ready(Ok(TrackStatusEnd::Answered(track)));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				TrackStatusState::Done => panic!("polled after it finished"),
 			}
 		}
@@ -5931,7 +6616,7 @@ impl ForwardNamespaces {
 
 	/// This loop's advertisements die with it.
 	fn end(&mut self, publisher: &Publisher, ns: &mut Namespaces, res: Result<(), Error>) -> Result<(), Error> {
-		publisher.withdraw_requests(&mut ns.target, &mut ns.requests);
+		publisher.withdraw_requests(&mut ns.target, &mut ns.requests, &mut ns.watched);
 		res
 	}
 
@@ -6158,7 +6843,7 @@ impl ForwardNamespaces {
 			NamespaceEvent::Update(None) => {
 				// The origin is gone: withdraw everything, then finish the stream and wait for
 				// delivery.
-				publisher.withdraw_requests(&mut ns.target, &mut ns.requests);
+				publisher.withdraw_requests(&mut ns.target, &mut ns.requests, &mut ns.watched);
 				self.state = ForwardState::Drain;
 			}
 			NamespaceEvent::Update(Some((update, active, restart))) => {
@@ -6264,7 +6949,7 @@ impl PublishNamespaces {
 /// All the announce state is local to this task (mirroring `lite::Publisher`'s announce
 /// handling): whatever this subscription advertised is withdrawn when its stream ends. Every
 /// match is a NAMESPACE on this stream, whatever the peer's SETUP said.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -6373,6 +7058,7 @@ impl NamespaceServe {
 					*self = NamespaceServe::Run { publisher, run };
 					return res;
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -6501,6 +7187,7 @@ impl NamespaceOpen {
 					return Poll::Ready(res.map(|()| None));
 				}
 
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceServeState::Done => panic!("polled after it finished"),
 			}
 		}
@@ -6530,6 +7217,10 @@ struct TrackServe {
 	tail: Option<Box<FillTail>>,
 	/// The stream serving the highest group, where a widening fill's tail resumes.
 	live: Option<LiveGroup>,
+	/// The last object a draft-18 joining FETCH carries of the Largest group this subscription
+	/// joined: no range serves that FETCH's objects here, even once an update widens the range
+	/// below the join. Draft-22 replaced joining FETCH with subscription fills.
+	joined: Option<Location>,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
 	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
@@ -6625,6 +7316,7 @@ impl TrackServe {
 			opening: None,
 			tail: None,
 			live: None,
+			joined: None,
 			children: kio::Tasks::new(),
 			priority,
 			ranking,
@@ -6987,7 +7679,14 @@ impl TrackServe {
 					let key = group.start;
 					tracing::debug!(subscribe = %self.request_id, track = %self.track.name(), key, "serving group");
 
-					let slice = self.range.slice(key);
+					let mut slice = self.range.slice(key);
+					if let Some(joined) = self.joined.filter(|joined| joined.group == key) {
+						match joined.object.checked_add(1) {
+							Some(next) => slice.skip = slice.skip.max(next),
+							// The FETCH carries every object the group can hold.
+							None => continue,
+						}
+					}
 					if slice.until.is_some_and(|until| until <= slice.skip) {
 						continue;
 					}
@@ -7282,6 +7981,7 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 /// object's properties and the payload go on the wire. A fetch object has no status
 /// field.
 struct FetchGroupWrite {
+	previous_group: Option<u64>,
 	group: group::Consumer,
 	key: u64,
 	slice: GroupSlice,
@@ -7354,6 +8054,7 @@ impl FetchGroupWrite {
 			false => (TimedIds::new(key), group.index()),
 		};
 		Ok(Self {
+			previous_group: None,
 			meter: Some(group.delegate()),
 			index,
 			group,
@@ -7419,9 +8120,15 @@ impl FetchGroupWrite {
 		})
 	}
 
+	/// The Group ID a group's first object carries: absolute on the stream's first object,
+	/// else the delta past the prior group written, less one (ascending order).
+	fn wire_group(&self) -> u64 {
+		self.previous_group.map_or(self.key, |prior| self.key - prior - 1)
+	}
+
 	fn object<'a>(&self, frame: &'a frame::Object, tie: Option<Option<u64>>) -> Result<FetchObjectInfo<'a>, Error> {
 		Ok(FetchObjectInfo {
-			key: self.key,
+			key: self.wire_group(),
 			object: self.index,
 			prior: fetch_prior(self.prior, self.index)?,
 			priority: self.priority,
@@ -7530,7 +8237,7 @@ impl FetchGroupWrite {
 								continue;
 							}
 							let header = FetchObjectInfo {
-								key: self.key,
+								key: self.wire_group(),
 								object: self.index,
 								prior: fetch_prior(self.prior, self.index)?,
 								priority: self.priority,
@@ -7554,7 +8261,7 @@ impl FetchGroupWrite {
 									Publisher::buffer_fetch_object(
 										stream,
 										FetchObjectInfo {
-											key: self.key,
+											key: self.wire_group(),
 											object: fin.id,
 											prior: fetch_prior(self.prior, fin.id)?,
 											priority: self.priority,
@@ -7589,6 +8296,10 @@ impl FetchGroupWrite {
 						self.state = FetchGroupState::Yield;
 						continue;
 					};
+					// Yield charged the first object before reading the batch.
+					if *next > 0 {
+						ready!(self.budget.poll_yield(waiter));
+					}
 					*next += 1;
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
@@ -7876,12 +8587,9 @@ struct GroupServe {
 	budget: kio::coop::Budget,
 }
 
-#[cfg_attr(
-	target_pointer_width = "64",
-	expect(
-		clippy::large_enum_variant,
-		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-	)
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
 )]
 enum GroupState {
 	/// Waiting for stream credit on this machine's own session handle.
@@ -8921,13 +9629,10 @@ impl ServeRange {
 			return None;
 		}
 		let (start, end) = match fill? {
-			FillServe::Group { key, skip, until } => (
-				Location {
-					group: key,
-					object: skip,
-				},
+			FillServe::Range { start, last, until } => (
+				start,
 				EndLocation {
-					group: key,
+					group: last,
 					object: until.and_then(|until| until.checked_sub(1)),
 				},
 			),
@@ -9069,10 +9774,14 @@ fn filter_range(filter: Filter, edge: LiveEdge) -> Result<ServeRange, Error> {
 enum FillServe {
 	/// The range is empty, so no fetch stream is opened at all.
 	Empty,
-	/// A single group served from the cache: `skip` frames dropped from the front, and
-	/// delivery stopping before `until` when set (the current group is capped at the
-	/// Largest Object snapshot; a whole past group reads to its end).
-	Group { key: u64, skip: u64, until: Option<u64> },
+	/// The groups from `start` through `last`, oldest first: delivery in `last` stops before
+	/// `until` when set (the current group is capped at the Largest Object snapshot; a whole
+	/// past group reads to its end).
+	Range {
+		start: Location,
+		last: u64,
+		until: Option<u64>,
+	},
 	/// Object filters that this publisher cannot serve.
 	Unsupported,
 }
@@ -9124,13 +9833,14 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 	if start.group > end.group || (start.group == end.group && end.object.is_some_and(|object| object < start.object)) {
 		return FillServe::Empty;
 	}
-	if start.group != largest.group || end.group != largest.group {
+	// Groups go out oldest first, as a range FETCH serves them.
+	if start.group != end.group && fill.group_order == Some(ietf::GroupOrder::Descending) {
 		return FillServe::Unsupported;
 	}
 
-	FillServe::Group {
-		key: start.group,
-		skip: start.object,
+	FillServe::Range {
+		start,
+		last: end.group,
 		until: end.object.map(|object| object.saturating_add(1)),
 	}
 }

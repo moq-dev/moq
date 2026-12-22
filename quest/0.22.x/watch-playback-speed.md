@@ -11,7 +11,7 @@ Decided 2026-12-15 (maintainer, `/quest-import` of [moq-dev/moq#11966](https://g
 
 Verified state on `main` (`841ee16fd6`):
 - `js/watch/src/sync.ts:383-420` (`Sync`) advances playback at fixed 1x real time only (`wall() - reference - presentation`), with no playback-rate multiplier.
-- `js/hang/src/catalog/root.ts:56` and `js/hang/src/catalog/thumbnail.ts` already carry the Hang catalog's `thumbnail` section (`thumbnail.renditions`), and `js/watch/src/thumbnail.ts` (`Thumbnail.Source`) reads the latest still on demand through `@moq/hang`'s `Catalog.Thumbnail.select` and `Thumbnail.Consumer`.
+- `js/hang/src/catalog/root.ts:56` and `js/hang/src/catalog/thumbnail.ts` already carry the Hang catalog's `thumbnail` section (`thumbnail.renditions`). The `#12268` live-only JS thumbnail reader is deferred to watch-thumbnail-preview, which re-lands `@moq/hang`'s `Thumbnail.Consumer` with both live and DVR time-ranged reads and `@moq/watch`'s thumbnail preview.
 - `js/net/src/track.ts:361-401` (`Range`) delivers whole groups (`Range.end` includes its group); no partial-group or frame-end API will be added to `moq-net` or `@moq/net`.
 
 Implementation guidance:
@@ -23,7 +23,7 @@ Implementation guidance:
   - Scale the sliding `Range.end` lookahead window in `@moq/watch` DVR mode appropriately with `speed` (staying bounded in memory and bytes).
 - **Modest-speed whole-group mode vs. high-speed thumbnail skimming (`js/watch/src/video/`)**:
   - At modest speeds (e.g., up to sustainable decode/receive capacity, such as `<= 2x`-`4x` or driven by receive-rate / decode-rate / rendition bitrate budget), play whole-group video over the sliding `Range.end` DVR window, preferring a lighter video rendition when bandwidth or decode rate is constrained.
-  - At high speeds (past sustainable whole-group video decode), switch to skimming the catalog's `thumbnail` track along the playhead's time range (choosing the rendition with `@moq/hang`'s `Catalog.Thumbnail.select`; `Thumbnail.Consumer` joins only the live latest still, so the time-ranged read is this quest's to add) and stop full video decoding until speed drops back to normal/modest range, painting thumbnails onto the player's canvas.
+  - At high speeds (past sustainable whole-group video decode), switch to skimming the catalog's `thumbnail` track along the playhead's time range using the time-ranged `@moq/hang` `Thumbnail.Consumer` and `Catalog.Thumbnail.select` provided by watch-thumbnail-preview, stopping full video decoding until speed drops back to normal/modest range and painting thumbnails onto the player's canvas.
   - **Fallback when no `thumbnail` track is advertised or no thumbnail group covers the requested playhead**: because `rs/moq-video/src/thumbnail.rs` currently publishes on-demand live-only stills (`max_age = 0`), a recording advertising a `thumbnail` track may have no thumbnail group covering a historical playhead. Whenever no `thumbnail` track is advertised or no thumbnail group covers the requested playhead, fall back to the lowest available video rendition and keep decode work bounded at high speeds by stepping/skipping whole groups via targeted `Range` windows (clamping to a sustainable decode rate rather than trying to decode `speed * fps` frames per second).
   - Return cleanly to whole-group video (and audio when `speed === 1`) when speed returns to `1` or modest speed, without losing the current playhead timestamp.
 - **Verification**:

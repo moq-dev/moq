@@ -14,10 +14,13 @@ questions to a harness. For builds and CI selection, see the
 | [QUIC interop](quic-interop/README.md) | `just test quic-interop` | kuic, as server and client, passes the QUIC Interop Runner against pinned quic-go, ngtcp2, quiche, and quinn |
 | [registry smoke](smoke/README.md) | `just test smoke` | published packages install and interoperate; see the guide for matrix selection |
 | [browser media](interop/README.md) | `just test media` | browser capture and playback deliver video and audio through publication lifecycle changes |
-| [HLS playback](video/hls.browser.ts) | `just test hls-player` | nightly Chrome playback with hls.js reloads live playlists, adapts to a bottleneck and plays through a resolution change and long GOPs |
-| macOS audio priming | `just test priming-macos` | Chrome and Safari decode published AAC and Opus at the capture timestamp. Requires installed Chrome and Safari with remote automation enabled (`sudo safaridriver --enable`). |
+| [HLS playback](video/hls.browser.ts) | `just test hls-player` | nightly Chrome playback with hls.js loads whole segments from LL-HLS playlists, issues blocking reloads, adapts to a bottleneck and plays through a resolution change and long GOPs |
+| macOS audio priming | `just test priming-macos` | Chrome and Safari decode published AAC and Opus, and Firefox published Opus, at the capture timestamp. Requires installed Chrome, Firefox, and Safari with remote automation enabled (`sudo safaridriver --enable`). |
+| [macOS audio playout](interop/README.md#audio-playout-on-real-devices) | `just test playout-macos` | installed Chrome and Safari, or an attached iPhone, play Opus and AAC on their own output at the right pitch, length, and channels, in sync at any output latency, after one gesture |
 | WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
+| [transcode](transcode/README.md) | `just test transcode` | RTMP, WHIP and MPEG-TS broadcasts come out of `moq transcode` and a real gateway with the right codec, size, frame rate and lip sync |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
+| fault schedules | `just test fault-schedules` | simulated relays, publishers and subscribers recover from random partitions, collapsed links, relay restarts and vanished clients, and quiet relays let everything go |
 | [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |
@@ -26,6 +29,7 @@ questions to a harness. For builds and CI selection, see the
 | [video-quality](video-quality/README.md) | `just test video-quality` | each encoder backend's and transcode rung's VMAF stays above its floor, and no GoP boundary pops past its ceiling |
 | [drain](drain/README.md) | `just test drain` | a JS viewer migrates off a draining relay without a dropped group |
 | [soak](soak/README.md) | `just test soak` | the relay releases memory, descriptors and tasks under session and broadcast churn on Tokio and io_uring |
+| [mixed-cache](mixed-cache/README.md) | `just test mixed-cache` | bulk 1:1 tracks and a 4K live fanout share an origin and an edge relay's cache, with an ample edge pool and one below the live tails: fails if any viewer, late joiner, or bulk reader loses a group or a subscription, or a joiner waits over two seconds for its first frame; reports each tier's sheds per track kind and how joiners started |
 | [steady](steady/README.md) | `just test steady` | the TS passthrough chain's import, relay, and export stop growing their allocated heap after warm-up on one steady broadcast |
 | [stream-credit](stream-credit/README.md) | `just test stream-credit` | a browser tab reads 300 live tracks past its ~100-stream WebTransport cap, the highest priority first, and nothing hangs |
 | qmux | `just test qmux` | `@moq/qmux`, as client and as server, interoperates with the Rust qmux 0.6.3 release on every QMux draft |

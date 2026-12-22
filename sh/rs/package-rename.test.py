@@ -18,10 +18,13 @@ class PackageRenameTest(unittest.TestCase):
             binary = scratch / "binary"
             binary.write_text("#!/bin/sh\necho packaged\n")
             binary.chmod(0o755)
+            notices_file = scratch / "notices"
+            notices_file.write_text("Third-party notices\n")
             for name in ("moq",):
                 with self.subTest(name=name):
                     old = f"{name}-cli"
                     env = dict(os.environ, VERSION="99.0.0", ARCH="amd64", BINARY_PATH=str(binary))
+                    env["NOTICES_PATH"] = str(notices_file)
                     outputs = {}
                     for config, packager in (("nfpm", "deb"), ("transition", "deb"), ("nfpm", "rpm")):
                         output = scratch / f"{name}-{config}.{packager}"
@@ -44,7 +47,9 @@ class PackageRenameTest(unittest.TestCase):
                         metadata = subprocess.check_output([*rpm_query, "-qp", flag, rpm], text=True)
                         self.assertIn(expected, metadata.splitlines())
                     payload = subprocess.check_output([*rpm_query, "-qpl", rpm], text=True)
-                    self.assertEqual(payload.splitlines(), [f"/usr/bin/{name}"])
+                    notices = f"/usr/share/doc/{name}/THIRD-PARTY-NOTICES"
+                    unit = "/lib/systemd/system/moq-auth.service"
+                    self.assertEqual(sorted(payload.splitlines()), [unit, f"/usr/bin/{name}", notices])
 
                     def field(config, key):
                         return subprocess.check_output(
@@ -73,12 +78,14 @@ class PackageRenameTest(unittest.TestCase):
                             ],
                             check=True,
                         )
-                        files = [p for p in destination.rglob("*") if p.is_file()]
+                        files = sorted(p for p in destination.rglob("*") if p.is_file())
                         if config == "transition":
                             self.assertEqual(files, [])
                         else:
-                            self.assertEqual(files, [destination / "usr/bin" / name])
-                            self.assertEqual(files[0].read_bytes(), binary.read_bytes())
+                            packaged = [unit, f"/usr/bin/{name}", notices]
+                            self.assertEqual(files, [destination / path[1:] for path in packaged])
+                            self.assertEqual(files[1].read_bytes(), binary.read_bytes())
+                            self.assertEqual(files[2].read_bytes(), notices_file.read_bytes())
 
 
 if __name__ == "__main__":

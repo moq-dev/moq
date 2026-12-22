@@ -11,11 +11,6 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far past the shared delay auto playback observes late audio: the
-/// arrival estimate's 2 s ceiling, so every frame late enough to move the
-/// target is measured. `--stretch` does not size it.
-pub(super) const REACH: Duration = Duration::from_secs(2);
-
 /// How far playback trails the live edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delay {
@@ -45,7 +40,17 @@ impl fmt::Display for Delay {
 	}
 }
 
-/// Play one MoQ broadcast through a native window or an audio-only speaker.
+/// Where to present decoded video.
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Render {
+	#[default]
+	Window,
+	Terminal,
+	Kitty,
+	Halfblock,
+}
+
+/// Play one MoQ broadcast in a window, in a terminal, or through a speaker alone.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Args {
@@ -78,19 +83,41 @@ pub struct Args {
 	#[usage(long, default = "200ms")]
 	pub stretch: moq_tokio::cli::Duration,
 
+	/// Video output. Terminal detects Kitty graphics and otherwise draws truecolor half-blocks.
+	#[usage(long, value_enum, default = "window")]
+	pub render: Render,
+
 	/// Rendition selection by track name or codec.
 	#[usage(flatten)]
 	pub select: SelectArgs,
 
-	/// Write what the speaker played to this file, one JSON sample per line every 250ms.
+	/// Write what played to this file as NDJSON.
 	///
-	/// Each line has the playhead, the playout target, the render quanta the speaker played
-	/// and how many were quiet, the received audio trimmed and accelerated away, and the gaps
-	/// and stalls since the line before, in the metric schema of `test/audio-quality`, whose
-	/// analyzer reduces it to underruns, trims, and silence. Audio only, so it needs
-	/// `--video off`.
+	/// Through the speaker, one JSON sample every 250ms: the playhead, the playout target, the
+	/// render quanta the speaker played and how many were quiet, the received audio trimmed
+	/// and accelerated away, and the gaps and stalls since the line before, in the metric
+	/// schema of `test/audio-quality`, whose analyzer reduces it to underruns, trims, and
+	/// silence. Audio only, so it needs `--video off`.
+	///
+	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
+	/// index, PTS, and presentation wall time) and a final `manifest` line: the transport and
+	/// version, the catalog's clock, and each medium's rendition, codec, decoder, and counts.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
 	pub metrics: Option<PathBuf>,
+
+	/// Write every picture to this YUV4MPEG2 file as it is presented, instead of showing it.
+	///
+	/// Needs no display. The file holds one size, so pick one rendition with `--video-name` if
+	/// the broadcast has several. Without it, video is not played.
+	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
+	pub output_video: Option<PathBuf>,
+
+	/// Write the audio to this 48 kHz 16-bit stereo WAV file as it plays, instead of a speaker.
+	///
+	/// Needs no audio device. The file runs from the player's start, silence included, so its
+	/// timeline is the player's clock. Without it alongside `--output-video`, audio is not played.
+	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
+	pub output_audio: Option<PathBuf>,
 
 	/// The render node the decoder opens, such as `/dev/dri/renderD129`: VA-API
 	/// opens it, and NVDEC the NVIDIA GPU behind it. Defaults to the first that
@@ -113,25 +140,63 @@ impl Args {
 	}
 
 	/// The fixed playout delay, or `None` to estimate it.
-	pub(super) fn fixed_delay(&self) -> Option<Duration> {
+	fn fixed_delay(&self) -> Option<Duration> {
 		match self.delay {
 			Delay::Auto => None,
 			Delay::Fixed(delay) => Some(delay),
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
-	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
-	pub(super) fn max_delay(&self) -> Duration {
-		match self.delay {
-			Delay::Auto => REACH,
-			Delay::Fixed(delay) => delay.saturating_add(self.stretch()),
-		}
+	/// Whether playback writes files rather than opening devices.
+	pub(crate) fn files(&self) -> bool {
+		self.output_video.is_some() || self.output_audio.is_some()
 	}
 
-	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
-	pub(super) fn stretch(&self) -> Duration {
-		self.stretch.into()
+	/// The player these flags ask for, decoding video as `output` asks and playing audio to
+	/// `audio`, within `viewers`' slice of the receive estimate.
+	pub(super) fn config(
+		&self,
+		output: moq_video::Output,
+		audio: moq_watch::audio::Output,
+		viewers: Option<moq_net::bandwidth::Viewers>,
+	) -> moq_watch::Config {
+		let mut config = moq_watch::Config::new(audio);
+		config.delay = match self.delay {
+			Delay::Auto => moq_watch::Delay::Auto,
+			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
+		};
+		config.stretch = self.stretch.into();
+		config.catalog = self.catalog_format.map(Into::into);
+		let mut select = self.select.clone();
+		// Playing into files plays only what is written.
+		if self.files() {
+			if self.output_video.is_none() {
+				select.video = Some(Mode::Off);
+			}
+			if self.output_audio.is_none() {
+				select.audio = Some(Mode::Off);
+			}
+		}
+		config.select = select.selection(None);
+		// A renderer refuses a GPU surface it cannot import, so the decoder downloads
+		// those instead, all of them on a device that imports none.
+		config.video.output = output;
+		config.video.device = crate::device(&self.vaapi_device, &self.v4l2_decoder);
+		config.viewers = viewers;
+		config
+	}
+
+	pub(crate) fn terminal(&self) -> bool {
+		self.render != Render::Window && self.select.video != Some(Mode::Off)
+	}
+
+	/// Refuse playback this build has no device for.
+	pub(crate) fn supported(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			cfg!(feature = "play") || self.files(),
+			"this `moq` was built without native playback (the `play` feature): pass --output-video or --output-audio"
+		);
+		Ok(())
 	}
 
 	/// Reject a codec the local decoders can't open.
@@ -145,8 +210,24 @@ impl Args {
 
 		self.select.validate()?;
 		anyhow::ensure!(
-			self.metrics.is_none() || self.select.video == Some(Mode::Off),
-			"--metrics needs audio-only playback: pass --video off"
+			self.render == Render::Window || self.select.video != Some(Mode::Off),
+			"terminal rendering conflicts with --video off"
+		);
+		anyhow::ensure!(
+			self.metrics.is_none() || self.files() || self.select.video == Some(Mode::Off),
+			"--metrics needs audio-only playback (pass --video off) or file output (--output-video, --output-audio)"
+		);
+		anyhow::ensure!(
+			!self.files() || self.render == Render::Window,
+			"--render conflicts with --output-video and --output-audio"
+		);
+		anyhow::ensure!(
+			self.output_video.is_none() || self.select.video != Some(Mode::Off),
+			"--output-video conflicts with --video off"
+		);
+		anyhow::ensure!(
+			self.output_audio.is_none() || self.select.audio != Some(Mode::Off),
+			"--output-audio conflicts with --audio off"
 		);
 
 		anyhow::ensure!(
@@ -164,132 +245,4 @@ impl Args {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	#[derive(usage_rs::Cli)]
-	struct Cli {
-		#[usage(flatten)]
-		args: Args,
-	}
-
-	fn parse(flags: &[&str]) -> Args {
-		let argv: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
-		Cli::parse_from(&argv).expect("parse the play flags").args
-	}
-
-	/// The selection flags are shared with the stdout exports, which pass every
-	/// codec through, so a codec the local decoders can't open is only caught
-	/// here. Missing it leaves a blank window rather than an error.
-	#[test]
-	fn undecodable_video_codecs_are_refused() {
-		parse(&[]).validate().unwrap();
-		parse(&["--video-codec", "h264"]).validate().unwrap();
-		parse(&["--video-codec", "av1"]).validate().unwrap();
-
-		// VP8 and VP9 decode only through the opt-in libvpx backend.
-		for codec in ["vp8", "vp9"] {
-			let result = parse(&["--video-codec", codec]).validate();
-			if cfg!(feature = "vpx") {
-				result.unwrap();
-			} else {
-				let err = result.unwrap_err().to_string();
-				assert!(err.contains("vp8 or vp9"), "{err}");
-			}
-		}
-	}
-
-	/// Playback can leave a role out, but not both, and not one it also narrows.
-	#[test]
-	fn a_role_can_be_left_out() {
-		let selection = parse(&["--video", "off"]).select.selection(None);
-		assert!(!selection.has_video());
-		assert!(selection.has_audio());
-
-		for refused in [
-			["--video", "off", "--audio", "off"].as_slice(),
-			&["--video", "off", "--video-codec", "h264"],
-			&["--audio", "off", "--audio-name", "stereo"],
-		] {
-			assert!(parse(refused).validate().is_err(), "{refused:?} must be refused");
-		}
-	}
-
-	/// The metrics count the speaker alone, so they need audio-only playback.
-	#[test]
-	fn metrics_need_audio_only_playback() {
-		let args = parse(&["--video", "off", "--metrics", "play.ndjson"]);
-		assert_eq!(args.metrics, Some(PathBuf::from("play.ndjson")));
-		args.validate().unwrap();
-		for flags in [
-			["--metrics", "play.ndjson"].as_slice(),
-			&["--video", "on", "--metrics", "play.ndjson"],
-			&["--video", "off", "--audio", "off", "--metrics", "play.ndjson"],
-		] {
-			assert!(parse(flags).validate().is_err(), "{flags:?}");
-		}
-	}
-
-	/// A fixed delay skips the estimator's 2 s reach,
-	/// sizing audio's staleness budget to `delay + stretch`.
-	#[test]
-	fn a_fixed_delay_sets_the_staleness_budget() {
-		let args = parse(&["--delay", "500ms"]);
-		assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
-		assert_eq!(args.max_delay(), Duration::from_millis(700));
-
-		for (stretch, expected) in [
-			("0", Duration::from_millis(500)),
-			("200ms", Duration::from_millis(700)),
-			("5s", Duration::from_millis(5500)),
-		] {
-			let args = parse(&["--delay", "500ms", "--stretch", stretch]);
-			assert_eq!(args.max_delay(), expected, "{stretch}");
-		}
-	}
-
-	/// The default measures the delay, skips audio past 200 ms onto the clock,
-	/// and waits on a stalled audio group for the estimator's ceiling.
-	#[test]
-	fn the_delay_defaults_to_the_estimate() {
-		let args = parse(&[]);
-		assert_eq!(args.delay, Delay::Auto);
-		assert_eq!(args.fixed_delay(), None);
-		assert_eq!(args.stretch(), Duration::from_millis(200));
-		assert_eq!(args.max_delay(), Duration::from_secs(2));
-		assert_eq!(parse(&["--delay", "auto"]).delay, Delay::Auto);
-		assert_eq!(Delay::Auto.to_string(), "auto");
-		assert_eq!(Delay::Fixed(Duration::from_millis(250)).to_string(), "250ms");
-	}
-
-	/// The playout budget has one spelling because it always controls both
-	/// presentation delay and media staleness.
-	#[test]
-	fn the_playout_budget_has_one_flag() {
-		for removed in [["--max-age", "500ms"], ["--latency-max", "500ms"]] {
-			let argv: Vec<&std::ffi::OsStr> = removed.iter().map(std::ffi::OsStr::new).collect();
-			assert!(Cli::parse_from(&argv).is_err(), "{} still parsed", removed[0]);
-		}
-	}
-
-	/// A depth the speaker cannot hold is refused up front, rather than after the
-	/// pipeline has opened a device.
-	#[test]
-	fn the_delay_is_bounded_by_the_speakers_ring() {
-		let err = parse(&["--delay", "11s"]).validate().unwrap_err().to_string();
-		assert!(err.contains("--delay must be at most"), "{err}");
-		parse(&["--delay", "10s"]).validate().unwrap();
-		parse(&["--delay", "auto"]).validate().unwrap();
-	}
-
-	/// The suffix picks the format, and the flag overrides it.
-	#[test]
-	fn the_catalog_format_follows_the_broadcast_suffix() {
-		assert_eq!(parse(&[]).catalog_format("room.hang"), CatalogFormat::Hang);
-		assert_eq!(parse(&[]).catalog_format("room.msf"), CatalogFormat::Msf);
-		assert_eq!(parse(&[]).catalog_format("room"), CatalogFormat::DEFAULT);
-		assert_eq!(
-			parse(&["--catalog-format", "hang"]).catalog_format("room.msf"),
-			CatalogFormat::Hang
-		);
-	}
-}
+mod test;

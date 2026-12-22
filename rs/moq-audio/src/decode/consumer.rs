@@ -12,6 +12,7 @@ use bytes::Bytes;
 
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
+use super::observer::Observer;
 use super::{Rejected, Submitted};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
@@ -165,6 +166,28 @@ impl Options {
 	}
 }
 
+// Before the first read, playout can give the ordered reader its own
+// budget. A standalone decoder measures arrivals on the ordered reader.
+#[derive(Default)]
+enum Timing {
+	#[default]
+	Ordered,
+	Pending(Box<Observer>),
+	Playout {
+		observer: Box<Observer>,
+		budget: Duration,
+	},
+}
+
+impl Timing {
+	fn observer(&mut self) -> Option<&mut Observer> {
+		match self {
+			Self::Ordered => None,
+			Self::Pending(observer) | Self::Playout { observer, .. } => Some(observer),
+		}
+	}
+}
+
 /// Subscribe to a moq-mux audio track and emit decoded PCM in the requested
 /// [`Output`].
 ///
@@ -173,6 +196,7 @@ impl Options {
 /// [`read`](Self::read) returns [`Read`] events carrying decoded samples and track boundaries.
 pub struct Consumer {
 	decoder: Decoder,
+	timing: Timing,
 	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	/// The subscription's preferences, for a priority change, until the track ends: holding them
 	/// past that would keep the publisher's demand the container released.
@@ -193,7 +217,7 @@ pub struct Consumer {
 	primed: Duration,
 	/// Whether a packet was read or lost yet, so the track's first packet can be told apart.
 	started: bool,
-	warmup_until: Option<moq_net::Timestamp>,
+	warmup_until: Option<Warmup>,
 	resolved_sample_rate: u32,
 	resolved_layout: Layout,
 	/// Where the next packet's timestamp should land: the last packet's timestamp
@@ -264,16 +288,37 @@ enum Next {
 /// A packet the decoder was handed and has not readied output for.
 #[derive(Clone)]
 struct Held {
+	/// The last concealed packet before residual silence.
+	fade: bool,
 	timestamp: moq_net::Timestamp,
 	/// The group it arrived in, or `None` for a concealed loss.
 	group: Option<u64>,
-	/// Whether it is the encoder's first packet.
-	track_start: bool,
+	origin: Origin,
 	/// Whether it was checked against the timeline yet, which waits for every
 	/// earlier packet's output.
 	begun: bool,
 	/// When it arrived, or for a concealed loss the packet that exposed it.
 	arrived: Option<kio::clock::Instant>,
+}
+
+/// Where a packet stands against the start of its track.
+#[derive(Clone, Copy)]
+enum Origin {
+	/// The encoder's first packet.
+	Start,
+	/// The first packet read, from this group. It proves the encoder's first once the publisher
+	/// skips every group below, which can arrive after the packet does.
+	First(u64),
+	/// It follows another packet or a loss.
+	Later,
+}
+
+/// The output being trimmed while the codec warms up.
+struct Warmup {
+	until: moq_net::Timestamp,
+	/// The group of the first packet read, until any of its output is trimmed: nothing is owed if
+	/// that turns out to be the track's first.
+	first: Option<u64>,
 }
 
 /// What the decoder's output still has to be placed against, in stream order.
@@ -380,7 +425,23 @@ impl Prepared<'_> {
 		} else {
 			Mode::Fixed(delay)
 		};
-		let target = Target::new(mode, catalog.jitter);
+		let mut target = Target::new(mode, catalog.jitter);
+		// Seed fixed clocks before the first observation. Explicit packet
+		// durations (including an AAC AudioSpecificConfig) take precedence.
+		use hang::catalog::AudioCodec;
+		let samples = match &catalog.codec {
+			AudioCodec::Mp3 if catalog.sample_rate >= 32_000 => Some(1152),
+			AudioCodec::Mp3 => Some(576),
+			AudioCodec::AAC(aac) if aac.profile == 2 => Some(1024),
+			AudioCodec::AAC(aac) if matches!(aac.profile, 5 | 29) => Some(2048),
+			AudioCodec::Mp2 => Some(1152),
+			_ => None,
+		};
+		if let Some(samples) = samples
+			&& catalog.sample_rate > 0
+		{
+			target.set_frame(Duration::from_secs_f64(samples as f64 / catalog.sample_rate as f64));
+		}
 		// The subscription states the playout delay as its min from the start, the estimate's cold
 		// start included, so a live join reaches back by it (see `next`).
 		let stated = target.delay();
@@ -388,14 +449,20 @@ impl Prepared<'_> {
 		// The whole delay from the start, as the container keeps it: the transport enforces the
 		// max too, so a narrower one while joining would drop the groups queued behind a reader
 		// slow to take its first, and the publisher should never see a stated zero min first.
-		let (_, mut subscriber) = binding
-			.subscribe(
-				hang::catalog::Reference::track(catalog, &name),
-				playout.subscription(
-					moq_net::track::Subscription::default()
-						.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
-				),
-			)
+		let name = hang::catalog::Reference::track(catalog, &name).to_owned();
+		let timing = options.estimate && (options.start == Start::Latest || options.delay.max.is_some());
+		let subscription = playout.subscription(
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
+		);
+		let (_, (mut subscriber, timing)) = binding
+			.open(move |broadcast| {
+				let track = broadcast.track(&name)?;
+				Ok(super::observer::Open {
+					primary: track.subscribe(subscription.clone()).into_inner(),
+					timing: timing.then(|| track.unmetered().subscribe(subscription.clone()).into_inner()),
+				})
+			})
 			.await
 			.map_err(Error::from_mux)?;
 		// The live edge is known only once the feed is live, so wait for it rather than read the
@@ -430,6 +497,13 @@ impl Prepared<'_> {
 		let track = playout.consumer(track, container);
 
 		Ok(Consumer {
+			timing: match timing {
+				Some(track) => Timing::Pending(Box::new(Observer::new(
+					track,
+					moq_mux::catalog::hang::Wire::try_from(catalog)?,
+				))),
+				None => Timing::Ordered,
+			},
 			target,
 			stated,
 			decoder,
@@ -491,7 +565,8 @@ impl Consumer {
 	/// Move [`Delay::max`] mid-stream, clamped to the track's max age like [`Options::delay`].
 	///
 	/// A player whose playout delay moves calls this to keep the subscription reaching as far
-	/// behind it, as `moq play` keeps it at the delay plus its time stretch.
+	/// behind it. Native playout uses this for arrival observation and gives
+	/// ordered playback its own shorter budget.
 	///
 	/// A history subscription, [`Start::Oldest`] with no [`Delay::max`], reads every group in
 	/// order and ignores it: the transport delivers nothing past a missing group, so there is no
@@ -501,24 +576,58 @@ impl Consumer {
 			return;
 		}
 		self.options.delay = self.options.delay.with_max(max);
-		self.track.set_delay(self.stated());
+		if let Some(observer) = self.timing.observer() {
+			let current = observer.track.subscription();
+			let updated = self
+				.options
+				.delay
+				.with_max(max.saturating_add(self.warmup))
+				.subscription(current.clone());
+			if updated != current {
+				let _ = observer.track.update(updated);
+			}
+		}
+		self.track.set_delay(self.current_delay());
 		self.max_delay = max.min(self.max_age.unwrap_or(std::time::Duration::MAX));
+	}
+
+	/// Give up on a missing group once a later group has waited this long.
+	pub(crate) fn skip_after(&mut self, budget: Duration) {
+		if matches!(self.timing, Timing::Playout { budget: held, .. } if held == budget) {
+			return;
+		}
+		let observer = match std::mem::take(&mut self.timing) {
+			Timing::Ordered => return,
+			Timing::Pending(observer) | Timing::Playout { observer, .. } => observer,
+		};
+		self.timing = Timing::Playout { observer, budget };
+		self.track.set_delay(self.current_delay());
 	}
 
 	/// Move [`Options::priority`] mid-stream, updating the subscription in place rather than
 	/// resubscribing, so nothing already fetched is dropped or fetched again.
 	pub fn set_priority(&mut self, priority: i8) {
 		self.options.priority = priority;
-		let Some(control) = &self.control else {
-			return;
-		};
-		let mut subscription = control.subscription();
-		if subscription.ranges.iter().any(|range| range.priority != priority) {
+		self.update_ranges(|range| range.priority = priority);
+	}
+
+	/// Prefer the next audible group over the furthest one in the buffer.
+	pub(crate) fn oldest_first(&mut self) {
+		self.update_ranges(|range| range.order = moq_net::track::Order::Ascending);
+	}
+
+	fn update_ranges(&mut self, update: impl Fn(&mut moq_net::track::Range)) {
+		let timing = self.timing.observer().map(|observer| observer.track.control());
+		for control in self.control.iter().chain(timing.iter()) {
+			let current = control.subscription();
+			let mut subscription = current.clone();
 			for range in &mut subscription.ranges {
-				range.priority = priority;
+				update(range);
 			}
-			// Closed only once the track ended, when there is nothing left to prioritize.
-			let _ = control.update(subscription);
+			if subscription != current {
+				// A closed track has nothing left to schedule.
+				let _ = control.update(subscription);
+			}
 		}
 	}
 
@@ -533,8 +642,12 @@ impl Consumer {
 	}
 
 	// The delay the subscription carries; see [`subscribed`].
-	fn stated(&self) -> Delay {
-		subscribed(&self.options, self.stated)
+	fn current_delay(&self) -> Delay {
+		let delay = subscribed(&self.options, self.stated);
+		match self.timing {
+			Timing::Playout { budget, .. } => delay.with_max(delay.max.map_or(budget, |max| max.min(budget))),
+			_ => delay,
+		}
 	}
 
 	/// Sample rate samples are actually delivered at, which is
@@ -604,11 +717,16 @@ impl Consumer {
 					// frame 0 or not at all, so reading it first means decoding from the
 					// encoder's first packet. A finished group's end marker may come first; it
 					// carries no media.
-					let track_start = first && self.track.is_skipped(0..group);
+					let origin = match first {
+						true if self.track.is_skipped(0..group) => Origin::Start,
+						true => Origin::First(group),
+						false => Origin::Later,
+					};
 					let held = Held {
+						fade: false,
 						timestamp: frame.timestamp,
 						group: Some(group),
-						track_start,
+						origin,
 						begun: false,
 						arrived: self.popped,
 					};
@@ -912,9 +1030,10 @@ impl Consumer {
 		let mut concealed = 0;
 		while concealed < packets {
 			let held = Held {
+				fade: concealed + 1 == packets && discontinuous(advance(start, packets * samples, rate)?, resume)?,
 				timestamp: advance(start, concealed * samples, rate)?,
 				group: None,
-				track_start: false,
+				origin: Origin::Later,
 				begun: true,
 				arrived: self.popped,
 			};
@@ -942,17 +1061,34 @@ impl Consumer {
 		// Anchored only once a packet decodes: a refused one primed nothing. The track's
 		// first packet has no history to warm up from: the codec's pre-skip, trimmed by
 		// the decoder, is all the priming its encoder declared.
-		if std::mem::take(&mut self.warmup_pending) && !packet.track_start {
+		if std::mem::take(&mut self.warmup_pending) && !matches!(packet.origin, Origin::Start) {
 			let warmup = self.warmup.saturating_sub(self.primed);
 			if !warmup.is_zero() {
 				let warmup =
 					moq_net::Timestamp::try_from(warmup)?.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
-				self.warmup_until = Some(timestamp.checked_add(warmup)?);
+				self.warmup_until = Some(Warmup {
+					until: timestamp.checked_add(warmup)?,
+					first: match packet.origin {
+						Origin::First(group) => Some(group),
+						Origin::Start | Origin::Later => None,
+					},
+				});
 			}
 		}
 		self.delay_trimmed += trimmed;
 		let activity = decoded.activity;
 		let mut decoded = decoded.samples;
+		if packet.fade {
+			// Before resampling, while the end of the concealed packet is still known.
+			let channels = self.decoder.layout().channels() as usize;
+			let fade = (rate as usize / 500).min(decoded.len() / channels);
+			for (i, frame) in decoded.rchunks_exact_mut(channels).take(fade).enumerate() {
+				let gain = i as f32 / fade as f32;
+				for sample in frame {
+					*sample *= gain * gain * (3.0 - 2.0 * gain);
+				}
+			}
+		}
 		// The packet's duration as the codec states it, never read off the
 		// timestamps: those carry every tune-in and hole along with the spacing.
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
@@ -1065,6 +1201,10 @@ impl Consumer {
 	/// track failure's error, and [`Next::Flush`] when nothing has arrived to follow
 	/// output the decoder holds ahead of a break.
 	async fn next(&mut self) -> Result<Option<Next>, Error> {
+		// Standalone decoders time the ordered reader itself.
+		if matches!(self.timing, Timing::Pending(_)) {
+			self.timing = Timing::Ordered;
+		}
 		loop {
 			// The subscription states the playout delay as its min, where a join starts; the
 			// container gives a missing group up by the max delay alone. Checked before every poll,
@@ -1072,7 +1212,7 @@ impl Consumer {
 			// buckets, so each move is one update.
 			if self.stated != self.delay() {
 				self.stated = self.delay();
-				self.track.set_delay(self.stated());
+				self.track.set_delay(self.current_delay());
 			}
 			// Read before judging the head, so any update after that wakes the wait.
 			let seen = self.gate.as_ref().map_or(0, |gate| gate.read().version);
@@ -1110,10 +1250,22 @@ impl Consumer {
 				};
 			let gate = self.gate.as_ref().filter(|gate| !gate.is_closed());
 			let mut sleep = std::pin::pin!(deadline.map(kio::clock::sleep_until));
+
 			let track = &mut self.track;
 			let ended = self.ended.is_some();
+			// With an anchored lookahead the deadline alone releases the packet.
+			// Leave the rest encoded in the bounded subscription until then.
+			let paced = deadline.is_some() && gate.is_some_and(|gate| !gate.read().lookahead.is_zero());
 			let read = kio::wait(|waiter| {
-				if !ended && let Poll::Ready(read) = track.poll_read(waiter) {
+				if let Some(observer) = self.timing.observer() {
+					observer.poll(waiter, &mut self.target, self.max_delay.saturating_add(self.warmup));
+					if self.target.delay() != self.stated {
+						return Poll::Ready(None);
+					}
+				}
+				if !ended
+					&& !paced && let Poll::Ready(read) = track.poll_read(waiter)
+				{
 					return Poll::Ready(Some(read));
 				}
 				if flush {
@@ -1146,7 +1298,20 @@ impl Consumer {
 					));
 				}
 				Some(Ok(Some(read))) => {
-					let landed = self.target.read(&self.track, &read);
+					let landed = if matches!(self.timing, Timing::Playout { .. }) {
+						self.track.arrival().unwrap_or_else(kio::clock::Instant::now)
+					} else {
+						// The wire resolves CMAF sample durations and legacy packet clocks
+						// (including Opus TOC) before the decode gate can delay their PCM.
+						if let Encoded::Frame { frame, .. } = &read
+							&& let Some(duration) = frame.duration
+							&& let Ok(duration) = Duration::try_from(duration)
+							&& !duration.is_zero()
+						{
+							self.target.set_frame(duration);
+						}
+						self.target.read(&self.track, &read)
+					};
 					match &read {
 						Encoded::Frame { frame, .. } => {
 							// Counted as read, not as the gate admits it, so a packet held encoded is
@@ -1166,6 +1331,7 @@ impl Consumer {
 			}
 			if self.ended.is_some() {
 				self.control = None;
+				self.timing = Timing::Ordered;
 			}
 		}
 	}
@@ -1185,6 +1351,17 @@ impl Consumer {
 	fn admit(&self, timestamp: Duration, arrived: kio::clock::Instant) -> Option<kio::clock::Instant> {
 		let gate = self.gate.as_ref().filter(|gate| !gate.is_closed())?;
 		let state = gate.read();
+		if !state.lookahead.is_zero() {
+			let (playhead, at) = state
+				.playhead
+				.filter(|(head, _)| self.boundary.is_none_or(|end| *head > end))?;
+			// Let a jump beyond the window reach the clock immediately to re-anchor.
+			let due = at
+				.checked_add(timestamp.checked_sub(playhead)?)?
+				.checked_sub(state.floor)?;
+			return (due > kio::clock::Instant::now() && due.saturating_duration_since(arrived) <= state.lookahead)
+				.then_some(due);
+		}
 		if state.hold.is_zero() || self.ended.is_some() {
 			return None;
 		}
@@ -1344,15 +1521,25 @@ impl Consumer {
 	/// Drop the warmup from the front of output starting at `timestamp`, returning what
 	/// remains and where it now starts.
 	///
-	/// Warmup must prime the resampler too, so only what reaches presentation is trimmed.
+	/// Warmup must prime the resampler too, so only what reaches presentation is trimmed. A skip
+	/// proving the first packet the track's first drops the warmup until then, but never after: what
+	/// was already trimmed would leave a hole.
 	fn trim_warmup(
-		&self,
+		&mut self,
 		mut pcm: Vec<f32>,
 		mut timestamp: moq_net::Timestamp,
 	) -> Result<(Vec<f32>, moq_net::Timestamp), Error> {
-		if let Some(until) = self.warmup_until
-			&& timestamp < until
+		if let Some(Warmup { first: Some(group), .. }) = self.warmup_until
+			&& self.track.is_skipped(0..group)
 		{
+			self.warmup_until = None;
+		}
+		if let Some(warmup) = &mut self.warmup_until
+			&& timestamp < warmup.until
+			&& !pcm.is_empty()
+		{
+			warmup.first = None;
+			let until = warmup.until;
 			let channels = self.decoder.layout().channels() as usize;
 			let frames = pcm.len() / channels;
 			let duration = Duration::try_from(until.checked_sub(timestamp)?)?;
@@ -1475,7 +1662,7 @@ fn rewind(timestamp: moq_net::Timestamp, frames: usize, sample_rate: u32) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	async fn next_frame(consumer: &mut Consumer) -> Result<Option<Frame>, Error> {
 		loop {
 			match consumer.read().await? {
@@ -1907,7 +2094,7 @@ mod tests {
 	/// A 20 ms packet at `micros`, created through `writer`, saying no group starts between it
 	/// and the packet before it when `follows`, so only a packet that never arrives is a hole,
 	/// owed while `writer` lives.
-	fn create_spaced(writer: &moq_net::track::Requests, micros: u64, follows: bool, payload: Bytes) {
+	pub(crate) fn create_spaced(writer: &moq_net::track::Requests, micros: u64, follows: bool, payload: Bytes) {
 		if follows {
 			writer.skip_groups(micros - 19_999..micros);
 		}
@@ -1920,7 +2107,7 @@ mod tests {
 	}
 
 	/// An origin, its driver spawned.
-	fn origin() -> moq_net::origin::Producer {
+	pub(crate) fn origin() -> moq_net::origin::Producer {
 		let config = moq_net::origin::Config::default();
 		let (producer, driver) = moq_net::origin::Producer::new(config);
 		tokio::spawn(moq_net::clock::run(driver));
@@ -1928,7 +2115,7 @@ mod tests {
 	}
 
 	/// A lite-07 session over memory carrying `from`'s broadcasts into `to`, open while held.
-	async fn link(
+	pub(crate) async fn link(
 		from: &moq_net::origin::Producer,
 		to: &moq_net::origin::Producer,
 	) -> (moq_net::Session, moq_net::Session) {
@@ -2635,6 +2822,119 @@ mod tests {
 		);
 	}
 
+	/// When the publisher's skip of every group below the first arrives.
+	#[derive(Clone, Copy, Debug)]
+	enum Skip {
+		/// Once the first packet is read, while the codec or resampler still holds its output.
+		Held,
+		/// Once some of the first packet's output was trimmed.
+		Trimmed,
+		/// Never: the join is mid-stream.
+		Never,
+	}
+
+	/// Reads eight 10 ms packets of a track with a 40 ms warmup, whose first group arrives ahead of
+	/// `skip`, returning the first frame's stamp and the frames decoded.
+	async fn late_skip(lag: bool, sample_rate: u32, skip: Skip) -> (Option<u128>, usize) {
+		super::super::backend::lag::set(Some(lag));
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(40));
+		// Held throughout: appending, or dropping the last handle, declares the groups below skipped.
+		let requests = track.requests();
+		let write = |packet: u64| {
+			let timestamp = Timestamp::from_micros(1_000_000 + packet * 10_000).unwrap();
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp,
+				payload: vec![0u8; 480 * size_of::<f32>()].into(),
+			}
+			.encode(&mut buf)
+			.unwrap();
+			let frame = moq_net::frame::Frame::new(timestamp, buf.freeze());
+			let group = requests.create_group(frame).unwrap();
+			let start = group.start;
+			group.finish().unwrap();
+			// Nothing lies between two packets, whatever is known below the first.
+			if packet > 0 {
+				requests.skip_groups(start - 9_999..start);
+			}
+			start
+		};
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(10)),
+				..Delay::default()
+			},
+			output: Output {
+				sample_rate: Some(sample_rate),
+				..Output::default()
+			},
+			..Options::new()
+		};
+		let start = write(0);
+		// Until the skip arrives, the reader only knows it won't get the groups below.
+		requests.drop_groups(0..start).unwrap();
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let mut next = 1;
+		if matches!(skip, Skip::Trimmed) {
+			write(1);
+			write(2);
+			next = 3;
+		}
+		let early = kio::clock::timeout(Duration::from_millis(1), consumer.read()).await;
+		assert!(
+			early.is_err(),
+			"nothing plays yet: {lag} {sample_rate} {skip:?} {early:?}"
+		);
+		assert!(consumer.started, "the first packet was read");
+		assert!(!consumer.track.is_skipped(0..start), "the skip is still to come");
+		if !matches!(skip, Skip::Never) {
+			requests.skip_groups(0..start);
+			assert!(consumer.track.is_skipped(0..start));
+		}
+		for packet in next..8 {
+			write(packet);
+		}
+		drop(requests);
+		let _finished = track.finish().unwrap();
+		let (mut first, mut frames) = (None, 0);
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			first.get_or_insert(frame.timestamp.as_micros().unwrap());
+			frames += frame.data.len() / size_of::<f32>();
+		}
+		super::super::backend::lag::set(None);
+		(first, frames)
+	}
+
+	/// The first group can beat the skip that proves it the track's first. While the codec or the
+	/// resampler still holds its output, the skip drops the warmup; after some was trimmed, or with
+	/// no skip, the warmup stands.
+	#[tokio::test(start_paused = true)]
+	async fn a_late_skip_drops_only_an_untrimmed_warmup() {
+		for (lag, rate) in [(true, 48_000), (false, 44_100), (true, 44_100)] {
+			let whole = late_skip(lag, rate, Skip::Held).await;
+			assert_eq!(whole, (Some(1_000_000), rate as usize * 80 / 1000), "{lag} {rate}");
+			for skip in [Skip::Trimmed, Skip::Never] {
+				let (first, frames) = late_skip(lag, rate, skip).await;
+				let first = first.unwrap();
+				assert!(
+					(1_040_000..1_040_050).contains(&first),
+					"{lag} {rate} {skip:?}: {first}"
+				);
+				assert!(
+					frames.abs_diff(rate as usize * 40 / 1000) <= 1,
+					"{lag} {rate} {skip:?}: {frames}"
+				);
+			}
+		}
+	}
+
 	/// How [`opus_loss`] loses its packets.
 	#[derive(Clone, Copy, Debug)]
 	enum Loss {
@@ -2877,10 +3177,10 @@ mod tests {
 		assert_eq!(stamps, [0, 20_000]);
 	}
 
-	/// What [`opus_loss`] reads: frames as (start, samples, RMS) and gaps as (start, duration), in µs.
+	/// What [`opus_loss`] reads: frames as (start, samples, RMS, last sample) and gaps as (start, duration), in µs.
 	#[derive(Debug, PartialEq)]
 	enum Event {
-		Frame(u128, usize, f32),
+		Frame(u128, usize, f32, f32),
 		Gap(u128, u128),
 		End(u128),
 	}
@@ -2950,7 +3250,12 @@ mod tests {
 						.map(|b| f32::from_le_bytes(*b))
 						.collect();
 					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
-					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
+					Event::Frame(
+						frame.timestamp.as_micros().unwrap(),
+						pcm.len(),
+						rms,
+						*pcm.last().unwrap(),
+					)
 				}
 				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
 				Read::End { end } => Event::End(end.as_micros().unwrap()),
@@ -2974,7 +3279,7 @@ mod tests {
 		let frames: Vec<(u128, usize)> = events
 			.iter()
 			.filter_map(|event| match event {
-				Event::Frame(at, len, _) => Some((*at, *len)),
+				Event::Frame(at, len, _, _) => Some((*at, *len)),
 				_ => None,
 			})
 			.collect();
@@ -2988,7 +3293,7 @@ mod tests {
 		let mut total = 0;
 		let mut quietest = f32::MAX;
 		for event in events {
-			if let Event::Frame(at, len, rms) = event {
+			if let Event::Frame(at, len, rms, _) = event {
 				total += len;
 				if range.contains(at) {
 					quietest = quietest.min(*rms);
@@ -3025,6 +3330,21 @@ mod tests {
 		assert!(contiguous(&events), "{events:?}");
 		let (total, _) = heard(&events, 0..0);
 		assert_eq!(total, 20 * 120 - 312);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn only_fade_concealment_into_a_remaining_gap() {
+		for (ms, lost, fades) in [(20, 5..10, false), (20, 5..11, true), (60, 5..7, true)] {
+			let config = EncodeConfig {
+				frame_duration: Duration::from_millis(ms),
+				..EncodeConfig::new(48_000, Layout::Mono)
+			};
+			let events = opus_loss(config, lost, Loss::Stamps).await;
+			let Event::Frame(_, _, _, last) = events[5 + (100 / ms) as usize - 1] else {
+				panic!("{events:?}");
+			};
+			assert_eq!(last == 0.0, fades, "{events:?}");
+		}
 	}
 
 	/// A loss past [`CONCEAL_MAX`] conceals its first 100 ms and reads the rest as a gap.
@@ -3083,7 +3403,7 @@ mod tests {
 			let loudest = events
 				.iter()
 				.filter_map(|event| match event {
-					Event::Frame(at, _, rms) if (100_000..140_000).contains(at) => Some(*rms),
+					Event::Frame(at, _, rms, _) if (100_000..140_000).contains(at) => Some(*rms),
 					_ => None,
 				})
 				.fold(0f32, f32::max);
@@ -4276,7 +4596,7 @@ mod tests {
 	/// 100 ms. After each arrival, `budget` turns the consumer's delay into its max delay.
 	/// Returns the delay after each arrival in milliseconds, and how many packets were decoded
 	/// rather than skipped.
-	async fn budget(budget: impl Fn(Duration) -> Duration) -> (Vec<f64>, usize) {
+	async fn budget(budget: impl Fn(Duration) -> Duration, skip: Option<Duration>) -> (Vec<f64>, usize) {
 		use moq_mux::container::Container as _;
 
 		let events = flushes();
@@ -4296,6 +4616,9 @@ mod tests {
 		};
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
 
+		if let Some(skip) = skip {
+			consumer.skip_after(skip);
+		}
 		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
 		let start = kio::clock::now();
@@ -4348,7 +4671,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn the_subscription_reaches_a_flush_that_starts_after_the_target_settled() {
 		let reach = Duration::from_secs(2);
-		let (series, delivered) = budget(|delay| (delay + reach).max(reach)).await;
+		let (series, delivered) = budget(|delay| (delay + reach).max(reach), None).await;
 		assert_eq!(series[PACED - 1], 40.0);
 		assert_eq!(delivered, PACED + 300);
 
@@ -4367,6 +4690,11 @@ mod tests {
 			}
 		}
 		assert_eq!(series, direct);
+		// Ordered playback drops packets older than its budget, but their
+		// arrivals must still drive exactly the same measured delay.
+		let (observed, played) = budget(|delay| delay + reach, Some(Duration::from_millis(40))).await;
+		assert!(played < delivered);
+		assert_eq!(observed, direct);
 		// Every flush lands whole, so its 100 ms reaches the 95th percentile within a few intervals.
 		assert!(onset(&series) >= 120.0, "{:?}", &series[PACED..PACED + 20]);
 	}
@@ -4376,7 +4704,7 @@ mod tests {
 	/// already holds allows.
 	#[tokio::test(start_paused = true)]
 	async fn a_budget_following_the_delay_drops_the_flush_it_should_measure() {
-		let (series, delivered) = budget(|delay| delay).await;
+		let (series, delivered) = budget(|delay| delay, None).await;
 		assert!(delivered < PACED + 300, "{delivered} delivered");
 		assert!(onset(&series) < 120.0, "{:?}", &series[PACED..PACED + 20]);
 	}
@@ -4896,3 +5224,6 @@ mod tests {
 		assert_eq!(samples.len(), (960 - 312) * 2);
 	}
 }
+
+#[cfg(test)]
+mod history;

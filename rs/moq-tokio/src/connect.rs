@@ -391,7 +391,7 @@ pub struct Config {
 	/// When DNS returns multiple addresses, attempts alternate between IPv6 and
 	/// IPv4, each starting this long after the previous one (or immediately when
 	/// it fails), and the first connection to complete wins. `0s` dials every
-	/// address at once. Defaults to 250ms. Applies to the QUIC, `tcp://`, and `tls://` dials.
+	/// address at once. Defaults to 250ms. Applies to every dial that resolves a host.
 	///
 	/// This staggers the attempts within one connect; `--connect-timeout` bounds that
 	/// call as a whole.
@@ -428,10 +428,9 @@ pub struct Config {
 	/// Maximum time for one connect, covering the dial and the MoQ
 	/// handshake. Defaults to 30 seconds; `none` waits forever, and zero is refused.
 	///
-	/// This has to live above the transports rather than inside one: QUIC bounds its
-	/// own dial, but the WebSocket fallback and the handshake that follows either
-	/// transport have no deadline of their own, so a peer that accepts TCP and then
-	/// never speaks would hang the whole connect. The reconnect loop only re-arms
+	/// This has to live above the transports rather than inside one: each bounds its
+	/// own dial, but the MoQ handshake that follows has no deadline of its own, so a
+	/// peer that connects and then never speaks would hang the whole connect. The reconnect loop only re-arms
 	/// its backoff between attempts, so an attempt that never returns stalls the
 	/// retry loop indefinitely.
 	#[usage(
@@ -626,6 +625,7 @@ pub struct Resolved {
 ///
 /// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
 /// template those flags combine with is [`Config`], and [`Peer`] holds both.
+#[serde_with::serde_as]
 #[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
@@ -639,6 +639,9 @@ pub struct Target {
 	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
 	/// self-signed fingerprint; `https://` connects directly. With a client
 	/// certificate set, dialing `http`, `ws`, `tcp`, or `unix` fails: none can present it.
+	// `DisplayFromStr` keeps a malformed URL out of the config file's error, which url's
+	// own `Deserialize` would quote whole.
+	#[serde_as(as = "Option<serde_with::DisplayFromStr>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", setting = "connect.url")]
 	pub url: Option<Url>,
@@ -660,6 +663,7 @@ pub struct Target {
 	pub tokens: Vec<moq_net::auth::Token>,
 
 	/// The released `connect` key, kept so [`deprecated`](Self::deprecated) can name [`url`](Self::url).
+	#[serde_as(as = "Option<serde_with::DisplayFromStr>")]
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
 	pub(crate) connect: Option<Url>,

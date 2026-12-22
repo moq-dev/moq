@@ -1,7 +1,7 @@
 [package]
 name = "kongest"
 description = "QUIC congestion controllers for Media over QUIC"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 rust-version.workspace = true
 repository = "https://github.com/moq-dev/moq"
@@ -38,6 +38,7 @@ workspace-hack = { path = "../workspace-hack" }
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 await_holding_lock = "deny"
 await_holding_invalid_type = "deny"

@@ -16,7 +16,7 @@
 //! - `contended_log`: a `GroupState`-shaped log. The producer appends a frame to a
 //!   `VecDeque`; each consumer reads its cursor's frame, cloning it out under the
 //!   lock, and parks again.
-//! - `contended_log_lockfree`: the same log on [`kio::log`], read without the lock;
+//! - `contended_log_lockfree`: the same log on the deprecated `kio::log`, read without the lock;
 //!   each consumer takes it only to park.
 //!
 //! The notify and log cycles include releasing and joining the workers each
@@ -24,7 +24,12 @@
 //! benchmarks time themselves, releasing every pass of a sample in one round.
 //!
 //! Run with `cargo bench -p kio --bench contended`.
-#![expect(clippy::disallowed_methods, reason = "host time times the re-poll rounds")]
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "host time times the re-poll rounds"
+)]
+#![expect(deprecated, reason = "times kio::log until 0.8 removes it")]
 
 use std::{
 	collections::VecDeque,

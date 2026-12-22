@@ -431,7 +431,7 @@ async fn credentials_ride_the_userinfo() {
 }
 
 /// A camera that keeps the session up but stops sending media ends the pull, so a caller
-/// redials it rather than waiting forever.
+/// redials it rather than waiting forever, and aborts its tracks.
 #[tokio::test]
 async fn a_silent_session_stalls() {
 	let clock = manual();
@@ -465,6 +465,21 @@ async fn a_silent_session_stalls() {
 	assert!(
 		matches!(err, Error::Stalled(timeout) if timeout == super::TIMEOUT),
 		"{err}"
+	);
+	// A stall is no end of the camera's content: the track aborts rather than finishing.
+	let ended = within("the track to end", async {
+		loop {
+			match reader.read().await {
+				Ok(Some(_)) => continue,
+				ended => break ended,
+			}
+		}
+	})
+	.await;
+	assert!(
+		ended.is_err(),
+		"a failed pull finished its track: {:?}",
+		ended.map(|_| ())
 	);
 }
 
@@ -1685,6 +1700,7 @@ async fn on_demand_changed_codec_ends_before_play() {
 	let snapshot = catalog_with(&catalog, 1, 0).await;
 	within("probe TEARDOWN", probe.teardown).await.unwrap();
 	server.media = vec![Media::H264 { sprop: true }];
+	server.describe = fake::describe(&server.media);
 	let reader = live(&broadcast, video_track(&snapshot)).await;
 	assert!(within("DESCRIBE only", server.negotiate(0)).await.is_none());
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Jumped);

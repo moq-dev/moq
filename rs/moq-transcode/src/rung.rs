@@ -37,6 +37,7 @@ use tokio::sync::Semaphore;
 use crate::Error;
 use crate::catalog::Resolved;
 use crate::feed::{Feed, Item};
+use crate::warm;
 
 /// Cap on transcode pipelines a single rung builds concurrently for on-demand
 /// group fetches. Each pipeline holds a decoder + encoder session, and hardware
@@ -48,7 +49,7 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 
 /// Give an unwatched group a full encoder keyframe interval without a decoded
 /// frame before giving up its tail. A long group making progress can finish.
-const GROUP_STALL: Duration = Duration::from_secs(8);
+pub(crate) const GROUP_STALL: Duration = Duration::from_secs(8);
 
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
@@ -86,7 +87,7 @@ impl Retire {
 	}
 
 	/// Whether it has fired.
-	fn is_fired(&self) -> bool {
+	pub(crate) fn is_fired(&self) -> bool {
 		*self.0.borrow()
 	}
 }
@@ -128,6 +129,10 @@ pub(crate) trait Media: Clone + Send + Sync + Sized + 'static {
 		None
 	}
 	fn start(&self, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self::Session, Error>;
+	/// Let go of a session whose rung waits for demand again, keeping what the next one can reuse.
+	fn park(session: Self::Session) -> impl Future<Output = ()> + Send {
+		async move { drop(session) }
+	}
 	fn item(
 		live: &mut Live<'_, Self>,
 		item: Item<<Self::Source as crate::feed::Source>::Frame>,
@@ -160,6 +165,10 @@ pub(crate) struct Video {
 	pub active: crate::active::Producer,
 	/// The handle this rung's output is counted on, the one a caller bills.
 	pub rendition: crate::active::Rendition,
+	/// Where a capped rung's frame grid is pinned, shared with every other session and fetch.
+	pub anchor: Anchor,
+	/// The encoder this rung keeps open between live sessions, when the transcoder warms them.
+	pub warm: Option<warm::Slot>,
 }
 
 impl Rung {
@@ -199,21 +208,25 @@ impl Rung {
 		Result<moq_video::encode::Sink, Error>,
 		Option<tokio::sync::OwnedSemaphorePermit>,
 	) {
-		let framerate = self
-			.media
-			.info
-			.framerate
-			.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
-		let mut config = self.media.transcode.encoder(self.media.info.size, framerate);
-		config.bitrate = Some(self.media.info.bitrate);
-		config.color = Some(color);
-		// Every source group boundary is a cut; the join is only a backstop
-		// against pathologically long source groups.
-		config.join = std::time::Duration::from_secs(8);
+		let config = encoder_config(&self.media.transcode, &self.media.info, color);
 		let (sink, session) =
 			crate::config::opening(session, async move { moq_video::encode::Sink::open(&config).await }).await;
 		(sink.map_err(Error::from), session)
 	}
+}
+
+/// The encoder configuration serving rung `info`, for frames in `color`.
+pub(crate) fn encoder_config(
+	transcode: &crate::Config,
+	info: &Resolved,
+	color: moq_video::Color,
+) -> moq_video::encode::Config {
+	let mut config = transcode.encoder(info);
+	config.color = Some(color);
+	// Every source group boundary is a cut; the join is only a backstop
+	// against pathologically long source groups.
+	config.join = std::time::Duration::from_secs(8);
+	config
 }
 
 /// `None` is a live group not claimed yet: it is created with its first encoded frame, so
@@ -259,7 +272,8 @@ impl std::ops::DerefMut for Writing {
 }
 
 /// How the live path ended, which decides how the output track ends.
-enum Ended {
+#[derive(Clone, Copy)]
+pub(crate) enum Ended {
 	/// The source track finished: finish this one too, once nothing else can add a group.
 	Finished,
 	/// The ladder retired the rung: drop it, and a reader asking again is refused with NotFound.
@@ -276,24 +290,37 @@ pub(crate) fn serve<M: Media>(
 ) -> impl Future<Output = Result<(), Error>> {
 	// Grab the group-request handle before accepting: a Request is dynamic from
 	// birth, so a fetch racing the acceptance queues instead of failing.
-	let dynamic = (!request.meta()).then(|| request.requests());
+	let metadata = request.meta();
+	let dynamic = request.requests();
+	// The live path claims each group through a handle of its own: a fetch may already hold a
+	// group above the one it reaches.
+	let claims = dynamic.clone();
 	// In the source's timescale, so each output group has its source group's key.
 	let info = hang::container::track_info(M::PRIORITY).with_timescale(rung.scale);
 	let producer = request.accept(info);
 	async move {
-		let Some(dynamic) = dynamic else {
-			return crate::metadata::rung(rung, producer).await;
-		};
-		// The live path claims each group through a handle of its own: a fetch may already hold a
-		// group above the one it reaches.
-		let claims = dynamic.clone();
-		let (finished, mut finishing) = tokio::sync::watch::channel(false);
+		if metadata {
+			// A reader of the group timing alone, which no codec takes part in.
+			drop(claims);
+			let timing = crate::metadata::Timing {
+				broadcast: rung.broadcast,
+				name: rung.source,
+				scale: Some(rung.scale),
+				same: false,
+				ending: rung.ending,
+			};
+			timing.serve(producer, dynamic, rung.retire).await;
+			return Ok(());
+		}
+
+		// How the live path ended, once it has.
+		let (ended, mut finishing) = tokio::sync::watch::channel(None);
 
 		let live = async {
 			// Released as the live path ends, so it holds admission open no longer than that.
 			let claims = claims;
 			let result = live(&rung, &producer, &claims).await;
-			let _ = finished.send(true);
+			let _ = ended.send(Some(*result.as_ref().unwrap_or(&Ended::Unfinished)));
 			result
 		};
 		let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
@@ -332,7 +359,11 @@ pub(crate) async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) 
 /// Wait for a subscription reaching the live edge to appear or disappear.
 /// The edge only advances, so it cannot turn history into live demand. The
 /// live loop rechecks demand on each new group for ranges the edge passes.
-async fn until_live(track: &moq_net::track::Producer, wanted: bool, edge: Option<u64>) -> moq_net::Result<()> {
+pub(crate) async fn until_live(
+	track: &moq_net::track::Producer,
+	wanted: bool,
+	edge: Option<u64>,
+) -> moq_net::Result<()> {
 	// Read through the change cursor alone so no change after a read is missed.
 	// The accepted track's cursor is untouched, so its clone starts at no subscriber.
 	let mut cursor = track.clone();
@@ -562,17 +593,18 @@ async fn live<M: Media>(
 		if let Some(ended) = ended {
 			return Ok(ended);
 		}
-		// listener and encoder drop here, releasing the shared decode session
-		// (when this was the last rung) and the encoder.
+		// Releases the shared decode session, when this was the last rung.
+		drop(listener);
+		M::park(live.session).await;
 	}
 }
 
 /// The fetch path: serve fills of specific (past) groups, each one group at a time.
 ///
 /// Fill tasks run under a local [`JoinSet`](tokio::task::JoinSet) rather than
-/// detached. Retirement, or the live path ending after the source catalog did, takes
-/// whatever the handler already had queued, refuses later fills until the live path, which
-/// claims through a clone, has ended too, then closes admission by dropping the handler,
+/// detached. Retirement, the source track finishing, or the live path ending after the source
+/// catalog did, takes whatever the handler already had queued, refuses later fills until the
+/// live path, which claims through a clone, has ended too, then closes admission by dropping the handler,
 /// and drains those fetches before the track ends. Until then each fill keeps pace with its readers,
 /// even once the catalog has ended, since the live path may still be serving. Other
 /// teardown aborts them, so no source subscription or encoder session survives a failed
@@ -584,7 +616,7 @@ async fn live<M: Media>(
 async fn fetches<M: Media>(
 	rung: &Rung<M>,
 	dynamic: moq_net::track::Requests,
-	finishing: &mut tokio::sync::watch::Receiver<bool>,
+	finishing: &mut tokio::sync::watch::Receiver<Option<Ended>>,
 ) -> Result<(), Error> {
 	let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
 	// Fires as admission closes, so the fills serve what they owe without waiting on readers.
@@ -603,7 +635,7 @@ async fn fetches<M: Media>(
 				retired = true;
 				break;
 			},
-			_ = finishing.wait_for(|finished| *finished) => break,
+			_ = finishing.wait_for(Option::is_some) => break,
 			fill = dynamic.requested_fill() => match fill {
 				Ok(Some(fill)) => fill,
 				// The output track ended; nothing more to serve.
@@ -615,7 +647,10 @@ async fn fetches<M: Media>(
 	}
 
 	// A rung ending with its source catalog has its live path done, so it drains what it owes.
-	if retired || rung.ending.is_fired() {
+	// So does one whose source track finished: a publisher may finish its media before its
+	// catalog, and the track then finishes cleanly, so a fill it accepted must still land.
+	let finished = matches!(*finishing.borrow(), Some(Ended::Finished));
+	if retired || finished || rung.ending.is_fired() {
 		drainer.send_replace(true);
 		// A consumer that asked for a group before retirement is already waiting on
 		// it, whether or not this loop had reached it yet: the fill queues on the
@@ -651,7 +686,7 @@ async fn fetches<M: Media>(
 			loop {
 				tokio::select! {
 					biased;
-					_ = finishing.wait_for(|finished| *finished) => break,
+					_ = finishing.wait_for(Option::is_some) => break,
 					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
 						Ok(Some(fill)) => fill.refuse_groups(
@@ -826,7 +861,8 @@ async fn locate(
 		let options = moq_net::group::Fetch::default().with_priority(fill.priority());
 		return match track.fetch_group(sequence, options).await {
 			Ok(group) => Ok(Some((sequence, group, None))),
-			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => Ok(None),
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip))
+			| Err(moq_net::Error::Skipped) => Ok(None),
 			Err(err) => Err(err),
 		};
 	}
@@ -1019,7 +1055,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 
 impl Media for Video {
 	type Source = VideoConfig;
-	type Session = (Encoder, crate::active::Guard);
+	type Session = (Encoder, crate::active::Guard, Decimate);
 	const PRIORITY: i8 = hang::catalog::PRIORITY.video;
 
 	fn sessions(&self) -> Option<&crate::Sessions> {
@@ -1027,11 +1063,24 @@ impl Media for Video {
 	}
 
 	fn start(&self, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self::Session, Error> {
-		Ok((Encoder::new(permit), self.active.attach(&self.rendition)))
+		Ok((
+			Encoder {
+				warm: self.warm.clone(),
+				..Encoder::new(permit)
+			},
+			self.active.attach(&self.rendition),
+			Decimate::new(self.info.cadence, self.anchor.clone()),
+		))
+	}
+
+	async fn park((encoder, active, _): Self::Session) {
+		// Idle from here on, whatever becomes of its encoder.
+		drop(active);
+		encoder.park().await;
 	}
 
 	async fn item(live: &mut Live<'_, Self>, item: Item<Arc<moq_video::Frame>>) -> Result<(), Error> {
-		let (encoder, active) = &mut live.session;
+		let (encoder, active, decimate) = &mut live.session;
 		match item {
 			Item::Group(start) => {
 				// Don't let a buffered picture from an abandoned group precede the new IDR.
@@ -1041,6 +1090,7 @@ impl Media for Video {
 					output.abort();
 				}
 				encoder.cut().await?;
+				decimate.restart();
 				// A fetch already serving this group wins. A fetch racing the first picture
 				// competes atomically with claim_drain below.
 				if !live.claims.has_group(start) {
@@ -1048,7 +1098,9 @@ impl Media for Video {
 				}
 			}
 			Item::Frame { frame, ready } if live.current.is_some() => {
-				encoder.encode_live(live.rung, frame, ready).await?;
+				if decimate.keep(frame.timestamp)? {
+					encoder.encode_live(live.rung, frame, ready).await?;
+				}
 				claim_drain(&mut live.current, live.producer, live.claims, active, encoder)?;
 			}
 			Item::End(end) if live.current.is_some() => {
@@ -1087,7 +1139,7 @@ impl Media for Video {
 			_ = fill.unwanted(sequence) => return abandon(sequence),
 			session = rung.media.transcode.sessions.serve() => session,
 		};
-		let pipeline = rung.pipeline(session).await?;
+		let mut pipeline = rung.pipeline(session).await?;
 		let container = rung.container()?;
 		let key = source.start;
 		// Accepting is what publishes the group. One last look, so a caller who
@@ -1104,69 +1156,72 @@ impl Media for Video {
 		// live path is idle. Reference counted, so overlapping the live session
 		// bills the rendition once rather than twice.
 		let active = rung.media.active.attach(&rung.media.rendition);
-		transcode_group(pipeline, &container, &mut source, Writing(Some(output), key), &active).await?;
-		Ok(())
-	}
-}
+		let demand = output.demand();
+		let mut output = Writing(Some(output), key);
+		let mut first = true;
+		loop {
+			let wire = match fetch_frame(&mut source, &demand).await? {
+				Fetched::Frame(wire) => wire,
+				Fetched::End => break,
+				Fetched::Stalled => {
+					output.abort();
+					return Ok(());
+				}
+			};
+			for frame in container.decode(wire)? {
+				let timestamp = frame.timestamp;
 
-/// Transcode one fetched source group to completion into one output group,
-/// draining the decoder and encoder at the end. (The live path rides the shared
-/// feed instead; see [`live`].)
-async fn transcode_group(
-	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Wire,
-	source: &mut moq_net::group::Consumer,
-	mut output: Writing,
-	active: &crate::active::Guard,
-) -> Result<(), Error> {
-	match transcode_group_inner(pipeline, container, source, &mut output, active).await {
-		Ok(()) => {
-			match source.end() {
-				Some(end) => output.finish_at(end)?,
-				None => output.finish()?,
+				// A group opens on a keyframe by construction, so the first frame is
+				// an IDR. The low-level `Container::decode` the transcoder uses does not
+				// reconstruct the keyframe bit for legacy sources (that lives in the
+				// higher-level container consumer), so `first` is the reliable signal;
+				// OR in the container's own flag so CMAF mid-group keyframes still
+				// force an output IDR. This flag drives both the decoder (keyframe
+				// gating + parameter-set injection) and the encoder (forced IDR).
+				let keyframe = frame.keyframe || first;
+				first = false;
+
+				pipeline.process(frame.payload, timestamp, keyframe).await?;
+				drain(&mut output, &active, &mut pipeline.encoder)?;
 			}
-			Ok(())
 		}
-		Err(err) => {
-			output.abort();
-			Err(err)
-		}
+
+		// One-shot group: drain both codec stages. Each packet keeps the timestamp of
+		// the frame it was encoded from, so the tail stays in step.
+		pipeline.flush().await?;
+		drain(&mut output, &active, &mut pipeline.encoder)?;
+		Ok(output.close(source.end())?)
 	}
 }
 
-async fn transcode_group_inner(
-	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Wire,
+pub(crate) enum Fetched {
+	Frame(Frame),
+	End,
+	Stalled,
+}
+
+/// After acceptance the fill stops tracking readers. Give each source read a
+/// fresh stall window, restarting it whenever the output loses its last reader.
+pub(crate) async fn fetch_frame(
 	source: &mut moq_net::group::Consumer,
-	output: &mut moq_net::group::Producer,
-	active: &crate::active::Guard,
-) -> Result<(), Error> {
-	let mut first = true;
-
-	while let Some(wire) = source.read_frame().await? {
-		for frame in container.decode(wire)? {
-			let timestamp = frame.timestamp;
-
-			// A group opens on a keyframe by construction, so the first frame is
-			// an IDR. The low-level `Container::decode` the transcoder uses does not
-			// reconstruct the keyframe bit for legacy sources (that lives in the
-			// higher-level container consumer), so `first` is the reliable signal;
-			// OR in the container's own flag so CMAF mid-group keyframes still
-			// force an output IDR. This flag drives both the decoder (keyframe
-			// gating + parameter-set injection) and the encoder (forced IDR).
-			let keyframe = frame.keyframe || first;
-			first = false;
-
-			pipeline.process(frame.payload, timestamp, keyframe).await?;
-			drain(output, active, &mut pipeline.encoder)?;
+	demand: &moq_net::group::Demand,
+) -> moq_net::Result<Fetched> {
+	let stalled = async {
+		let mut demand = demand.clone();
+		loop {
+			while demand.wanted_changed().await? {}
+			tokio::select! {
+				biased;
+				changed = demand.wanted_changed() => { changed?; }
+				() = kio::clock::sleep(GROUP_STALL) => return Ok(Fetched::Stalled),
+			}
 		}
+	};
+	tokio::select! {
+		biased;
+		frame = source.read_frame() => Ok(frame?.map_or(Fetched::End, Fetched::Frame)),
+		result = stalled => result,
 	}
-
-	// One-shot group: drain both codec stages. Each packet keeps the timestamp of
-	// the frame it was encoded from, so the tail stays in step.
-	pipeline.flush().await?;
-	drain(output, active, &mut pipeline.encoder)?;
-	Ok(())
 }
 
 /// Write everything the encoder has ready to the output group.
@@ -1254,21 +1309,23 @@ fn encode(encoded: moq_video::encode::Encoded) -> Result<bytes::Bytes, Error> {
 
 /// Decode -> resize -> encode for one fetched group of one rung.
 ///
-/// Unless CPU output is forced, the decoder is asked to emit frames at the
-/// rung's resolution (`decode::Config::scale_hint`). A decoder with a hardware
-/// scaler (NVDEC) does, and its GPU frames feed the encoder in place: the NVDEC
-/// -> NVENC path never touches the CPU. Frames that come back at any other size
-/// are resized by the encoder, on its own thread.
+/// The decoder keeps native source dimensions so the decoded-source meter is
+/// exact. The encoder resizes each frame on its own thread, keeping GPU-backed
+/// frames on the device for the NVDEC -> NVENC path.
 struct Pipeline {
 	decoder: moq_video::decode::Sink,
 	encoder: Encoder,
 	rung: Rung,
+	/// Counts the one group this pipeline transcodes, as the live path counts each of its groups.
+	decimate: Decimate,
+	decoded: crate::active::Decoded,
 }
 
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.media.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.media.info.size, rung.media.transcode.output);
+		// Keep native source dimensions so the decoded-source meter remains exact.
+		decode.scale_hint = None;
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.media.config, &decode).await?;
@@ -1277,6 +1334,8 @@ impl Pipeline {
 			decoder,
 			encoder: Encoder::new(session),
 			rung: rung.clone(),
+			decimate: Decimate::new(rung.media.info.cadence, rung.media.anchor.clone()),
+			decoded: rung.media.active.decoded(),
 		})
 	}
 
@@ -1305,9 +1364,103 @@ impl Pipeline {
 	/// Fetches produce billable frames, but have no live deadline.
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
-			self.encoder.encode(&self.rung, raw, None).await?;
+			self.decoded.record(raw.size());
+			if self.decimate.keep(raw.timestamp)? {
+				self.encoder.encode(&self.rung, raw, None).await?;
+			}
 		}
 		Ok(())
+	}
+}
+
+/// The source picture a capped rung places every group on its frame grid from, and its frame on
+/// that grid, pinned once by the first picture the rung decodes, live or fetched.
+///
+/// Each rung incarnation has its own, shared by its every live session, fetch, and later request,
+/// so they all keep the same pictures. A new source stream or rate mints a new incarnation. A timestamp truncated to the millisecond sits up to a
+/// millisecond off its frame, which could place a group whose frames fall halfway between grid
+/// lines either way. Measured from one pinned picture instead, every group lands on the frame it
+/// is, so the rate holds across groups.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Anchor(Arc<std::sync::OnceLock<Pin>>);
+
+#[derive(Clone, Copy, Debug)]
+struct Pin {
+	/// The pinned picture's timestamp, in nanoseconds.
+	at: i128,
+	/// Its frame on a grid anchored at zero, to the nearest.
+	frame: i128,
+}
+
+/// Which of a group's decoded pictures a rung encodes, by [`Cadence`]: each group's first,
+/// which opens the output group on an IDR, then every `divisor`-th picture counted from a grid
+/// line of the source frame grid.
+///
+/// The group's first picture is placed on the grid by its distance from the [`Anchor`]'s, so the
+/// rate holds across groups of any length that span the divisor. Off a grid line, it stands in
+/// for the next line's picture. A source whose timestamps jitter, or whose timeline jumps, by
+/// half a frame or more from the pinned picture's can still misplace a group, until its stream
+/// or rate changes.
+#[derive(Clone, Debug)]
+pub(crate) struct Decimate {
+	cadence: crate::catalog::Cadence,
+	anchor: Anchor,
+	placement: Placement,
+}
+
+/// Where a [`Decimate`] is in its group.
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+	/// Before the group's first picture.
+	Start,
+	/// Placed: how many pictures on the next kept one is.
+	Counting { until: u64 },
+}
+
+impl Decimate {
+	pub(crate) fn new(cadence: crate::catalog::Cadence, anchor: Anchor) -> Self {
+		Self {
+			cadence,
+			anchor,
+			placement: Placement::Start,
+		}
+	}
+
+	/// Count the next picture as its group's first.
+	pub(crate) fn restart(&mut self) {
+		self.placement = Placement::Start;
+	}
+
+	/// Whether to encode the group's next picture, presented at `timestamp`.
+	pub(crate) fn keep(&mut self, timestamp: moq_net::Timestamp) -> Result<bool, Error> {
+		let crate::catalog::Cadence::Divided { source, divisor } = self.cadence else {
+			return Ok(true);
+		};
+		let divisor = u64::from(divisor.get());
+		match &mut self.placement {
+			Placement::Counting { until } => {
+				*until -= 1;
+				if *until > 0 {
+					return Ok(false);
+				}
+				*until = divisor;
+				Ok(true)
+			}
+			Placement::Start => {
+				// Frames in nanoseconds are `numerator / (denominator * 1e9)` per nanosecond.
+				let per = i128::from(source.denominator()) * 1_000_000_000;
+				let nearest = |nanos: i128| (2 * nanos * i128::from(source.numerator()) + per).div_euclid(2 * per);
+				let at = i128::try_from(timestamp.as_nanos()?).map_err(|_| moq_net::TimeOverflow)?;
+				let pin = *self.anchor.0.get_or_init(|| Pin { at, frame: nearest(at) });
+				let frame = pin.frame + nearest(at - pin.at);
+				// Off a grid line, the first picture stands in for the next line's.
+				let past = frame.rem_euclid(i128::from(divisor)) as u64;
+				let next = if past == 0 { divisor } else { 2 * divisor - past };
+				self.placement = Placement::Counting { until: next };
+				// The group's first picture is kept wherever it falls.
+				Ok(true)
+			}
+		}
 	}
 }
 
@@ -1345,6 +1498,8 @@ pub(crate) struct Encoder {
 	timing: VecDeque<(moq_net::Timestamp, Option<Instant>)>,
 	/// A cut asked for while no encoder was open, applied when one opens.
 	pending_cut: bool,
+	/// Where a live session takes its encoder from, and leaves it.
+	warm: Option<warm::Slot>,
 	/// This encoder's place in the session budget, taken by its owner before the first open
 	/// and kept across a reopen, which closes first. Declared last, so it is released only
 	/// once the encoder has dropped, and lent to each open, which hands it back.
@@ -1431,9 +1586,20 @@ impl Encoder {
 		let sink = match &mut self.open {
 			Some((sink, _)) => sink,
 			None => {
-				let (sink, session) = rung.encode(color, self.session.take()).await;
-				self.session = session;
-				let mut sink = sink?;
+				let idle = match &self.warm {
+					Some(warm) => warm.claim().await,
+					None => None,
+				};
+				let mut sink = match idle {
+					Some((sink, signalled)) if signalled == color => sink,
+					other => {
+						// Closed before its replacement opens, as on a switch.
+						drop(other);
+						let (sink, session) = rung.encode(color, self.session.take()).await;
+						self.session = session;
+						sink?
+					}
+				};
 				rung.media.rendition.opened(sink.applied());
 				// Cleared only once applied: a cut that fails is still owed to the next encoder.
 				if self.pending_cut {
@@ -1457,6 +1623,22 @@ impl Encoder {
 		match &mut self.open {
 			Some((sink, _)) => Ok(sink.receive()?.map(|frame| self.stamp(frame))),
 			None => Ok(None),
+		}
+	}
+
+	/// Leave the open encoder in the rung's slot, emptied for the next session, or close it.
+	async fn park(mut self) {
+		let (Some(warm), Some((mut sink, color))) = (self.warm.take(), self.open.take()) else {
+			return;
+		};
+		let emptied = async {
+			sink.flush().await?;
+			while sink.receive()?.is_some() {}
+			Ok::<_, moq_video::Error>(())
+		};
+		match emptied.await {
+			Ok(()) => drop(warm.park(sink, color)),
+			Err(err) => tracing::warn!(%err, "could not keep an encoder warm"),
 		}
 	}
 
@@ -1508,11 +1690,6 @@ impl Encoder {
 			.and_then(|(_, ready)| ready);
 		Encoded { frame, ready }
 	}
-}
-
-/// Let a hardware decoder scale only when the caller has not forced the CPU.
-fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_video::Size> {
-	(output != moq_video::Output::Cpu).then_some(size)
 }
 
 #[cfg(test)]

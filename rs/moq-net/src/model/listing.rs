@@ -74,6 +74,9 @@ type Key = (Kind, Arc<str>);
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum TracksEvent {
+	/// The listing became incomplete. An opted-in reader receives this before the next
+	/// [`Self::Synced`] after recovery.
+	Incomplete,
 	/// A track the broadcast lists, with its kind and fixed properties.
 	#[non_exhaustive]
 	Added {
@@ -87,12 +90,8 @@ pub enum TracksEvent {
 	/// relay's copy does on its moq-lite upstream's SYNCED. A copy of a moq-transport upstream
 	/// syncs at once with the tracks this hop already knows, since that upstream never signals a
 	/// complete list. Sent once by [`Tracks::poll_next`], and again after each
-	/// [`Self::Incomplete`] by [`Tracks::poll_next_update`].
+	/// by the internal recovery reader after an incomplete listing.
 	Synced,
-	/// The inventory is no longer complete. Keep the listed tracks and apply
-	/// changes until [`Self::Synced`] confirms the reconciled inventory.
-	/// Only reported by [`Tracks::poll_next_update`].
-	Incomplete,
 	/// A track is no longer listed, unfinished: its producer dropped or aborted before
 	/// declaring its end, or the route or handler that listed it withdrew. A handler may still
 	/// serve its name on request.
@@ -134,7 +133,7 @@ pub(crate) struct Owner(u64);
 
 impl Owner {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new() -> Self {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -592,6 +591,15 @@ pub struct Tracks {
 	key: u64,
 	owner: Option<Owner>,
 	synced_once: bool,
+	resync: bool,
+}
+
+/// Options for creating a track-listing cursor.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct TracksOptions {
+	/// Report loss and recovery of listing completeness.
+	pub resync: bool,
 }
 
 impl Tracks {
@@ -602,20 +610,21 @@ impl Tracks {
 		loop {
 			let synced = self.synced_once;
 			match ready!(self.poll_next_update(waiter))? {
+				Some(TracksEvent::Incomplete) if self.resync => return Poll::Ready(Ok(Some(TracksEvent::Incomplete))),
 				Some(TracksEvent::Incomplete) => continue,
-				Some(TracksEvent::Synced) if synced => continue,
-				event => return Poll::Ready(Ok(event)),
+				Some(TracksEvent::Synced) if synced && !self.resync => continue,
+				Some(event) => return Poll::Ready(Ok(Some(event))),
+				None => return Poll::Ready(Ok(None)),
 			}
 		}
 	}
 
 	/// Like [`Self::poll_next`], including loss and recovery of completeness.
 	///
-	/// Use this for every read when relying on a complete inventory. After
-	/// [`TracksEvent::Incomplete`], wait for another [`TracksEvent::Synced`].
+	/// This is an internal recovery reader. Public readers use [`Self::poll_next`].
 	/// Only hops negotiating track resync can report a loss upstream of them.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
+	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
@@ -647,18 +656,23 @@ impl Consumer {
 	/// request is never listed, and listing never requests one. Fails with
 	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast has ended.
 	pub fn tracks(&self) -> Result<Tracks, Error> {
-		self.list(None)
+		self.tracks_with(TracksOptions::default())
+	}
+
+	/// List the broadcast's tracks with explicit cursor options.
+	pub fn tracks_with(&self, options: TracksOptions) -> Result<Tracks, Error> {
+		self.list(None, options)
 	}
 
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
 	/// `Error::Stream(StreamError::Cancel)`.
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
-		self.list(Some(owner))
+		self.list(Some(owner), TracksOptions::default())
 	}
 
-	fn list(&self, owner: Option<Owner>) -> Result<Tracks, Error> {
+	fn list(&self, owner: Option<Owner>, options: TracksOptions) -> Result<Tracks, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
 			return Err(Error::Stream(crate::StreamError::Unroutable));
@@ -671,6 +685,7 @@ impl Consumer {
 			key,
 			owner,
 			synced_once: false,
+			resync: options.resync,
 		})
 	}
 }

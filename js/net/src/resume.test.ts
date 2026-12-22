@@ -1,11 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { Duration, yieldNow } from "@moq/clock";
 import { race, Signal } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import { Dropped, NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import type { FillGroups } from "./fill.ts";
 import { type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
@@ -15,10 +15,13 @@ import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
 import { type DropRun, type Hole, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
+import { Version } from "./lite/version.ts";
 import { textFrame } from "./mock.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
+import { receiveFrame, sendPayload } from "./payload.ts";
 import { Front, routeFailed } from "./resume.ts";
+import { Reader } from "./stream.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
@@ -55,17 +58,11 @@ function defer(cleanup: () => void): void {
 	cleanups.push(cleanup);
 }
 
-/** Install `clock` until the test ends, or until the returned handle closes. */
-function install(clock: Manual): Installed {
-	const installed = clock.install();
-	defer(() => installed.close());
-	return installed;
-}
+const useClock = useManualClock();
 
-/** A manual clock, installed until `installed` closes. */
+/** A manual clock installed for the current test. */
 function manual() {
-	const clock = new Manual();
-	return { clock, installed: install(clock) };
+	return { clock: useClock(), installed: { close() {} } };
 }
 
 async function settle() {
@@ -1018,17 +1015,27 @@ test("a front's held group sees its serving copy's fatal abort", async () => {
 
 /**
  * A front's ordered reader reports a run its copy gave up before the group above it, even when both
- * land before the next read, exactly as a reader of the copy itself does. Mirrors the Rust
- * `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it`.
+ * land before the next read, exactly as a reader of the copy itself does. A received stale verdict
+ * that does not settle the reader is unknown to it, and with no fill to ask, the reader gives the run
+ * up itself. Mirrors the Rust
+ * `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it` on an anchored copy.
  */
 test("a front's ordered read reports a drop landing with the group above it", async () => {
 	const HOUR = 3_600_000;
-	const holes: Hole[] = [{ reason: "drop" }, staleHole(HOUR), { reason: "old" }];
+	const holes: Hole[] = [{ reason: "drop" }, staleHole(HOUR), staleHole(HOUR + HOUR), { reason: "old" }];
+	const codes = new Map([
+		[StreamCode.NotFound, "NotFound"],
+		[StreamCode.Old, "Old"],
+	]);
 	// Every item an ordered reader hands out right now.
 	const items = (ordered: track.Ordered) => {
 		const read: string[] = [];
 		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
-			read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+			read.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} ${codes.get(toStreamCode(item.error))}`
+					: `group ${item.group?.start}`,
+			);
 		return read;
 	};
 	// The copy's own lowest group, if any, and where the read starts.
@@ -1038,44 +1045,129 @@ test("a front's ordered read reports a drop landing with the group above it", as
 		[0n, 1n],
 	] as const) {
 		for (const hole of holes) {
-			const name = `${JSON.stringify(hole)}, ${below} from ${from}`;
-			const { clock, installed } = manual();
-			const front = new Front();
-			const source = new BroadcastProducer();
-			const handle = source.consume();
-			const ta = copy(source);
-			hooks.receiveTrack(ta.producer);
-			if (below !== undefined) ta.write(below);
-			front.serve(handle);
-			const budget = withMax({ ranges: [{ start: from }], delay: { max: Duration.millis(HOUR) } });
-			const routed = front.consumer.track("seq").subscribe(budget).ordered();
-			const direct = ta.producer.subscribe(budget).ordered();
-			try {
-				await clock.advance(Duration.ZERO);
-				const first = items(routed);
-				expect(first, name).toEqual(items(direct));
-				hooks.dropTrackGroups(ta.producer, from, 4n, hole);
-				ta.write(4n);
-				await clock.advance(Duration.ZERO);
-				const got = items(routed);
-				expect(got, name).toEqual(items(direct));
-				// Where the drop settles the read and its time start places, the gap goes out before
-				// group 4, as in Rust. The plain reader differs from Rust's for the rest, as the front
-				// follows it: see https://github.com/moq-dev/moq/issues/10497.
-				if (hole.maxAge === undefined && (from === 0n || below !== undefined))
-					expect([...first, ...got], name).toEqual([
-						...(below === undefined ? [] : [`group ${below}`]),
-						`gap ${from}..4`,
+			for (const answered of below === undefined ? [true] : [false, true]) {
+				const name = `${JSON.stringify(hole)}, ${below} from ${from}, answered ${answered}`;
+				const { clock, installed } = manual();
+				const front = new Front();
+				const source = new BroadcastProducer();
+				const handle = source.consume();
+				const ta = copy(source);
+				hooks.receiveTrack(ta.producer);
+				if (below !== undefined) ta.write(below);
+				front.serve(handle);
+				const budget = withMax({ ranges: [{ start: from }], delay: { max: Duration.millis(HOUR) } });
+				const routed = front.consumer.track("seq").subscribe(budget).ordered();
+				const direct = ta.producer.subscribe(budget).ordered();
+				try {
+					await clock.advance(Duration.ZERO);
+					// The upstream places time `from` at the group below it, else at `from` itself.
+					if (answered) hooks.timeStarts(ta.producer, [[from, below ?? from]]);
+					await clock.advance(Duration.ZERO);
+					const first = answered && below !== undefined ? [`group ${below}`] : [];
+					expect(items(routed), name).toEqual(first);
+					expect(items(direct), name).toEqual(first);
+					hooks.dropTrackGroups(ta.producer, from, 4n, hole);
+					ta.write(4n);
+					await clock.advance(Duration.ZERO);
+					if (!answered && below !== undefined) {
+						expect(items(routed), name).toEqual([]);
+						expect(items(direct), name).toEqual([]);
+						hooks.timeStarts(ta.producer, [[from, below]]);
+						await clock.advance(Duration.ZERO);
+					}
+					// A superseded group is told as such; the rest, the stale run this reader gave up itself
+					// with no fill to ask included, are not found.
+					const code = hole.reason === "old" && hole.maxAge === undefined ? "Old" : "NotFound";
+					const expected = [
+						...(!answered && below !== undefined ? [`group ${below}`] : []),
+						`gap ${from}..4 ${code}`,
 						"group 4",
-					]);
-			} finally {
-				routed.close();
-				direct.close();
-				front.consumer.close();
-				handle.close();
-				source.close();
-				installed.close();
+					];
+					expect(items(routed), name).toEqual(expected);
+					expect(items(direct), name).toEqual(expected);
+				} finally {
+					routed.close();
+					direct.close();
+					front.consumer.close();
+					handle.close();
+					source.close();
+					installed.close();
+				}
 			}
+		}
+	}
+});
+
+/**
+ * A received copy holding nothing below a time start places it only where its upstream answers: a
+ * later drop and group leave the read waiting, since the upstream may place the start below them.
+ * Mirrors the Rust `a_sparse_anchored_copy_waits_for_its_upstream_to_place_a_time_start`.
+ */
+test("a sparse received copy waits for its upstream to place a time start", async () => {
+	const { clock } = manual();
+	const source = new BroadcastProducer();
+	const ta = copy(source);
+	hooks.receiveTrack(ta.producer);
+	const ordered = ta.producer
+		.subscribe(withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(3_600_000) } }))
+		.ordered();
+	defer(() => {
+		ordered.close();
+		source.close();
+	});
+	hooks.dropTrackGroups(ta.producer, 1n, 4n, { reason: "drop" });
+	ta.write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	hooks.timeStarts(ta.producer, [[1n, 1n]]);
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 4n });
+	expect(ordered.tryNextItem()?.group?.start).toBe(4n);
+});
+
+/**
+ * A received copy's reader that gives up the keys above a held group, with no fill to ask, still
+ * waits for its upstream to place a time start that group may contain: its own verdict proves no
+ * group boundary. Once the upstream places the start at the held group, the group goes out first.
+ */
+test("a reader's own give-up leaves a time start waiting on a held group", async () => {
+	for (const routedRead of [false, true]) {
+		const { clock, installed } = manual();
+		const front = new Front();
+		const source = new BroadcastProducer();
+		const handle = source.consume();
+		const ta = copy(source);
+		hooks.receiveTrack(ta.producer);
+		ta.write(0n);
+		front.serve(handle);
+		const budget = withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(3_600_000) } });
+		const ordered = routedRead
+			? front.consumer.track("seq").subscribe(budget).ordered()
+			: ta.producer.subscribe(budget).ordered();
+		const items = () => {
+			const read: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+				read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+			return read;
+		};
+		try {
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			hooks.dropTrackGroups(ta.producer, 1n, 4n, staleHole(3_600_000));
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			ta.write(4n);
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual([]);
+			hooks.timeStarts(ta.producer, [[1n, 0n]]);
+			await clock.advance(Duration.ZERO);
+			expect(items(), `routed ${routedRead}`).toEqual(["group 0", "gap 1..4", "group 4"]);
+		} finally {
+			ordered.close();
+			front.consumer.close();
+			handle.close();
+			source.close();
+			installed.close();
 		}
 	}
 });
@@ -2596,9 +2688,7 @@ test("a skip between overlapping placements ends the read", async () => {
 	expect(await sub.recvGroup()).toBeUndefined();
 });
 
-// A group the serving copy failed while buffered still comes out of a read with dispositions, to
-// continue through its recovery on the next route: a route failing is no verdict.
-test("a read with dispositions hands out a group its serving copy failed", async () => {
+test("a read with dispositions waits for another route after a buffered failure", async () => {
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2615,15 +2705,16 @@ test("a read with dispositions hands out a group its serving copy failed", async
 		b.close();
 	});
 	hooks.abortGroup(ta.write(0n, 1, false), new StreamError(StreamCode.SessionClosed));
+	expect(hooks.tryRecvGroup(sub, true).kind).toBe("idle");
+	tb.write(0n, 3);
+	front.serve(b.consume());
+	await settle();
 	const recv = hooks.tryRecvGroup(sub, true);
 	if (recv.kind !== "group") throw new Error(`expected group 0, got ${recv.kind}`);
 	const group = recv.group;
 	expect(group.start).toBe(0n);
 	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	const next = group.readFrame();
-	tb.write(0n, 3);
-	front.serve(b.consume());
-	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
 	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
 	expect(await group.readFrame()).toBeUndefined();
 });
@@ -2743,6 +2834,144 @@ test("a resumed fork shares an on-demand track request", async () => {
 		a.close();
 	}
 	expect(await extra).toBeUndefined();
+});
+
+test("a finished routed track reads on when a drained time range widens", async () => {
+	manual();
+	const origin = new Producer();
+	defer(() => origin.close());
+	const route = origin.route(path, { identity: { id: IDENTITY, epoch: 0n } });
+	const source = defined(
+		route.broadcast.createTrack("catalog", { timescale: Timescale.MILLI, maxAge: DEFAULT_EXPIRY }),
+	);
+	for (const at of [0, 4000]) {
+		source.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(at) }).finish();
+	}
+	source.finish();
+
+	const follow = origin.follow(path);
+	defer(() => follow.close());
+	const window = (end: bigint) => ({ ranges: [{ start: 2000n, end, order: "ascending" as const, priority: 0 }] });
+	const sub = defined(follow.active.peek()).track("catalog").subscribe(window(3000n));
+	defer(() => sub.close());
+	const ordered = sub.ordered();
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update(window(4060n));
+	expect((await ordered.nextGroup())?.start).toBe(4000n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+});
+
+test("narrowing a route cap does not reopen a drained copy", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.receiveTrack(ta.producer);
+	hooks.receiveTrack(tb.producer);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 1n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	// Give the old copy a wider cap before the replacement proves its first group.
+	ta.write(4n);
+	ta.producer.finish();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	tb.write(0n);
+	tb.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	expect(sub.closed.peek()).toBeUndefined();
+	front.conclude();
+	expect(await sub.finished()).toMatchObject({ group: 5n, frame: 0 });
+});
+
+// A bounded window that drained short of a finished track's end has not ended the read: it stays
+// open through a failover, and a widened window reads the rest from the new route.
+test("a window drained short of a finished track's end survives a failover", async () => {
+	manual();
+	const fx = await setup();
+	defer(fx.close);
+	const finished = (source: BroadcastProducer) => {
+		const track = defined(source.createTrack("catalog", { timescale: Timescale.MILLI, maxAge: DEFAULT_EXPIRY }));
+		for (const at of [0, 4000]) {
+			track.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(at) }).finish();
+		}
+		track.finish();
+	};
+	finished(fx.a);
+	finished(fx.b);
+	const window = (end: bigint) => ({ ranges: [{ start: 2000n, end, order: "ascending" as const, priority: 0 }] });
+	const sub = fx.active.track("catalog").subscribe(window(3000n));
+	defer(() => sub.close());
+	const ordered = sub.ordered();
+	expect((await ordered.nextGroup())?.start).toBe(0n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	await fx.swap();
+	fx.disposeA();
+	await settle();
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update(window(4060n));
+	expect((await ordered.nextGroup())?.start).toBe(4000n);
+	expect(await ordered.nextGroup()).toBeUndefined();
+});
+
+// A window through a finished track's end but above its first group still owes what a lowered
+// start asks for, so draining it leaves the read open.
+test("a window drained from above a finished track's start reads a lowered start", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 1n, end: 2n, order: "ascending" }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	for (const key of [0n, 1n, 2n]) ta.write(key);
+	ta.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([1n, 2n]);
+	await clock.advance(Duration.ZERO);
+	expect(sub.closed.peek()).toBeUndefined();
+	sub.update({ ranges: [{ start: 0n, end: 2n, order: "ascending" }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	expect(await sub.finished()).toMatchObject({ group: 3n, frame: 0 });
+});
+
+// The control for the two above: a window over the whole finished track ends the read once drained.
+test("a window over a whole finished track ends once drained", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 2n, order: "ascending" }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	for (const key of [0n, 1n, 2n]) ta.write(key);
+	ta.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n, 1n, 2n]);
+	expect(await sub.finished()).toMatchObject({ group: 3n, frame: 0 });
 });
 
 test("a lagging same-identity replica resumes from one publisher's bytes exactly once", async () => {
@@ -3010,13 +3239,14 @@ for (const whole of [true, false]) {
 }
 
 /** A route serving `source` whose track info answers only once `gate` resolves, through every handle the front clones. */
-function gated(source: BroadcastProducer, gate: Promise<void>): BroadcastConsumer {
+function gated(source: BroadcastProducer, gate: Promise<void> | track.Info): BroadcastConsumer {
 	class Gated extends BroadcastConsumer {
 		constructor(shared?: never) {
 			super(shared);
 			const original = wireOf(this).resolveTrackInfo;
 			overrideBroadcastWire(this, {
 				resolveTrackInfo: async (name, signal) => {
+					if (!(gate instanceof Promise)) return gate;
 					await gate;
 					return original(name, signal);
 				},
@@ -3999,14 +4229,46 @@ test("a lost minted claim settles closed while unread groups still drain", async
 	b.close();
 });
 
+test("a resumed non-carried copy dropped after delivery settles completion without a cursor read", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ order: "ascending" }] });
+	first.write(0n);
+	expect((await sub.recvGroup())?.start).toBe(0n);
+
+	const second = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	expect(await sub.largest()).toEqual({ group: 1n, frame: 0 });
+	const finished = sub.finished();
+	const largest = sub.largest();
+	second.producer.close();
+
+	await expect(finished).rejects.toBeInstanceOf(Dropped);
+	expect(await largest).toBeUndefined();
+	expect(sub.closed.peek()).toBeInstanceOf(Dropped);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
 // A copy failing for good after it delivered ends the track for every reader of it, not only the
 // track cursor: a group still read and a completion wait settle with the failure too. That is any
-// loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
-// identity's loss resubscribes instead.
-for (const [kind, local, carried, code] of [
-	["minted claim", false, false, StreamCode.Cancel],
-	["local broadcast", true, true, StreamCode.Unroutable],
-	["carried claim", false, true, StreamCode.Cancel],
+// loss under a minted claim's identity, and an unroutable or local Dropped one from the local
+// broadcast. A carried identity's loss resubscribes instead.
+for (const [kind, local, carried, makeFailure] of [
+	["minted claim", false, false, () => new StreamError(StreamCode.Cancel)],
+	["minted claim (Dropped)", false, false, () => new Dropped()],
+	["local broadcast", true, true, () => new StreamError(StreamCode.Unroutable)],
+	["local broadcast (Dropped)", true, true, () => new Dropped()],
+	["carried claim", false, true, () => new StreamError(StreamCode.Cancel)],
+	["carried claim (Dropped)", false, true, () => new Dropped()],
 ] as const) {
 	for (const groupFirst of [true, false]) {
 		test(`a ${kind}'s copy failing after delivery (${groupFirst ? "group" : "track"} first) ${carried && !local ? "resubscribes" : "ends every read"}`, async () => {
@@ -4024,7 +4286,7 @@ for (const [kind, local, carried, code] of [
 			const finished = sub.finished();
 			// Handled before they settle; each is asserted below.
 			for (const read of [next, finished]) read.catch(() => {});
-			const failure = new StreamError(code);
+			const failure = makeFailure();
 			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
 			for (const step of groupFirst ? fail : fail.reverse()) {
 				step();
@@ -4195,6 +4457,32 @@ test("a properties request lost after the table moved asks the route again at on
 
 	front.consumer.close();
 	a.close();
+});
+
+test("a route-failed served lookup does not block a healthy replacement", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const aConsumer = a.consume();
+	const original = wireOf(aConsumer).resolveTrackInfo;
+	overrideBroadcastWire(aConsumer, {
+		resolveTrackInfo: async (name, signal) => {
+			await original(name, signal);
+			throw new StreamError(StreamCode.Unroutable);
+		},
+	});
+	defined(b.createTrack("seq", INFO));
+	const track = front.consumer.track("seq");
+	front.serve(aConsumer);
+	const sub = track.subscribe();
+	copy(a).write(0n);
+	await settle();
+	front.serve(b.consume());
+	expect(await track.info()).toMatchObject(INFO);
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
 });
 
 // Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
@@ -5082,7 +5370,6 @@ for (const [switched, widened] of [
 	[false, false],
 ] as const) {
 	test(`a front's ordered read returns a gap held behind an owed group (switched=${switched} widened=${widened})`, async () => {
-		install(new Manual());
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -5151,7 +5438,6 @@ for (const [switched, widened] of [
 // Mirrors the Rust `a_fronts_held_group_waits_for_a_time_start_that_may_place_at_it`.
 for (const placed of [2n, 4n]) {
 	test(`a front's held group waits for a time start that may place at it (placed at ${placed})`, async () => {
-		install(new Manual());
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const ta = defined(a.createTrack("seq", { ...INFO, timescale: Timescale.MILLI }));
@@ -6021,6 +6307,153 @@ test("an ordered read asks for a group a draining copy loses before passing it",
 	expect(keys).toEqual([2n, 3n]);
 });
 
+for (const bounded of [false, true]) {
+	test(`a fill outlives an open route that drops a group (bounded=${bounded})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const ta = copy(a);
+		const tb = copy(b);
+		const requests = tb.producer.requests();
+		const fills: FillGroups[] = [];
+		void (async () => {
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+				fills.push(fill);
+		})();
+		defer(() => requests.close());
+		hooks.receiveTrack(ta.producer);
+		front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: bounded ? 5n : undefined }] });
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			a.close();
+			b.close();
+		});
+		for (const key of [0n, 1n, 4n]) ta.write(key);
+		const lease = defined(sub.tryRecvGroup());
+		expect(lease.start).toBe(4n);
+		defer(() => lease.close());
+		expect(drain(sub)).toEqual([1n, 0n]);
+		front.serve(b.consume());
+		await clock.advance(Duration.ZERO);
+		tb.write(4n);
+		tb.write(5n);
+		await settle();
+		expect(drain(sub)).toEqual([5n]);
+		hooks.dropTrackGroups(ta.producer, 2n, 3n, { reason: "drop" });
+		expect(drain(sub)).toEqual([]);
+		hooks.skipTrackGroups(ta.producer, 3n, 4n);
+		expect(drain(sub)).toEqual([]);
+		const next = sub.recvGroup();
+		expect(await isPending(next)).toBe(true);
+		await clock.advance(Duration.ZERO);
+		expect(await isPending(next)).toBe(true);
+		const fill = defined(fills.find((f) => f.start <= 2n && f.end > 2n));
+		const answer = defined(fill.accept(2n));
+		answer.writeFrame({ payload: enc.encode("2.0"), timestamp: Timestamp.unscaled(2n) });
+		answer.finish();
+		const group = defined(await next);
+		expect(group.start).toBe(2n);
+		group.close();
+	});
+}
+
+// A route can answer the metadata query before it accepts the subscription.
+// Only the latter says whether the backfill still owes the missing group.
+for (const nested of [false, true]) {
+	for (const lands of [false, true]) {
+		test(`an ordered read waits for the subscription answer (nested ${nested}, lands ${lands})`, async () => {
+			const { clock } = manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const ta = copy(a);
+			const requested = wireOf(b).requested();
+			front.serve(a.consume());
+			const ordered = front.consumer
+				.track("seq")
+				.subscribe({ ranges: [{}] })
+				.ordered();
+			defer(() => {
+				ordered.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			ta.write(0n);
+			await settle();
+			expect(ordered.tryNextGroup()?.start).toBe(0n);
+			ta.write(1n);
+			ta.write(2n);
+			clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+			ta.write(3n);
+			const source = gated(b, INFO);
+			if (nested) {
+				inner.serve(source);
+				front.serve(inner.consumer);
+			} else front.serve(source);
+			await settle();
+			const request = defined(await requested);
+			const next = ordered.nextGroup();
+			expect(await isPending(next)).toBe(true);
+			const tb = copyOf(request.accept(INFO));
+			if (lands) tb.write(1n);
+			expect((await next)?.start).toBe(lands ? 1n : 3n);
+		});
+	}
+
+	for (const fail of [false, true])
+		test(`an ordered take rechecks the gap after a headless group (nested ${nested}, fail ${fail})`, async () => {
+			manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const ta = copy(a);
+			const tb = copy(b);
+			hooks.receiveTrack(tb.producer);
+			hooks.proveTrack(tb.producer);
+			hooks.startTrack(tb.producer, { start: 1n, requested: 1n });
+			if (nested) {
+				inner.serve(a.consume());
+				front.serve(inner.consumer);
+			} else front.serve(a.consume());
+			const ordered = front.consumer
+				.track("seq")
+				.subscribe({ ranges: [{}] })
+				.ordered();
+			defer(() => {
+				ordered.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			ta.write(0n);
+			await settle();
+			expect(ordered.tryNextGroup()?.start).toBe(0n);
+			const tail = hooks.receiveGroup(ta.producer, { start: 1n, offset: 1 });
+			tail.writeFrame({ payload: enc.encode("1.1"), timestamp: Timestamp.unscaled(1n) });
+			tail.finish();
+			ta.write(3n, 1, !fail);
+			front.serve(b.consume());
+			await settle();
+			if (fail) {
+				tb.write(3n);
+				hooks.abortTrack(ta.producer, new SessionError(SessionCode.Cancel));
+			}
+			expect(ordered.tryNextGroup()).toBeUndefined();
+			tb.write(1n);
+			tb.write(2n);
+			await settle();
+			for (const key of [1n, 2n, 3n]) expect(ordered.tryNextGroup()?.start).toBe(key);
+		});
+}
+
 // A group a replaced copy lost, before the switch or after it left that copy the group to drain, is
 // waited for on the serving route before an ordered read hands out the group above, as a plain
 // ordered cursor on that route waits for it: the backfill asks the route's feed from below where it
@@ -6502,7 +6935,7 @@ test("a fetched group that fails on the route still serving waits for the next r
 	b.close();
 });
 
-test("a group handed out already failed with its route still continues on the next one", async () => {
+test("a group failed before handout starts on the next route", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -6515,14 +6948,13 @@ test("a group handed out already failed with its route still continues on the ne
 	// The old route fails group 0 before the reader takes it.
 	const failed = ta.write(0n, 1, false);
 	hooks.abortGroup(failed, new StreamError(StreamCode.SessionClosed));
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	const read = group.readFrame();
-
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	const pendingGroup = sub.recvGroup();
 	tb.write(0n, 2);
 	front.serve(b.consume());
-	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	const group = defined(await pendingGroup);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
 
 	pending.close();
 	sub.close();
@@ -6734,6 +7166,471 @@ test("a replaced copy's unread late groups outlive the serving copy's stale verd
 });
 
 for (const nested of [false, true]) {
+	test(`a widening reopens a skip after the route leaves (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const ta = copy(a);
+		const tb = copy(b);
+		if (nested) {
+			inner.serve(a.consume());
+			front.serve(inner.consumer);
+		} else front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			inner.consumer.close();
+			a.close();
+			b.close();
+		});
+		ta.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		ta.write(1n);
+		ta.write(2n);
+		await clock.advance(Duration.millis(1500));
+		ta.write(3n);
+		expect(drain(sub)).toEqual([3n, 2n]);
+		front.serve(b.consume());
+		await settle();
+		tb.write(4n);
+		expect(drain(sub)).toEqual([4n]);
+		a.close();
+		await clock.advance(Duration.millis(1500));
+		tb.write(5n);
+		expect(drain(sub)).toEqual([5n]);
+		sub.update(withMax({ delay: { max: null } }));
+		expect(drain(sub)).toEqual([]);
+		tb.write(1n);
+		await settle();
+		expect(drain(sub)).toEqual([1n]);
+	});
+}
+
+for (const nested of [false, true]) {
+	for (const returned of [false, true]) {
+		test(`a widened front ordered reader asks stale give-ups again (nested=${nested}, returned=${returned})`, async () => {
+			const { clock } = manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const ta = copy(a);
+			hooks.receiveTrack(ta.producer);
+			const requestsA = ta.producer.requests();
+			if (nested) {
+				inner.serve(a.consume());
+				front.serve(inner.consumer);
+			} else front.serve(a.consume());
+			const ordered = front.consumer
+				.track("seq")
+				.subscribe(withMax({ delay: { max: SECOND } }))
+				.ordered();
+			const readItems = () => {
+				const out: string[] = [];
+				for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+					out.push(
+						item.kind === "gap"
+							? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+							: `group ${item.group.start}`,
+					);
+				}
+				return out;
+			};
+			defer(() => {
+				requestsA.close();
+				ordered.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+			});
+
+			ta.write(0n);
+			await clock.advance(Duration.ZERO);
+			expect(readItems()).toEqual(["group 0"]);
+			if (returned) hooks.skipTrackGroups(ta.producer, 1n, 2n);
+			else hooks.loseTrackGroups(ta.producer, 1n, 2n);
+			hooks.dropTrackGroups(ta.producer, 2n, 3n, staleHole(1_000));
+			ta.write(3n);
+			await clock.advance(Duration.ZERO);
+
+			if (returned) {
+				expect(readItems()).toEqual([`gap 2..3 (${StreamCode.Old})`, "group 3"]);
+			} else {
+				expect(readItems()).toEqual([]);
+				const fill = defined(await requestsA.requestedFill());
+				expect([fill.start, fill.end]).toEqual([1n, 2n]);
+				expect(await isPending(requestsA.requestedFill())).toBe(true);
+			}
+
+			ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+			if (returned) {
+				const b = new BroadcastProducer();
+				const tb = copy(b);
+				hooks.receiveTrack(tb.producer);
+				const requestsB = tb.producer.requests();
+				defer(() => {
+					requestsB.close();
+					b.close();
+				});
+				if (nested) inner.serve(b.consume());
+				else front.serve(b.consume());
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual([]);
+				expect(await isPending(requestsA.requestedFill())).toBe(true);
+				expect(await isPending(requestsB.requestedFill())).toBe(true);
+				tb.write(2n);
+				tb.write(4n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual(["group 4"]);
+			} else {
+				hooks.skipTrackGroups(ta.producer, 1n, 2n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual([]);
+				const fill = defined(await requestsA.requestedFill());
+				expect([fill.start, fill.end]).toEqual([2n, 3n]);
+				ta.write(2n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual(["group 2", "group 3"]);
+			}
+		});
+	}
+}
+
+for (const nested of [false, true]) {
+	test(`a widened front ordered reader asks its copy's aged fill again (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const a = new BroadcastProducer();
+		const ta = copy(a);
+		hooks.receiveTrack(ta.producer);
+		const requestsA = ta.producer.requests();
+		if (nested) {
+			inner.serve(a.consume());
+			front.serve(inner.consumer);
+		} else front.serve(a.consume());
+		const terms = (max: Duration): track.Subscription => ({
+			ranges: [{ end: 1n }, { start: { live: { min: null, max } } }],
+		});
+		const ordered = front.consumer.track("seq").subscribe(terms(SECOND)).ordered();
+		const readItems = () => {
+			const out: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+				out.push(
+					item.kind === "gap"
+						? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+						: `group ${item.group.start}`,
+				);
+			}
+			return out;
+		};
+		defer(() => {
+			requestsA.close();
+			ordered.close();
+			front.consumer.close();
+			inner.consumer.close();
+			a.close();
+		});
+
+		const fills: track.FillGroups[] = [];
+		void (async () => {
+			for (let fill = await requestsA.requestedFill(); fill; fill = await requestsA.requestedFill()) {
+				fills.push(fill);
+			}
+		})();
+
+		ta.write(0n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 0"]);
+		hooks.loseTrackGroups(ta.producer, 1n, 3n);
+		ta.write(3n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([]);
+		await settle();
+		expect(fills.length).toBeGreaterThan(0);
+		fills.length = 0;
+
+		// Age out 2..3 past the live join's narrow budget while 1..2 stays owed by history 0..2.
+		await clock.advance(Duration.millis(1500));
+		expect(readItems()).toEqual([]);
+
+		ordered.update(terms(Duration.secs(3600)));
+		hooks.skipTrackGroups(ta.producer, 1n, 2n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([]);
+		await settle();
+		expect(fills.some((fill) => fill.start <= 2n && (fill.end === undefined || fill.end >= 3n))).toBe(true);
+		ta.write(2n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 2", "group 3"]);
+	});
+}
+
+test("a front's ordered read reports an OLD verdict its copy's maxAge bound decided", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const producer = defined(a.createTrack("seq", { timescale: Timescale.MILLI, maxAge: Duration.secs(2) }));
+	hooks.receiveTrack(producer);
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(5) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		a.close();
+	});
+
+	const g0 = hooks.createEmpty(producer, 0n);
+	g0.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
+	g0.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	hooks.dropTrackGroups(producer, 1n, 3000n, staleHole(2_000));
+	const g3000 = hooks.createEmpty(producer, 3000n);
+	g3000.writeFrame(textFrame("3000", Timestamp.fromMillis(3000)));
+	g3000.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([`gap 1..3000 (${StreamCode.Old})`, "group 3000"]);
+});
+
+for (const nested of [false, true]) {
+	test(`a returned gap advances the ordered floor across a switch before any higher group arrives (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const ta = copy(a);
+		hooks.receiveTrack(ta.producer);
+		const tb = copy(b);
+		hooks.receiveTrack(tb.producer);
+		const requestsB = tb.producer.requests();
+		const fillsB: FillGroups[] = [];
+		const drainB = (async () => {
+			for (;;) {
+				const fill = await requestsB.requestedFill();
+				if (!fill) break;
+				fillsB.push(fill);
+			}
+		})();
+		if (nested) {
+			inner.serve(a.consume());
+			front.serve(inner.consumer);
+		} else {
+			front.serve(a.consume());
+		}
+		const ordered = front.consumer
+			.track("seq")
+			.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
+			.ordered();
+		const readItems = () => {
+			const out: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+				out.push(
+					item.kind === "gap"
+						? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+						: `group ${item.group.start}`,
+				);
+			}
+			return out;
+		};
+		defer(() => {
+			requestsB.close();
+			ordered.close();
+			front.consumer.close();
+			inner.consumer.close();
+			a.close();
+			b.close();
+			void drainB;
+		});
+
+		ta.write(0n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 0"]);
+
+		// Return OLD gap 1..2 BEFORE any higher group arrives (so #newest remains 0n).
+		hooks.dropTrackGroups(ta.producer, 1n, 2n, staleHole(1_000));
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([`gap 1..2 (${StreamCode.Old})`]);
+
+		// Widen and switch to a received copy that lost 1 and holds 2: 1 must NOT be asked again
+		// and group 2 must be delivered immediately without blocking on a fill for 1.
+		ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+		hooks.loseTrackGroups(tb.producer, 1n, 2n);
+		tb.write(2n);
+		if (nested) inner.serve(b.consume());
+		else front.serve(b.consume());
+		await settle();
+		expect(readItems()).toEqual(["group 2"]);
+		expect(fillsB.length).toBe(0);
+	});
+}
+
+test("a widened front rejudge preserves an unreturned final gap", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.receiveTrack(ta.producer);
+	const tb = copy(b);
+	hooks.receiveTrack(tb.producer);
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	// Final drop 2..3 waits in ordered gaps behind owed 1..2.
+	hooks.dropTrackGroups(ta.producer, 2n, 3n, { reason: "drop" });
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Switch to B giving up 2..4 as stale(1s) while A still feeds 1..2.
+	front.serve(b.consume());
+	hooks.dropTrackGroups(tb.producer, 2n, 4n, staleHole(1_000));
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Widen: 3..4 reopens, while final 2..3 must still be returned.
+	ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+	await clock.advance(Duration.ZERO);
+	hooks.skipTrackGroups(ta.producer, 1n, 2n);
+	hooks.skipTrackGroups(tb.producer, 1n, 2n);
+	tb.write(3n);
+	tb.write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.NotFound})`, "group 3", "group 4"]);
+});
+
+test("a route switch keeps the track maxAge clamp while the new copy is pending", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const pa = defined(a.createTrack("seq", { timescale: Timescale.MILLI, maxAge: Duration.secs(2) }));
+	hooks.receiveTrack(pa);
+	const requestsA = pa.requests();
+	const fillsA: FillGroups[] = [];
+	const drainA = (async () => {
+		for (;;) {
+			const fill = await requestsA.requestedFill();
+			if (!fill) break;
+			fillsA.push(fill);
+		}
+	})();
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(5) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		requestsA.close();
+		ordered.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+		void drainA;
+	});
+
+	const g0 = hooks.createEmpty(pa, 0n);
+	g0.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
+	g0.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	hooks.dropTrackGroups(pa, 2n, 3n, staleHole(2_000));
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Switch to B while its track request is still pending (no info yet), poll, then accept B.
+	const requestedB = wireOf(b).requested();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	const pb1 = defined(await requestedB).accept({ timescale: Timescale.MILLI, maxAge: Duration.secs(2) });
+	const followUp = wireOf(b).requested();
+	await settle();
+	const r2 = await Promise.race([followUp, Promise.resolve(undefined)]);
+	const pb = r2 ? r2.accept({ timescale: Timescale.MILLI, maxAge: Duration.secs(2) }) : pb1;
+	hooks.receiveTrack(pb);
+	const requestsB = pb.requests();
+	const fillsB: FillGroups[] = [];
+	const drainB = (async () => {
+		for (;;) {
+			const fill = await requestsB.requestedFill();
+			if (!fill) break;
+			fillsB.push(fill);
+		}
+	})();
+	defer(() => {
+		requestsB.close();
+		void drainB;
+	});
+
+	hooks.skipTrackGroups(pa, 1n, 2n);
+	hooks.skipTrackGroups(pb, 1n, 2n);
+	const g3 = hooks.createEmpty(pb, 3n);
+	g3.writeFrame(textFrame("3", Timestamp.fromMillis(3)));
+	g3.finish();
+	await clock.advance(Duration.ZERO);
+	await settle();
+	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.Old})`, "group 3"]);
+	expect(fillsA.length).toBe(0);
+	expect(fillsB.length).toBe(0);
+});
+
+for (const nested of [false, true]) {
 	test(`a widened budget recovers the switch boundary (nested=${nested})`, async () => {
 		const { clock } = manual();
 		const front = new Front();
@@ -6936,6 +7833,55 @@ test("an expired copy past its max age bound holds back no gap", async () => {
 	seven.close();
 	held.close();
 });
+
+for (const nested of [false, true]) {
+	for (const widen of [false, true]) {
+		test(`an open leased boundary group does not pin sparse folding (nested=${nested}, widen=${widen})`, async () => {
+			const { clock } = manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const ta = copyOf(defined(a.createTrack("seq", { maxAge: Duration.millis(2_000) })));
+			const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
+			if (nested) {
+				inner.serve(a.consume());
+				front.serve(inner.consumer);
+			} else front.serve(a.consume());
+			const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+			defer(() => {
+				sub.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			ta.write(0n);
+			const held = defined(sub.tryRecvGroup());
+			const open = ta.write(1n, 1, false);
+			front.serve(b.consume());
+			await settle();
+			for (const key of [2n, 3n]) tb.write(key);
+			expect(defined(sub.tryRecvGroup()).start).toBe(3n);
+			expect(defined(sub.tryRecvGroup()).start).toBe(2n);
+			await clock.advance(Duration.millis(1_100));
+			expect(drain(sub), `nested ${nested}`).toEqual([]);
+			if (widen) {
+				// Widen before B's two-second max age expires. The leased copy must still reoffer group 1.
+				sub.update(withMax({ delay: { max: Duration.millis(2_000) } }));
+				expect(drain(sub), `nested ${nested}`).toEqual([1n]);
+			}
+			for (let key = 5n; key < 2_000n; key += 17n) {
+				await clock.advance(Duration.millis(1_100));
+				tb.write(key);
+				expect(drain(sub)).toEqual([key]);
+			}
+			expect(hooks.deliveredRuns(sub)).toBeLessThanOrEqual(widen ? 4 : 3);
+			open.finish();
+			held.close();
+		});
+	}
+}
 
 // An expired copy's unread group still fresh by its own successor at the track's max age stays
 // owed, so a budget widened past that age reads it, while one stale even at that age is forgotten.
@@ -7743,6 +8689,44 @@ test.each([true, false])("an ended track's group moves off a dying route (rerout
 	group.close();
 });
 
+// A rerouted copy is judged as the reader is: a wire fetch reading history its new route already
+// reached adds no demand there, while any other reader asks its range.
+test.each([true, false])("a rerouted copy is judged as a fetch (fetches: %p)", async (fetches) => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	const failure = new StreamError(StreamCode.SessionClosed);
+	front.serve(counted(a, () => Promise.reject(failure)).route);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 2n }] });
+	hooks.fetches(sub, fetches);
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	const open = ta.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 0n) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	ta.producer.finish();
+	expect(await sub.recvGroup()).toBeUndefined();
+
+	// The route dies under the open group, and the new one already holds the whole range.
+	hooks.abortGroup(open, failure);
+	const read = group.readFrame();
+	tb.write(0n, 2);
+	tb.write(1n);
+	tb.write(2n);
+	front.serve(b.consume());
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	expect(tb.producer.subscription.peek() === undefined).toBe(fetches);
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
+});
+
 // A copy rerouted after the clean end that caches the rest of a failed group continues it, even once
 // the front concluded and the dying route can't fetch.
 test("an ended track's group continues from a rerouted copy's cache once the front concluded", async () => {
@@ -8172,6 +9156,8 @@ test("only delivery codes are a route failing", () => {
 	}
 	// The session the copy came through closed: the route went with it.
 	expect(routeFailed(new SessionError(SessionCode.Internal))).toBe(true);
+	// A dropped producer matches Rust Error::retry() == Retry::Same.
+	expect(routeFailed(new Dropped())).toBe(true);
 	// Content that failed to parse is the group's under its name.
 	expect(routeFailed(new Error("malformed"))).toBe(false);
 });
@@ -8194,7 +9180,7 @@ function counted(
 				fetchGroup: (name, key, options) => {
 					asked.push(key);
 					const answered = answer?.(key, options);
-					return answered ? Promise.resolve(answered) : original(name, key, options);
+					return answered !== undefined ? Promise.resolve(answered) : original(name, key, options);
 				},
 			});
 		}
@@ -8460,6 +9446,181 @@ test("a fetched group's stale reset stands", async () => {
 	a.close();
 });
 
+test("a fetched replacement from a non-OLD failure stands on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	hooks.judgeUnder(tb.producer, 0);
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Cancel));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const fill = defined(await requests.requestedFill());
+	const replacement = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
+		replacement.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fill.close();
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	hooks.abortGroup(replacement, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+	requests.close();
+});
+
+test("the next route's stale drop is judged for itself after a fill", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	const first = ta.producer.requests();
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The first route's fill continues the group its live feed gave up.
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const fill = defined(await first.requestedFill());
+	const filled = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
+		filled.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fill.close();
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	// The next route dropped the group under a narrower budget than the reader's.
+	hooks.judgeUnder(tb.producer, 0);
+	hooks.dropTrackGroups(tb.producer, 0n, 1n, staleHole(0));
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(filled, new StreamError(StreamCode.Cancel));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	const again = defined(await requests.requestedFill());
+	const last = defined(again.accept(0n));
+	for (const frame of ["0.0", "0.1", "0.2"].slice(again.frameStart(0n)))
+		last.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	last.finish();
+	again.close();
+	expect(dec.decode((await rest)?.payload)).toBe("0.2");
+	first.close();
+	requests.close();
+});
+
+test("a live copy that answers the fetch asks on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	const requests = ta.producer.requests();
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	defined(await requests.requestedFill());
+	const live = ta.write(0n, 2, false);
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	hooks.abortGroup(live, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	expect(await isPending(requests.requestedFill())).toBe(false);
+	requests.close();
+});
+
+test("a live replacement from another route asks on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	front.serve(a.consume());
+	const sub = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ start: 0n, end: 1n }] }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	hooks.judgeUnder(tb.producer, 0);
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const replacement = tb.write(0n, 2, false);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	tb.write(1n);
+	hooks.abortGroup(replacement, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	const fill = defined(await requests.requestedFill());
+	const fetched = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1", "0.2"].slice(fill.frameStart(0n)))
+		fetched.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fetched.finish();
+	fill.close();
+	expect(dec.decode((await rest)?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
+	requests.close();
+});
+
 for (const fetched of [false, true]) {
 	test(`a verdict ends a ${fetched ? "fetched" : "read"} group once, never asking its own route again`, async () => {
 		const front = new Front();
@@ -8566,12 +9727,14 @@ test("routed metadata receives a refusal without polling a group cursor", async 
 		);
 		await clock.advance(Duration.ZERO);
 		expect(outcome).toBeInstanceOf(NotFound);
+		// Nothing publishes the name, which the refusal says without reading the error.
+		expect(hooks.trackAbsent(subscriber)).toBe(true);
 		subscriber.close();
 		request.close();
 	}
 });
 
-test("a group an inner front hands out already failed still continues on the outer front's next route", async () => {
+test("a group failed before handout on an inner front starts on the outer front's next route", async () => {
 	const inner = new Front();
 	const outer = new Front();
 	const a = new BroadcastProducer();
@@ -8587,12 +9750,12 @@ test("a group an inner front hands out already failed still continues on the out
 	outer.serve(b.consume());
 	hooks.abortGroup(failed, new StreamError(StreamCode.app(6), { message: "cut" }));
 	await settle();
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	const read = group.readFrame();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	const pendingGroup = sub.recvGroup();
 	tb.write(0n, 2);
-	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	const group = defined(await pendingGroup);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
 	expect(await group.closed).toBeNull();
 
 	sub.close();
@@ -9590,6 +10753,113 @@ for (const code of [StreamCode.Old, StreamCode.Evicted, StreamCode.TooFarBehind,
 	});
 }
 
+test("a fetched group a fill delivers ends on its stale reset", async () => {
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const requests = copy(source).producer.requests();
+	front.serve(source.consume());
+	defer(() => {
+		requests.close();
+		front.consumer.close();
+		source.close();
+	});
+	const fetching = front.consumer.track("seq").fetchGroup(0n);
+	const filled = defined(defined(await requests.requestedFill()).accept(0n));
+	filled.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+	const group = await fetching;
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(filled, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+	group.close();
+});
+
+test("a fetched group asks past the stale reset of the next route's live copy", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const first = copy(a).write(0n, 1, false);
+	const tb = copy(b);
+	const live = tb.write(0n, 2, false);
+	const requests = tb.producer.requests();
+	front.serve(a.consume());
+	defer(() => {
+		requests.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	const group = await front.consumer.track("seq").fetchGroup(0n);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	front.serve(b.consume());
+	hooks.abortGroup(first, new StreamError(StreamCode.Cancel));
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+	hooks.abortGroup(live, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	expect(await isPending(requests.requestedFill())).toBe(false);
+	group.close();
+	await rest.catch(() => {});
+});
+
+for (const [budget, asks] of [
+	[1_000, true],
+	[10_000, false],
+] as const) {
+	test(`a stale reset of a recovery asked under ${budget} ms judges only readers as narrow`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const ta = copy(a);
+		const requests = ta.producer.requests();
+		const recovered = hooks.receiveGroup(ta.producer, { start: 0n, offset: 0, fill: budget });
+		recovered.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+		front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+		defer(() => {
+			requests.close();
+			sub.close();
+			front.consumer.close();
+			a.close();
+		});
+		await clock.advance(Duration.ZERO);
+		const group = defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		hooks.abortGroup(recovered, new StreamError(StreamCode.Old));
+		const rest = group.readFrame();
+		if (asks) expect(await isPending(rest)).toBe(true);
+		else await expect(rest).rejects.toMatchObject({ code: StreamCode.Old });
+		expect(await isPending(requests.requestedFill())).toBe(!asks);
+	});
+}
+
+test("a group handed out as a fill delivers it ends on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.judgeUnder(ta.producer, 0);
+	const requests = ta.producer.requests();
+	const filled = hooks.createFetched(ta.producer, 0n);
+	filled.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+	front.serve(a.consume());
+	const sub = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ start: 0n, end: 1n }] }));
+	defer(() => {
+		requests.close();
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(filled, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+});
+
 test("metadata completion keeps unread headers beyond a shorter replacement", async () => {
 	const { a, b, active, swap, close } = await setup();
 	defer(close);
@@ -9668,4 +10938,67 @@ test("metadata completion can retry a refused continuation after draining header
 	expect((await group.nextHeader())?.size).toBe(3);
 	expect((await group.nextHeader())?.size).toBe(3);
 	expect(await group.nextHeader()).toBeUndefined();
+});
+
+test.each([true, false])("an open frame follows the serving route (stream %p)", async (stream) => {
+	const { a, b, active, swap, close } = await setup();
+	const first = copy(a);
+	const next = copy(b);
+	const sub = active.track("seq").subscribe({ ranges: [{ start: 0n }] });
+	await settle();
+	const source = first.write(0n, 1, false);
+	const reader = defined(await sub.recvGroup());
+	await reader.readFrame();
+	const open = source.createFrame({ size: 3, timestamp: Timestamp.unscaled(0n) });
+	open.write(enc.encode("0."));
+	const frame = stream ? defined(await reader.nextFrame()) : undefined;
+	if (frame) expect(dec.decode(await frame.readChunk())).toBe("0.");
+	const reading = frame ? frame.readChunk() : reader.readFrame().then((f) => f?.payload);
+	next.write(0n, 3);
+	await swap();
+	expect(await isPending(reading)).toBe(false);
+	expect(dec.decode(await reading)).toBe(stream ? "1" : "0.1");
+	expect(dec.decode((await reader.readFrame())?.payload)).toBe("0.2");
+	reader.close();
+	sub.close();
+	close();
+});
+
+test("lite payload forwarding continues a streamed frame across routes", async () => {
+	const { a, b, active, swap, close } = await setup();
+	const first = copy(a);
+	const next = copy(b);
+	const sub = active.track("seq").subscribe({ ranges: [{ start: 0n }] });
+	await settle();
+	const source = first.write(0n, 1, false);
+	const group = defined(await sub.recvGroup());
+	await group.readFrame();
+	const timestamp = Timestamp.unscaled(0n);
+	const open = source.createFrame({ size: 6, timestamp });
+	open.write(enc.encode("abc"));
+	const chunks = defined(await group.nextFrame());
+	const transport = new TransformStream<Uint8Array, Uint8Array>();
+	const writer = transport.writable.getWriter();
+	const sink = new GroupProducer(0n);
+	const reader = sink.consume();
+	const receive = receiveFrame(new Reader(transport.readable, undefined, Version.DRAFT_07), sink, {
+		size: chunks.size,
+	});
+	const send = sendPayload(chunks, (chunk) => writer.write(chunk), writer.closed);
+	const frame = defined(await reader.nextFrame());
+	expect(dec.decode(await frame.readChunk())).toBe("abc");
+	const other = next.write(0n, 1, false);
+	other.writeFrame(textFrame("abcdef", timestamp));
+	other.finish();
+	await swap();
+	hooks.abortGroup(source, new StreamError(StreamCode.SessionClosed));
+	await send;
+	await writer.close();
+	expect(await receive).toBe(true);
+	expect(dec.decode(await frame.readAll())).toBe("def");
+	sink.finish();
+	reader.close();
+	group.close();
+	sub.close();
+	close();
 });

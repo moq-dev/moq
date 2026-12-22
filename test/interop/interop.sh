@@ -306,7 +306,7 @@ prints_grant() {
     esac
 }
 
-# The publishers whose refusal the harness can read: each logs moq-net's error.
+# The publishers whose withholding the harness can read: each logs moq-net's error.
 # The browser driver reports no session error.
 enforces_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
@@ -518,7 +518,7 @@ plan_pass() {
         for pub in "${PUB_LIST[@]}"; do
             enforces_grant "$pub" || continue
             for sub in "${SUB_LIST[@]}"; do record "not run" case=unauthorized publisher="$pub" subscriber="$sub"; done
-            record "not run" case="unauthorized publisher" publisher="$pub"
+            record "not run" case="withheld publisher" publisher="$pub"
         done
         if [[ "$AUDIO" -eq 1 && "$VERSION" == auto ]]; then
             for sub in "${SUB_LIST[@]}"; do record "not run" case="wrong tone" publisher=rust subscriber="$sub"; done
@@ -570,8 +570,10 @@ plan_pass() {
         record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07
     done
     record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07
+    record "not run" case="datagram from moq-lite-07" publisher=rust subscriber=rust version=moq-transport-22
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        record "not run" case="datagram from moq-lite-07" publisher=rust subscriber="$runtime" version=moq-transport-22
         record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07
         record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07
         for version in "${COMPRESS_VERSIONS[@]}"; do
@@ -811,9 +813,11 @@ prepare_go() {
     if ! (
         cd "$src"
         export CGO_ENABLED=1 GOFLAGS=-mod=mod
-        go mod edit \
-            -replace="moq.dev/moq=$wrapper_pkg" \
-            -replace="moq.dev/moq-ffi=$ffi_pkg"
+        local replaces=(-replace="moq.dev/moq=$wrapper_pkg" -replace="moq.dev/moq-ffi=$ffi_pkg") lib
+        for lib in "$ffi_pkg"/lib/*/; do
+            replaces+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+        done
+        go mod edit "${replaces[@]}"
         # Scratch copy is outside the git tree; stamping VCS info fails in a worktree.
         go build -buildvcs=false -o "$GO_INTEROP" .
     ) >"$HARNESS_RUN/go-build.log" 2>&1; then
@@ -1232,6 +1236,7 @@ run_publisher() {
     client_flags "$lang"
     case "$lang" in
         rust)
+            # The CLI's own exit status, not that of the ffmpeg `stop_publisher` ends.
             # `stop_publisher` allows 10 s to close, so a finished import closes at once
             # (CLI_LINGER). The wire-compat FETCH lanes keep the video-only Annex-B input.
             local connect
@@ -1242,11 +1247,11 @@ run_publisher() {
                 # max-age the oldest group a joining reader is served goes stale as soon as the
                 # next group lands, cutting it mid-read and failing the gap check.
                 ffmpeg_fmp4 "$(tone_source "$tone")" "$(publisher_codecs rust)" | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
+                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4 || return "${PIPESTATUS[1]}"
             else
                 # INTEROP_PUB_ANNEXB names the Annex-B source for a released CLI, which calls it `avc3`.
                 ffmpeg_h264 | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}"
+                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}" || return "${PIPESTATUS[1]}"
             fi
             ;;
         python | go | kt | swift | cpp)
@@ -1286,7 +1291,9 @@ start_publisher() {
 # Stop a publisher the way a real one ends, so it closes its session and the idle-out check
 # below counts only real stalls. A stdin-fed client finishes once ffmpeg exits and its input
 # ends; the browser driver and the native JS client close on SIGTERM. Whatever is still
-# running after the wait is killed and fails an in-tree run.
+# running after the wait is killed and fails an in-tree run. Sets global PUB_STATUS to its exit
+# status, empty when it was killed.
+PUB_STATUS=""
 stop_publisher() {
     local pid="$1" lang="$2" deadline=$((SECONDS + 10))
     case "$lang" in
@@ -1307,8 +1314,12 @@ stop_publisher() {
             # A released publisher may not close cleanly; see IN_TREE.
             echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
         fi
+        PUB_STATUS=""
+        harness_reap "$pid"
+        return 0
     fi
-    harness_reap "$pid"
+    PUB_STATUS=0
+    harness_wait "$pid" || PUB_STATUS=$?
 }
 
 # The relay log line the next connection starts on.
@@ -2092,10 +2103,10 @@ run_tail_subscriber() {
 }
 
 run_tail_pair() {
-    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pid subscriber_pid started=$SECONDS from read
-    local name="${kind// /-}-$1-$2${4:+-$4}" label="$kind${4:+ $4}"
+    local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pub_version="${5:-}" pid subscriber_pid started=$SECONDS from read
+    local name="${kind// /-}-$1-$2${4:+-$4}${5:+-$5}" label="$kind${5:+ $5 ->}${4:+ $4}"
     local fifo="$LOGS/tail-ack" broadcast="$name-$$-$RANDOM" mode="" want='tail clean end=4 groups=0,1,2,3 bytes=1048576'
-    local cell=(case="$kind" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
+    local cell=(case="$kind${5:+ from $5}" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
     # A tail reads from group 0, the relay's history.
     if [[ -z "$version" && "$kind" == tail ]]; then
         version=$(history_version)
@@ -2125,6 +2136,8 @@ run_tail_pair() {
         want='tail meta clean end=4 groups=0,1,2,3 frames=4'
     fi
     [[ -z "${4:-}" ]] || cell+=(version="$version")
+    # A mixed-hop cell publishes on its own version, which the relay translates.
+    [[ -n "$pub_version" ]] || pub_version="$version"
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  $label $pub -> $sub (client unavailable)"
         record fail "${cell[@]}" detail="client unavailable"
@@ -2136,7 +2149,7 @@ run_tail_pair() {
     exec 9<>"$fifo"
     from=$(relay_next_line)
     # Each side's token grants this broadcast alone, like a media round's.
-    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$version" "$mode"
+    harness_spawn "$name-pub" "$LOGS/$name-pub.log" run_tail_publisher "$fifo" "$pub" publish "$broadcast" "$(token_url --publish "$broadcast")" "$pub_version" "$mode"
     pid="$HARNESS_PID"
     if [[ "$mode" == datagram ]]; then
         # Subscription metadata confirms the alias is bound. An acknowledgement per datagram
@@ -2163,7 +2176,7 @@ run_tail_pair() {
     if read=$(grep -xE "$want" "$LOGS/$name-sub.log") && { [[ "$mode" != status ]] || grep -qx "track status answered" "$LOGS/$name-sub.log"; }; then
         printf 'clean end\n' >&9
         harness_wait "$pid" || true
-        if [[ -n "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
+        if [[ -n "$version" && "$pub_version" == "$version" ]] && ! check_versions "$label $pub -> $sub" "$from" "$version"; then
             record fail "${cell[@]}" seconds=$((SECONDS - started)) detail="a relay connection negotiated another version"
             overall=1
         elif grep -qx 'tail acknowledged' "$LOGS/$name-pub.log"; then
@@ -2381,11 +2394,24 @@ fail_media() {
     record fail case="$1" publisher="$(media_publisher "${@:2}")" subscriber=js detail="browser client unavailable"
 }
 
-# Check that a publisher refused for <broadcast> failed loud: Unauthorized, naming the path.
+# Check that <pub>, which exited with <status>, withheld <broadcast> without losing its session and
+# named the path. The Rust CLI also has to fail with an error naming it.
 check_denied() {
-    local log="$1" broadcast="$2" plain
+    local pub="$1" log="$2" broadcast="$3" status="$4" plain
     plain=$(sed 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null || true)
-    grep -qi 'unauthorized' <<<"$plain" && grep -q "outside our grant.*$broadcast" <<<"$plain"
+    if ! grep -q "outside our grant.*$broadcast" <<<"$plain"; then
+        echo "did not log that it withheld the broadcast"
+        return 1
+    fi
+    if grep -qi 'unauthorized' <<<"$plain"; then
+        echo "lost its session over the withheld broadcast"
+        return 1
+    fi
+    [[ "$pub" == rust ]] || return 0
+    if [[ -z "$status" || "$status" -eq 0 ]] || ! grep -q "^Error: publishing outside our grant.*$broadcast" <<<"$plain"; then
+        echo "did not exit non-zero naming the broadcast (exit status: ${status:-killed})"
+        return 1
+    fi
 }
 
 # Every publisher's media round in this pass, then the refused publishers and the browser close code.
@@ -2433,8 +2459,9 @@ run_matrix() {
         run_round rust-swapped "$broadcast" "$PUB_PID" wrong-tone "$from"
     fi
 
-    # A publisher whose token excludes its broadcast must abort its session with
-    # Unauthorized naming the path, and no subscriber may see the broadcast.
+    # A publisher whose token excludes its broadcast must withhold only that path,
+    # keep its session up, and log the path; the Rust CLI then exits non-zero. No subscriber
+    # may see the broadcast.
     for pub in "${PUB_LIST[@]}"; do
         if ! enforces_grant "$pub" || is_broken "$pub"; then continue; fi
         broadcast="interop-denied-${pub}-$$-${RANDOM}.hang"
@@ -2444,18 +2471,18 @@ run_matrix() {
         start_publisher "$pub-denied" "$pub" "$broadcast" "$(token_url --publish "$allowed")"
         run_round "$pub-denied" "$broadcast" "$PUB_PID" nothing "$from"
         log="$LOGS/pub-$pub-denied.log"
-        if ! check_denied "$log" "$broadcast"; then
-            echo "  FAIL  $pub publisher did not fail with Unauthorized naming $broadcast:"
+        if ! why=$(check_denied "$pub" "$log" "$broadcast" "$PUB_STATUS"); then
+            echo "  FAIL  $pub publisher of $broadcast $why:"
             sed 's/^/        /' "$log" 2>/dev/null || true
-            record fail case="unauthorized publisher" publisher="$pub" log="$log" detail="did not fail with Unauthorized naming the broadcast"
+            record fail case="withheld publisher" publisher="$pub" log="$log" detail="$why"
             overall=1
         elif ! why=$(check_grant "$pub" "$log" "$(grant_line "$allowed" "")"); then
             echo "  FAIL  $pub $why"
-            record fail case="unauthorized publisher" publisher="$pub" log="$log" detail="$why"
+            record fail case="withheld publisher" publisher="$pub" log="$log" detail="$why"
             overall=1
         else
-            echo "  PASS  $pub publisher refused: Unauthorized"
-            record pass case="unauthorized publisher" publisher="$pub" log="$log"
+            echo "  PASS  $pub publisher withheld $broadcast"
+            record pass case="withheld publisher" publisher="$pub" log="$log"
         fi
     done
 
@@ -2860,8 +2887,11 @@ run_tails() {
         run_lite07_pair "$runtime" rust
     done
     run_tail_pair rust rust meta moq-lite-07
+    # A lite-07 datagram-only track reaches a moq-transport subscriber through the relay.
+    run_tail_pair rust rust datagram moq-transport-22 moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        run_tail_pair rust "$runtime" datagram moq-transport-22 moq-lite-07
         run_replacement_case "$runtime" websocket
         run_replacement_case "$runtime" webtransport
         for version in "${COMPRESS_VERSIONS[@]}"; do

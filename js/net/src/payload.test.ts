@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { type Dispose, Signal, type Subscriber } from "@moq/signals";
 import { Producer } from "./group.ts";
 import { hooks } from "./internal.ts";
@@ -8,6 +9,7 @@ import { Timestamp } from "./time.ts";
 // A stopped sender must release its wait even when the source frame stays open forever.
 // Otherwise each cancelled FETCH leaves a reader and its listeners on the shared frame.
 test("stopping a payload releases its pending chunk wait", async () => {
+	onTestFinished(new Manual().install().close);
 	const producer = new Producer(0n);
 	producer.createFrame({ size: 2, timestamp: Timestamp.unscaled(producer.start) });
 	const group = producer.consume();

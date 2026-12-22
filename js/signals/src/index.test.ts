@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Computed, type Dispose, Effect, type GetPromise, Once, race, Signal } from "./index.ts";
@@ -886,6 +886,7 @@ describe("Effect", () => {
 	});
 
 	test("cleanup from a spawn that outlived its run fires immediately", async () => {
+		onTestFinished(new Manual().install().close);
 		// A rerun drains the dispose list before it awaits in-flight spawns, so a task resuming
 		// after that point used to register teardown against the NEXT run: the resource it owned
 		// stayed alive until some unrelated later teardown, or forever if there wasn't one.
@@ -1031,6 +1032,7 @@ describe("Effect", () => {
 	});
 
 	test("a task that never settles stalls the rerun instead of leaking", async () => {
+		onTestFinished(new Manual().install().close);
 		// The tradeoff the unbounded wait buys: a task ignoring both abort and cancel holds the
 		// next run shut rather than handing its cleanup to a run it never belonged to. Teardown
 		// of the run it did belong to still happened, and close() still recovers everything.
@@ -1074,6 +1076,7 @@ describe("Effect", () => {
 	});
 
 	test("a rerun waits for a task spawned while the previous one unwinds", async () => {
+		onTestFinished(new Manual().install().close);
 		// A task that spawns another as it unwinds (a read loop queueing one last handler) has to
 		// keep the run open too, or the nested task inherits the same broken ownership.
 		const tick = new Signal(0);
@@ -1126,6 +1129,7 @@ describe("Effect", () => {
 	});
 
 	test("a spawn that outlived its run sees that run aborted", async () => {
+		onTestFinished(new Manual().install().close);
 		// The scope a stale task reads has to be its own, not the incoming run's: an abort
 		// signal that never fires would scope its listeners to the next run, and a race that
 		// never settles would park it forever.
@@ -1173,6 +1177,7 @@ describe("Effect", () => {
 	});
 
 	test("run() from a stale spawn defers its child to the next teardown", async () => {
+		onTestFinished(new Manual().install().close);
 		// Deliberately unlike cleanup(): closing the child right away would cancel its first run
 		// before `fn` executes, so the teardown `fn` registers would never fire at all. Landing on
 		// the next teardown is late, but it still runs and still releases.
@@ -1213,6 +1218,7 @@ describe("Effect", () => {
 	});
 
 	test("get() from a stale spawn does not subscribe the next run", async () => {
+		onTestFinished(new Manual().install().close);
 		const tick = new Signal(0);
 		const other = new Signal(0);
 		const gate = Promise.withResolvers<void>();
@@ -1308,16 +1314,24 @@ describe("Effect", () => {
 			const queue = new Map<number, (now: number) => void>();
 			const cancelled: number[] = [];
 			let id = 0;
-			const frames = globalThis as unknown as Record<string, unknown>;
-			const saved = { raf: frames.requestAnimationFrame, caf: frames.cancelAnimationFrame };
-			frames.requestAnimationFrame = (fn: (now: number) => void) => {
+			const saved = {
+				requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"),
+				cancelAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame"),
+			};
+			const request: typeof requestAnimationFrame = (fn) => {
 				queue.set(++id, fn);
 				return id;
 			};
-			frames.cancelAnimationFrame = (handle: number) => {
+			const cancel: typeof cancelAnimationFrame = (handle) => {
 				cancelled.push(handle);
 				queue.delete(handle);
 			};
+			for (const [name, value] of [
+				["requestAnimationFrame", request],
+				["cancelAnimationFrame", cancel],
+			] as const) {
+				Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+			}
 			return {
 				queue,
 				cancelled,
@@ -1328,12 +1342,9 @@ describe("Effect", () => {
 				},
 				restore() {
 					// Bun has no frame API, so put back absence rather than an undefined property.
-					for (const [key, value] of [
-						["requestAnimationFrame", saved.raf],
-						["cancelAnimationFrame", saved.caf],
-					] as const) {
-						if (value === undefined) delete frames[key];
-						else frames[key] = value;
+					for (const [name, descriptor] of Object.entries(saved)) {
+						if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+						else Reflect.deleteProperty(globalThis, name);
 					}
 				},
 			};
@@ -1888,6 +1899,7 @@ describe("spawn retention", () => {
 	});
 
 	test("a rerun still waits for a pending task", async () => {
+		onTestFinished(new Manual().install().close);
 		const trigger = new Signal(0);
 		const task = Promise.withResolvers<void>();
 		let runs = 0;

@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import { FrameTooLarge, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
+import { useManualClock } from "./clock.test-util.ts";
+import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { Encoder } from "./flate/encoder.ts";
 import { Producer } from "./group.ts";
 import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { frameText, manual, textFrame } from "./mock.ts";
+import { frameText, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
+
+const manual = useManualClock();
 
 const dec = new TextDecoder();
 
@@ -977,6 +980,58 @@ test("a group recovered twice reads on and settles", async () => {
 	expect(await consumer.closed).toBeNull();
 });
 
+test("a streamed frame resumes its unread suffix after a route switch", async () => {
+	const producer = new Producer(0n);
+	const consumer = producer.mirror();
+	const replacement = new Producer(0n);
+	hooks.recoverGroup(consumer, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	const at = Timestamp.unscaled(producer.start);
+	const open = producer.createFrame({ size: 6, timestamp: at });
+	const frame = await consumer.nextFrame();
+	open.write(new TextEncoder().encode("abc"));
+	const first = await frame?.readChunk();
+	expect(new TextDecoder().decode(first)).toBe("abc");
+	hooks.abortGroup(producer, new Error("route failed"));
+	replacement.writeFrame(textFrame("abcdef", at));
+	replacement.finish();
+	const second = await frame?.readChunk();
+	expect(new TextDecoder().decode(second)).toBe("def");
+	expect(await frame?.readChunk()).toBeUndefined();
+});
+
+test("a whole read resumes a cut frame and rejects a changed size", async () => {
+	const producer = new Producer(0n);
+	const consumer = producer.mirror();
+	const replacement = new Producer(0n);
+	hooks.recoverGroup(consumer, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	const at = Timestamp.unscaled(producer.start);
+	const open = producer.createFrame({ size: 6, timestamp: at });
+	const read = consumer.readFrame();
+	open.write(new TextEncoder().encode("abc"));
+	hooks.abortGroup(producer, new Error("route failed"));
+	replacement.writeFrame(textFrame("wrong", at));
+	replacement.finish();
+	await expect(read).rejects.toBeInstanceOf(ProtocolViolation);
+});
+
 // A metadata Group Stream reads headers alone, so a copy that fails partway through a frame
 // leaves no payload torn, and the group reads on from the route that replaced it.
 test("a header read takes a frame cut short without tearing it", async () => {
@@ -1104,4 +1159,96 @@ test("a drained unfinished group fails with Old when its budget gives up", async
 	await expect(consumer.readFrame()).rejects.toBe(err);
 	expect(consumer.done).toBe(true);
 	expect(await consumer.closed).toBe(err as StreamError);
+});
+
+test("a stored replacement cannot introduce an inflated length at the same size", async () => {
+	const timestamp = Timestamp.unscaled(0n);
+	const original = new Producer(0n);
+	const reader = original.mirror();
+	const replacement = new Producer(0n);
+	hooks.bindGroupCompression(replacement, true);
+	const plain = new Uint8Array(16);
+	const payload = new Encoder().frame(plain);
+	hooks.writeGroupFrame(replacement, { payload, timestamp }, plain.length);
+	replacement.finish();
+	hooks.recoverGroup(reader, {
+		changed: new Signal(0),
+		wants: (cause) => cause.kind === "failed",
+		replace: async () => ({
+			group: replacement.mirror(),
+			expiry: { expired: () => false, changed: [] },
+			adopt: () => {
+				throw new Error("adopted an incompatible frame");
+			},
+			discard: () => {},
+		}),
+	});
+	const open = original.createFrame({ size: payload.length, timestamp });
+	open.write(payload.subarray(0, 1));
+	const chunks = (await hooks.readGroupFrame(reader, true))?.chunks;
+	expect(await chunks?.readChunk()).toEqual(payload.subarray(0, 1));
+	original.abort();
+	await expect(chunks?.readChunk()).rejects.toBeInstanceOf(ProtocolViolation);
+	expect(await reader.closed).toBeInstanceOf(ProtocolViolation);
+});
+
+test.each([true, false])("a speculative fetch survives old-route chunks (refused %p)", async (refused) => {
+	const source = new Producer(0n);
+	const reader = source.consume();
+	const timestamp = Timestamp.unscaled(0n);
+	const open = source.createFrame({ size: 4, timestamp });
+	let asks = 0;
+	const answer = Promise.withResolvers<Replacement>();
+	hooks.recoverGroup(reader, {
+		changed: new Signal(0),
+		wants: () => true,
+		replace: async () => {
+			asks++;
+			if (refused) throw new StreamError(StreamCode.NotFound);
+			return answer.promise;
+		},
+	});
+	const frame = await reader.nextFrame();
+	for (let i = 0; i < 4; i++) {
+		const reading = frame?.readChunk();
+		await yieldNow();
+		open.write(new Uint8Array([i]));
+		expect(await reading).toEqual(new Uint8Array([i]));
+	}
+	open.finish();
+	source.finish();
+	expect(await frame?.readChunk()).toBeUndefined();
+	expect(asks).toBe(1);
+	reader.close();
+});
+
+test.each([true, false])("a refused replay still observes expiry (replacement %p)", async (replacement) => {
+	const source = new Producer(0n);
+	const reader = source.consume();
+	const shorter = new Producer(0n);
+	shorter.finish();
+	const expired = new Signal(false);
+	const expiry = { expired: () => expired.peek(), changed: [expired] };
+	if (!replacement) hooks.expireGroup(reader, expiry);
+	hooks.recoverGroup(reader, {
+		changed: new Signal(0),
+		wants: () => true,
+		replace: async () => ({
+			group: shorter.consume(),
+			expiry: replacement ? expiry : { expired: () => false, changed: [] },
+			adopt: () => {},
+			discard: () => {},
+		}),
+	});
+	const open = source.createFrame({ size: 2, timestamp: Timestamp.unscaled(0n) });
+	const frame = await reader.nextFrame();
+	const read = frame?.readChunk();
+	const result = read?.catch((err: unknown) => err);
+	await yieldNow();
+	expired.set(true);
+	await yieldNow();
+	open.write(new Uint8Array(1));
+	expect(await result).toMatchObject({ code: StreamCode.Old });
+	source.abort();
+	reader.close();
 });

@@ -21,7 +21,6 @@ use std::{
 
 /// Errors produced by GOAWAY state transitions.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Error {
 	/// The session closed before a GOAWAY arrived.
 	#[error("closed")]
@@ -85,6 +84,9 @@ impl Goaway {
 	/// timeout to arrive. Other values round up to the next millisecond and saturate at
 	/// the wire's 62-bit millisecond limit, so the local deadline agrees with what a
 	/// peer receives.
+	///
+	/// Not every wire carries the timeout: moq-lite sends none, so the sender still
+	/// enforces the deadline locally where the peer cannot see it.
 	pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
 		self.timeout = timeout.map(|timeout| {
 			Duration::from_millis(timeout.as_nanos().div_ceil(1_000_000).min(u128::from(MAX_TIMEOUT_MS)) as u64)
@@ -97,7 +99,9 @@ impl Goaway {
 		&self.uri
 	}
 
-	/// The drain deadline sent to the peer, if any.
+	/// The drain deadline, if any, enforced locally and sent to the peer only on wires that
+	/// carry one (not moq-lite). On a GOAWAY received over moq-lite this is always `None`,
+	/// which means the peer sent no deadline, not that it enforces none.
 	pub fn timeout(&self) -> Option<Duration> {
 		self.timeout
 	}
@@ -175,10 +179,11 @@ impl GoingAway {
 }
 
 /// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
-/// went unheard for twice its PING interval, which clears once it is heard again.
+/// transport reports it stale ([`crate::transport::Liveness`]), which clears
+/// once it is live again.
 ///
 /// A stale peer is demoted the way a draining one is, never closed: it still serves when
-/// nothing else does, and recovers its rank the moment it is heard.
+/// nothing else does, and recovers its rank the moment it is live again.
 #[derive(Clone)]
 pub struct Draining {
 	/// Underlying peer GOAWAY flag and wakeup channel.

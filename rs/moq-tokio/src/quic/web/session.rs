@@ -140,7 +140,7 @@ impl Session {
 
 		// Run a background task to read capsules from the CONNECT recv stream.
 		let conn2 = this.conn.clone();
-		crate::runtime::detach(crate::panic::isolate(Self::run_recv(conn2, connect.recv, close)));
+		crate::runtime::Spawner::current().spawn(crate::panic::isolate(Self::run_recv(conn2, connect.recv, close)));
 
 		this
 	}
@@ -412,7 +412,7 @@ impl Session {
 				// control and QPACK streams before the capsule is delivered, which a
 				// browser treats as a connection error, losing the code and reason.
 				let session = self.clone();
-				crate::runtime::detach(crate::panic::isolate(async move {
+				crate::runtime::Spawner::current().spawn(crate::panic::isolate(async move {
 					session.close_with_capsule(send, capsule, code, timeout, critical).await;
 				}));
 			}
@@ -733,9 +733,10 @@ struct SessionAccept {
 	close: Arc<CloseReason>,
 
 	// We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates
-	// them. Again, this is just so they don't get closed until we drop the session.
-	qpack_encoder: Option<crate::quic::driver::recv::Stream>,
-	qpack_decoder: Option<crate::quic::driver::recv::Stream>,
+	// them. Again, this is just so they don't get closed until we drop the session. Boxed, so
+	// a session whose peer opens neither keeps no room for them.
+	qpack_encoder: Option<Box<crate::quic::driver::recv::Stream>>,
+	qpack_decoder: Option<Box<crate::quic::driver::recv::Stream>>,
 
 	conn: crate::quic::driver::connection::Connection,
 	uni_park: kio::Park,
@@ -820,35 +821,43 @@ impl SessionAccept {
 		// the list would be lost.
 		self.uni_waiters.register(waiter);
 
-		let waker = self.uni_waker.clone();
-		let cx = &mut Context::from_waker(&waker);
+		let cx = &mut Context::from_waker(&self.uni_waker);
 
 		loop {
-			// Accept any new streams.
-			if self.uni_end.is_none()
+			// Accept any new streams, decoding already-buffered headers inline to avoid
+			// boxing a future and touching FuturesUnordered on every group stream.
+			let (typ, session, recv) = if self.uni_end.is_none()
 				&& let Poll::Ready(res) = self.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter))
 			{
-				// Start decoding the header and add the future to the list of pending streams.
 				match res {
-					Ok(recv) => {
-						let id = recv.id();
-						self.pending_uni
-							.push(Classifying::new(id, Box::pin(read_uni_header(recv))));
+					Ok(mut recv) => match try_read_uni_header(&mut recv) {
+						Some((typ, session)) => (typ, session, recv),
+						None => {
+							let id = recv.id();
+							self.pending_uni
+								.push(Classifying::new(id, Box::pin(read_uni_header(recv))));
+							continue;
+						}
+					},
+					Err(err) => {
+						self.uni_end = Some(err.into());
 						continue;
 					}
-					Err(err) => self.uni_end = Some(err.into()),
 				}
-			}
-
-			// Poll the list of pending streams.
-			let (typ, session, recv) = match self.pending_uni.poll_next_unpin(cx) {
-				Poll::Ready(Some(Ok(res))) => res,
-				Poll::Ready(Some(Err(err))) => {
-					log_header_error(err, "unidirectional");
-					continue;
+			} else if self.pending_uni.is_empty() {
+				return self.uni_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+			} else {
+				match self.pending_uni.poll_next_unpin(cx) {
+					Poll::Ready(Some(Ok(res))) => res,
+					Poll::Ready(Some(Err(err))) => {
+						log_header_error(err, "unidirectional");
+						continue;
+					}
+					Poll::Ready(None) => {
+						return self.uni_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+					}
+					Poll::Pending => return Poll::Pending,
 				}
-				Poll::Ready(None) => return self.uni_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err))),
-				Poll::Pending => return Poll::Pending,
 			};
 
 			// Decide if we keep looping based on the type.
@@ -861,10 +870,10 @@ impl SessionAccept {
 					log_header_error(Error::UnknownSession, "unidirectional");
 				}
 				StreamUni::QPACK_DECODER => {
-					self.qpack_decoder = Some(recv);
+					self.qpack_decoder = Some(Box::new(recv));
 				}
 				StreamUni::QPACK_ENCODER => {
-					self.qpack_encoder = Some(recv);
+					self.qpack_encoder = Some(Box::new(recv));
 				}
 				_ => {
 					// ignore unknown streams
@@ -984,6 +993,34 @@ impl SessionAccept {
 
 		Ok(Some((send, recv)))
 	}
+}
+
+/// Decode a unidirectional stream's header inline if its bytes are already buffered in the
+/// first chunk, consuming nothing on partial/reset/EOF so the async fallback handles it.
+fn try_read_uni_header(recv: &mut crate::quic::driver::recv::Stream) -> Option<(StreamUni, Option<VarInt>)> {
+	let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&Waiter::noop(), 1) else {
+		return None;
+	};
+	let mut slice = lease.chunk();
+	let start = slice.len();
+	let Ok(typ) = VarInt::decode(&mut slice).map(StreamUni) else {
+		lease.release();
+		return None;
+	};
+	let session = match typ {
+		StreamUni::WEBTRANSPORT => match VarInt::decode(&mut slice) {
+			Ok(id) => Some(id),
+			Err(_) => {
+				lease.release();
+				return None;
+			}
+		},
+		_ => None,
+	};
+	let consumed = start - slice.len();
+	lease.advance(consumed);
+	lease.release();
+	Some((typ, session))
 }
 
 /// Read a unidirectional stream's header: its type, then the session ID if it is a WebTransport

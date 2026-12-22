@@ -144,7 +144,7 @@ Once the outside events stop and the route layer settles (its own TLA+
 model and sweeps cover that), every rank is fixed; then the lowest rank's
 pulls settle, then the next, by induction on the rank. No relay's demand
 comes back to it as a price, the reflection every fence of the pick chased.
-`rs/moq-net/verify/warm/` (the `verify-warm` skill) checks it with TLA+ from
+`rs/kixel-net/verify/warm/` (the `verify-warm` skill) checks it with TLA+ from
 every state the bounded outside events reach, delivering each neighbour's
 words late: what one relay tells a neighbour (its pull's rank, its answer,
 its advert) arrives together as that neighbour's newest word, any number of
@@ -487,16 +487,16 @@ models verification on demand. Measure that combination before porting it.
   from [the reconnect proof](https://github.com/moq-dev/moq/pull/11931)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - Replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kla` liveness proof
-    (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
+  - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla`) and
+    `.agents/skills/verify-warm/` with a pure `klaw` liveness proof
+    (`klaw::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
-    witnesses matching the rejected `Pick` and `Orderless` rules). `kla`
+    witnesses matching the rejected `Pick` and `Orderless` rules). `klaw`
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
   - If the maintainer drops this quest under Waiting, retire
-    `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
+    `rs/kixel-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
   The query is enabled only once the active model holds with it.
 - Close the model bound the spike left open: a reader change during an
@@ -618,7 +618,7 @@ here, rather than as a separate quest):
 Public API: report any relay configuration added, such as a warm cost per
 link. Wire, originally targeting the first wip version after lite-07 as decided
 2026-11-20, and retargeted 2026-12-06 (maintainer, `/quest-plan` on
-[kixel-net](/quest/0.23/kixel-net/moq-service.md)) to `kixel-00-wip` since
+[kixel-net](/quest/0.22.x/kixel-net/moq-service.md)) to `kixel-00-wip` since
 `moq-lite-08-wip` strips relay routing:
 an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
 offer, path, mark, and rank, and its withdrawal, in order with the route messages
@@ -638,9 +638,9 @@ Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build 
 
 ## Required
 
-- [MoQ service](/quest/0.23/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
+- [MoQ service](/quest/0.22.x/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `kla` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `klaw` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

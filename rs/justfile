@@ -47,15 +47,20 @@ check-test *args:
 lint *args:
     sh/xtask jobs lint "$@"
 
-# Auto-fix clippy/format/shear/sort.
+# Auto-fix clippy, formatting, and manifests.
 [positional-arguments]
 fix *args:
     bash sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
     cargo fmt --all
     rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
-    cargo shear --fix
+    cargo fetch --locked
+    vango lint --fix
     cargo hakari generate
-    cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
+
+# Refresh tracked standalone Cargo.lock files, or verify them with --check.
+[positional-arguments]
+standalone-locks *args:
+    sh/xtask jobs standalone-locks "$@"
 
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
@@ -132,6 +137,9 @@ macos-test:
     source sh/checks.sh
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
+    # macOS can allocate mutex state outside the storage billed by size_of.
+    run just rs test -p moq-net --features _fuzz --test canonical_charge
+    run just rs test -p moq-net --no-default-features --features _fuzz --test canonical_charge
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
     # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references,
@@ -150,10 +158,16 @@ macos-test:
         -E 'test(/^render::renderer::tests::(the_metal_import_matches_the_cpu_path|imports_survive_decoder_pool_recycling)$/)'
     finish
 
-# Compile and lint the capture, playback, and plugin host features, which the default check skips.
+# Compile and lint the capture and playback features, which the default check skips.
 [positional-arguments]
 capture *args:
-    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@" -- -D warnings
+    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@" -- -D warnings
+
+# Test the capture and playback features, which the default test pass skips.
+# The tests drive synthetic devices, so they need no hardware.
+[positional-arguments]
+capture-test *args:
+    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
 # Isolate the poll-only model with both storage backends, including dev edges.
 no-async:
@@ -175,17 +189,6 @@ net-fuzz:
 # Lint media tests without the device features the gate's test build enables.
 media-defaults:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-audio -p moq-video --tests
-
-# Build the `test_plugins` example library that the plugin host's tests load.
-# nextest never builds examples, so every test run with `moq-audio/plugin-host` builds it first.
-test-plugins:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
-
-# Test the capture, playback, and plugin host features, which the default test pass skips.
-# The capture and playback tests drive synthetic devices, so they need no hardware.
-[positional-arguments]
-capture-test *args: test-plugins
-    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@"
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
 # first); without one the tests skip, or fail under CI_STRICT.
@@ -241,22 +244,29 @@ android *args:
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
     dynamic="$(readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$dynamic" | grep -q 'libc++_shared'
     undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-android-test --all-targets "$@" -- -D warnings
 
-# Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
-# reaches. Needs an NDK, like `android`, and adb;
-# android.yml's `emulator` job runs it on an x86_64 emulator.
+# Run rs/moq-android-test's MediaCodec tests on the Android device or emulator
+# adb reaches, as a shell process. Needs an NDK and adb (both in `nix develop
+# .#android` for a connected device, or `.#android-test` for an emulator);
+# `just kt android-test` runs them in an app.
+# android.yml's `emulator` job runs both on an x86_64 emulator.
 [positional-arguments]
 android-test *args:
     sh/rs/android-test.sh "$@"
 
-# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
-# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
-bans:
-    cargo deny --locked --log-level error check bans
+# `lint` runs this. The bans include one rind per binary, which only a fat-LTO release link
+# would otherwise catch. Advisories change without a diff, so they stay in `audit`.
 
-# Audit dependencies against deny.toml. Nightly: advisories land without a diff.
+# Check deny.toml's bans and licenses, for workspace and third-party crates.
+bans:
+    cargo deny --locked --log-level error check bans licenses
+
+# Weekly, since advisories land without a diff.
+
+# Audit dependencies against deny.toml, plus every standalone Cargo.lock's advisories.
 audit:
-    bash sh/local.sh cargo deny check --show-stats
+    bash sh/local.sh bash sh/rs/audit.sh
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 
@@ -320,8 +330,7 @@ features *shards:
                 run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace --all-features --no-deps
                 ;;
             test)
-                run just rs test-plugins
-                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
+                                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac
     done
@@ -479,8 +488,8 @@ nvidia-affected base:
     sh/changed.sh "$CHANGED_BASE" > "$changed"
     sh/rs/select.sh nvidia "$changed"
 
-# The media tasks run against a recorder rather than a device (see
-# `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
+# The shells' tests end before any audio plays, so the speaker never opens, and open
+# no window or terminal, so this needs no speaker or display. Only the
 # binary's own tests: the `integration::` process tests spawn verbs `play`
 # leaves alone, and the default pass already runs them.
 
@@ -512,16 +521,36 @@ miri-seeds seeds="8":
 tsan suite="all":
     bash sh/rs/tsan.sh "$1"
 
-# Prove transport, congestion control, moq-auth path splitting and moq-net's Kani harnesses: the varint codecs, the
+# Prove transport, congestion control, moq-auth path splitting, kixel-net's route and claim steps against the
+# route algebra, and moq-net's Kani harnesses: the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Needs `cargo install --locked
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
-# finishing in minutes is narrowed, never given a longer timeout.
-kani:
-    cargo kani -p kongest --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    cargo kani -p kuic --target-dir "${CARGO_TARGET_DIR:-target}/kani"
-    kani rs/moq-auth/verify/path.rs
-    cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+# finishing in minutes is narrowed, never given a longer timeout. Pass a crate to prove only
+# it (Nightly runs one matrix job per crate); a new crate registers here and in suite-kani.yml.
+[positional-arguments]
+kani crate="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    crates=(kongest kuic kuic-sock moq-uring moq-auth moq-net kixel-net)
+    target="${CARGO_TARGET_DIR:-target}/kani"
+    prove() {
+        case "$1" in
+            kongest) cargo kani -p kongest --target-dir "$target" ;;
+            kuic) cargo kani -p kuic --target-dir "$target" ;;
+            kuic-sock) cargo kani -p kuic-sock --target-dir "$target" ;;
+            moq-uring) cargo kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
+            moq-auth) kani rs/moq-auth/verify/path.rs ;;
+            moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
+            kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
+            *) echo "unknown Kani crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
+        esac
+    }
+    if [ -n "${1:-}" ]; then
+        prove "$1"
+    else
+        for crate in "${crates[@]}"; do prove "$crate"; done
+    fi
 
 # Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:
@@ -550,8 +579,8 @@ quic-sim:
     MOQ_QUIC_CASES=$(((MOQ_QUIC_CASES + 3) / 4)) bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::path_schedules::/)'
     # Exhaust the larger receive-credit graphs with the same assertions as the fast guard checks.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^connection::streams::lease::model::/)'
-    # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
+    # The bandwidth probe's acceptance suite, over fixed seeds, and the guards logging KBR's ProbeRTT skip and simulcast probing against controls without them: the merge gate runs only its short cases.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --success-output immediate -E 'test(/^tests::probe::/)'
     # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
@@ -568,6 +597,14 @@ quic-sim:
 # Prove the FFI simulcast publisher disables and resumes over a shaped BBR3 uplink.
 rung-disable:
     just rs test -p moq-ffi --lib --run-ignored only --no-capture -E 'test(/^test::rung::/)'
+
+# Prove `moq-watch` switches a two-rung ladder down and back up over a bufferbloated receiver leg.
+watch-shaped:
+    just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
+
+# Prove publisher echo adaptation through a real relay and receiver-leg bufferbloat.
+echo-shaped:
+    just rs test -p moq-cli --bin moq --run-ignored only --no-capture -E 'test(/^integration::echo_shaped::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
 # flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
@@ -618,16 +655,20 @@ ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
 # Run moq-audio's ignored device tests: output devices against a private PulseAudio
-# null sink, then system and per-application capture against a private PipeWire.
+# null sink, system and per-application capture against a private PipeWire, and
+# Each runs even when another fails.
 audio-devices:
     #!/usr/bin/env bash
     set -euo pipefail
+    source sh/checks.sh
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
-    python3 test/lib/pulse.py --dir "$dir/run" -- \
-        just rs test -p moq-audio --features capture,playback,pulseaudio --run-ignored only -E 'not test(/benchmark_/)'
-    python3 test/lib/pipewire.py --dir "$dir/pw" -- \
+    run python3 test/lib/pulse.py --dir "$dir/run" -- \
+        just rs test -p moq-audio --features capture,playback,pulseaudio,filter --run-ignored only -E 'not test(/benchmark_/)'
+    run python3 test/lib/pipewire.py --dir "$dir/pw" -- \
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
+    # Outside the audio wrappers, which clear DISPLAY.
+    finish
 
 # Compare a moq-net wire corpus with js/net after `just js install frozen`.
 [positional-arguments]
@@ -684,6 +725,11 @@ package-windows *args:
 package-nfpm *args:
     sh/rs/package-nfpm.sh "$@"
 
+# Generate the THIRD-PARTY-NOTICES a native artifact ships with cargo-about (see sh/notices.sh).
+[positional-arguments]
+notices *args:
+    sh/notices.sh "$@"
+
 # Build and package the moq-ffi native libraries, or only its bindings.
 [positional-arguments]
 package-ffi *args:
@@ -710,10 +756,10 @@ package-gst *args:
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
 
-# Count the deterministic benches' instructions under stock Valgrind with swole
+# Count the deterministic benches' instructions under SwoleSim, swole's simulator
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
-# `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
-# instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
+# `just rs instructions compare <base>` for each bench's change since a commit, `just rs
+# instructions inspect <benchmark> [<base>]` for where its cost is, or `just rs instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
 # benchmarks it names; bench/README.md has the rest.
 [positional-arguments]
 instructions *args:

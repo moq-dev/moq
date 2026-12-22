@@ -4,8 +4,12 @@
 //! makes Cargo compile the whole binary a second time without `cfg(test)`. Instead the
 //! test binary runs itself as the CLI, through [`moq`].
 
+mod adapt;
 mod auth_serve;
+mod echo_shaped;
 mod export;
+mod files;
+mod grant;
 mod identities;
 mod import;
 mod listen;

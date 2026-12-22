@@ -3,7 +3,8 @@
 //! [`Backend`] is the seam between frame input prep (capture + color conversion,
 //! owned by [`Encoder`](super::Encoder)) and the codec itself. Every backend
 //! takes a raw [`Frame`] and emits Annex-B with in-band parameter sets (SPS/PPS,
-//! plus VPS for H.265), the framing the matching catalog importer expects. Each
+//! plus VPS for H.265), or AV1 OBUs with an in-band sequence header, the framing
+//! the matching catalog importer expects. Each
 //! backend produces exactly one codec, so the producer can route its packets to
 //! the right importer.
 //!
@@ -14,14 +15,15 @@
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
 //! [`Backend`](super::Backend): only candidates that support the requested codec are
-//! considered, hardware (platform-gated) before the OpenH264 software fallback
-//! when this build enables it.
+//! considered, hardware (platform-gated) before the software fallbacks: OpenH264
+//! when this build enables it, then the built-in kodecs-h264.
 
 use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
 use crate::device::Drives;
 use crate::encode::Encoded;
-use crate::{Error, Frame};
+use crate::{Error, Frame, Size};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -84,23 +86,14 @@ pub(crate) trait Backend {
 	fn flush(&mut self) -> Result<(), Error>;
 
 	/// Submit one frame and collect everything it readied.
-	#[cfg(all(
-		test,
-		any(
-			feature = "openh264",
-			apple,
-			all(target_os = "android", feature = "mediacodec"),
-			all(target_os = "linux", feature = "vaapi"),
-		)
-	))]
+	#[cfg(all(test, any(feature = "openh264", apple, all(target_os = "linux", feature = "vaapi"),)))]
 	fn encode_all(&mut self, frame: &Frame, cut: bool) -> Result<Vec<Encoded>, Error> {
 		self.encode(frame, cut)?;
 		self.receive_all()
 	}
 
 	/// Flush and collect the tail.
-	#[cfg(test)]
-	#[allow(dead_code, reason = "only the platform backends' tests use it")]
+	#[cfg(all(test, apple))]
 	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		self.flush()?;
 		self.receive_all()
@@ -142,6 +135,12 @@ pub(crate) trait Backend {
 		false
 	}
 
+	/// The size it encodes at when that is not the configured one, which only a
+	/// config with a [`resize`](Config::resize) allows: the encoder scales to it.
+	fn size(&self) -> Option<Size> {
+		None
+	}
+
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
 	fn name(&self) -> &'static str;
 
@@ -163,12 +162,6 @@ pub(crate) trait Backend {
 
 /// Whether one NAL unit (header first, no start code) is a keyframe slice: an
 /// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
-#[cfg(any(
-	apple,
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
 fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	let Some(&header) = nal.first() else {
 		return false;
@@ -176,30 +169,56 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	match codec {
 		Codec::H264 => header & 0x1f == 5,
 		Codec::H265 => (16..=23).contains(&((header >> 1) & 0x3f)),
+		Codec::Av1 => unreachable!("AV1 has no NAL units"),
 	}
 }
 
-/// Whether an Annex-B access unit is a keyframe, for a backend whose codec API
-/// hands back only the bytes. Decided by the first slice, since every slice of a
+/// Whether an access unit is a keyframe, for a backend whose codec API hands back
+/// only the bytes. Annex-B is decided by the first slice, since every slice of a
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
-#[cfg(any(
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
-fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
+fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
+	if codec == Codec::Av1 {
+		return keyframe_obus(annexb);
+	}
 	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
 		annexb = &annexb[at + len..];
 		let Some(&header) = annexb.first() else { break };
 		let slice = match codec {
 			Codec::H264 => (1..=5).contains(&(header & 0x1f)),
 			Codec::H265 => (header >> 1) & 0x3f < 32,
+			Codec::Av1 => unreachable!("AV1 has no NAL units"),
 		};
 		if slice {
 			return keyframe_nal(codec, annexb);
 		}
 	}
 	false
+}
+
+/// Whether an AV1 temporal unit opens a group: its first OBU past the temporal
+/// delimiter is the sequence header every encoder here repeats on each keyframe,
+/// and on nothing else.
+fn keyframe_obus(unit: &[u8]) -> bool {
+	const TEMPORAL_DELIMITER: [u8; 2] = [2 << 3 | 0b10, 0];
+	const SEQUENCE_HEADER: u8 = 1;
+	let obus = unit.strip_prefix(&TEMPORAL_DELIMITER).unwrap_or(unit);
+	obus.first()
+		.is_some_and(|header| (header >> 3) & 0xf == SEQUENCE_HEADER)
+}
+
+/// Refuses a codec this backend does not encode. Selection already filters on
+/// [`Candidate::codecs`], so this answers only an open that went around it.
+#[cfg_attr(
+	not(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video"))
+	)),
+	expect(dead_code, reason = "only the backends short of some codec refuse")
+)]
+pub(crate) fn refuse_codec(name: &str, codec: Codec) -> Error {
+	Error::Unsupported(format!("{name} does not encode {codec}"))
 }
 
 /// Every encoder backend this crate has a name for, on any platform.
@@ -222,12 +241,13 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 ];
 
 /// Whether the backend called `name` reads, in place, the GPU surface this
 /// platform's render export hands over: a Vulkan image on Linux, a pixel buffer
 /// on Apple platforms, a Direct3D11 texture on Windows.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn reads_export(name: &str) -> bool {
 	HARDWARE.iter().any(|candidate| {
 		#[cfg(target_os = "linux")]
@@ -247,8 +267,8 @@ struct Candidate {
 	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
 	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
 	#[cfg_attr(
-		not(feature = "capture"),
-		allow(dead_code, reason = "only the `capture` feature uses it")
+		not(any(feature = "capture", test)),
+		expect(dead_code, reason = "only the `capture` feature uses it")
 	)]
 	cuts: bool,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
@@ -312,7 +332,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	Candidate {
 		name: vaapi::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: vaapi::Vaapi::open,
 		cuts: true,
 		drives: Drives::Render,
@@ -334,15 +354,24 @@ const HARDWARE: &[Candidate] = &[
 	},
 ];
 
-/// Software fallbacks compiled into this build. Only H.264 (OpenH264) has one;
-/// H.265 is hardware-only. A slice so a build can omit it entirely and future
-/// software codecs can slot in.
+/// Software fallbacks compiled into this build, in preference order. Only H.264
+/// has any: the faster OpenH264 when its feature is enabled, then the pure-Rust
+/// kodecs-h264 every build carries. H.265 and AV1 are hardware-only.
 const SOFTWARE: &[Candidate] = &[
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		codecs: &[Codec::H264],
+		open: kodecs_h264::KodecsH264::open,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -421,8 +450,8 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 /// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
 /// before opening one: every candidate it may fall to must promise it.
 #[cfg_attr(
-	not(feature = "capture"),
-	allow(dead_code, reason = "only the `capture` feature uses it")
+	not(any(feature = "capture", test)),
+	expect(dead_code, reason = "only the `capture` feature uses it")
 )]
 pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 	let attempts = attempts(codec, kind);
@@ -431,7 +460,7 @@ pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 
 /// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
 /// whether it is hardware.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool)> {
 	attempts(codec, kind)
 		.iter()
@@ -567,7 +596,7 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		all(target_os = "android", feature = "mediacodec"),
 		all(target_os = "linux", feature = "v4l2")
 	)),
-	allow(dead_code, reason = "only the backends that cannot confirm it refuse")
+	expect(dead_code, reason = "only the backends that cannot confirm it refuse")
 )]
 pub(crate) fn refuse_frame_drops(name: &str, why: &str) -> Error {
 	Error::Unsupported(format!("{name} cannot rule out frame drops: {why}"))
@@ -604,7 +633,7 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 #[cfg(test)]
 #[cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
+	expect(dead_code, reason = "only the `openh264` feature uses it")
 )]
 pub(crate) mod test_util {
 	/// What a scene cost an encoder held to `config.bitrate`, its cap.
@@ -647,6 +676,8 @@ pub(crate) mod test_util {
 	/// encoder that opens but cannot encode fails the test instead of skipping it.
 	pub(crate) fn spend(config: &crate::encode::Config, scene: Scene, retune: Option<u64>) -> Option<Spent> {
 		let mut encoder = crate::encode::Encoder::new(config).ok()?;
+		// Name the encoder measured, which on a host with several picks its own.
+		eprintln!("{scene:?} encodes on {}", encoder.applied().controls);
 		let size = crate::Size::new(config.width, config.height);
 		let fps = config.framerate.rounded() as usize;
 		let mut sizes = Vec::new();
@@ -741,7 +772,13 @@ pub(crate) mod test_util {
 	/// strokes on white, like text), the first keyframe rate control holds to a
 	/// few frames of the cap, and the controls the encoder applied. Joins every
 	/// second at 30 fps. `None` when the backend `config` names cannot open on
-	/// this machine.
+	/// this machine. rs/moq-android-test keeps a copy over the public API;
+	/// keep the two measuring alike.
+	#[cfg(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "linux", any(feature = "nvidia", feature = "v4l2", feature = "vaapi"))
+	))]
 	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
 		let config = crate::encode::Config {
 			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),
@@ -869,7 +906,7 @@ pub(crate) mod test_util {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use super::*;
@@ -1182,10 +1219,10 @@ mod tests {
 
 	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = config();
 		config.backend = Choice::Software;
-		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
+		assert_eq!(open(&config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
@@ -1242,17 +1279,14 @@ mod tests {
 		let idr = [
 			0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x06, 0x05, 0, 0, 1, 0x65, 0x88,
 		];
-		assert!(keyframe_annexb(Codec::H264, &idr));
+		assert!(keyframe_unit(Codec::H264, &idr));
 
 		let delta = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a];
-		assert!(!keyframe_annexb(Codec::H264, &delta));
+		assert!(!keyframe_unit(Codec::H264, &delta));
 
 		// Parameter sets with no slice are not a picture at all.
-		assert!(!keyframe_annexb(
-			Codec::H264,
-			&[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]
-		));
-		assert!(!keyframe_annexb(Codec::H264, &[]));
+		assert!(!keyframe_unit(Codec::H264, &[0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]));
+		assert!(!keyframe_unit(Codec::H264, &[]));
 	}
 
 	/// Every H.265 IRAP type (BLA, IDR, CRA) is a keyframe; a trailing picture is not.
@@ -1267,10 +1301,23 @@ mod tests {
 			annexb
 		};
 		for irap in 16..=23 {
-			assert!(keyframe_annexb(Codec::H265, &with_slice(irap)), "type {irap}");
+			assert!(keyframe_unit(Codec::H265, &with_slice(irap)), "type {irap}");
 		}
 		for trailing in [0, 1] {
-			assert!(!keyframe_annexb(Codec::H265, &with_slice(trailing)), "type {trailing}");
+			assert!(!keyframe_unit(Codec::H265, &with_slice(trailing)), "type {trailing}");
 		}
+	}
+
+	/// An AV1 keyframe is the unit that carries a sequence header, with or without
+	/// a temporal delimiter ahead of it.
+	#[test]
+	fn an_av1_keyframe_carries_a_sequence_header() {
+		let sequence = [0x0a, 2, 0, 0];
+		let frame = [0x32, 2, 0x10, 0];
+		assert!(keyframe_unit(Codec::Av1, &[&[0x12, 0][..], &sequence, &frame].concat()));
+		assert!(keyframe_unit(Codec::Av1, &[&sequence[..], &frame].concat()));
+		assert!(!keyframe_unit(Codec::Av1, &[&[0x12, 0][..], &frame].concat()));
+		assert!(!keyframe_unit(Codec::Av1, &[0x12, 0]));
+		assert!(!keyframe_unit(Codec::Av1, &[]));
 	}
 }

@@ -9,7 +9,8 @@
 //!   HTTP for MoQ broadcasts (an HTTP *server*). It indexes timed audio and fixed-geometry
 //!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
 //!   [`export`] for containers that need payloads and when the index probes a group.
-//!   Until the catalog declares `sync.interval`, a non-lazy server also holds
+//!   Until the catalog declares `sync.interval`, unless
+//!   [`export::Config::fallback_interval`] supplies one, a non-lazy server also holds
 //!   metadata subscriptions on its video and audio tracks, so an
 //!   on-demand publisher produces the media its interval is measured from.
 //!   It serves every request; gate access by layering your own middleware onto
@@ -25,9 +26,11 @@
 //! [`export`] need the `async` feature. The default `server` feature enables it.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
+#![recursion_limit = "256"]
 #![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "the docs link the gateways, which a poll-only build leaves out"
 	)
@@ -38,6 +41,8 @@ pub mod bench;
 mod error;
 #[cfg(feature = "async")]
 pub mod export;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod import;
 #[cfg(feature = "server")]

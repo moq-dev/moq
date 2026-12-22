@@ -1,14 +1,13 @@
 import { expect, test } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
 import { explore } from "../../common/bfs.ts";
-import { aliases, expired, primary, publishScreen, reconcile } from "./flow.ts";
+import { type Alias, aliases, confirm, expired, primary, publishScreen, reconcile } from "./flow.ts";
 
 // Keep the publisher and announcement stream independent. A leave can still be
-// in transit when the same identity returns, or when the connection disappears.
+// in transit when the same identity returns. The alias model below covers reconnects.
 type State = {
 	joined: boolean;
 	sharing: boolean;
-	connected: boolean;
 	published: number;
 	seen: number;
 	remotes: number;
@@ -16,11 +15,10 @@ type State = {
 };
 test("room membership, two participants with camera and screen, and delayed announcements", () => {
 	explore<State>({
-		initial: [{ joined: false, sharing: false, connected: true, published: 0, seen: 0, remotes: 0, local: 0 }],
+		initial: [{ joined: false, sharing: false, published: 0, seen: 0, remotes: 0, local: 0 }],
 		*next(s) {
 			yield ["join/leave", { ...s, joined: !s.joined }];
 			yield ["share/stop", { ...s, sharing: !s.sharing }];
-			yield ["disconnect/reconnect", { ...s, connected: !s.connected, seen: 0, remotes: 0 }];
 			function update(seen: number, local: number) {
 				let remotes = s.remotes;
 				for (const id of [1, 2]) {
@@ -34,14 +32,12 @@ test("room membership, two participants with camera and screen, and delayed anno
 			for (const local of [0, 1, 2]) if (s.local !== local) yield [`identity ${local}`, update(s.seen, local)];
 			for (const slot of [1, 2, 4, 8]) {
 				yield [`start/end ${slot}`, { ...s, published: s.published ^ slot }];
-				if (s.connected && (s.published ^ s.seen) & slot)
-					yield [`see start/end ${slot}`, update(s.seen ^ slot, s.local)];
+				if ((s.published ^ s.seen) & slot) yield [`see start/end ${slot}`, update(s.seen ^ slot, s.local)];
 			}
 		},
 		check(s) {
 			if (publishScreen(s.joined, () => s.sharing) !== (s.joined && s.sharing))
 				throw new Error("LeavingStopsPublishing");
-			if (!s.connected && (s.remotes || s.seen)) throw new Error("disconnect leaked subscriptions");
 			const expected = (s.seen & 3 ? 1 : 0) | (s.seen & 12 ? 2 : 0);
 			if (s.remotes !== (expected & ~s.local)) throw new Error("ghost or missing remote");
 		},
@@ -79,40 +75,68 @@ test("camera metadata takes priority and each chat window expires independently"
 	});
 });
 
-test("WatchingLiveAliases keeps the first path until that exact alias is withdrawn", () => {
-	const paths = ["camera", "camera.hang", "screen", "screen.hang"] as const;
-	type State = { published: number; connected: boolean; camera: string[]; screen: string[] };
+// One kind covers both: `aliases` and `confirm` see a single slot, and another kind only delays
+// the sync, so every joint trace projects onto one explored here. roster.test.ts covers routing
+// each announcement to its own kind.
+test("WatchingLiveAliases keeps the first path until that exact alias is withdrawn, across reconnects", () => {
+	const paths = ["camera", "camera.hang"];
+	// `listed`: the paths the listing reports present. A disconnect owes a retraction of each,
+	// delivered before that path can be reported again, and the listing syncs once nothing is
+	// owed and the connection has reported everything published.
+	type State = {
+		published: number;
+		listed: number;
+		owed: number;
+		connected: boolean;
+		synced: boolean;
+		slot: Alias<string>[];
+	};
+	const bitOf = (path: string) => 1 << paths.indexOf(path);
 	explore<State>({
-		initial: [{ published: 0, connected: true, camera: [], screen: [] }],
+		initial: [{ published: 0, listed: 0, owed: 0, connected: false, synced: false, slot: [] }],
 		*next(s) {
-			yield ["disconnect/reconnect", { ...s, connected: !s.connected, camera: [], screen: [] }];
-			for (const [i, path] of paths.entries()) {
-				const bit = 1 << i;
+			if (s.connected) yield ["disconnect", { ...s, connected: false, synced: false, owed: s.listed }];
+			else yield ["reconnect", { ...s, connected: true }];
+			if (s.connected && !s.synced && !s.owed && s.listed === s.published)
+				yield ["sync", { ...s, synced: true, slot: confirm(s.slot) }];
+			for (const path of paths) {
+				const bit = bitOf(path);
 				yield [`start/end ${path}`, { ...s, published: s.published ^ bit }];
-				const kind = path.startsWith("camera") ? "camera" : "screen";
-				const present = !!(s.published & bit);
-				if (!s.connected || s[kind].includes(path) === present) continue;
-				yield [`announce ${path}`, { ...s, [kind]: aliases(s[kind], path, present) }];
+				const owed = !!(s.owed & bit);
+				if (!owed && !(s.connected && (s.published ^ s.listed) & bit)) continue;
+				const present = !owed && !(s.listed & bit);
+				yield [
+					`announce ${path}`,
+					{
+						...s,
+						listed: s.listed ^ bit,
+						owed: s.owed & ~bit,
+						slot: aliases(s.slot, path, present, s.synced),
+					},
+				];
 			}
 		},
 		check(s, previous, action) {
-			for (const kind of ["camera", "screen"] as const) {
-				const before = previous?.[kind] ?? [];
-				const watching = s[kind][0];
-				if (!s.connected) {
-					expect(s[kind]).toEqual([]);
-					continue;
+			const before = previous?.slot ?? [];
+			const current = s.slot.map((a) => a.path);
+			const watching = current[0];
+			if (s.synced) {
+				expect(new Set(current)).toEqual(new Set(paths.filter((p) => s.listed & bitOf(p))));
+				for (const alias of s.slot) expect(alias.state).toBe("live");
+			} else {
+				// Unsynced, an alias known before the listing lost sync stays, and one discovered
+				// since stays only while listed, so a churning peer retains nothing extra.
+				const known = before.filter((a) => a.state !== "fresh").map((a) => a.path);
+				for (const path of known) expect(current).toContain(path);
+				for (const alias of s.slot) {
+					if (alias.state === "fresh") expect(s.listed & bitOf(alias.path)).not.toBe(0);
+					else expect(known).toContain(alias.path);
 				}
-				const expected = new Set(before);
-				for (const path of paths) {
-					if (action !== `announce ${path}` || !path.startsWith(kind)) continue;
-					if (expected.has(path)) expected.delete(path);
-					else expected.add(path);
-				}
-				expect(s[kind]).toEqual([...expected]);
-				if (expected.size) expect(expected.has(watching)).toBe(true);
-				if (expected.has(before[0])) expect(watching).toBe(before[0]);
 			}
+			if (current.includes(before[0]?.path)) expect(watching).toBe(before[0]?.path);
+			// An alias still published when the reconnect syncs keeps playing.
+			if (action === "sync" && before.length && s.published & bitOf(before[0].path))
+				expect(watching).toBe(before[0].path);
 		},
 	});
 });

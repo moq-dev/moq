@@ -1,6 +1,6 @@
 # The moq-cli crate ships as the moq system package.
 # Produces both .deb and .rpm from one definition.
-# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH.
+# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH, NOTICES_PATH.
 
 name: moq
 arch: ${ARCH}
@@ -22,6 +22,17 @@ contents:
     dst: /usr/bin/moq
     file_info:
       mode: 0755
+  # Binary redistributions must carry the notices of the third-party code it links.
+  - src: ${NOTICES_PATH}
+    dst: /usr/share/doc/moq/THIRD-PARTY-NOTICES
+    file_info:
+      mode: 0644
+  # Disabled until the operator enables it. It ships here, not with moq-relay,
+  # because it runs this package's binary.
+  - src: packaging/moq-cli/moq-auth.service
+    dst: /lib/systemd/system/moq-auth.service
+    file_info:
+      mode: 0644
 
 overrides:
   deb:

@@ -26,7 +26,7 @@ export type FromWorker =
 	| { type: "error"; message: string };
 
 // The slice of DedicatedWorkerGlobalScope we use; the DOM lib only types the window globals.
-const scope = self as unknown as {
+declare const self: {
 	postMessage(message: FromWorker, transfer?: Transferable[]): void;
 	addEventListener(type: "message", listener: (event: MessageEvent<ToWorker>) => void): void;
 };
@@ -34,12 +34,12 @@ const scope = self as unknown as {
 let reader: ReadableStreamDefaultReader<VideoFrame> | undefined;
 let source: MediaStreamTrack | undefined;
 
-scope.addEventListener("message", (event) => {
+self.addEventListener("message", (event) => {
 	void handle(event.data);
 });
 
 // Transferring the track detaches the main thread's copy, so report support before it sends one.
-scope.postMessage({ type: "ready", supported: "MediaStreamTrackProcessor" in globalThis });
+self.postMessage({ type: "ready", supported: "MediaStreamTrackProcessor" in globalThis });
 
 async function handle(msg: ToWorker): Promise<void> {
 	try {
@@ -53,7 +53,7 @@ async function handle(msg: ToWorker): Promise<void> {
 		}
 	} catch (err) {
 		stop();
-		scope.postMessage({ type: "error", message: `${err}` });
+		self.postMessage({ type: "error", message: `${err}` });
 	}
 }
 
@@ -74,12 +74,12 @@ async function pull(): Promise<void> {
 
 	if (!value) {
 		stop();
-		scope.postMessage({ type: "done" });
+		self.postMessage({ type: "done" });
 		return;
 	}
 
 	// Transferring detaches our handle, so the frame is the main thread's to close.
-	scope.postMessage({ type: "frame", frame: value, at }, [value]);
+	self.postMessage({ type: "frame", frame: value, at }, [value]);
 }
 
 function stop(): void {

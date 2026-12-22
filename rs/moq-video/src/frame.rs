@@ -170,7 +170,7 @@ pub struct DmaBufExport {
 	fd: OwnedFd,
 	#[cfg_attr(
 		not(feature = "render"),
-		allow(
+		expect(
 			dead_code,
 			reason = "the producer's lease, held so its buffer outlives the descriptor. Only the renderer ever reads it back out, through `into_parts`, so without that feature the field is pure keepalive rather than dead"
 		)
@@ -298,14 +298,12 @@ impl DmaBuf {
 	///
 	/// Clones share the descriptor and guard; exports duplicate the FD as needed.
 	/// External buffers refuse CPU download, including linear allocations.
-	#[cfg_attr(
-		not(test),
-		allow(dead_code, reason = "only tests build one until an external producer needs it")
-	)]
+	#[cfg(test)]
 	pub(crate) fn new<T: Send + Sync + 'static>(fd: OwnedFd, layout: DmaBufLayout, owner: T) -> Result<Self, Error> {
 		Self::adopt(layout, Arc::new(ExternalDmaBuf { fd, _owner: owner }))
 	}
 
+	#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
 		let DmaBufLayout {
 			format,
@@ -382,7 +380,7 @@ impl DmaBuf {
 }
 
 /// The format, tiling, and plane layout of an external DMA-BUF.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "vaapi", feature = "pipewire")))]
 #[derive(Clone, Debug)]
 pub(crate) struct DmaBufLayout {
 	/// DRM fourcc describing the pixel format.
@@ -397,10 +395,9 @@ pub(crate) struct DmaBufLayout {
 	pub(crate) color: Option<Color>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl DmaBufLayout {
 	/// Describe linear planes and set optional tiling and color fields afterward.
-	#[cfg(test)]
 	pub(crate) fn new(format: DrmFormat, size: Size, planes: Vec<DmaBufPlane>) -> Self {
 		Self {
 			format,
@@ -412,13 +409,13 @@ impl DmaBufLayout {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 struct ExternalDmaBuf<T: Send + Sync + 'static> {
 	fd: OwnedFd,
 	_owner: T,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl<T: Send + Sync + 'static> DmaBufFrame for ExternalDmaBuf<T> {
 	fn export(&self) -> std::io::Result<OwnedFd> {
 		self.fd.try_clone()
@@ -676,10 +673,7 @@ impl Surface {
 					}
 				}
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "the other surfaces exist only on some platforms and features"
-			)]
+			#[cfg(any(target_os = "linux", all(target_os = "android", feature = "mediacodec")))]
 			other => Surface::I420(other.to_i420()?.into_owned().resize(size)?),
 		};
 		resized.label(implied);
@@ -696,10 +690,12 @@ impl Surface {
 	pub fn into_i420(self) -> Result<I420, Error> {
 		match self {
 			Surface::I420(i420) => Ok(i420),
-			#[allow(
-				unreachable_patterns,
-				reason = "the other surfaces exist only on some platforms and features"
-			)]
+			#[cfg(any(
+				apple,
+				target_os = "windows",
+				target_os = "linux",
+				all(target_os = "android", feature = "mediacodec")
+			))]
 			other => Ok(other.to_i420()?.into_owned()),
 		}
 	}
@@ -1030,13 +1026,8 @@ impl I420 {
 
 	/// Pack strided Y/U/V planes (4:2:0, full-size luma, half-size chroma) into a
 	/// tightly-packed I420 buffer. `y_stride` / `uv_stride` are the source row
-	/// strides, which a decoder may pad wider than the visible width. Used by the
-	/// software H.264 decode backend, whose `DecodedYUV` exposes strided planes.
-	/// Width and height must be even (4:2:0 chroma).
-	#[cfg_attr(
-		not(feature = "openh264"),
-		allow(dead_code, reason = "only the `openh264` feature uses it")
-	)]
+	/// strides, which a decoder may pad wider than the visible width; the last row
+	/// may end at its last sample. Width and height must be even (4:2:0 chroma).
 	pub(crate) fn from_planes(
 		y: &[u8],
 		u: &[u8],
@@ -1055,10 +1046,12 @@ impl I420 {
 			)));
 		}
 		let y_need = y_stride
-			.checked_mul(h)
+			.checked_mul(h - 1)
+			.and_then(|len| len.checked_add(w))
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: luma plane length overflows")))?;
 		let uv_need = uv_stride
-			.checked_mul(ch)
+			.checked_mul(ch - 1)
+			.and_then(|len| len.checked_add(cw))
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: chroma plane length overflows")))?;
 		if y.len() < y_need || u.len() < uv_need || v.len() < uv_need {
 			return Err(Error::codec(anyhow::anyhow!(
@@ -3656,6 +3649,16 @@ mod tests {
 		assert_eq!(frame.y(), &(1..=16).collect::<Vec<_>>());
 		assert_eq!(frame.u(), &[21, 22, 23, 24]);
 		assert_eq!(frame.v(), &[31, 32, 33, 34]);
+
+		// The last row may stop at its last sample, but no sooner.
+		let size = Size::new(4, 4);
+		let trimmed = I420::from_planes(&y[..25], &u[..6], &v[..6], 7, 4, size).unwrap();
+		assert_eq!(trimmed.data(), frame.data());
+		assert!(I420::from_planes(&y[..24], &u, &v, 7, 4, size).is_err());
+		assert!(I420::from_planes(&y, &u, &v[..5], 7, 4, size).is_err());
+
+		let packed = I420::from_planes(frame.y(), frame.u(), frame.v(), 4, 2, size).unwrap();
+		assert_eq!(packed.data(), frame.data());
 	}
 
 	/// The conversion picks its matrix by resolution, matching what a player

@@ -142,7 +142,7 @@ fn route_datagram(
 				panic!("expected a datagram");
 			};
 			assert_ne!(datagram.path, PathId::ZERO, "path 0's datagram boxed");
-			assert_eq!(datagram.local_ip, local_ip);
+			assert_eq!(datagram.datagram.local_ip, local_ip);
 			assert_eq!(datagram.datagram.first_decode.len(), data.len());
 			Some((ch, datagram.path))
 		}
@@ -756,15 +756,10 @@ fn path_datagram_keeps_every_packet_and_its_metadata() {
 		else {
 			panic!("expected a path's datagram");
 		};
-		let OtherEvent::PathDatagram(PathDatagram {
-			path,
-			local_ip: at,
-			datagram,
-		}) = *event
-		else {
+		let OtherEvent::PathDatagram(PathDatagram { path, datagram }) = *event else {
 			panic!("expected a path's datagram");
 		};
-		assert_eq!((got, path, at), (ch, PathId(2), local_ip));
+		assert_eq!((got, path, datagram.local_ip), (ch, PathId(2), local_ip));
 		assert_eq!((datagram.now, datagram.arrival), (now, arrival));
 		assert_eq!((datagram.remote, datagram.ecn), (remote, Some(EcnCodepoint::Ce)));
 		assert_eq!(datagram.first_decode.len(), first);

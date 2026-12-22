@@ -83,13 +83,18 @@ impl Links {
 		self.0.push((dialer.node().get(), acceptor.node().get(), pair));
 	}
 
+	fn between(&self, a: &origin::Producer, b: &origin::Producer) -> usize {
+		let (a, b) = (a.node().get(), b.node().get());
+		self.0
+			.iter()
+			.position(|(x, y, _)| (*x, *y) == (a, b) || (*x, *y) == (b, a))
+			.expect("no such link")
+	}
+
 	/// Close the session between `a` and `b`, and forget it.
 	fn cut(&mut self, a: &origin::Producer, b: &origin::Producer) {
-		let (a, b) = (a.node().get(), b.node().get());
-		let between = |(x, y, _): &(u64, u64, MockPair)| (*x, *y) == (a, b) || (*x, *y) == (b, a);
-		let (_, _, pair) = self.0.iter().find(|link| between(link)).expect("no such link");
-		cut(pair);
-		self.0.retain(|link| !between(link));
+		let index = self.between(a, b);
+		cut(&self.0.swap_remove(index).2);
 	}
 
 	/// `node` dies: every session it holds closes.
@@ -469,7 +474,7 @@ impl Lan {
 /// At the cut `lan[0]` moves onto the route through the CDN at once: its reader's
 /// announcement stays. `cdn[0]` reached the local broadcast through `lan[0]`, so it offered
 /// it nothing until the cut, and `lan[0]` shows it unavailable until that route lands, here
-/// in the same instant. The subscription the closed session carried reads on through the
+/// one uplink round trip later. The subscription the closed session carried reads on through the
 /// CDN.
 #[kio::test]
 async fn a_partitioned_lan_reaches_itself_through_the_cdn_and_heals() {
@@ -498,6 +503,13 @@ async fn a_partitioned_lan_reaches_itself_through_the_cdn_and_heals() {
 	let identity = start[0].identity.clone();
 
 	let [lan0, lan1] = lan.lan.clone();
+	// Give the detour a round trip. Otherwise the coalescing route cursor can
+	// receive both updates before the watcher runs at the instant of the cut.
+	let uplink = lan.links.between(&lan0, &lan.cdn[0]);
+	lan.links.0[uplink]
+		.2
+		.client_transport
+		.set_latency(Duration::from_millis(10));
 	let cut_at = kio::clock::now();
 	lan.links.cut(&lan0, &lan1);
 	quiesce().await;
@@ -849,8 +861,7 @@ async fn a_grant_union_crosses_the_scoped_boundary_each_way() {
 
 	let wide = uplink.client.auth().add("wide").unwrap();
 	wide.answered().await.unwrap();
-	// A dialer announcing outside its union closes its session, so `other/z` waits on the
-	// wide grant.
+	// Announced once the wide grant covers it, so the dialer never withholds `other/z`.
 	let outside = publisher.route("other/z", origin::RouteOptions::hidden()).unwrap();
 	outside.announce().unwrap();
 	kio::clock::sleep(Duration::from_secs(5)).await;

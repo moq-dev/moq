@@ -25,7 +25,7 @@ def main():
     start = time.monotonic()
     groups = messages = 0
     with (run / "samples.jsonl").open("w") as samples:
-        remaining = 50
+        remaining = 100
         while remaining:
             # Wait for actual delivery before stopping the reader. The bench's
             # duration bounds a failed join even if it never reports a group.

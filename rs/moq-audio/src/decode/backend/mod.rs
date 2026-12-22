@@ -8,10 +8,12 @@
 //! that does not advertise the catalog rendition, and refuses when none opens
 //! the track. Which backend decodes a codec stays the library's choice. The
 //! platform tier is AudioToolbox on macOS and iOS, and on Windows Media
-//! Foundation, which advertises only what the software tier can't decode:
-//! HE-AAC signaled in its config, multichannel AAC-LC, and AC-3/E-AC-3. The
-//! software tier is libopus for Opus, a passthrough for PCM, and symphonia for
-//! AAC-LC mono and stereo.
+//! Foundation, which advertises HE-AAC signaled in its config and multichannel
+//! AAC-LC, and AC-3/E-AC-3 for a host that registers a Dolby decoder with PCM
+//! output. The software tier is libopus for Opus, a passthrough for PCM,
+//! symphonia for AAC-LC mono and stereo, oxideav-aac for the AAC symphonia
+//! refuses (multichannel, and HE-AAC signaled in its config), and oxideav for
+//! AC-3 and E-AC-3.
 
 use hang::catalog::{AudioCodec, AudioConfig};
 
@@ -28,6 +30,8 @@ mod audiotoolbox;
 mod libopus;
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+mod oxideav;
+mod oxideav_aac;
 mod pcm;
 mod symphonia;
 
@@ -140,6 +144,18 @@ const SOFTWARE: &[Candidate] = &[
 		supports: |config| matches!(config.codec, AudioCodec::AAC(_)),
 		configured: |config| symphonia::Symphonia::configuration(config).is_ok(),
 		open: symphonia::Symphonia::open,
+	},
+	Candidate {
+		name: oxideav_aac::NAME,
+		supports: oxideav_aac::supports,
+		configured: |config| oxideav_aac::OxideavAac::configuration(config).is_ok(),
+		open: oxideav_aac::OxideavAac::open,
+	},
+	Candidate {
+		name: oxideav::NAME,
+		supports: oxideav::supports,
+		configured: |config| oxideav::Oxideav::configuration(config).is_ok(),
+		open: oxideav::Oxideav::open,
 	},
 ];
 

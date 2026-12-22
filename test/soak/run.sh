@@ -29,13 +29,9 @@ if [[ $backend == both ]]; then
     exit "$status"
 fi
 args=()
-limits=()
 case "$backend" in
-    tokio) ;;
-    uring)
-        args=(--runtime-workers 1 --runtime-io-uring)
-        limits=(--max worker_tasks=0)
-        ;;
+    tokio) args=(--runtime-workers 2) ;;
+    uring) args=(--runtime-workers 1 --runtime-io-uring) ;;
     *)
         echo "expected tokio, uring or both" >&2
         exit 2
@@ -77,4 +73,4 @@ for pid in "$relay" "$churn" "$publisher"; do
     fi
 done
 python3 test/lib/growth.py judge "$HARNESS_RUN/samples.jsonl" --warmup "$warmup" --max rss=65536 --max allocated=12288 \
-    --max fds=0 --max tasks=0 "${limits[@]}" --report "$HARNESS_RUN/report.json"
+    --max fds=0 --max tasks=0 --max worker_tasks=0 --min-samples 100 --report "$HARNESS_RUN/report.json"

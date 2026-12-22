@@ -1,7 +1,6 @@
 use super::*;
 use crate::testing::*;
 use moq_net::frame::Frame;
-use moq_video::Output;
 
 #[test]
 fn an_ambiguous_timestamp_does_not_pollute_other_frame_timings() {
@@ -61,7 +60,10 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		short_side: 120,
 		size: moq_video::Size::new(160, 120),
 		bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
+		codec: moq_video::encode::Codec::H264,
 		framerate: None,
+		cadence: crate::catalog::Cadence::All,
+		fallback: false,
 	};
 	let active = crate::active::Producer::default();
 	let rung = Rung {
@@ -71,12 +73,18 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 			broadcast.clone(),
 			"video".into(),
 			config.clone(),
-			moq_video::decode::Config::new(),
+			crate::feed::VideoOptions {
+				decoder: moq_video::decode::Config::new(),
+				latest: None,
+				decoded: crate::active::Decoded::default(),
+			},
 		),
 		broadcast,
 		scale: hang::container::TIMESCALE,
 		media: Video {
 			rendition: active.rendition(&info),
+			anchor: Default::default(),
+			warm: None,
 			info,
 			config,
 			transcode: crate::Config {
@@ -405,6 +413,42 @@ async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_l
 	drop(video);
 }
 
+#[tokio::test]
+async fn stalled_fetch_releases_the_session_and_retries_the_group() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (mut rung, source, _retire) = idle_rung();
+	rung.media.transcode.sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
+	let mut activity = rung.media.active.consume();
+	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+	let video = source.create_track("video", info.clone()).unwrap();
+	let mut group = media_group(&video, Open::Append, frames(0, 1));
+	let track = source.create_track("out", info).unwrap();
+	let fills = track.requests();
+	let limit = Semaphore::new(1);
+
+	let (mut serving, reader) = open_fetch(&rung, &track, &fills, &limit).await;
+	assert!(activity.try_next().unwrap().encoding);
+	assert_eq!(limit.available_permits(), 0);
+	assert_eq!(rung.media.transcode.sessions.available(), 0);
+	drop(reader);
+	assert!(futures::poll!(&mut serving).is_pending());
+	clock.advance(GROUP_STALL * 2).unwrap();
+	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert!(!activity.try_next().unwrap().encoding);
+
+	// Retry the same key. A cached partial group would never request another fill.
+	let (mut serving, mut reader) = open_fetch(&rung, &track, &fills, &limit).await;
+	assert!(activity.try_next().unwrap().encoding);
+	clock.advance(GROUP_STALL * 2).unwrap();
+	assert!(futures::poll!(&mut serving).is_pending(), "a reader holds the group");
+	extend(&mut group, frames(1, 1));
+	group.finish().unwrap();
+	serving.await.unwrap();
+	assert!(reader.read_frame().await.unwrap().is_some());
+	assert!(reader.read_frame().await.unwrap().is_none());
+	assert_eq!(reader.finished().await.unwrap(), 2);
+}
+
 /// A reader's time start inside a source group gets that whole group, from its start, rather
 /// than a drop because no group starts at the time itself, which would start it past the group.
 #[tokio::test]
@@ -541,7 +585,7 @@ async fn a_time_start_in_a_pause_starts_at_the_end_of_the_group_before_it() {
 	let (_drainer, draining) = Retire::channel();
 	spawn_fill(&mut tasks, rung.clone(), fill, Arc::new(Semaphore::new(1)), draining);
 	// The fills that follow, as the pause past the group's End.
-	let (_finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (_finished, mut finishing) = tokio::sync::watch::channel(None);
 	let serving = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	let first = reader.next_group().await.unwrap().expect("a group past the time");
 	assert_eq!(first.start, 60 * FRAME, "starts past the paused group, never back at 0");
@@ -742,7 +786,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 		.unwrap();
 	seven.finish().unwrap();
 
-	let (finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	let wait = std::time::Duration::from_secs(5);
 	assert!(
@@ -757,7 +801,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 				kio::clock::timeout(wait, source_fills.requested_fill()).await.is_err(),
 				"group 8 still waits while the live path serves"
 			);
-			finished.send(true).unwrap();
+			finished.send(Some(Ended::Unfinished)).unwrap();
 		}
 		false => retire.send(true).unwrap(),
 	}
@@ -776,7 +820,7 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 	// drain can't wait for one, so the rest of the fill is refused with it, not named lost.
 	requested.drop_groups(8..9);
 	// The live path ends too, as it does beside the drain in `serve`, which ends the refusals.
-	finished.send(true).unwrap();
+	finished.send(Some(Ended::Retired)).unwrap();
 	kio::clock::timeout(wait, &mut running)
 		.await
 		.expect("the drain finishes")
@@ -1094,7 +1138,7 @@ async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 		.unwrap();
 	let fills = track.requests();
 	retire.send(true).unwrap();
-	let (finished, mut finishing) = tokio::sync::watch::channel(false);
+	let (finished, mut finishing) = tokio::sync::watch::channel(None);
 	let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
 	// Past the drain's pass over what was already queued.
 	kio::clock::sleep(std::time::Duration::from_millis(10)).await;
@@ -1110,7 +1154,7 @@ async fn a_retired_rung_refuses_a_late_fetch_at_once() {
 		"refused retryably: {fetched:?}"
 	);
 
-	finished.send(true).unwrap();
+	finished.send(Some(Ended::Retired)).unwrap();
 	kio::clock::timeout(wait, &mut running)
 		.await
 		.expect("the drain finishes")
@@ -1325,16 +1369,6 @@ fn before_any_group_only_open_ranges_and_live_joins_reach_live() {
 	assert!(!reaches(Start::Time(3), Some(4), Some(5)));
 }
 
-/// A fetched NVDEC group reaches the encoder at native size when
-/// CPU output is forced, rather than being resized in the decoder first.
-#[test]
-fn forced_cpu_skips_the_decoder_scaler() {
-	let size = moq_video::Size::new(160, 120);
-
-	assert_eq!(scale_hint(size, Output::Cpu), None);
-	assert_eq!(scale_hint(size, Output::Native), Some(size));
-}
-
 /// A frame that reached the group is billable even when a later frame in the
 /// same batch fails: it is on the track and a consumer may already have read
 /// it, so the meters must not lose it with the error.
@@ -1345,7 +1379,10 @@ async fn write_banks_the_frames_that_reached_the_group() {
 		short_side: 120,
 		size: moq_video::Size::new(160, 120),
 		bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
+		codec: moq_video::encode::Codec::H264,
 		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
+		cadence: crate::catalog::Cadence::All,
+		fallback: false,
 	};
 
 	let active = crate::active::Producer::default();

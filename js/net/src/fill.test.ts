@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Once } from "@moq/signals";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
@@ -11,13 +12,22 @@ import { checkFlight } from "./flight.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual } from "./mock.ts";
+import { createMockTransportPair, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import type { FillGroups, Producer, Requests, Subscription } from "./track.ts";
+import {
+	type FillGroups,
+	type Producer,
+	type Requests,
+	type Subscriber,
+	type Subscription,
+	Producer as TrackProducer,
+} from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -87,6 +97,9 @@ const unwritable = {
 	createHeader: () => {
 		throw new Error("unwritable");
 	},
+	createMetadata: () => {
+		throw new Error("unwritable");
+	},
 	createGroup: () => {
 		throw new Error("unwritable");
 	},
@@ -99,6 +112,7 @@ const unwritable = {
 	dropGroups: () => {},
 	skipGroups: () => {},
 	skipUnclaimed: () => {},
+	idle: () => {},
 };
 
 const history: Subscription = withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" });
@@ -166,6 +180,47 @@ test("fill: without a handler, a fetch of an uncached group fails at once", asyn
 test("fill: without a handler, a fetch of a group not written yet fails at once, as in Rust", async () => {
 	const { broadcast } = resumed(5n);
 	await expect(wireOf(broadcast).fetchGroup("video", 9n)).rejects.toBeInstanceOf(NotFound);
+	broadcast.close();
+});
+
+test("fill: a dropped or skipped group fails a fetch before and during its fill", async () => {
+	for (const skip of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		if (skip) requests.skipGroups(2n, 3n);
+		else requests.dropGroups(2n, 3n);
+		await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toMatchObject({
+			code: skip ? StreamCode.Skip : StreamCode.NotFound,
+		});
+		requests.close();
+		broadcast.close();
+
+		const next = resumed(5n);
+		const pendingRequests = next.track.requests();
+		const fetching = wireOf(next.broadcast).fetchGroup("video", 2n);
+		const fill = await pendingRequests.requestedFill();
+		if (!fill) throw new Error("no fill of groups");
+		if (skip) pendingRequests.skipGroups(2n, 3n);
+		else pendingRequests.dropGroups(2n, 3n);
+		await expect(fetching).rejects.toMatchObject({ code: skip ? StreamCode.Skip : StreamCode.NotFound });
+		pendingRequests.close();
+		next.broadcast.close();
+	}
+});
+
+test("fill: a stale group remains refillable after its old verdict", async () => {
+	const { broadcast, track } = resumed(1n);
+	const requests = track.requests();
+	hooks.dropTrackGroups(track, 0n, 1n, staleHole(1_000));
+	const fetching = wireOf(broadcast).fetchGroup("video", 0n);
+	const fill = await requests.requestedFill();
+	if (!fill) throw new Error("no fill of groups");
+	const group = defined(fill.accept(0n));
+	group.writeFrame({ payload: enc.encode("refilled"), timestamp: Timestamp.unscaled(0n) });
+	group.finish();
+	fill.close();
+	expect(await frames(await fetching)).toEqual(["refilled"]);
+	requests.close();
 	broadcast.close();
 });
 
@@ -474,7 +529,7 @@ test("fill: a gap below a group that fails after a probe is asked", async () => 
 	await yieldNow();
 	const next = ordered.nextGroup();
 	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
-	expect(fill && [fill.start, fill.end]).toEqual([0n, 2n]);
+	expect(fill && [fill.start, fill.end]).toEqual([0n, 5n]);
 
 	fill?.close();
 	reader.close();
@@ -611,26 +666,106 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	// not, so what it left queued fails as never produced.
 	track.finish();
 	requests.close();
-	await expect(b).rejects.toMatchObject({ code: StreamCode.NotFound, message: "group never produced" });
+	await expect(b).rejects.toMatchObject({ code: StreamCode.Skip, message: "group was skipped" });
 	// The last handler left, so a miss fails at once again.
-	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
+	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toMatchObject({ code: StreamCode.Skip });
 
 	broadcast.close();
 });
 
-test("fill: a held handler keeps no track open, and its fill loop ends with the track", async () => {
+test("fill: a released track's handler serves its history until the broadcast closes", async () => {
 	for (const finished of [false, true]) {
 		const { broadcast, track } = resumed(5n);
 		const requests = track.requests();
 		const waiting = requests.requestedFill();
-		const reader = track.subscribe(history);
 		if (finished) track.finish();
 		track.close();
+		expect(await Promise.race([waiting, yieldNow().then(() => "serving")])).toBe("serving");
+		broadcast.close();
 		expect(await waiting).toBeUndefined();
 		expect(await requests.requestedFill()).toBeUndefined();
-		// Its readers end with the track, the handle still held.
-		const ended = drain(reader).then(() => true);
-		expect(await Promise.race([ended, yieldNow().then(() => false)])).toBe(true);
+	}
+});
+
+test("fill: a reader from before a release or after it reads the history its handler fills, then ends as the track did", async () => {
+	for (const [finished, late] of [
+		[false, false],
+		[true, false],
+		[false, true],
+		[true, true],
+	]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		const early = late ? undefined : track.subscribe(history);
+		if (finished) track.finish();
+		track.close();
+		const reader = early ?? broadcast.consume().track("video").subscribe(history);
+		const fills = respond(requests, new Map([[2n, ["old"]]]));
+		const starts: bigint[] = [];
+		let ended: unknown;
+		try {
+			for (let group = await reader.recvGroup(); group; group = await reader.recvGroup()) {
+				starts.push(group.start);
+				group.close();
+			}
+		} catch (err) {
+			ended = err;
+		}
+		// The held group as it was, then the one filled.
+		expect(starts).toEqual([5n, 2n]);
+		expect(fills.length).toBeGreaterThan(0);
+		// A finished track ends the read cleanly; a released one ends it as its release did.
+		if (finished) expect(ended).toBeUndefined();
+		else expect(ended).toBe(hooks.trackReleased(track).peek());
+		broadcast.close();
+	}
+});
+
+test("fill: a released track no broadcast keeps ends its fill loop with it", async () => {
+	const track = new TrackProducer("video", { maxAge: null });
+	const requests = track.requests();
+	const waiting = requests.requestedFill();
+	track.close();
+	expect(await waiting).toBeUndefined();
+	expect(await requests.requestedFill()).toBeUndefined();
+});
+
+test("fill: a released track's history serves a fetch below its cut, and nothing past it", async () => {
+	const { broadcast, track } = resumed(5n);
+	const requests = track.requests();
+	track.close();
+	const fills = respond(requests, new Map([[2n, ["old"]]]));
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 5n))).toEqual(["live 5"]);
+	await expect(wireOf(broadcast).fetchGroup("video", 6n)).rejects.toBeInstanceOf(NotFound);
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+
+	// Once its handler leaves, only what the cache holds is left.
+	requests.close();
+	expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_released_track_takes_fills_but_no_other_writes`.
+test("fill: a released track takes fills below its cut but no other writes from its handler", async () => {
+	for (const finished of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		if (finished) track.finish();
+		track.close();
+
+		const payload = enc.encode("late");
+		for (const key of [2n, 5n, 6n]) {
+			const timestamp = Timestamp.unscaled(key);
+			expect(() => requests.createGroup({ payload, timestamp })).toThrow("track is closed");
+			expect(() => requests.createFrame({ size: payload.byteLength, timestamp })).toThrow("track is closed");
+		}
+
+		// Nothing refused was cached, so the fetch still asks the handler, whose fill lands.
+		const fills = respond(requests, new Map([[2n, ["old"]]]));
+		expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+		requests.close();
 		broadcast.close();
 	}
 });
@@ -1125,7 +1260,7 @@ test("fill: a reader joins a fill still served after its handler's handle closed
 	expect(await frames(await first)).toEqual(["shared"]);
 	expect(await frames(await second)).toEqual(["shared"]);
 	// With the fill answered and no handle open, a new miss fails at once again.
-	await expect(wireOf(broadcast).fetchGroup("video", 3n)).rejects.toBeInstanceOf(NotFound);
+	await expect(wireOf(broadcast).fetchGroup("video", 3n)).rejects.toMatchObject({ code: StreamCode.Skip });
 
 	broadcast.close();
 });
@@ -2490,3 +2625,146 @@ test("fill: a fill answers what the cache holds whole without the handler", asyn
 test("fill: the archive resumes at the rider's frame", async () => {
 	await checkFlight((fill) => serve(fill, new Map([[2n, ["c0", "c1", "c2", "c3", "c4"]]])));
 });
+
+// A received copy with no fill handler, whose feed reports no start: what its readers miss is refused
+// at once, as the Rust `FillState::join` finds it unfillable, but only once the live feed no longer
+// owes it.
+function handlerless(): { broadcast: BroadcastProducer; track: Producer; write: (key: bigint) => void } {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	hooks.receiveTrack(track);
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(track, key);
+		group.writeFrame({ payload: enc.encode(`${key}`), timestamp: Timestamp.unscaled(key) });
+		group.finish();
+	};
+	return { broadcast, track, write };
+}
+
+// Every item an ordered reader hands out right now.
+function items(ordered: ReturnType<Subscriber["ordered"]>): string[] {
+	const read: string[] = [];
+	for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+		read.push(item.kind === "gap" ? `gap ${item.start}..${item.end}` : `group ${item.group?.start}`);
+	return read;
+}
+
+test("fill: a handler-less received copy invents no gap below a live join's first arrival", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const ordered = track.subscribe(withMax({ ranges: [{}], delay: { max: Duration.secs(3600) } })).ordered();
+	await clock.advance(Duration.ZERO);
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual(["group 4"]);
+	await clock.advance(Duration.secs(30));
+	expect(items(ordered)).toEqual([]);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a handler-less received copy refuses a miss only once the feed's grace passes it", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const ordered = track
+		.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }))
+		.ordered();
+	await clock.advance(Duration.ZERO);
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	// The groups below may still land out of order, so nothing is refused yet.
+	expect(items(ordered)).toEqual([]);
+	write(2n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual([]);
+	await clock.advance(Duration.secs(30));
+	expect(items(ordered)).toEqual(["gap 0..2", "group 2", "gap 3..4", "group 4"]);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a handler-less received copy's ordered reader keeps no refusal it passed", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const subscriber = track.subscribe(withMax({ ranges: [{ start: 0n }], delay: { max: Duration.secs(3600) } }));
+	const ordered = subscriber.ordered();
+	write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(items(ordered)).toEqual(["group 0"]);
+	let most = 0;
+	for (let key = 2n; key <= 40n; key += 2n) {
+		write(key);
+		await clock.advance(Duration.secs(30));
+		expect(items(ordered)).toEqual([`gap ${key - 1n}..${key}`, `group ${key}`]);
+		most = Math.max(most, hooks.fillRuns(subscriber));
+	}
+	// Each refusal is let go once told, so the reader holds at most the last few.
+	expect(most).toBeLessThanOrEqual(2);
+	ordered.close();
+	broadcast.close();
+});
+
+test("fill: a second reader joins a fill its handler left before refusing the miss", async () => {
+	using clock = manual();
+	const { broadcast, track, write } = handlerless();
+	const requests = track.requests();
+	const budget = withMax({ ranges: [{}], delay: { max: Duration.secs(3600) } });
+	const first = track.subscribe(budget).ordered();
+	write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(items(first)).toEqual([]);
+	// Taken as soon as the reader asks, or never.
+	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
+	if (!fill) throw new Error("no fill");
+	expect([fill.start, fill.end]).toEqual([0n, 4n]);
+	// The handler leaves, but the fill it took still brings what it asked.
+	requests.close();
+	const second = track.subscribe(budget).ordered();
+	await clock.advance(Duration.ZERO);
+	expect(items(second)).toEqual([]);
+	serve(fill, new Map([[2n, ["2"]]]));
+	await clock.advance(Duration.ZERO);
+	const read = items(second);
+	expect(read.indexOf("group 2")).toBeGreaterThanOrEqual(0);
+	expect(read.indexOf("group 2")).toBeLessThan(read.indexOf("group 4"));
+	first.close();
+	second.close();
+	broadcast.close();
+});
+
+// Each way a bounded read below a declared start ends: the grace passes, the miss lands late, or
+// the feed goes away.
+for (const ending of ["grace", "late", "cached"] as const) {
+	test(`fill: a handler-less miss below the feed's declared start waits for its feed (${ending})`, async () => {
+		using clock = manual();
+		const { broadcast, track, write } = handlerless();
+		const subscriber = track.subscribe(withMax({ ranges: [{ start: 0n, end: 1n }], delay: { max: null } }));
+		const ordered = subscriber.ordered();
+		hooks.startTrack(track, { start: 10n, requested: 0n });
+		write(10n);
+		expect(hooks.sourceStart(subscriber)).toBe(10n);
+		const next = ordered.nextItem();
+		await clock.advance(Duration.ZERO);
+		// A declared start promises nothing: group 0 may still arrive.
+		expect(await settlesWithin(next, clock)).toBe(false);
+		if (ending === "grace") {
+			await clock.advance(Duration.secs(30));
+			// Its range ends past key 1, inclusive.
+			expect(await next).toMatchObject({ kind: "gap", start: 0n, end: 2n, error: expect.any(NotFound) });
+		} else if (ending === "late") {
+			write(1n);
+			write(0n);
+			expect(await next).toMatchObject({ kind: "group", group: { start: 0n } });
+			expect(await ordered.nextItem()).toMatchObject({ kind: "group", group: { start: 1n } });
+		} else {
+			// Nothing feeds the copy anymore, so nothing is owed: refused at once.
+			hooks.cacheTrack(track);
+			expect(await settlesWithin(next, clock)).toBe(true);
+			expect(await next).toMatchObject({ kind: "gap", start: 0n, end: 2n, error: expect.any(NotFound) });
+		}
+		expect(await settlesWithin(ordered.nextItem(), clock)).toBe(true);
+		expect(await ordered.nextItem()).toBeUndefined();
+		ordered.close();
+		broadcast.close();
+	});
+}

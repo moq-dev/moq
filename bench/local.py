@@ -86,7 +86,7 @@ def main():
         parser.error("each checkout must be a distinct existing directory")
     if not os.environ.get("BENCH_LOCK_HELD"):
         command = [sys.executable, str(ROOT / "bench/local.py"), *sys.argv[1:]]
-        os.execvp("bash", ["bash", str(ROOT / "bench/lock.sh"), *command])
+        os.execvp("bash", ["bash", (ROOT / "bench/lock.sh").as_posix(), *command])
     # Every checkout runs solo, so a concurrent run is compared against its own baseline.
     groups = [[checkout] for checkout in checkouts] + ([checkouts] if len(checkouts) > 1 else [])
 
@@ -121,7 +121,7 @@ def main():
                             process = subprocess.Popen(
                                 [
                                     "bash",
-                                    str(ROOT / "sh/local.sh"),
+                                    (ROOT / "sh/local.sh").as_posix(),
                                     sys.executable,
                                     str(Path(__file__).resolve()),
                                     "--started",

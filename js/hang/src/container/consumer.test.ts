@@ -1789,6 +1789,28 @@ const durationFormat: ContainerFormat = {
 	},
 };
 
+test("a quiet audio successor releases an open group at the playback deadline", async () => {
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
+	const consumer = new Consumer(replay(track), {
+		format: new LegacyFormat("audio"),
+		delay: { max: Duration.millis(50) },
+	});
+	try {
+		const first = hooks.createEmpty(track, 0n);
+		first.writeFrame({ payload: encodeLegacy(0), timestamp: Time.Timestamp.fromMicros(0) });
+		expect((await nextFrame(consumer))?.group).toBe(0n);
+		const pending = nextFrame(consumer);
+		writeGroupWithLegacyFrames(track, 1n, [40_000]);
+		await clock.advance(Duration.millis(49));
+		expect(await poll(pending)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		expect(await poll(pending)).toMatchObject({ group: 1n });
+	} finally {
+		consumer.close();
+		track.close();
+	}
+});
+
 test("Consumer duration-skips a stalled group once it is covered", async () => {
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// Latency dwarfs the gap, so only duration coverage can trigger the skip.

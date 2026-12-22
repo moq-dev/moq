@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Effect, Signal } from "@moq/signals";
 import { Distributor, type Fanout, latestFrame } from "./index.ts";
 
@@ -37,6 +38,7 @@ test("latestFrame drops backlog, replaces the held picture and clears it on clos
 });
 
 test("latestFrame follows capture replacement and releases the last frame on teardown", async () => {
+	onTestFinished(new Manual().install().close);
 	const effect = new Effect();
 	const closed: number[] = [];
 	const a = new Distributor<VideoFrame>();

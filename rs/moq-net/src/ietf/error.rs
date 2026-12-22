@@ -263,7 +263,7 @@ pub(crate) mod request {
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {
 				return NOT_SUPPORTED;
 			}
-			Error::Stream(StreamError::NotFound) => return DOES_NOT_EXIST,
+			Error::Stream(StreamError::NotFound | StreamError::Skip) => return DOES_NOT_EXIST,
 			Error::InvalidRange => invalid_range(kind),
 			// A path with no route is one we will not carry. A subscriber that asked for it
 			// cannot act on "we do not want it": what it needs to know is that we do not have

@@ -5,8 +5,8 @@ import { AudioConfig } from "@moq/hang/catalog";
 import { Bandwidth } from "@moq/net";
 import { BufferedRanges } from "@moq/hang/container";
 import { Catalog } from "@moq/msf";
-import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
+import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { Inputs } from "@moq/signals";
@@ -39,6 +39,7 @@ export namespace Audio {
 		context: Getter<AudioContext | undefined>;
 		ended: Getter<boolean>;
 		error: Getter<Error | undefined>;
+		jitter?: Getter<Duration | undefined>;
 		root: Getter<AudioNode | undefined>;
 		sampleRate: Getter<number | undefined>;
 		stalled: Getter<boolean>;
@@ -113,12 +114,12 @@ export class Broadcast {
 	readonly in: Readonlys<BroadcastInput>;
 	include(effect: Effect, id: string): Broadcast;
 	readonly out: Readonlys<BroadcastOutput>;
+	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): import("@moq/net").Broadcast.Consumer | undefined;
 }
 
 export type BroadcastInput = {
 	catalog: Getter<Root | undefined>;
 	catalogFormat: Getter<CatalogFormat | undefined>;
-	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Getter<boolean>;
 	follow: Getter<boolean>;
 	name: Getter<Path.Valid>;
@@ -164,9 +165,12 @@ export class Player {
 	readonly broadcast: Broadcast;
 	close(): void;
 	readonly emitter: Audio.Emitter;
+	feedback(): Record<string, Echo.RenditionInput>;
 	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
+	readonly out: Readonlys<PlayerOutput>;
 	readonly renderer: Video.Renderer;
 	reset(): void;
+	seek(timestamp: Duration): void;
 	readonly sync: Sync;
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;
@@ -183,7 +187,6 @@ export type PlayerInput = {
 	catalog: Getter<Root | undefined>;
 	catalogFormat: Getter<CatalogFormat | undefined>;
 	delay: Getter<Delay>;
-	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Getter<boolean>;
 	follow: Getter<boolean>;
 	lookahead: Getter<Duration>;
@@ -209,6 +212,10 @@ export type PlayerInput = {
 	};
 };
 
+export type PlayerOutput = {
+	grant: Getter<number | undefined>;
+};
+
 export type PlayerProps = Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Inputs<PlayerInput[K]> };
 
 export * as Signals from "@moq/signals";
@@ -222,6 +229,8 @@ export class Sync {
 	now(): Duration | undefined;
 	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
+	seek(timestamp: Duration): void;
+	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean>;
 }
 
 export type SyncInput = {
@@ -278,6 +287,23 @@ export namespace Text {
 }
 
 export namespace Thumbnail {
+	export class Reader {
+		constructor(props: Thumbnail.ReaderProps);
+		close(): void;
+		readonly in: Readonlys<Thumbnail.ReaderInput>;
+		readonly out: Readonlys<Thumbnail.ReaderOutput>;
+		readonly source: Thumbnail.Source;
+	}
+	export type ReaderInput = {
+		enabled: Getter<boolean>;
+	};
+	export type ReaderOutput = {
+		error: Getter<Error | undefined>;
+		image: Getter<Blob | undefined>;
+	};
+	export type ReaderProps = Inputs<Thumbnail.ReaderInput> & {
+		source: Thumbnail.Source;
+	};
 	export class Source {
 		constructor(props?: Thumbnail.SourceProps);
 		close(): void;
@@ -285,17 +311,17 @@ export namespace Thumbnail {
 		readonly out: Readonlys<Thumbnail.SourceOutput>;
 	}
 	export type SourceInput = {
-		box: Getter<ThumbnailBox | undefined>;
 		broadcast: Getter<Broadcast | undefined>;
-		enabled: Getter<boolean>;
-		supported: Getter<(mime: string) => boolean>;
+		target: Getter<ThumbnailBox | undefined>;
 	};
 	export type SourceOutput = {
-		image: Getter<Blob | undefined>;
-		selected: Getter<[string, ThumbnailConfig] | undefined>;
+		available: Getter<Record<string, ThumbnailConfig>>;
+		catalog: Getter<import("@moq/hang/catalog").Thumbnail | undefined>;
+		config: Getter<ThumbnailConfig | undefined>;
+		error: Getter<Error | undefined>;
+		track: Getter<string | undefined>;
 	};
 	export type SourceProps = Inputs<Thumbnail.SourceInput>;
-	export function decodable(mime: string): boolean;
 }
 
 export namespace Video {

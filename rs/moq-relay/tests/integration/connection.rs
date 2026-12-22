@@ -405,7 +405,7 @@ async fn the_setup_path_reaches_the_decider_and_roots_the_grant() {
 #[kio::test]
 async fn stats_count_admitted_and_refused_sessions() {
 	let mut config = moq_relay::stats::Config::default();
-	config.enabled = true;
+	config.mode = Some(moq_relay::stats::Mode::Full);
 	let cluster = memory::spawn_cluster(moq_relay::cluster::Options::default().with_stats(config));
 	let registry = cluster.stats.clone();
 	let presence = || {

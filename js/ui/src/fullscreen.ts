@@ -8,7 +8,6 @@
 import { type Effect, type Getter, Signal } from "@moq/signals";
 
 type WebkitDocument = Document & {
-	webkitFullscreenElement?: Element | null;
 	webkitExitFullscreen?: () => void;
 };
 
@@ -17,6 +16,26 @@ type WebkitElement = HTMLElement & {
 };
 
 const PSEUDO_CLASS = "player--pseudo-fullscreen";
+
+/**
+ * Whether `player` itself is maximized (real or pseudo fullscreen), rather than another element on
+ * the page. `document.fullscreenElement` can't tell: inside a shadow tree it names the host.
+ */
+export function isFullscreen(player: HTMLElement): boolean {
+	if (player.classList.contains(PSEUDO_CLASS)) return true;
+	const root = player.getRootNode() as Document | ShadowRoot;
+	if (root.fullscreenElement === player) return true;
+	// Safari lacks `ShadowRoot.fullscreenElement`, but these match inside the shadow tree. `matches`
+	// throws on a pseudo-class the engine can't parse, so each is tried separately.
+	for (const selector of [":fullscreen", ":-webkit-full-screen"]) {
+		try {
+			if (player.matches(selector)) return true;
+		} catch {
+			// Unsupported selector on this engine.
+		}
+	}
+	return false;
+}
 
 /** A fullscreen controller created by {@link createFullscreen}. */
 export interface Fullscreen {
@@ -36,11 +55,8 @@ export interface Fullscreen {
 export function createFullscreen(parent: Effect, player: HTMLElement): Fullscreen {
 	const doc = document as WebkitDocument;
 
-	const realActive = () => !!(document.fullscreenElement || doc.webkitFullscreenElement);
-	const pseudoActive = () => player.classList.contains(PSEUDO_CLASS);
-
-	const active = new Signal(realActive() || pseudoActive());
-	const refresh = () => active.set(realActive() || pseudoActive());
+	const active = new Signal(isFullscreen(player));
+	const refresh = () => active.set(isFullscreen(player));
 
 	// Real fullscreen changes (incl. Esc / browser chrome) refresh the state too.
 	parent.event(document, "fullscreenchange", refresh);
@@ -72,7 +88,7 @@ export function createFullscreen(parent: Effect, player: HTMLElement): Fullscree
 	};
 
 	const exit = () => {
-		if (pseudoActive()) {
+		if (player.classList.contains(PSEUDO_CLASS)) {
 			exitPseudo();
 			return;
 		}
@@ -84,7 +100,7 @@ export function createFullscreen(parent: Effect, player: HTMLElement): Fullscree
 	};
 
 	// Read the live state rather than the signal, whose writes land a microtask later.
-	const toggle = () => (realActive() || pseudoActive() ? exit() : enter());
+	const toggle = () => (isFullscreen(player) ? exit() : enter());
 
 	return { active, toggle };
 }

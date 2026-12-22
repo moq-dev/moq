@@ -7,7 +7,7 @@
 //! Lite-06 relies on that re-offer alone: its FETCH carries no max age, so a reader asks no
 //! fills below the start the publisher resolved from the budget.
 
-use crate::WithMax as _;
+use crate::{WithMax as _, support::keys};
 use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -117,6 +117,11 @@ impl Chain {
 
 	/// Subscribe from the viewer with `budget`, reading from the oldest group still around.
 	async fn subscribe(&self, budget: Duration) -> track::Subscriber {
+		self.read(Subscription::default().with_ranges([Range::ALL]).with_max(budget))
+			.await
+	}
+
+	async fn read(&self, subscription: Subscription) -> track::Subscriber {
 		let consumer = self.viewer.consume();
 		let remote = consumer
 			.follow("live", None)
@@ -125,7 +130,6 @@ impl Chain {
 			.await
 			.unwrap()
 			.unwrap();
-		let subscription = Subscription::default().with_ranges([Range::ALL]).with_max(budget);
 		remote.track("video").unwrap().subscribe(subscription).await.unwrap()
 	}
 }
@@ -230,6 +234,83 @@ async fn a_widened_reader_gets_what_was_skipped() {
 				widened,
 				(2..6).collect(),
 				"{version} relay={relay}: only what was skipped"
+			);
+		}
+	}
+}
+
+/// Drive each pending read before releasing the next Group Stream. Simulated time advances
+/// only when all tasks have parked, well within the recovery grace.
+async fn drain(reader: &mut track::Subscriber, got: &mut BTreeSet<u64>) {
+	while let Ok(group) = kio::clock::timeout(Duration::from_millis(1), reader.recv_group()).await {
+		let Some(group) = group.unwrap() else { break };
+		assert!(got.insert(group.start), "duplicate group {}", group.start);
+	}
+}
+
+#[kio::test]
+async fn a_bounded_live_join_ignores_newer_groups_beyond_its_end() {
+	let chain = Chain::new(VERSION, false).await;
+	let mut live = chain.subscribe(NARROW).await;
+	assert_eq!(received(&mut live).await, (6..GROUPS).collect());
+	let mut bounded = chain
+		.read(Subscription::default().with_ranges([keys(..=4)]).with_max(NARROW))
+		.await;
+	let mut got = BTreeSet::new();
+	drain(&mut bounded, &mut got).await;
+	assert_eq!(got, (1..5).collect());
+	assert!(bounded.recv_group().await.unwrap().is_none());
+}
+
+#[kio::test]
+async fn shared_recovery_lands_one_group_at_a_time() {
+	for history in [false, true] {
+		for reversed in [false, true] {
+			let chain = Chain::new(VERSION, false).await;
+			let range = if history {
+				Range::ALL.with_end(GROUPS - 1)
+			} else {
+				Range::ALL
+			};
+			let mut first = chain.subscribe(NARROW).await;
+			assert_eq!(received(&mut first).await, (6..GROUPS).collect());
+			let wire = &chain.links[0].server_transport;
+			wire.hold_unis();
+			first
+				.update(
+					Subscription::default()
+						.with_ranges([range])
+						.with_max(Duration::from_millis(4500)),
+				)
+				.unwrap();
+			let mut got = BTreeSet::new();
+			drain(&mut first, &mut got).await;
+			assert!(wire.held_unis() > 0);
+			let mut other = if history {
+				chain.read(Subscription::default().with_ranges([keys(0..6)])).await
+			} else {
+				chain.subscribe(WIDE).await
+			};
+			let mut shared = BTreeSet::new();
+			drain(&mut other, &mut shared).await;
+			while wire.held_unis() > 0 {
+				if reversed {
+					wire.release_newest_uni();
+				} else {
+					wire.release_oldest_uni();
+				}
+				drain(&mut first, &mut got).await;
+				drain(&mut other, &mut shared).await;
+			}
+			wire.release_unis();
+			assert_eq!(got, (4..6).collect(), "history={history}, reversed={reversed}");
+			assert_eq!(
+				shared,
+				if history {
+					(0..6).collect()
+				} else {
+					(2..GROUPS).collect()
+				}
 			);
 		}
 	}

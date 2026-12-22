@@ -4,11 +4,13 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
 use kio::clock::{Instant, Sleep};
 
 use super::error::unsupported;
 use super::export;
 use super::release_clock::{Clock, Timed};
+use super::seam;
 
 use crate::catalog::hang::Catalog;
 use crate::catalog::{CatalogFormat, Stream};
@@ -52,16 +54,29 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// stitching, onto another publisher identity. The old identity keeps playing while the new
 /// one's catalog and track are acquired, until its live subscription delivers the first object
 /// of a group or the [follow](super::Follower::with_follow) runs out; then the old identity stops,
-/// what it already read goes out, and the new one follows from that group start. Its packets
-/// follow verbatim, so the output shows the seam as each PID's continuity break, as the source
-/// would show a splice, and they go out on a clock of their own, as after an encoder changeover
-/// ([`discontinuity`](Self::discontinuity) counts each new clock).
+/// what it already read goes out, and the new one follows from that group start, on a clock of
+/// its own, as after an encoder changeover ([`discontinuity`](Self::discontinuity) counts each
+/// new clock).
+///
+/// The new identity's packets follow verbatim behind a run of added ones that declares the seam:
+/// for each PID that went out before it and is in what the release has buffered of the new
+/// identity, an adaptation-only packet setting `discontinuity_indicator`, the PCR PID's first and
+/// each clock's carrying its first PCR, which the source's own packet then repeats. A PID not in
+/// the buffer by then, such as a table repeated less often than the delay, stays unmarked and
+/// shows a continuity error when it returns, as does one that carried a PCR and whose next is not
+/// in it: a packet added later would move every PCR after it. Under no delay the buffer ends with
+/// the object carrying the first PCR. The same identity returning, or a clock break within one,
+/// adds nothing.
 pub struct Release {
 	source: crate::Source,
 	/// The format of the catalog being read, kept for following another identity.
 	format: CatalogFormat,
 	/// The identity of the broadcast being read, `None` for one not resolved through an origin.
 	identity: Option<moq_net::Identity>,
+	/// How many publishers took over the release, numbering the one being read.
+	takeovers: u64,
+	/// What has gone out, for declaring the next switch of publisher.
+	sent: seam::Sent,
 	catalog: Option<crate::catalog::Consumer<super::Ext>>,
 	/// The catalog last subscribed has delivered a snapshot.
 	cataloged: bool,
@@ -135,12 +150,17 @@ struct Held {
 	pcr_pid: Option<u16>,
 	/// The clock it was timed on, counting every restart since the release began.
 	restart: u64,
+	/// The publisher it was read from.
+	source: seam::Source,
 	/// What counts its payload once it has gone out.
 	bill: moq_net::stats::Bill,
 }
 
 /// The object going out.
 struct Going {
+	/// The packets declaring the switch of publisher it opens, until they go out ahead of it.
+	/// They are not the source's, so they go unbilled.
+	markers: Option<Bytes>,
 	spread: Spread,
 	restart: u64,
 	pcr_pid: Option<u16>,
@@ -317,6 +337,8 @@ impl Release {
 		jitter.expect([()]);
 		let release = Self {
 			identity: source.broadcast().info().identity.clone(),
+			takeovers: 0,
+			sent: seam::Sent::default(),
 			source,
 			format: catalog_format,
 			catalog: Some(catalog),
@@ -404,6 +426,12 @@ impl Release {
 		self.jitter.len()
 	}
 
+	/// Whether the release clock heard of an upstream gap.
+	#[cfg(test)]
+	pub(super) fn gapped(&self) -> bool {
+		self.jitter.gapped()
+	}
+
 	/// The clock counter of the run last returned. It changes where the runs' timestamps start
 	/// a new clock (a PCR clock break, or a switch to another publisher identity), so a pacer
 	/// downstream re-anchors there.
@@ -411,9 +439,9 @@ impl Release {
 		self.discontinuity
 	}
 
-	/// The next run of packets, at its time: whole TS packets, verbatim, stamped with the PCR
-	/// time of its first byte. Returns `None` once the track, or a catalog that never named one,
-	/// ends.
+	/// The next run of packets, at its time: whole TS packets, verbatim but for a run declaring a
+	/// switch of publisher (see [`Release`]), stamped with the PCR time of its first byte. Returns
+	/// `None` once the track, or a catalog that never named one, ends.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		let poll = self.poll_run(waiter);
@@ -482,11 +510,18 @@ impl Release {
 			let Held {
 				frame,
 				restart,
+				source,
 				bill,
 				pcr_pid,
 				..
 			} = ready.item;
+			let markers = match self.sent.breaks(&source) {
+				true => self.markers(&frame, &source, pcr_pid),
+				false => None,
+			};
+			self.sent.note(source, &frame.payload);
 			self.spread = Some(Going {
+				markers,
 				spread: Spread::new(frame, start, next),
 				restart,
 				pcr_pid,
@@ -494,6 +529,17 @@ impl Release {
 			});
 		}
 		if let Some(going) = self.spread.as_mut() {
+			if let Some(payload) = going.markers.take() {
+				self.discontinuity = going.restart;
+				self.pcr_pid = going.pcr_pid;
+				return Poll::Ready(Ok(Some(Frame {
+					timestamp: going.spread.frame.timestamp,
+					decode: None,
+					duration: None,
+					payload,
+					keyframe: false,
+				})));
+			}
 			let run = std::task::ready!(going.spread.poll_take(&mut self.timer, waiter, true));
 			self.discontinuity = going.restart;
 			self.pcr_pid = going.pcr_pid;
@@ -516,6 +562,24 @@ impl Release {
 			Feed::Left(err) => Poll::Ready(Err(err)),
 			_ => Poll::Ready(Ok(None)),
 		}
+	}
+
+	/// The packets declaring the seam ahead of `frame`, the first to go out from `source`, from
+	/// what is buffered of it.
+	fn markers(&self, frame: &Frame, source: &seam::Source, pcr_pid: Option<u16>) -> Option<Bytes> {
+		let queued = (self.jitter.held(&()))
+			.take_while(|held| held.source.number == source.number)
+			.map(|held| (Some(held.frame.timestamp), &held.frame.payload[..]));
+		// The clock holds what was read after all of that, from the publisher being read.
+		let reading = (source.number == self.takeovers).then(|| self.clock.held());
+		let buffered: Vec<_> = queued.chain(reading.into_iter().flatten()).collect();
+		let last = buffered.iter().filter_map(|(timestamp, _)| *timestamp).next_back();
+		let settled = last
+			.and_then(|last| last.checked_sub(frame.timestamp).ok())
+			.and_then(|span| Duration::try_from(span).ok())
+			.is_some_and(|span| span >= SPREAD);
+		let payloads = std::iter::once(&frame.payload[..]).chain(buffered.into_iter().map(|(_, payload)| payload));
+		self.sent.markers(pcr_pid, payloads, settled)
 	}
 
 	/// Shed what a stalled reader fell more than half the delay behind on: every object due by
@@ -643,6 +707,7 @@ impl Release {
 				read,
 				restart,
 				after_loss,
+				delivered,
 				provisional,
 				pcr_pid,
 			}) = ready
@@ -660,11 +725,16 @@ impl Release {
 					sync: frame.keyframe || (self.released && self.discontinuity >= self.joined),
 					leading: false,
 					bytes: frame.payload.len(),
+					delivered,
 					item: Held {
 						frame,
 						after_loss: after_loss || lost,
 						pcr_pid,
 						restart,
+						source: seam::Source {
+							number: self.takeovers,
+							identity: self.identity.clone(),
+						},
 						bill: track.source.bill(),
 					},
 				};
@@ -682,7 +752,7 @@ impl Release {
 					let skipped = track.source.skips();
 					let after_loss = skipped != self.skipped;
 					self.skipped = skipped;
-					self.clock.push(frame, arrived, after_loss)?;
+					self.clock.push(frame, arrived, after_loss, track.source.take_heard())?;
 				}
 				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
 				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
@@ -842,12 +912,13 @@ impl Release {
 			first,
 			..
 		} = pending;
-		let (Some(track), Some((frame, arrived))) = (track, first) else {
+		let (Some(mut track), Some((frame, arrived))) = (track, first) else {
 			unreachable!("only a pending identity that delivered a group start takes over");
 		};
 		tracing::info!(track = %track.name, identity = ?identity, "the replacement took over the release");
 		self.source = source;
 		self.identity = identity;
+		self.takeovers += 1;
 		self.catalog = catalog;
 		self.cataloged = cataloged;
 		self.resume = None;
@@ -858,8 +929,9 @@ impl Release {
 		}
 		self.skipped = track.source.skips();
 		self.subscribed = subscribed;
+		let delivered = track.source.take_heard();
 		self.track = Some(track);
-		self.clock.push(frame, arrived, false)
+		self.clock.push(frame, arrived, false, delivered)
 	}
 }
 

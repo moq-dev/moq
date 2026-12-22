@@ -641,6 +641,38 @@ fn audio_metadata_overrides() {
 	}
 }
 
+/// The audio `mdhd` language publishes as a BCP-47 tag, under any caller override.
+#[test]
+fn audio_lang_from_mdhd() {
+	let _clock = crate::clock::mock();
+	let (init, ..) = bbb_init();
+	let (ftyp, mut moov) = decode_init(&init);
+	for (mdhd, lang, published) in [
+		("ger", None, Some("de")),
+		("yue", None, Some("yue")),
+		("und", None, None),
+		("ger", Some("es"), Some("es")),
+	] {
+		for trak in &mut moov.trak {
+			trak.mdia.mdhd.language = mdhd.into();
+		}
+		let mut init = Vec::new();
+		ftyp.encode(&mut init).unwrap();
+		moov.encode(&mut init).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+		if let Some(lang) = lang {
+			import = import.with_audio_lang(lang);
+		}
+		import.decode(&init).unwrap();
+		let snapshot = catalog.snapshot();
+		let audio = snapshot.audio.renditions.values().next().unwrap();
+		assert_eq!(audio.lang.as_deref(), published, "{mdhd} under {lang:?}");
+	}
+}
+
 #[test]
 fn test_bbb_catalog() {
 	let data = include_bytes!("test_data/bbb.mp4");
@@ -2864,125 +2896,6 @@ fn audio_fragment_samples(base_media_decode_time: u64, duration: u32, size: u32,
 	buf
 }
 
-/// Each fragment advertises its media span immediately. A source whose
-/// fragments shrink (or whose last fragment holds a single sample) must not walk the advertised
-/// value back down: the publisher can emit a long fragment again at any point.
-#[test]
-fn fragment_jitter_never_shrinks() {
-	for passthrough in [false, true] {
-		fragment_jitter_never_shrinks_in(passthrough);
-	}
-}
-
-fn fragment_jitter_never_shrinks_in(passthrough: bool) {
-	let _clock = crate::clock::mock();
-	let (ftyp, moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
-	let mut init = Vec::new();
-	ftyp.encode(&mut init).unwrap();
-	moov.encode(&mut init).unwrap();
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-	fmp4.decode(&init).unwrap();
-
-	let audio_jitter = |catalog: &crate::catalog::Producer| {
-		catalog
-			.snapshot()
-			.audio
-			.renditions
-			.values()
-			.next()
-			.expect("an audio rendition")
-			.jitter
-	};
-
-	// bbb's AAC track runs at 44100; eight 1024-sample frames span 8192 ticks (~186 ms).
-	fmp4.decode(&audio_fragment_samples(0, 1024, 327, 8)).unwrap();
-	assert!(
-		audio_jitter(&catalog).is_some(),
-		"the first fragment must publish its own span"
-	);
-	fmp4.decode(&audio_fragment_samples(8192, 1024, 327, 8)).unwrap();
-	let cadence = audio_jitter(&catalog).expect("the fragment cadence is published");
-	assert!(
-		cadence >= std::time::Duration::from_millis(180) && cadence <= std::time::Duration::from_millis(190),
-		"two fragments establish the cadence: {cadence:?}"
-	);
-
-	// Single-sample fragments 23 ms apart. Publishing that spacing would tell a consumer to size
-	// its buffer for one frame when the next fragment is 186 ms again.
-	fmp4.decode(&audio_fragment_samples(16384, 1024, 327, 1)).unwrap();
-	fmp4.decode(&audio_fragment_samples(17408, 1024, 327, 1)).unwrap();
-	assert_eq!(
-		audio_jitter(&catalog),
-		Some(cadence),
-		"a tighter fragment pair lowered the jitter"
-	);
-
-	let _finished = fmp4.finish().unwrap();
-	assert_eq!(audio_jitter(&catalog), Some(cadence));
-}
-
-#[test]
-fn fragment_jitter_uses_sample_endpoints() {
-	let _clock = crate::clock::mock();
-	for (samples, expected) in [
-		(vec![(Some(882), 0), (Some(4410), 0)], 120),
-		(vec![(Some(441), 0), (Some(4410), -441)], 100),
-		(vec![(Some(882), 0), (None, 0)], 40),
-	] {
-		let (ftyp, mut moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
-		for trex in &mut moov.mvex.as_mut().unwrap().trex {
-			trex.default_sample_duration = 0;
-		}
-		let mut init = Vec::new();
-		ftyp.encode(&mut init).unwrap();
-		moov.encode(&mut init).unwrap();
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
-		import.decode(&init).unwrap();
-		let moof = mp4_atom::Moof {
-			mfhd: mp4_atom::Mfhd { sequence_number: 0 },
-			traf: vec![mp4_atom::Traf {
-				tfhd: mp4_atom::Tfhd {
-					track_id: 2,
-					default_sample_size: Some(8),
-					..Default::default()
-				},
-				tfdt: Some(mp4_atom::Tfdt {
-					base_media_decode_time: 0,
-				}),
-				trun: vec![mp4_atom::Trun {
-					data_offset: None,
-					samples: samples
-						.iter()
-						.map(|(duration, cts)| mp4_atom::TrunEntry {
-							duration: *duration,
-							cts: Some(*cts),
-							..Default::default()
-						})
-						.collect::<Vec<_>>()
-						.into(),
-				}],
-				..Default::default()
-			}],
-		};
-		let mut fragment = Vec::new();
-		moof.encode(&mut fragment).unwrap();
-		mp4_atom::Mdat {
-			data: vec![0xAA; samples.len() * 8],
-		}
-		.encode(&mut fragment)
-		.unwrap();
-		import.decode(&fragment).unwrap();
-		let snapshot = catalog.snapshot();
-		let jitter = snapshot.audio.renditions.values().next().unwrap().jitter.unwrap();
-		assert_eq!(jitter.as_nanos().div_ceil(1_000_000), expected);
-	}
-}
-
 /// One encoder session of bbb-shaped fragments: `frames` 100ms video fragments from `start_us`,
 /// a keyframe each second, interleaved with audio fragments up to 300ms earlier in PTS.
 fn live_session(start_us: u64, frames: u64) -> Vec<u8> {
@@ -3510,7 +3423,7 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 	let snapshot = catalog.snapshot();
 	assert_eq!(snapshot.text.renditions.len(), 1);
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
-	assert_eq!(config.lang.as_deref(), Some("eng"));
+	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(
 		config.label.as_deref(),
 		Some("English captions"),
@@ -3873,7 +3786,7 @@ async fn ttml_samples_become_timed_text_with_source_metadata() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let (config, frame) = imported_ttml(catalog.timebase(), broadcast, &catalog, &consumer).await;
 	assert_eq!(config.format, hang::catalog::TextFormat::Ttml);
-	assert_eq!(config.lang.as_deref(), Some("eng"));
+	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(config.label.as_deref(), Some("English captions"));
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_000);
 	assert_eq!(
@@ -5026,4 +4939,293 @@ async fn truncated_cc_data_keeps_media_flowing() {
 		}
 		assert_eq!(frames, 3, "passthrough {passthrough}");
 	}
+}
+
+/// An unwrapped AV1 track whose av1C carries `config_obus`.
+fn av1_init(config_obus: &[u8]) -> bytes::Bytes {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
+	config.coded_width = Some(640);
+	config.coded_height = Some(480);
+	let mut trak = super::synthesize_video_trak(1, 90_000, &config, None).unwrap();
+	let [mp4_atom::Codec::Av01(av01)] = trak.mdia.minf.stbl.stsd.codecs.as_mut_slice() else {
+		panic!("an av01 sample entry");
+	};
+	av01.av1c.config_obus = config_obus.to_vec();
+	let trex = mp4_atom::Trex {
+		track_id: 1,
+		default_sample_description_index: 1,
+		..Default::default()
+	};
+	super::encode_init(None, vec![trak], vec![trex]).unwrap()
+}
+
+/// AV1 temporal units cut from [`RESIZED_KEY`](crate::codec::av1::fixtures::RESIZED_KEY) and
+/// [`MODELLED_KEY`](crate::codec::av1::fixtures::MODELLED_KEY): a temporal delimiter, then each
+/// encode's sequence header and key frame.
+struct Av1Units {
+	delimiter: &'static [u8],
+	headers: [&'static [u8]; 2],
+	frames: [&'static [u8]; 2],
+}
+
+const AV1_UNITS: Av1Units = {
+	use crate::codec::av1::fixtures::{MODELLED_KEY, RESIZED_KEY};
+	let (delimiter, resized) = RESIZED_KEY.split_at(2);
+	let (resized_header, resized_frame) = resized.split_at(13);
+	let (modelled_header, modelled_frame) = MODELLED_KEY.split_at(2).1.split_at(34);
+	Av1Units {
+		delimiter,
+		headers: [resized_header, modelled_header],
+		frames: [resized_frame, modelled_frame],
+	}
+};
+
+/// Each AV1 sample, `(sync, payload)`, a fragment per sync sample, imported in reads of `read`
+/// bytes; returns every frame published, `(keyframe, payload)`.
+async fn av1_import(config_obus: &[u8], samples: &[(bool, Vec<u8>)], read: usize) -> Vec<(bool, bytes::Bytes)> {
+	const NON_SYNC: u32 = 0x0001_0000;
+	const TICK: u64 = 3000;
+	let mut input = av1_init(config_obus).to_vec();
+	let mut fragment = Vec::new();
+	for (index, (sync, payload)) in samples.iter().enumerate() {
+		fragment.push((0, if *sync { 0 } else { NON_SYNC }, payload.as_slice()));
+		if samples.get(index + 1).is_none_or(|(sync, _)| *sync) {
+			let dts = (index + 1 - fragment.len()) as u64 * TICK;
+			input.extend(payload_fragment(dts, TICK, &fragment));
+			fragment.clear();
+		}
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	for chunk in input.chunks(read) {
+		importer.decode(chunk).unwrap();
+	}
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().expect("a video rendition");
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video));
+	let mut frames = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		frames.push((frame.keyframe, frame.payload));
+	}
+	frames
+}
+
+/// A source sending its sequence header once, in the av1C, the first keyframe, or both, publishes
+/// every group with exactly one leading header, after any temporal delimiter. A new header in band
+/// starts a coded sequence that later groups get instead.
+#[tokio::test(start_paused = true)]
+async fn av1_groups_each_lead_with_a_sequence_header() {
+	let Av1Units {
+		delimiter,
+		headers: [first, second],
+		frames: [frame, other],
+	} = AV1_UNITS;
+	let unit = |parts: &[&[u8]]| parts.concat();
+	let samples = [
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[delimiter, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[frame])),
+		(true, unit(&[delimiter, second, other])),
+		(true, unit(&[delimiter, other])),
+	];
+	let expected = [
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[delimiter, first, frame])),
+		(false, unit(&[delimiter, frame])),
+		(true, unit(&[first, frame])),
+		(true, unit(&[delimiter, second, other])),
+		(true, unit(&[delimiter, second, other])),
+	];
+	// The av1C holds the header, or leaves it to the first keyframe.
+	for config_obus in [first, &[][..]] {
+		let published = av1_import(config_obus, &samples, usize::MAX).await;
+		let published: Vec<_> = published
+			.into_iter()
+			.map(|(key, payload)| (key, payload.to_vec()))
+			.collect();
+		assert_eq!(published, expected, "config OBUs {config_obus:02x?}");
+	}
+
+	// With the av1C's header, a first keyframe without one gets it too.
+	let mut samples = samples;
+	samples[0].1 = unit(&[delimiter, frame]);
+	let published = av1_import(first, &samples, usize::MAX).await;
+	assert_eq!(
+		published[0],
+		(true, bytes::Bytes::from(unit(&[delimiter, first, frame])))
+	);
+}
+
+/// A source repeating its sequence header on every keyframe imports as it is.
+#[tokio::test(start_paused = true)]
+async fn av1_keyframes_carrying_a_header_publish_unchanged() {
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let keyframe = [delimiter, header, frame].concat();
+	let delta = [delimiter, frame].concat();
+	let samples = [
+		(true, keyframe.clone()),
+		(false, delta.clone()),
+		(true, keyframe.clone()),
+		(false, delta),
+		(true, keyframe),
+	];
+	let published = av1_import(header, &samples, usize::MAX).await;
+	let published: Vec<_> = published
+		.into_iter()
+		.map(|(key, payload)| (key, payload.to_vec()))
+		.collect();
+	assert_eq!(published, samples);
+}
+
+/// A sample whose leading OBUs arrive across reads publishes as it does whole.
+#[tokio::test(start_paused = true)]
+async fn av1_samples_split_across_reads_restore_the_same_header() {
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let samples = [
+		(true, [delimiter, header, frame].concat()),
+		(false, [delimiter, frame].concat()),
+		(true, [delimiter, frame].concat()),
+		(true, frame.to_vec()),
+	];
+	let whole = av1_import(&[], &samples, usize::MAX).await;
+	for read in [1, 2, 3, 7] {
+		assert_eq!(av1_import(&[], &samples, read).await, whole, "reads of {read}");
+	}
+}
+
+/// A subscriber to the first video rendition.
+async fn av1_subscribe(
+	consumer: &moq_net::broadcast::Consumer,
+	catalog: &crate::catalog::Producer,
+) -> crate::container::Consumer<crate::catalog::hang::Wire> {
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().expect("a video rendition");
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video))
+}
+
+/// Every frame `reader` reads, until the track ends or fails.
+async fn av1_published(
+	mut reader: crate::container::Consumer<crate::catalog::hang::Wire>,
+) -> Vec<(bool, bytes::Bytes)> {
+	let mut frames = Vec::new();
+	while let Ok(Some(frame)) = reader.read_frame().await {
+		frames.push((frame.keyframe, frame.payload));
+	}
+	frames
+}
+
+/// A rejoin may skip a new sequence header, so the one held from band is dropped and the keyframe
+/// after it gets the av1C's, as a source sending headers only there (NVENC) needs on every
+/// generation an HLS reader rejoins.
+#[tokio::test(start_paused = true)]
+async fn av1_a_rejoin_falls_back_to_the_av1c_header() {
+	let Av1Units {
+		delimiter,
+		headers: [config, in_band],
+		frames: [frame, in_band_frame],
+	} = AV1_UNITS;
+	let keyed = [delimiter, in_band, in_band_frame].concat();
+	let headerless = [delimiter, frame].concat();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&av1_init(config)).unwrap();
+	importer.decode(&payload_fragment(0, 3000, &[(0, 0, &keyed)])).unwrap();
+	importer.rejoin().unwrap();
+	importer
+		.decode(&payload_fragment(9000, 3000, &[(0, 0, &headerless)]))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let frames = av1_published(av1_subscribe(&consumer, &catalog).await).await;
+	assert_eq!(
+		frames,
+		[(true, keyed.into()), (true, [delimiter, config, frame].concat().into())]
+	);
+}
+
+/// Input that ends while a keyframe's leading OBUs are still held closes the group before it whole,
+/// as it would have had the keyframe opened on its first byte.
+#[tokio::test(start_paused = true)]
+async fn av1_a_truncated_keyframe_lead_closes_the_group_before_it() {
+	const NON_SYNC: u32 = 0x0001_0000;
+	let Av1Units {
+		delimiter,
+		headers: [header, _],
+		frames: [frame, _],
+	} = AV1_UNITS;
+	let keyed = [delimiter, header, frame].concat();
+	let delta = [delimiter, frame].concat();
+
+	let mut input = av1_init(&[]).to_vec();
+	input.extend(payload_fragment(0, 3000, &[(0, 0, &keyed), (0, NON_SYNC, &delta)]));
+	input.extend(payload_fragment(6000, 3000, &[(0, 0, &delta)]));
+	// One byte of the next keyframe arrives: too little to find its first picture OBU.
+	input.truncate(input.len() - (delta.len() - 1));
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let reader = av1_subscribe(&consumer, &catalog).await;
+	assert!(importer.finish().is_err(), "the input ends inside a sample");
+
+	let frames = av1_published(reader).await;
+	assert_eq!(frames, [(true, keyed.into()), (false, delta.into())]);
+}
+
+/// A cooperative stop between subtitle fragments discards a durationless TTML cue still waiting
+/// for the next fragment's `tfdt`, finishing the track cleanly with already-published cues intact.
+#[tokio::test(start_paused = true)]
+async fn partial_finish_discards_held_ttml_cue_and_ends_text_track_cleanly() {
+	let doc = || TTML.as_bytes().to_vec();
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	// Fragment 1 holds a durationless cue; fragment 2 ends cue 1 at 101_500 and holds cue 2.
+	input.extend(webvtt_fragment(100_000, &[doc()], 0));
+	input.extend(webvtt_fragment(101_500, &[doc()], 0));
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let finished = importer.finish_partial().unwrap();
+	assert!(
+		finished.failed().is_empty(),
+		"partial finish must not fail text tracks: {:?}",
+		finished.failed()
+	);
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.text.renditions.keys().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut frames = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		frames.push(frame.timestamp.as_millis().unwrap());
+	}
+	assert_eq!(frames, [100_000]);
 }

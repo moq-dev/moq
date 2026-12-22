@@ -1,7 +1,8 @@
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "the docs link the async-only functions, which a poll-only build leaves out"
 	)
@@ -47,6 +48,7 @@ pub mod catalog;
 mod clock;
 pub mod codec;
 pub mod container;
+pub mod echo;
 mod error;
 pub mod estimate;
 pub mod follow;
@@ -58,7 +60,6 @@ mod jitter;
 pub mod json;
 mod linger;
 mod pace;
-pub mod preflight;
 pub mod rate;
 pub mod report;
 pub mod select;
@@ -69,7 +70,7 @@ pub mod sync;
 
 pub use clock::Clock;
 pub use error::*;
-pub use ingest::Ingest;
+pub use ingest::{Ingest, Stop};
 pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};

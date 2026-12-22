@@ -1,4 +1,6 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
 import * as Identity from "./identity.ts";
 import * as Ietf from "./ietf/index.ts";
@@ -7,6 +9,14 @@ import { Routed } from "./lite/routed.ts";
 import { createMockTransportPair, waitFor } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 afterEach(() => mock.restore());
 
@@ -50,7 +60,7 @@ async function chosen(alpn: string, a: Link, b: Link): Promise<"a" | "b"> {
 	// its route to the edge before this reader of the same session hears of it.
 	const announced = edge.announced(path);
 	for (const link of Object.values(links)) {
-		const routes = link.client.routes(path);
+		const routes = link.client.wireRoutes(path);
 		await routes.next();
 		routes.close();
 	}

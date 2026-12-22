@@ -26,7 +26,15 @@ import {
 } from "../error.ts";
 import type * as group from "../group.ts";
 import type { Hop, WireRoute } from "../hop.ts";
-import { datagramTrackInfo, firstEligible, hiddenBelow, hooks, presented, type ReadGroupFrame } from "../internal.ts";
+import {
+	claiming,
+	datagramTrackInfo,
+	firstEligible,
+	hiddenBelow,
+	hooks,
+	presented,
+	type ReadGroupFrame,
+} from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendPayload } from "../payload.ts";
@@ -51,7 +59,7 @@ import { GivenUp } from "../util/given_up.ts";
 import { max, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
 import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
-import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../wire.ts";
+import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
 import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
@@ -61,7 +69,7 @@ import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import { encodeFetchEnd, FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
-import { Parameters } from "./parameters.ts";
+import { type MessageLocation, Parameters } from "./parameters.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -356,6 +364,7 @@ function refusedAs(err: Error): RequestCondition {
 			case StreamCode.GoingAway:
 				return "going_away";
 			case StreamCode.NotFound:
+			case StreamCode.Skip:
 			case StreamCode.Unroutable:
 				return "does_not_exist";
 		}
@@ -365,6 +374,9 @@ function refusedAs(err: Error): RequestCondition {
 
 // A draft-18 SUBSCRIBE saves exactly what its SUBSCRIBE_OK promised, independent of
 // later appends, cache eviction and the producer going away after PUBLISH_DONE.
+/** Fetches a group of a served track through its source. */
+type JoinFetch = (key: bigint, options: FetchOptions) => Promise<group.Consumer>;
+
 type Join =
 	| Refusal
 	| {
@@ -375,6 +387,8 @@ type Join =
 			ranking: Priority;
 			track: TrackSubscriber;
 			head?: group.Consumer;
+			/** Fetches the joined group through the serving copy when neither the head nor the cache holds it yet. */
+			fetch?: JoinFetch;
 			closed: AbortController;
 	  };
 const missingJoin: Refusal = { condition: "invalid_joining_request_id", reasonPhrase: "no such subscription" };
@@ -597,7 +611,41 @@ export class Publisher {
 		};
 		let datagrams = datagramOf();
 		let track = subscribe(broadcast);
+		// A joining FETCH reads the joined group through the same source as the subscription.
+		const fetchOf = (source: broadcast.Consumer): JoinFetch | undefined => {
+			const wire = wireOf(source);
+			const fetchGroup = wire.fetchGroup?.bind(wire);
+			if (!fetchGroup) return;
+			return (key, options) => fetchGroup(msg.trackName, key, options);
+		};
 
+		// A relayed name's datagram track is asked for only once its stream track is not found
+		// at a source that keeps the kinds apart, as a lite-05/06 publisher does: one carrying
+		// both kinds on a subscription already refused both. The stream track's refusal stands
+		// when the datagram track fails too.
+		const relayedDatagrams = async (err: unknown) => {
+			if (
+				// Withdrawn while the stream track resolved: nothing is owed, so nothing is asked.
+				left.signal.aborted ||
+				!hooks.trackAbsent(track) ||
+				wireOf(broadcast).localDatagrams ||
+				!wireOf(broadcast).distinguishesKinds ||
+				DatagramStream.maxDatagramSize(this.#quic) === 0
+			)
+				throw err;
+			datagrams?.close();
+			datagrams = undefined;
+			try {
+				const asked = broadcast.datagrams(msg.trackName);
+				datagrams = asked;
+				asked.setPriority(fromWire(msg.subscriberPriority));
+				return { kind: "datagram" as const, info: await untilAborted(asked.info(), left.signal) };
+			} catch {
+				datagrams?.close();
+				datagrams = undefined;
+				throw err;
+			}
+		};
 		let datagramTrack: TrackProducer | undefined;
 		const resolve = async () => {
 			// A relay learns both halves from the same stream response. Only local
@@ -614,7 +662,7 @@ export class Publisher {
 						]).catch(() => streamInfo)
 					: streamInfo,
 				left.signal,
-			);
+			).catch((err: unknown) => relayedDatagrams(err));
 			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
 				suppressed = true;
 				datagrams?.close();
@@ -650,8 +698,10 @@ export class Publisher {
 				info,
 				streams,
 				datagrams,
-				datagramDemand: wireOf(broadcast).localDatagrams,
+				// A datagram-only answer's reader is this subscription's own demand.
+				datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 				datagramTrack,
+				fetch: datagramTrack ? undefined : fetchOf(broadcast),
 			});
 			// A pause drops the subscription, and its demand with it; a resume subscribes again as
 			// a new SUBSCRIBE would, so nothing carries across but the request.
@@ -691,8 +741,9 @@ export class Publisher {
 					streams,
 					answer,
 					datagrams,
-					datagramDemand: wireOf(broadcast).localDatagrams,
+					datagramDemand: wireOf(broadcast).localDatagrams || datagramTrack !== undefined,
 					datagramTrack,
+					fetch: datagramTrack ? undefined : fetchOf(broadcast),
 				});
 			}
 		} finally {
@@ -804,6 +855,7 @@ export class Publisher {
 		datagrams,
 		datagramDemand,
 		datagramTrack,
+		fetch,
 	}: {
 		msg: Subscribe;
 		request: RequestStream;
@@ -818,6 +870,8 @@ export class Publisher {
 		datagramDemand: boolean;
 		/** Metadata-only track whose lifetime follows the datagram sender. */
 		datagramTrack?: TrackProducer;
+		/** Fetches a group of the served track through its source; absent where the source cannot fetch. */
+		fetch?: JoinFetch;
 	}): Promise<Paused | undefined> {
 		const version = this.#session.version;
 		const name = msg.trackNamespace;
@@ -883,6 +937,10 @@ export class Publisher {
 			ranking = ranked;
 			const properties = trackProperties(info, msg.propertiesWanted);
 
+			// Where a draft-18 joining FETCH takes over the Largest group this subscription joined:
+			// that FETCH carries the objects below it, so no range serves them here, even once an
+			// update widens the range below the join. Mirrors the Rust `TrackServe::joined`.
+			let joined: { group: bigint; object: bigint } | undefined;
 			if (!Filter.isDraft20(version)) {
 				const largest = edge.largest;
 				let join: Join;
@@ -890,7 +948,8 @@ export class Publisher {
 				else if (msg.filter.kind !== "nextObject")
 					join = { condition: "not_supported", reasonPhrase: "joining filter not supported" };
 				else if (!largest) join = emptyJoin;
-				else
+				else {
+					joined = { group: largest.group, object: largest.object + 1n };
 					join = {
 						namespace: name,
 						info,
@@ -899,8 +958,10 @@ export class Publisher {
 						ranking: ranked,
 						track,
 						head: hooks.cachedGroup(track, largest.group),
+						fetch,
 						closed: new AbortController(),
 					};
+				}
 				this.#setJoin(msg.requestId, join);
 			}
 
@@ -1144,7 +1205,16 @@ export class Publisher {
 				for (;;) {
 					const group = await servingGroup(track);
 					if (group) {
-						serveGroup(group, groupSlice(range, group.start));
+						const slice = groupSlice(range, group.start);
+						if (joined?.group === group.start && joined.object > slice.skip) {
+							// The joining FETCH carries everything the range wants of this group.
+							if (slice.until !== undefined && slice.until <= joined.object) {
+								group.close();
+								continue;
+							}
+							slice.skip = joined.object;
+						}
+						serveGroup(group, slice);
 						continue;
 					}
 					const pending = updating ?? filling;
@@ -1866,14 +1936,23 @@ export class Publisher {
 				info = join.info;
 				ranking = join.ranking;
 				selection = { kind: "joining", key, skip: 0n, until: join.until };
-				// Transfer the detached head once. Further requests can use the ordinary cache.
+				// Transfer the detached head once. Further requests can use the ordinary cache, or fetch
+				// a group the subscription learned of before it arrived, given up with the subscription.
 				group = join.head ?? hooks.cachedGroup(join.track, key);
 				join.head = undefined;
+				if (!group && join.fetch)
+					group = await join.fetch(key, {
+						priority,
+						signal: AbortSignal.any([stop.signal, join.closed.signal]),
+						drain: stop.signal,
+					});
 			} else {
 				const bounds = fetchBounds(type);
 				if ("condition" in bounds) return request.refuse("fetch", bounds);
 				const wire = wireOf(await this.#resolve(name, stop.signal));
-				info = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				const found = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				if (found === undefined) throw new NotFound(`track ${type.trackName}`);
+				info = found;
 				source = wire.cached?.(type.trackName);
 				const state = source && hooks.fetchState(source);
 				const selected = selectFetch(bounds, state);
@@ -2051,7 +2130,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Close the session when our origin publishes a broadcast our grant does not cover;
+	 * Report each broadcast our origin publishes that our grant does not cover;
 	 * see {@link enforceGrant}.
 	 *
 	 * @internal
@@ -2143,11 +2222,12 @@ export class Publisher {
 				dispose = change.dispose;
 				const { changed } = change;
 				const advertised = this.#advertised.peek();
-				const root = this.#publish && wireOf(this.#publish).root;
+				const origin = this.#publish && wireOf(this.#publish);
+				const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
 				const paths = cursor.read(advertised);
 				const delta = advertised && paths && affected(advertised, prefix, paths);
 				const updated = advertised
-					? presented(prefix, delta?.rows ?? advertised, carries, { root })
+					? presented(prefix, delta?.rows ?? advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
@@ -2306,6 +2386,7 @@ export class Publisher {
 					break;
 				}
 
+				const origin = this.#publish && wireOf(this.#publish);
 				const paths = cursor.read(advertised);
 				// Only revisit outstanding refusals when their retry wakes. Unrelated writes
 				// must neither scan them nor keep postponing their timer.
@@ -2317,7 +2398,9 @@ export class Publisher {
 					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
 					// nothing our grant does not cover reaches the peer at all.
 					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
-					const best = firstEligible(candidates);
+					// A claim above the served root may serve only paths beneath it, not the root itself.
+					const at = origin && Path.tryJoin(origin.root, covered);
+					const best = firstEligible(at === undefined ? candidates : claiming(candidates, at));
 					if (best) updated.set(covered, best);
 				}
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.
@@ -2793,9 +2876,30 @@ export class Publisher {
 			let answer: TrackStatusOk;
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
-				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const timescale = info.timescale ?? undefined;
-				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
+				let info: Info;
+				let largest: MessageLocation | undefined;
+				const found = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
+				if (found !== undefined) {
+					info = found;
+					largest = wireOf(broadcast).largest(msg.trackName, info.timescale ?? undefined);
+				} else {
+					// A name with no stream track at a source that keeps the kinds apart is answered
+					// from its datagram track, as a SUBSCRIBE is served; the stream track's refusal
+					// stands when that fails too.
+					const missing = new NotFound(`track ${msg.trackName}`);
+					// Without datagrams on this session, a SUBSCRIBE could not be served from it either.
+					if (!wireOf(broadcast).distinguishesKinds || DatagramStream.maxDatagramSize(this.#quic) === 0)
+						throw missing;
+					let asked: datagram.Consumer | undefined;
+					try {
+						asked = broadcast.datagrams(msg.trackName);
+						info = datagramTrackInfo(await untilAborted(asked.info(), hold.signal));
+					} catch {
+						throw missing;
+					} finally {
+						asked?.close();
+					}
+				}
 				answer = new TrackStatusOk({
 					largest,
 					properties: trackProperties(info, msg.propertiesWanted),

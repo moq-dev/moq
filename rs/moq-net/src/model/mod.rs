@@ -21,6 +21,8 @@ mod follow;
 mod front;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use front::StandbyBench;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use origin_impl::{RivalBench, VerdictBench};
 
 mod bytes;
 mod clock;
@@ -46,6 +48,8 @@ mod resume;
 pub use resume::bench::SkipSwitch;
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
+// What a front's rival compares: another identity at the path advancing while its own is silent.
+mod rival;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
@@ -71,20 +75,20 @@ pub mod origin {
 	pub use super::follow::Following;
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::Mounted;
 	#[cfg(all(feature = "async", test))]
 	pub(crate) use super::origin_impl::filed;
 	#[cfg(feature = "async")]
 	// private: capability gap
 	pub(crate) use super::origin_impl::{Admission, Lookup};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Affected, Hold, Limited, Mounted};
 	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
-		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Missing, Priority, Producer, Request,
+		Requester, Requesting, Resolver, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, OriginId, validate_direct_path};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 

@@ -39,7 +39,7 @@ impl Node {
 		config.listen.tls.generate = vec!["localhost".into()];
 		config.drain_timeout = Some(drain.into());
 		// Counted, but published only once.
-		config.stats.enabled = true;
+		config.stats.mode = Some(moq_relay::stats::Mode::Full);
 		config.stats.node = Some(name.into());
 		config.stats.interval = Some(Duration::from_secs(3600).into());
 		config.connect.tls.insecure = Some(true);

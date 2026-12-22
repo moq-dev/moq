@@ -48,10 +48,11 @@ fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
     pull({ cancel() }) { requestedTrack() }
 
 /**
- * Stream of fills that completes when the track or its broadcast ends. An aborted track throws its
- * cause and explicit cancellation of the handle throws [MoqException.Cancelled]. The handler
- * doesn't keep the track open. A finished track stays available for late readers until its
- * broadcast closes.
+ * Stream of fills that completes when the broadcast closes, or when a reader still on the track
+ * renews it, whose next producer's own handler serves it. An aborted track throws its cause and
+ * explicit cancellation of the handle throws [MoqException.Cancelled]. The handler doesn't keep the
+ * track live: once the track closes, finished or not, it goes on serving the groups below where the
+ * track ended until then.
  */
 fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 
@@ -92,19 +93,12 @@ fun AnnounceConsumer.updates(): Flow<AnnounceEvent> = pull({ cancel() }) { next(
  * Collect it once: the consumer is cancelled when collection ends, however it ends. Completes when
  * the session shuts down, and throws its close reason otherwise.
  */
-fun GrantConsumer.updates(): Flow<Grant?> = updates(::grant, ::changed, ::cancel)
+fun GrantConsumer.updates(): Flow<Grant?> = updates(::read, ::changed, ::cancel)
 
 /**
  * Emit the current token status and changes until shutdown. Ending collection cancels the watch.
  */
-fun TokenWatch.updates(): Flow<TokenStatus> =
-    pull({ cancel() }) {
-        try {
-            next()
-        } catch (e: MoqException) {
-            if (e.isShutdown) null else throw e
-        }
-    }
+fun TokenWatch.updates(): Flow<TokenStatus> = updates({ read() }, { changed() }, { cancel() })
 
 private fun <T> updates(current: () -> T, changed: suspend () -> T, cancel: () -> Unit): Flow<T> =
     flow {

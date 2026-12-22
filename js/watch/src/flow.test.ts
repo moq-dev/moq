@@ -134,7 +134,7 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			)
 				throw new Error("NeverFrozenSilently");
 			if (offline && (s.source === "live" || s.net !== "synced")) throw new Error("OfflineMeansOffline");
-			if (s.net === "refused" && (offline || !refused?.includes(relay.message)))
+			if (s.net === "refused" && (offline || refused !== "Could not connect"))
 				throw new Error("RefusalIsExplained");
 			if (
 				finished &&
@@ -169,9 +169,9 @@ test("catalog replacement, explicit overrides and rate changes select only enabl
 		},
 		check(s) {
 			const available = enabledRenditions({ low, high: { ...high, enabled: s.high } });
-			expect(video(undefined, available, s.pin ? { name: "high" } : undefined, s.fast ? 1000 : 150)).toBe(
-				s.high && (s.fast || s.pin) ? "high" : "low",
-			);
+			expect(
+				video(undefined, available, s.pin ? { name: "high" } : undefined, s.fast ? 1000 : 150, new Map()),
+			).toBe(s.high && (s.fast || s.pin) ? "high" : "low");
 			expect(
 				audio(
 					{ en: { ...sound, lang: "en" }, fr: { ...sound, lang: "fr", enabled: !s.muted } },

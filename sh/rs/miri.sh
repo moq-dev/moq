@@ -71,8 +71,7 @@ pass() {
     esac
 }
 
-# The storage trace also opens a group and evicts from its log.
-epoch='(package(kio) & test(/^log::/)) | (package(moq-net) & test(=model::frame::tests::storage_trace))'
+epoch='package(kio) & test(/^log::/)'
 
 # Each moq-net test process recompiles moq-net under Miri first, so select the modules
 # holding the unsafe. `path::tests` exercises `Path`'s inline buffer.

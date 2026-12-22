@@ -13,6 +13,7 @@ use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::declared::{self, DeclaredClock};
 use crate::container::fmp4::Error;
+use crate::container::rotation::Rotation;
 use crate::container::{ExportSource, Resume};
 use moq_net::Timestamp;
 
@@ -252,19 +253,16 @@ pub struct Fragment {
 }
 
 /// A rendition's latest catalog entry.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per rendition, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
-)]
 enum Rendition {
-	Video(VideoConfig),
+	/// With the rotation the catalog declares for all video, or `None` when it declares none.
+	Video(VideoConfig, Option<Rotation>),
 	Audio(AudioConfig),
 }
 
 impl Rendition {
 	fn subscribe(&self, source: &crate::Source, name: &str, delay: Delay) -> Result<Option<ExportSource>> {
 		match self {
-			Rendition::Video(config) => ExportSource::for_fmp4_video(source, name, config, delay),
+			Rendition::Video(config, _) => ExportSource::for_fmp4_video(source, name, config, delay),
 			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
 		}
 	}
@@ -272,20 +270,28 @@ impl Rendition {
 	/// Whether `export` still reads the track this entry names.
 	fn read_by(&self, export: &ExportSource, source: &crate::Source, name: &str) -> bool {
 		match self {
-			Rendition::Video(config) => export.reads(source, name, config),
+			Rendition::Video(config, _) => export.reads(source, name, config),
 			Rendition::Audio(config) => export.reads(source, name, config),
 		}
 	}
 
 	fn is_video(&self) -> bool {
-		matches!(self, Rendition::Video(_))
+		matches!(self, Rendition::Video(..))
+	}
+
+	/// Turn `trak` as the catalog declares, over what a passed-through one says, which stands when
+	/// the catalog declares nothing.
+	fn rotate(&self, trak: &mut mp4_atom::Trak) {
+		if let Rendition::Video(_, Some(rotation)) = self {
+			rotation.write_matrix(&mut trak.tkhd);
+		}
 	}
 
 	/// Whether frames may present out of decode order: what the catalog's `reorder` declares,
 	/// else whatever the codec allows.
 	fn may_reorder(&self) -> bool {
 		match self {
-			Rendition::Video(config) => match config.reorder {
+			Rendition::Video(config, _) => match config.reorder {
 				Some(depth) => depth > 0,
 				None => crate::codec::video::max_reorder(config) > 0,
 			},
@@ -293,13 +299,13 @@ impl Rendition {
 		}
 	}
 
-	/// Fallback duration for a trailing frame that carries no per-sample duration.
-	fn default_frame(&self) -> Duration {
+	/// The frame duration the catalog implies, or `None` for video without a usable framerate.
+	fn default_frame(&self) -> Option<Duration> {
 		match self {
-			Rendition::Video(config) => {
-				Duration::from_secs_f64(1.0 / super::usable_video_framerate(config).unwrap_or(30.0))
+			Rendition::Video(config, _) => {
+				super::usable_video_framerate(config).map(|framerate| Duration::from_secs_f64(1.0 / framerate))
 			}
-			Rendition::Audio(config) => super::audio_default_frame(config),
+			Rendition::Audio(config) => Some(super::audio_default_frame(config)),
 		}
 	}
 }
@@ -518,8 +524,13 @@ struct Fmp4Track {
 	opus: bool,
 
 	/// Fallback duration for a trailing frame that carries no per-sample duration
-	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate.
-	default_frame: Duration,
+	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate, or `None` when
+	/// the catalog has neither and [`Self::fallback`] goes by the frames themselves.
+	default_frame: Option<Duration>,
+
+	/// The open group's last two frame durations, oldest first, which time its last frame when the
+	/// catalog has no framerate.
+	recent: [Option<Duration>; 2],
 
 	/// Highest source PTS, before the declared clock rounds or separates ties.
 	latest: Option<Timestamp>,
@@ -544,7 +555,7 @@ struct Fmp4Track {
 impl Fmp4Track {
 	fn new(source: ExportSource, config: Rendition, track_id: u32) -> Result<Self> {
 		let timescale = match &config {
-			Rendition::Video(config) => catalog_timescale_video(config)?,
+			Rendition::Video(config, _) => catalog_timescale_video(config)?,
 			Rendition::Audio(config) => catalog_timescale_audio(config)?,
 		};
 		Ok(Self {
@@ -555,6 +566,7 @@ impl Fmp4Track {
 			is_video: config.is_video(),
 			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
 			default_frame: config.default_frame(),
+			recent: [None; 2],
 			config,
 			declaration: None,
 			pending: VecDeque::new(),
@@ -586,6 +598,37 @@ impl Fmp4Track {
 			self.latest = Some(timestamp);
 		}
 		Ok(())
+	}
+
+	/// The duration of a frame nothing else times, in a run followed by `successor`: the catalog's,
+	/// else the lesser of the two before it in its group, else 1/30 s.
+	///
+	/// One duration alone may be a pause, which would push the decode timeline past the next group.
+	fn fallback(&mut self, frames: &[Frame], successor: Option<&Frame>, run: Run) -> Result<Duration> {
+		if let Some(known) = self.default_frame {
+			return Ok(known);
+		}
+		if frames.first().is_some_and(|frame| frame.keyframe) {
+			self.recent = [None; 2];
+		}
+		// In reordered video a gap in decode order can span several frames.
+		if run == Run::Whole && pts_monotonic(frames, successor) {
+			let scale = moq_net::Timescale::new(self.timescale)?;
+			for (index, frame) in frames.iter().enumerate() {
+				let duration = match (frame.duration, duration_bound(frames, successor, index)) {
+					(Some(stated), _) if !stated.is_zero() => Some(stated),
+					(_, Some(next)) => timestamp_gap(frame.timestamp, next.timestamp, scale)?,
+					_ => None,
+				};
+				if let Some(duration) = duration {
+					self.recent = [self.recent[1], Some(duration.try_into()?)];
+				}
+			}
+			if let [Some(older), Some(newer)] = self.recent {
+				return Ok(older.min(newer));
+			}
+		}
+		Ok(Duration::from_secs_f64(1.0 / 30.0))
 	}
 
 	/// When the next content this track will contribute starts: the first frame of
@@ -675,7 +718,7 @@ impl Fmp4Track {
 		if config.is_video() != self.is_video {
 			return Err(Error::TrackChanged(name.to_string()).into());
 		}
-		if let (Rendition::Video(video), Some(subscription)) = (&config, self.subscription_mut())
+		if let (Rendition::Video(video, _), Some(subscription)) = (&config, self.subscription_mut())
 			&& !subscription.source.note_catalog(video)
 		{
 			return Err(Error::TrackChanged(name.to_string()).into());
@@ -724,6 +767,10 @@ impl Fmp4Track {
 				// than restarting the file mid-stream.
 				if declared.provisional && !declaration.provisional {
 					*declared = declaration;
+				} else {
+					// Until the init is written, and in a regular MP4 until it is finished, the
+					// track turns with the catalog.
+					declared.trak.tkhd.matrix = declaration.trak.tkhd.matrix;
 				}
 			}
 			None => self.declaration = Some(declaration),
@@ -741,7 +788,7 @@ impl Fmp4Track {
 	/// `trak` from codec config + dimensions.
 	fn declaration(&self) -> Result<Option<Declaration>> {
 		let init = match &self.config {
-			Rendition::Video(config) => match &config.container {
+			Rendition::Video(config, _) => match &config.container {
 				Container::Cmaf { init, .. } => init,
 				Container::Legacy | Container::Loc | Container::Raw | Container::Cts => {
 					let Some(Subscription { source, .. }) = self.subscription() else {
@@ -759,7 +806,8 @@ impl Fmp4Track {
 						.or(source.description())
 						.map(|d| d.as_ref());
 					let config = source.video_config(config).unwrap_or_else(|| config.clone());
-					let trak = super::synthesize_video_trak(self.track_id, self.timescale, &config, description)?;
+					let mut trak = super::synthesize_video_trak(self.track_id, self.timescale, &config, description)?;
+					self.config.rotate(&mut trak);
 					return Ok(Some(Declaration::synthesized(trak)));
 				}
 				other => return Err(crate::Error::unsupported_container(other)),
@@ -779,7 +827,11 @@ impl Fmp4Track {
 		let mut ftyp = None;
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
-		extract_init(init, self.track_id, &mut ftyp, &mut traks, &mut trexs)?;
+		let lang = match &self.config {
+			Rendition::Audio(config) => config.lang.as_deref(),
+			Rendition::Video(..) => None,
+		};
+		extract_init(init, self.track_id, lang, &mut ftyp, &mut traks, &mut trexs)?;
 		let mut trak = match <[mp4_atom::Trak; 1]>::try_from(traks) {
 			Ok([trak]) => trak,
 			Err(traks) if traks.is_empty() => return Err(Error::NoTracks.into()),
@@ -788,6 +840,7 @@ impl Fmp4Track {
 		// Fragments are written at the timescale the track was created with, which a later
 		// init for the same rendition may not share.
 		trak.mdia.mdhd.timescale = super::mdhd_timescale(self.timescale)?;
+		self.config.rotate(&mut trak);
 		let trex = trexs.pop().unwrap_or_else(|| default_trex(self.track_id));
 		Ok(Some(Declaration {
 			trak,
@@ -1031,7 +1084,7 @@ impl<S: Stream> Export<S> {
 								track.observe(name, frame.timestamp, frame.keyframe)?;
 							}
 							if frame.keyframe
-								&& let Rendition::Video(config) = &track.config
+								&& let Rendition::Video(config, _) = &track.config
 							{
 								track.clock.release(true, track.timescale, &mut track.pending)?;
 								track.clock.start(declared::depth(config)?);
@@ -1295,11 +1348,12 @@ impl<S: Stream> Export<S> {
 			.retain(|name, config| crate::catalog::hang::supported(name, &config.container));
 		self.source.retain_selectable(&mut catalog);
 
+		let rotation = Rotation::from_catalog(&catalog.video);
 		let video = catalog
 			.video
 			.renditions
 			.into_iter()
-			.map(|(name, config)| (name, Rendition::Video(config)));
+			.map(|(name, config)| (name, Rendition::Video(config, rotation)));
 		let audio = catalog
 			.audio
 			.renditions
@@ -1546,9 +1600,13 @@ impl<S: Stream> Export<S> {
 /// loads an init declaring track N and then a fragment claiming a different track
 /// and rejects it ("no tfhd for track"). It also keeps a merged multi-track moov
 /// from colliding when two single-track source inits both used id `1`.
+///
+/// The catalog's `lang` replaces the source's `mdhd` language, which stands when the catalog
+/// names none, unless it is no ISO 639-2 code: a zero one reads as English.
 pub(crate) fn extract_init(
 	init: &Bytes,
 	track_id: u32,
+	lang: Option<&str>,
 	ftyp_data: &mut Option<mp4_atom::Ftyp>,
 	traks: &mut Vec<mp4_atom::Trak>,
 	trexs: &mut Vec<mp4_atom::Trex>,
@@ -1572,6 +1630,9 @@ pub(crate) fn extract_init(
 					// merged multi-track moov can't hold one scale that suits every
 					// source anyway, so declare it unknown like the rest of the init.
 					trak.tkhd.duration = super::UNKNOWN_DURATION;
+					if lang.is_some() || super::config::lang(&trak).is_none() {
+						trak.mdia.mdhd.language = crate::container::lang::terminology(lang);
+					}
 					traks.push(trak);
 				}
 				if let Some(mvex) = moov.mvex {
@@ -1741,6 +1802,14 @@ fn emit_fragment(
 		independent,
 	} = batch;
 	apply_codec_durations(&mut frames, track.opus);
+	// A run that starts or ends inside a GOP sees only part of its reordering.
+	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
+	let run = if partial && frames.first().is_some_and(|frame| frame.decode.is_none()) && track.config.may_reorder() {
+		Run::PartialGop
+	} else {
+		Run::Whole
+	};
+	let fallback = track.fallback(&frames, successor, run)?;
 	if let Some(decode) = frames.first().and_then(|frame| frame.decode) {
 		time_group(
 			&mut frames,
@@ -1749,11 +1818,9 @@ fn emit_fragment(
 			None,
 			track.clock.cadence(),
 			moq_net::Timescale::new(track.timescale)?,
-			track.default_frame,
+			fallback,
 		)?;
 	}
-	// A run that starts or ends inside a GOP sees only part of its reordering.
-	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
 	// Every audio sample is independently decodable, so every audio fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
 	let independent = !track.is_video || independent;
@@ -1763,13 +1830,8 @@ fn emit_fragment(
 		}
 	}
 	let timescale = moq_net::Timescale::new(track.timescale)?;
-	let run = if partial && frames.first().is_some_and(|frame| frame.decode.is_none()) && track.config.may_reorder() {
-		Run::PartialGop
-	} else {
-		Run::Whole
-	};
-	infer_missing_durations(&mut frames, successor, track.default_frame, timescale, run)?;
-	let duration = fragment_duration(&frames, track.default_frame, timescale)?;
+	infer_missing_durations(&mut frames, successor, fallback, timescale, run)?;
+	let duration = fragment_duration(&frames, fallback, timescale)?;
 	let samples = frames.len() as u64;
 	let data = encode_fragment(track, sequence_number, frames, independent)?;
 	Ok(Cut {
@@ -1849,8 +1911,9 @@ pub(crate) fn apply_codec_durations(frames: &mut [Frame], opus: bool) {
 /// video timeline 9620 seconds ahead of audio and stalled the player outright.
 ///
 /// The last frame before a boundary falls back to `default_frame` (the catalog framerate /
-/// sample rate), which is what the gap works out to anyway on a continuous constant-rate
-/// source -- the two answers only diverge when there IS a gap.
+/// sample rate, or in [`Export`] the spacing of the frames before it when the catalog has
+/// none), which is what the gap works out to anyway on a continuous constant-rate source --
+/// the two answers only diverge when there IS a gap.
 ///
 /// The publisher is the one that actually knows where its group's content ends, and
 /// [`Producer::cut`](crate::container::Producer::cut) is how it says so: the durations it
@@ -2353,7 +2416,7 @@ mod tests {
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
 		let mut ftyp = None;
-		extract_init(&Bytes::from(init), 1, &mut ftyp, &mut traks, &mut trexs).unwrap();
+		extract_init(&Bytes::from(init), 1, None, &mut ftyp, &mut traks, &mut trexs).unwrap();
 
 		assert_eq!(traks.len(), 1);
 		assert!(traks[0].edts.is_none(), "the source edit must not be applied twice");
@@ -2393,7 +2456,7 @@ mod tests {
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
 		let mut ftyp = None;
-		extract_init(&Bytes::from(init), 1, &mut ftyp, &mut traks, &mut trexs).unwrap();
+		extract_init(&Bytes::from(init), 1, None, &mut ftyp, &mut traks, &mut trexs).unwrap();
 
 		assert_eq!(traks.len(), 1);
 		assert_eq!(

@@ -324,6 +324,9 @@ impl Ordered {
 						};
 						let below = span.start..span.end.min(key);
 						let item = self.take_gap(at, below, resume);
+						// The cursor hands out nothing below a group it handed out in key order, so
+						// any group read while one is held lies below it and goes out first.
+						debug_assert!(self.held.is_none(), "a group is held past {key}");
 						self.held = Some(Box::new(group));
 						Poll::Ready(Ok(Some(item)))
 					}
@@ -366,6 +369,8 @@ impl Ordered {
 			// finishing, whose end may rule a range out, so whatever changes after the judgment
 			// wakes it. A closed track skips the run, draining what it holds before its abort.
 			let mut failed = None;
+			// What the run came to short of a group: it parked, or the read ended.
+			let mut run = None;
 			if !self.inner.is_closed() {
 				let _ = group.poll_closed(waiter);
 				match self.inner.poll_group_in(scan, |_, lower| lower.key() < key, waiter) {
@@ -373,7 +378,8 @@ impl Ordered {
 						self.held = Some(group);
 						return Poll::Pending;
 					}
-					Poll::Pending | Poll::Ready(Ok(None)) => {}
+					Poll::Pending => run = Some(Poll::Pending),
+					Poll::Ready(Ok(None)) => run = Some(Poll::Ready(Ok(None))),
 					Poll::Ready(Ok(Some(lower))) => {
 						self.held = Some(group);
 						self.inner.settle(lower.start);
@@ -383,6 +389,11 @@ impl Ordered {
 					// cover goes out first, and the next read runs into the failure again.
 					Poll::Ready(Err(err)) => failed = Some(err),
 				}
+			}
+			// Registered before the judgment: a closed track's read may end waiting for the ranges
+			// to widen, and nothing else wakes it.
+			if self.inner.is_closed() {
+				let _ = self.inner.preferences().poll_ref(waiter, |_| Poll::<()>::Pending);
 			}
 			match self.inner.held(key, group.end()) {
 				Held::Keep => return Poll::Ready(Ok(Some(*group))),
@@ -394,8 +405,36 @@ impl Ordered {
 					return failed.map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 				}
 				// A range moved off it with nothing in range above waits for the range to widen
-				// again, and the read waits or ends as it does for capped ranges.
-				Held::Wait => self.held = Some(group),
+				// again, and the read waits or ends as it does for capped ranges, taking no group past
+				// it: the run, capped at it, saw the read park or end. A closed track skipped the run,
+				// so it runs capped now: a group below goes first, and a group past it, refused, stays
+				// unread while the read ends as the track did, keeping this one for a widening.
+				Held::Wait => {
+					self.held = Some(group);
+					if let Some(err) = failed {
+						return Poll::Ready(Err(err));
+					}
+					if let Some(run) = run {
+						return run;
+					}
+					let mut refused = false;
+					let read = self.inner.poll_group_in(
+						scan,
+						|_, lower| {
+							refused = lower.key() >= key;
+							!refused
+						},
+						waiter,
+					);
+					return match read {
+						Poll::Ready(Ok(Some(lower))) => {
+							self.inner.settle(lower.start);
+							Poll::Ready(Ok(Some(lower)))
+						}
+						Poll::Pending if refused => self.inner.poll_closed_end(),
+						read => read,
+					};
+				}
 				Held::Pass => {}
 				// Kept, so the ranges changing again judges it afresh.
 				Held::Refused(err) => {
@@ -420,28 +459,10 @@ impl Ordered {
 	/// they exclude waits, in case they widen again, and so does one only a range still to be
 	/// placed may name, as a held group does.
 	pub(super) fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
-		// The fields borrow apart, so the map is walked in place and the walk stops at the
-		// first gap the ranges cover.
-		let mut budget = None;
-		loop {
-			let (at, mut span, stale) = self.gaps.iter().find_map(|(start, (end, hole))| {
-				let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
-				Some((*start, span, hole.stale_budget()))
-			})?;
-			// A front can buffer several of its copy's OLD reports before returning any of
-			// them. The copy has already moved past those keys, so it cannot withdraw them
-			// for us as a plain cursor does. Judge the head again before returning it.
-			if let (Some(stale), Inner::Resume(resume, logical)) = (stale, &mut self.inner.inner) {
-				let (within, end) = budget.get_or_insert_with(|| resume.gap_budget()).stretch(span.start);
-				span.end = end.map_or(span.end, |end| span.end.min(end));
-				if within > stale {
-					logical.record.untell(span.clone());
-					self.cut_gap(at, span.start, span.end);
-					continue;
-				}
-			}
-			return Some((at, span));
-		}
+		self.gaps.iter().find_map(|(start, (end, _))| {
+			let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
+			Some((*start, span))
+		})
 	}
 
 	/// Take `given` from the gap `lowest_gap` found, as an item. What lies from `resume` on stays
@@ -487,7 +508,8 @@ impl Ordered {
 					self.gaps.insert(range.start, (range.end, hole));
 				}
 				// A skip was never a group: nothing was given up, and it replaces a drop
-				// still waiting.
+				// still waiting. That is all a skip does here, so a fresh reader's first drop scan
+				// may leave out every skip outside what it may miss (see `Cursor::fresh_order`).
 				Hole::Skip => self.forget_gaps(range),
 			}
 		}
@@ -551,7 +573,7 @@ impl Ordered {
 	/// read in key order never goes back, so lowering the floor below a group it already
 	/// returned offers nothing.
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self

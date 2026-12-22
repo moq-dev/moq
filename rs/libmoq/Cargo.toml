@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.4"
 edition = "2024"
 rust-version.workspace = true
 
@@ -17,7 +17,7 @@ name = "moq"
 crate-type = ["staticlib"]
 
 [features]
-# The OpenH264 software H.264 fallback (vendored C++). Off for development and
+# The faster OpenH264 software H.264 fallback (vendored C++). Off for development and
 # linting; `build.sh`, the nix package, and CI's tests turn it on.
 openh264 = ["moq-video/openh264"]
 

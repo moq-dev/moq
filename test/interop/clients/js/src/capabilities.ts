@@ -21,11 +21,6 @@ export function capturePath(found: Capabilities): CapturePath | undefined {
 	return undefined;
 }
 
-/** Firefox buffers dozens of AVC frames despite realtime mode. Use VP9 for track capture. */
-export function fixtureCodec(windowProcessor: boolean) {
-	return windowProcessor ? { prefix: "avc1", profile: "avc1.42001f" } : { prefix: "vp09", profile: "vp09.00.10.08" };
-}
-
 /** The name {@link missing} gives an engine without any {@link CapturePath}. */
 export const NO_CAPTURE = "a capture path (MediaStreamTrackProcessor, in a worker, or requestVideoFrameCallback)";
 
@@ -130,9 +125,9 @@ export async function probe(wanted: { sampleRate: number; width: number; height:
  * Name missing APIs for a role. Either role can use WebSocket without WebTransport, and a publisher
  * needs any one capture path rather than a particular one.
  */
-export function missing(found: Capabilities, role: Role, publisher?: Capabilities): string[] {
-	const source = role === "publisher" ? found : publisher;
-	const codec = fixtureCodec(source ? !!source.MediaStreamTrackProcessor : true).profile;
+export function missing(found: Capabilities, role: Role): string[] {
+	// The publisher's initial video codec is its default selection, known only once it runs; every
+	// fixture codec change starts or ends on VP8.
 	const required =
 		role === "publisher"
 			? [
@@ -141,19 +136,10 @@ export function missing(found: Capabilities, role: Role, publisher?: Capabilitie
 					"AudioEncoder",
 					"AudioWorkletNode",
 					"canvas.captureStream",
-					`encode ${codec}`,
 					"encode vp8",
 					"encode opus",
 				]
-			: [
-					"WebSocket",
-					"VideoDecoder",
-					"AudioDecoder",
-					"AudioWorkletNode",
-					`decode ${codec}`,
-					"decode vp8",
-					"decode opus",
-				];
+			: ["WebSocket", "VideoDecoder", "AudioDecoder", "AudioWorkletNode", "decode vp8", "decode opus"];
 	const absent = required.filter((name) => found[name] !== true);
 	if (role === "publisher" && capturePath(found) === undefined) absent.push(NO_CAPTURE);
 	return absent;

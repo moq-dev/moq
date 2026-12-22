@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
@@ -74,8 +74,10 @@ def inputs(root, directory):
         for file in files:
             if not file.endswith(SOURCES):
                 continue
-            for literal in RELATIVE.findall((Path(folder) / file).read_text(errors="replace")):
+            for literal in RELATIVE.findall((Path(folder) / file).read_text(encoding="utf-8", errors="replace")):
                 path = os.path.relpath(os.path.normpath(os.path.join(folder, literal)), root)
+                # Git, the comparisons below and the dispatcher's patterns all use `/`, on Windows too.
+                path = PureWindowsPath(path).as_posix()
                 # Skip paths in this workspace or its ancestors, outside the repository, and
                 # installed packages (the lockfile covers them).
                 if (
@@ -102,14 +104,14 @@ def selection(root, paths, units=None):
     UNITS names the packages to run outright, as `quest test` passes the ones its
     cache missed after selecting dependents itself (quest.toml).
     """
-    manifest = json.loads((root / "package.json").read_text())
+    manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
     packages = {}
     for directory in manifest["workspaces"]:
         # This workspace uses literal directories, like common/deps.ts. Refuse a
         # new manifest shape rather than silently checking an incomplete graph.
         if re.search(r"[*?\[\]{}!]", directory):
             raise ValueError(f"unsupported workspace pattern: {directory}")
-        package = json.loads((root / directory / "package.json").read_text())
+        package = json.loads((root / directory / "package.json").read_text(encoding="utf-8"))
         name = package["name"]
         if name in packages:
             raise ValueError(f"duplicate workspace name: {name}")
@@ -169,13 +171,14 @@ def node_loaded(manifest):
     return not manifest.get("private") and bool(TSC.search(build)) and "vite build" not in build
 
 
-def runtime_closure(manifests, names):
-    """The workspace packages a consumer of these installs alongside them."""
+def closure(manifests, names, fields=("dependencies", "peerDependencies")):
+    """The workspace packages these depend on through FIELDS, transitively: by default, the ones a
+    consumer installs alongside them."""
     found = set()
     pending = list(names)
     while pending:
         manifest = manifests[pending.pop()]
-        for field in ("dependencies", "peerDependencies"):
+        for field in fields:
             for dep in manifest.get(field, {}):
                 if dep in manifests and dep not in found:
                     found.add(dep)
@@ -185,7 +188,9 @@ def runtime_closure(manifests, names):
 
 def unmapped(root, paths):
     """Existing inputs the dispatcher's static JS impact map misses, so changing one would skip its readers."""
-    impact = re.compile(re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(), re.M).group(1))
+    impact = re.compile(
+        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(encoding="utf-8"), re.M).group(1)
+    )
     # A directory input matches through the files under it, and an import through its file.
     return [
         path
@@ -238,7 +243,7 @@ def site_key(root, plan, built):
         if (dist / "package.json").is_file():
             published.append(str(dist))
         else:
-            files |= {str(path.relative_to(root)) for path in dist.rglob("*.d.ts")}
+            files |= {path.relative_to(root).as_posix() for path in dist.rglob("*.d.ts")}
     if published:
         digest.update(
             subprocess.run(
@@ -256,7 +261,7 @@ def site_key(root, plan, built):
 def dist_lock():
     """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
 
-    `quest test` runs each package as its own concurrent workspace.py, and each one rebuilds
+    `quest test` runs each package as its own concurrent workspace.py, and each one needs
     dist/ for itself and the dependencies its checks load, so one run's build must not delete
     a dist/ another run is building or reading.
     """
@@ -328,33 +333,81 @@ def run(action, plan):
         if failed:
             raise RuntimeError(f"js: {verb} failed in {' '.join(sorted(failed))}")
 
-    def build(names, *checks):
-        # One renderer shares TypeScript's parsed library. It reads only its package's dist/
-        # and dependencies' sources, so it can start as each build finishes.
+    # Only the local dispatcher creates this marker in its private TMPDIR.
+    dispatch = None
+    scratch = os.environ.get("TMPDIR")
+    if action == "check" and scratch and os.environ.get("GITHUB_ACTIONS") != "true":
+        marker = Path(scratch) / "moq-js-built"
+        if marker.is_file():
+            dispatch = marker
+
+    def build(names, *checks, extra=()):
+        # One renderer shares TypeScript's parsed library. A report reads its package's dist/ and the
+        # declarations its published workspace dependencies emitted in this run, building the unselected
+        # ones alongside, so it starts once those builds finish. EXTRA builds more unselected packages.
+        manifests = plan["manifests"]
         published = {name for name, p in packages.items() if "release" in p["manifest"].get("scripts", {})}
+        reads = ("dependencies", "peerDependencies", "optionalDependencies")
+        extra = sorted((set(extra) | closure(manifests, published, reads)) - set(names) - INSTALL_BUILT)
         with dist_lock():
+            # Include unselected dependencies here, but keep them out of the site cache key.
+            record = dispatch.with_name("moq-js-success") if dispatch else None
+            finished = set(record.read_text(encoding="utf-8").splitlines()) if record and record.is_file() else set()
+
+            def success(name):
+                finished.add(name)
+                if record:
+                    with record.open("a", encoding="utf-8") as output:
+                        print(name, file=output)
+
+            remaining = [name for name in [*names, *extra] if name not in finished]
             if not published:
-                scripts("build", names)
+                scripts("build", remaining, success)
                 parallel(*checks)
                 return
+            building = {
+                name
+                for name in [*names, *extra]
+                if "build" in manifests[name].get("scripts", {}) and name not in INSTALL_BUILT
+            }
+            waits = {name: closure(manifests, [name], reads) & building for name in published}
+            declared = {name for name in building if "release" in manifests[name].get("scripts", {})}
+            pending = sorted(published)
             args = ["bun", "js/common/api.ts", "check", "-"]
             with subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer:
 
-                def report(name):
-                    if name not in published or renderer.stdin.closed:
+                def send(name):
+                    if renderer.stdin.closed:
                         return
                     try:
-                        renderer.stdin.write(json.dumps(packages[name]["directory"]) + "\n")
+                        renderer.stdin.write(
+                            json.dumps({"dir": packages[name]["directory"], "built": built(name)}) + "\n"
+                        )
                         renderer.stdin.flush()
                     except BrokenPipeError:
                         # Keep collecting build failures. Closing can retry the failed flush.
                         with contextlib.suppress(BrokenPipeError):
                             renderer.stdin.close()
 
-                for name in published:
-                    if name in INSTALL_BUILT or "build" not in packages[name]["manifest"]["scripts"]:
-                        report(name)
-                scripts("build", names, report)
+                # A report waits for every dependency build, so a failed one leaves its dependents unreported
+                # rather than rendering them against sources.
+                def flush():
+                    for name in list(pending):
+                        own = name not in building or name in finished
+                        if own and waits[name] <= finished:
+                            pending.remove(name)
+                            send(name)
+
+                def report(name):
+                    success(name)
+                    flush()
+
+                # Only the dependencies the report reads, so its cache key never depends on build order.
+                def built(name):
+                    return sorted(plan["directories"][dep] for dep in waits[name] & declared)
+
+                flush()
+                scripts("build", remaining, report)
                 disconnected = renderer.stdin.closed
                 renderer.stdin.close()
                 parallel(*checks)
@@ -413,10 +466,10 @@ def run(action, plan):
                 for directory in plan["workspaces"]
                 if directory.startswith("test/") and directory not in selected_dirs
             ]
-            harness = json.loads((ROOT / "test/tsconfig.json").read_text())
+            harness = json.loads((ROOT / "test/tsconfig.json").read_text(encoding="utf-8"))
             descriptor, name = tempfile.mkstemp(suffix=".local.json", dir=ROOT / "test")
             try:
-                with os.fdopen(descriptor, "w") as config:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as config:
                     json.dump({"extends": "./tsconfig.json", "exclude": harness.get("exclude", []) + excluded}, config)
                 command("bun", "check", "--no-script", "-p", name)
             finally:
@@ -429,16 +482,12 @@ def run(action, plan):
     ]
 
     def site():
-        # The dispatcher gives js-check and then js-doc a private TMPDIR. Its initially
-        # empty list records only completed builds, never units skipped by the task cache.
-        if scratch := os.environ.get("TMPDIR"):
-            record = Path(scratch) / "moq-js-built"
-            if record.is_file():
-                if SITE in packages:
-                    built.extend(record.read_text().splitlines())
-                else:
-                    with record.open("a") as output:
-                        output.writelines(f"{name}\n" for name in built)
+        if dispatch:
+            if SITE in packages:
+                built.extend(dispatch.read_text(encoding="utf-8").splitlines())
+            else:
+                with dispatch.open("a", encoding="utf-8") as output:
+                    output.writelines(f"{name}\n" for name in built)
         if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
             return
         if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -448,7 +497,7 @@ def run(action, plan):
         # gate always builds it.
         key = site_key(ROOT, plan, built)
         stamp = ROOT / "node_modules/.cache/moq-doc-site"
-        if stamp.exists() and stamp.read_text() == key:
+        if stamp.exists() and stamp.read_text(encoding="utf-8") == key:
             print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
             return
         stamp.unlink(missing_ok=True)
@@ -459,16 +508,16 @@ def run(action, plan):
         if not script("build", SITE, local_site(ROOT)):
             raise RuntimeError(f"js: build failed in {SITE}")
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(key)
+        stamp.write_text(key, encoding="utf-8")
+
+    # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
+    # rewrites only those ending in `.ts`, so check_dist loads every published `tsc` build under Node.
+    loaded = [name for name, package in packages.items() if node_loaded(package["manifest"])]
+    # It loads each workspace dependency from its dist, so the unselected ones build with the rest.
+    missing = sorted(closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT)
 
     def check_dist():
-        # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
-        # rewrites only those ending in `.ts`, so load every published `tsc` build under Node.
-        loaded = [name for name, package in packages.items() if node_loaded(package["manifest"])]
         if loaded:
-            # The check loads each workspace dependency from its dist, so build the unselected ones.
-            if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
-                scripts("build", missing)
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
         if "@moq/clock" in packages:
             command("bun", "sh/js/clock-copies.mjs")
@@ -486,12 +535,23 @@ def run(action, plan):
         lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
         check_harnesses,
-        lambda: build(built, check_dist, site),
+        lambda: build(built, check_dist, site, extra=missing),
     )
+
+
+def launch(command):
+    """Hand this process over to COMMAND."""
+    if os.name == "nt":
+        # exec there starts a new process and exits 0 at once, hiding a failure. Resolve the program on
+        # PATH, since Windows otherwise tries its own directories first, which hold WSL's bash.
+        sys.exit(subprocess.run([shutil.which(command[0]) or command[0], *command[1:]]).returncode)
+    os.execvp(command[0], command)
 
 
 def main():
     """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME..."""
+    # Package scripts print Unicode, which a Windows pipe's locale encoding refuses.
+    sys.stdout.reconfigure(encoding="utf-8")
     action, source, *names = sys.argv[1:]
     if action not in ("check", "test", "build", "plan"):
         raise ValueError(f"unsupported action: {action}")
@@ -500,7 +560,7 @@ def main():
     if source == "--units":
         plan = selection(ROOT, None, units=names)
     else:
-        plan = selection(ROOT, None if source == "--all" else Path(source).read_text().splitlines())
+        plan = selection(ROOT, None if source == "--all" else Path(source).read_text(encoding="utf-8").splitlines())
     if action == "plan":
         print(json.dumps(plan, default=sorted))
     else:
@@ -509,9 +569,14 @@ def main():
             and os.environ.get("GITHUB_ACTIONS") != "true"
             and os.environ.get("LOCAL_SUPERVISED") != "1"
         ):
-            os.execvp(
-                "bash",
-                ["bash", str(ROOT / "sh/local.sh"), sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+            launch(
+                [
+                    "bash",
+                    (ROOT / "sh/local.sh").as_posix(),
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                ]
             )
         started = time.monotonic()
         run(action, plan)

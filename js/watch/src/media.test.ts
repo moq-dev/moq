@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Derived, Effect, Once, Signal } from "@moq/signals";
@@ -129,16 +130,19 @@ for (const end of [
 	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
 	new Moq.Errors.Stream(Moq.StreamCode.Internal),
 	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Dropped(),
 	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
+		onTestFinished(new Manual().install().close);
 		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
 			hooks.abortTrack(track, end);
-			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
+			if (end instanceof Moq.Errors.Stream || end instanceof Moq.Errors.Dropped)
+				expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();
@@ -148,6 +152,7 @@ for (const end of [
 
 // Only the publisher's clean finish says the media ended; its owner closing the reader does not.
 test("media reads a clean finish, but not its own close, as the end", async () => {
+	onTestFinished(new Manual().install().close);
 	const track = new Moq.Track.Producer("test", {});
 	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 	const owner = new AbortController();

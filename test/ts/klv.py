@@ -29,11 +29,23 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-import compliance
 import holes
+import tslib
+from tslib import (
+    NULL,
+    PCR_WRAP,
+    SIZE,
+    STAMP_WRAP,
+    crc32_mpeg,
+    packets,
+    payload,
+    pcr,
+    pid,
+    single_section,
+    timestamp,
+    timestamp_field,
+)
 
-SIZE = 188
-NULL = 0x1FFF
 ASYNC_PID = 0x110
 SYNC_PID = 0x111
 # PMT entries: (stream_type, PID, ES descriptors).
@@ -46,8 +58,6 @@ STREAMS = [(0x06, ASYNC_PID, KLVA), (0x15, SYNC_PID, METADATA)]
 ASYNC_PERIOD = 27_000_000 // 10
 # Every tenth asynchronous KLV spans several packets.
 LONG = 10
-PTS_WRAP = 1 << 33
-PCR_WRAP = PTS_WRAP * 300
 # A PCR's reference byte: the last of its base, in its packet.
 PCR_OFFSET = 10
 # Universal key of a MISB ST 0601 local set.
@@ -60,48 +70,6 @@ class Failure(Exception):
     def __init__(self, check, detail):
         self.check = check
         super().__init__(f"{check}: {detail}")
-
-
-def pid(packet):
-    return ((packet[1] & 0x1F) << 8) | packet[2]
-
-
-def payload(packet):
-    control = (packet[3] >> 4) & 3
-    if control == 1:
-        return packet[4:]
-    if control == 3 and 5 + packet[4] <= SIZE:
-        return packet[5 + packet[4] :]
-    return b""
-
-
-def pcr(packet):
-    if packet[3] & 0x20 and packet[4] >= 7 and packet[5] & 0x10:
-        base = int.from_bytes(packet[6:10], "big") << 1 | packet[10] >> 7
-        return base * 300 + ((packet[10] & 1) << 8 | packet[11])
-    return None
-
-
-def clock_value(field):
-    return (field[0] >> 1 & 7) << 30 | field[1] << 22 | (field[2] >> 1) << 15 | field[3] << 7 | field[4] >> 1
-
-
-def clock_field(prefix, ticks):
-    return bytes(
-        [
-            prefix << 4 | (ticks >> 29 & 0x0E) | 1,
-            ticks >> 22 & 0xFF,
-            (ticks >> 14 & 0xFE) | 1,
-            ticks >> 7 & 0xFF,
-            (ticks << 1 & 0xFE) | 1,
-        ]
-    )
-
-
-def packets(data):
-    if len(data) % SIZE or any(data[at] != 0x47 for at in range(0, len(data), SIZE)):
-        raise ValueError("expected aligned 188-byte TS packets")
-    return [data[at : at + SIZE] for at in range(0, len(data), SIZE)]
 
 
 def split(route, pes, counter):
@@ -141,7 +109,7 @@ def sync_klv(index, pts):
     # The metadata AU cell (2.12.4): service 0, its sequence number, one whole cell with a random
     # access point, then its length.
     cell = bytes([0x00, index & 0xFF, 0xDF]) + len(klv).to_bytes(2, "big") + klv
-    return pes_with(0xFC, 0x80, clock_field(0x2, pts), cell)
+    return pes_with(0xFC, 0x80, timestamp_field(0x2, pts), cell)
 
 
 @dataclass
@@ -153,30 +121,8 @@ class Program:
 
 def read_pmt(section):
     """(PCR PID, {PID: (stream_type, descriptors)}) of a PMT section."""
-    length = (section[1] & 0x0F) << 8 | section[2]
-    end = 3 + length - 4
-    pcr_pid = (section[8] & 0x1F) << 8 | section[9]
-    at = 12 + ((section[10] & 0x0F) << 8 | section[11])
-    streams = {}
-    while at + 5 <= end:
-        info = (section[at + 3] & 0x0F) << 8 | section[at + 4]
-        streams[(section[at + 1] & 0x1F) << 8 | section[at + 2]] = (section[at], bytes(section[at + 5 : at + 5 + info]))
-        at += 5 + info
-    return pcr_pid, streams
-
-
-def single_section(packet):
-    """The PSI section a packet starts and holds whole, or None."""
-    if not packet[1] & 0x40:
-        return None
-    body = payload(packet)
-    if not body:
-        return None
-    section = body[1 + body[0] :]
-    if len(section) < 3:
-        return None
-    length = 3 + ((section[1] & 0x0F) << 8 | section[2])
-    return section[:length] if length <= len(section) else None
+    pcr_pid, entries = tslib.pmt(section)
+    return pcr_pid, {route: (kind, info) for kind, route, info in entries}
 
 
 def program(data):
@@ -187,10 +133,7 @@ def program(data):
         if section is None:
             continue
         if pid(packet) == 0 and section[0] == 0x00 and pmt_pid is None:
-            for at in range(8, len(section) - 4, 4):
-                if section[at] << 8 | section[at + 1]:
-                    pmt_pid = (section[at + 2] & 0x1F) << 8 | section[at + 3]
-                    break
+            pmt_pid = next(iter(tslib.pat(section).values()), None)
         elif pmt_pid is not None and pid(packet) == pmt_pid and section[0] == 0x02:
             pcr_pid, streams = read_pmt(section)
             return Program(pmt_pid, pcr_pid, streams)
@@ -210,7 +153,7 @@ def add_streams(packet):
     length = len(section) + 4 - 3
     section[1] = (section[1] & 0xF0) | length >> 8
     section[2] = length & 0xFF
-    section += compliance.crc32_mpeg(bytes(section)).to_bytes(4, "big")
+    section += crc32_mpeg(bytes(section)).to_bytes(4, "big")
     if start + len(section) > SIZE:
         raise ValueError("the PMT outgrows its packet")
     out = bytearray(packet[:start]) + section
@@ -251,7 +194,7 @@ def inject(data):
                 deadline += ASYNC_PERIOD
         body = payload(packet)
         if route == video and packet[1] & 0x40 and body[:3] == b"\0\0\1" and body[7] & 0x80:
-            enqueue(SYNC_PID, sync_klv(counts[SYNC_PID], clock_value(body[9:14])))
+            enqueue(SYNC_PID, sync_klv(counts[SYNC_PID], timestamp(body[9:14])))
         if route == NULL and queue:
             packet = queue.pop(0)
         out.append(packet)
@@ -356,7 +299,7 @@ def ffprobe_klv(path):
         route, _ = streams[packet["stream_index"]]
         if route in found:
             pts = packet.get("pts")
-            found[route][1].append(None if pts is None else int(pts) % PTS_WRAP)
+            found[route][1].append(None if pts is None else int(pts) % STAMP_WRAP)
     return found
 
 
@@ -414,7 +357,7 @@ def grade(source, capture, probe=None):
     for route, pairs in matched.items():
         for k, (pes, src) in enumerate(pairs):
             for at in clocks(pes.data):
-                moved = (clock_value(pes.data[at : at + 5]) - clock_value(src.data[at : at + 5])) % PTS_WRAP
+                moved = (timestamp(pes.data[at : at + 5]) - timestamp(src.data[at : at + 5])) % STAMP_WRAP
                 shift = moved if shift is None else shift
                 if moved != shift:
                     raise Failure("shift", f"PID {route:#x}: capture PES {k} moved {moved} ticks, the rest {shift}")
@@ -434,7 +377,7 @@ def grade(source, capture, probe=None):
                 )
             lateness.append(ahead)
             if clocks(pes.data):
-                due = clock_value(pes.data[9:14]) * 300 - cap_at(pes.at)
+                due = timestamp(pes.data[9:14]) * 300 - cap_at(pes.at)
                 if (due + PCR_WRAP // 2) % PCR_WRAP - PCR_WRAP // 2 < 0:
                     raise Failure("late", f"PID {route:#x}: capture PES {k} arrives after its PTS")
         report[hex(route)] = {
@@ -450,7 +393,7 @@ def grade(source, capture, probe=None):
             codec, pts = found.get(route, (None, []))
             if codec != "klv":
                 raise Failure("ffmpeg", f"PID {route:#x}: FFmpeg reads {codec}, not SMPTE KLV")
-            ours = [clock_value(pes.data[9:14]) if clocks(pes.data) else None for pes in cap_pes[route]]
+            ours = [timestamp(pes.data[9:14]) if clocks(pes.data) else None for pes in cap_pes[route]]
             if pts != ours:
                 raise Failure(
                     "ffmpeg",

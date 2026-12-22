@@ -98,6 +98,16 @@ impl Errors {
 		}
 	}
 
+	/// These counts, with only `pids`' own of the per-PID ones.
+	fn on(&self, pids: &[u16]) -> Self {
+		Self {
+			pids: (pids.iter())
+				.filter_map(|pid| Some((*pid, *self.pids.get(pid)?)))
+				.collect(),
+			..*self
+		}
+	}
+
 	/// The `checks` counted on `pid` alone.
 	pub(super) fn only(&self, pid: u16, checks: Checks) -> Self {
 		let all = self.pids.get(&pid).copied().unwrap_or_default();
@@ -292,6 +302,28 @@ impl Health {
 
 	pub(super) fn errors(&self) -> &Errors {
 		&self.errors
+	}
+
+	/// This checker as it stands, with only `pids`' counts and timers, for a later
+	/// [`hand_over`](Self::hand_over) of one of them.
+	pub(super) fn on(&self, pids: &[u16]) -> Self {
+		let timers = |timers: &HashMap<u16, Timer>| {
+			(pids.iter())
+				.filter_map(|pid| Some((*pid, *timers.get(pid)?)))
+				.collect()
+		};
+		Self {
+			errors: self.errors.on(pids),
+			pcr_pid: self.pcr_pid,
+			pcr: self.pcr,
+			clock: self.clock.clone(),
+			progress: self.progress,
+			missing: self.missing,
+			due: self.due,
+			pat: self.pat,
+			pmt: timers(&self.pmt),
+			pts: timers(&self.pts),
+		}
 	}
 
 	/// The input reached the packet at `at`, whether this program reads it or not. A later
@@ -1093,6 +1125,11 @@ mod test {
 					if keep(t, Part::Pmt) {
 						self.pmt(0, &[VIDEO, PEER]);
 					}
+				}
+				// On a constant-rate feed the PCR must occupy the same packet position
+				// in every slot, even when the tables aren't due.
+				while (self.out.len() - start) / 188 < self.slot.min(2) {
+					self.null();
 				}
 				if keep(t, Part::Pcr) {
 					self.pcr(clock(t, Part::Pcr) % PCR_WRAP, false);

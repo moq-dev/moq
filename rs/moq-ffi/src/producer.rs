@@ -645,10 +645,11 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// Returns `None` when the broadcast closes or the track's last producer drops. This handler
-	/// doesn't keep the track open. The broadcast keeps a finished track for late readers until
-	/// it closes. An abort returns the track's error. Explicit [cancellation](Self::cancel)
-	/// returns [`MoqError::Cancelled`].
+	/// Returns `None` when the broadcast closes, or when a reader still on the track renews it,
+	/// whose next producer's own handler serves it. This handler doesn't keep the track live: once
+	/// the track's last producer drops, finished or not, it goes on serving the groups below
+	/// where the track ended until then. An abort returns the track's error. Explicit
+	/// [cancellation](Self::cancel) returns [`MoqError::Cancelled`].
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
@@ -680,8 +681,11 @@ impl MoqTrackRequests {
 	/// newest group or not.
 	///
 	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
-	/// final: creating a group there is then refused. A group already finished keeps what it is,
-	/// and one still being written ends skipped.
+	/// protected while fresh by the publisher's finite Max Age, then up to 1,024 retired skip runs
+	/// are retained. Once both indexes forget it, creating a group there may succeed again. A group
+	/// already finished keeps what it is, and one still being written ends skipped. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_requests(|requests| requests.skip_groups(start..end))
@@ -726,6 +730,7 @@ pub struct MoqFill {
 	/// advances its cursor; the other calls only read it.
 	fill: Polled<moq_net::track::FillGroups>,
 	start: moq_net::track::Position,
+	floor: u64,
 	end: u64,
 }
 
@@ -733,6 +738,7 @@ impl MoqFill {
 	fn new(fill: moq_net::track::FillGroups) -> Self {
 		Self {
 			start: fill.start(),
+			floor: fill.floor(),
 			end: fill.end(),
 			fill: Polled::new(fill),
 		}
@@ -744,6 +750,20 @@ impl MoqFill {
 	/// The first group to fill, and the frame within it to start from.
 	pub fn start(&self) -> MoqPosition {
 		self.start.into()
+	}
+
+	/// The oldest group the first group may start at: [`start`](Self::start)'s, unless that is a
+	/// reader's time start no cached group places. Then the first group is the one containing
+	/// that time, the newest starting at or before it, from the floor up. A handler knowing its
+	/// groups only by key serves the start's key as any other; one that can tell which group
+	/// holds the time, as from an index, may [`accept`](Self::accept) that group instead, or
+	/// [`drop_groups`](Self::drop_groups) the start's key when none from the floor does. A drop
+	/// starts the reader at the group just below the floor, at its end once that group ended
+	/// whole at or before the time, or past the time when the floor is 0. Readers still want
+	/// the start's key, not the group answering it, so watch [`is_wanted`](Self::is_wanted) and
+	/// [`unwanted`](Self::unwanted) on the start's key while serving that group.
+	pub fn floor(&self) -> u64 {
+		self.floor
 	}
 
 	/// The exclusive end group.
@@ -785,7 +805,9 @@ impl MoqFill {
 	}
 
 	/// Insert group `start` and return a producer for filling it. The first group starts
-	/// at [`start`](Self::start)'s frame, so its frames keep their indices. On a timed track,
+	/// at [`start`](Self::start)'s frame, so its frames keep their indices. A key from the
+	/// [`floor`](Self::floor) up to the start's answers the start with that group, from its
+	/// first frame. On a timed track,
 	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
@@ -1367,8 +1389,11 @@ impl MoqGroupProducer {
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with a skip, and
-	/// creating it again is refused. A finished group was produced after all, so it is refused
-	/// with `Closed`.
+	/// creating it again is refused while fresh Max Age and the bounded retired skip history retain
+	/// the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay. A finished group was produced after all, so it is refused with
+	/// `Closed`.
 	pub fn skip(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		// Taken before ending it, so a call the skip wakes inline can lock the phase.

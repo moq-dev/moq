@@ -19,7 +19,7 @@ export type Input = {
 	/**
 	 * The terms of the max delay the decoder subscribes with, which the observer matches, codec warmup
 	 * included, or it would drop exactly the late frames the estimator measures
-	 * (doc/concept/audio-jitter.md).
+	 * (doc/concept/audio-jitter/SPEC.md).
 	 */
 	delay: Getter<Duration>;
 	maxDelay: Getter<Duration>;
@@ -175,7 +175,11 @@ export async function* arrivals(
 			const at = now().since(Instant.ZERO).asMillis();
 			if (!next) return;
 			for (const frame of decoder.decode(next.payload, next.timestamp)) {
-				if (decoder.end?.(frame) !== undefined) continue;
+				const end = decoder.end?.(frame);
+				if (end !== undefined) {
+					yield [at, end.asMillis(), Number(group.start), 0, true];
+					continue;
+				}
 				const duration = packetDuration(config.codec, frame) ?? frameDuration(config);
 				if (duration === undefined || duration.isZero()) {
 					throw new Error(`no encoded frame duration for ${config.codec}`);

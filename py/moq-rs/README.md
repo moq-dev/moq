@@ -73,8 +73,9 @@ async def main():
         # Each route mints a fresh identity, so viewers see a restart as a new stream.
         route.announce()
 
-        # Clean up
+        # Finished tracks keep serving until the broadcast closes, so stay up for viewers.
         audio.finish()
+        await viewer_done.wait()  # Your app signals when the viewer finishes reading.
         broadcast.close()
 
 
@@ -165,7 +166,7 @@ client = moq.Client(
   - `.allocator() → Allocator`. Divide the send estimate between encoders and app-owned tracks.
   - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping or `.cancel()`ing the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
   - `.grants() → GrantConsumer`. On `moq-lite-07`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
-  - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal. Use `async for status in tokens.watch(token)` to follow one token through revocation. `await watch.next()` returns the current status first, then waits for changes. `watch.status()` peeks without advancing the watch.
+  - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal. Use `async for status in tokens.watch(token)` to follow one token through revocation. `watch.status()` reads the current status, and `await watch.changed()` waits for a later change.
   - `.credential(token) → Credential`. Present a request token for a route or claim to carry with `.set_auth(credential)`. `await .answered()` raises the peer's refusal (`Unsupported` on moq-lite without AUTH); `.cancel()`, or leaving an `async with`, withdraws it unless a route or claim still names it.
 
 ### Publishing
@@ -182,7 +183,7 @@ client = moq.Client(
   - `.write_frame(payload, timestamp)` writes a payload with its capture time; on a scale-less track (no `timescale`) the timestamp is `Timestamp.unscaled(key)` at the frame's group key.
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
   - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
-  - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
+  - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped. Fresh skips are protected through the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both indexes forget a skip, an old group may be admitted again, so a sufficiently long history handler remains authoritative for retired read verdicts and must preserve skipped keys across replay.
   - `.finish()` ends at the live edge, or past the highest group `.drop_groups` gave up above it; the handle remains for groups below the end until `.close()`.
   - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
   - `.finish_at(final_start)` declares the first group that will never be produced, failing at or below a group `.drop_groups` gave up; lower groups stay writable through `.requests().create_group(...)`.
@@ -251,7 +252,7 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
   - `.info() → TrackInfo`
   - `.update(subscription)`. Change delivery priority, staleness, or group range after subscribing.
 - **`GroupConsumer`**. Async iterator of raw `Frame`s.
-  - `.read_frame() -> Frame | None` returns a raw frame with optional capture time.
+  - `.read_frame() -> Frame | None` returns a raw frame, or `None` at the end of the group.
 - **`MetaConsumer`**. Async iterator of metadata groups, in arrival order.
   - `await .recv_group() → MetaGroup | None`. Arrival order, as `TrackConsumer.recv_group()`; what the iteration yields.
   - `.info() → TrackInfo`
@@ -290,7 +291,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 - **`media.Audio`**. `.codec`, `.sample_rate`, `.channel_count`, `.bitrate`, `.enabled`, `.description`.
 - **`media.Video`**. `.codec`, `.coded: Dimensions`, `.display_aspect`, `.bitrate`, `.enabled`, `.framerate`, `.description`. A false `.enabled` means no frames are coming, so don't select the rendition.
 - **`Subscription`**. Subscriber delivery preferences: priority, staleness, and optional group range.
-- **`TrackInfo`**. Publisher track properties: priority, cache window, refresh, and timescale.
+- **`TrackInfo`**. Publisher track properties: `priority`, `max_age` (how long a superseded group stays fresh), `refresh`, `timescale`, and `compression`.
 - **`TrackRefresh`**. When a subscriber asks the publisher for a new group: a join past `ratio`, waiting out `interval`. `TrackDemand.refresh()` waits for the request.
 - **`Identity`**. Names one continuous stream at a path. `Identity.parse(text)` names one (an empty `text`, or one longer than 256 UTF-8 bytes, raises `Error.InvalidIdentity`); `.text()` and `str()` give its text, and `.is_minted()` tells whether a session minted it for a route whose wire (moq-lite 06 or older, or moq-transport) carries none. Identities compare and hash by text and that flag, so pass back an announced identity as is, not `Identity.parse` of its text, to pin its stream.
 - **`media.Dimensions`**. `.width: int`, `.height: int`.

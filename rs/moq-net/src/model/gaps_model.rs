@@ -1,9 +1,9 @@
-//! A received lite-07 copy's proven gaps checked exhaustively with [`kla`].
+//! A received lite-07 copy's proven gaps checked exhaustively with [`klaw`].
 //!
-//! A state is the history of what a lite-07 subscription delivered to one copy, as the
+//! A history records what a lite-07 subscription delivered to one copy, as the
 //! subscriber session applies it: whole groups (with or without a `GROUP_END`, whose span
 //! skips the starts it covers), `SUBSCRIBE_SKIP`, `SUBSCRIBE_DROP`, and `SUBSCRIBE_OLD` runs, the
-//! track's end, and the pool evicting a group. Each step replays that history on a fresh copy
+//! track's end, and the pool evicting a group. Each candidate replays on a fresh copy
 //! through the real [`track::Producer`] calls the session makes, after the `SUBSCRIBE_START`
 //! placing delivery at key 0, with an ordered history
 //! reader polled after every call and a second one subscribed once the history ran. The
@@ -25,14 +25,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, History};
 
 use crate::frame::Frame;
 use crate::track::{Hole, Item, Position, Received, Subscription};
 use crate::{Timestamp, broadcast, group, track};
 
 /// One thing the subscription delivered, as the subscriber session applies it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
 	/// A group stream for the key, read whole to a bare FIN.
 	Land(u64),
@@ -218,38 +218,28 @@ fn replay(ops: &[Op]) -> Option<(Proofs, Read, Read)> {
 	Some((proofs, copy.early_read, late_read))
 }
 
-/// The accepted history, the keys it names, and the deepest one explored.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Gaps {
-	ops: Vec<Op>,
 	keys: u64,
-	depth: usize,
 }
 
-impl Machine for Gaps {
+impl History for Gaps {
 	type Event = Op;
-	type Output = ();
+	type Observation = (Proofs, Read, Read);
 
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn replay(&self, ops: &[Op]) -> Result<Self::Observation, Disabled> {
 		// A publisher names each start once: never one it delivered a group stream for.
-		if let Op::Skip(start, end) | Op::Drop(start, end) | Op::Old(start, end) = op
-			&& (self.ops.iter()).any(|op| matches!(op, Op::Land(key) | Op::Span(key, _) if (start..end).contains(key)))
+		if let Some((Op::Skip(start, end) | Op::Drop(start, end) | Op::Old(start, end), prior)) = ops.split_last()
+			&& prior
+				.iter()
+				.any(|op| matches!(op, Op::Land(key) | Op::Span(key, _) if (*start..*end).contains(key)))
 		{
 			return Err(Disabled);
 		}
-		self.ops.push(op);
-		match replay(&self.ops) {
-			Some(_) => Ok(()),
-			None => {
-				self.ops.pop();
-				Err(Disabled)
-			}
-		}
+		replay(ops).ok_or(Disabled)
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		let (proofs, early, late) = replay(&self.ops).ok_or("HistoryReplays")?;
-		for read in [&early, &late] {
+	fn invariant(&self, (proofs, early, late): &Self::Observation) -> Result<(), &'static str> {
+		for read in [early, late] {
 			if !read.gaps.is_empty() {
 				return Err("NoForgedGap");
 			}
@@ -267,7 +257,7 @@ impl Machine for Gaps {
 				}
 			}
 		}
-		for read in [&early, &late] {
+		for read in [early, late] {
 			let reached = if read.ended { self.keys } else { read.at };
 			if proofs.cached.range(..reached).any(|key| !read.groups.contains(key)) {
 				return Err("FillsNotSuppressed");
@@ -283,22 +273,8 @@ impl Machine for Gaps {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Gaps {
-	/// Only the depth bound ends a history: every shorter one has an event left to take.
-	fn quiet(&self) -> Result<(), &'static str> {
-		if self.ops.len() >= self.depth {
-			Ok(())
-		} else {
-			Err("Deadlock")
-		}
-	}
-
-	fn events(&self, out: &mut Vec<Op>) {
-		if self.ops.len() >= self.depth {
-			return;
-		}
+	fn events(&self, _: &[Op], _: &Self::Observation, out: &mut Vec<Op>) {
 		for key in 0..self.keys {
 			out.extend([Op::Land(key), Op::Evict(key), Op::End(key + 1)]);
 			for end in key + 1..=self.keys {
@@ -312,17 +288,11 @@ impl Explore for Gaps {
 }
 
 /// Check every history of up to `depth` deliveries naming `keys` keys.
-fn explore(keys: u64, depth: usize) -> kla::Stats {
-	match kla::checker(Gaps {
-		ops: Vec::new(),
-		keys,
-		depth,
-	})
-	.check()
-	{
+fn explore(keys: u64, depth: usize) -> klaw::Stats {
+	match klaw::history(Gaps { keys }, depth).check() {
 		Ok(stats) => stats,
-		Err(kla::Error::Violation(violation)) => {
-			let ops = &violation.trace.replay().finish().ops;
+		Err(klaw::history::Error::Broken(violation)) => {
+			let ops = &violation.events;
 			let (_, early, late) = replay(ops).unwrap();
 			panic!("{}: {ops:?}\nearly {early:?}\nlate {late:?}", violation.rule);
 		}

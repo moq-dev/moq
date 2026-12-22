@@ -63,7 +63,7 @@ test("withdrawing an unread start cancels its sync debt", async () => {
 
 test("a restart after a read survives a pending reprice", async () => {
 	const origin = new OriginProducer();
-	const routes = origin.consume().routes();
+	const routes = origin.consume().wireRoutes();
 	const prefix = p("a");
 	const first = wireOf(origin).receive(prefix);
 	const held = await routes.next();
@@ -82,7 +82,7 @@ test("a restart after a read survives a pending reprice", async () => {
 
 test("withdrawing an unread takeover retracts the lost identity offline", async () => {
 	const origin = new OriginProducer();
-	const routes = origin.consume().routes();
+	const routes = origin.consume().wireRoutes();
 	const prefix = p("a");
 	const first = wireOf(origin).receive(prefix);
 	const held = await routes.next();
@@ -303,7 +303,7 @@ test("the local route wins over a blind request on a no-discovery origin", async
 });
 
 const tick = () => yieldNow();
-const start = (prefix: string): Announce.RouteEvent => ({
+const start = (prefix: string): Announce.WireRouteEvent => ({
 	prefix: p(prefix),
 	kind: "start",
 	route: WireRoute.default,
@@ -358,7 +358,7 @@ test("behind takes sync back, and closing hands it back for good", () => {
 test("an origin with no session delivering syncs on its own replay", async () => {
 	const origin = new OriginProducer();
 	const room = publish(origin, p("room"));
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: p("room"), kind: "start" });
 	void announced.next();
 	await tick();
@@ -373,8 +373,8 @@ test("an origin stream waits on every overlapping initial set in flight", async 
 	const room = wire.snapshot(p("room"));
 	const other = wire.snapshot(p("other"));
 
-	const scoped = origin.consume().routes(p("room"));
-	const all = origin.consume().routes();
+	const scoped = origin.consume().wireRoutes(p("room"));
+	const all = origin.consume().wireRoutes();
 	await tick();
 	expect(scoped.synced.peek()).toBe(false);
 	expect(all.synced.peek()).toBe(false);
@@ -409,7 +409,7 @@ test("an origin stream waits on every overlapping initial set in flight", async 
 test("a snapshot elsewhere never holds a scoped stream", async () => {
 	const origin = new OriginProducer();
 	const other = wireOf(origin).snapshot(p("other"));
-	const scoped = origin.consume().routes(p("room"));
+	const scoped = origin.consume().wireRoutes(p("room"));
 	await tick();
 	expect(scoped.synced.peek()).toBe(true);
 	other();
@@ -419,12 +419,35 @@ test("a snapshot elsewhere never holds a scoped stream", async () => {
 test("a snapshot under a hidden segment holds only a reader that opts in", async () => {
 	const origin = new OriginProducer();
 	const stats = wireOf(origin).snapshot(p(".stats"));
-	const all = origin.consume().routes();
-	const hidden = origin.consume().routes(Path.empty(), { hidden: true });
+	const all = origin.consume().wireRoutes();
+	const hidden = origin.consume().wireRoutes(Path.empty(), { hidden: true });
 	await tick();
 	expect(all.synced.peek()).toBe(true);
 	expect(hidden.synced.peek()).toBe(false);
 	stats();
 	all.close();
 	hidden.close();
+});
+
+// The public reader restarts only for another identity: one that comes back at a later epoch
+// before the reader looks is the stream it holds continuing.
+test("the public route reader restarts only for another identity", async () => {
+	const producer = new Announce.Producer();
+	const routes = Announce.routes(producer.consume());
+	const [a, b] = [Identity.parse("a"), Identity.parse("b")];
+	const at = (identity: Identity.Valid, epoch: bigint) => WireRoute.normalize({ identity, epoch });
+	producer.append({ prefix: p("x"), kind: "start", route: at(a, 1n) });
+	expect(await routes.next()).toMatchObject({ kind: "start", route: { identity: a } });
+
+	producer.append({ prefix: p("x"), kind: "restart", route: at(b, 0n), old: at(a, 1n), lost: false });
+	producer.append({ prefix: p("x"), kind: "restart", route: at(a, 2n), old: at(b, 0n), lost: false });
+	expect(await routes.next()).toEqual({
+		kind: "update",
+		prefix: p("x"),
+		route: { identity: a, incarnation: incarnation(a, 2n), cost: 0n, available: true, draining: false },
+	});
+
+	producer.append({ prefix: p("x"), kind: "restart", route: at(b, 0n), old: at(a, 2n), lost: false });
+	expect(await routes.next()).toMatchObject({ kind: "restart", route: { identity: b } });
+	routes.close();
 });

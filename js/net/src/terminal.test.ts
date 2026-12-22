@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
@@ -13,6 +15,8 @@ import { Writer } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 for (const release of [false, true]) {
 	test(`${release ? "releasing" : "closing"} a track preserves finished groups and aborts its unfinished tail`, async () => {
@@ -39,6 +43,108 @@ for (const release of [false, true]) {
 		}
 	});
 }
+
+test("dropping a createTrack ends held groups and the track reader", async () => {
+	for (const replace of [false, true]) {
+		const clock = manual();
+		const origin = new OriginProducer();
+		const route = origin.route(Path.from("room"));
+		const following = origin.follow(Path.from("room"));
+		let replacement: TrackProducer | undefined;
+		try {
+			const old = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+			await yieldNow();
+			const consumer = following.active.peek();
+			if (!consumer) throw new Error("expected followed broadcast");
+			const reader = consumer.track("video").subscribe().ordered();
+			await yieldNow();
+			old.appendGroup(textFrame("old", Timestamp.fromMillis(1000)));
+			const group = await reader.nextGroup();
+			if (!group) throw new Error("expected open group");
+			expect(await group.readFrame().then(frameText)).toBe("old");
+			const frame = group.readFrame().then(
+				() => undefined,
+				(error: unknown) => error as Error,
+			);
+			const next = reader.nextGroup().then(
+				() => undefined,
+				(error: unknown) => error as Error,
+			);
+			old.close();
+			if (replace) {
+				replacement = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+				replacement.appendGroup(textFrame("new", Timestamp.fromMillis(2000))).finish();
+			}
+			await clock.advance(Duration.ZERO);
+			await yieldNow();
+			const error = old.closed.peek();
+			if (!(error instanceof Error)) throw new Error("expected dropped track error");
+			expect(await frame).toBe(error);
+			expect(await next).toBe(error);
+			reader.close();
+		} finally {
+			following.close();
+			replacement?.close();
+			route.broadcast.close();
+			origin.close();
+		}
+	}
+});
+
+test("dropping a createTrack drains retained finished history before ending and isolates fetched groups", async () => {
+	for (const replace of [false, true]) {
+		const clock = manual();
+		const origin = new OriginProducer();
+		const route = origin.route(Path.from("room"));
+		const following = origin.follow(Path.from("room"));
+		let replacement: TrackProducer | undefined;
+		try {
+			const old = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+			await yieldNow();
+			const consumer = following.active.peek();
+			if (!consumer) throw new Error("expected followed broadcast");
+			const reader = consumer
+				.track("video")
+				.subscribe({ ranges: [{ start: 1000n }] })
+				.ordered();
+			await yieldNow();
+			old.appendGroup(textFrame("retained", Timestamp.fromMillis(1000))).finish();
+			old.appendGroup(textFrame("open", Timestamp.fromMillis(2000)));
+			const fetched = await wireOf(consumer).fetchGroup?.("video", 2000n);
+			if (!fetched) throw new Error("expected fetched open group");
+			expect(await fetched.readFrame().then(frameText)).toBe("open");
+			const fetchedTail = fetched.readFrame().then(
+				() => undefined,
+				(error: unknown) => error as Error,
+			);
+			old.close();
+			if (replace) {
+				replacement = defined(
+					route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }),
+				);
+				replacement.appendGroup(textFrame("new-open", Timestamp.fromMillis(2000))).finish();
+				replacement.appendGroup(textFrame("new-next", Timestamp.fromMillis(3000))).finish();
+			}
+			await clock.advance(Duration.ZERO);
+			await yieldNow();
+			const error = old.closed.peek();
+			if (!(error instanceof Error)) throw new Error("expected dropped track error");
+			expect(await fetchedTail).toBe(error);
+			const retained = await reader.nextGroup();
+			if (!retained) throw new Error("expected retained finished group");
+			expect(await retained.readFrame().then(frameText)).toBe("retained");
+			expect(await retained.readFrame()).toBeUndefined();
+			await expect(reader.nextGroup()).rejects.toBe(error);
+			fetched.close();
+			reader.close();
+		} finally {
+			following.close();
+			replacement?.close();
+			route.broadcast.close();
+			origin.close();
+		}
+	}
+});
 
 test("an unanswered track request is refused with the dropped producer's error", async () => {
 	const broadcast = new BroadcastProducer();

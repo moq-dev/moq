@@ -31,6 +31,7 @@ import type { Config as CodecConfig } from "./encoder.ts";
 export class Consumer<T> {
 	#track: Moq.Track.Ordered;
 	#decoder: Decoder<T>;
+	#priority: number;
 
 	#group?: Moq.Group.Consumer;
 	#framesRead = 0;
@@ -39,17 +40,43 @@ export class Consumer<T> {
 	#reading: Promise<unknown> = Promise.resolve();
 
 	constructor(config: Consumer.Config<T>) {
+		this.#priority = config.priority ?? 0;
 		this.#track = config.track
 			.subscribe({
 				ranges: [
 					{
 						start: { live: { min: config.delay ?? Duration.ZERO, max: config.delay ?? Duration.ZERO } },
-						priority: config.priority ?? 0,
+						priority: this.#priority,
 					},
 				],
 			})
 			.ordered();
 		this.#decoder = new Decoder(config);
+	}
+
+	/** Update the live join window used to retain superseded snapshots. */
+	setDelay(delay: Consumer.Delay): void {
+		if (this.#closed) return;
+		this.#track.update({
+			ranges: [{ start: { live: delay }, priority: this.#priority }],
+		});
+	}
+
+	/**
+	 * Resolve the track's immutable publisher properties on the consumer's own subscription, such as
+	 * its timescale, or `undefined` once {@link close} ends it first. Mirrors the Rust `poll_info`.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	async info(): Promise<Moq.Track.Info | undefined> {
+		if (this.#closed) return undefined;
+		try {
+			const info = await this.#track.info();
+			return this.#closed ? undefined : info;
+		} catch (err) {
+			// Closing settles a pending read cleanly; any other failure is the subscription's own.
+			if (this.#closed) return undefined;
+			throw err;
+		}
 	}
 
 	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
@@ -204,6 +231,14 @@ export class Consumer<T> {
 
 /** Types for {@link Consumer}. */
 export namespace Consumer {
+	/** The live join window for a snapshot reader. */
+	export type Delay = {
+		/** How far behind the live edge to join. */
+		min: Duration;
+		/** How long superseded groups remain deliverable. */
+		max: Duration;
+	};
+
 	/** Snapshot consumer options, including the source track. */
 	export type Config<T> = Pick<CodecConfig<T>, "schema"> & {
 		/**

@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.0.26"
+version = "0.0.29"
 edition = "2024"
 rust-version.workspace = true
 
@@ -33,7 +33,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 kio = { path = "../kio", features = ["manual"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 moq-crypto = { path = "../moq-crypto", default-features = false, features = ["provider"] }
 moq-tokio = { path = "../moq-tokio", default-features = false }
 object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }

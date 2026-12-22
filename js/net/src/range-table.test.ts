@@ -7,9 +7,10 @@
 // head of.
 import { expect, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -24,6 +25,8 @@ import { everyRange } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Range, Subscriber, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 type Ask = { ranges?: { start?: number | { live: number }; end?: number }[] };
 type Known = { mode: Mode; lang?: "rs" | "js" };
@@ -230,8 +233,7 @@ function serve(front: OriginProducer, copy: () => BroadcastConsumer, cost: bigin
 
 // Run `c` in `mode`: whether each reader ended, or throwing how it went wrong.
 async function run(c: Case, mode: Mode): Promise<boolean> {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = source();
 	const want = c.deliver.length;
 	const got = new Got();
@@ -363,7 +365,6 @@ async function run(c: Case, mode: Mode): Promise<boolean> {
 	} finally {
 		for (const close of cleanup.reverse()) close();
 		origin.close();
-		installed.close();
 	}
 }
 
@@ -424,8 +425,7 @@ async function chainOf(clock: Manual, origin: ReturnType<typeof source>, copy: A
 // placed. Mirrors the Rust `chain_serves_a_placed_range_before_its_join`.
 test("range table chain: a placed range is served before its join", async () => {
 	const c = defined(table.cases.find((c) => c.name === "a time range and a live join in one subscription"));
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = source();
 	const got = new Got();
 	const cleanup: (() => void)[] = [() => got.close()];
@@ -447,7 +447,6 @@ test("range table chain: a placed range is served before its join", async () => 
 	} finally {
 		for (const close of cleanup.reverse()) close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -458,8 +457,7 @@ test("range table chain: a placed range is served before its join", async () => 
 // `chain_serves_a_placed_range_before_older_history`.
 test("range table chain: a placed range is served before older history", async () => {
 	const c = defined(table.cases.find((c) => c.name === "a time range and a live join in one subscription"));
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = source();
 	const got = new Got();
 	const cleanup: (() => void)[] = [() => got.close()];
@@ -484,6 +482,5 @@ test("range table chain: a placed range is served before older history", async (
 	} finally {
 		for (const close of cleanup.reverse()) close();
 		origin.close();
-		installed.close();
 	}
 });

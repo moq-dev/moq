@@ -1,6 +1,6 @@
 use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use futures::FutureExt as _;
 use tracing::Instrument;
@@ -54,18 +54,6 @@ impl Connection {
 	/// its grant through `auth`.
 	pub fn new(request: moq_tokio::server::Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self(Request::Tokio(Serving::new(request, cluster, auth)))
-	}
-
-	/// The upgraded stream owns the WebSocket limits outside the transport request.
-	pub(crate) fn websocket(
-		request: moq_tokio::server::Request,
-		cluster: cluster::Cluster,
-		auth: auth::Auth,
-		pacer: auth::Pacer,
-	) -> Self {
-		let mut serving = Serving::new(request, cluster, auth);
-		serving.pacer = Some(pacer);
-		Self(Request::Tokio(serving))
 	}
 
 	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
@@ -128,7 +116,6 @@ fn run_tokio(serving: Serving<moq_tokio::server::Request>) -> impl std::future::
 /// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
 pub(crate) struct Serving<R: Incoming> {
 	request: R,
-	pacer: Option<auth::Pacer>,
 	lifecycle: Lifecycle,
 }
 
@@ -150,7 +137,6 @@ impl<R: Incoming> Serving<R> {
 	pub(crate) fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self {
 			lifecycle: Lifecycle::new(cluster, auth, request.remote()),
-			pacer: request.pacer(),
 			request,
 		}
 	}
@@ -176,22 +162,19 @@ impl<R: Incoming> Serving<R> {
 	fn begin(
 		self,
 	) -> (
-		Lifecycle,
+		Arc<Lifecycle>,
 		Option<tokio::runtime::Handle>,
 		Pin<Box<impl std::future::Future<Output = anyhow::Result<Supervision>>>>,
 	) {
-		let Self {
-			request,
-			lifecycle,
-			pacer,
-		} = self;
+		let Self { request, lifecycle } = self;
 		let shared = request.shared().cloned();
-		let start = Box::pin(Self::start(request, lifecycle.clone(), pacer));
+		let lifecycle = Arc::new(lifecycle);
+		let start = Box::pin(Self::start(request, lifecycle.clone()));
 		(lifecycle, shared, start)
 	}
 
 	/// Admit the request and answer its SETUP, returning the session's supervision.
-	async fn start(mut request: R, lifecycle: Lifecycle, pacer: Option<auth::Pacer>) -> anyhow::Result<Supervision> {
+	async fn start(mut request: R, lifecycle: Arc<Lifecycle>) -> anyhow::Result<Supervision> {
 		// Only this relay's origin holds its identity, so a session declaring it is this
 		// relay dialing itself under a spelling its self filter missed. Every route
 		// from it would be dropped as reflected, so refuse it rather than serve it.
@@ -207,6 +190,7 @@ impl<R: Incoming> Serving<R> {
 		let shared = request.shared().cloned();
 		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
+			let pacer = request.pacer();
 			let admission = admission.clone();
 			let lifecycle = lifecycle.clone();
 			async move { lifecycle.admit(&admission, pacer).await }
@@ -322,6 +306,7 @@ fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
 		"conn",
 		id,
 		remote = remote.map(tracing::field::display),
+		path = tracing::field::Empty,
 		session = tracing::field::Empty,
 		implementation = tracing::field::Empty
 	)
@@ -356,8 +341,9 @@ impl Lifecycle {
 		self
 	}
 
-	/// Start the session, then serve it on `shared` when given.
-	async fn start_then_serve<F>(self, shared: Option<tokio::runtime::Handle>, start: Pin<Box<F>>)
+	/// Start the session, then serve it on `shared` when given. The startup shares this
+	/// lifecycle, so the task holds no copy of its own for the session's whole life.
+	async fn start_then_serve<F>(self: Arc<Self>, shared: Option<tokio::runtime::Handle>, start: Pin<Box<F>>)
 	where
 		F: std::future::Future<Output = anyhow::Result<Supervision>> + ?Sized,
 	{
@@ -369,7 +355,7 @@ impl Lifecycle {
 
 	/// Supervise a started session, on `runtime` when given, then log its close there: a
 	/// worker stopped at shutdown drops its tasks, and the close line with them.
-	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
+	async fn serve(self: &Arc<Self>, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
 		match runtime {
 			Some(runtime) => {
 				let lifecycle = self.clone();
@@ -458,8 +444,10 @@ impl Lifecycle {
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
+		// Peer-controlled fields are recorded escaped rather than displayed raw.
+		self.span
+			.record("path", tracing::field::debug(crate::refusals::dialed(request)));
 		self.span.record("session", &request.id);
-		// Peer-controlled, so recorded escaped rather than displayed raw.
 		if let Some(implementation) = &request.implementation {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
@@ -518,9 +506,11 @@ impl Lifecycle {
 			.await
 			.map_err(|err| {
 				// Cluster admission owns this refusal; only local/drain refusals remain here.
-				let mut error = Rejection::from(err);
-				error.refusal = None;
-				error
+				Rejection {
+					code: moq_net::SessionError::from(&err),
+					refusal: None,
+					source: err.into(),
+				}
 			})?;
 		let registration = self
 			.sessions
@@ -563,22 +553,29 @@ pub fn supervise(
 	if let Some(registration) = &registration {
 		registration.established(&session, &lease);
 	}
+	if lease.granted().link.is_some() {
+		serving.accepted_link();
+	}
 	let mut lease = lease.authorizing(&session);
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
 	// as a local, and this future lives as long as the session.
 	// The arguments above are bound when this is called, not on the first poll: any setup that
 	// can panic belongs inside the block, where the caller's isolation catches it.
+	// The drains are boxed: they run once, at the session's end, and inline they would size
+	// every session's future for them.
 	async move {
-		let reported = lease.reported();
-		let result = loop {
+		// Each arm takes `reported` just before it ends the lease, which consumes it: held from the
+		// start, its wait would size this future for the session's whole life.
+		let (result, reported) = loop {
 			tokio::select! {
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
 				biased;
 				err = session.closed() => {
+					let reported = lease.reported();
 					lease.close_session(&err, session_bytes(&session));
-					break Err(err.into());
+					break (Err(err.into()), reported);
 				}
 				ended = lease.outcome() => {
 					let why = match ended {
@@ -588,16 +585,17 @@ pub fn supervise(
 							// the grant's expiry.
 							tracing::info!("lease asks the session to reconnect; draining session");
 							let drain = serving.reconnect(&session);
-							draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect).await
+							Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect)).await
 						}
 						auth::Ended::Close(why) => {
-							tracing::info!(%why, "lease ended, closing session");
-							session.abort(crate::auth::error(&why));
+							tracing::info!(?why, "lease ended, closing session");
+							session.abort(why.error());
 							why
 						}
 					};
-					lease.close(why, session_bytes(&session));
-					break Ok(());
+					let reported = lease.reported();
+					lease.conclude(why, session_bytes(&session));
+					break (Ok(()), reported);
 				}
 				_ = shutdown.started() => {
 					tracing::info!("relay shutting down; draining session");
@@ -605,9 +603,10 @@ pub fn supervise(
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
-					let why = draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown).await;
-					lease.close(why, session_bytes(&session));
-					break Ok(());
+					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
+					let reported = lease.reported();
+					lease.conclude(why, session_bytes(&session));
+					break (Ok(()), reported);
 				}
 				() = nudged(&registration) => lease.revalidate(),
 			}
@@ -626,7 +625,7 @@ pub fn supervise(
 
 /// Run `drain` while the lease stays enforced: a credential that ends mid-drain is
 /// withdrawn at once, in-band AUTH keeps attaching, and a lease that stops covering the
-/// session closes it before the deadline. Returns the reason the session ended with,
+/// session closes it before the deadline. Returns the verdict the session ended with,
 /// `drained` when the drain ran its course.
 async fn draining(
 	session: &moq_net::Session,
@@ -634,20 +633,20 @@ async fn draining(
 	registration: &Option<crate::session::Registration>,
 	drain: impl std::future::Future<Output = ()>,
 	drained: moq_auth::lease::Reason,
-) -> moq_auth::lease::Reason {
+) -> auth::Verdict {
 	tokio::pin!(drain);
 	loop {
 		tokio::select! {
 			// The drain ends first once the session closes, so the withdrawals a close
 			// causes are never mistaken for a revocation.
 			biased;
-			() = &mut drain => return drained,
+			() = &mut drain => return drained.into(),
 			ended = lease.outcome() => match ended {
 				// Already draining: the credential asking keeps its grant until the drain ends.
 				auth::Ended::Drain => {}
 				auth::Ended::Close(why) => {
-					tracing::info!(%why, "lease ended while draining, closing session");
-					session.abort(crate::auth::error(&why));
+					tracing::info!(?why, "lease ended while draining, closing session");
+					session.abort(why.error());
 					// The drain counts the session until it has left.
 					(&mut drain).await;
 					return why;
@@ -709,7 +708,7 @@ mod tests {
 			)]
 			Ok::<_, anyhow::Error>(())
 		};
-		lifecycle
+		Arc::new(lifecycle)
 			.serve(Some(&tokio::runtime::Handle::current()), supervision.boxed())
 			.await;
 		logs.wait_for("connection closed").await;

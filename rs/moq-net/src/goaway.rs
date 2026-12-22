@@ -6,7 +6,7 @@ use std::task::Poll;
 
 #[doc(inline)]
 pub use kixel_net::goaway::Goaway;
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use kixel_net::goaway::{Deadline, Draining, GoingAway};
 
 use crate::{Error, Result};
@@ -16,8 +16,6 @@ fn map_error(err: kixel_net::goaway::Error) -> Error {
 		kixel_net::goaway::Error::Closed => Error::Closed,
 		kixel_net::goaway::Error::Duplicate => Error::Duplicate,
 		kixel_net::goaway::Error::ProtocolViolation => Error::ProtocolViolation,
-		// `kixel_net::goaway::Error` is `#[non_exhaustive]`; map any new variants explicitly above.
-		_ => Error::ProtocolViolation,
 	}
 }
 

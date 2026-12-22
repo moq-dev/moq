@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { waitFor } from "../wait-for.test-util.ts";
 import type { Decoder } from "./decoder.ts";
 import { Emitter } from "./emitter.ts";
 
@@ -29,12 +29,17 @@ class FakeGainNode {
 let nodes: FakeGainNode[] = [];
 const original = Object.getOwnPropertyDescriptor(globalThis, "GainNode");
 
+let clock: Manual;
+let installed: ReturnType<Manual["install"]>;
 beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
 	nodes = [];
 	Object.defineProperty(globalThis, "GainNode", { configurable: true, writable: true, value: FakeGainNode });
 });
 
 afterEach(() => {
+	installed.close();
 	if (original) Object.defineProperty(globalThis, "GainNode", original);
 	else Reflect.deleteProperty(globalThis, "GainNode");
 });
@@ -45,10 +50,7 @@ async function setup(level = 0.5, silenced = false) {
 	const volume = new Signal(level);
 	const muted = new Signal(silenced);
 	const emitter = new Emitter({ decoder: source, volume, muted });
-	await waitFor(
-		() => nodes[0]?.calls.at(-1)?.[0] === "ramp",
-		(value) => value,
-	);
+	await clock.advance(Duration.millis(0));
 	return { emitter, volume, muted, node: nodes[0] };
 }
 
@@ -57,10 +59,7 @@ test("ramps a volume change from wherever the last ramp reached", async () => {
 	try {
 		node.calls.length = 0;
 		volume.set(0);
-		await waitFor(
-			() => node.calls.length >= 3,
-			(value) => value,
-		);
+		await clock.advance(Duration.millis(0));
 		expect(node.calls).toEqual([
 			["cancel", 0, 10],
 			["set", 0.5, 10],
@@ -75,7 +74,7 @@ test("a root arriving muted starts at zero gain and preserves the selected level
 	const { emitter, volume, node } = await setup(0.8, true);
 	try {
 		expect(node.gain.value).toBe(0);
-		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
+		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.005]);
 		expect(volume.peek()).toBe(0.8);
 		expect(emitter.out.enabled.peek()).toBe(false);
 	} finally {
@@ -87,28 +86,19 @@ test("mute gates gain while level edits and zero volume stay independent", async
 	const { emitter, volume, muted, node } = await setup(0.8);
 	try {
 		muted.set(true);
-		await waitFor(
-			() => node.calls.at(-1)?.[1] === 0,
-			(value) => value,
-		);
-		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
+		await clock.advance(Duration.millis(0));
+		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.005]);
 		expect(volume.peek()).toBe(0.8);
 		volume.set(0.3);
 		// A volume change while muted should leave the gain at zero.
-		await yieldNow();
-		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
+		await clock.advance(Duration.millis(0));
+		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.005]);
 		expect(muted.peek()).toBe(true);
 		muted.set(false);
-		await waitFor(
-			() => node.calls.at(-1)?.[1] === 0.3,
-			(value) => value,
-		);
+		await clock.advance(Duration.millis(0));
 		expect(node.calls.at(-1)).toEqual(["ramp", 0.3, 10.2]);
 		volume.set(0);
-		await waitFor(
-			() => node.calls.at(-1)?.[1] === 0,
-			(value) => value,
-		);
+		await clock.advance(Duration.millis(0));
 		expect(muted.peek()).toBe(false);
 		expect(emitter.out.enabled.peek()).toBe(true);
 		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);

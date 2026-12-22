@@ -30,13 +30,17 @@ enum Store {
 
 impl Default for Store {
 	fn default() -> Self {
-		Self::Chunks(Chunks::default())
+		Self::Chunks(Chunks::new())
 	}
 }
 
 impl Assembler {
-	pub(super) fn new() -> Self {
-		Self::default()
+	pub(super) const fn new() -> Self {
+		Self {
+			store: Store::Chunks(Chunks::new()),
+			bytes_read: 0,
+			end: 0,
+		}
 	}
 
 	/// Get the next chunk
@@ -154,6 +158,14 @@ struct Chunks {
 }
 
 impl Chunks {
+	const fn new() -> Self {
+		Self {
+			data: VecDeque::new(),
+			buffered: 0,
+			allocated: 0,
+		}
+	}
+
 	fn read(&mut self, bytes_read: u64, max_length: usize) -> Option<Bytes> {
 		while self.data.front()?.end() <= bytes_read {
 			// Next buffer ends before the current read index

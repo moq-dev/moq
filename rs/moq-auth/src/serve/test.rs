@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Algorithm, Bytes, Claims, Client, Error, Peer, Transport, lease::Reason};
 use moq_net::Prefixes;
+use tracing::Instrument;
 
 fn prefixes(texts: &[&str]) -> Prefixes {
 	texts.iter().map(|text| text.parse().unwrap()).collect()
@@ -29,7 +30,10 @@ async fn refusal_fields_are_escaped_and_credentials_are_redacted() {
 	tracing::trace!(request = ?facts, "admission diagnostics");
 	let response = handle(State(Server::new(Policy::default()).unwrap()), Json(facts)).await;
 	assert_eq!(response.status(), StatusCode::FORBIDDEN);
-	assert!(logs_contain("refused"));
+	logs_assert(|lines| match lines.iter().find(|line| line.contains("refused")) {
+		Some(line) if line.contains(" INFO ") && line.contains("NoKeys") => Ok(()),
+		line => Err(format!("expected the refusal at INFO: {line:?}")),
+	});
 	assert!(!logs_contain(secret));
 	let decimal = format!("{:?}", secret.as_bytes());
 	assert!(!logs_contain(&decimal[1..decimal.len() - 1]));
@@ -203,6 +207,41 @@ async fn a_token_is_its_own_grant() {
 	assert_eq!(grant.revalidate, None);
 	assert_eq!(grant.tier.as_deref(), Some("gold"));
 	assert_eq!(grant.root, None);
+}
+
+/// The relay reads the 401 as a refusal, so only this server's log names the wrong secret.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_wrong_secret_warns_without_logging_it() {
+	let server = Server::new(Policy::default())
+		.unwrap()
+		.with_secret("the-right-secret")
+		.unwrap();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	tokio::spawn(async move { server.serve(listener).await }.in_current_span());
+
+	for (userinfo, presented) in [("", false), ("relay:the-wrong-secret@", true)] {
+		let client = Client::new(format!("http://{userinfo}{addr}/").parse().unwrap(), None).unwrap();
+		client
+			.connect(with_token(request("/demo"), "the-token"))
+			.await
+			.unwrap_err();
+		logs_assert(|lines| {
+			let mut warnings = lines
+				.iter()
+				.filter(|line| line.contains(" WARN ") && line.contains("listen secret mismatch"));
+			match warnings.next_back() {
+				Some(line) if line.contains(&format!("presented={presented}")) => Ok(()),
+				line => Err(format!("expected a warning with presented={presented}: {line:?}")),
+			}
+		});
+	}
+	use base64::Engine;
+	let encoded = base64::engine::general_purpose::STANDARD.encode("relay:the-wrong-secret");
+	for credential in ["the-right-secret", "the-wrong-secret", "the-token", &encoded] {
+		assert!(!logs_contain(credential), "logged {credential}");
+	}
 }
 
 #[tokio::test]

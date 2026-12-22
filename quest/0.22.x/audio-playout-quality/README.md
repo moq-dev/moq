@@ -9,7 +9,7 @@ transitions, and native A/V lip sync, and expand to Firefox QUIC, desktop
 native backends, and long-soak/bufferbloat/failover coverage. Non-goals:
 speculative PLC, comfort-noise shaping, or music-WSOLA changes before the
 `0.22.0` listening baseline demonstrates a need; FFI/mobile playout exposure
-(`/quest/0.24/mobile-sdk/watch-crate.md`); or breaking API/wire changes.
+(`/quest/0.24/mobile-sdk/ffi-watch-publish.md`); or breaking API/wire changes.
 
 ## Plan
 

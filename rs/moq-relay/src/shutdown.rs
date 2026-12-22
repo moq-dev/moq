@@ -136,9 +136,11 @@ pub struct Tally {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Drained {
-	/// Sessions still open at the deadline that were force-closed, including cluster
-	/// links the relay dialed that a reader still read through.
+	/// Sessions still open at the deadline that were force-closed, including both
+	/// accepted and dialed cluster links.
 	pub forced: usize,
+	/// Dialed and accepted cluster links included in [`Self::forced`]. Subtract these to count forced clients.
+	pub forced_links: usize,
 	/// Sessions closed strictly before the deadline and still reporting their end at it.
 	pub ending: usize,
 	/// Time from the trigger until admission ended and every counted session left.
@@ -152,6 +154,7 @@ struct State {
 	draining: usize,
 	/// Sessions still open when their drain deadline passed, and so closed by it.
 	forced: usize,
+	forced_links: usize,
 	/// Sessions already closed before the deadline but still reporting at it.
 	ending: usize,
 	/// Dialed cluster links in `tally.open`, so the rest are accepted sessions.
@@ -284,6 +287,12 @@ impl Observer {
 		self.rx.borrow().map(|window| window.deadline)
 	}
 
+	/// Whether this drain has started, or on a relay with a
+	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
+	pub(crate) fn is_draining(&self) -> bool {
+		self.deadline().is_some() || self.clients().deadline().is_some()
+	}
+
 	/// Count a session until the returned guard drops, so the drain waits for it to
 	/// leave and report its end. Hand the guard to [`supervise`](crate::supervise).
 	///
@@ -301,20 +310,20 @@ impl Observer {
 	/// a link the embedder dials with [`Cluster::peer_link`](crate::cluster::Cluster::peer_link)
 	/// instead: counted here, the drain would wait for it to leave, which a neighbour never does.
 	pub fn serve(&self) -> Serving {
-		self.serve_as(false)
+		self.serve_as(Role::Client)
 	}
 
 	/// Count a cluster link this relay dials, as [`serve`](Self::serve) does a session.
 	pub(crate) fn serve_link(&self) -> Serving {
-		self.serve_as(true)
+		self.serve_as(Role::DialedLink)
 	}
 
-	fn serve_as(&self, link: bool) -> Serving {
+	fn serve_as(&self, role: Role) -> Serving {
 		let counted = self.deadline().is_none_or(|deadline| Instant::now() < deadline);
 		if counted {
 			self.state.send_modify(|state| {
 				state.tally.open += 1;
-				state.links += usize::from(link);
+				state.links += usize::from(role == Role::DialedLink);
 			});
 		}
 		Serving {
@@ -323,7 +332,7 @@ impl Observer {
 				true => Count::Open,
 				false => Count::Uncounted,
 			},
-			link,
+			role,
 			shutdown: self.clone(),
 		}
 	}
@@ -386,9 +395,14 @@ impl Observer {
 				.map_or(0, |external| external.state.borrow().draining)
 	}
 
-	/// Resolve once the drain is over, logging how it ended: every admitted
-	/// connection has left, refusing any that arrives after that, or the deadline
-	/// passed and every established session it closed has reported its end.
+	/// Resolve once the drain is over and return the final [`Drained`] tally:
+	/// every admitted connection has left, refusing any that arrives after that,
+	/// or the deadline passed and every established session it closed has
+	/// reported its end.
+	///
+	/// Pure observation with no logging side effects; [`Relay::run`](crate::Relay::run)
+	/// logs the drain outcome once. Multiple observers may await this and receive
+	/// identical tallies.
 	///
 	/// Pending handshakes and admissions are cut at the deadline rather than waited
 	/// for, so they never hold this past it. Waits for [`Trigger::start`] first, and
@@ -413,26 +427,28 @@ impl Observer {
 			.expect("sender held");
 
 		let ended = wait_ended.max(state.last_left.unwrap_or(window.started));
-		let drained = Drained {
+		Drained {
 			forced: state.forced,
+			forced_links: state.forced_links,
 			ending: state.ending,
 			elapsed: ended.saturating_duration_since(window.started),
-		};
-		match drained.forced {
-			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
-			forced => {
-				tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
-			}
 		}
-		drained
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced
 	/// if it is still open at `deadline`.
-	fn draining(&self, deadline: Instant) -> Draining {
+	#[cfg(test)]
+	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
+		self.draining(deadline, Role::Client)
+	}
+
+	/// Count a session as draining until the returned guard drops, and as forced
+	/// if it is still open at `deadline`.
+	fn draining(&self, deadline: Instant, role: Role) -> Draining {
 		self.state.send_modify(|state| state.draining += 1);
 		Draining {
 			state: self.state.clone(),
+			role,
 			deadline,
 		}
 	}
@@ -453,10 +469,10 @@ impl Observer {
 	/// session accepted after the deadline) the GOAWAY's zero timeout closes the
 	/// session at once with `GoawayTimeout`, likely before the GOAWAY is written.
 	pub async fn drain_session(&self, session: &moq_net::Session) {
-		self.drain(session, Counted::Now).await;
+		self.drain(session, Counted::Now, Role::Client).await;
 	}
 
-	async fn drain(&self, session: &moq_net::Session, counted: Counted) {
+	async fn drain(&self, session: &moq_net::Session, counted: Counted, role: Role) {
 		let now = Instant::now();
 		let shutdown = self.deadline();
 		let mut deadline = shutdown.unwrap_or(now.saturating_add(self.clients().drain_timeout));
@@ -464,8 +480,8 @@ impl Observer {
 		// Dropped when this returns or is cancelled (a WebSocket driver ending
 		// first), so the count holds whichever way the session goes.
 		let mut draining = match counted {
-			Counted::Now => Some(self.draining(deadline)),
-			Counted::OnceStarted if shutdown.is_some() => Some(self.draining(deadline)),
+			Counted::Now => Some(self.draining(deadline, role)),
+			Counted::OnceStarted if shutdown.is_some() => Some(self.draining(deadline, role)),
 			Counted::OnceStarted | Counted::Never => None,
 		};
 		let mut started = self.clone();
@@ -490,7 +506,7 @@ impl Observer {
 				// A final drain may give peers less time than a lease reconnect.
 				() = started.started(), if draining.is_none() && matches!(counted, Counted::OnceStarted) => {
 					deadline = deadline.min(started.deadline().expect("started"));
-					draining = Some(self.draining(deadline));
+					draining = Some(self.draining(deadline, role));
 				}
 			}
 		}
@@ -509,7 +525,7 @@ impl Observer {
 	async fn drain_link(&self, link: moq_tokio::Connecting, counted: bool) {
 		let now = Instant::now();
 		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
-		let _draining = counted.then(|| self.draining(deadline));
+		let _draining = counted.then(|| self.draining(deadline, Role::DialedLink));
 		let holder = link.clone();
 		let mut hold = Some(link.hold());
 		let drain = link.drain(deadline.saturating_duration_since(now));
@@ -593,9 +609,17 @@ pub struct Serving {
 	// admission prevents while it is held before the SETUP reply.
 	_active: Option<moq_tokio::server::Admitted>,
 	count: Count,
-	/// A cluster link this relay dialed, counted in [`State::links`] while open.
-	link: bool,
+	role: Role,
 	pub(crate) shutdown: Observer,
+}
+
+/// Only dialed links count in [`State::links`]. Accepted links keep them open
+/// just like clients, but both directions count toward [`Drained::forced_links`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+	Client,
+	AcceptedLink,
+	DialedLink,
 }
 
 /// Where a [`Serving`] session is counted in the [`Tally`].
@@ -610,12 +634,16 @@ enum Count {
 }
 
 impl Serving {
+	pub(crate) fn accepted_link(&mut self) {
+		self.role = Role::AcceptedLink;
+	}
+
 	pub(crate) async fn drain(&self, session: &moq_net::Session) {
 		let counted = match self.count {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::Now,
 		};
-		self.shutdown.drain(session, counted).await;
+		self.shutdown.drain(session, counted, self.role).await;
 	}
 
 	/// Move `session` to a fresh one as a shutdown drains it, with a GOAWAY back to
@@ -628,7 +656,7 @@ impl Serving {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::OnceStarted,
 		};
-		self.shutdown.drain(session, counted).await;
+		self.shutdown.drain(session, counted, self.role).await;
 	}
 
 	/// Drain a cluster link this relay dialed; see [`Observer::drain_link`].
@@ -653,7 +681,8 @@ impl Serving {
 			.shutdown
 			.deadline()
 			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
-		let _draining = matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline));
+		let _draining =
+			matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline, self.role));
 		tokio::join!(
 			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
 			OptionFuture::from(predecessor.map(|(old, until)| async move {
@@ -684,11 +713,11 @@ impl Serving {
 			return;
 		}
 		self.count = Count::Ending(Instant::now());
-		let link = self.link;
+		let role = self.role;
 		self.shutdown.state.send_modify(|state| {
 			state.tally.open -= 1;
 			state.tally.ending += 1;
-			state.links -= usize::from(link);
+			state.links -= usize::from(role == Role::DialedLink);
 		});
 	}
 }
@@ -709,7 +738,7 @@ impl Drop for Serving {
 				Some(_) => state.tally.ending -= 1,
 				None => {
 					state.tally.open -= 1;
-					state.links -= usize::from(self.link);
+					state.links -= usize::from(self.role == Role::DialedLink);
 				}
 			}
 			state.ending += usize::from(ending);
@@ -731,6 +760,7 @@ enum Counted {
 
 /// A session sent a GOAWAY; see [`Observer::draining`].
 struct Draining {
+	role: Role,
 	state: watch::Sender<State>,
 	/// When the session counts as forced.
 	deadline: Instant,
@@ -743,7 +773,10 @@ impl Drop for Draining {
 		let forced = Instant::now() >= self.deadline;
 		self.state.send_modify(|state| {
 			state.draining -= 1;
-			state.forced += usize::from(forced);
+			if forced {
+				state.forced += 1;
+				state.forced_links += usize::from(self.role != Role::Client);
+			}
 		});
 	}
 }
@@ -980,6 +1013,7 @@ mod tests {
 			summary,
 			Drained {
 				forced: 0,
+				forced_links: 0,
 				ending: 0,
 				elapsed: Duration::from_secs(2)
 			}
@@ -1004,6 +1038,7 @@ mod tests {
 			summary,
 			Drained {
 				forced: 0,
+				forced_links: 0,
 				ending: 0,
 				elapsed: Duration::from_secs(1)
 			}
@@ -1062,7 +1097,7 @@ mod tests {
 		let window = Duration::from_secs(10);
 		let (trigger, shutdown) = Observer::new(window);
 		let mut established = shutdown.serve();
-		let draining = shutdown.draining(kio::clock::now().saturating_add(window));
+		let draining = shutdown.test_draining(kio::clock::now().saturating_add(window));
 		trigger.start();
 		kio::clock::sleep(window / 2).await;
 		established.closed();
@@ -1090,6 +1125,7 @@ mod tests {
 			summary,
 			Drained {
 				forced: 0,
+				forced_links: 0,
 				ending: 1,
 				elapsed: window + Duration::from_secs(1)
 			}
@@ -1349,8 +1385,8 @@ mod tests {
 		trigger.start();
 		let deadline = shutdown.deadline().expect("started");
 
-		let left = shutdown.draining(deadline);
-		let straggler = shutdown.draining(deadline);
+		let left = shutdown.draining(deadline, Role::Client);
+		let straggler = shutdown.draining(deadline, Role::Client);
 		assert_eq!(shutdown.draining_count(), 2);
 
 		kio::clock::sleep(window / 2).await;
@@ -1369,6 +1405,7 @@ mod tests {
 			shutdown.drained().await,
 			Drained {
 				forced: 1,
+				forced_links: 0,
 				ending: 1,
 				elapsed: window
 			}

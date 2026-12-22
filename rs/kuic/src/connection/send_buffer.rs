@@ -36,6 +36,8 @@ pub(super) struct SendBuffer {
 /// 8 byte length).
 fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 	debug_assert!(max_len >= 8 + 8);
+	debug_assert!(range.start <= VarInt::MAX.into_inner());
+	debug_assert!(range.end <= VarInt::MAX.into_inner());
 	let mut encode_length = false;
 	// When the offset is known, we know how many bytes are required to encode it.
 	// Offset 0 requires no space
@@ -52,6 +54,21 @@ fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 	}
 	let end = range.end.min((max_len as u64).saturating_add(range.start));
 	(end, encode_length)
+}
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn fit_only_constructs_bounded_varints() {
+		let start: u64 = kani::any_where(|&value| value <= VarInt::MAX.into_inner());
+		let end: u64 = kani::any_where(|&value| value >= start && value <= VarInt::MAX.into_inner());
+		let max_len: usize = kani::any_where(|&value| value >= 8 + 8);
+		let (actual_end, _) = fit(start..end, max_len);
+		assert!(actual_end >= start && actual_end <= end);
+	}
 }
 
 /// One application write, still retained
@@ -145,6 +162,8 @@ impl SendBuffer {
 			if end != range.end {
 				self.retransmits.insert(end..range.end);
 			}
+			#[cfg(feature = "_retransmits")]
+			crate::sim::retransmitted(end - range.start);
 			return (range.start..end, encode_length);
 		}
 

@@ -6,19 +6,21 @@ export type Tile = {
 	thumbnail: boolean | undefined;
 	/** Whether the viewer is engaging the tile; see {@link engaged}. */
 	engaged: boolean;
+	/** Whether the viewer chose this tile for its sound and stats. */
+	active: boolean;
 };
 
 /** Whether a tile holds its connection, plays video, and reads a fresh still to show instead. */
 export type Preview = { connect: boolean; play: boolean; read: boolean };
 
 /**
- * An offscreen tile holds no connection, so no catalog, still, video, or audio, while keeping its
- * activation for when it returns. A visible tile plays video only while engaged and otherwise
+ * An offscreen tile holds no connection, so no catalog, still, video, or audio, unless it is the
+ * active one, which keeps its sound and stats. A visible tile plays video only while engaged and otherwise
  * shows its latest still, read again each time it comes on screen or is let go. Nothing plays until
  * the catalog says whether a still exists. A broadcast without one plays while visible, as before.
  */
 export function preview(tile: Tile): Preview {
-	if (!tile.visible) return { connect: false, play: false, read: false };
+	if (!tile.visible) return { connect: tile.active, play: false, read: false };
 	if (tile.thumbnail === undefined) return { connect: true, play: false, read: false };
 	const play = !tile.thumbnail || tile.engaged;
 	return { connect: true, play, read: !play };

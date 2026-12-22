@@ -1,62 +1,25 @@
 ---
 title: RTMP
-description: RTMP and enhanced RTMP ingest and playback
+description: RTMP and Enhanced RTMP ingest, playback, and restreaming
 ---
 
 # RTMP
 
-`moq import rtmp` accepts pushes from OBS, FFmpeg, and hardware encoders;
-`moq export rtmp` serves plays to VLC, ffplay, and mpv, or pushes to a remote
-RTMP server such as Twitch. Both legacy RTMP (H.264, AAC, MP3) and enhanced
-RTMP (HEVC, AV1, VP9, Opus, AC-3, E-AC-3, multitrack) work in each direction.
+`moq import rtmp` accepts RTMP/E-RTMP pushes (OBS, FFmpeg, hardware encoders) or pulls from an RTMP server; `moq export rtmp` serves RTMP players (VLC, ffplay) or restreams to destinations like Twitch. Supports legacy RTMP (H.264, AAC, MP3) and Enhanced RTMP (HEVC, AV1, VP9, Opus, AC-3, E-AC-3, multitrack).
 
 ```bash
-# Accept an OBS push and publish it to a relay.
-# In OBS: server rtmp://host:1935/live, any stream key.
+# Accept an OBS/FFmpeg push (server: rtmp://host:1935/live, any stream key)
 moq --connect https://relay.example.com/anon --broadcast live.hang import rtmp --listen '[::]:1935'
 
-# Serve the broadcast to RTMP players
+# Serve a MoQ broadcast to RTMP players
 moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --listen '[::]:1935'
 ffplay rtmp://localhost:1935/live
 
-# Restream to Twitch
+# Restream to Twitch (supports rtmp:// and rtmps://)
 moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --connect 'rtmp://live.twitch.tv/app/<key>'
 ```
 
-A listener bridges exactly one `--broadcast` and ignores the RTMP app and
-stream key, so multi-tenant routing by key belongs in your own program using
-the [`moq-rtmp`](https://docs.rs/moq-rtmp) library, which hands you each
-publish or play request to accept, map to a path, or reject. The CLI listener
-is unauthenticated; firewall it.
-
-Each push or pull is its own broadcast, under a fresh
-[identity](/concept/moq-lite#publisher-identities): an encoder that reconnects while
-its stale connection is still open replaces it at once. Viewers see the
-broadcast restart and their next subscribe reaches the new push, while what
-they already read from the stale push stays until they drop it or it closes. Import publishes the encoder's own timestamps
-and anchors the catalog clock on the first frame, so it names the wall time the
-push arrived. A group starting before the previous group's start, such as an
-encoder restarting its timestamps mid-push, ends that push with an error.
-Each RTMP connection carries one publish or play; start a new connection to
-start another. Handshakes have a five-second budget, requests have fifteen
-seconds, and an ingest with no audio or video packets for thirty seconds ends.
-
-Egress uses `--delay` (default 500 ms) for both the FLV release delay and
-the stalled-group budget. Frames go out in decode order; a late video frame
-is dropped and video resumes at the next keyframe. Zero releases available
-frames immediately without deadline drops.
-
-Egress skips disabled renditions. Enhanced RTMP multitrack players receive
-every enabled rendition. Other players and pushes get the best compatible
-video (preference, then size and bitrate) and audio (bitrate, then sample
-rate and channels). A push uses only the codecs the server lists, assuming
-H.264 for an omitted video list and AAC or MP3 for an omitted audio list.
-Push fails at startup if enabled video or audio has no compatible rendition.
-
-`--connect` dials `rtmp://` or
-`rtmps://` (port 443 by default, trusting the system's root certificates), and
-advertises a `tcUrl` of the URL's scheme, host, port, and app, never the stream
-key. `--listen` speaks plaintext `rtmp://` only; the library adds RTMPS on the
-same port when the embedder supplies a TLS config, and can refuse plaintext
-there. FLAC enhanced-audio payloads are dropped because the FLV import does not
-map them. MP3 works in both legacy and enhanced audio tags.
+- **Auth & multi-tenancy**: the CLI listener bridges a single `--broadcast` and is unauthenticated (firewall it). For stream-key auth and multi-tenant routing, embed the [`moq-rtmp`](https://docs.rs/moq-rtmp) Rust crate (which also supports RTMPS listening).
+- **Reconnects**: each push mints a fresh [publisher identity](/concept/moq-lite#publisher-identities), replacing a stale push immediately so viewers restart cleanly.
+- **Catalog hints**: an `onMetaData` sent before the first decoder configuration fills the framerate and bitrates the stream itself leaves out of the first catalog, and its `videodatarate` outranks the rate the video stream declares.
+- **Latency & selection**: `export rtmp` uses `--delay` (default `500ms`) for decode-order release (`0` sends immediately) and picks the best compatible enabled rendition (or all enabled renditions for Enhanced RTMP multitrack players).

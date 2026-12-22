@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept } from "./connection/accept.ts";
 import { connect } from "./connection/connect.ts";
 import type { Goaway as Received } from "./connection/goaway.ts";
@@ -11,14 +11,16 @@ import { Subscriber } from "./ietf/subscriber.ts";
 import { ALPN, Version as IetfVersion } from "./ietf/version.ts";
 import { Goaway } from "./lite/goaway.ts";
 import { StreamId } from "./lite/stream.ts";
-import { ALPN_06, Version as LiteVersion } from "./lite/version.ts";
-import { createMockTransportPair, frameText, type MockTransport, textFrame } from "./mock.ts";
+import { ALPN_06, ALPN_07, Version as LiteVersion } from "./lite/version.ts";
+import { createMockTransportPair, frameText, type MockTransport, textFrame, waitFor } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://relay.example/room");
 
@@ -84,10 +86,10 @@ function captureFirstUni(transport: MockTransport): { inject(bytes: Uint8Array):
 	};
 }
 
-async function sendLiteGoaway(server: WebTransport): Promise<void> {
-	const stream = await Stream.open(server, { version: LiteVersion.DRAFT_06 });
+async function sendLiteGoaway(server: WebTransport, version: LiteVersion = LiteVersion.DRAFT_06): Promise<void> {
+	const stream = await Stream.open(server, { version });
 	await stream.writer.u53(StreamId.Goaway);
-	await new Goaway("").encode(stream.writer, LiteVersion.DRAFT_06);
+	await new Goaway("").encode(stream.writer, version);
 	stream.writer.close();
 }
 
@@ -128,10 +130,10 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		accept({ transport: pair.server, url, publish: publish.consume() }),
 	]);
 
-	const announced = client.routes();
+	const announced = client.wireRoutes();
 	// Watching the origin has the session discover routes into it. Request once the route
 	// lands, so the request resolves through the table rather than blind.
-	const watching = consume.routes();
+	const watching = consume.wireRoutes();
 	expect((await watching.next())?.kind).toBe("start");
 	const request = consume.request(Path.from("room"));
 	let replacement: Awaited<ReturnType<typeof connect>> | undefined;
@@ -186,7 +188,7 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		group.close();
 
 		// A new announce-interest opens too, and sees the route draining.
-		const interest = client.routes();
+		const interest = client.wireRoutes();
 		const drained = await interest.next();
 		expect(drained?.route.draining).toBe(true);
 		interest.close();
@@ -194,7 +196,7 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		expect(pair.client.sendStreams.bidi.length).toBeGreaterThan(opened);
 		const drainingOpened = pair.client.sendStreams.bidi.length;
 
-		const routes = consume.consume().routes();
+		const routes = consume.consume().wireRoutes();
 		expect((await routes.next())?.kind).toBe("start");
 
 		const pair2 = createMockTransportPair(protocol);
@@ -272,7 +274,7 @@ test("announcing and subscribing after GOAWAY still open streams", async () => {
 		expect(opened).toBe(true);
 
 		opened = false;
-		const announced = subscriber.routes();
+		const announced = subscriber.wireRoutes();
 		await waitUntil(() => opened);
 		announced.close();
 	}
@@ -285,9 +287,7 @@ test("announcing and subscribing after GOAWAY still open streams", async () => {
  * The old session closes either before the `restart` reaches the viewer or after.
  */
 async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const protocol = kind === "lite" ? ALPN_06 : ALPN.DRAFT_22;
 	const pair = createMockTransportPair(protocol);
 	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;
@@ -314,9 +314,9 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		accept({ transport: pair.server, url, publish: publish.consume() }),
 	]);
 
-	const watching = consume.routes();
+	const watching = consume.wireRoutes();
 	const request = consume.request(Path.from("room"));
-	let routes: ReturnType<typeof consume.routes> | undefined;
+	let routes: ReturnType<typeof consume.wireRoutes> | undefined;
 	let replacement: Awaited<ReturnType<typeof connect>> | undefined;
 	let replacementServer: Awaited<ReturnType<typeof accept>> | undefined;
 
@@ -332,7 +332,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		else await sendLiteGoaway(pair.server);
 		await client.draining;
 
-		routes = consume.routes();
+		routes = consume.wireRoutes();
 		expect((await routes.next())?.kind).toBe("start");
 		const pair2 = createMockTransportPair(protocol);
 		[replacement, replacementServer] = await Promise.all([
@@ -386,5 +386,112 @@ for (const kind of ["lite", "ietf"] as const) {
 
 	test(`${kind}: the draining session closing after the restart errors its subscription`, async () => {
 		await routeDeath(kind, true);
+	});
+}
+
+/** Make `transport` probe its peer the way a qmux or QUIC session does, flipped by hand. */
+function probing(transport: MockTransport): (stale: boolean) => void {
+	let changed = Promise.withResolvers<void>();
+	const probe = { probes: true, stale: false, staleChanged: () => changed.promise };
+	const probed = Object.assign(transport, probe);
+	return (stale) => {
+		probed.stale = stale;
+		const flipped = changed;
+		changed = Promise.withResolvers();
+		flipped.resolve();
+	};
+}
+
+/**
+ * A stale session's routes rank as draining until its peer is heard again, read through the
+ * origin's public route reader. A GOAWAY outlasts recovery. Mirrors rs/moq-net's demotion.
+ */
+async function staleDemotion(kind: "lite-06" | "lite-07" | "ietf"): Promise<void> {
+	const protocol = kind === "lite-06" ? ALPN_06 : kind === "lite-07" ? ALPN_07 : ALPN.DRAFT_22;
+	const pair = createMockTransportPair(protocol);
+	const stale = probing(pair.client);
+	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;
+	const goawayBytes = kind === "ietf" ? await encodeIetfGoaway() : undefined;
+
+	const consume = new OriginProducer();
+	const publish = new OriginProducer();
+	const room = publish.route(Path.from("room"));
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client, consume }),
+		accept({ transport: pair.server, url, publish: publish.consume() }),
+	]);
+	const routes = consume.consume().routes();
+	let other: ReturnType<typeof publish.route> | undefined;
+	const liveness = client.liveness;
+	if (!liveness) throw new Error("the session should probe its peer");
+	try {
+		expect(liveness.peek()).toBe("live");
+		expect(await routes.next()).toMatchObject({
+			kind: "start",
+			prefix: Path.from("room"),
+			route: { draining: false },
+		});
+
+		stale(true);
+		expect(await routes.next()).toMatchObject({
+			kind: "update",
+			prefix: Path.from("room"),
+			route: { draining: true },
+		});
+		stale(false);
+		expect(await routes.next()).toMatchObject({
+			kind: "update",
+			prefix: Path.from("room"),
+			route: { draining: false },
+		});
+
+		// A route announced while stale starts out draining, and recovers with the rest.
+		stale(true);
+		expect(await routes.next()).toMatchObject({ kind: "update", route: { draining: true } });
+		other = publish.route(Path.from("other"));
+		expect(await routes.next()).toMatchObject({
+			kind: "start",
+			prefix: Path.from("other"),
+			route: { draining: true },
+		});
+		stale(false);
+		const recovered = [await routes.next(), await routes.next()];
+		expect(recovered.map((event) => [event?.kind, event?.prefix, event?.route.draining]).sort()).toEqual([
+			["update", Path.from("other"), false],
+			["update", Path.from("room"), false],
+		]);
+
+		if (inject && goawayBytes) await inject.inject(goawayBytes);
+		else await sendLiteGoaway(pair.server, kind === "lite-07" ? LiteVersion.DRAFT_07 : LiteVersion.DRAFT_06);
+		await client.draining;
+		const drained = [await routes.next(), await routes.next()];
+		expect(drained.every((event) => event?.kind === "update" && event.route.draining)).toBe(true);
+
+		// Heard again after a GOAWAY: the routes stay draining, so the next event is the withdrawal.
+		stale(true);
+		await waitFor(liveness, (value) => value === "stale");
+		stale(false);
+		await waitFor(liveness, (value) => value === "live");
+		await settle();
+		other.close();
+		expect(await routes.next()).toMatchObject({
+			kind: "end",
+			prefix: Path.from("other"),
+			route: { draining: true },
+		});
+	} finally {
+		routes.close();
+		other?.close();
+		room.close();
+		client.abort();
+		server.abort();
+		publish.close();
+		consume.close();
+	}
+}
+
+for (const kind of ["lite-06", "lite-07", "ietf"] as const) {
+	test(`${kind}: a stale session's routes drain until its peer is heard again`, async () => {
+		await staleDemotion(kind);
 	});
 }

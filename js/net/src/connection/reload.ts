@@ -1,5 +1,5 @@
 import { Duration, type Instant, now, sleep } from "@moq/clock";
-import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import { Derived, type Dispose, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
 import { ended, revision } from "../auth_session.ts";
@@ -30,6 +30,9 @@ import { estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
 
+// The serving session's peer finished its Announce Stream while the session stays up.
+const Finished = Symbol("finished announcing");
+
 /**
  * The wait before a session on the WebSocket fallback first probes WebTransport, before jitter.
  * Each failed probe doubles it, up to {@link PROBE_MAX}, matching moq-tokio.
@@ -39,11 +42,19 @@ const PROBE_INITIAL = Duration.secs(10);
 /** The longest wait between WebTransport probes, before jitter. */
 const PROBE_MAX = Duration.secs(300);
 
+type Live = { connection: Opened; connected: Instant };
+
 /** A session the peer sent GOAWAY on, and the redirect its peer named while a replacement serves. */
 type Draining = { connection: Opened; next?: URL };
 
+/**
+ * What starts a stopped sequence again: the page coming back (or {@link Reload.retry}) after a failed
+ * first connection, only {@link Reload.retry}, or nothing short of a new URL or a re-enable.
+ */
+type Recovery = "page" | "manual" | "never";
+
 /** A retry sequence for a configured href, still dialing or given up. */
-type Sequence = { state: "running" | "gaveUp"; href: string };
+type Sequence = { state: "running"; href: string } | { state: "stopped"; href: string; recovery: Recovery };
 
 /** A dial's signed tokens and the connect timeout they left it, or the app's refusal. */
 type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Answer, { refused: Error }>;
@@ -134,7 +145,7 @@ export type Backoff = {
  */
 export type ReloadProps = Omit<
 	ConnectProps,
-	"url" | "signal" | "implementation" | "tokens" | "viewers" | "transport"
+	"url" | "signal" | "implementation" | "tokens" | "setupToken" | "viewers" | "transport"
 > & {
 	/**
 	 * See the connect `tokens` option; pass a `Signal` to replace them before they expire, or
@@ -281,8 +292,9 @@ export class Reload {
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
 	 * Set when the first attempt for a URL fails, or when the retry window
-	 * expires. Cleared when the URL is cleared, the loop is disabled, or a new URL
-	 * starts another sequence, not on a page hide/show. Transient drops
+	 * expires. Cleared when the URL is cleared, the loop is disabled, a new URL
+	 * starts another sequence, or {@link retry} dials again, which a browser page coming back
+	 * online or into view does once after a failed first attempt. Transient drops
 	 * that are still being retried leave this empty.
 	 */
 	readonly error: Getter<Error | undefined>;
@@ -389,6 +401,9 @@ export class Reload {
 
 	// Sessions this loop ended that are still draining, each until its close settles.
 	#ending = new Map<Opened, Promise<void>>();
+	// Sessions whose peer finished announcing, still delivering what they owe until they close.
+	// Not in #ending: only the loop's close ends one gracefully, moving it there.
+	#lingering = new Set<Opened>();
 
 	// The current run of migrations. A redirect back to an endpoint that already sent us away is
 	// a loop, however healthy each session looked. Reset when a session ends without a GOAWAY,
@@ -466,15 +481,34 @@ export class Reload {
 		if (props?.consume) {
 			const consume = wireOf(props.consume);
 			let hold = this.enabled.peek() ? consume.snapshot(Path.empty(), "offline") : undefined;
+			// A serving session whose peer leaves retracts its routes before it closes, as a server
+			// closing a lite-07 session resets its Announce Stream first: that says nothing of
+			// whether their origin ended them, so hold from the departure until another session
+			// serves or the loop stops.
+			let departed: { from: Opened; release: Dispose } | undefined;
 			this.#signals.run((effect) => {
-				if (effect.get(this.enabled) && !effect.get(this.established)) {
+				const serving = effect.get(this.established);
+				if (effect.get(this.enabled) && !serving) {
 					hold ??= consume.snapshot(Path.empty(), "offline");
 				} else {
 					hold?.();
 					hold = undefined;
 				}
+				// After the hold above, so the listings never sync between the two.
+				if (departed && departed.from !== serving) {
+					departed.release();
+					departed = undefined;
+				}
+				if (!serving) return;
+				const unleave = wireOf(serving).onPeerLeaving(() => {
+					departed ??= { from: serving, release: consume.snapshot(Path.empty(), "offline") };
+				});
+				effect.cleanup(unleave);
 			});
-			this.#signals.cleanup(() => hold?.());
+			this.#signals.cleanup(() => {
+				hold?.();
+				departed?.release();
+			});
 		}
 
 		this.error = this.#error;
@@ -484,7 +518,12 @@ export class Reload {
 		const doc = globalThis.document;
 		if (typeof win !== "undefined" && typeof doc !== "undefined") {
 			this.#suspension.event(win, "pagehide", () => this.#suspended.set(true));
-			this.#suspension.event(win, "pageshow", () => this.#suspended.set(false));
+			this.#suspension.event(win, "pageshow", () => {
+				// The first load is no return. A restored page also turns visible, which retries too.
+				if (!this.#suspended.peek()) return;
+				this.#suspended.set(false);
+				this.#returned();
+			});
 			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
 			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
 			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
@@ -495,6 +534,7 @@ export class Reload {
 				if (doc.hidden) return;
 				this.#suspended.set(false);
 				this.#wake?.();
+				this.#returned();
 			};
 			this.#suspension.event(doc, "resume", resume);
 			this.#suspension.event(doc, "visibilitychange", resume);
@@ -508,12 +548,14 @@ export class Reload {
 				} else {
 					this.#redial();
 				}
+				this.#returned();
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
 				if (!effect.get(this.#suspended)) return;
 				for (const connection of this.#ending.keys()) connection.abort();
 				this.#ending.clear();
+				this.#abortLingering();
 			});
 		}
 
@@ -581,6 +623,9 @@ export class Reload {
 		effect.get(this.#tick);
 
 		const href = effect.get(this.enabled) ? effect.get(this.#url) : undefined;
+		// What a lingering session still owes went to the relay the configured URL named. Once the
+		// URL changes or goes, nothing should reach that relay, such as a broadcast started after.
+		if (!href || href !== this.#sequence?.href) this.#abortLingering();
 		if (!href) {
 			this.#resetSequence(undefined);
 			this.#redirect.set(undefined);
@@ -591,7 +636,7 @@ export class Reload {
 		// Hide/freeze pauses an in-flight sequence without recovering from give-up.
 		const suspended = effect.get(this.#suspended);
 		if (suspended) {
-			this.#resetSequence(this.#sequence?.state === "gaveUp" ? this.#sequence : undefined);
+			this.#resetSequence(this.#sequence?.state === "stopped" ? this.#sequence : undefined);
 			return;
 		}
 		const url = new URL(href);
@@ -602,7 +647,7 @@ export class Reload {
 			// hide/show resumes the same URL, so it keeps the assignment.
 			if (this.#redirectHref !== href) this.#redirect.set(undefined);
 			this.#error.set(undefined);
-		} else if (this.#sequence.state === "gaveUp") {
+		} else if (this.#sequence.state === "stopped") {
 			return;
 		}
 
@@ -611,17 +656,13 @@ export class Reload {
 
 		// The session this run serves, ended with the run. A drained one leaves this slot
 		// for #draining, which outlives the run.
-		let current: Opened | undefined;
-		// Set once the session is live, so #retry can tell a healthy session that
-		// later dropped from a connect failure or a peer that flaps immediately.
-		let connected: Instant | undefined;
+		let current: Live | undefined;
 		effect.cleanup(() => {
-			// Both are set together once a session is live.
-			if (current && connected) {
+			if (current) {
 				// A session torn down while live, as on a page hide, may already have earned it.
-				this.#settle(href, current, connected);
-				this.#end(current);
-				if (this.established.peek() === current) this.#serve(undefined);
+				if (this.#established(current)) this.#establishedHref = href;
+				this.#end(current.connection);
+				if (this.established.peek() === current.connection) this.#serve(undefined);
 				current = undefined;
 			}
 			this.#setDialing(false);
@@ -661,7 +702,7 @@ export class Reload {
 						if ("refused" in signed) {
 							this.#setDialing(false);
 							console.warn("dial refused by its signer, not retrying:", signed.refused);
-							this.#giveUp(signed.refused);
+							this.#giveUp(signed.refused, "manual");
 							return;
 						}
 						// A probe's dial signed its own set too, which `answered()` judges from here.
@@ -703,9 +744,10 @@ export class Reload {
 						connection.abort();
 						return;
 					}
-					current = connection;
+					const connected = now();
+					const live = { connection, connected };
+					current = live;
 					this.#verdict.connected(connection);
-					connected = now();
 
 					// Serve only once the session is established: the peer accepted its credential or
 					// drained it with a GOAWAY. On a version that never answers (moq-lite-03/04),
@@ -722,11 +764,7 @@ export class Reload {
 						await effect.race(waits).finally(() => waiting.abort());
 						if (signal.aborted) return;
 					}
-					if (
-						acceptance.peek() ||
-						connection.draining.peek() !== undefined ||
-						(auth.silent && this.#healthy(connected))
-					) {
+					if (this.#established(live)) {
 						// The replacement serves now; a predecessor keeps draining its groups in flight.
 						this.#serve(connection);
 						this.#failure.set(undefined);
@@ -735,31 +773,49 @@ export class Reload {
 
 					// A cancelled effect resolves undefined, so the sentinel tells the session
 					// closing (null for clean, an Error otherwise) apart from this run being
-					// torn down. Anything else is the peer's GOAWAY, or WebTransport reachable
-					// again under a session on the WebSocket fallback.
+					// torn down. Anything else is the peer's GOAWAY, its finished Announce Stream,
+					// or WebTransport reachable again under a session on the WebSocket fallback.
 					const probing = new AbortController();
 					const probe = this.#probe(connection, dialing, probing.signal);
+					// A peer that finishes its Announce Stream while the session stays up has nothing
+					// more to announce on it: the loop retries as for any close, and the departure
+					// hold keeps the consume origin's listings unsynced until a replacement serves.
+					const finished = Promise.withResolvers<typeof Finished>();
+					const unleave = wireOf(connection).onPeerLeaving((clean) => {
+						if (clean) finished.resolve(Finished);
+					});
 					const first = await effect
-						.race([connection.closed, connection.draining, probe])
-						.finally(() => probing.abort());
-					// The peer's GOAWAY wins over a probe that got through in the same turn, so its
-					// redirect is never lost.
+						.race([connection.closed, connection.draining, probe, finished.promise])
+						.finally(() => {
+							probing.abort();
+							unleave();
+						});
+					// The peer's GOAWAY wins over a probe that got through, or an Announce Stream it
+					// finished, in the same turn, so its redirect is never lost.
 					const drain = connection.draining.peek();
-					const raced = first instanceof Reached && drain !== undefined ? drain : first;
+					const raced =
+						(first instanceof Reached || first === Finished) && drain !== undefined ? drain : first;
 					// A probe the race did not take still holds an open WebTransport session.
 					void probe.then((left) => {
 						if (left !== raced) left.transport.close();
 					});
 					if (raced === undefined) return;
-					// Leaving the fallback is a GOAWAY of our own: the session drains as the
-					// predecessor while the replacement finishes its handshake over the probe.
+					let ended: Goaway | Error | null;
 					if (raced instanceof Reached) {
+						// Leaving the fallback is a GOAWAY of our own: the session drains as the
+						// predecessor while the replacement finishes its handshake over the probe.
 						console.info("WebTransport reachable again; leaving the WebSocket fallback");
 						wireOf(connection).leave();
 						reached = raced;
+						ended = { uri: "" };
+					} else if (raced === Finished) {
+						console.info("peer finished announcing; reconnecting");
+						this.#linger(connection);
+						ended = null;
+					} else {
+						ended = raced;
 					}
-					const ended = raced instanceof Reached ? { uri: "" } : raced;
-					this.#settle(href, connection, connected);
+					if (this.#established(live)) this.#establishedHref = href;
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
@@ -768,7 +824,7 @@ export class Reload {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
-							this.#giveUp(ended ?? new Error("connection closed"));
+							this.#giveUp(ended ?? new Error("connection closed"), "page");
 							return;
 						}
 						console.warn(`connection closed, reconnecting: ${ended ? reason(ended) : "no error"}`);
@@ -777,15 +833,11 @@ export class Reload {
 						// A predecessor still draining serves again, so this is no outage.
 						if (this.established.peek() === connection) this.#serve(this.#draining?.connection);
 						this.#applyPending();
-						this.#retry(effect, connected, ended ?? undefined);
+						this.#retry(effect, live, ended ?? undefined);
 						return;
 					}
 
 					current = undefined;
-					// A peer's GOAWAY establishes the URL however soon it came: the peer accepted the
-					// session and asked us to move, which a refusal never does, so a page opened while
-					// its relay drains rides out the restart. Leaving the fallback is our own.
-					if (!reached) this.#establishedHref = href;
 					// A pinned WebSocket URL can win the race against the primary. Judge the
 					// redirect against that endpoint, not the primary we never reached.
 					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
@@ -800,7 +852,7 @@ export class Reload {
 					// served past the healthy bar still earns the healthy reset.
 					if (reached) {
 						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned), href);
-						this.#recover(connected);
+						this.#recover(live);
 						continue;
 					}
 					const after = this.#redirect.peek();
@@ -831,10 +883,10 @@ export class Reload {
 					// each new session until it goes; every one serves, so that is no failure either.
 					if (lived.lt(healthy)) {
 						if (ended.uri === "") this.#restart(effect);
-						else this.#retry(effect, connected, new Error("peer redirected immediately"));
+						else this.#retry(effect, live, new Error("peer redirected immediately"));
 						return;
 					}
-					this.#recover(connected);
+					this.#recover(live);
 				}
 			} catch (err) {
 				if (signal.aborted) return;
@@ -842,7 +894,8 @@ export class Reload {
 				// An ended auth handle refuses every later session, so no retry can recover.
 				const closed = ended(this.auth);
 				if (closed) {
-					this.#giveUp(closed);
+					console.warn("auth ended, not retrying:", closed);
+					this.#giveUp(closed, "never");
 					return;
 				}
 
@@ -851,7 +904,7 @@ export class Reload {
 				const action = afterDial(this.#establishedHref === href, redirectFailed);
 				if (action === "stop") {
 					console.warn("connection failed, not retrying:", err);
-					this.#giveUp(error(err));
+					this.#giveUp(error(err), "page");
 					return;
 				}
 
@@ -859,7 +912,7 @@ export class Reload {
 				// A redirect target that no longer answers is dropped: the redial returns to the
 				// configured URL, which may still answer. Rust's Reconnect follows the same rule.
 				if (action === "fallback") this.#redirect.set(undefined);
-				this.#retry(effect, connected, err);
+				this.#retry(effect, current, err);
 			}
 		});
 	}
@@ -947,7 +1000,7 @@ export class Reload {
 			console.warn("GOAWAY redirect refused:", err);
 			this.#end(connection);
 			this.#serve(undefined);
-			this.#giveUp(error(err));
+			this.#giveUp(error(err), "never");
 			return false;
 		}
 
@@ -1032,6 +1085,29 @@ export class Reload {
 		void ending.then(() => this.#ending.delete(connection));
 	}
 
+	/**
+	 * Stop serving `connection`, whose peer finished announcing while it stays up, but let it
+	 * deliver what it still owes: a publisher closing gracefully finishes its Announce Stream
+	 * before its last groups. Our GOAWAY frees the auth handle to back the replacement. The
+	 * session ends once the peer closes it, at the handover cap, when the configured URL changes
+	 * or goes, or with the loop, which closes it gracefully.
+	 */
+	#linger(connection: Opened): void {
+		wireOf(connection).leave();
+		this.#lingering.add(connection);
+		const disarm = after(handover(this.#goaway.handover), () => connection.abort());
+		void Promise.resolve(connection.closed).then(() => {
+			disarm();
+			this.#lingering.delete(connection);
+		});
+	}
+
+	/** Abort every lingering session, for a relay the loop no longer targets or a page going away. */
+	#abortLingering(): void {
+		for (const connection of this.#lingering) connection.abort();
+		this.#lingering.clear();
+	}
+
 	/** Serve `connection`, or nothing. */
 	#serve(connection: Opened | undefined): void {
 		this.established.set(connection);
@@ -1074,24 +1150,24 @@ export class Reload {
 		if (draining && this.#retire(draining)) this.#end(draining.connection);
 	}
 
-	// A session establishes its URL once the peer accepted its credential, which a closed
-	// session still reports, or, on a version that never answers the credential
-	// (moq-lite-03/04), once it stayed up past the healthy bar.
-	#settle(href: string, session: Opened, connected: Instant): void {
-		const auth = wireOf(session).auth;
-		if (auth.accepted.peek() || (auth.silent && this.#healthy(connected))) this.#establishedHref = href;
+	// A GOAWAY also proves the peer accepted this session. Only silent versions
+	// (moq-lite-03/04) can establish by staying up without a credential answer.
+	#established({ connection, connected }: Live): boolean {
+		const auth = wireOf(connection).auth;
+		return (
+			auth.accepted.peek() ||
+			connection.draining.peek() !== undefined ||
+			(auth.silent && this.#healthy(connected))
+		);
 	}
 
-	// Whether a session established at `connected` has stayed up past the healthy bar.
 	#healthy(connected: Instant): boolean {
 		return now().since(connected).ge(this.#pacing.healthy);
 	}
 
-	// A healthy session's end clears the backoff and starts a fresh retry window: a one-off
-	// drop should reconnect promptly. Anything shorter is a peer that accepts and soon
-	// severs, which has to keep escalating or we hammer it forever at the initial delay.
-	#recover(connected: Instant | undefined): void {
-		if (connected === undefined || !this.#healthy(connected)) return;
+	// A slow refusal can outlive the healthy bar without ever establishing the session.
+	#recover(live: Live | undefined): void {
+		if (!live || !this.#healthy(live.connected) || !this.#established(live)) return;
 		this.#delay = undefined;
 		this.#deadline = undefined;
 	}
@@ -1148,12 +1224,11 @@ export class Reload {
 
 	/**
 	 * Schedule the next connect attempt after the current backoff, or stop once the retry window
-	 * has expired. `connected` is when the dead session was established, if it ever was, and
-	 * `cause` the error that killed it, if it died with one.
+	 * has expired. Only the session that ended can earn a fresh window.
 	 */
-	#retry(effect: Effect, connected: Instant | undefined, cause?: unknown): void {
+	#retry(effect: Effect, live: Live | undefined, cause?: unknown): void {
 		this.#failure.set(cause === undefined ? new Error("connection closed") : error(cause));
-		this.#recover(connected);
+		this.#recover(live);
 
 		const at = now();
 		// A healthy session's end starts the window here.
@@ -1167,7 +1242,7 @@ export class Reload {
 		const failure = cause === undefined ? new Error("reconnect timed out") : error(cause);
 		const giveUp = () => {
 			console.warn("reconnect timed out");
-			this.#giveUp(failure);
+			this.#giveUp(failure, "manual");
 		};
 		const left = deadline === null ? undefined : deadline.since(at);
 		if (left?.isZero()) {
@@ -1186,11 +1261,36 @@ export class Reload {
 		else this.#waitOut(effect, wait, dial);
 	}
 
-	#giveUp(cause: Error): void {
+	#giveUp(cause: Error, recovery: Recovery): void {
 		this.#verdict.gaveUp(cause);
 		this.#error.set(cause);
 		const sequence = this.#sequence;
-		this.#resetSequence(sequence && { state: "gaveUp", href: sequence.href });
+		this.#resetSequence(sequence && { state: "stopped", href: sequence.href, recovery });
+	}
+
+	/**
+	 * Dial now instead of staying stopped on {@link error} or waiting out the backoff, with a fresh
+	 * retry window. A no-op while connected, dialing, suspended, disabled or closed, without a URL,
+	 * and after an ended {@link auth} or a refused GOAWAY redirect.
+	 */
+	retry(): void {
+		if (this.#closed.peek() !== undefined || this.#suspended.peek() || ended(this.auth)) return;
+		if (!this.enabled.peek() || !this.url.peek() || this.established.peek()) return;
+		const sequence = this.#sequence;
+		// A running sequence with no backoff to cut short is dialing, or about to.
+		if (!sequence || (sequence.state === "running" ? !this.#wake : sequence.recovery === "never")) return;
+		this.#error.set(undefined);
+		this.#sequence = { state: "running", href: sequence.href };
+		this.#delay = undefined;
+		this.#deadline = undefined;
+		this.#wake = undefined;
+		this.#tick.update((prev) => prev + 1);
+	}
+
+	// The page came back online or into view: a failed first connection gets one more attempt.
+	#returned(): void {
+		if (globalThis.document.hidden) return;
+		if (this.#sequence?.state === "stopped" && this.#sequence.recovery === "page") this.retry();
 	}
 
 	// End the current retry sequence, leaving `next` in its place.
@@ -1238,6 +1338,8 @@ export class Reload {
 	close(abort?: Error) {
 		this.#signals.close();
 		this.#endDraining();
+		for (const connection of this.#lingering) this.#end(connection);
+		this.#lingering.clear();
 		// No session will present the tokens again, so they end with the loop, once the sessions
 		// still draining no longer need their grants or a page hide to cut them short.
 		const err = abort ?? new Error("connection closed");
@@ -1258,7 +1360,7 @@ export class Reload {
  *
  * @internal
  */
-export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, producer: Announce.Producer) {
+export function pumpAnnounced(effect: Effect, upstream: Announce.WireRoutes, producer: Announce.Producer) {
 	// The last event per active route rides along for its retraction.
 	const active = new Map<Path.Valid, Announce.Routed>();
 	let live = true;

@@ -86,6 +86,8 @@ function malformed(message: string, cause?: unknown): StreamError {
 
 /** A decoded frame, whose payload may still be a stored slice or follow on the stream. */
 export interface WireFrame extends WirePayload {
+	/** The payload, or `undefined` past one segment, where it follows the header on the stream. */
+	payload?: Uint8Array;
 	/** The declared plain size on a compressed track. */
 	inflated?: number;
 	/** A metadata FRAME: its header alone, `size` being the plain size, with no payload. */

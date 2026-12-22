@@ -33,6 +33,8 @@ pub struct Subscriber {
 	/// Counts this subscription for the connection it serves, if a session's handle made it.
 	pub(super) _seat: Option<Seat>,
 	pub(super) largest: Reported,
+	/// One past the highest arrival handed out. The delivery record also retires stale keys.
+	pub(super) arrival_end: u64,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
 	pub(super) parks: bool,
@@ -69,7 +71,7 @@ pub(in super::super) struct Unread<'a> {
 }
 
 /// How a [`Subscriber`] reads: its track's own cache, or a front's routes.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "the plain cursor is the hot path, so it stays inline and the front's reader is boxed; an allow, since the size gap varies by build"
 )]
@@ -90,18 +92,20 @@ pub(super) struct Logical {
 	pub(super) dropping: bool,
 	/// Whether an [`Ordered`] reads it, which passes every key below the group it hands out.
 	pub(super) key_order: bool,
+	/// The end of the newest gap an [`Ordered`] read returned, which it read past as a plain
+	/// cursor's next key does. Unlike the delivered floor, a drop reported to it moves nothing.
+	pub(super) passed: u64,
+	/// Stale gaps reported to an [`Ordered`] and withdrawn on a budget widening, drained by
+	/// [`Subscriber::take_withdrawn`].
+	pub(super) withdrawn: RangeSet<u64>,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
 /// [`Subscriber::poll_peek_group`]. It holds the group and the step that moves past it,
 /// so taking it never asks the cursor again: a route or bound that moved meanwhile cannot
 /// lose it.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a plain read, the hot path, passes its group on the stack instead of allocating"
-)]
 pub(in super::super) enum Reserved {
-	Plain(Peeked),
+	Plain(Reservation),
 	Resume(Box<super::super::resume::Candidate>),
 }
 
@@ -291,7 +295,7 @@ impl Subscriber {
 	}
 
 	/// Read this subscription's track cache without sharing its cursor.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
 		Consumer::new(self.name.clone(), self.target())
 	}
@@ -334,7 +338,9 @@ impl Subscriber {
 	/// The next group to arrive, picking from those held unread in the subscription's
 	/// [`Order`].
 	///
-	/// Returns each group it delivers exactly once. A reader that keeps up gets each group
+	/// Returns each group it delivers once while its ranges hold that group throughout: ranges
+	/// [`Self::update`] replaced off a group may forget it, so ranges holding it again may
+	/// hand it out again, as a new subscription would. A reader that keeps up gets each group
 	/// as it lands, out of key under network reordering or loss. One holding several unread,
 	/// a backlog or a replayed cache, gets the newest first unless [`Order::Ascending`]: ask
 	/// ascending to read them oldest first. A lower group that lands late is still
@@ -345,8 +351,9 @@ impl Subscriber {
 	/// a second route delivers too, is not handed out again. Once a group is past the
 	/// budget below, the subscriber stops expecting every group before it, so a gap that
 	/// old is never filled, which holds because a timed track refuses a group whose start
-	/// rewinds. The exception is a cached group it skipped as stale, which a wider budget
-	/// offers again.
+	/// rewinds. Widening the budget retries up to 4,096 runs of groups skipped as stale,
+	/// even after eviction. Beyond that limit the lowest runs are forgotten. Request
+	/// older history with a new subscription.
 	///
 	/// Groups are semi-reliable, and a live join's `max` is the other thing (alongside
 	/// eviction and a moving start) that decides which of them arrive: a group reached only
@@ -370,7 +377,8 @@ impl Subscriber {
 	/// track an origin serves from whichever of its routes is up ends
 	/// the same way, once no route it left may still deliver a group in range.
 	/// Later reads return `Ok(None)` immediately too. Widening the ranges with
-	/// [`Self::update`] resumes reading the newly covered groups without replaying any.
+	/// [`Self::update`] resumes reading the newly covered groups without replaying any read
+	/// while the ranges held it throughout.
 	///
 	/// A group one of [`Subscription::ranges`] starts or ends inside reads only the frames
 	/// they cover there. One missing the frames asked for reads [`Error::Lagged`] rather
@@ -417,7 +425,10 @@ impl Subscriber {
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
 		let handed = match &res {
-			Poll::Ready(Ok(Some(group))) => Some(group.start),
+			Poll::Ready(Ok(Some(group))) => {
+				self.arrival_end = self.arrival_end.max(group.start + 1);
+				Some(group.start)
+			}
 			_ => None,
 		};
 		self.settle_record(handed);
@@ -558,7 +569,8 @@ impl Subscriber {
 				polled
 			}
 			Inner::Resume(resume, logical) => {
-				let polled = resume.poll_peek_group(scan, self.parks, &mut logical.record, waiter);
+				let withdrawn = logical.key_order.then_some(&mut logical.withdrawn);
+				let polled = resume.poll_peek_group(scan, self.parks, &mut logical.record, withdrawn, waiter);
 				polled.map(|res| res.map(|candidate| candidate.map(|candidate| Reserved::Resume(Box::new(candidate)))))
 			}
 		}
@@ -687,12 +699,14 @@ impl Subscriber {
 		match (&mut self.inner, reserved) {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
 				let key = peeked.group.start;
-				cursor.advance_arrival(key, peeked.arrival.expect("an unordered reservation"));
+				cursor.advance_arrival(&peeked.group, peeked.arrival.expect("an unordered reservation"));
 				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
 					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
 				}
 			}
-			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.skip_stale(*candidate),
+			(Inner::Resume(resume, logical), Reserved::Resume(candidate)) => {
+				resume.skip_stale(*candidate, &mut logical.record)
+			}
 			_ => unreachable!("a reservation is skipped on the subscriber that made it"),
 		}
 	}
@@ -706,7 +720,9 @@ impl Subscriber {
 			(Inner::Plain(cursor), Reserved::Plain(peeked)) => Ok(cursor.take(peeked)),
 			(Inner::Resume(resume, logical), Reserved::Resume(candidate)) if !ordered => {
 				handed = true;
-				resume.take_unordered(*candidate, &mut logical.record.delivered)
+				let group = resume.take_unordered(*candidate, &mut logical.record.delivered)?;
+				logical.record.skipped.forget(group.start..group.start + 1);
+				Ok(group)
 			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
 			_ => unreachable!("a reservation is taken from the subscriber that made it"),
@@ -744,37 +760,26 @@ impl Subscriber {
 		}
 	}
 
-	/// How many groups this read's track cached so far, fetched ones included; see
-	/// [`Self::cached_in`]. A front's logical track caches none of its own.
-	pub(in super::super) fn cached(&self) -> u64 {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().data.cached,
-			Inner::Resume(..) => 0,
-		}
-	}
-
-	/// Whether a group in `groups` that a read in key order here hands out was cached after
-	/// the first `seen`, as [`Self::cached`] counts them: the check `Cursor::poll_owed` makes.
-	pub(in super::super) fn cached_in(&self, seen: u64, groups: &RangeSet<u64>) -> bool {
-		let Inner::Plain(cursor) = &self.inner else {
-			return false;
+	/// Retry an ordered read if a group landed after its scan, even before
+	/// the wake reaches it. Each plain cursor snapshots its own cache.
+	pub(in super::super) fn reopen_cached(&mut self, groups: &RangeSet<u64>) -> bool {
+		let cursor = match &mut self.inner {
+			Inner::Resume(resume, _) => return resume.reopen_cached(groups),
+			Inner::Plain(cursor) => cursor,
 		};
+		let Some(seen) = cursor.ordered_seen else { return false };
 		let state = cursor.state.read();
-		// Nothing cached since leaves no slot to look up.
-		state.data.cached > seen
+		let landed = state.data.cached > seen
 			&& groups.iter().any(|run| {
 				(state.walk(run.start, cursor.end_key, &cursor.filter.window))
 					.take_while(|slot| slot.group.start < run.end)
 					.any(|slot| slot.cached > seen)
-			})
-	}
-
-	/// Forget the parked group read: a group was cached that the caller saw before its wake
-	/// reached the read.
-	pub(in super::super) fn disarm(&mut self) {
-		if let Inner::Plain(cursor) = &mut self.inner {
+			});
+		if landed {
+			cursor.ordered_seen = None;
 			idle::Idle::disarm(&mut cursor.idle);
 		}
+		landed
 	}
 
 	/// Pass every key below `end` for good, as an ordered read does once it returns a gap ending
@@ -786,9 +791,12 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.skip_ordered(end);
-				cursor.record.delivered.forget_below(end);
+				cursor.record.delivered.pass_below(end);
 			}
-			Inner::Resume(..) => self.skip_ordered(end),
+			Inner::Resume(_, logical) => {
+				logical.passed = logical.passed.max(end);
+				self.skip_ordered(end);
+			}
 		}
 	}
 
@@ -803,7 +811,8 @@ impl Subscriber {
 				}
 				// Its retention decisions also need the containing reader's past prefix.
 				// This records what is no longer owed, without handing a group out.
-				logical.record.delivered.forget_below(floor);
+				logical.record.skipped.forget(0..floor);
+				logical.record.delivered.pass_below(floor);
 			}
 		}
 	}
@@ -849,7 +858,8 @@ impl Subscriber {
 					for (run, hole) in resume.take_drops_below(key, &record.delivered) {
 						record.pending.insert(run, Pending::own(hole));
 					}
-					record.delivered.forget_below(key);
+					record.skipped.forget(0..key + 1);
+					record.delivered.pass_below(key);
 				}
 				record.delivered.insert(key);
 				resume.forget_past_budget(&mut record.delivered);
@@ -953,7 +963,6 @@ impl Subscriber {
 	}
 
 	/// What this reader settled, for its publisher to record what its wire was told.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn record_mut(&mut self) -> &mut Record {
 		match &mut self.inner {
 			Inner::Plain(cursor) => &mut cursor.record,
@@ -964,7 +973,6 @@ impl Subscriber {
 	/// Forget what this reader reported of `range`, which its publisher never told its wire: a
 	/// run given up below where delivery starts. Ranges that later ask for it report it again,
 	/// on a front through whichever copy serves then.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn untell(&mut self, range: ops::Range<u64>) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.record.untell(range),
@@ -995,7 +1003,6 @@ impl Subscriber {
 
 	/// Rescan the track's recorded drops on the next drop poll, once delivery has widened below
 	/// where an earlier start held drops back.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn rescan_drops(&mut self) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.record.rescan = true,
@@ -1089,7 +1096,9 @@ impl Subscriber {
 	pub(super) fn note_late(&mut self) {
 		let mut late = match &mut self.inner {
 			Inner::Plain(cursor) => cursor.late(cursor.next_key),
-			Inner::Resume(resume, logical) => resume.late(logical.record.delivered.floor()),
+			// Past the newest gap returned and group handed out, as a plain cursor's next key
+			// is: a drop reported settles its keys but reads past nothing.
+			Inner::Resume(resume, logical) => resume.late(logical.passed.max(resume.next_key())),
 		};
 		// A copy's window can be wider than this reader's ranges and bounds, so a late key they
 		// leave out is no gap of this reader's, as the plain path's window already clips it.
@@ -1119,7 +1128,7 @@ impl Subscriber {
 	pub(super) fn take_withdrawn(&mut self) -> RangeSet<u64> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.withdrawn.as_mut().map(std::mem::take).unwrap_or_default(),
-			Inner::Resume(..) => RangeSet::new(),
+			Inner::Resume(_, logical) => std::mem::take(&mut logical.withdrawn),
 		}
 	}
 
@@ -1170,26 +1179,41 @@ impl Subscriber {
 		self.poll_group(true, waiter)
 	}
 
+	/// Feed a front's ordered reader that holds no gap yet; see [`Cursor::fresh_order`]. Only a
+	/// drop scan not yet run takes it.
+	pub(in super::super) fn feed_fresh_order(&mut self) {
+		if let Inner::Plain(cursor) = &mut self.inner {
+			cursor.fresh_order = true;
+		}
+	}
+
 	/// Read this track's groups in key order instead of arrival order.
 	///
 	/// Consumes the subscriber, so one handle carries exactly one cursor: an
 	/// arrival-order [`Subscriber`] or a key-order [`Ordered`], never both at once.
-	/// The two advance independently, and interleaving them produces a group stream that
-	/// is neither, which is why the choice is a handle rather than a method.
+	/// After arrival reads, ordering starts above the highest group handed out.
+	/// Lower keys are passed even if they arrive later.
 	pub fn ordered(mut self) -> Ordered {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.withdrawn = Some(RangeSet::new());
 				cursor.key_order = true;
+				cursor.fresh_order = true;
 				cursor.count_admitted();
 			}
 			Inner::Resume(_, logical) => logical.key_order = true,
+		}
+		let at = self.arrival_end;
+		if at > 0 {
+			// Both the group walk and the gap scan must start past the arrival reads.
+			self.settle_range(0..at);
+			self.pass_gap(at);
 		}
 		Ordered {
 			inner: self,
 			held: None,
 			gaps: BTreeMap::new(),
-			at: 0,
+			at,
 			started: false,
 			idle: None,
 			skips: None,
@@ -1219,7 +1243,7 @@ impl Subscriber {
 			let window = &cursor.filter.window;
 			let _ = cursor.state.poll(waiter, |state| {
 				if window.is_reaching() {
-					state.watch_starts(waiter);
+					state.watch_join(waiter);
 				}
 				state.watch_places(window.asks(), waiter);
 				Poll::<()>::Pending
@@ -1290,7 +1314,7 @@ impl Subscriber {
 						true => Poll::Ready(()),
 						false => {
 							if window.is_reaching() {
-								state.watch_starts(waiter);
+								state.watch_join(waiter);
 							}
 							state.watch_places(window.asks(), waiter);
 							Poll::Pending
@@ -1347,7 +1371,7 @@ impl Subscriber {
 	/// A read handing out the newest first has yet to deliver the groups it holds below the
 	/// first out, and a newer group's stream can beat where the source's feed starts: resolving
 	/// from the first group alone would drop the older ones for good.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn delivery_start<V: Eq + Clone>(&self, opening: Opening<'_, V>) -> u64 {
 		let Opening {
 			first,
@@ -1384,7 +1408,7 @@ impl Subscriber {
 
 	/// The lowest group at or above `from` an arrival read holds unread, on any copy it reads:
 	/// a read handing out the newest first has yet to deliver it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn lowest_unread(&self, from: u64) -> Option<group::Consumer> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.lowest_unread(from),
@@ -1415,7 +1439,7 @@ impl Subscriber {
 	/// pre-lite-07 wire's start does: the group containing it is out of range then. Likewise
 	/// while a live join waits on its upstream's answer or a group starting to place it: a
 	/// start answered before then names none for it, for good.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		self.poll_start_from(true, waiter)
 	}
@@ -1423,7 +1447,7 @@ impl Subscriber {
 	/// [`Self::poll_start`] without the fill this cursor waits on: only where the source says
 	/// its feed starts, raised to the floor. A pre-lite-06 join at the latest group reaches
 	/// below its first group only for that, never for history a reader's fill asks.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_declared_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		self.poll_start_from(false, waiter)
 	}
@@ -1449,7 +1473,9 @@ impl Subscriber {
 			let closed = cursor
 				.state
 				.poll(waiter, |state| {
-					state.watch_starts(waiter);
+					if window.is_reaching() {
+						state.watch_join(waiter);
+					}
 					state.watch_places(window.asks(), waiter);
 					Poll::<()>::Pending
 				})
@@ -1524,7 +1550,7 @@ impl Subscriber {
 	/// holds a live group, or once it ended (see [`Producer::await_edge`],
 	/// [`Producer::edge_from_groups`]). `false` while a front's reader has no copy serving.
 	/// Registers `waiter` for the answer, the end, or the first live group starting.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn knows_edge(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -1552,7 +1578,6 @@ impl Subscriber {
 
 	/// What this subscriber gave up below `below` and queued without judging anything anew, for
 	/// a front's ordered read about to pass those keys (see [`resume::Subscriber::take_drops_below`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(in super::super) fn take_queued_drops(&mut self, below: u64) -> Vec<(ops::Range<u64>, Hole)> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -1572,7 +1597,7 @@ impl Subscriber {
 
 	/// Whether this subscriber reads the track's own publisher's copy, which holds every group
 	/// it produced and still keeps, so a range resolved here is what the source answers.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reads_source(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
@@ -1583,7 +1608,7 @@ impl Subscriber {
 	/// Where the source starts a range from `start`, below `end` when bounded, for a reader
 	/// told of its misses from `reach`, read on the track's own publisher's copy (see
 	/// [`Self::reads_source`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn source_start(
 		&mut self,
 		start: u64,
@@ -1600,7 +1625,7 @@ impl Subscriber {
 	/// Whether the copy this subscriber reads places a range only where its publisher would,
 	/// from that publisher's answer for it or groups proving it, so [`Self::resolved_keys`]
 	/// needs no other range answered first. `false` while a front's reader has no copy serving.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn places_as_upstream(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.state.read().data.upstream.anchors == Anchors::Wire,
@@ -1611,7 +1636,7 @@ impl Subscriber {
 	/// Where a live join placed at `placed` starts under `budget`. A publisher passes
 	/// [`Duration::MAX`] so only the serving copy's own bound limits the history it
 	/// reports. See [`TrackState::join_start`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().join_start(placed, budget),
@@ -1625,7 +1650,7 @@ impl Subscriber {
 
 	/// The first group held from `placed` up that `budget` leaves fresh, read on the copy this
 	/// subscriber reads; see [`TrackState::fresh_start`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
@@ -1645,7 +1670,7 @@ impl Subscriber {
 	/// them. Looked up one at a time, so a caller walking a long history holds none of it.
 	/// Pending, parking `waiter`, while a front's serving route has yet to answer: no verdict is
 	/// known there yet, which is not the same as none.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
@@ -1665,7 +1690,7 @@ impl Subscriber {
 	/// This subscriber's ranges keyed in `keys` while their time starts wait on the groups
 	/// held to place them, or on its route copies for a reader following them: each one's
 	/// time, and the exclusive end it resolved to. `None` for one that resolved.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn waiting_keys(&mut self, keys: impl IntoIterator<Item = u64>) -> Vec<Option<(u64, Option<u64>)>> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -1680,7 +1705,7 @@ impl Subscriber {
 
 	/// Each requested range's groups and whether it still awaits placement, in one window.
 	/// Returns the [`Self::placements`] it read them at.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn coverage(
 		&mut self,
 		ids: impl Iterator<Item = u64>,
@@ -1703,7 +1728,7 @@ impl Subscriber {
 
 	/// Changes whenever [`Self::coverage`] may report other groups for a range, such as once a
 	/// live join waiting on its upstream's answer is placed.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn placements(&mut self) -> u64 {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -1716,7 +1741,6 @@ impl Subscriber {
 
 	/// This subscriber's range keyed `key` as resolved here; see [`Self::resolved_keys`].
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn resolved_range(&mut self, key: u64) -> Option<Resolved> {
 		self.resolved_keys([key]).pop().flatten()
 	}
@@ -1786,7 +1810,7 @@ impl Subscriber {
 	/// span of the group it reaches into, the one starting just below `end`, when the cache
 	/// holds that group whole: no other group starts inside a whole group's span, so the run
 	/// names those starts with it. `end` itself otherwise.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn span_end(&self, end: u64) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().span_end(end),
@@ -1794,9 +1818,36 @@ impl Subscriber {
 		}
 	}
 
+	/// The span of the group the track holds whole that holds `key` strictly past its start, which
+	/// no other group starts inside: `None` when no such group is held. Registers `waiter` on an
+	/// open candidate group's outcome so finishing it whole wakes the caller.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().poll_whole_around(key, waiter),
+			Inner::Resume(resume, _) => resume.poll_whole_around(key, waiter),
+		}
+	}
+
+	/// Whether a placed range of this subscriber holds group `key` within its [`Self::with_range`]
+	/// bounds (O(log R) point membership without materializing window runs).
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn holds_group(&mut self, key: u64) -> bool {
+		let bounds = self.bounds();
+		if key < bounds.start || bounds.end.is_some_and(|cap| key >= cap) {
+			return false;
+		}
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				cursor.filter.window.holds(key)
+			}
+			Inner::Resume(resume, _) => resume.with_window(|window| window.holds(key)),
+		}
+	}
+
 	/// The freshness bound the track holds this reader to, whatever budget it asks: `None`
 	/// when unlimited. A run stale under it stays stale under any wider budget.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn max_age_bound(&self) -> Option<Duration> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().max_age_bound(),
@@ -1816,7 +1867,6 @@ impl Subscriber {
 	/// The groups from `from` up to the exclusive `end` that this subscriber's ranges and
 	/// [`Self::with_range`] bounds name, lowest first: the groups it is owed, without the
 	/// ones between disjoint ranges.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn runs_in_range(&mut self, from: u64, end: u64) -> Vec<ops::Range<u64>> {
 		let bounds = self.bounds();
 		let from = from.max(bounds.start);
@@ -1906,6 +1956,26 @@ impl Subscriber {
 		}
 	}
 
+	/// How a read with nothing left to hand out ends once the track closed, handing out no group:
+	/// a group still buffered stays unread.
+	pub(super) fn poll_closed_end(&mut self) -> Poll<Result<Option<group::Consumer>>> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				ready!(cursor.state.read().poll_range_end::<()>(&cursor.filter.window))?;
+				// Cleanly if the read reaches only below where a drop or an abort cut the track.
+				cursor.end_read()?;
+				Poll::Ready(Ok(None))
+			}
+			// From the logical track's own end, not the serving copy's drain: a group the read
+			// leaves unread keeps that copy from draining.
+			Inner::Resume(_, logical) => Poll::Ready(match logical.state.read().outcome.cut_off() {
+				Some(err) => Err(err.clone()),
+				None => Ok(None),
+			}),
+		}
+	}
+
 	/// Whether the track closed: aborted, or every producer gone, so nothing lands or places
 	/// any more.
 	pub(super) fn is_closed(&self) -> bool {
@@ -1922,7 +1992,7 @@ impl Subscriber {
 	///
 	/// A publisher that accounts for each group it serves or drops learns from it that a
 	/// bounded subscription has nothing more to deliver.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn covered(&mut self, from: u64, accounted: &impl Accounted) -> bool {
 		let bounds = self.bounds();
 		let from = from.max(bounds.start);
@@ -1937,7 +2007,7 @@ impl Subscriber {
 
 	/// Whether what the wire was told in this subscriber's record holds every group from
 	/// `from` on that its bounded ranges name; see [`Self::covered`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn told_covered(&mut self, from: u64) -> bool {
 		let bounds = self.bounds();
 		let from = from.max(bounds.start);
@@ -1985,7 +2055,6 @@ impl Subscriber {
 	///
 	/// Stale skips are recorded only once this has been polled, so a reader that never
 	/// forwards drops keeps none.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_drop(&mut self, waiter: &kio::Waiter) -> Poll<(ops::Range<u64>, Hole)> {
 		self.poll_drop_probing(true, waiter)
 	}
@@ -1993,12 +2062,10 @@ impl Subscriber {
 	/// [`Self::poll_drop`] without judging the live edge again: only the runs a read since
 	/// the last judgement gave up, such as a receive that probed after a drop poll found
 	/// nothing. That judgement parked `waiter` on everything that could change it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_queued_drop(&mut self, waiter: &kio::Waiter) -> Poll<(ops::Range<u64>, Hole)> {
 		self.poll_drop_probing(false, waiter)
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_drop_probing(&mut self, probe: bool, waiter: &kio::Waiter) -> Poll<(ops::Range<u64>, Hole)> {
 		// What a publisher told its wire since is billed now.
 		self.settle_record(None);
@@ -2006,29 +2073,33 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor.poll_drop(probe, waiter),
 			// Each copy reports to its own route; the logical record keeps one route's run from
 			// going out over what another's already settled.
-			Inner::Resume(resume, logical) => loop {
+			Inner::Resume(resume, logical) => {
 				logical.dropping = true;
-				// What any copy declared skipped, one the front served before too, goes first: a
-				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
-				// as the serving copy giving up a gap it never received, goes out over none of it.
-				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
-					return Poll::Ready(next);
+				// Rejudge once when pulled so stale reports open before polling copies.
+				resume.rejudge(&mut logical.record, logical.key_order.then_some(&mut logical.withdrawn));
+				loop {
+					// What any copy declared skipped, one the front served before too, goes first: a
+					// skip is the most authoritative verdict, so a copy's drop of the same keys, such
+					// as the serving copy giving up a gap it never received, goes out over none of it.
+					if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
+						return Poll::Ready(next);
+					}
+					if let Some(next) = logical.record.next_pending(logical.key_order) {
+						return Poll::Ready(next);
+					}
+					// Letting a copy go may keep its skips, which the next turn reports.
+					let (range, hole) =
+						std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
+					logical.record.pending.insert(range, Pending::own(hole));
 				}
-				if let Some(next) = logical.record.next_pending(logical.key_order) {
-					return Poll::Ready(next);
-				}
-				// Letting a copy go may keep its skips, which the next turn reports.
-				let (range, hole) =
-					std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
-				logical.record.pending.insert(range, Pending::own(hole));
-			},
+			}
 		}
 	}
 
 	/// Poll for the track's cache reflecting its live feed (or the track ending), with the
 	/// largest position it holds; `None` for a track with nothing yet. A front's logical
 	/// track answers for the route serving it. See [`Producer::set_idle`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_live(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		let cursor = match &mut self.inner {
 			Inner::Plain(cursor) => cursor,
@@ -2107,7 +2178,6 @@ impl Subscriber {
 	/// across route changes, lowering the floor asks the serving route again for the groups
 	/// it newly covers within those ranges, since the route that delivered them may be gone.
 	#[cfg(not(feature = "test-support"))]
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -2128,7 +2198,6 @@ impl Subscriber {
 	/// Park past the end of a bounded window rather than end the read there, as a wire
 	/// publisher does: its peer reads the end of a subscription's stream as the track's,
 	/// unless the wire ends a covered subscription itself.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn parked(mut self) -> Self {
 		self.parks = true;
 		self
@@ -2199,7 +2268,7 @@ impl Subscriber {
 	/// lite-07 restates it: every range is placed afresh, a live join whose `max` alone
 	/// changed included, since that wire names no range to retune. What this reader already
 	/// handed out or reported stays settled.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn restate(&mut self, subscription: Subscription) -> Result<()> {
 		self.replace(subscription, [], false)
 	}
@@ -2273,7 +2342,7 @@ impl Subscriber {
 	///
 	/// The keys are the caller's. The ranges the subscription started with, or that
 	/// [`Self::update`] last gave, are keyed by position.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn edit(&mut self, edit: Edit) -> Result<()> {
 		self.edit_stamped(edit, [])
 	}
@@ -2364,7 +2433,7 @@ impl Subscriber {
 
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its
 	/// source said so. An aborted group stays open, since it can be recreated or fetched.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn largest_finished(&self, position: Position) -> bool {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().cache.largest_finished(position),
@@ -2375,7 +2444,7 @@ impl Subscriber {
 	/// The track's largest location known now, ignoring [`Self::with_range`], without waiting
 	/// or moving [`Self::poll_largest`] on: past what the cache holds once the source
 	/// reported a newer one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn peek_largest(&mut self) -> Option<Position> {
 		let mut seen = None;
 		match &mut self.inner {
@@ -2389,7 +2458,6 @@ impl Subscriber {
 
 	/// The parts of `run` this subscriber's track still holds as a received stale run: one
 	/// a new upstream subscription superseded is gone (see [`Producer::supersede_stale`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn stale_held(&self, run: ops::Range<u64>) -> RangeSet<u64> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor
@@ -2402,8 +2470,7 @@ impl Subscriber {
 				.filter(|(_, hole)| hole.stale_budget().is_some())
 				.map(|(held, _)| held.start.max(run.start)..held.end.min(run.end))
 				.collect(),
-			// A front's reader checks its own routes' copies.
-			Inner::Resume(..) => RangeSet::new(),
+			Inner::Resume(resume, _) => resume.stale_held(run),
 		}
 	}
 
@@ -2411,7 +2478,6 @@ impl Subscriber {
 	/// rechecks the runs it holds only after a change.
 	/// Whether the copy ended abruptly with an error asking again may cure, as a route
 	/// failure does: what it gives up since is no verdict on the groups.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn route_failed(&self) -> bool {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().outcome.aborted().is_some_and(Error::retryable),
@@ -2419,15 +2485,14 @@ impl Subscriber {
 		}
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn stale_revision(&self) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().data.drops.stale_revision,
-			Inner::Resume(..) => 0,
+			Inner::Resume(resume, _) => resume.stale_revision(),
 		}
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn latest_key(&self) -> Option<u64> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().data.max_key,
@@ -2437,7 +2502,7 @@ impl Subscriber {
 
 	/// How many keys just below `key` the publisher declared it never produced; see
 	/// [`Requests::skip_groups`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().skipped_below(key),
@@ -2469,7 +2534,7 @@ impl Subscriber {
 
 	/// Ask for a new group as `ask`, a request nobody withdraws; a front's reader asks the
 	/// copy serving it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn ask(&self, ask: Ask) {
 		match &self.inner {
 			Inner::Plain(cursor) => TrackState::ask(cursor.state.read(), ask),
@@ -2853,7 +2918,7 @@ impl Request {
 	/// as they arrive, but a relay serving the track waits for the resolved start before
 	/// declaring its own. Applied atomically with [`Self::accept`], before any reader can
 	/// see the track.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn request_start(mut self, floor: impl Into<Option<u64>>) -> Self {
 		self.requested_start = RequestedStart::Pending(floor.into());
 		self
@@ -2861,7 +2926,7 @@ impl Request {
 
 	/// Accept the track idle, as a copy that no live feed fills yet: readers get nothing
 	/// from it until the feed goes live. Applied atomically with [`Self::accept`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn idle(mut self) -> Self {
 		self.idle = true;
 		self
@@ -2918,7 +2983,7 @@ impl Request {
 	/// Reject only while no consumer needs this pending track. Demand and the check
 	/// share one lock, so demand returning after `Demand::wanted` went to `None` wins the race, and the
 	/// close under that lock stops a later consumer attaching to a dead request.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_unwanted(&self, err: Error) -> bool {
 		match self.state.write_unwanted() {
 			kio::Unwanted::Idle(guard) => {
@@ -3004,21 +3069,20 @@ impl Request {
 	}
 
 	/// Reject the request, waking all waiting subscribers with `err`.
+	///
+	/// `Error::Stream(StreamError::NotFound)` says the broadcast has no track of this name, so
+	/// a session offering the name as another kind, such as a datagram track, may answer with
+	/// that instead.
 	pub fn reject(self, err: Error) {
-		if let Ok(mut state) = self.state.write() {
-			state.reject(err, None);
-			// Closed here rather than by the last handle: a `Requests` taken from this request
-			// keeps none open, so its fill loop ends and the name frees.
-			state.close();
-		}
+		self.refuse(err.into());
 	}
 
-	/// Reject the request as an upstream refusal that asked to be tried again after `retry`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn refuse(self, err: Error, retry: Duration) {
+	/// Refuse the request, closing it.
+	pub(crate) fn refuse(self, refusal: Refusal) {
 		if let Ok(mut state) = self.state.write() {
-			state.reject(err, Some(retry));
-			// As in `reject`: a `Requests` taken from this request keeps the track open no longer.
+			state.reject(refusal);
+			// Closed here rather than by the last handle: a `Requests` taken from this request
+			// keeps none open, so its fill loop ends and the name frees.
 			state.close();
 		}
 	}

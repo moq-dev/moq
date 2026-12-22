@@ -1,6 +1,6 @@
 /** The shipped play button and unsupported notice over real decoder probes of a refused audio codec. @module */
 import * as Catalog from "@moq/hang/catalog";
-import { Audio, type Broadcast, Signals, Video } from "@moq/watch";
+import { Audio, type Broadcast, Net, Signals, Video } from "@moq/watch";
 import type MoqWatch from "@moq/watch/element";
 import { centerPlay } from "../../../../../js/watch/src/ui/components/center-play.ts";
 import { unsupportedIndicator } from "../../../../../js/watch/src/ui/components/unsupported-indicator.ts";
@@ -14,20 +14,27 @@ const refused = Catalog.AudioConfigSchema.parse({
 	container: { kind: "legacy" },
 });
 const catalog = new Signals.Signal<Catalog.Root>({ audio: { renditions: { mic: refused } } });
-const broadcast = { out: { catalog } } as unknown as Broadcast;
+const broadcast = {
+	in: { name: new Signals.Signal(Net.Path.from("unsupported")) },
+	out: { catalog, active: new Signals.Signal(undefined) },
+	origin: new Signals.Signal(undefined),
+	snapshot: new Signals.Signal(undefined),
+} as unknown as Broadcast;
 const audio = new Audio.Source({ broadcast });
 const video = new Video.Source({ broadcast, target: { width: 640, height: 360, bitrate: 1000000 } });
 
+const connection = {
+	url: new Signals.Signal(new URL(location.href)),
+	status: new Signals.Signal("connected"),
+	error: new Signals.Signal(undefined),
+};
 // Only the element's wiring is a stand-in; the sources and both components are the shipped ones.
 const watch = {
-	connection: {
-		url: new Signals.Signal(new URL(location.href)),
-		status: new Signals.Signal("connected"),
-		error: new Signals.Signal(undefined),
-	},
+	connection,
+	out: { connection: new Signals.Signal(connection) },
 	controls: { paused: new Signals.Signal(true) },
 	audio: { source: audio, in: { enabled: new Signals.Signal(false) } },
-	video: { source: video, out: { stalled: new Signals.Signal(false) } },
+	video: { source: video, out: { stalled: new Signals.Signal(false), error: new Signals.Signal(undefined) } },
 	broadcast: { out: { status: new Signals.Signal("live"), error: new Signals.Signal(undefined) } },
 } as unknown as MoqWatch;
 

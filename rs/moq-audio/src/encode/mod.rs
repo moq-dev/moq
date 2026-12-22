@@ -3,7 +3,7 @@
 //! The output codec is selected via [`Codec`], and the implementation behind it
 //! via [`Backend`]: a platform encoder when the host has one, software otherwise.
 //! [`Kind`] says what the audio carries, so Opus tunes for voice or music.
-//! AAC has no software encoder, so a host without a platform one refuses it.
+//! AAC encodes in software only on hosts with no platform encoder, such as Linux.
 //!
 //! Entry points, high to low level:
 //! - `publish_capture` publishes an independent capture consumer.
@@ -33,4 +33,4 @@ pub use encoder::{Backend, Codec, Config, Encoder, Finish, Input, Kind};
 pub use producer::{Clock, Finished, Opened, Options, Producer};
 
 #[cfg(feature = "capture")]
-pub use capture::{Capture, Driver, Publication, State, Status, publish_capture};
+pub use capture::{Capture, Driver, PacketWrite, Publication, State, Stats, Status, publish_capture};

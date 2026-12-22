@@ -1,95 +1,357 @@
-//! Mirror group timing directly from the source. Neither the video encoder (which
-//! may skip or reorder pictures) nor the audio packetizer guarantees that source
-//! frame ordinals survive. Only the group boundaries are known before encoding.
+//! Group timing for the output's metadata readers, read from a source track's own timing.
+//!
+//! A rung's metadata carries its source groups' boundaries and no frames. Neither the video
+//! encoder, which may skip or reorder pictures, nor the audio packetizer keeps source frame
+//! ordinals, so no frame prefix is known before encoding. Nothing here opens a codec or adds
+//! demand to a rung's payload track.
 
-use crate::Error;
-use crate::rung::{Media, Rung, until_wanted};
-use moq_net::{broadcast, track};
+#[cfg(test)]
+mod test;
 
-pub(super) async fn rung<M: Media>(mut rung: Rung<M>, producer: track::Producer) -> Result<(), Error> {
-	let demand = producer.demand();
-	let mut changes = producer.clone();
-	let mirror = async {
-		let Some(subscription) = (tokio::select! {
-			change = changes.subscription_changed() => change?,
-			() = rung.ending.fired() => return Ok(()),
-		}) else {
-			return Ok(());
-		};
-		let mut source = rung
-			.broadcast
-			.meta(&rung.source)?
-			.subscribe(subscription)
-			.await?
-			.ordered();
-		let control = source.control();
-		let copy = async {
-			while let Some(mut group) = source.next_group().await? {
-				let start = moq_net::Timestamp::new(group.start, rung.scale)?;
-				let output = producer.append_metadata(start)?;
-				// Drain even a long group so upstream can make progress under its cache budget.
-				while group.next_frame().await?.is_some() {}
-				match group.end() {
-					Some(end) => drop(output.finish_at(end)?),
-					None => drop(output.finish()?),
+use std::task::Poll;
+
+use moq_net::track::{Order, Range, Start, Subscription};
+use moq_net::{broadcast, group, meta, track};
+
+use crate::feed::SUPERSEDED;
+use crate::rung::{Ended, Retire, until_live, until_wanted};
+
+/// The track a metadata track takes its timing from.
+#[derive(Clone)]
+pub(crate) struct Timing {
+	/// Looked up per read, since a held track handle is interest in the source.
+	pub broadcast: broadcast::Consumer,
+	pub name: String,
+	/// The scale of both tracks, `None` for a scale-less one.
+	pub scale: Option<moq_net::Timescale>,
+	/// Whether the output's payload is this very track, so its frame timestamps hold too.
+	pub same: bool,
+	/// Fires once the source catalog has finished.
+	pub ending: Retire,
+}
+
+enum Step {
+	Skip(Option<std::ops::Range<u64>>),
+	Group(moq_net::Result<Option<meta::Group>>),
+}
+
+impl Timing {
+	/// Serve the accepted metadata track `producer`, live edge and history, until it closes,
+	/// its rung retires, or the source ends.
+	pub(crate) async fn serve(self, producer: track::Producer, requests: track::Requests, mut retire: Retire) {
+		let (drainer, draining) = Retire::channel();
+		let mut fills = tokio::task::JoinSet::new();
+		let ended = {
+			let live = self.live(&producer, requests.clone());
+			tokio::pin!(live);
+			loop {
+				while fills.try_join_next().is_some() {}
+				tokio::select! {
+					biased;
+					() = retire.fired() => return,
+					ended = &mut live => break ended,
+					fill = requests.requested_fill() => match fill {
+						Ok(Some(fill)) => drop(fills.spawn(self.clone().fill(fill, draining.clone()))),
+						Ok(None) | Err(_) => return,
+					},
 				}
 			}
-			// A bounded range ending does not declare an end for the whole track.
-			source.finished().await?;
-			// As for payload, finish at a group boundary. The source's last
-			// frame index is not necessarily a frame index on this rung.
-			drop(producer.finish()?);
-			Ok(())
 		};
-		tokio::pin!(copy);
+		// As for payload, history asked for before the end still lands. The end is only known
+		// once no fill can add a group.
+		let finished = matches!(ended, Ended::Finished);
+		if !finished && (self.same || !self.ending.is_fired()) {
+			return;
+		}
+		drainer.send_replace(true);
+		while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) {
+			fills.spawn(self.clone().fill(fill, draining.clone()));
+		}
+		drop(requests);
+		tokio::select! {
+			() = retire.fired() => return,
+			() = async { while fills.join_next().await.is_some() {} } => {}
+		}
+		if finished {
+			let _ = producer.finish();
+		}
+	}
+
+	async fn subscribe(&self, range: Range) -> moq_net::Result<meta::Subscriber> {
+		let track = match self.same {
+			// The payload copy, already on this broadcast.
+			true => self.broadcast.meta(&self.name)?,
+			false => self.broadcast.timestamps(&self.name)?,
+		};
+		track.subscribe(Subscription::default().with_ranges([range])).await
+	}
+
+	/// Follow the live edge while a subscription reaches it, opening each output group as its
+	/// source group opens.
+	///
+	/// Groups go through `claims`, which skips nothing below them: an earlier group stays owed
+	/// to whoever asks for it, for [`Self::fill`] to serve.
+	async fn live(&self, producer: &track::Producer, claims: track::Requests) -> Ended {
+		let mut ending = self.ending.clone();
+		let mut edge = None;
+		// A group ends beside the next one opening, or never, so none waits for another.
+		let mut copies = tokio::task::JoinSet::new();
 		loop {
 			tokio::select! {
-				result = &mut copy => return result,
-				change = changes.subscription_changed() => match change? {
-					Some(subscription) => control.update(subscription)?,
-					None => return Ok(()),
+				biased;
+				wanted = until_live(producer, true, edge) => if wanted.is_err() {
+					return Ended::Unfinished;
 				},
+				() = self.broadcast.closed() => return Ended::Unfinished,
+				() = ending.fired() => return Ended::Unfinished,
+			}
+			let join = Range::from(Start::Live {
+				min: Some(std::time::Duration::ZERO),
+				max: Some(SUPERSEDED),
+			});
+			let mut source = tokio::select! {
+				source = self.subscribe(join.with_order(Order::Ascending)) => match source {
+					Ok(source) => source.ordered(),
+					Err(err) => return self.lost(err),
+				},
+				unused = until_live(producer, false, edge) => match unused {
+					Ok(()) => continue,
+					Err(_) => return Ended::Unfinished,
+				},
+			};
+			let (mut skipping, mut ended) = (true, false);
+			loop {
+				while copies.try_join_next().is_some() {}
+				tokio::select! {
+					biased;
+					unused = until_live(producer, false, edge) => match unused {
+						Ok(()) => break,
+						Err(_) => return Ended::Unfinished,
+					},
+					step = kio::wait(|waiter| {
+						if skipping && let Poll::Ready(groups) = source.poll_next_skip(waiter) {
+							return Poll::Ready(Step::Skip(groups));
+						}
+						source.poll_next_group(waiter).map(Step::Group)
+					}) => match step {
+						Step::Skip(Some(groups)) => claims.skip_groups(groups),
+						Step::Skip(None) => skipping = false,
+						Step::Group(Ok(Some(group))) => {
+							edge = edge.max(Some(group.start));
+							// A fill may have beaten the live edge to it.
+							if claims.has_group(group.start) {
+								continue;
+							}
+							let target = self.stamp(group.start).and_then(|start| claims.create_metadata(start));
+							match target {
+								Ok(target) => drop(copies.spawn(copy(group, target, self.same))),
+								Err(err) => tracing::debug!(%err, group = group.start, "refused a source group's timing"),
+							}
+						}
+						Step::Group(Ok(None)) => {
+							if let Err(err) = source.finished().await {
+								return self.lost(err);
+							}
+							while copies.join_next().await.is_some() {}
+							return Ended::Finished;
+						}
+						Step::Group(Err(err)) => return self.lost(err),
+					},
+					// The output's own tracks end before the catalog does. One that has not is
+					// someone else's, and must not hold up the shutdown.
+					() = ending.fired(), if self.same && !ended => {
+						ended = source.poll_finished(&kio::Waiter::noop()).is_ready();
+						if !ended {
+							return Ended::Unfinished;
+						}
+					},
+				}
 			}
 		}
-	};
-	tokio::select! {
-		result = mirror => result,
-		_ = until_wanted(&demand, false) => Ok(()),
-		() = rung.retire.fired() => Ok(()),
-		() = rung.broadcast.closed() => Ok(()),
+	}
+
+	fn lost(&self, err: moq_net::Error) -> Ended {
+		tracing::debug!(%err, track = self.name, "source timing ended");
+		Ended::Unfinished
+	}
+
+	fn stamp(&self, start: u64) -> moq_net::Result<moq_net::Timestamp> {
+		match self.scale {
+			Some(scale) => {
+				let overflow = |_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch);
+				moq_net::Timestamp::new(start, scale).map_err(overflow)
+			}
+			None => Ok(moq_net::Timestamp::unscaled(start)),
+		}
+	}
+
+	/// Serve one fill from the source's own history, in one read rather than a group at a time:
+	/// the groups cost next to nothing to hold. Returns once its readers took or left it.
+	async fn fill(self, fill: track::FillGroups, mut draining: Retire) {
+		let mut watch = fill.clone();
+		let taken = async move { while watch.wanted_changed().await.is_some() {} };
+		tokio::pin!(taken);
+		let mut copies = tokio::task::JoinSet::new();
+		let served = {
+			let serve = self.answer(&fill, &mut copies);
+			tokio::select! {
+				result = serve => Some(result),
+				() = &mut taken => None,
+			}
+		};
+		if let Some(Err(err)) = &served {
+			tracing::debug!(%err, track = self.name, "could not read the source's timing");
+			fill.refuse_groups(fill.floor()..fill.end(), err.clone());
+		}
+		// The live edge leaves a group to the fill holding it, so each is copied to its end.
+		while copies.join_next().await.is_some() {}
+		if served.is_some() {
+			// The cache holds what a reader has yet to take only while the fill lives.
+			tokio::select! {
+				() = taken => {}
+				() = draining.fired() => {}
+			}
+		}
+	}
+
+	/// Answer every group `fill` owes, each copied by a task of `copies`.
+	async fn answer(&self, fill: &track::FillGroups, copies: &mut tokio::task::JoinSet<()>) -> moq_net::Result<()> {
+		let start = fill.start().group;
+		// The first key not answered yet.
+		let mut next = start;
+		if fill.frame_start(start) != 0 {
+			// Without frames there is nothing to continue a reader's head with.
+			fill.refuse_groups(
+				start..start + 1,
+				moq_net::Error::Stream(moq_net::StreamError::NotSupported),
+			);
+			next += 1;
+			if next == fill.end() {
+				return Ok(());
+			}
+		}
+		let mut accept = |group: meta::Group| -> moq_net::Result<()> {
+			if let Some(target) = fill.accept(group.start, None)? {
+				copies.spawn(copy(group, target, self.same));
+			}
+			Ok(())
+		};
+		let range = |from: u64, last: u64| {
+			Range::from(Start::Time(from))
+				.with_end(last)
+				.with_priority(fill.priority())
+				.with_order(Order::Ascending)
+		};
+
+		let mut source = self.subscribe(range(next, fill.end() - 1)).await?.ordered();
+		let mut placed = !fill.is_time_start() || next > start;
+		while let Some(group) = source.next_group().await? {
+			if !placed {
+				placed = true;
+				// A time start is answered by the newest group from the floor through it, which
+				// the source passes over when the time lies in the pause after that group.
+				if group.start != start {
+					let held = match group.start < start {
+						true => Some(group.clone()),
+						false => self.newest(fill.floor(), start, fill.priority()).await?,
+					};
+					match held.filter(|held| held.start >= fill.floor()) {
+						Some(held) => accept(held)?,
+						None => fill.drop_groups(start..start + 1),
+					}
+					next = start + 1;
+				}
+			}
+			if group.start < next {
+				continue;
+			}
+			// Keys are media times, so most name no group.
+			if next < group.start {
+				fill.drop_groups(next..group.start);
+			}
+			next = group.start + 1;
+			accept(group)?;
+		}
+		if !placed && let Some(group) = self.newest(fill.floor(), start, fill.priority()).await? {
+			accept(group)?;
+			next = start + 1;
+		}
+		fill.drop_groups(next..fill.end());
+		Ok(())
+	}
+
+	/// The newest source group starting from `from` through `time`.
+	async fn newest(&self, from: u64, time: u64, priority: i8) -> moq_net::Result<Option<meta::Group>> {
+		let range = |from: u64, order| {
+			Range::from(Start::Time(from))
+				.with_end(time)
+				.with_priority(priority)
+				.with_order(order)
+		};
+		// Arrival order alone does not prove a group the newest, so read on from it in key order.
+		let mut read = self.subscribe(range(from, Order::Descending)).await?;
+		let candidate = loop {
+			match read.recv_group().await? {
+				Some(group) if (from..=time).contains(&group.start) => break group.start,
+				Some(_) => {}
+				None => return Ok(None),
+			}
+		};
+		let mut read = self.subscribe(range(candidate, Order::Ascending)).await?.ordered();
+		let mut newest = None;
+		while let Some(group) = read.next_group().await? {
+			if (from..=time).contains(&group.start) {
+				newest = Some(group);
+			}
+		}
+		Ok(newest)
 	}
 }
 
-/// The two output catalogs already have payloads. Their metadata is taken
-/// directly from those tracks, including every frame's exact timestamp.
-pub(super) async fn catalog(output: broadcast::Consumer, request: track::Request) -> Result<(), Error> {
-	let track = output.track(request.name())?;
-	let mut producer = request.accept(track.info().await?);
-	let demand = producer.demand();
-	let mirror = async {
-		let Some(subscription) = producer.subscription_changed().await? else {
-			return Ok(());
-		};
-		let mut source = track.subscribe(subscription).await?.ordered();
-		while let Some(mut group) = source.next_group().await? {
-			let Some(first) = group.read_frame().await? else {
-				continue;
-			};
-			let mut target = producer.append_metadata(first.timestamp)?;
-			target.write_timestamp(first.timestamp)?;
-			while let Some(frame) = group.read_frame().await? {
+/// Copy a source group's end, and its frames' timestamps where they are the output's too. A
+/// group the source loses is dropped unfinished, and costs no other.
+async fn copy(mut source: meta::Group, mut target: group::Producer, frames: bool) {
+	let start = source.start;
+	let result = async {
+		while let Some(frame) = source.next_frame().await? {
+			if frames {
 				target.write_timestamp(frame.timestamp)?;
 			}
-			match group.end() {
-				Some(end) => drop(target.finish_at(end)?),
-				None => drop(target.finish()?),
-			}
 		}
-		producer.finish_at(source.finished().await?)?;
-		Ok(())
+		match source.end() {
+			Some(end) => target.finish_at(end),
+			None => target.finish(),
+		}
+		.map(drop)
 	};
-	tokio::select! {
-		result = mirror => result,
-		_ = until_wanted(&demand, false) => Ok(()),
+	if let Err(err) = result.await {
+		tracing::debug!(%err, group = start, "lost a source group's timing");
 	}
+}
+
+/// Serve the metadata of a track published on `output` itself, such as a catalog, which the
+/// output's timestamp-only metadata would otherwise leave to nobody.
+pub(crate) async fn mirror(output: broadcast::Consumer, request: track::Request, ending: Retire) {
+	let name = request.name().to_string();
+	let demand = request.demand();
+	let info = async { output.track(&name)?.info().await };
+	let info = tokio::select! {
+		info = info => match info {
+			Ok(info) => info,
+			Err(err) => return request.reject(err),
+		},
+		_ = until_wanted(&demand, false) => return,
+	};
+	let timing = Timing {
+		broadcast: output,
+		name,
+		scale: info.timescale,
+		same: true,
+		ending,
+	};
+	let requests = request.requests();
+	let producer = request.accept(info);
+	// Only a rung retires.
+	let (_serving, retire) = Retire::channel();
+	timing.serve(producer, requests, retire).await;
 }

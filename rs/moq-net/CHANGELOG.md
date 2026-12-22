@@ -9,13 +9,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
+- `auth::Watch::read` reads a grant snapshot and establishes the change baseline.
 - `Reconnect::direct` walks non-URL targets and ignores redirect URIs. `Reconnect::with_retry_from_startup` enables retries before the first session is established.
 - `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
 - `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`), kept once `stats::Config::with_tracks(true)` opts in. Off by default, so sessions keep no per-track state, and published stats gain no per-track rows either way.
+- `Reconnect::with_expired` makes the error of a dial that ran out its deadline, so a caller can name what the dial had already tried.
+
+### Changed
+
+- A track whose producer drops, finished or not, stays readable in its open broadcast while its cache holds a group or its `track::Requests` handler lives: that handler keeps serving fills below where the track was cut until it drops or the broadcast closes, and a fetch below the cut or a read bounded below it (or below the declared end) is answered from what was kept, ending cleanly. With no `broadcast::Requests` handler to serve the name anew, any other read reaching a group it holds, or that its `track::Requests` handler still fills, drains what was kept, then ends as the track did (`Error::Dropped` if it never finished); otherwise a live read is asked anew, or finds nothing. Creating a track under its name replaces it. A relay's received copy answers only reads naming groups it holds whole, every frame of them still held.
+- An origin re-asking a source after a copy failed splices the answer only if it reaches past every copy of the track that failed (by written group and frame), so a source answering with the same content again, on the same channel or a fresh one, ends the track rather than looping.
 
 ### Deprecated
 
 - `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-net-v0.22.2...moq-net-v0.22.3) - 2026-12-13
+
+### Fixed
+
+- *(kuic,net)* backport prioritized send admission ([#11411](https://github.com/moq-dev/moq/pull/11411)) and state-bounded route outbox ([#11413](https://github.com/moq-dev/moq/pull/11413))
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-net-v0.22.1...moq-net-v0.22.2) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+### Fixed
+
+- *(net)* strand minted lite-07 claims on Unroutable and hold unflushed route switches ([#11244](https://github.com/moq-dev/moq/pull/11244))
+- *(net)* count only each claimant's exported way as a lite-06 dominator ([#11233](https://github.com/moq-dev/moq/pull/11233))
+- *(net)* gate Node::own to test and fuzz builds on release
+- *(net)* suppress dominated lite-06 transit claims and batch own revisions ([#11221](https://github.com/moq-dev/moq/pull/11221))
+- *(net)* a route's loss arriving after its news strands no reader ([#11219](https://github.com/moq-dev/moq/pull/11219))
+- *(net)* shrink per-session route and announce tables after churn ([#11217](https://github.com/moq-dev/moq/pull/11217))
+- *(net)* size an inflating segment's capacity to its length
+- *(net)* grow an inflating frame's segment with its output
+- *(net)* rank pre-lite-07 relay links below lite-07 paths ([#11193](https://github.com/moq-dev/moq/pull/11193))
+- *(net)* lite-06 history names only final verdicts, withdrawable until sent (Rust and JS) ([#10867](https://github.com/moq-dev/moq/pull/10867))
+- *(net,tokio)* sample an idle session only while its send estimate is read ([#10122](https://github.com/moq-dev/moq/pull/10122))
+
+### Other
+
+- *(net)* bound a lite-07 peer's per-announcement cost at the announce cap ([#10998](https://github.com/moq-dev/moq/pull/10998))
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-net-v0.22.0...moq-net-v0.22.1) - 2026-12-08
+
+### Fixed
+
+- *(moq-net)* lite-07 honors a local() consumer's horizon ([#10935](https://github.com/moq-dev/moq/pull/10935))
+
+### Other
+
+- correct two shipped 0.22.0 entries against the released API
+- head the shipped 0.22.0 changelog entries under their versions
+- *(kio)* move the standalone locks to kio 0.7.1
 
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-net-v0.3.24...moq-net-v0.22.0) - 2026-12-06
 

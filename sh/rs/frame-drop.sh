@@ -8,6 +8,8 @@
 #
 # usage: frame-drop.sh
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
     exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"

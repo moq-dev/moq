@@ -12,25 +12,16 @@ import { Roster } from "./roster.ts";
 
 /** Signals the room reads. */
 export type RoomInput = {
-	/**
-	 * Read-side origin, normally a connection's `origin`, whose root (and token root) already carry
-	 * the room prefix. Announcements are relative to that root. Idle while undefined.
-	 */
+	/** Read-side origin, normally a connection's `origin`, whose root already carries the room prefix. Idle while undefined. */
 	origin: Getter<Moq.Origin.Reader | undefined>;
+	/** Local participant identity. Announcements under this identity are skipped. */
+	identity: Getter<Moq.Path.Valid | undefined>;
+	/** Whether discovery is active. Defaults to true. */
+	enabled: Getter<boolean>;
+	/** Announce prefix relative to the origin. Defaults to empty, the whole root. */
+	prefix: Getter<Moq.Path.Valid | undefined>;
 	/** Where each member's player claims a viewer target, normally the connection's `viewers`; absent claims nothing. */
 	viewers: Getter<Pick<Moq.Bandwidth.Viewers, "watch"> | undefined>;
-	/**
-	 * Local participant identity. Announcements under this identity are skipped
-	 * so the local camera/screen do not appear as remotes.
-	 */
-	identity: Getter<Moq.Path.Valid | undefined>;
-	/** When false, the announce loop is idle. Defaults to true. */
-	enabled: Getter<boolean>;
-	/**
-	 * Announce prefix relative to the origin. Defaults to empty (the whole root). An origin broader
-	 * than one room (a preview of several rooms) passes the room name here.
-	 */
-	prefix: Getter<Moq.Path.Valid | undefined>;
 };
 
 /** Constructor options for {@link Room}: its wired inputs. */
@@ -38,7 +29,11 @@ export type RoomProps = Inputs<RoomInput>;
 
 /** Signals the room derives. */
 export type RoomOutput = {
-	/** Remote participants, keyed by identity. */
+	/**
+	 * Remote participants, keyed by identity. One listed before the connection dropped, whose
+	 * broadcast stays live, keeps its remote across the reconnect, on versions that report an
+	 * initial set.
+	 */
 	remotes: Getter<ReadonlyMap<Moq.Path.Valid, Remote>>;
 };
 

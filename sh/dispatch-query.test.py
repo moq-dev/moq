@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import parallel_tests
 from test_env import dispatch_env
@@ -64,7 +64,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "jq.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.
@@ -74,7 +74,7 @@ class QueryTests(unittest.TestCase):
         for script in (
             "large-files.sh",
             "migrate.sh",
-            "opus-license.sh",
+            "notices.sh",
             "text.sh",
         ):
             path = self.repo / "sh" / script
@@ -101,6 +101,7 @@ class QueryTests(unittest.TestCase):
             "realpath",
             "ps",
             "tail",
+            "tee",
             "python3",
         ):
             (self.bin / command).symlink_to(shutil.which(command))
@@ -310,6 +311,7 @@ class QueryTests(unittest.TestCase):
             "xml2rfc",
             "zig",
             "cargo-deny",
+            "cargo-about",
             "rumdl",
         ):
             path = self.bin / tool
@@ -325,20 +327,21 @@ class QueryTests(unittest.TestCase):
         path.chmod(0o755)
         # The bridge reaches rs/dep, which reaches rs/deep; rs/dev is only a
         # dev-dependency of rs/dep, and rs/other is unrelated.
-        root = self.repo
-        bridge = {"packages": [{"dependencies": [{"kind": None, "path": f"{root}/rs/dep"}]}]}
+        # Exercise native Cargo paths even when the gate runs on Linux.
+        root = PureWindowsPath("C:/repo")
+        bridge = {"packages": [{"dependencies": [{"kind": None, "path": str(root / "rs/dep")}]}]}
         workspace = {
             "workspace_root": str(root),
             "packages": [
                 {
-                    "manifest_path": f"{root}/rs/dep/Cargo.toml",
+                    "manifest_path": str(root / "rs/dep/Cargo.toml"),
                     "dependencies": [
-                        {"kind": None, "path": f"{root}/rs/deep"},
-                        {"kind": "dev", "path": f"{root}/rs/dev"},
+                        {"kind": None, "path": str(root / "rs/deep")},
+                        {"kind": "dev", "path": str(root / "rs/dev")},
                     ],
                 },
-                {"manifest_path": f"{root}/rs/deep/Cargo.toml", "dependencies": []},
-                {"manifest_path": f"{root}/rs/other/Cargo.toml", "dependencies": []},
+                {"manifest_path": str(root / "rs/deep/Cargo.toml"), "dependencies": []},
+                {"manifest_path": str(root / "rs/other/Cargo.toml"), "dependencies": []},
             ],
         }
         cargo = self.bin / "cargo"
@@ -376,6 +379,8 @@ class QueryTests(unittest.TestCase):
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
+            ("demo/justfile", True),
+            ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
             ("clippy.toml", True),
@@ -387,16 +392,31 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
                 (self.repo / path).unlink()
 
+    def test_relay_free_checks_follow_producer_and_demo_changes(self):
+        for path, rust, smoke in (
+            ("demo/relay-free/src/main.rs", True, True),
+            ("demo/relay-free/src/main.ts", False, True),
+            ("demo/justfile", True, True),
+            ("rs/deep/src/lib.rs", True, False),
+            ("rs/other/src/lib.rs", False, False),
+            ("js/watch/src/video/decoder.ts", False, False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                self.assertEqual("relay-free rust-check" in calls, rust)
+                self.assertEqual("relay-free smoke" in calls, smoke)
+                (self.repo / path).unlink()
+
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
-            ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
-            ("demo/python/python.sh", {"carla check", "voice check"}),
-            ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
+            ("py/moq-rs/moq/__init__.py", {"carla check"}),
+            ("demo/python/python.sh", {"carla check"}),
             ("py/moq-ffi/README.md", set()),
         ):
             with self.subTest(path=path):
                 self.change(path)
-                self.assertEqual({call for call in self.run_ci() if call in ("carla check", "voice check")}, checked)
+                self.assertEqual({call for call in self.run_ci() if call in ("carla check",)}, checked)
                 (self.repo / path).unlink()
 
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
@@ -505,6 +525,39 @@ class QueryTests(unittest.TestCase):
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("go check", calls)
         self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+
+    def test_a_slow_non_blocking_reader_delays_the_output_instead_of_failing_it(self):
+        # The pipe starts full, and stays full while the run starts its lanes and
+        # after that while it prints a log larger than the 1 MiB a pipe can grow
+        # to, since GNU cat enlarges the pipe it writes to.
+        self.stub_ci('case "$*" in "cpp check") printf "%03000000d\\nlast line\\n" 0 ;; "go check") exit 3 ;; esac\n')
+        self.change("rs/moq-ffi/src/lib.rs")
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        filler = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filler += os.write(writer, b"." * 4096)
+        run = subprocess.Popen(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, stdout=writer, stderr=writer
+        )
+        os.close(writer)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run.wait(timeout=2)
+        output = b""
+        while chunk := os.read(reader, 65536):
+            output += chunk
+            time.sleep(0.005)
+        text = output[filler:].decode()
+        self.assertEqual(run.wait(timeout=60), 3, text[-2000:])
+        # Lanes announce their phases between chunks of the log, so it is not contiguous.
+        self.assertGreaterEqual(text.count("0"), 3000000)
+        self.assertIn("\nlast line\n", text)
+        self.assertIn("ci: check cpp passed in ", text)
+        self.assertIn("  check go (failed)\n", text)
+        self.assertIn("  whole run\n", text)
+        self.assertIn("ci: check go failed\n", text)
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
@@ -966,12 +1019,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
+                # standalone_locks, cargo_nix, rs_cross, and deny run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
                     if call.startswith("rs ")
-                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
+                    and not call.startswith(("rs standalone-locks", "rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
@@ -1005,11 +1058,14 @@ esac
         lock = json.loads((ROOT / "flake.lock").read_text())
         (self.repo / "flake.lock").write_text(json.dumps(lock))
         self.commit_base()
+        # Lock node names shift as inputs nest; nixpkgs is a follows path, not a node.
+        root = lock["nodes"]["root"]["inputs"]
+        names = {"quest": root["quest"], "swole": root["swole"], "nixpkgs": "nixpkgs"}
         for nodes in (("quest",), ("swole",), ("nixpkgs",)):
             with self.subTest(nodes=nodes):
                 bumped = json.loads(json.dumps(lock))
                 for node in nodes:
-                    bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+                    bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
@@ -1037,6 +1093,13 @@ esac
             bumped["nodes"][node]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
+
+    def test_standalone_locks_follow_manifests_outside_rs(self):
+        self.change("new/workspace/Cargo.toml")
+        self.assertIn("rs standalone-locks --check", self.run_ci())
+        self.stub_ci()
+        subprocess.run(["bash", "sh/dispatch.sh", "fix", "origin/main"], cwd=self.repo, env=self.env, check=True)
+        self.assertIn("rs standalone-locks", (self.root / "calls").read_text().splitlines())
 
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (

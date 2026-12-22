@@ -3,6 +3,7 @@
 import { Jitter } from "../js/hang/src/container/jitter.ts";
 import { AudioRingBuffer } from "../js/watch/src/audio/ring-buffer.ts";
 import { decide, Stretch } from "../js/watch/src/audio/stretch.ts";
+import { Detector } from "./audio-quality/clients/js/src/clicks.ts";
 
 function bits(value: number): string {
 	return new BigUint64Array(new Float64Array([value]).buffer)[0].toString();
@@ -37,6 +38,9 @@ function trace(seed: number) {
 		const frames = pick([31, 64, 80, 127, 128, 159, 240]);
 		const gap = written === 0 ? 0 : pick([0, 0, 0, 0, 12, 80, 160]);
 		const input = Float32Array.from({ length: frames }, (_, j) => samples[(written + gap + j) % samples.length]);
+		// Keep the first gap sample buffered. A drained ring re-anchors at the next
+		// timestamp, while a gap inside buffered audio must still read as zeros.
+		if (gap) ring.write(written * 125, [new Float32Array(1)]);
 		ring.write((written + gap) * 125, [input]);
 		written += frames + gap;
 		const pcm = new Float32Array(frames + gap);
@@ -73,4 +77,11 @@ function trace(seed: number) {
 	});
 	return { seed, steps, samples: Array.from(samples) };
 }
-console.log(JSON.stringify([1, 42, 0xdeadbeef, 0x80000000].map(trace)));
+if (Bun.argv[2] === "clicks") {
+	const samples = new Float32Array(await Bun.stdin.arrayBuffer());
+	const detector = new Detector({ rate: 48000 });
+	detector.push([samples]);
+	if (!samples.length || detector.clicks) throw new Error(JSON.stringify(detector.clickEvents));
+} else {
+	console.log(JSON.stringify([1, 42, 0xdeadbeef, 0x80000000].map(trace)));
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and fetch the default-feature native input used by C++ packages."""
+"""Stage and fetch the default-feature native input used by C and C++ packages."""
 
 import argparse
 import gzip
@@ -15,6 +15,7 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_SH = pathlib.Path(__file__).resolve().parents[1] / "gh" / "release.sh"
+NOTICES = pathlib.Path(__file__).resolve().parents[1] / "notices.sh"
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
     "aarch64-unknown-linux-gnu": ("libmoq_ffi.a", "libmoq_ffi.so", "linux"),
@@ -41,13 +42,17 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         if not (library / filename).is_file():
             raise ValueError(f"missing native library: {library / filename}")
+    # Binary redistributions must carry the notices of the third-party code the library
+    # links, which rs/moq-ffi/build.sh stages beside it.
+    notices = library / "THIRD-PARTY-NOTICES"
+    if not notices.is_file() or notices.stat().st_size == 0:
+        raise ValueError(f"missing or empty native library notices: {notices}")
     output.mkdir(parents=True, exist_ok=False)
     (output / "lib").mkdir()
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
-    # The library links Opus (kodecs-opus), whose BSD notice binary redistributions must carry.
-    shutil.copyfile(ROOT / "LICENSE-OPUS", output / "LICENSE-OPUS")
+    shutil.copyfile(notices, output / "THIRD-PARTY-NOTICES")
     (output / "manifest.json").write_text(
         json.dumps(
             {
@@ -192,10 +197,36 @@ def publish(release, directory, prev_tag):
                 subprocess.run(["gh", "release", "upload", tag, str(path)], check=True)
 
 
+def notices(directory, output):
+    """Write the third-party notices of the native input in `directory` to `output`."""
+    manifest = json.loads((directory / "manifest.json").read_text())
+    # An input of a release from before they were staged gets them regenerated from its
+    # tag, but only if the tag is the commit its manifest says it was built from.
+    source = ["--from-tag", "--source", manifest["source"]] if manifest.get("source") else []
+    # Resolve bash on PATH: Windows' CreateProcess finds System32's WSL bash.exe first.
+    bash = shutil.which("bash")
+    if bash is None:
+        raise FileNotFoundError("bash is not on PATH")
+    subprocess.run(
+        [
+            bash,
+            NOTICES,
+            "collect",
+            "--version",
+            version(manifest["version"]),
+            *source,
+            "--output",
+            output,
+            f"{manifest['target']}={directory}",
+        ],
+        check=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("stage", "fetch", "archive", "extract", "publish"):
+    for command in ("stage", "fetch", "archive", "extract", "publish", "notices"):
         sub = commands.add_parser(command)
         if command in ("stage", "extract", "publish"):
             sub.add_argument("--version", required=True)
@@ -203,7 +234,7 @@ def main():
             sub.add_argument("--target", required=True, choices=TARGETS)
         if command == "stage":
             sub.add_argument("--library", type=pathlib.Path, required=True)
-        if command in ("archive", "extract", "publish"):
+        if command in ("archive", "extract", "publish", "notices"):
             sub.add_argument("--directory", type=pathlib.Path, required=True)
         if command == "publish":
             sub.add_argument("--prev-tag", default="")
@@ -216,6 +247,8 @@ def main():
         archive(args.directory, args.output)
     elif args.command == "fetch":
         fetch(args.target, args.output)
+    elif args.command == "notices":
+        notices(args.directory, args.output)
     elif args.command == "extract":
         extract(args.version, args.target, args.directory, args.output)
     else:

@@ -13,7 +13,8 @@
 #[cfg(target_os = "android")]
 pub use moq_crypto::tls::init_android;
 pub use moq_crypto::tls::{
-	Certificates, Connect, Error, Identity, KeyLog, Listen, PeerIdentity, Result, Serve, parse_fingerprint,
+	Certificate, Certificates, Connect, Error, Identity, KeyLog, Listen, PeerIdentity, ReloadTrigger, Result, Serve,
+	parse_fingerprint,
 };
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
@@ -18,6 +18,7 @@ async function settle(times = 5): Promise<void> {
 }
 
 test("audio downloads only while the tile is active and audible", async () => {
+	onTestFinished(new Manual().install().close);
 	const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
 	Object.defineProperty(globalThis, "document", { configurable: true, value: new EventTarget() });
 
@@ -56,6 +57,7 @@ test("audio downloads only while the tile is active and audible", async () => {
 
 // Either way the loop ends instead of reading on: the publisher broke its contract or the track failed.
 test.each(["fails the schema", "errors"] as const)("status ends when the value %s", async (ending) => {
+	onTestFinished(new Manual().install().close);
 	const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
 	Object.defineProperty(globalThis, "document", { configurable: true, value: new EventTarget() });
 	const error = spyOn(console, "error").mockImplementation(() => {});
@@ -119,7 +121,7 @@ test("input publishes a command broadcast until the idle timer or deactivation c
 	const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
 	Object.defineProperty(globalThis, "document", { configurable: true, value: new EventTarget() });
 	const clock = new Manual();
-	const installed = clock.install();
+	onTestFinished(clock.install().close);
 
 	const connection = new Moq.Connection({ enabled: false });
 	// The broadcast waits for a live connection; the emulator reads the same origin instead of a relay.
@@ -178,7 +180,6 @@ test("input publishes a command broadcast until the idle timer or deactivation c
 		game.close();
 		origin.close();
 		connection.close();
-		installed.close();
 		if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
 		else Reflect.deleteProperty(globalThis, "document");
 	}
@@ -186,6 +187,7 @@ test("input publishes a command broadcast until the idle timer or deactivation c
 
 // Input given while offline would land late, out of context; a reset pressed then must not fire on reconnect.
 test("a command sent while disconnected is dropped, not replayed on reconnect", async () => {
+	onTestFinished(new Manual().install().close);
 	const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
 	Object.defineProperty(globalThis, "document", { configurable: true, value: new EventTarget() });
 

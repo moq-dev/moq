@@ -187,10 +187,6 @@ pub(crate) struct Io<I> {
 impl<I> Io<I> {
 	/// The stream underneath, once HTTP has handed it to another protocol and no longer
 	/// needs the idle deadline.
-	#[allow(
-		dead_code,
-		reason = "the http_idle benchmark includes this module without the WebSocket route"
-	)]
 	pub(crate) fn into_inner(self) -> I {
 		self.inner
 	}
@@ -234,11 +230,6 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Io<I> {
 }
 
 #[cfg(test)]
-#[allow(
-	dead_code,
-	unused_imports,
-	reason = "The benchmark includes this private module without a test harness"
-)]
 mod tests {
 	use super::*;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};

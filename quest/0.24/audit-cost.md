@@ -67,21 +67,38 @@ drawing trends. Runner and cache infrastructure belongs to
   20,037,316 bytes, including 949,908 bytes of track symbols. Check track,
   resume and lite subscriptions first.
 - Use `sh/size/report.py` against the last report at least 30 days old.
-  Recompute both anchors from the actual history. The
-  [first comparison](https://github.com/moq-dev/moq/issues/12035) owns the
-  December projection. Count the full intended [native crypto increase](https://github.com/moq-dev/moq/pull/10365)
-  until its report becomes the anchor. For bundled JS compression, keep
+  Recompute both anchors from the actual history. The [first
+  comparison](https://github.com/moq-dev/moq/pull/12859) (Dec 21 against
+  Nov 21) lists all 44 flagged keys with their causes. At unchanged sizes the
+  check goes green by Jan 20 only because the anchor moves, which accepts
+  nothing.
+  - **Owned here**, in x64 relay profiling text from Nov 21 to Dec 21. Read
+    moq_net and kixel_net together, since
+    [#11083](https://github.com/moq-dev/moq/pull/11083) extracted one from the
+    other: 5,018 to 7,782 KiB (moq_net 6,758, kixel_net 1,024). kuic is 786 KiB
+    where moq_quic was 523. std generics went from 3,891 to 5,120 KiB. By
+    symbol, `model::track` grew 464 KB, `model::origin_impl` 326 KB,
+    `lite::subscriber` 212 KB, std drop glue 373 KB and BTree code 544 KB.
+    Reduce it, or bring the shortfall to the maintainer.
+  - **Settled**: rind's 1.6 MB of per-CPU kernels
+    ([accepted](https://github.com/moq-dev/moq/pull/10028)).
+  - **Owned elsewhere**: the CLI's media I/O
+    ([#12890](https://github.com/moq-dev/moq/issues/12890)), and js/net, which
+    retires with [rust2-wasm](/quest/0.23/rust2-wasm/README.md). Compare its
+    replacement against 763,343 raw and 209,515 Brotli bytes for net.
+
+  For bundled JS compression, keep
   pako until [native decoding](/quest/parked/native-compression-adopt.md)
   satisfies the frame contract. Keep the
-  [workspace minus test_data in the sdist](https://github.com/moq-dev/moq/pull/6867).
+  [workspace minus test_data in the sdist](https://github.com/moq-dev/moq/pull/6867),
+  and out of it the [unit-test files](https://github.com/moq-dev/moq/pull/12859).
   Measure codec, crypto and FFI throughput before considering `opt-level = "s"`.
 
 Decided 2026-12-14 (afk, /quest-afk): preserve release coverage, features,
 native crypto and size checks. Track the initial anchor separately from
 the next audit. Keep the JS trim and earlier FFI failure in separate PRs.
 
-Decided 2026-12-14 ([maintainer](https://github.com/moq-dev/moq/pull/11833#issuecomment-7714902447)): the [Dec 18 comparison](https://github.com/moq-dev/moq/issues/12035)
-owns native attribution with no growth waiver. Drop the standalone
+Decided 2026-12-14 ([maintainer](https://github.com/moq-dev/moq/pull/11833#issuecomment-7714902447)): no growth waiver. Drop the standalone
 `Misses::judge` rewrite because the duplicated code is too small to
 explain the archive growth.
 

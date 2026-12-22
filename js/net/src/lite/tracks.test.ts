@@ -1,5 +1,6 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer, type Tracks } from "../broadcast.ts";
@@ -8,6 +9,7 @@ import { defined } from "../defined.test-util.ts";
 import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from "../error.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -23,6 +25,14 @@ import { Subscriber } from "./subscriber.ts";
 import { TrackInfo } from "./track.ts";
 import { decodeTracksEventMaybe, encodeTracksEvent, type TracksEvent, Tracks as TracksMessage } from "./tracks.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const url = new URL("https://localhost:4443/test");
 const version = Version.DRAFT_07;
@@ -628,7 +638,7 @@ test("an identity-pinned front lists its serving route's tracks", async () => {
 	broadcastRoute.announce();
 
 	const reader = clientOrigin.consume();
-	const announced = reader.routes();
+	const announced = reader.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 	const request = reader.request(Path.from("room"));
 	await settle();
@@ -700,15 +710,15 @@ test("a synced listing loses and regains completeness through lite-07 and a fron
 	const tracks = front.consumer.tracks();
 	const legacy = front.consumer.tracks();
 	try {
-		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
 		expect(await next(legacy)).toBe("synced");
 		lister.unsync();
-		expect(await tracks.nextUpdate()).toEqual({ kind: "incomplete" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "incomplete" });
 		defined(route.broadcast.createTrack("late"));
-		expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "late" });
+		expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "late" });
 		expect(await next(legacy)).toBe("+late");
 		lister.synced();
-		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
 		route.broadcast.removeTrack("late");
 		expect(await next(legacy)).toBe("-late");
 	} finally {

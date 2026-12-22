@@ -52,8 +52,17 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 			Err(Failure::Local(err)) => return Err(err),
 		}
 
+		// A stop ends the pull cleanly rather than redialing.
+		if target.ingest.stop.is_stopped() {
+			return Ok(());
+		}
 		tracing::info!(%url, ?backoff, "RTSP reconnecting");
-		kio::clock::sleep(backoff).await;
+		if crate::moq::until_stopped(&target.ingest.stop, kio::clock::sleep(backoff))
+			.await
+			.is_none()
+		{
+			return Ok(());
+		}
 		backoff = (backoff * 2).min(BACKOFF_MAX);
 	}
 }
@@ -78,8 +87,10 @@ impl std::fmt::Display for Failure {
 /// `published` then.
 async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut bool) -> Result<moq_rtsp::End, Failure> {
 	// Each run is a new route under a fresh identity, so a redial replaces the last run.
-	let route = target
-		.origin
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (target.ingest.live_edges).map(|limit| target.origin.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(&target.origin);
+	let route = origin
 		.route(&target.name, moq_net::origin::RouteOptions::hidden())
 		.context("failed to create broadcast")
 		.map_err(Failure::Local)?;
@@ -103,6 +114,8 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	let end = tokio::select! {
 		end = client.pull(route.broadcast(), &catalog) => end.map_err(Failure::Session),
 		err = announce => err.map_err(Failure::Local),
+		// Dropping the pull finishes its media tracks, so the catalog finishes below too.
+		() = target.ingest.stop.stopped() => Ok(moq_rtsp::End::Closed),
 	};
 	// Closed at once even after a clean end: the pull redials and publishes the next run under a
 	// new identity, so a run's end is not the content's, and a retained run's finished catalog
@@ -118,3 +131,6 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	finished.map_err(|err| Failure::Local(err.into()))?;
 	end
 }
+
+#[cfg(test)]
+mod test;

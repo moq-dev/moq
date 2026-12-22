@@ -18,9 +18,10 @@ Exit status is 0 when the capture spends no more than the source, 1 otherwise.
 import sys
 from collections import defaultdict
 
-PKT = 188
-SYNC = 0x47
-NULL_PID = 0x1FFF
+import tslib
+from tslib import NULL as NULL_PID
+from tslib import SIZE as PKT
+from tslib import SYNC
 
 
 def fail(message: str) -> None:
@@ -43,22 +44,22 @@ def count(path: str) -> tuple[dict[int, int], dict[int, int], dict[int, int], se
         packet = data[offset : offset + PKT]
         if packet[0] != SYNC:
             fail(f"{path} loses sync at byte {offset}")
-        pid = (packet[1] & 0x1F) << 8 | packet[2]
-        if pid == NULL_PID:
+        route = tslib.pid(packet)
+        if route == NULL_PID:
             continue
-        packets[pid] += 1
+        packets[route] += 1
         control = packet[3] >> 4 & 3
         field = 1 + packet[4] if control & 2 else 0
         if control & 2 and packet[4] and packet[5] & 0x10 and not control & 1:
-            clocks[pid] += 1
+            clocks[route] += 1
         if not control & 1:
             continue
         body = packet[4 + field :]
         if packet[1] & 0x40 and body[:3] == b"\0\0\1" and len(body) >= 9:
             if 0xC0 <= body[3] <= 0xDF or body[3] == 0xBD:
-                audio.add(pid)
+                audio.add(route)
             body = body[9 + body[8] :]
-        elementary[pid] += len(body)
+        elementary[route] += len(body)
     return packets, elementary, clocks, audio
 
 

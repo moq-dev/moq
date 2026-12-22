@@ -1,8 +1,8 @@
 {
   description = "MoQ - Media over QUIC";
 
-  # nix.moq.dev caches the default branch's dev shells, along with moq-relay
-  # and moq on x86 Linux, with a 14-day expiry:
+  # nix.moq.dev caches the default branch's dev shells, along with moq-relay,
+  # moq, moq-boy and moq-shaper on x86_64 and aarch64 Linux, with a 14-day expiry:
   #   nix run github:moq-dev/moq#moq-relay --accept-flake-config
   # Release Nix retains tagged packages permanently once a release cut
   # carries that workflow from main; earlier tags still build from source.
@@ -41,14 +41,21 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
-    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
-    # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
+    # swole, which counts each bench's instructions under SwoleSim, its own simulator
+    # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
+    # its cycle model starts new Kixel Quest series, since each can count differently.
+    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
-      # would move Valgrind and restart every series.
+      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
+      # inputs its own CI tested.
+      inputs.flake-utils.follows = "flake-utils";
+    };
+    # vango, which lints the Rust manifests (`just rs lint`).
+    rust2 = {
+      url = "github:kixel-ai/rust2";
+      # No `quest` or `swole` follows: a bump of either would move this input too, and
+      # sh/dispatch.sh would run the whole gate for it.
       inputs.flake-utils.follows = "flake-utils";
     };
   };
@@ -61,6 +68,7 @@
       rust-overlay,
       quest,
       swole,
+      rust2,
       ...
     }:
     let
@@ -152,6 +160,15 @@
           python3
         ];
 
+        # Lint needs neither the `rust2-vm` the package links for `vango test --mir` nor
+        # the toolchain std's panic locations name, 7 GiB in every Rust dev shell.
+        vango = rust2.packages.${system}.vango.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.removeReferencesTo ];
+          postInstall = ''
+            remove-references-to -t "$(rustc --print sysroot)" $out/bin/vango
+          '';
+        });
+
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -174,8 +191,7 @@
             libvpx
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
-            cargo-sort
-            cargo-shear
+            vango
             cargo-edit
             cargo-semver-checks
             cargo-deny
@@ -288,6 +304,10 @@
           # same artifact ships in both .deb and .rpm. No docker needed.
           cargo-zigbuild
           zig
+
+          # Generates the THIRD-PARTY-NOTICES native artifacts ship (sh/notices.sh).
+          # Keep .github/actions/cargo-about's version in step.
+          cargo-about
         ];
 
         # Tools needed to regenerate and sign the apt/rpm repositories.
@@ -397,6 +417,8 @@
           uniffi-bindgen-go
           # `just go audit`, nightly.
           pkgs.govulncheck
+          # sh/go/stage.sh stages the library's THIRD-PARTY-NOTICES, as a release does.
+          pkgs.cargo-about
         ];
 
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
@@ -489,6 +511,23 @@
                 export PATH="$(dirname "$shim"):$PATH"
               fi
             ''
+            + pkgs.lib.optionalString (rust && pkgs.stdenv.hostPlatform.isDarwin) ''
+              if [ -x "$shim" ]; then
+                # mbx shares proc macros across Cargo homes, but rustc hashes
+                # their paths. Use physical paths (/tmp aliases /private/tmp)
+                # and the same remap as the macOS rust-cache action.
+                export CARGO_HOME="''${CARGO_HOME:-$HOME/.cargo}"
+                if [ -d "$CARGO_HOME" ]; then
+                  CARGO_HOME=$(cd "$CARGO_HOME" && pwd -P)
+                fi
+                remap="--remap-path-prefix=$CARGO_HOME=/cargo"
+                case " ''${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS-} " in
+                  *" $remap "*) ;;
+                  *) export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="''${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }$remap" ;;
+                esac
+                unset remap
+              fi
+            ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
             # itself checks that the toolchain matches that checkout's shell. A
@@ -534,6 +573,7 @@
                 }
                 // pkgs.lib.optionalAttrs (rust && pkgs.stdenv.hostPlatform.isLinux) {
                   ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                  LLVM_SYMBOLIZER_PATH = pkgs.lib.getExe' pkgs.llvmPackages.llvm "llvm-symbolizer";
                 }
                 // pkgs.lib.optionalAttrs browser {
                   PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
@@ -554,6 +594,78 @@
               ) "dev shell must not export MOQ_* (moq binaries reject them): ${toString moq}";
               vars;
           };
+
+        # Two opt-in Android shells (legacyPackages.android and android-test),
+        # x86_64 Linux only: Google ships the NDK's host toolchain for no other
+        # Linux host. They share one SDK composition from their own nixpkgs
+        # instance, which accepts the Android SDK license and the SDK's unfree
+        # terms, so no other output evaluates with them.
+        androidShells = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            androidPkgs = import nixpkgs {
+              inherit system;
+              config = {
+                android_sdk.accept_license = true;
+                # Only the SDK evaluates here, and its packages and their
+                # source archives are all unfree.
+                allowUnfree = true;
+              };
+            };
+            # The NDK android.yml's ubuntu-24.04 runner exported as
+            # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+            ndkVersion = "27.3.13750724";
+            # A read-only SDK, so Gradle can't fetch what AGP asks for: the
+            # platform kt/'s compileSdk names, AGP's default build tools, and
+            # android.yml's API 34 x86_64 emulator image. `.#android` takes only
+            # its NDK, a derivation of its own.
+            sdk = androidPkgs.androidenv.composeAndroidPackages {
+              includeNDK = true;
+              inherit ndkVersion;
+              platformVersions = [
+                "34"
+                "35"
+              ];
+              buildToolsVersions = [ "36.0.0" ];
+              includeEmulator = true;
+              includeSystemImages = true;
+              systemImageTypes = [ "default" ];
+              abiVersions = [ "x86_64" ];
+            };
+            home = "${sdk.androidsdk}/libexec/android-sdk";
+            rust = [
+              (rust-stable.override {
+                extensions = [ "clippy" ];
+                # x86_64 for emulators.
+                targets = [
+                  "aarch64-linux-android"
+                  "x86_64-linux-android"
+                ];
+              })
+              pkgs.cargo-ndk
+            ];
+          in
+          {
+            android = mkDevShell {
+              rust = true;
+              packages = rust ++ [ pkgs.android-tools ];
+              env.ANDROID_NDK_HOME = "${sdk.ndk-bundle}/libexec/android-sdk/ndk/${ndkVersion}";
+            };
+            android-test = mkDevShell {
+              rust = true;
+              packages = rust ++ [
+                sdk.androidsdk
+                pkgs.jdk17
+                # AGP 9 needs Gradle 9; the default shell's Gradle 8 can't
+                # configure the Android target (quest/m4/kt-gradle-9.md).
+                pkgs.gradle_9
+              ];
+              env = {
+                ANDROID_HOME = home;
+                ANDROID_NDK_HOME = "${home}/ndk/${ndkVersion}";
+              };
+            };
+          }
+        );
       in
       {
         packages = (rec {
@@ -580,6 +692,7 @@
           inherit (overlayPkgs)
             moq-relay
             moq-bench
+            moq-shaper
             moq-boy
             libmoq
             moq-gst
@@ -619,52 +732,18 @@
           swole = swole.packages.${system}.default;
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
-          # Android backends locally, as android.yml does on its runner's NDK. Its
-          # own nixpkgs instance accepts the Android SDK license and the NDK's
-          # unfree terms, so no other output evaluates with them. Here rather than
-          # in devShells so cache-warm never publishes the NDK to nix.moq.dev and
-          # `nix flake check` never evaluates it. x86_64 Linux only: Google ships
-          # the NDK's host toolchain for no other Linux host.
-          android = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-            let
-              androidPkgs = import nixpkgs {
-                inherit system;
-                config = {
-                  android_sdk.accept_license = true;
-                  # androidenv evaluates platform-tools alongside the NDK.
-                  allowUnfreePredicate =
-                    pkg:
-                    builtins.elem (pkgs.lib.getName pkg) [
-                      "android-sdk-ndk"
-                      "android-sdk-platform-tools"
-                      "ndk"
-                      "platform-tools"
-                    ];
-                };
-              };
-              # The NDK android.yml's ubuntu-24.04 runner exported as
-              # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
-              ndkVersion = "27.3.13750724";
-              ndk =
-                (androidPkgs.androidenv.composeAndroidPackages {
-                  includeNDK = true;
-                  inherit ndkVersion;
-                  platformVersions = [ ];
-                  buildToolsVersions = [ ];
-                }).ndk-bundle;
-            in
-            mkDevShell {
-              rust = true;
-              packages = [
-                (rust-stable.override {
-                  extensions = [ "clippy" ];
-                  targets = [ "aarch64-linux-android" ];
-                })
-                pkgs.cargo-ndk
-              ];
-              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
-            }
-          );
+          # Android backends locally, as android.yml does on its runner's NDK,
+          # fetching only the NDK (plus `adb` for `just rs android-test` against
+          # a connected device). Here rather than in devShells so cache-warm
+          # never publishes the SDK to nix.moq.dev and `nix flake check` never
+          # evaluates it, as for android-test.
+          android = androidShells.android or { };
+
+          # `nix develop .#android-test -c just kt android-test` (or `just rs
+          # android-test`) builds and runs the device tests on a device or on
+          # the x86_64 emulator this shell carries: the full SDK, with about
+          # 1.5 GB of system images, a JDK, and Gradle 9.
+          android-test = androidShells.android-test or { };
 
           # Only the Swift interop client needs the compiler on Linux.
           # Avoid downloading it for every default or FFI shell.
@@ -673,6 +752,9 @@
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
+
+          # Only audio-quality --listen needs the full-band scorer.
+          visqol = pkgs.callPackage ./nix/visqol.nix { };
 
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 
@@ -734,8 +816,35 @@
               "aarch64-apple-darwin"
               "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
+              "wasm32-wasip1"
             ];
           };
+        };
+
+        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
+        # stale rs/Cargo.nix with this, run from the merged tree's root. It
+        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
+        # read, crate2nix included, so it runs no nested `nix build`.
+        apps.cargo-nix-land = {
+          type = "app";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "cargo-nix-land";
+              runtimeInputs = with pkgs; [
+                bash
+                rust-stable
+                cargo-hakari
+                nixfmt
+                git
+                coreutils
+                diffutils
+                gnugrep
+                gnused
+              ];
+              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
+              text = "exec bash sh/rs/cargo-nix.sh --land";
+            }
+          );
         };
 
         devShells = {

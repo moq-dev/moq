@@ -300,7 +300,7 @@ final class SmokeTests: XCTestCase {
         let extra = try tokens.watch("extra")
         let late = try tokens.watch("extra")
         var updates = extra.makeAsyncIterator()
-        guard case .pending = try await updates.next()?.verdict else { return XCTFail("expected pending") }
+        guard case .pending = extra.status().verdict else { return XCTFail("expected pending") }
         XCTAssertNil(extra.status().grant)
         try tokens.set(["setup", "extra"])
         do {
@@ -313,30 +313,33 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected unsupported")
         }
         XCTAssertNil(denied.grant)
-        var delayed = late.makeAsyncIterator()
-        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+        guard case .refused(.Unsupported) = late.status().verdict else {
             return XCTFail("expected the current refusal")
         }
         guard case .granted = setup.status().verdict else { return XCTFail("expected granted") }
         XCTAssertEqual(setup.status().grant, everything)
         setup.cancel()
         do {
-            _ = try await setup.next()
+            _ = try await setup.changed()
             XCTFail("expected cancellation")
         } catch MoqError.Cancelled {}
         XCTAssertEqual(setup.status().grant, everything)
 
         let idle = try tokens.watch("idle")
-        guard case .pending = try await idle.next().verdict else { return XCTFail("expected pending") }
+        guard case .pending = idle.status().verdict else { return XCTFail("expected pending") }
+        var delayed = late.makeAsyncIterator()
+        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+            return XCTFail("expected refusal")
+        }
         session.cancel(code: 0)
         do {
-            _ = try await idle.next()
+            _ = try await idle.changed()
             XCTFail("expected shutdown")
         } catch MoqError.Closed {}
         let end = try await updates.next()
         XCTAssertNil(end)
-        let lateEnd = try await delayed.next()
-        XCTAssertNil(lateEnd, "the initial refusal must not be replayed")
+        let delayedEnd = try await delayed.next()
+        XCTAssertNil(delayedEnd)
         peer.cancel(code: 0)
     }
 
@@ -1358,6 +1361,65 @@ final class SmokeTests: XCTestCase {
         }
 
         try await video.finish()
+        try broadcast.close()
+    }
+
+    /// `close()` releases a producer or encoder ahead of its handle, whose later calls throw.
+    func testClosedProducersAndEncodersRefuseCalls() async throws {
+        let broadcast = try BroadcastProducer()
+        func track(_ name: String) throws -> TrackProducer {
+            try broadcast.publishTrack(name: name, info: TrackInfo(maxAge: 0, timescale: 1_000_000))
+        }
+        func assertClosed(_ call: @autoclosure () throws -> Void, line: UInt = #line) {
+            XCTAssertThrowsError(try call(), line: line) { error in
+                guard case MoqError.Closed = error else {
+                    return XCTFail("expected Closed, got \(error)", line: line)
+                }
+            }
+        }
+
+        let snapshot = try Json.SnapshotProducer<Int>(broadcast: broadcast, track: track("snapshot"))
+        snapshot.close()
+        snapshot.close()
+        assertClosed(try snapshot.update(1, timestamp: micros(0)))
+        let stream = try Json.StreamProducer<Int>(broadcast: broadcast, track: track("stream"))
+        stream.close()
+        assertClosed(try stream.append(1, timestamp: micros(0)))
+        let window = try Json.WindowProducer<Int>(track: track("window"))
+        window.close()
+        assertClosed(try window.push(1, timestamp: micros(0)))
+
+        let raw = try Media.TrackStreamProducer.video(
+            broadcast: broadcast, initData: Media.VideoInit(format: .h264(), data: Data()))
+        raw.close()
+        assertClosed(try raw.write(Data([0])))
+        let timebase = try Media.Timebase(broadcast: broadcast)
+        timebase.close()
+        assertClosed(
+            _ = try Media.ContainerProducer(
+                broadcast: broadcast,
+                initData: Media.ContainerInit(format: .fmp4(), data: Data(), timebase: timebase)))
+
+        let catalog = try Media.CatalogProducer(broadcast: broadcast)
+        let opus = Audio.EncoderOutput(codec: Audio.Codec.opus())
+        let audio = try Audio.Producer(
+            catalog: catalog, input: Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1),
+            output: opus)
+        audio.close()
+        assertClosed(try audio.reanchor())
+        let audioEncoder = try await Audio.Encoder(output: opus)
+        audioEncoder.close()
+        assertClosed(_ = try audioEncoder.receive())
+
+        let pictures = Video.EncoderInput(
+            format: .i420(), width: 64, height: 48, framerate: Video.FrameRate(numerator: 30, denominator: 1))
+        let h264 = Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software)
+        let video = try await Video.Producer(catalog: catalog, input: pictures, output: h264)
+        video.close()
+        assertClosed(_ = try video.demand())
+        let videoEncoder = try await Video.Encoder(input: pictures, output: h264)
+        videoEncoder.close()
+        assertClosed(_ = try videoEncoder.receive())
         try broadcast.close()
     }
 

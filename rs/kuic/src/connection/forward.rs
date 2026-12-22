@@ -207,7 +207,7 @@ impl Connection {
 	/// The value returned may change after:
 	/// - the application performed some I/O on the connection
 	/// - a call was made to `handle_event`
-	/// - a call to `poll_transmit` returned `Some`
+	/// - a call to `poll_transmit`, whatever it returned
 	/// - a call was made to `handle_timeout`
 	#[must_use]
 	pub fn poll_timeout(&self) -> Option<Instant> {
@@ -617,13 +617,15 @@ impl Connection {
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
-	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
-	/// closes it.
+	/// for twice the interval, and live again on the next packet heard. QUIC also asks for an ACK
+	/// at least once per interval, on one of its own when it only receives, and turns stale once
+	/// two intervals pass with sends unacknowledged, until the peer acknowledges something sent
+	/// since. Only the idle timeout closes a quiet connection.
 	pub fn probes(&self) -> bool {
 		route!(&self.inner, c => c.probes())
 	}
 
-	/// Whether the peer went unheard for twice the probe interval; see [`Self::probes`]
+	/// Whether either direction has gone stale. See [`Self::probes`]
 	pub fn is_stale(&self) -> bool {
 		route!(&self.inner, c => c.is_stale())
 	}
@@ -875,10 +877,10 @@ impl Connection {
 		})
 	}
 
-	/// Whether path 0 still keeps the handshake's packet number spaces, which the many-path route
-	/// drops once both are discarded
+	/// Whether the connection or its path 0 still keeps a handshake space, which each drops once
+	/// both are discarded
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {
-		route!(&self.inner, c => c.paths[c.paths.lowest()].spaces.has(SpaceId::Initial))
+		route!(&self.inner, c => c.holds_handshake_spaces())
 	}
 
 	/// Whether this end keeps the arrival times it reports in receive timestamps
@@ -889,6 +891,11 @@ impl Connection {
 	/// Whether the last transmit reported the sender application-limited
 	pub(crate) fn app_limited(&self) -> bool {
 		route!(&self.inner, c => c.app_limited())
+	}
+
+	/// Sit the bandwidth probe out until `until`, as a missed attempt does
+	pub(crate) fn sit_out_bandwidth_probe(&mut self, until: Instant) {
+		route!(&mut self.inner, c => c.sit_out_bandwidth_probe(until))
 	}
 
 	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be

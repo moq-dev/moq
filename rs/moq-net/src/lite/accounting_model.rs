@@ -1,4 +1,4 @@
-//! Lite-07 subscription accounting across a real session, checked exhaustively with [`kla`].
+//! Lite-07 subscription accounting across a real session, checked exhaustively with [`klaw`].
 //!
 //! The publisher side's wire is checked against the draft in `publisher/accounting_model.rs`.
 //! This one checks what the subscriber makes of it: a history replays on a fresh origin
@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, History};
 
 use crate::frame::Frame;
 use crate::model::ProduceTest;
@@ -29,7 +29,7 @@ const JUMP: u64 = 3000;
 const LATENCY: Duration = Duration::from_millis(5);
 
 /// The subscriptions an update moves the reader between.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ranges {
 	/// A live join reaching back past every group, expiring them 1.5 s behind the edge.
 	Back,
@@ -72,7 +72,7 @@ impl Ranges {
 }
 
 /// One thing the publisher, the subscriber, or the transport does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
 	/// The publisher writes a whole group [`STEP`] past the latest.
 	Write,
@@ -92,12 +92,8 @@ enum Op {
 	Deliver,
 }
 
-/// Replay `ops`, returning the rule the quiet reader breaks, or `None` if a step is refused.
-fn replay(ops: &[Op]) -> Option<Result<(), &'static str>> {
-	kio::clock::sim::run_seeded(0, replay_in(ops))
-}
-
-async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
+/// Replay on a fresh session, or refuse the history if a step fails.
+async fn replay(ops: &[Op]) -> Option<Observation> {
 	let version = crate::Version::lite(super::Version::Lite07);
 	let origin = |hop: u64| {
 		let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -159,6 +155,7 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 	// update to the ranges it already has moves nothing.
 	let mut ranges = Ranges::Back;
 	let mut updated = false;
+	let mut narrowed_after_abort = false;
 	let mut open: Option<group::Producer> = None;
 	let mut latest: Option<u64> = None;
 	let next = |latest: Option<u64>, gap: u64| latest.map_or(0, |latest| latest + gap);
@@ -201,6 +198,7 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 			}
 			Op::Update(next) => {
 				reader.update(next.subscription()).ok()?;
+				narrowed_after_abort |= !aborted.is_empty() && next == Ranges::Narrow;
 				updated |= next != ranges;
 				ranges = next;
 			}
@@ -217,6 +215,12 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 		kio::clock::sim::advance(LATENCY).await;
 	}
 
+	let observed = |settled| {
+		Some(Observation {
+			settled,
+			narrowed_after_abort,
+		})
+	};
 	let mut read = Vec::new();
 	loop {
 		// Long enough for a read to ask upstream again, a round trip.
@@ -224,12 +228,12 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 			Ok(Ok(Some(Item::Group(group)))) => read.push(group.start..group.start + 1),
 			Ok(Ok(Some(Item::Gap { range, .. }))) => read.push(range),
 			Ok(Ok(None)) | Err(_) => break,
-			Ok(Err(_)) => return Some(Err("ReadContinues")),
+			Ok(Err(_)) => return observed(Err("ReadContinues")),
 		}
 	}
 	let Some(first) = read.first().map(|range| range.start) else {
 		let waits = (written.is_empty() || updated) && written.iter().all(|key| aborted.contains(key));
-		return Some(match waits {
+		return observed(match waits {
 			true => Ok(()),
 			false => Err("Settled"),
 		});
@@ -237,71 +241,32 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 	let settled = (written.iter())
 		.filter(|&&key| key >= first)
 		.all(|key| read.iter().any(|range| range.contains(key)));
-	Some(match settled {
+	observed(match settled {
 		true => Ok(()),
 		false => Err("Settled"),
 	})
 }
 
-/// The history accepted so far, the deepest explored, and what its replay broke.
-#[derive(Clone, Debug)]
-struct Session {
-	ops: Vec<Op>,
-	depth: usize,
-	broken: Result<(), &'static str>,
+struct Session;
+
+struct Observation {
+	settled: Result<(), &'static str>,
+	narrowed_after_abort: bool,
 }
 
-impl PartialEq for Session {
-	fn eq(&self, other: &Self) -> bool {
-		(&self.ops, self.depth) == (&other.ops, other.depth)
-	}
-}
-
-impl Eq for Session {}
-
-impl std::hash::Hash for Session {
-	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-		(&self.ops, self.depth).hash(state);
-	}
-}
-
-impl Machine for Session {
+impl History for Session {
 	type Event = Op;
-	type Output = ();
+	type Observation = Observation;
 
-	fn step(&mut self, op: Op, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.ops.push(op);
-		match replay(&self.ops) {
-			Some(broken) => {
-				self.broken = broken;
-				Ok(())
-			}
-			None => {
-				self.ops.pop();
-				Err(Disabled)
-			}
-		}
+	fn replay(&self, ops: &[Op]) -> Result<Observation, Disabled> {
+		kio::clock::sim::run_seeded(0, replay(ops)).ok_or(Disabled)
 	}
 
-	fn invariant(&self) -> Result<(), &'static str> {
-		self.broken
-	}
-}
-
-impl Explore for Session {
-	/// Only the depth bound ends a history: every shorter one has an event left to take.
-	fn quiet(&self) -> Result<(), &'static str> {
-		if self.ops.len() >= self.depth {
-			Ok(())
-		} else {
-			Err("Deadlock")
-		}
+	fn invariant(&self, observation: &Observation) -> Result<(), &'static str> {
+		observation.settled
 	}
 
-	fn events(&self, out: &mut Vec<Op>) {
-		if self.ops.len() >= self.depth {
-			return;
-		}
+	fn events(&self, _: &[Op], _: &Observation, out: &mut Vec<Op>) {
 		out.extend([
 			Op::Write,
 			Op::Jump,
@@ -319,17 +284,16 @@ impl Explore for Session {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of sessions")]
 fn the_reader_gets_every_start() {
-	let init = Session {
-		ops: Vec::new(),
-		depth: 3,
-		broken: replay(&[]).expect("the empty history replays"),
-	};
-	match kla::checker(init).check() {
-		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
-		Err(kla::Error::Violation(violation)) => {
-			let ops = &violation.trace.events;
-			panic!("{} after {ops:?}", violation.rule);
-		}
-		Err(err) => panic!("{err:?}"),
-	}
+	let stats = klaw::history(Session, 3).check().unwrap();
+	assert!(stats.distinct > 500, "{stats:?}");
+}
+
+/// A live join may move past the only written group after it was aborted.
+#[test]
+#[cfg_attr(miri, ignore = "replays sessions")]
+fn narrowing_after_abort_is_reachable() {
+	let witness = klaw::history(Session, 3)
+		.find(|_, observation| observation.narrowed_after_abort)
+		.unwrap();
+	assert_eq!(witness, [Op::Open, Op::Abort, Op::Update(Ranges::Narrow)]);
 }

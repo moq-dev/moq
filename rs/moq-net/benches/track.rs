@@ -283,7 +283,7 @@ impl FetchReaders {
 
 /// Keeps the ownership chain alive around the track and its subscribers.
 struct Fanout {
-	_broadcast: broadcast::Producer,
+	broadcast: broadcast::Producer,
 	track: track::Producer,
 	subscribers: Vec<track::Subscriber>,
 	waiters: Vec<kio::Waiter>,
@@ -309,7 +309,7 @@ impl Fanout {
 		}
 
 		Self {
-			_broadcast: broadcast,
+			broadcast,
 			track,
 			subscribers,
 			waiters,
@@ -733,10 +733,13 @@ impl EvictFanout {
 	fn new(case: Case<(usize, usize)>) -> Self {
 		let (subscribers, evicted) = case.params;
 		let mut fanout = Fanout::new(subscribers);
-		// Twice what the pool holds, so every write evicts.
-		for _ in 0..2 * CACHE_CAPACITY / PAYLOAD as u64 {
+		// Fill the pool twice, including the cache's per-group bookkeeping.
+		// Total charges keep growing even as evictions free earlier groups.
+		while fanout.broadcast.info().pool.charged() < 2 * CACHE_CAPACITY {
 			fanout.cycle();
 		}
+		let pool = &fanout.broadcast.info().pool;
+		assert!(pool.used() < pool.charged(), "warmup must evict");
 		Self { fanout, evicted }
 	}
 
@@ -772,6 +775,48 @@ fn track_evict_fanout(evict: &mut EvictFanout) {
 		let group = evict.fanout.append();
 		group.finish().unwrap();
 	}
+}
+
+/// Park readers on missing odd keys in a full pool before a burst of live groups.
+struct SparseFanout {
+	readers: Fanout,
+	writer: track::Requests,
+	burst: usize,
+}
+
+impl SparseFanout {
+	fn new(case: Case<(usize, usize)>) -> Self {
+		let (count, burst) = case.params;
+		let readers = Fanout::new(count);
+		let writer = readers.track.requests();
+		let mut sparse = Self { readers, writer, burst };
+		while sparse.readers.broadcast.info().pool.charged() < 2 * CACHE_CAPACITY {
+			sparse.write();
+			for (sub, waiter) in sparse.readers.subscribers.iter_mut().zip(&sparse.readers.waiters) {
+				assert!(matches!(sub.poll_recv_group(waiter), Poll::Ready(Ok(Some(_)))));
+				assert!(sub.poll_recv_group(waiter).is_pending());
+			}
+		}
+		sparse
+	}
+
+	fn write(&mut self) {
+		let key = self.readers.next;
+		let group = self
+			.writer
+			.create_group(Frame::new(at(key), self.readers.payload.clone()))
+			.unwrap();
+		group.finish_at(key + 1).unwrap();
+		self.readers.next += 2;
+	}
+}
+
+#[bench(args = evict_fanout_cases(), setup = SparseFanout::new, items = |case: Case<(usize,usize)>| case.params.1)]
+fn track_sparse_fanout(mut sparse: SparseFanout) -> SparseFanout {
+	for _ in 0..sparse.burst {
+		sparse.write();
+	}
+	sparse
 }
 
 /// Frames written per group in `track_fanout_frame`, after which the group rolls and every
@@ -1029,6 +1074,26 @@ mod drops {
 	pub(super) fn drop_set(case: Case<(usize, u64, u64, u64)>) -> DropSet {
 		let (readers, runs, reported, span) = case.params;
 		DropSet::new(readers, runs, reported, span)
+	}
+}
+
+#[cfg(feature = "_fuzz")]
+fn empty_reader(empty: u64) -> (moq_net::fuzz::EmptyJoin, u64) {
+	(moq_net::fuzz::EmptyJoin::new(empty), empty)
+}
+
+/// Drain empty groups individually, each judged against the same stamped successor.
+#[cfg(feature = "_fuzz")]
+#[bench(args = [16u64, 256, 4096], setup = empty_reader, items = |empty| empty)]
+fn track_empty_read(setup: &(moq_net::fuzz::EmptyJoin, u64)) {
+	let (join, empty) = setup;
+	let mut reader = join.reader();
+	let waiter = kio::Waiter::noop();
+	for key in (1..=empty + 1).rev() {
+		let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) else {
+			panic!("missing group {key}");
+		};
+		assert_eq!(group.start, key);
 	}
 }
 
@@ -1475,7 +1540,10 @@ impl Sparse {
 		// Fill beyond the cache queue's initial power-of-two capacity outside timing.
 		// Its amortized growth is independent of how many ledger gaps remain open.
 		if gaps != 0 {
-			sparse.advance();
+			// Leave the newest group live with a gap above it. The first-park setup
+			// must measure the transition into a pending expiry, not a clean memo.
+			sparse.hand_out(sparse.next);
+			sparse.next += 2;
 		}
 		sparse
 	}
@@ -1534,6 +1602,24 @@ mod track_sparse_read {
 	#[bench(args = GAPS, setup = timed_sparse, items = |_| 2)]
 	fn timed(sparse: &mut Sparse) {
 		sparse.read_pair();
+	}
+}
+
+mod track_sparse_first_park {
+	use swole::bench;
+
+	use super::{GAPS, Sparse, timed_sparse, untimed_sparse};
+
+	#[bench(args = GAPS, setup = untimed_sparse)]
+	fn untimed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+
+	#[bench(args = GAPS, setup = timed_sparse)]
+	fn timed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
 	}
 }
 
@@ -1854,6 +1940,7 @@ fn track_range_widening(widening: &mut RangeWidening) {
 /// out, in a cache of `cached` groups, beside `readers` idle readers; see
 /// [`track_budget_widening`].
 struct BudgetWidening {
+	_clock: kio::clock::Entered,
 	_broadcast: broadcast::Producer,
 	_track: track::Producer,
 	reader: track::Subscriber,
@@ -1862,10 +1949,13 @@ struct BudgetWidening {
 }
 
 impl BudgetWidening {
-	/// A budget shorter than the 100ms between groups, and longer than wall-clock jitter.
+	/// A budget shorter than the 100ms between groups.
 	const NARROW: Duration = Duration::from_millis(50);
 
 	fn new(readers: usize, cached: u64, runs: u64) -> Self {
+		// Only the timestamp steps should age groups. A preemption during setup
+		// would otherwise create extra stale runs before the reader widens.
+		let clock = kio::clock::Deadlines::new(Instant::now()).enter();
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let narrow = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
@@ -1896,6 +1986,7 @@ impl BudgetWidening {
 			write(key..key + 1);
 		}
 		Self {
+			_clock: clock,
 			_broadcast: broadcast,
 			_track: track,
 			reader,

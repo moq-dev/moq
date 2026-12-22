@@ -12,9 +12,13 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
 #[derive(Debug)]
-#[expect(
-	clippy::large_enum_variant,
-	reason = "path 0's datagrams travel inline, and the rare rest boxed so they add nothing to them"
+// Only 64-bit pointers push the datagram event past clippy's size threshold.
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(
+		clippy::large_enum_variant,
+		reason = "path 0's datagrams travel inline, and the rare rest boxed so they add nothing to them"
+	)
 )]
 pub(crate) enum ConnectionEventInner {
 	/// A datagram on path 0, which every connection has: nearly every event, so it travels inline
@@ -39,6 +43,8 @@ pub(crate) struct DatagramConnectionEvent {
 	pub(crate) now: Instant,
 	pub(crate) arrival: Option<Instant>,
 	pub(crate) remote: SocketAddr,
+	/// The local IP address the datagram arrived at, if the socket reports it
+	pub(crate) local_ip: Option<IpAddr>,
 	pub(crate) ecn: Option<EcnCodepoint>,
 	pub(crate) first_decode: PartialDecode,
 	pub(crate) remaining: Option<BytesMut>,
@@ -48,9 +54,6 @@ pub(crate) struct DatagramConnectionEvent {
 #[derive(Debug)]
 pub(crate) struct PathDatagram {
 	pub(crate) path: PathId,
-	/// The local IP address the datagram arrived at, if the socket reports it: a path the peer
-	/// opens replies from there
-	pub(crate) local_ip: Option<IpAddr>,
 	pub(crate) datagram: DatagramConnectionEvent,
 }
 

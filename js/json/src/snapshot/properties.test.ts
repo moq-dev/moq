@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
 
@@ -91,15 +91,8 @@ test("snapshot codec property regressions", () => {
 	}
 });
 
-test("snapshot codec property reconstructs each JSON value", () => {
+test("snapshot codec property reconstructs each JSON value", async () => {
 	const seed = setting("MOQ_JSON_SEED", 0x6d6f71, 0);
 	const numRuns = setting("MOQ_JSON_CASES", 256, 1);
-	const result = fc.check(fc.property(fc.boolean(), fc.oneof(roots, edits), check), { seed, numRuns });
-	if (result.failed) {
-		if (result.counterexample) {
-			const [deltas, steps] = result.counterexample;
-			console.error(JSON.stringify({ name: "snapshot regression", deltas, steps }));
-		}
-		throw new Error(fc.defaultReportMessage(result), { cause: result.errorInstance });
-	}
+	await fc.assert(fc.property(fc.boolean(), fc.oneof(roots, edits), check), { seed, numRuns });
 });

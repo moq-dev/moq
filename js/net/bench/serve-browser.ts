@@ -19,31 +19,15 @@ try {
 	const page = await browser.newPage();
 	page.on("pageerror", (error) => console.log("browser error:", error));
 	await page.goto(`http://localhost:${server.port}`);
-	await page.waitForFunction(() => "measure" in globalThis);
+	await page.waitForFunction(() => globalThis.measureServe !== undefined);
 	console.log("protocol,groups,viewers,frames,ms,timer_ticks,max_timer_gap_ms,bytes");
 	for (const protocol of ["lite", "ietf"])
 		for (const groups of [32, 128])
 			for (const viewers of [1, 8]) {
 				const result = await page.evaluate(
 					async ({ protocol, groups, viewers }) => {
-						const run = (
-							globalThis as unknown as {
-								measure: (
-									protocol: string,
-									groups: number,
-									viewers: number,
-								) => Promise<{
-									protocol: string;
-									groups: number;
-									viewers: number;
-									frames: number;
-									ms: number;
-									ticks: number;
-									maxGap: number;
-									written: number;
-								}>;
-							}
-						).measure;
+						const run = globalThis.measureServe;
+						if (!run) throw new Error("the serve page has not loaded");
 						return run(protocol, groups, viewers);
 					},
 					{ protocol, groups, viewers },

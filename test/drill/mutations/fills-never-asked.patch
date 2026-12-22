@@ -11,21 +11,16 @@
 # subscription still delivers each burst's newest group, so only the recovery of
 # the groups it skipped is removed.
 diff --git a/rs/moq-net/src/lite/subscriber/fills.rs b/rs/moq-net/src/lite/subscriber/fills.rs
-index 89818d53ed..d12456e4be 100644
 --- a/rs/moq-net/src/lite/subscriber/fills.rs
 +++ b/rs/moq-net/src/lite/subscriber/fills.rs
-@@ -381,8 +381,8 @@ impl RangeFills {
- 		for run in std::mem::take(&mut self.recover).iter() {
- 			self.recovered.insert(run.clone());
+@@ -426,4 +426,4 @@ impl RangeFills {
  			self.recovering.insert(run.clone());
 -			self.recoveries
--				.push(Recovery::new(serve, serving, run.clone(), priority));
+-				.push(Recovery::new(serve, serving, run.clone(), priority, max_age));
 +			// MUTATION: never open a recovery for an owed group either.
-+			let _ = (serve, serving, priority);
++			let _ = (serve, serving, priority, max_age);
  		}
- 		// What a finished recovery did not deliver stands refused.
- 		let mut done = Vec::new();
-@@ -469,7 +469,8 @@ impl RangeFills {
+@@ -525,7 +525,8 @@
  				};
  				for run in asked {
  					for gap in waiting.gaps(&run) {

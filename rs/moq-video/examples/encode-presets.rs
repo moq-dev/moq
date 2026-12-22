@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
 		rest => (rest, None),
 	};
 	let [input, size, fps, bitrate, backend, codec] = args else {
-		anyhow::bail!("usage: encode-presets <input.yuv> <WxH> <fps> <bitrate bps> <backend> <h264|h265> [preset]");
+		anyhow::bail!("usage: encode-presets <input.yuv> <WxH> <fps> <bitrate bps> <backend> <h264|h265|av1> [preset]");
 	};
 	if let Some(only) = only {
 		let labels: Vec<&str> = PRESETS.iter().map(|(_, label)| *label).collect();
@@ -61,6 +61,7 @@ fn main() -> anyhow::Result<()> {
 	let codec = match codec.as_str() {
 		"h264" => Codec::H264,
 		"h265" => Codec::H265,
+		"av1" => Codec::Av1,
 		other => anyhow::bail!("unknown codec {other}"),
 	};
 
@@ -85,6 +86,7 @@ fn main() -> anyhow::Result<()> {
 
 		let extension = match codec {
 			Codec::H265 => "hevc",
+			Codec::Av1 => "obu",
 			_ => "h264",
 		};
 		let output = format!("{input}.{backend}-{extension}-{label}.{extension}");

@@ -22,6 +22,8 @@
 # WebTransport. The bun polyfill has no raw-QUIC mode. A client that does not
 # belong is left out of the results, not recorded as a skip.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CLIENTS="$SMOKE_DIR/clients"
@@ -267,7 +269,7 @@ libmoq_fetch() {
         *) LIBMOQ_OS_LIBS="-lpthread -ldl -lm -lstdc++" ;;
     esac
     release=$("$SMOKE_DIR/release.sh" libmoq-v) || return 1
-    tag=$(jq -er '.tag_name' <<<"$release") || return 1
+    tag=$(jq --binary -er '.tag_name' <<<"$release") || return 1
     ver=${tag#libmoq-v}
     url="https://github.com/moq-dev/moq/releases/download/$tag/moq-$ver-$target.tar.gz"
     echo "libmoq $tag ($target)"
@@ -299,7 +301,7 @@ kotlin_resolve() {
     local release released tag props tagged artifact version metadata
     local wrappers=() versions=()
     release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
-    released=$(jq -er '.tag_name' <<<"$release") || return 1
+    released=$(jq --binary -er '.tag_name' <<<"$release") || return 1
     released=${released#moq-ffi-v}
     metadata=$(maven_metadata moq-ffi) || return 1
     if ! grep -qF "<version>$released</version>" <<<"$metadata"; then
@@ -400,9 +402,9 @@ c_build_cmake() {
     rm -rf "$builddir"
     cmake -S "$CLIENTS/c" -B "$builddir" -DCMAKE_PREFIX_PATH="$LIBMOQ_ROOT" \
         -DCMAKE_BUILD_TYPE=Release >/dev/null || {
-        echo "cmake configure failed" >&2
-        return 1
-    }
+            echo "cmake configure failed" >&2
+            return 1
+        }
     cmake --build "$builddir" >/dev/null || {
         echo "cmake build failed" >&2
         return 1
@@ -465,19 +467,19 @@ gst_prepare() {
     esac
     release="$TMP/moq-gst-release.json"
     "$SMOKE_DIR/release.sh" moq-gst-v >"$release" || return 1
-    tag=$(jq -er '.tag_name' "$release") || return 1
+    tag=$(jq --binary -er '.tag_name' "$release") || return 1
     # Release asset names are part of the release metadata, not a derivation of
     # the crate version. In particular, 0.3.7 added the tag's `v` to the archive
     # and extracted-directory name. Select the platform asset that was actually
     # published so future naming changes fail as a missing asset, not a guessed URL.
-    asset_name=$(jq -r --arg suffix "-$target.tar.gz" \
+    asset_name=$(jq --binary -r --arg suffix "-$target.tar.gz" \
         '.assets[].name |
         select(startswith("moq-gst-") and endswith($suffix))' "$release" | head -1)
     [[ -n "$asset_name" ]] || {
         echo "no moq-gst asset for $target in release $tag" >&2
         return 1
     }
-    url=$(jq -r --arg name "$asset_name" \
+    url=$(jq --binary -r --arg name "$asset_name" \
         '.assets[] |
         select(.name == $name) | .browser_download_url' "$release" | head -1)
     [[ -n "$url" ]] || {

@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
-import { createMockTransportPair, frameText, manual } from "../mock.ts";
+import { createMockTransportPair, frameText } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -15,6 +15,8 @@ import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { ALPN, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const VERSION = Version.DRAFT_18;
 const ALIAS = 9n;
@@ -144,9 +146,7 @@ test("a group read across PUBLISH_DONE is delivered whole", async () => {
 });
 
 test("a Stream Count of 0 is a hint, so a late stream within the grace is still delivered", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const { subscriber, reader, done } = await subscribed();
 	await done(TRACK_ENDED, 0n);
 

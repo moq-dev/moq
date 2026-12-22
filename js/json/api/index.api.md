@@ -31,13 +31,19 @@ export namespace Snapshot {
 			priority?: number;
 			track: Pick<Track.Consumer, "subscribe">;
 		};
+		export type Delay = {
+			max: Duration;
+			min: Duration;
+		};
 	}
 	export class Consumer<T> {
 		constructor(config: Snapshot.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<T>>;
 		close(): void;
+		info(): Promise<Track.Info | undefined>;
 		latest(): Promise<Timed<T> | undefined>;
 		next(): Promise<Timed<T> | undefined>;
+		setDelay(delay: Snapshot.Consumer.Delay): void;
 	}
 	export class Decoder<T> {
 		constructor(config?: Pick<Snapshot.Config<T>, "schema">);

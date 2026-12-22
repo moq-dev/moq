@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
 use moq_tokio::connection::Monitor;
@@ -34,30 +36,33 @@ const DRAIN: Duration = Duration::from_secs(5);
 
 /// Which way the reported media crosses the connection, which picks its rate estimate.
 #[derive(Clone, Copy)]
-enum Direction {
+enum Direction<'a> {
 	/// The connection publishing the media.
 	Send,
-	Receive,
+	/// The receive estimate held only while the report has a reader.
+	Receive(Option<&'a moq_net::bandwidth::Consumer>),
 }
 
 /// The connection's transport measurements now, or none without a dialed connection or while
 /// it reconnects. A publisher also reports the bytes sent, which its readers need to
 /// grade the counters; a viewer's grade never reads its own uplink, and a reconnect would reset it
 /// for nothing.
-fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats::Transport {
+fn transport(connection: Option<&Monitor>, direction: Direction<'_>) -> hang::stats::Transport {
 	let mut transport = hang::stats::Transport::default();
 	if let Some(stats) = connection.and_then(Monitor::stats) {
 		let rate = match direction {
 			Direction::Send => stats.estimated_send_rate,
-			// A receive estimate costs PROBE traffic, which an export does not request just to report.
-			Direction::Receive => None,
+			// A receive estimate costs PROBE traffic, so callers only provide it for solicited echo.
+			Direction::Receive(receive) => receive.and_then(moq_net::bandwidth::Consumer::peek),
 		};
 		transport.rtt = stats.rtt;
 		transport.rate = rate.map(moq_net::bandwidth::Rate::as_bps);
-		transport.lost_bytes = stats.bytes_lost;
-		transport.lost_packets = stats.packets_lost;
 		// The session is driven on this runtime's clock, which stamped the sample.
 		transport.age = Some(kio::clock::Instant::now().saturating_duration_since(stats.at));
+		// Preserve diagnostic counters in both directions. The publisher's
+		// echo policy ignores loss on the viewer's feedback uplink.
+		transport.lost_bytes = stats.bytes_lost;
+		transport.lost_packets = stats.packets_lost;
 		if matches!(direction, Direction::Send) {
 			transport.sent_bytes = stats.bytes_sent;
 		}
@@ -163,6 +168,21 @@ pub struct EchoTarget {
 	pub name: EchoName,
 	/// The connection whose transport the feedback reports, when one was dialed.
 	pub connection: Option<Monitor>,
+	/// The session's grant once it settles, which warns of feedback it leaves out.
+	pub grant: Option<Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>>>,
+	/// A passive handle used to acquire a receive estimate while the feedback track is wanted.
+	pub recv_bandwidth: Option<moq_net::bandwidth::Weak>,
+}
+
+/// The [`EchoTarget::grant`] of a dialed `connection` presenting `tokens`.
+pub(crate) fn echo_grant(
+	connection: &moq_tokio::Connecting,
+	tokens: &[moq_net::auth::Token],
+) -> Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>> {
+	crate::settled_grant(connection.clone(), tokens.to_vec())
+		.map(Arc::new)
+		.boxed()
+		.shared()
 }
 
 /// The feedback broadcast in force: where it is published and its snapshot tracks.
@@ -171,6 +191,9 @@ struct Feedback {
 	// Held for the route: dropping it retracts the announcement.
 	_broadcast: moq_net::origin::Route,
 	tracks: Writer<hang::echo::Snapshot<ts::stats::Report>>,
+	// Held while the feedback track is wanted, keeping receive PROBE sampling alive between writes.
+	receive: Option<moq_net::bandwidth::Consumer>,
+	demand: moq_net::track::Demand,
 }
 
 /// An export's solicited feedback: once its catalog carries an `echo` section, a
@@ -184,6 +207,8 @@ pub struct Echo {
 	format: CatalogFormat,
 	sections: Sections,
 	feedback: Option<Feedback>,
+	/// The session's grant, once it has settled.
+	grant: Option<Arc<moq_net::auth::Watch>>,
 	/// When the export started, which each snapshot's uptime counts from.
 	started: kio::clock::Instant,
 }
@@ -197,6 +222,7 @@ impl Echo {
 			format,
 			sections: Sections::default(),
 			feedback: None,
+			grant: None,
 			started: kio::clock::now(),
 		}
 	}
@@ -204,6 +230,23 @@ impl Echo {
 	/// Where the export sets its MPEG-TS sections.
 	pub fn sections(&self) -> Sections {
 		self.sections.clone()
+	}
+
+	async fn demand_changed(&mut self) -> anyhow::Result<()> {
+		if let Some(feedback) = &mut self.feedback {
+			let wanted = feedback.demand.wanted_changed().await?;
+			feedback.receive = if wanted {
+				self.target
+					.recv_bandwidth
+					.as_ref()
+					.map(moq_net::bandwidth::Weak::consume)
+			} else {
+				None
+			};
+		} else {
+			std::future::pending::<()>().await;
+		}
+		Ok(())
 	}
 
 	/// Follow the catalog's `echo` section and write a snapshot every interval, for as long as the
@@ -217,8 +260,20 @@ impl Echo {
 			}
 		};
 		let mut interval = kio::clock::interval(INTERVAL);
+		let mut settling = self.target.grant.clone();
 		loop {
 			tokio::select! {
+				grant = settled(&mut settling) => {
+					self.grant = Some(grant);
+					self.warn_uncovered();
+				},
+				change = self.demand_changed() => match change {
+					Ok(()) => {},
+					Err(err) => {
+						tracing::debug!(%err, "feedback demand ended");
+						self.retire();
+					}
+				},
 				update = next(&mut catalog) => match update {
 					Ok(Some(update)) => self.reconcile(update.echo.as_ref()),
 					// The export still writes what it has read once the catalog ends, so the
@@ -259,9 +314,20 @@ impl Echo {
 			Ok(feedback) => {
 				tracing::info!(path = %path.as_str(), "publishing feedback");
 				self.feedback = Some(feedback);
+				self.warn_uncovered();
 				self.write();
 			}
 			Err(err) => tracing::warn!(%err, path = %path.as_str(), "failed to publish feedback"),
+		}
+	}
+
+	/// Warn if the settled grant leaves out the feedback in force.
+	fn warn_uncovered(&self) {
+		if let Some(feedback) = &self.feedback
+			&& let Some(grant) = self.grant.as_ref().and_then(|grant| grant.peek())
+			&& !grant.publish.matches(feedback.path.as_str())
+		{
+			tracing::warn!(broadcast = %feedback.path, "optional viewer feedback is outside our publish grant");
 		}
 	}
 
@@ -276,7 +342,9 @@ impl Echo {
 		Ok(Feedback {
 			path: path.clone(),
 			_broadcast: broadcast,
+			demand: tracks.demand().context("feedback track closed")?,
 			tracks,
+			receive: None,
 		})
 	}
 
@@ -284,8 +352,14 @@ impl Echo {
 		let Some(feedback) = &mut self.feedback else {
 			return;
 		};
+		if !feedback.demand.wanted() {
+			return;
+		}
 		let mut snapshot = hang::echo::Snapshot::default();
-		snapshot.transport = transport(self.target.connection.as_ref(), Direction::Receive);
+		snapshot.transport = transport(
+			self.target.connection.as_ref(),
+			Direction::Receive(feedback.receive.as_ref()),
+		);
 		snapshot.transport.uptime = Some(self.started.elapsed());
 		snapshot.renditions = self.source.stats();
 		snapshot.ext = self.sections.get();
@@ -312,6 +386,16 @@ impl Drop for Echo {
 	}
 }
 
+/// The grant once it settles, then never again.
+async fn settled<F: Future + Unpin>(settling: &mut Option<F>) -> F::Output {
+	let Some(future) = settling else {
+		return std::future::pending().await;
+	};
+	let grant = future.await;
+	*settling = None;
+	grant
+}
+
 /// The next catalog update, or never once there is no catalog to read.
 async fn next<S: Stream>(catalog: &mut Option<S>) -> moq_mux::Result<Option<moq_mux::catalog::hang::Catalog<S::Ext>>> {
 	match catalog {
@@ -335,26 +419,6 @@ async fn snapshot(
 		Some(track) => Ok(track.latest().await?.map(|timed| timed.value)),
 		None => std::future::pending().await,
 	}
-}
-
-/// Print the evidence before returning a failed check to the shell.
-pub async fn preflight(
-	origin: moq_net::origin::Consumer,
-	path: String,
-	config: moq_mux::preflight::Config,
-	stop: CancellationToken,
-) -> anyhow::Result<()> {
-	let report = tokio::select! {
-		() = stop.cancelled() => return Ok(()),
-		report = config.discover(origin, moq_net::Path::new(&path)?) => report,
-	};
-	let mut stdout = tokio::io::stdout();
-	let mut line = serde_json::to_vec(&report)?;
-	line.push(b'\n');
-	stdout.write_all(&line).await?;
-	stdout.flush().await?;
-	anyhow::ensure!(report.failures.is_empty(), "media preflight failed");
-	Ok(())
 }
 
 /// `export report`: write the broadcast's media reports to stdout as JSON lines, following the

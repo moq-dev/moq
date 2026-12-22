@@ -112,6 +112,7 @@ impl<K: Copy, D> Queue<K, D> {
 	fn head_datagram(&self) -> (&D, usize, u64) {
 		match self.items.last_key_value() {
 			Some((&(_, _, recency), Item::Datagram(datagram, frame))) => (datagram, *frame, recency),
+			#[expect(clippy::panic, reason = "pop reported a datagram at the head of this queue")]
 			_ => panic!("no datagram heads the queue"),
 		}
 	}

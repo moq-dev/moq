@@ -1,5 +1,5 @@
-import { describe, expect, mock, spyOn, test } from "bun:test";
-import { Duration, Instant, now } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -7,17 +7,25 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
-import { Estimator, Order } from "../order.ts";
 import type { AudioFrame, Format } from "./capture.ts";
 import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
+import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
-/** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
+/** Set the test's Manual clock to `ms`, moved forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
-	const clock = new Manual();
-	const installed = clock.install();
 	const set = (to: number) => clock.jump(Duration.millis(to).sub(clock.now().since(Instant.ZERO)));
 	set(ms);
-	return { set, close: () => installed.close(), [Symbol.dispose]: () => installed.close() };
+	return { set, close: () => {}, [Symbol.dispose]: () => {} };
 }
 
 // Bun does not load Vite's worklet URL imports from the public audio entrypoint.
@@ -172,8 +180,8 @@ class FakeAudioEncoder {
 	encode(data: AudioData): void {
 		const duration = Math.round((data.numberOfFrames / data.sampleRate) * 1_000_000);
 		this.#base ??= data.timestamp;
-		const input = (data as unknown as FakeAudioData).data;
-		for (let i = 0; i < data.numberOfFrames; i++) this.#pcm.push(input?.[i] ?? 0);
+		const input = samplesOf(data);
+		for (let i = 0; i < data.numberOfFrames; i++) this.#pcm.push(input[i] ?? 0);
 		const samples = Float32Array.from(this.#pcm.splice(0, data.numberOfFrames));
 		this.#held.push({ timestamp: this.#base + this.#encoded, duration, samples });
 		this.#encoded += duration;
@@ -183,14 +191,7 @@ class FakeAudioEncoder {
 	}
 
 	#emit({ timestamp, duration, samples }: { timestamp: number; duration: number; samples: Float32Array }): void {
-		const chunk = {
-			type: "key",
-			timestamp,
-			duration,
-			byteLength: 1,
-			samples,
-			copyTo: (dest: Uint8Array) => dest.set([1]),
-		};
+		const chunk = new FakeEncodedAudioChunk({ timestamp, duration, samples });
 		const config = this.#config;
 		const description = config && FakeAudioEncoder.description?.(config);
 		const metadata =
@@ -204,7 +205,7 @@ class FakeAudioEncoder {
 						},
 					}
 				: undefined;
-		this.#output(chunk as unknown as EncodedAudioChunk, metadata);
+		this.#output(chunk, metadata);
 	}
 
 	async flush(): Promise<void> {
@@ -234,28 +235,6 @@ class FakeAudioEncoder {
 	}
 }
 
-class FakeAudioData {
-	readonly timestamp: number;
-	readonly numberOfFrames: number;
-	readonly sampleRate: number;
-	// Planar samples, first channel first.
-	readonly data: Float32Array | undefined;
-
-	constructor(init: AudioDataInit) {
-		// WebIDL's `long long` conversion truncates a fractional timestamp.
-		this.timestamp = Math.trunc(init.timestamp);
-		this.numberOfFrames = init.numberOfFrames;
-		this.sampleRate = init.sampleRate;
-		this.data = init.data instanceof Float32Array ? init.data : undefined;
-	}
-
-	copyTo(dest: Float32Array): void {
-		dest.set(this.data?.subarray(0, this.numberOfFrames) ?? new Float32Array(this.numberOfFrames));
-	}
-
-	close(): void {}
-}
-
 // Plays back the samples FakeAudioEncoder carries, priming included, trimming nothing.
 class FakeAudioDecoder {
 	state: CodecState = "unconfigured";
@@ -272,7 +251,7 @@ class FakeAudioDecoder {
 	}
 
 	decode(chunk: EncodedAudioChunk): void {
-		const samples = (chunk as unknown as { samples: Float32Array }).samples;
+		const samples = samplesOf(chunk);
 		const data = new FakeAudioData({
 			format: "f32-planar",
 			sampleRate: this.#rate,
@@ -281,7 +260,7 @@ class FakeAudioDecoder {
 			timestamp: chunk.timestamp,
 			data: Float32Array.from(samples),
 		});
-		this.#output(data as unknown as AudioData);
+		this.#output(data);
 	}
 
 	async flush(): Promise<void> {}
@@ -428,9 +407,7 @@ for (const codec of ["opus", "aac"] as const) {
 					late = broadcast.out.active.peek()?.track("audio").subscribe(within(1000));
 					await settle();
 				}
-				const emitted = encode.mock.calls.map(
-					([chunk]) => (chunk as unknown as { samples: Float32Array }).samples[0],
-				);
+				const emitted = encode.mock.calls.map(([chunk]) => samplesOf(chunk)[0]);
 				expect(emitted).toEqual(mode === "overflow" ? [3, 4] : [1, 2, 3, 4]);
 			} finally {
 				probe.resolve();
@@ -444,7 +421,7 @@ for (const codec of ["opus", "aac"] as const) {
 }
 
 for (const onDemand of ["off", "retain"] as const) {
-	test(`switching rate retains every quantum during the probe and finishes the outgoing track (${onDemand})`, async () => {
+	test(`switching rate retains every quantum and encodes the outgoing track until its subscriber leaves (${onDemand})`, async () => {
 		using _webcodecs = installFakeWebCodecs();
 		using _clock = manualAt(0);
 		const feed = new Feed();
@@ -489,30 +466,50 @@ for (const onDemand of ["off", "retain"] as const) {
 			probe.resolve();
 			await replacement;
 			await settle();
-			// The outgoing codec flushed its two held chunks. The new codec has
-			// accepted its backlog but hasn't delivered a packet yet.
-			expect(encode).toHaveBeenCalledTimes(8);
+			// The new codec has accepted its backlog but hasn't delivered a packet yet.
+			expect(encode).toHaveBeenCalledTimes(6);
 			expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(48_000));
 			FakeAudioEncoder.LAG = 0;
 			await feed.push({ timestamp: Duration.millis(170), channels: [new Float32Array(240).fill(5)] });
 			await feed.drain();
 			await settle();
 			expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(24_000));
-			expect(original.state).toBe("closed");
-			// Existing demand primes the new name before anybody can subscribe to it.
-			expect(encode).toHaveBeenCalledTimes(17);
+			// Existing demand primes the new name before anybody can subscribe to it, and nobody has yet,
+			// so the outgoing track keeps going.
+			const outgoing = encode.mock.contexts[0];
+			const written = (old: boolean) =>
+				encode.mock.calls
+					.filter((_, i) => (encode.mock.contexts[i] === outgoing) === old)
+					.map(([, timestamp]) => Math.round(timestamp.asMillis()));
+			const timeline = [0, 20, 40, 60, 80, 100, 120, 140, 160];
+			expect(written(false)).toEqual(timeline);
+			expect(original.state).toBe("configured");
+			const later = (index: number) =>
+				feed.push({ timestamp: Duration.millis(180 + 20 * index), channels: [new Float32Array(480).fill(6)] });
+			for (let i = 0; i < 3; i++) await later(i);
+			await feed.drain();
+			// The resampler's lookahead holds the newest frame back.
+			expect(written(true)).toEqual([...timeline, 180, 200]);
+
 			subscriptions.push(net.track("audio/1").subscribe(within(1000)));
 			await settle();
-			expect(encode.mock.calls.slice(8).map(([, timestamp]) => timestamp.asMillis())).toEqual([
-				0, 20, 40, 60, 80, 100, 120, 140, 160,
-			]);
-			const samples = (index: number) =>
-				(encode.mock.calls[index][0] as unknown as { samples: Float32Array }).samples;
-			expect(samples(13)[120]).toBeCloseTo(1);
-			expect(samples(13)[240]).toBe(2);
-			expect(samples(14)[240]).toBe(3);
-			expect(samples(15)[240]).toBe(4);
-			expect(encode.mock.contexts[0]).not.toBe(encode.mock.contexts[8]);
+			expect(written(false)).toEqual([...timeline, 180, 200, 220]);
+			const renewed = encode.mock.calls.filter((_, i) => encode.mock.contexts[i] !== outgoing);
+			const samples = (index: number) => samplesOf(renewed[index][0]);
+			expect(samples(5)[120]).toBeCloseTo(1);
+			expect(samples(5)[240]).toBe(2);
+			expect(samples(6)[240]).toBe(3);
+			expect(samples(7)[240]).toBe(4);
+
+			// Its last subscriber moved on.
+			expect(first.closed.peek()).toBeUndefined();
+			first.close();
+			await settle();
+			expect(original.state).toBe("closed");
+			await later(3);
+			await feed.drain();
+			expect(written(true)).toEqual([...timeline, 180, 200]);
+			expect(written(false).at(-1)).toBe(240);
 		} finally {
 			probe.resolve();
 			encode.mockRestore();
@@ -522,6 +519,130 @@ for (const onDemand of ["off", "retain"] as const) {
 		}
 	});
 }
+
+// Drives a channel-count switch, which keeps the outgoing codec running beside the replacement.
+async function switching(codec: "opus" | "aac" = "opus") {
+	const feed = new Feed();
+	const capture = fakeCapture(feed);
+	const name = new Signal(Moq.Path.from("switch.hang"));
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name,
+		onDemand: "retain",
+	});
+	const ready = configured();
+	const encoder = new Encoder("audio", { broadcast, config: { codec }, capture: capture as never });
+	await ready;
+	const net = broadcast.out.active.peek();
+	if (!net) throw new Error("no publication");
+	const listener = net.track("audio").subscribe(within(1000));
+	await settle();
+	// One codec frame per push.
+	const samples = codec === "aac" ? 1024 : 960;
+	let pushed = 0;
+	const push = async (count: number) => {
+		const channels = capture.out.format.peek().channelCount;
+		for (let i = 0; i < count; i++, pushed++) {
+			clock.jump(Duration.secs(samples / 48_000));
+			await feed.push({
+				timestamp: Duration.secs((pushed * samples) / 48_000),
+				channels: Array.from({ length: channels }, () => new Float32Array(samples).fill(pushed)),
+			});
+		}
+		await feed.drain();
+		await settle();
+	};
+	return {
+		capture,
+		encoder,
+		listener,
+		name,
+		push,
+		channels: (channelCount: number) => capture.out.format.set({ sampleRate: 48_000, channelCount }),
+		[Symbol.dispose]() {
+			listener.close();
+			encoder.close();
+			broadcast.close();
+		},
+	};
+}
+
+test("a subscriber that never follows a switch still reaches the outgoing track's end", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using env = await switching();
+	await env.push(5);
+	const original = FakeAudioEncoder.instances[0];
+	env.channels(2);
+	await env.push(3);
+	expect(env.encoder.out.catalog.peek()?.numberOfChannels).toBe(Catalog.u53(2));
+	expect(original.state).toBe("configured");
+
+	await clock.advance(Container.DELAY_MAX);
+	await settle();
+	expect(original.state).toBe("closed");
+	expect(await env.listener.finished()).toBeDefined();
+	expect(env.encoder.out.error.peek()).toBeUndefined();
+});
+
+test("replacing the broadcast mid-switch ends the outgoing track", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using env = await switching();
+	await env.push(5);
+	const original = FakeAudioEncoder.instances[0];
+	// The replacement holds every packet, so the catalog never lists it.
+	FakeAudioEncoder.LAG = 100;
+	env.channels(2);
+	await env.push(2);
+	expect(original.state).toBe("configured");
+
+	env.name.set(Moq.Path.from("renamed.hang"));
+	await settle();
+	expect(original.state).toBe("closed");
+	await env.push(2);
+	expect(env.encoder.out.error.peek()).toBeUndefined();
+});
+
+test.each([
+	["opus", 20_000],
+	["aac", (1024 * 1_000_000) / 48_000],
+] as const)(
+	"switching back before the replacement is listed continues the outgoing track (%s)",
+	async (codec, frame) => {
+		using _webcodecs = installFakeWebCodecs();
+		using env = await switching(codec);
+		const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+		const mark = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
+		try {
+			// The fifth AAC frame starts a fraction past its rounded timestamp.
+			await env.push(4);
+			// The replacement holds every packet, so the catalog never lists it.
+			FakeAudioEncoder.LAG = 100;
+			env.channels(2);
+			await env.push(2);
+			expect(FakeAudioEncoder.instances).toHaveLength(2);
+			expect(env.encoder.out.catalog.peek()?.numberOfChannels).toBe(Catalog.u53(1));
+
+			FakeAudioEncoder.onConfigure = () => {
+				FakeAudioEncoder.onConfigure = undefined;
+				FakeAudioEncoder.LAG = 0;
+			};
+			env.channels(1);
+			await env.push(5);
+			expect(env.encoder.out.catalog.peek()?.track).toBeUndefined();
+			expect(env.encoder.out.catalog.peek()?.numberOfChannels).toBe(Catalog.u53(1));
+			expect(env.listener.closed.peek()).toBeUndefined();
+			expect(env.encoder.out.error.peek()).toBeUndefined();
+			// Each frame once, in order, with no break.
+			expect(encode.mock.calls.map(([, timestamp]) => timestamp.asMicros())).toEqual(
+				Array.from({ length: 11 }, (_, i) => Math.round(i * frame)),
+			);
+			expect(mark).not.toHaveBeenCalled();
+		} finally {
+			encode.mockRestore();
+			mark.mockRestore();
+		}
+	},
+);
 
 test("a voice switch advertises the replacement during gated silence before speech resumes", async () => {
 	using _webcodecs = installFakeWebCodecs();
@@ -578,7 +699,7 @@ test("a voice switch advertises the replacement during gated silence before spee
 
 // An Encoder wired to a fake capture feed, recording each written frame as [timestamp, payload bytes]
 // and how many frames each group carries.
-async function setup(order = new Order(), codec?: Codec, join?: Duration) {
+async function setup(codec?: Codec, join?: Duration) {
 	const configuring = configured();
 
 	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
@@ -626,7 +747,6 @@ async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			order,
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture: capture as never,
@@ -980,7 +1100,7 @@ test("a voice source sends nothing while its talker is silent", async () => {
 // it: the end is declared after that frame, not before it.
 test("a voice source declares its end after the last frame the hangover sends", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", frameDuration: Duration.millis(60) } as Codec);
+	using env = await setup({ mime: "opus", frameDuration: Duration.millis(60) } as Codec);
 	const { capture, feed, written } = env;
 
 	const configuring = configured();
@@ -1124,7 +1244,7 @@ test("a push completing several frames stays one stream", async () => {
 // start lands a microsecond off at the third frame and breaks continuous audio.
 test("AAC frames with fractional durations stay one stream", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const { feed, written } = env;
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 	try {
@@ -1143,7 +1263,7 @@ test("AAC frames with fractional durations stay one stream", async () => {
 // opens a fresh one.
 test("a join packs frames until the minimum and restarts after a break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), undefined, Duration.millis(100));
+	using env = await setup(undefined, Duration.millis(100));
 	const { enabled, feed, written, groups, appended } = env;
 
 	let index = 0;
@@ -1187,7 +1307,6 @@ test("default audio groups carry one hundred milliseconds", async () => {
 		[2.5, 1, 1],
 	] as const) {
 		using env = await setup(
-			new Order(),
 			{ mime: "opus", frameDuration: Duration.millis(frameMs) },
 			groupMs === undefined ? undefined : Duration.millis(groupMs),
 		);
@@ -1207,13 +1326,13 @@ test("default audio groups carry one hundred milliseconds", async () => {
 // later audio earlier. A plain-JS caller passing the old knob must not reach the encoder.
 test("never enables Opus DTX", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", usedtx: true } as Codec);
+	using env = await setup({ mime: "opus", usedtx: true } as Codec);
 	expect(env.config.opus?.usedtx).toBeUndefined();
 });
 
 test("publishes live language metadata without reconfiguring the encoder", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), "opus");
+	using env = await setup("opus");
 	const { encoder } = env;
 	const instances = FakeAudioEncoder.instances.length;
 	encoder.config.update((config) => ({ ...config, lang: "es-419" }));
@@ -1230,7 +1349,7 @@ test("publishes live language metadata without reconfiguring the encoder", async
 // The catalog bitrate is a maximum: lowering the knob retunes the encoder, raising it raises both.
 test("the catalog bitrate only rises", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	using env = await setup(new Order(), { mime: "opus", bitrate: 64_000 });
+	using env = await setup({ mime: "opus", bitrate: 64_000 });
 	const { encoder } = env;
 	expect(env.config.bitrate).toBe(64_000);
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(64_000);
@@ -1248,10 +1367,29 @@ test("the catalog bitrate only rises", async () => {
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(96_000);
 });
 
+test("a short encoder stall keeps every admitted Opus frame contiguous", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _clock = manualAt(0);
+	using env = await setup();
+	const codec = FakeAudioEncoder.instances[0];
+	FakeAudioEncoder.LAG = Infinity;
+	for (let i = 0; i < 12; i++) {
+		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
+	}
+	await env.feed.drain();
+
+	expect(codec.outstanding).toBe(12);
+	expect(env.written).toEqual([]);
+
+	await codec.flush();
+	expect(env.written.map(([timestamp]) => timestamp)).toEqual(Array.from({ length: 12 }, (_, i) => i * 20_000));
+});
+
 test("a stalled live encoder bounds outstanding work and resumes after one precise break", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using _clock = manualAt(0);
 	using env = await setup();
+	using warn = spyOn(console, "warn").mockImplementation(() => {});
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = Infinity;
 	for (let i = 0; i < 200; i++) {
@@ -1259,7 +1397,8 @@ test("a stalled live encoder bounds outstanding work and resumes after one preci
 	}
 	await env.feed.drain();
 	const held = codec.outstanding;
-	expect(held).toBeLessThanOrEqual(8);
+	expect(held).toBeLessThanOrEqual(32);
+	expect(warn).toHaveBeenCalledWith("moq-publish: audio encoder overloaded, dropping captured frames", { limit: 32 });
 	expect(env.written).toEqual([]);
 
 	await codec.flush();
@@ -1277,7 +1416,7 @@ test("a stalled live encoder bounds outstanding work and resumes after one preci
 test("live audio waiting for an AAC drain shares the outstanding input limit", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using _clock = manualAt(0);
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = 4;
 	const flush = codec.flush.bind(codec);
@@ -1298,71 +1437,30 @@ test("live audio waiting for an AAC drain shares the outstanding input limit", a
 	expect(env.encoder.out.error.peek()).toBeUndefined();
 });
 
-test("live callbacks released in late batches do not become permanent catalog delay", async () => {
+// The catalog is static: a rendition whose frames trail the clock, or arrive in late batches,
+// never republishes it with a measured `delay`.
+test("late batches leave the catalog as declared", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using clock = manualAt(0);
-	const order = new Order();
-	const sibling = new Estimator();
-	using env = await setup(order);
+	using env = await setup();
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = Infinity;
-	// Video continues at capture time. Hold audio for four seconds, then deliver half-second batches.
+	let declared: Catalog.AudioConfig | undefined;
 	for (let i = 0; i < 470; i++) {
 		if (i === 400) {
 			await codec.flush();
-			expect(env.encoder.out.catalog.peek()?.delay).toBeUndefined();
 			FakeAudioEncoder.LAG = 0;
 		}
 		clock.set(i * 20);
-		// A real offset after recovery must still be measured.
-		sibling.write(i * 20_000 + (i >= 400 ? 100_000 : 0), order, true);
 		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
 		await env.feed.drain();
-		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(25);
+		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(codec.outstanding);
+		declared ??= env.encoder.out.catalog.peek();
 	}
 	expect(env.written.at(-1)).toEqual([9_380_000, 1]);
-	expect(env.encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
-});
-
-// Another rendition on the same broadcast that already wrote media ahead of this one's frames leaves
-// this one trailing it, which the catalog advertises as `delay` once a second of it has been measured.
-test("a rendition written behind another advertises delay", async () => {
-	using _webcodecs = installFakeWebCodecs();
-	// Each push writes the frame captured two before it, so the sibling stays ahead.
-	FakeAudioEncoder.LAG = 2;
-	const clock = manualAt(200);
-
-	try {
-		const order = new Order();
-		using env = await setup(order);
-		const { encoder, feed } = env;
-
-		expect(encoder.out.catalog.peek()?.delay).toBeUndefined();
-
-		// A sibling that stays 100ms ahead of the frames written, with a clock origin that keeps
-		// timestamps nonnegative.
-		const sibling = new Estimator();
-		const start = now().since(Instant.ZERO).asMicros() - 100_000;
-		const push = async (index: number) => {
-			sibling.write(start + 100_000 + (index - 2) * 20_000, order, true);
-			await feed.push({ timestamp: Duration.micros(start + index * 20_000), channels: [new Float32Array(960)] });
-		};
-		for (let index = 0; index < 4; index++) await push(index);
-		await feed.drain();
-
-		expect(env.written).toEqual([
-			[100_000, 1],
-			[120_000, 1],
-		]);
-		expect(encoder.out.catalog.peek()?.delay).toBeUndefined();
-
-		// The window closes at the first group to start a second in.
-		for (let index = 4; index < 70; index++) await push(index);
-		await feed.drain();
-		expect(encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
-	} finally {
-		clock.close();
-	}
+	expect(declared).toBeDefined();
+	expect(env.encoder.out.catalog.peek()).toEqual(declared);
+	expect(env.encoder.out.catalog.peek()?.delay).toBeUndefined();
 });
 
 // Regression: codec settings that can't resolve left the encoder unsettled, so `<moq-publish>` never
@@ -1502,7 +1600,7 @@ test("a failed audio encoder keeps its last catalog config disabled", async () =
 	const failure = new Error("audio encoder failed");
 	live.fail(failure);
 	for (let i = 0; i < 10; i++) await Promise.resolve();
-	expect(env.track.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+	expect(env.track.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 	expect(env.encoder.out.error.peek()).toBe(failure);
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ codec: "opus", enabled: false });
 	expect(env.encoder.out.active.peek()).toBe(false);
@@ -1565,7 +1663,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		const failure = new Error("audio codec failed");
 		live.fail(failure);
 		await settle();
-		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+		expect(subscriber.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect((await catalog.latest())?.value.audio?.renditions.audio?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
@@ -1833,7 +1931,7 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 		subscriber = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
 		expect(encoder.out.error.peek()).toBe(failure);
-		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
+		expect(subscriber.closed.peek()).toBeInstanceOf(Moq.Errors.Dropped);
 	} finally {
 		subscriber?.close();
 		encoder.close();
@@ -1845,8 +1943,6 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 // and forces the on-demand transition to replay history even before another live quantum arrives.
 test("default audio replays the last second after three seconds without a subscriber", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("raw.hang"),
@@ -1894,7 +1990,6 @@ test("default audio replays the last second after three seconds without a subscr
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -1912,8 +2007,6 @@ for (const [name, subscription] of [
 ] as [string, Moq.Track.Subscription][]) {
 	test(`demand replays only the retained audio ${name} still wants`, async () => {
 		using _webcodecs = installFakeWebCodecs();
-		const clock = new Manual();
-		const installed = clock.install();
 		const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("rejoin.hang") });
 		const feed = new Feed();
 		const configuring = configured();
@@ -1943,7 +2036,6 @@ for (const [name, subscription] of [
 			late?.close();
 			encoder.close();
 			broadcast.close();
-			installed.close();
 		}
 	});
 }
@@ -1959,8 +2051,6 @@ for (const [name, subscription] of [
 ] as [string, Moq.Track.Subscription][]) {
 	test(`${name} replays the whole retention`, async () => {
 		using _webcodecs = installFakeWebCodecs();
-		const clock = new Manual();
-		const installed = clock.install();
 		const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("history.hang") });
 		const feed = new Feed();
 		const configuring = configured();
@@ -1983,7 +2073,6 @@ for (const [name, subscription] of [
 			late?.close();
 			encoder.close();
 			broadcast.close();
-			installed.close();
 		}
 	});
 }
@@ -1993,8 +2082,6 @@ for (const [name, subscription] of [
 // it reaches, instead of the whole retention arriving as fresh groups ahead of the live edge.
 test("demand without a subscription keeps the retention for the subscription that follows", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("fetch.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2034,7 +2121,6 @@ test("demand without a subscription keeps the retention for the subscription tha
 		fetched?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2045,8 +2131,6 @@ test("demand without a subscription keeps the retention for the subscription tha
 test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (codec lag %p)", async (lag) => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = lag;
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("stop.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2100,7 +2184,6 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 		fetched?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2109,8 +2192,6 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 test("subscription churn with no new audio owes one group end", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = 1;
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("churn.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2158,7 +2239,6 @@ test("subscription churn with no new audio owes one group end", async () => {
 		viewer?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2166,8 +2246,6 @@ test("subscription churn with no new audio owes one group end", async () => {
 // `delay` would buffer playback by the retention for the rest of the broadcast.
 test("replayed raw audio raises no catalog delay", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("history.hang"),
@@ -2185,8 +2263,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 			await feed.drain();
 			await clock.advance(Duration.millis(20));
 		}
-		// Video already wrote up to the live edge.
-		new Estimator().write(150 * 20_000, broadcast.order, true);
 		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
@@ -2202,7 +2278,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2210,8 +2285,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 // before it must not read as lasting until the replay resumes.
 test("expired raw audio ends the epoch before the replay resumes", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("evicted.hang"),
@@ -2255,7 +2328,6 @@ test("expired raw audio ends the epoch before the replay resumes", async () => {
 		subscriber?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2278,7 +2350,7 @@ const headOf = (config: AudioEncoderConfig) =>
 test("Opus description is probed with the exact live config before advertising", async () => {
 	using _codecs = installFakeWebCodecs();
 	FakeAudioEncoder.description = (config) => opusHead(0, new TextEncoder().encode(JSON.stringify(config)));
-	using env = await setup(new Order(), {
+	using env = await setup({
 		mime: "opus",
 		frameDuration: Duration.millis(2.5),
 		complexity: 3,
@@ -2303,7 +2375,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 		using _webcodecs = installFakeWebCodecs();
 		FakeAudioEncoder.DELAY = 2112;
 		FakeAudioEncoder.LAG = 2;
-		using env = await setup(new Order(), "aac");
+		using env = await setup("aac");
 		const { encoder, enabled, feed, written } = env;
 		const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
 		try {
@@ -2330,9 +2402,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 				[1_083_999, 0],
 				[1_956_000, 1],
 			]);
-			const pcm = encode.mock.calls
-				.slice(6)
-				.flatMap(([frame]) => [...(frame as unknown as { samples: Float32Array }).samples]);
+			const pcm = encode.mock.calls.slice(6).flatMap(([frame]) => [...samplesOf(frame)]);
 			expect(pcm).toHaveLength(4096);
 			expect(pcm.findIndex((sample) => sample !== 0)).toBe(2112);
 			expect(pcm[2112]).toBe(0.5);
@@ -2349,7 +2419,7 @@ for (const boundary of ["mute", "disable", "capture gap"] as const) {
 test("AAC chunks are stamped earlier by the measured priming", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.DELAY = 2112;
-	using env = await setup(new Order(), "aac");
+	using env = await setup("aac");
 	const { feed, written, encoder } = env;
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 	try {
@@ -2451,8 +2521,6 @@ test.each(
 // arriving while disabled still gets it encoded, and otherwise it expires on its own.
 test.each([false, true])("audio retained before a disable is encoded on demand (expired: %p)", async (expire) => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2502,7 +2570,69 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
+	}
+});
+
+// Audio captured for one audience must never reach another, such as after a page swaps the
+// connection an element borrows, which discards it. A new origin alone keeps it: a pooled connection
+// re-enabled after its linger hands out a fresh origin for the same audience.
+test.each([false, true])("audio retained across an origin switch (discard: %p)", async (discard) => {
+	using _webcodecs = installFakeWebCodecs();
+	const first = new Moq.Origin.Producer();
+	const second = new Moq.Origin.Producer();
+	const origin = new Signal<Moq.Origin.Producer | undefined>(first);
+	const broadcast = new Broadcast({
+		origin,
+		name: Moq.Path.from("swapped.hang"),
+		maxAge: Duration.millis(1000),
+	});
+	const feed = new Feed();
+	const configuring = configured();
+	const encoder = new Encoder("audio", { broadcast, enabled: true, capture: fakeCapture(feed) as never });
+	let late: Moq.Track.Subscriber | undefined;
+	try {
+		await configuring;
+		await settle();
+		const push = async (start: number, count: number) => {
+			for (let index = 0; index < count; index++) {
+				await feed.push({
+					timestamp: Duration.micros(start + index * 20_000),
+					channels: [new Float32Array(960)],
+				});
+				await feed.drain();
+				await clock.advance(Duration.millis(20));
+			}
+		};
+		await push(0, 4);
+		origin.set(undefined);
+		await settle();
+		origin.set(second);
+		if (discard) encoder.discard();
+		await settle();
+		await push(200_000, 3);
+		expect(encoder.out.stats.peek().frames).toBe(0);
+
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		late = net.track("audio").subscribe(within(1000));
+		await settle(20);
+		const reader = late.ordered();
+		const group = await reader.nextGroup();
+		if (!group) throw new Error("expected a group");
+		const timestamps: number[] = [];
+		for (;;) {
+			const frame = await Promise.race([group.readFrame(), settle().then(() => undefined)]);
+			if (!frame) break;
+			timestamps.push(Moq.Varint.decode(frame.payload)[0]);
+		}
+		group.close();
+		expect(timestamps).toEqual(discard ? [200_000, 220_000, 240_000] : [0, 20_000, 40_000, 60_000]);
+	} finally {
+		late?.close();
+		encoder.close();
+		broadcast.close();
+		first.close();
+		second.close();
 	}
 });
 
@@ -2510,8 +2640,6 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 // encoded before the marker, then the resumed audio starts a fresh epoch.
 test("audio retained across a disable and re-enable is served before the break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2587,7 +2715,6 @@ test("audio retained across a disable and re-enable is served before the break",
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2595,8 +2722,6 @@ test("audio retained across a disable and re-enable is served before the break",
 // dropping any frame of that drain still owed by the codec.
 test("a capture gap inside replayed audio keeps every frame on both sides of it", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("gap.hang"),
@@ -2667,7 +2792,6 @@ test("a capture gap inside replayed audio keeps every frame on both sides of it"
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2675,8 +2799,6 @@ test("a capture gap inside replayed audio keeps every frame on both sides of it"
 // frame after it would wait forever.
 test("a capture gap without retention resumes the audio after it", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("unretained.hang"),
@@ -2719,15 +2841,12 @@ test("a capture gap without retention resumes the audio after it", async () => {
 		subscriber?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
 // Two disables before anyone listens leave two breaks in the backlog: each follows the audio before it.
 test("every disable retained before demand gets its own break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2775,7 +2894,6 @@ test("every disable retained before demand gets its own break", async () => {
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2783,8 +2901,6 @@ test("every disable retained before demand gets its own break", async () => {
 // the audio resumed after it.
 test("a break after expired history keeps the resumed audio flowing", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2827,7 +2943,6 @@ test("a break after expired history keeps the resumed audio flowing", async () =
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2835,8 +2950,6 @@ test("a break after expired history keeps the resumed audio flowing", async () =
 // so the break follows it rather than cutting it off with the codec mid-flight.
 test("demand between a re-enable and the resumed audio still breaks after the retained audio", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2882,6 +2995,5 @@ test("demand between a re-enable and the resumed audio still breaks after the re
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });

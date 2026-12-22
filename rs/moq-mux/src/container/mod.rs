@@ -16,15 +16,20 @@ pub(crate) mod captions;
 mod consumer;
 mod declared;
 pub use declared::ReorderError;
-mod decode;
+pub(crate) mod decode;
+#[cfg(test)]
+mod end_test;
 mod group;
 mod input;
 mod join;
+mod lang;
 mod producer;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod text;
+#[cfg(test)]
+mod ticks_test;
 mod ttml;
 mod writer;
 
@@ -37,6 +42,7 @@ pub mod loc;
 pub mod mkv;
 pub mod mp4;
 pub mod raw;
+pub(crate) mod rotation;
 pub mod ts;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
@@ -200,6 +206,22 @@ impl Frame {
 /// time; where nothing can return the error, skipping one only has to never panic.
 pub(crate) fn time(timestamp: moq_net::Timestamp) -> Option<std::time::Duration> {
 	std::time::Duration::try_from(timestamp).ok()
+}
+
+/// The 90 kHz clock MPEG-TS stamps a PTS and DTS in, which the TS and Matroska exporters'
+/// decode clocks count in too.
+pub(crate) const NINETY_KHZ: moq_net::Timescale = match moq_net::Timescale::new(90_000) {
+	Ok(scale) => scale,
+	Err(_) => unreachable!(),
+};
+
+/// `timestamp` counted in `scale`'s ticks, rounded down: the clock an exporter's container
+/// stamps (90 kHz for MPEG-TS, milliseconds for FLV).
+///
+/// Refuses an [unscaled](moq_net::Timestamp::unscaled) timestamp and one whose ticks pass what a
+/// timestamp holds, rather than truncating a hostile publisher's time into another.
+pub(crate) fn ticks(timestamp: moq_net::Timestamp, scale: moq_net::Timescale) -> Result<u64, moq_net::TimeOverflow> {
+	Ok(timestamp.convert(scale)?.value())
 }
 
 /// `timestamp` in microseconds for a message, or its debug form when unscaled.

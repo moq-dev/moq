@@ -1,5 +1,5 @@
 //! Comfort noise for a silence the publisher declared, by the rule in
-//! `doc/concept/audio-jitter.md`, which `@moq/watch` follows too.
+//! `doc/concept/audio-jitter/SPEC.md`, which `@moq/watch` follows too.
 
 /// The loudest comfort noise, in RMS: -60 dBFS. Audio that never falls quiet,
 /// such as music, would otherwise fill a pause with noise as loud as itself.
@@ -69,6 +69,19 @@ impl Comfort {
 			self.sum = 0.0;
 			self.frames = 0;
 		}
+	}
+
+	/// Carry the measured level across a rate or layout change, not a partial block.
+	pub(crate) fn background(&self) -> f64 {
+		if self.quietest.is_finite() {
+			self.quietest.sqrt().min(MAX_LEVEL)
+		} else {
+			self.level
+		}
+	}
+
+	pub(crate) fn restore(&mut self, level: f64) {
+		self.level = level;
 	}
 
 	/// Frames [`fill`](Self::fill) has filled, ever.

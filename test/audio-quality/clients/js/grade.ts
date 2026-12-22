@@ -1,13 +1,13 @@
 /**
  * Grades a run's summaries against `budgets.json`, prints the table, and writes `grade.md`.
  *
- * Every budget value is a ceiling on one `<metric>_<aggregation>` key, except on a replay row, which
+ * Outside the report-only listening lane, every budget value is a ceiling on one `<metric>_<aggregation>` key, except on a replay row, which
  * is deterministic and so budgets exactly what it measures. Under `--enforce` a run fails on any of: a
  * value over its ceiling, a replay value that differs from its budget in either direction, a budgeted
  * value the run never measured, a void row, or a row with no budget at all. Each of those would
  * otherwise read as a pass while grading nothing.
  *
- *     bun grade.ts --run <run dir> --budgets <budgets.json> [--enforce]
+ *     bun grade.ts --run <run dir> --budgets <budgets.json> [--listen] [--enforce]
  *
  * @module
  */
@@ -15,21 +15,46 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { type Budgets, METRIC_KEYS, type Row, rowKey, type Summary } from "./src/schema.ts";
+import type { Perceptual } from "./src/visqol.ts";
 
 const { values } = parseArgs({
 	options: {
 		run: { type: "string" },
+		listen: { type: "boolean" },
 		budgets: { type: "string" },
 		enforce: { type: "boolean", default: false },
 	},
 });
 if (!values.run || !values.budgets) {
-	console.error("usage: grade.ts --run <run dir> --budgets <budgets.json> [--enforce]");
+	console.error("usage: grade.ts --run <run dir> --budgets <budgets.json> [--listen] [--enforce]");
 	process.exit(2);
 }
 const run = values.run;
 
 const budgets = JSON.parse(readFileSync(values.budgets, "utf8")) as Budgets;
+// Listening rows never feed natural pauses into the tone budgets or enforcement.
+if (values.listen) {
+	const rows = JSON.parse(readFileSync(join(run, "listen/visqol.json"), "utf8")) as Perceptual[];
+	const lines = [
+		"ViSQOL v3 (report only)",
+		"",
+		"| row | MOS-LQO | scored ms | coverage | trimmed ms | floor |",
+		"|---|---|---|---|---|---|",
+	];
+	for (const row of rows) {
+		const floor = budgets.mosFloors?.[row.tag];
+		const verdict = floor === undefined ? "-" : row.mos === null ? "unmeasured" : row.mos < floor ? "below" : "met";
+		const duration = row.windowMs + row.trimmedMs;
+		const coverage = duration > 0 ? row.scoredMs / duration : 0;
+		lines.push(
+			`| ${row.tag} | ${row.mos?.toFixed(3) ?? "n/a"} | ${Math.round(row.scoredMs)} | ${(100 * coverage).toFixed(1)}% | ${Math.round(row.trimmedMs)} | ${verdict} ${floor ?? ""} |`,
+		);
+	}
+	const report = lines.join("\n");
+	console.log(report);
+	await Bun.write(join(run, "grade.md"), `${report}\n`);
+	process.exit(0);
+}
 const summaries = readdirSync(run)
 	.filter((f) => f.endsWith(".summary.json"))
 	.sort()
@@ -76,6 +101,8 @@ const COLUMNS: [string, string][] = [
 	["gap ms/min", "underrun_ms_per_min"],
 	["trimmed ms/min", "trimmed_ms_per_min"],
 	["accelerated ms/min", "accelerated_ms_per_min"],
+	["clicks/min", "clicks_per_min"],
+	["buzz ms", "buzz_ms_total"],
 	["stalled", "stalled_share"],
 	["silence", "silence_share"],
 	["A/V lag p50", "av_lag_ms_p50"],
@@ -90,6 +117,11 @@ const VIDEO_COLUMNS: [string, string][] = [
 	["freezes/min", "video_freezes_per_min"],
 	["freeze ms", "video_freeze_ms_total"],
 	["longest freeze ms", "video_freeze_ms_max"],
+	["cadence p95", "video_cadence_ms_p95"],
+	["cadence max", "video_cadence_ms_max"],
+	["bursts/min", "video_bursts_per_min"],
+	["late/min", "video_late_per_min"],
+	["video skew p5", "video_skew_ms_p5"],
 	["video skew p50", "video_skew_ms_p50"],
 	["video skew p95", "video_skew_ms_p95"],
 	["video recover ms", "video_recover_ms_max"],

@@ -20,7 +20,7 @@ pub struct TestRelay {
 }
 
 /// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
-/// certificate, and public access to every path.
+/// certificate, public access to every path, and an unbounded cache.
 ///
 /// Adjust it, such as `stats.enabled = true`, then pass it to [`TestRelay::start`].
 pub fn test_config() -> Config {
@@ -30,6 +30,9 @@ pub fn test_config() -> Config {
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
+	// The default governor follows the host's free memory, so what a test's relay keeps would
+	// depend on what else the machine runs.
+	config.cache.headroom = Some("none".parse().expect("valid size"));
 	config
 }
 
@@ -102,7 +105,7 @@ mod tests {
 		assert!(!off.relay.stats().registry().is_enabled());
 
 		let mut config = test_config();
-		config.stats.enabled = true;
+		config.stats.mode = Some(crate::stats::Mode::Full);
 		let on = TestRelay::start(config).await.expect("load stats relay");
 		assert!(on.relay.stats().registry().is_enabled());
 	}

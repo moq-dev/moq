@@ -28,7 +28,7 @@ pub struct Consumer<E: CatalogExt = ()> {
 	inner: State<E>,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per catalog subscription, and the live variant is the working state; it is only large when a workspace build unifies extra features"
 )]
@@ -110,6 +110,7 @@ impl<E: CatalogExt> Subscribing<E> {
 				return Poll::Ready(Ok(Consumer { inner }));
 			}
 			Pending::Failed(err) => return Poll::Ready(Err(err.clone())),
+			#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 			Pending::Done => panic!("catalog subscription polled after it resolved"),
 		};
 		let Pending::Hang(consumer) = std::mem::replace(&mut self.pending, Pending::Done) else {

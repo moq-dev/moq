@@ -14,7 +14,10 @@ import { TimeoutError } from "./util/timeout.ts";
 declare const SESSION_CODE: unique symbol;
 
 /** A code from the session termination registry. */
-export type SessionCode = number & { readonly [SESSION_CODE]: true };
+export type SessionCode = number & {
+	/** Brands the number, so a plain integer is not accepted as a session code. */
+	readonly [SESSION_CODE]: true;
+};
 
 /**
  * Codes a peer sends when terminating the session, mirroring the Rust `Session`.
@@ -62,7 +65,10 @@ export const SessionCode = Object.freeze({
 declare const STREAM_CODE: unique symbol;
 
 /** A code from the stream reset registry. */
-export type StreamCode = number & { readonly [STREAM_CODE]: true };
+export type StreamCode = number & {
+	/** Brands the number, so a plain integer is not accepted as a stream code. */
+	readonly [STREAM_CODE]: true;
+};
 
 /**
  * Codes a peer sends when resetting a stream, mirroring the Rust `Stream`.
@@ -150,7 +156,15 @@ export class Session extends Error {
 	/** The session code the peer sent, verbatim. */
 	readonly code: SessionCode;
 
-	constructor(code: SessionCode, options?: { cause?: unknown; reason?: string }) {
+	constructor(
+		code: SessionCode,
+		options?: {
+			/** The local error that led to this one, if any. */
+			cause?: unknown;
+			/** The peer's reason phrase, appended to the message. */
+			reason?: string;
+		},
+	) {
 		super(options?.reason ? `remote error: ${code} (${options.reason})` : `remote error: ${code}`, options);
 		this.name = "Session";
 		this.code = code;
@@ -203,6 +217,14 @@ export class Stream extends Error {
 	}
 }
 
+/** A producer was dropped without finishing its track. @public */
+export class Dropped extends Error {
+	constructor(message = "producer dropped without finishing") {
+		super(message);
+		this.name = "Dropped";
+	}
+}
+
 /**
  * The reader asked for a frame the group never held, so the stream has a gap.
  *
@@ -212,7 +234,10 @@ export class Stream extends Error {
  * @public
  */
 export class TooFarBehind extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.TooFarBehind, {
 			...options,
 			message: "lagged: frames were evicted before being read",
@@ -230,7 +255,10 @@ export class TooFarBehind extends Stream {
  * @public
  */
 export class FrameTooLarge extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.FrameTooLarge, {
 			...options,
 			message: "frame too large: larger than a group can cache",
@@ -248,7 +276,10 @@ export class FrameTooLarge extends Stream {
  * @public
  */
 export class GroupTooLarge extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.GroupTooLarge, {
 			...options,
 			message: "group too large: exceeded the cache budget",
@@ -267,7 +298,10 @@ export class GroupTooLarge extends Stream {
  * @public
  */
 export class TimestampMismatch extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.TimestampMismatch, {
 			...options,
 			message: "frame timestamp doesn't fit its track",
@@ -282,7 +316,13 @@ export class TimestampMismatch extends Stream {
  * @public
  */
 export class NotFound extends Stream {
-	constructor(what: string, options?: { cause?: unknown }) {
+	constructor(
+		what: string,
+		options?: {
+			/** The error that led to this one, if any. */
+			cause?: unknown;
+		},
+	) {
 		super(StreamCode.NotFound, { ...options, message: `not found: ${what}` });
 		this.name = "NotFound";
 	}
@@ -348,7 +388,15 @@ export class ProtocolViolation extends Error {
 	/** The session code to close with: `ProtocolViolation` unless the draft names a more specific one. */
 	readonly code: SessionCode;
 
-	constructor(message: string, options?: { cause?: unknown; code?: SessionCode }) {
+	constructor(
+		message: string,
+		options?: {
+			/** The error that led to this one, if any. */
+			cause?: unknown;
+			/** The session code to close with, defaulting to `ProtocolViolation`. */
+			code?: SessionCode;
+		},
+	) {
 		super(message, options);
 		this.name = "ProtocolViolation";
 		this.code = options?.code ?? SessionCode.ProtocolViolation;
@@ -477,6 +525,7 @@ const DELIVERY_FAILURES: ReadonlySet<number> = new Set([
  * @public
  */
 export function retry(err: unknown): Retry {
+	if (err instanceof Dropped) return Retry.Same;
 	if (err instanceof Stream) {
 		if (err.code === StreamCode.Unroutable) return Retry.Reroute;
 		return DELIVERY_FAILURES.has(err.code) ? Retry.Same : Retry.Never;
@@ -591,10 +640,10 @@ const legacyWebTransportErrors = new WeakSet<object>();
  * @internal
  */
 export function toTransport(code: StreamCode, message: string): Error {
-	const Native = (globalThis as { WebTransportError?: typeof WebTransportError }).WebTransportError;
+	type Legacy = new (init: { message: string; streamErrorCode: number }) => Error;
+	const Native = globalThis.WebTransportError as (typeof WebTransportError & Legacy) | undefined;
 	if (Native) {
-		const Legacy = Native as unknown as new (init: { message: string; streamErrorCode: number }) => Error;
-		if (legacyWebTransportErrors.has(Native)) return new Legacy({ message, streamErrorCode: code });
+		if (legacyWebTransportErrors.has(Native)) return new Native({ message, streamErrorCode: code });
 
 		try {
 			return new Native(message, { source: "stream", streamErrorCode: code });
@@ -602,7 +651,7 @@ export function toTransport(code: StreamCode, message: string): Error {
 			// Chromium still implements the previous single-dictionary constructor.
 			if (!(err instanceof TypeError)) throw err;
 			legacyWebTransportErrors.add(Native);
-			return new Legacy({ message, streamErrorCode: code });
+			return new Native({ message, streamErrorCode: code });
 		}
 	}
 

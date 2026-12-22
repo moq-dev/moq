@@ -36,6 +36,7 @@ class FakeSession {
 			consume: () => new BroadcastProducer().consume(),
 			exclusive: false,
 			leave: () => {},
+			onPeerLeaving: () => () => {},
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {
@@ -43,7 +44,7 @@ class FakeSession {
 		});
 	}
 
-	routes(): Announce.Routes {
+	wireRoutes(): Announce.WireRoutes {
 		const stream = new Announce.Producer();
 		this.streams.push(stream);
 		// This peer has no initial routes; later announcements are live updates.

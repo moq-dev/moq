@@ -167,6 +167,7 @@ test("many small advances move wall time by their combined duration", () => {
 });
 
 test("installation restores nested and out-of-order scopes without reviving them", () => {
+	hostTime();
 	const outer = manual();
 	outer.jump(Duration.nanos(4));
 	const inner = manual();
@@ -321,6 +322,7 @@ test("an interval cancels pending ticks, refuses concurrent ticks and stays clos
 });
 
 test("the host clock counts from the performance time origin", () => {
+	hostTime(); // tests the host backend itself
 	// biome-ignore lint/style/noRestrictedGlobals: checks the host backend against the global it wraps.
 	const host = performance;
 	const before = host.now();

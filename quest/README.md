@@ -14,13 +14,16 @@ order, digits before letters), so finished version directories retire with
 - [0](/quest/0/README.md) (permanent first milestone, replacing `0-urgent` and
   retired `m0`): release blockers and urgent fixes that block every release
   (broken release checks, regressions and flakes found in release-check suites
-  by a release check or Nightly batch, [kuic landing-count](/quest/0.22.0/kuic-perf/landing.md)
-  regressions, and fixes that cannot wait for their milestone, breaking or not).
+  by a release check or Nightly batch, [kuic landing-count](/bench/README.md#kuic)
+  control regressions and failed counts, and fixes that cannot wait for their milestone, breaking or not).
   `quest land` currently files merge-queue `flaky/` disables into the first
   milestone in `comparePaths` order (`0`, via
   [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)); move
   non-release-blocking `flaky/` quests out of `0` per the flake rule below. Maintainers file red release-gating suite
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
+  `quest land` reads the kuic push head's `kuic-landing` artifact via
+  `[land.landing_checks.kuic]`. File unreported regressions or failed counts
+  manually during [rollout](/quest/0.22.0/landing-counts/landing.md).
   Before queueing any cut, backport, or `release-plz` patch into `release`,
   confirm that `main`'s `quest/0/` holds no quest (see
   [Releases](/RELEASE.md#releases)). Porting a fix onto `release` is release
@@ -39,19 +42,20 @@ order, digits before letters), so finished version directories retire with
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
   scale, telemetry, peripherals, and remaining hardening, parser fuzzing,
   secondary verification waves, video quality, agent guardrails, recurring
-  audits, and relay/transport performance with no public API break and no wire
-  change.
+  audits, relay/transport performance, and strictly additive opt-in
+  default-off unpublished `-wip` wire foundations (such as the Rust
+  `kixel-00-wip` MVP) with no public API break and no frozen wire change.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
-  catalog/container format breaks including `kixel-00-wip` and
-  `moq-lite-08-wip`), plus the recurring breaking-phase `audit-api.md` and
-  `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
+  catalog/container format breaks including `moq-lite-08-wip`, `kixel-00-wip`
+  default promotion + JS/datagram completion, and MoQ `LISTEN`/`PUBLISH`), plus
+  the recurring breaking-phase `audit-api.md` and `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
   under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
-  ports, the recurring on-demand `release/cut.md`, `audit-perf.md`,
-  `vendor-sync/`, and signal-only flakes until `0.23` publishes).
+  ports, the recurring on-demand `release/cut.md`, `0.22.x`'s recurring audits,
+  and signal-only flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut

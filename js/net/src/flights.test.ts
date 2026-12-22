@@ -3,8 +3,8 @@
 // `track::hand_over`, and `rs/moq-net/tests/integration/flights.rs`.
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -12,6 +12,8 @@ import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { type FillGroups, type InfoInit, type Requests, Producer as TrackProducer } from "./track.ts";
+
+const manual = useManualClock();
 
 const MIB = 1024 * 1024;
 // Past the 32 MiB live tail, so the cached copy sheds its first frames.
@@ -249,8 +251,7 @@ test("flights: a shed group with no handler is failed when handed out", async ()
 // A reader waiting on a flight is stalled like one waiting on frames, so its budget gives up on it
 // once the live edge moves past, as the Rust `poll_boarding` judges the wait.
 test("flights: a rider's budget gives up on a flight that never comes", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		clock.jump(Duration.millis(10_000));
 		const track = new TrackProducer("data", { timescale: Timescale.MILLI, maxAge: Duration.millis(5000) });
@@ -274,7 +275,6 @@ test("flights: a rider's budget gives up on a flight that never comes", async ()
 		requests.close();
 		track.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -321,8 +321,7 @@ test.each([
 // A finished group the cache reclaims while its reader still has frames to read is no clean end:
 // the reader reads the rest on a flight rather than seeing the group end short.
 test("flights: a finished group the cache reclaims mid-read reads its rest on a flight", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		const track = new TrackProducer("data", { maxAge: null });
 		const requests = track.requests();
@@ -352,7 +351,6 @@ test("flights: a finished group the cache reclaims mid-read reads its rest on a 
 		requests.close();
 		track.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -450,4 +448,54 @@ test.each([1, 2, 3, 4, 5, 6])("flights: every rider reads the whole group in ord
 	requests.close();
 	track.close();
 	await serving;
+});
+
+test.each([true, false])("flights: reclaim during an open frame (stream %p)", async (stream) => {
+	const clock = manual();
+	const { track, group } = live({}, 1);
+	const requests = track.requests();
+	const reader = history(track);
+	const held = defined(await reader.recvGroup());
+	expect(await readIndex(held)).toBe(0);
+	const timestamp = Timestamp.unscaled(0n);
+	const open = group.createFrame({ size: 4, timestamp });
+	open.write(new Uint8Array([1, 2]));
+	const frame = stream ? defined(await held.nextFrame()) : undefined;
+	if (frame) expect(await frame.readChunk()).toEqual(new Uint8Array([1, 2]));
+	const read = frame ? frame.readChunk() : held.readFrame().then((f) => f?.payload);
+	track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(1n) });
+	clock.jump(DEFAULT_EXPIRY.saturatingAdd(Duration.millis(200)));
+	track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(2n) });
+	const fill = await nextFill(requests);
+	expect(fill.frameStart(0n)).toBe(1);
+	const flight = defined(fill.accept(0n));
+	fill.close();
+	const payload = new Uint8Array([1, 2, 3, 4]);
+	flight.writeFrame({ payload, timestamp });
+	write(flight, 2);
+	flight.finish();
+	expect(await read).toEqual(stream ? payload.subarray(2) : payload);
+	expect(await readIndex(held)).toBe(2);
+	expect(await held.readFrame()).toBeUndefined();
+	reader.close();
+	requests.close();
+	track.close();
+});
+
+test("a reader without a fill handler loses only the frame it fell behind in", async () => {
+	const { track, group } = live({}, 1);
+	const sub = history(track);
+	const reader = defined(await sub.recvGroup());
+	await reader.readFrame();
+	const open = group.createFrame({ size: FRAMES * MIB, timestamp: Timestamp.unscaled(0n) });
+	const frame = defined(await reader.nextFrame());
+	for (let i = 0; i < FRAMES; i++) open.write(numbered(i));
+	await expect(frame.readChunk()).rejects.toMatchObject({ code: StreamCode.Evicted });
+	open.finish();
+	write(group, 2);
+	expect(number(defined(await reader.readFrame()).payload)).toBe(2);
+	group.finish();
+	reader.close();
+	sub.close();
+	track.close();
 });

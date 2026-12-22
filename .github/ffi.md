@@ -17,16 +17,14 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 - A target failure must not suppress a package that does not consume it. The
   build and binding matrices do not fail fast; packaging refuses missing
   artifacts.
-- Wrapper workflows (`release-go.yml`, `release-swift-lib.yml`) accept only the
-  trusted owner/push/tag inputs. Their preflight asks the
-  [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
-  whether the coordinator's own language publisher succeeded, so another
-  language's failure does not block them.
-- A publisher counts only if it ran in the triggering attempt. A partial rerun
-  copies earlier successes with their original start time, so rerunning one
-  language on an old tag cannot re-cut another's wrapper from old sources
-  ([#5573](https://github.com/moq-dev/moq/pull/5573)).
-- Missing publisher names or an API error fail loudly. No publication is polled.
+- Wrapper workflows (`release-go.yml`, `release-swift-lib.yml`) are called by
+  `release-shared-ffi.yml` only after their corresponding Go or Swift FFI
+  publisher succeeds on a `moq-ffi-v*` tag push (using an explicit `!cancelled()`
+  status check so an unrelated native target failure never skips them). Those
+  calls retain the `moq-ffi-v*` tag ref and pass `ffi-published`; Nightly skips
+  them inside `release-shared-ffi.yml` and calls `release-swift-lib.yml`
+  directly without `ffi-published` for its Swift wrapper dry-run. No
+  publication is polled.
 
 `sh/size/release.py` reads the shared staticlibs under the existing Go size
 history keys and excludes the Android/iOS ones already counted inside their
@@ -37,12 +35,19 @@ these rules with local fixtures.
 ## C and C++
 
 The C and C++ packages keep independent `c-v*` and `cpp-v*` tags. Both
-package scripts use `cpp/moq/FFI_VERSION` (currently `0.22.3`) and
+package scripts use `cpp/moq/FFI_VERSION` (currently `0.22.5`) and
 `cpp/moq/FFI_SHA256.json` to download and verify the target archive from
 the corresponding `moq-ffi-v*` release. A failed download or validation
 stops packaging. Direct CMake builds use source by default. An explicit
 `MOQ_FFI_DIR` (CMake) or `--ffi-dir DIR` (package scripts) selects an
 extracted native input and skips Cargo.
+
+Each package ships the `THIRD-PARTY-NOTICES` of the native input it links: the
+archive's own, staged beside the library by `rs/moq-ffi/build.sh`. An archive
+of a 0.22.0 to 0.22.5 release, from before it carried one, gets them regenerated
+from its `moq-ffi-v*` tag when that tag is the commit its `manifest.json` names as
+`source`. This needs `git` (to fetch the tag), `cargo`, and `cargo-about` beside
+the packager. Any other archive without them fails.
 
 The coordinator runs `just cpp check --ffi-dir DIR` and `just c check --ffi-dir DIR`
 on Linux x86, Linux ARM, macOS ARM and Windows MSVC. Once both suites pass on

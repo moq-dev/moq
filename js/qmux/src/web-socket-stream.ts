@@ -76,7 +76,9 @@ interface NativeWebSocketStreamOpenEvent {
 interface NativeWebSocketStreamLike {
 	readonly url: string;
 	readonly opened: Promise<NativeWebSocketStreamOpenEvent>;
-	readonly closed: Promise<WebSocketStreamCloseEvent>;
+	// Optional fields, as the spec's dictionary declares them. Deno's declarations name
+	// the code `code`, though its runtime reads and reports `closeCode`.
+	readonly closed: Promise<WebSocketStreamCloseInfo>;
 	close(closeInfo?: WebSocketStreamCloseInfo): void;
 }
 
@@ -85,8 +87,8 @@ type NativeWebSocketStreamConstructor = new (
 	options?: Pick<WebSocketStreamOptions, "protocols" | "signal">,
 ) => NativeWebSocketStreamLike;
 
-/** The slice of the `WebSocket` API this ponyfill relies on. Both the browser
- *  `WebSocket` and Node's `ws` satisfy it. */
+/** The slice of the `WebSocket` API this ponyfill relies on, satisfied by Node's `ws`.
+ *  The platform `WebSocket` (browser, Deno, Bun) is accepted as itself. */
 export interface WebSocketLike {
 	/** How binary messages arrive; set to `arraybuffer`. */
 	binaryType: string;
@@ -108,12 +110,28 @@ export interface WebSocketLike {
 	/** Called once the handshake completes. */
 	onopen: ((ev: unknown) => void) | null;
 	/** Called with each message received. */
-	onmessage: ((ev: { data: unknown }) => void) | null;
+	onmessage:
+		| ((ev: {
+				/** The message payload. */
+				data: unknown;
+		  }) => void)
+		| null;
 	/** Called when the connection fails. */
 	onerror: ((ev: unknown) => void) | null;
 	/** Called once the connection closes. */
-	onclose: ((ev: { code?: number; reason?: string }) => void) | null;
+	onclose:
+		| ((ev: {
+				/** The close code, if the peer sent one. */
+				code?: number;
+				/** The close reason, if the peer sent one. */
+				reason?: string;
+		  }) => void)
+		| null;
 }
+
+/** A socket the ponyfill can wrap. The platform `WebSocket` types its event handlers
+ *  too precisely to fit {@link WebSocketLike}, so it is named on its own. */
+export type Socket = WebSocketLike | WebSocket;
 
 /** Constructor for a {@link WebSocketLike} (e.g. the global `WebSocket` or `ws`). */
 export type WebSocketConstructor = new (url: string, protocols?: string | string[]) => WebSocketLike;
@@ -146,7 +164,7 @@ function validCloseCode(code: number | undefined): code is number {
  *  Returns `undefined` synchronously when there's already room - no microtask
  *  on the hot path. */
 function drain(
-	ws: WebSocketLike,
+	ws: Socket,
 	highWaterMark: () => number,
 	rejectAfterClose: () => Promise<never>,
 ): Promise<void> | undefined {
@@ -166,17 +184,24 @@ function byteLength(chunk: WebSocketStreamData): number {
 	return typeof chunk === "string" ? new TextEncoder().encode(chunk).byteLength : chunk.byteLength;
 }
 
+/** The platform `WebSocket.send` refuses a view over shared memory, so copy one out. */
+function sendable(chunk: WebSocketStreamData): string | Uint8Array<ArrayBuffer> {
+	if (typeof chunk === "string" || chunk.buffer instanceof ArrayBuffer)
+		return chunk as string | Uint8Array<ArrayBuffer>;
+	return new Uint8Array(chunk);
+}
+
 /** A `WebSocketStream` implemented over a plain `WebSocket`. */
 export class WebSocketStream implements WebSocketStreamLike {
 	readonly url: string;
 	readonly opened: Promise<WebSocketStreamOpenEvent>;
 	readonly closed: Promise<WebSocketStreamCloseEvent>;
-	#ws: WebSocketLike;
+	#ws: Socket;
 	#highWaterMark: number;
 
 	/** Dial `url`, or wrap a socket you already have (see {@link WebSocketStream.adopt}). */
-	constructor(source: string | WebSocketLike, options: WebSocketStreamOptions = {}) {
-		let ws: WebSocketLike;
+	constructor(source: string | Socket, options: WebSocketStreamOptions = {}) {
+		let ws: Socket;
 		if (typeof source === "string") {
 			const Ctor = options.webSocket ?? (globalThis as { WebSocket?: WebSocketConstructor }).WebSocket;
 			if (!Ctor) {
@@ -238,7 +263,7 @@ export class WebSocketStream implements WebSocketStreamLike {
 					if (state.kind === "closed") throw state.error;
 					// In CLOSING, send() silently drops data before onclose reports the peer's reason.
 					if (ws.readyState !== OPEN) return rejectAfterClose();
-					ws.send(chunk);
+					ws.send(sendable(chunk));
 					return drain(ws, () => this.#highWaterMark, rejectAfterClose);
 				},
 				// A WebSocket has no half-close, so closing/aborting the writable closes
@@ -265,7 +290,7 @@ export class WebSocketStream implements WebSocketStreamLike {
 		ws.onopen = () => {
 			opened.resolve({ readable, writable, extensions: ws.extensions, protocol: ws.protocol });
 		};
-		ws.onmessage = (event) => {
+		ws.onmessage = (event: { data: unknown }) => {
 			const data = event.data;
 			if (typeof data === "string") {
 				controller?.enqueue(data);
@@ -297,7 +322,7 @@ export class WebSocketStream implements WebSocketStreamLike {
 		};
 
 		ws.onerror = () => finish(new Error("WebSocket connection error"), false);
-		ws.onclose = (event) => {
+		ws.onclose = (event: { code?: number; reason?: string }) => {
 			finish(new Error("WebSocket closed"), true, { closeCode: event.code ?? 1006, reason: event.reason ?? "" });
 		};
 
@@ -329,7 +354,7 @@ export class WebSocketStream implements WebSocketStreamLike {
 	 *  waiting for an `onopen` that has already fired (or was never going to).
 	 *
 	 *  `options.protocols` and `options.webSocket` are ignored; the socket exists. */
-	static adopt(ws: WebSocketLike, options: Pick<WebSocketStreamOptions, "highWaterMark" | "signal"> = {}) {
+	static adopt(ws: Socket, options: Pick<WebSocketStreamOptions, "highWaterMark" | "signal"> = {}) {
 		return new WebSocketStream(ws, options);
 	}
 
@@ -380,7 +405,10 @@ export function openWebSocketStream(url: string | URL, options: WebSocketStreamO
 					}),
 				),
 			})),
-			closed: native.closed,
+			closed: native.closed.then((info) => ({
+				closeCode: info.closeCode ?? 1006,
+				reason: info.reason ?? "",
+			})),
 			close: (closeInfo) => native.close(closeInfo),
 		};
 	}

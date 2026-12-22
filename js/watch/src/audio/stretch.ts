@@ -1,5 +1,5 @@
 /**
- * The received-audio time stretch doc/concept/audio-jitter.md specifies for this player and
+ * The received-audio time stretch doc/concept/audio-jitter/SPEC.md specifies for this player and
  * moq-audio's: a rate proportional to the playhead's lag behind the shared clock, played as
  * waveform-similarity overlap-add (WSOLA) splices, whatever the content.
  */
@@ -318,6 +318,8 @@ export class Stretch {
 		const head = this.#head;
 		const natural = head - from;
 		const power = energy[natural + hop] - energy[natural];
+		// A backward splice into a silent hop can replay the end of the preceding speech.
+		if (direction < 0 && power === 0) return 0;
 		const similarity = (shift: number) => {
 			const at = natural + shift;
 			let dot = 0;

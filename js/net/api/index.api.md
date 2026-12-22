@@ -28,6 +28,16 @@ export namespace Announce {
 		covering?: boolean;
 		hidden?: boolean;
 	}
+	export type RouteEvent = {
+		kind: "end" | "offline" | "restart" | "start" | "update";
+	} & Announce.Announce;
+	export class Routes {
+		[Symbol.asyncIterator](): AsyncGenerator<Announce.RouteEvent, void, undefined>;
+		close(): void;
+		get closed(): GetPromise<Error | null>;
+		next(): Promise<Announce.RouteEvent | undefined>;
+		get synced(): Getter<boolean>;
+	}
 }
 
 export namespace Auth {
@@ -60,6 +70,7 @@ export namespace Auth {
 export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Getter<number | undefined>);
+		static capped(uplink: Bandwidth.Handle, cap: Bandwidth.Handle): Bandwidth.Handle;
 		close(): void;
 		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
@@ -103,8 +114,14 @@ export namespace Broadcast {
 		get incarnation(): Origin.Incarnation | undefined;
 		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
+		timestamps(name: string): Meta.Consumer;
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
+		tracksWith(_options: Broadcast.TracksOptions): Broadcast.TracksUpdateCursor;
+	}
+	export class Demand {
+		readonly closed: GetPromise<null>;
+		readonly wanted: Getter<boolean>;
 	}
 	export type Kind = "datagrams" | "track";
 	export type Listed = {
@@ -121,6 +138,8 @@ export namespace Broadcast {
 		consume(): Broadcast.Consumer;
 		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
 		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
+		demand(): Broadcast.Demand;
+		demandWhere(filter: (name: string) => boolean): Broadcast.Demand;
 		removeTrack(name: string): void;
 		requests(): Broadcast.Requests;
 		serveMeta(): void;
@@ -136,7 +155,6 @@ export namespace Broadcast {
 		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksEvent, void, undefined>;
 		close(): void;
 		next(): Promise<Broadcast.TracksEvent | undefined>;
-		nextUpdate(): Promise<Broadcast.TracksUpdate | undefined>;
 	}
 	export type TracksEvent = {
 		kind: "added";
@@ -152,9 +170,17 @@ export namespace Broadcast {
 	} | {
 		kind: "synced";
 	};
+	export type TracksOptions = {
+		resync: true;
+	};
 	export type TracksUpdate = Broadcast.TracksEvent | {
 		kind: "incomplete";
 	};
+	export class TracksUpdateCursor {
+		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksUpdate, void, undefined>;
+		close(): void;
+		next(): Promise<Broadcast.TracksUpdate | undefined>;
+	}
 }
 
 export * as Clock from "@moq/clock";
@@ -188,6 +214,7 @@ export namespace Connection {
 		cost?: Origin.Cost;
 		implementation?: string;
 		publish?: Origin.Consumer;
+		setupToken?: Connection.SetupToken;
 		signal?: AbortSignal;
 		timeout?: Duration | null;
 		tokens?: readonly string[];
@@ -262,6 +289,10 @@ export namespace Connection {
 		readonly url: URL;
 		readonly version: string;
 	}
+	export interface SetupToken {
+		kind: bigint;
+		value: Uint8Array;
+	}
 	export interface Stats {
 		bytesLost?: number;
 		bytesReceived?: number;
@@ -317,6 +348,7 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
+	retry(): void;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Getter<Connection.Status>;
@@ -362,6 +394,9 @@ export namespace Errors {
 	export class ConnectTimeout extends Error {
 		constructor(timeout: Duration);
 		readonly timeout: Duration;
+	}
+	export class Dropped extends Error {
+		constructor(message?: string);
 	}
 	export class FrameTooLarge extends Errors.Stream {
 		constructor(options?: {
@@ -584,6 +619,7 @@ export namespace Origin {
 		get discovery(): Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
+		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	}
 	export type Cost = bigint;
 	export interface FollowOptions {
@@ -610,7 +646,9 @@ export namespace Origin {
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
+		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
+		scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
 	}
 	export interface ProducerOptions {
@@ -622,6 +660,7 @@ export namespace Origin {
 		readonly discovery: Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
+		routes?(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	}
 	export class Request {
 		readonly path: Path.Valid;
@@ -922,7 +961,8 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		reject(err: Error): void;
-		get subscription(): Readonly<Track.Subscription> | undefined;
+		requests(): Track.Requests;
+		get subscription(): Readonly<Track.Subscription>;
 	}
 	export class Requests {
 		[Symbol.dispose](): void;
@@ -930,6 +970,7 @@ export namespace Track {
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
 		createHeader(info: Frame.Info): Group.Producer;
+		createMetadata(start: Time.Timestamp): Group.Producer;
 		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;

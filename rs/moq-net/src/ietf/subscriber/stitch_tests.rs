@@ -2784,6 +2784,91 @@ async fn a_range_fetch_refuses_an_unreached_bounded_group() {
 	}
 }
 
+/// One untimed fetch object whose Group ID field is `group` as the stream spells it.
+fn fetch_object(version: Version, group: u64, object: u64, payload: &[u8]) -> Vec<u8> {
+	let mut buf = Vec::new();
+	ietf::FetchObject::Object {
+		subgroup: ietf::FetchSubgroup::Zero,
+		group: Some(group),
+		object: Some(object),
+		priority: Some(0),
+		properties: None,
+	}
+	.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
+	.unwrap();
+	crate::coding::Encoder::new(&mut buf, version.into())
+		.varint(payload.len() as u64)
+		.unwrap();
+	buf.extend_from_slice(payload);
+	buf
+}
+
+/// An End of Range for `reason`, its fields as the stream spells them.
+fn end_of_range(version: Version, reason: u64, group: u64, object: u64) -> Vec<u8> {
+	let mut buf = Vec::new();
+	ietf::FetchObject::EndOfRange { reason, group, object }
+		.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
+		.unwrap();
+	buf
+}
+
+/// A range FETCH's End of Non-Existent Range proves the groups it closes never produced, so
+/// readers pass over them as skips, and one closing the rest of the group being written ends
+/// that group whole. Any other End of Range only refuses its groups for now.
+#[kio::test]
+async fn a_range_fetch_end_of_range_skips_only_groups_never_produced() {
+	const NONEXISTENT: u64 = 0x8C;
+	const UNKNOWN: u64 = 0x10C;
+	let last = KEY + 3;
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		for (reason, reach, skipped) in [(NONEXISTENT, KEY + 2, 2), (UNKNOWN, KEY + 2, 0), (NONEXISTENT, KEY, 0)] {
+			// Draft-23 spells an End of Range against the prior entry.
+			let group = match version {
+				Version::Draft23 => reach - KEY,
+				_ => reach,
+			};
+			let mut objects = fetch_object(version, KEY, 0, b"a");
+			objects.extend(end_of_range(version, reason, group, 1));
+			// A later object's Group ID is a delta past the range's group.
+			objects.extend(fetch_object(version, last - reach - 1, 0, b"b"));
+			let mut run = GroupFetchRun::new(version, objects).await;
+			let dynamic = run.track.requests();
+			let consumer = run.track.consume();
+			run.track.start_at(last + 1).unwrap();
+			run.track.create_empty((last + 1).into()).unwrap().finish().unwrap();
+			// From group 0, which a time start names whatever is held, so the history below
+			// the feed is asked as a miss rather than looked up.
+			let mut reading = consumer
+				.subscribe(Some(
+					track::Subscription::default()
+						.with_range(0..last + 1)
+						.ordered(crate::track::Order::Ascending)
+						.with_max(None),
+				))
+				.await
+				.unwrap();
+			assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
+			let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
+			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
+				fill: std::sync::Arc::new(fill),
+				timing: None,
+				first: 0,
+				last,
+				start: 0,
+				end: None,
+				require_group_end: false,
+			}));
+			let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
+			let case = format!("{version} reason={reason:#x} reach={reach}");
+			assert!(res.is_ok(), "{case}: {res:?}");
+			assert_eq!(consumer.skipped_below(last), skipped, "{case}");
+			let first = consumer.peek_group(KEY).expect("the first group is cached");
+			assert!(first.is_finished(), "{case}");
+			assert!(consumer.peek_group(last).is_some(), "{case}");
+		}
+	}
+}
+
 /// One Object published as a datagram, as a fetch stream may carry it.
 fn datagram_object(key: u64) -> Vec<u8> {
 	let mut properties = Vec::new();

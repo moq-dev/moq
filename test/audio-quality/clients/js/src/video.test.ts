@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import harness from "../../../ladder.json";
 import type { Frame, RateStep, Rung } from "./schema.ts";
-import { freezes, recovered, rungOf, video } from "./video.ts";
+import { cadence, freezes, rated, recovered, rungOf, video } from "./video.ts";
 
 const ladder: Rung[] = [
 	{ name: "hi", bitrate: 1_200_000, height: 480, framerate: 30 },
@@ -69,12 +70,14 @@ test("an unshaped steady row freezes never and switches never, and grades no ste
 	expect(metrics).toMatchObject({
 		video_freezes_total: 0,
 		video_freeze_ms_max: 0,
+		video_bursts_total: 0,
 		video_switches_total: 0,
 		video_reversals_max: null,
 		video_downgrade_ms_max: null,
 		video_upgrade_ms_max: null,
 		video_recover_ms_max: null,
 	});
+	expect(Math.max(...metrics.video_cadence_ms)).toBeCloseTo(0, 6);
 	expect(new Set(metrics.video_skew_ms.map(Math.round))).toEqual(new Set([25]));
 });
 
@@ -159,6 +162,25 @@ test("a drop walked down two rungs ends its downgrade at the rung that fits, and
 	expect(metrics.video_reversals_max).toBe(0);
 });
 
+test("cadence catches sub-freeze micro-stutters and rapid burst dumps", () => {
+	// 30 fps (33.33 ms interval): one 55 ms micro-stutter (below the 66.67 ms freeze threshold),
+	// followed by two frames dumped 4 ms apart after a delay drop.
+	const frames: Frame[] = [
+		{ at: 0, timestamp: 0, height: 480 },
+		{ at: INTERVAL, timestamp: INTERVAL, height: 480 },
+		{ at: INTERVAL + 55, timestamp: 2 * INTERVAL, height: 480 },
+		{ at: INTERVAL + 59, timestamp: 3 * INTERVAL, height: 480 },
+		{ at: INTERVAL + 63, timestamp: 4 * INTERVAL, height: 480 },
+	];
+	const metrics = video({ frames, ladder, schedule: [], audioBitrate: AUDIO, from: 0, to: INTERVAL + 63 });
+	expect(metrics.video_freezes_total).toBe(0);
+	expect(metrics.video_bursts_total).toBe(2);
+	expect(Math.max(...metrics.video_cadence_ms)).toBeCloseTo(INTERVAL - 4, 4);
+	const scoped = cadence(frames, INTERVAL, INTERVAL + 56, 1000);
+	expect(scoped.bursts).toBe(2);
+	expect(scoped.errors).toHaveLength(2);
+});
+
 test("a freeze straddling the window's start counts only its part inside", () => {
 	const frames = [
 		{ at: 3000, timestamp: 0, height: 480 },
@@ -177,4 +199,39 @@ test("a ladder naming no frame rate falls back to the default interval", () => {
 		to: 1000,
 	});
 	expect(metrics.video_freezes_total).toBe(0);
+});
+
+test("a ladder without declared bitrates is rated by what the harness encoded, and grades its switches", () => {
+	// As the catalog advertises it: heights, one padded to whole macroblocks, and no bitrate.
+	const advertised: Rung[] = [
+		{ name: "hi", height: 480, framerate: 30 },
+		{ name: "mid", height: 368, framerate: 30 },
+		{ name: "lo", height: 240, framerate: 30 },
+	];
+	const known = rated(advertised, harness);
+	expect(known.map((r) => r.bitrate)).toEqual([1_200_000, 500_000, 200_000]);
+
+	const frames = [...run(0, 10_500, 480), ...run(10_500, 21_500, 360), ...run(21_500, 32_000, 240)];
+	const row = { frames: [...frames, ...run(32_000, 40_000, 480)], schedule, from: 0, to: 40_000 };
+	expect(video({ ...row, ladder: known, audioBitrate: harness.audio })).toMatchObject({
+		video_switches_total: 3,
+		video_downgrade_ms_max: expect.closeTo(1500, 0),
+		video_upgrade_ms_max: expect.closeTo(2000, 0),
+	});
+	// Unrated, none of them is measured, rather than a zero nobody counted.
+	expect(video({ ...row, ladder: advertised, audioBitrate: harness.audio })).toMatchObject({
+		video_switches_total: null,
+		video_reversals_max: null,
+		video_downgrade_ms_max: null,
+		video_upgrade_ms_max: null,
+	});
+});
+
+test("a declared bitrate wins, and a rung the harness never encoded stays unrated", () => {
+	const known = rated(
+		[{ name: "declared", bitrate: 900_000, height: 480 }, { name: "foreign", height: 720 }, { name: "sizeless" }],
+		harness,
+	);
+	expect(known.map((r) => r.bitrate)).toEqual([900_000, undefined, undefined]);
+	expect(rated([{ name: "hi", height: 480 }], undefined)[0]?.bitrate).toBeUndefined();
 });

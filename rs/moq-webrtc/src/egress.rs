@@ -128,7 +128,7 @@ pub struct EgressSource {
 	/// best enabled rendition. Its sender drops when the catalog ends.
 	catalog: watch::Receiver<Catalog>,
 	/// Why the catalog stopped, until the session takes it.
-	catalog_end: Option<tokio::task::JoinHandle<Result<()>>>,
+	catalog_end: Option<crate::task::Task<Result<()>>>,
 	/// Cloned into each pump until [`Self::end`], so the channels close once the
 	/// catalog ended and every pump has written what it holds.
 	writes_tx: Option<Senders>,
@@ -149,7 +149,7 @@ impl EgressSource {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
-		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
+		let catalog_end = crate::task::Task::spawn(follow_catalog(consumer, catalog_tx));
 
 		let (audio, audio_rx) = mpsc::channel(64);
 		let (video, video_rx) = mpsc::channel(64);
@@ -171,7 +171,7 @@ impl EgressSource {
 
 	/// One-shot extractor for why the catalog stopped. A failure, such as the source's route
 	/// dying, ends the session, since nothing more will flow.
-	pub(crate) fn take_catalog_end(&mut self) -> tokio::task::JoinHandle<Result<()>> {
+	pub(crate) fn take_catalog_end(&mut self) -> crate::task::Task<Result<()>> {
 		self.catalog_end.take().expect("EgressSource catalog_end already taken")
 	}
 
@@ -212,7 +212,7 @@ impl EgressSource {
 		};
 		// Subscribing blocks on SUBSCRIBE_OK, so keep it inside the pump task to keep this
 		// str0m callback non-blocking.
-		tokio::spawn(pump.run());
+		crate::task::detach(pump.run());
 		Ok(())
 	}
 
@@ -323,10 +323,6 @@ fn pick(source: &moq_mux::Source, catalog: &Catalog, formats: &[Format]) -> Opti
 }
 
 /// A catalog rendition a media line can serve.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per media line, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
-)]
 #[derive(Clone)]
 enum Rendition {
 	Audio(String, hang::catalog::AudioConfig),

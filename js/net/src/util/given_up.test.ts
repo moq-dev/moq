@@ -1,10 +1,19 @@
-import { expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "../error.ts";
 import { Producer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { GivenUp } from "./given_up.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // A group whose budget verdict the test sets, and how many watches its drift input holds.
 function served() {

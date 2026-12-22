@@ -19,12 +19,13 @@ import {
 	type Arrival,
 	type Environment,
 	type Frame,
+	RECORD_CHANNELS,
 	SAMPLE_INTERVAL_MS,
 	type Sample,
 	SILENCE_RMS,
 	type Stall,
 } from "./schema.ts";
-import { type Tap, tap } from "./tap.ts";
+import { Recorder, type Tap, tap } from "./tap.ts";
 
 /** Chromium's render capacity surface, which is not in lib.dom. */
 type RenderCapacity = {
@@ -49,10 +50,17 @@ export type Probe = {
 	notes(): string[];
 	/** Whether the ring has a playhead and is not stalled. */
 	playing(): boolean;
+	/**
+	 * When recording, the PCM the tap heard since the last call: interleaved {@link RECORD_CHANNELS}
+	 * float32, base64, contiguous on the render clock from `frame`. Undefined with nothing new.
+	 */
+	recorded(): { frame: number; rate: number; pcm: string } | undefined;
+	/** Mute or unmute the player, as a viewer's button does. */
+	mute(muted: boolean): void;
 };
 
 /** Start sampling `watch`, from before it has produced anything, so startup is on the record too. */
-export function probe(watch: MoqWatch, capture = false): Probe {
+export function probe(watch: MoqWatch, capture = false, record = false): Probe {
 	const samples: Sample[] = [];
 	const notes: string[] = [];
 	const note = (line: string) => {
@@ -115,6 +123,7 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		}),
 	);
 
+	const recorder = new Recorder(note);
 	let tapped: AudioNode | undefined;
 	let current: Tap | undefined;
 	let renderLoad: number | undefined;
@@ -123,10 +132,12 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		const root = audio.out.root.peek();
 		if (!root || root === tapped) return;
 		tapped = root;
+		// What the old tap recorded and nobody drained yet is still what the listener heard.
+		if (current) recorder.add(current.recorded());
 		current?.close();
 		current = undefined;
 
-		tap(root, { floor: SILENCE_RMS }).then(
+		tap(root, { floor: SILENCE_RMS, record }).then(
 			(t) => {
 				if (tapped === root) current = t;
 				else t.close();
@@ -183,9 +194,12 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			renderLoad,
 			quanta: counts?.quanta,
 			quiet: counts?.quiet,
+			clicks: counts?.clicks,
+			buzz: counts?.buzz,
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: taken.length > 0 ? taken : undefined,
 			frames: pictures.length > 0 ? pictures : undefined,
+			videoLate: video.out?.stats.peek()?.late,
 		};
 	};
 
@@ -243,6 +257,17 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			};
 		},
 		notes: () => notes.slice(),
+		mute(muted) {
+			watch.muted = muted;
+		},
+		recorded() {
+			if (current) recorder.add(current.recorded());
+			const context = audio.out.context.peek();
+			// Without a context there is no rate yet, and what is held waits for one.
+			if (!context) return undefined;
+			const run = recorder.drain();
+			return run && { ...run, rate: context.sampleRate };
+		},
 		playing: () => audio.out.timestamp.peek() !== undefined && !audio.out.stalled.peek(),
 	};
 }

@@ -61,13 +61,17 @@ impl Spawner {
 		}
 	}
 
-	/// Run `future` in the background, with nobody to join it.
+	/// Run `future` in the background, with nobody to join it. The simulator names a task by the
+	/// caller.
+	#[cfg_attr(feature = "test-support", track_caller)]
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		let task = boxed(async move { drop(future.await) });
+		// Mapped, not awaited in an async block, which would hold the future twice: once as
+		// its capture and once as the awaited value.
+		let task = boxed(futures::FutureExt::map(future, drop));
 		match self {
 			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]
@@ -86,15 +90,6 @@ pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::
 		Spawner::Sim => return Err(std::io::Error::other("a simulated endpoint needs a simulated socket")),
 	};
 	tokio::net::UdpSocket::from_std(socket)
-}
-
-/// Run `future` in the background with nobody to join it, where [`Spawner::current`] picks.
-pub(crate) fn detach<F>(future: F)
-where
-	F: Future + Send + 'static,
-	F::Output: Send + 'static,
-{
-	Spawner::current().spawn(future);
 }
 
 fn fallback() -> &'static tokio::runtime::Runtime {

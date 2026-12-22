@@ -25,6 +25,10 @@ import { checkName } from "./util/utf8.ts";
 /** A routed recovery can skip a prefix already read from a known plain track. */
 export interface FetchOptions extends track.FetchGroupOptions {
 	frameStart?: number;
+	/** The last frame (inclusive) the caller serves, for a lite-05/06 FETCH that names one. */
+	frameEnd?: number;
+	/** Serve only a cached group, asking no fill. */
+	cached?: boolean;
 	/** Keep judging the group's Max Age through transport acknowledgement, until this aborts. */
 	drain?: AbortSignal;
 	/** Continue a delivery already held by this reader despite an untyped drop. */
@@ -62,8 +66,12 @@ export interface Broadcast {
 	requestedDatagrams(): Promise<datagram.Request | undefined>;
 	/** Subscribe `name`, counted in `audience` (a session's connection) while it lasts. */
 	subscribe(name: string, options?: track.Subscription, audience?: Audience): track.Subscriber;
-	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
-	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
+	/**
+	 * The track's properties, or `undefined` when its source has no track of the name; `hold` keeps
+	 * the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the
+	 * answer abandons the lookup.
+	 */
+	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info | undefined>;
 	/** The largest cached wire object, including a timed group's end when known. */
 	largest(name: string, timescale?: Timescale): MessageLocation | undefined;
 	/**
@@ -154,10 +162,26 @@ export interface OriginConsumer {
 	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer | undefined>;
 	/** Whether the handle's scope admits everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean;
+	/**
+	 * Whether the handle's scope admits anything at or beneath the root-relative `prefix`: a claim
+	 * covering it from above is shown to a peer there only then. Given that `advertised` claim,
+	 * also whether it serves a path there the scope may ask for, when limited to exact paths.
+	 */
+	shows(prefix: Path.Valid, advertised?: Advertised): boolean;
 	/** The root-relative prefixes the handle's scope admits; unset for every path. */
 	readonly allowed?: Path.Prefixes;
 	/** The absolute path the handle's root-relative paths hang from. */
 	readonly root: Path.Valid;
+}
+
+/** The absolute paths an advertisement from a handle limited to exact paths serves. */
+export interface Exactly {
+	/** Whether the absolute `path` is one of them. */
+	admits(path: Path.Valid): boolean;
+	/** Whether one of them lies at or beneath the absolute `prefix`. */
+	reaches(prefix: Path.Valid): boolean;
+	/** Whether one of them at or beneath the absolute `prefix` passes `test`. */
+	some(prefix: Path.Valid, test: (path: Path.Valid) => boolean): boolean;
 }
 
 /** One originated advertisement exposed to the publishing wire. */
@@ -168,6 +192,10 @@ export interface Advertised {
 	readonly filed?: Path.Valid;
 	/** Whether it is a broadcast published here, which serves only the path it is filed at. */
 	readonly exact?: boolean;
+	/** The only paths it serves, when its handle is limited to exact paths; unset for all it covers. */
+	readonly only?: Exactly;
+	/** The absolute path it is filed at, when it serves only that one; see `Filing.alone` in ranking.ts. */
+	readonly alone?: Path.Valid;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;
 }
@@ -212,6 +240,13 @@ export interface Established {
 	 * keeps serving.
 	 */
 	leave(): void;
+	/**
+	 * Call `fn` once the peer is leaving its Announce Stream, so its routes end before the
+	 * session's close does: `finished` when it finished the stream while the session stays up,
+	 * otherwise it reset or stopped it, as a server closing the session does first. Called
+	 * synchronously before those routes end, or at once if it already left.
+	 */
+	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.
@@ -271,10 +306,11 @@ export function trackOf(name: string, source: broadcast.Producer | broadcast.Con
 
 /**
  * The view a metadata reader resolves names through: the metadata copies where the handle keeps
- * them apart (a lite-07 session's broadcast, or an origin front), and otherwise the payload
- * copies, whose headers it takes. Mirrors the Rust `broadcast::Consumer::track_meta`.
+ * them apart (a lite-07 session's broadcast, or an origin front) and they carry the sizes it
+ * requires, and otherwise the payload copies, whose headers it takes. Mirrors the Rust
+ * `broadcast::Consumer::metadata`.
  */
-export function metaWireOf(source: broadcast.Producer | broadcast.Consumer, requireSizes = false): Broadcast {
+export function metaWireOf(source: broadcast.Producer | broadcast.Consumer, requireSizes: boolean): Broadcast {
 	const view = wireOf(source);
 	return view.meta?.(requireSizes) ?? view;
 }
@@ -283,7 +319,7 @@ export function metaWireOf(source: broadcast.Producer | broadcast.Consumer, requ
 export function trackMetaOf(
 	name: string,
 	source: broadcast.Producer | broadcast.Consumer,
-	requireSizes = false,
+	requireSizes: boolean,
 ): track.Consumer {
 	if (!makeTrack) throw new Error("track module is not loaded");
 	checkName(name);

@@ -26,8 +26,15 @@ const PidSchema = z.number().check(z.int(), z.gte(1), z.lte(0x1ffe));
 
 /** The track carrying a whole MPEG-2 transport stream as raw 188-byte packets. */
 export const PassthroughTrackSchema = z.looseObject({
+	/** The track name. */
 	track: z.string(),
+	/**
+	 * True while the PAT lists one program with at most one video stream and every group so far began
+	 * at a `random_access_indicator`. It does not promise that tables, codec configuration, or a clock
+	 * reference have arrived by a group's start.
+	 */
 	randomAccess: z._default(z.boolean(), false),
+	/** The PID whose PCR paces the multiplex, 1 to 8190; absent uses the first program's `PCR_PID`. */
 	pcrPid: z.optional(PidSchema),
 });
 
@@ -45,19 +52,35 @@ const RootVersionSchema = VersionSchema.check(
 
 const BaseSchema = z.looseObject({
 	// First, so it is checked before any section.
+	/** The catalog format version; one newer than this build supports refuses the catalog. */
 	version: z.optional(RootVersionSchema),
+	/** The video renditions. */
 	video: z.optional(VideoSchema),
+	/** The audio renditions. */
 	audio: z.optional(AudioSchema),
-	// The broadcast's timeline, omitted when it holds nothing.
+	/** The broadcast's timeline, omitted when it holds nothing. */
 	sync: z.optional(TimelineSchema),
+	/** The broadcast's stats track. */
 	stats: z.optional(StatsSchema),
+	/** Where viewers may publish feedback to the broadcast. */
 	echo: z.optional(EchoSchema),
+	/** The caption and subtitle renditions. */
 	text: z.optional(TextSchema),
+	/** Still images for a preview without subscribing to video. */
 	thumbnail: z.optional(ThumbnailSchema),
+	/** JSON data tracks. */
 	json: z.optional(JsonSchema),
+	/** Opaque binary data tracks. */
 	binary: z.optional(BinarySchema),
+	/** Whole broadcasts listed alongside this one, keyed by ID, such as transcoded renditions of the source. */
 	include: z.optional(renditions(IncludeSchema, "include")),
-	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
+	/** The MPEG-TS extension section. */
+	mpegts: z.optional(
+		z.looseObject({
+			/** The track carrying the whole transport stream unmodified. */
+			passthrough: z.optional(PassthroughTrackSchema),
+		}),
+	),
 });
 
 /**
@@ -316,13 +339,13 @@ export function encode(root: Root): Root {
 	return value;
 }
 
-/** A catalog update carried a `broadcast` reference that walks above its reader's root. */
+/** A catalog or composition update carried a `broadcast` reference that walks above its reader's root. */
 export class EscapingBroadcast extends Error {
 	/** The offending reference, normalized. */
 	readonly broadcast: RelativeBroadcast;
 
 	constructor(broadcast: RelativeBroadcast) {
-		super(`catalog broadcast reference escapes the root or exceeds the path limits: ${broadcast}`);
+		super(`broadcast reference escapes the root or exceeds the path limits: ${broadcast}`);
 		this.name = "EscapingBroadcast";
 		this.broadcast = broadcast;
 	}

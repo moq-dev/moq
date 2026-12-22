@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 
 import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
@@ -27,6 +29,14 @@ import * as Subscribe from "./subscribe.ts";
 import * as SubscribeNamespace from "./subscribe_namespace.ts";
 import * as Track from "./track.ts";
 import { type IetfVersion, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Helper to create a writable stream that captures written data
 function createTestWritableStream(): { stream: WritableStream<Uint8Array>; written: Uint8Array[] } {
@@ -284,13 +294,19 @@ test("GoAway v22: round trip without the Request ID", async () => {
 
 test("Setup: unified 0x2F00 round trip", async () => {
 	const params = new SetupOptions();
-	params.setBytes(7n, new TextEncoder().encode("test-impl"));
+	params.setVarint(8n, 2n);
+	params.setBytes(7n, Uint8Array.of(65));
+	params.setVarint(4n, 0n);
 	const msg = new Setup.Setup({ parameters: params });
 
 	const encoded = await encodeVersioned(msg, Version.DRAFT_18);
+	// Seven body bytes. Option IDs 4, 7 and 8 are deltas from the preceding ID.
+	expect(encoded).toEqual(Uint8Array.of(0, 7, 4, 0, 3, 1, 65, 1, 2));
 	const decoded = await decodeVersioned(encoded, Setup.Setup.decode, Version.DRAFT_18);
 
-	expect(decoded.parameters.getBytes(7n)).toEqual(new TextEncoder().encode("test-impl"));
+	expect(decoded.parameters.getVarint(4n)).toBe(0n);
+	expect(decoded.parameters.getBytes(7n)).toEqual(Uint8Array.of(65));
+	expect(decoded.parameters.getVarint(8n)).toBe(2n);
 });
 
 test("SubscribeUpdate v18: round trip", async () => {

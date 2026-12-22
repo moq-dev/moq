@@ -1,11 +1,12 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
 import { askedFirst, countReads } from "../claim.test-util.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -21,7 +22,7 @@ import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../gr
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks, NO_MAX_DELAY, staleHole } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -58,6 +59,8 @@ import {
 	versionName,
 } from "./version.ts";
 
+const manual = useManualClock();
+
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
@@ -88,7 +91,7 @@ function restate(version: Version, id = 0n) {
 // A lite-07 live join reaching back past every group, so it takes every group still within `max`
 // milliseconds of the live edge.
 function within(max: number): WireRange {
-	return { start: { live: { min: NO_MAX_DELAY, max } } };
+	return { start: { live: { min: Number.MAX_SAFE_INTEGER, max } } };
 }
 
 test.each([Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06])(
@@ -1109,6 +1112,39 @@ test("lite-07 an initial range inside a whole span gets no start", async () => {
 	}
 });
 
+// A range the SUBSCRIBE carries starting inside a whole group's span and reaching past it starts
+// at the span's end, as when an update adds it (see "an added range starts where the source
+// holds it"), never at a key no group starts at. Mirrors the Rust
+// `lite07_a_carried_range_inside_a_span_starts_as_an_added_one_does`.
+test("lite-07 an initial range across a whole span starts at its end", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		// The first range holds group 0, so delivery starts below the span.
+		ranges: [
+			{ start: { absolute: 0n }, end: { absolute: 1000n } },
+			{ start: { absolute: 1100n }, end: { absolute: 3000n } },
+			{ start: { absolute: 3000n } },
+		],
+	});
+	try {
+		for (const start of [0n, 1000n, 2000n]) {
+			const group = hooks.createEmpty(sub.track, start);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(start))));
+			group.finishAt(start + 1000n);
+		}
+		sub.serve(3000n);
+		for (;;) {
+			const [id, start] = await nextStart(sub);
+			if (id !== 1n) continue;
+			expect(start).toBe(2000n);
+			break;
+		}
+	} finally {
+		await sub.close();
+	}
+});
+
 async function nextStart(sub: Awaited<ReturnType<typeof servedSubscription>>) {
 	for (;;) {
 		const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_07);
@@ -1150,8 +1186,8 @@ async function historySubscription(routed = false) {
 			expect(await nextStart(sub)).toEqual([0n, 3000n]);
 			expect(await sub.servedSequence()).toBe(3000n);
 		},
-		async add(start: bigint, end: bigint) {
-			const ranges = [{ start: { absolute: start }, end: { absolute: end } }];
+		async add(start: bigint, end?: bigint) {
+			const ranges = [{ start: { absolute: start }, end: end === undefined ? undefined : { absolute: end } }];
 			await replayUpdate({ priority: 0, ranges }).encode(sub.client.writer, version);
 			return nextStart(sub);
 		},
@@ -1221,12 +1257,14 @@ test("lite-07 an added range inside a span skips it on a fill handler source", a
 	}
 });
 
-test("lite-07 an added range starts at the first held group after a skip", async () => {
+// A bounded absolute range is a lookup of history, as the Rust `Start::Time` it maps to: it starts
+// at its own start, and the skip below the first group held is named, not passed over.
+test("lite-07 an added bounded range starts at its own start before a skip", async () => {
 	const { sub, begin, add } = await historySubscription();
 	try {
 		for (const key of [1000, 3000]) sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(key))).finish();
 		await begin();
-		expect(await add(0n, 3000n)).toEqual([1n, 1000n]);
+		expect(await add(0n, 3000n)).toEqual([1n, 0n]);
 		expect(await sub.servedSequence()).toBe(1000n);
 	} finally {
 		await sub.close();
@@ -1234,7 +1272,9 @@ test("lite-07 an added range starts at the first held group after a skip", async
 });
 
 for (const cached of [false, true]) {
-	test(`lite-07 an added range on a relay without upstream placement clamps to delivery (cached=${cached})`, async () => {
+	// A bounded range the copy floored starts where it was placed, as history does; an open one
+	// clamps to delivery, since nothing upstream vouches for the groups below it.
+	test(`lite-07 an added range on a relay without upstream placement (cached=${cached})`, async () => {
 		const { sub, begin, add } = await historySubscription();
 		try {
 			hooks.receiveTrack(sub.track);
@@ -1245,8 +1285,10 @@ for (const cached of [false, true]) {
 			sub.serve(3000n);
 			await begin();
 			if (cached) hooks.cacheTrack(sub.track);
-			expect(await add(1000n, 3000n)).toEqual([1n, undefined]);
-			expect(await add(1000n, 4000n)).toEqual([2n, 3000n]);
+			expect(await add(1000n, 3000n)).toEqual([1n, 1000n]);
+			expect(await add(1000n, 4000n)).toEqual([2n, 1000n]);
+			// An open range follows the live edge, which only the uncached copy knows here.
+			if (!cached) expect(await add(1000n)).toEqual([3n, 3000n]);
 		} finally {
 			await sub.close();
 		}
@@ -1568,8 +1610,7 @@ for (const compression of [undefined, "deflate"] as const) {
 // a metadata subscription still sends that header before the stream resets. Mirrors the Rust
 // `lite07_meta_serves_an_open_deflate_header_before_judging_the_stall`.
 test("lite-07 serves an open DEFLATE header before judging the stall", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const sub = await servedSubscription({
 		version: Version.DRAFT_07,
@@ -1597,7 +1638,6 @@ test("lite-07 serves an open DEFLATE header before judging the stall", async () 
 		}
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -1755,6 +1795,53 @@ test("lite draft-07: an edit moves the in-flight groups it covers", async () => 
 	}
 });
 
+test("lite draft-07: a frame places a measured join", async () => {
+	using clock = manual();
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		received: {},
+		reported: 4000n,
+		ranges: [
+			{ start: { time: 0n }, priority: 2 },
+			{ start: { live: { min: 1000, max: 10_000 } }, priority: 7 },
+		],
+	});
+	const frame = (ms: number) => textFrame("x", Timestamp.fromMillis(ms));
+	const older = sub.track.appendGroup(frame(0));
+	const reader = sub.track.subscribe({ ranges: [{ start: { live: { min: Duration.millis(1000), max: null } } }] });
+	try {
+		expect(await sub.servedHeader()).toBe(0n);
+		const newest = sub.track.appendGroup(frame(2000));
+		expect(await sub.servedHeader()).toBe(2000n);
+		let read: bigint | undefined;
+		const pending = reader.recvGroup().then((group) => {
+			read = group?.start;
+			group?.close();
+		});
+		await clock.advance(Duration.ZERO);
+		const stream = sub.quic.sendStreams.uni[0];
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 7, position: 1 }));
+		expect(read).toBeUndefined();
+		newest.writeFrame(frame(3000));
+		await clock.advance(Duration.ZERO);
+		expect([stream.sendOrder, read]).toEqual([sendOrder({ priority: 2 }), 2000n]);
+		await pending;
+		let woke = false;
+		const dispose = hooks.groupChanged(reader, () => {
+			woke = true;
+		});
+		newest.writeFrame(frame(3100));
+		await clock.advance(Duration.ZERO);
+		dispose();
+		expect(woke).toBe(false);
+		newest.finish();
+	} finally {
+		reader.close();
+		older.finish();
+		await sub.close();
+	}
+});
+
 // A live join waiting on its upstream's answer covers a history group in flight; once the upstream
 // places it past that group, the group falls to the history range's priority with no update.
 // Mirrors the Rust `lite07_a_placed_join_reranks_in_flight_history_without_an_edit`.
@@ -1776,7 +1863,7 @@ test("lite draft-07: a placed join re-ranks in-flight history without an edit", 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -1806,7 +1893,7 @@ test("lite draft-07: a routed placed join re-ranks in-flight history without an 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -1885,6 +1972,25 @@ test("lite-07 counts a resumed stream's first delta from the group's start", asy
 	}
 });
 
+// Lite-08 metadata may omit any suffix of a group's frames, so a reader resuming past what this copy
+// lists still learns where the group ends. Mirrors the Rust publisher.
+test("lite-08 metadata resumed past a short group still ends it", async () => {
+	const sub = await servedSubscription({
+		version: Version.DRAFT_08,
+		startGroup: 1000n,
+		startFrame: 3,
+		meta: true,
+	});
+	try {
+		const group = hooks.createEmpty(sub.track, 1000n);
+		for (const ms of [1000, 1033]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		group.finishAt(1100n);
+		expect(await sub.servedGroup()).toMatchObject({ key: 1000n, frameStart: 3, times: [], end: 1100n });
+	} finally {
+		await sub.close();
+	}
+});
+
 // A declared skip goes out as SUBSCRIBE_SKIP as soon as the publisher learns of it, even below a
 // group it serves. Mirrors the Rust `lite07_skips_a_declared_skip`.
 test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", async () => {
@@ -1900,6 +2006,63 @@ test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", asy
 		expect(await holesToFinish(sub.client.reader)).toEqual([["skip", 1n, 3n]]);
 	} finally {
 		await sub.close();
+	}
+});
+
+// A live join placed at a track's first group names the skip its append declared below it, though
+// the join's window starts at that group: a reader tells the track's first packet by it. Mirrors
+// the Rust `lite07_a_join_at_the_first_group_names_the_skip_below_it`.
+test("lite-07 names the skip below a live join placed at the track's first group", async () => {
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [{ start: { live: { min: 0, max: null } } }],
+	});
+	try {
+		const group = hooks.appendEmpty(sub.track, Timestamp.fromMillis(5));
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(5)));
+		group.finish();
+		expect((await sub.servedGroup())?.key).toBe(5n);
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToFinish(sub.client.reader)).toEqual([["skip", 0n, 5n]]);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A relay learns its upstream's skip below the track's first group on the subscribe stream, which
+// can land after the group's own stream: a join already placed at that group still names the skip
+// once it arrives. One short of key 0 proves nothing about the first group and stays untold.
+// Mirrors the Rust `lite07_a_skip_below_the_first_group_learned_after_the_join_is_named` and
+// `lite07_a_late_skip_short_of_key_zero_stays_untold`.
+test("lite-07 names a skip below the track's first group learned after the join", async () => {
+	const cases: [boolean, bigint, [string, bigint, bigint][]][] = [
+		[false, 0n, [["skip", 0n, 5n]]],
+		[true, 0n, [["skip", 0n, 5n]]],
+		[false, 1n, []],
+	];
+	for (const [routed, from, expected] of cases) {
+		const sub = await servedSubscription({
+			version: Version.DRAFT_07,
+			ranges: [{ start: { live: { min: 0, max: null } } }],
+			routed,
+		});
+		try {
+			const group = hooks.createEmpty(sub.track, 5n);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(5)));
+			group.finish();
+			expect((await sub.servedGroup())?.key).toBe(5n);
+			// Held open, since closing the last handle skips every key the producer never made.
+			using requests = sub.track.requests();
+			requests.skipGroups(from, 5n);
+			// Read before the track ends, whose end would wake the loop on its own.
+			const named = expected.length > 0 ? await holesToFinish(sub.client.reader, expected.length) : [];
+			sub.track.finish();
+			sub.track.close();
+			expect([...named, ...(await holesToFinish(sub.client.reader))]).toEqual(expected);
+		} finally {
+			await sub.close();
+		}
 	}
 });
 
@@ -2058,8 +2221,7 @@ test.each([
 	["draft-06", Version.DRAFT_06],
 	["draft-07", Version.DRAFT_07],
 ])("lite %s: a group stream that never completes is reset once the group goes stale", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	// The track's max age caps the subscription's budget.
 	const sub = await servedSubscription({
@@ -2093,7 +2255,6 @@ test.each([
 		expect(given(resp)).toEqual(["drop", 1n, 2n]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2117,8 +2278,7 @@ test.each([
 	["still arriving", true],
 	["sent whole", false],
 ])("lite draft-07: an expired stream %s resets and is dropped once", async (_, arriving) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	// Replaces Range ID `id` with a live join reaching back to the oldest group, whose groups expire
 	// `max` milliseconds behind the live edge.
@@ -2161,14 +2321,12 @@ test.each([
 		expect(await holesToEnd(sub.client.reader)).toEqual([["old", 1n, 2n]]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
 // A reliable reset preserves the header, so neither path owes a drop.
 test.each([true, false])("lite draft-07: expiry with FIN pending and payload acknowledged=%s", async (acked) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
@@ -2205,7 +2363,6 @@ test.each([true, false])("lite draft-07: expiry with FIN pending and payload ack
 		expect(await holesToEnd(sub.client.reader)).toEqual([]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2213,8 +2370,7 @@ test.each([true, false])("lite draft-07: expiry with FIN pending and payload ack
 // the starts it accounted for are named again, with a skip. Mirrors the Rust
 // `lite07_a_cut_group_end_is_named_again`.
 test("lite draft-07: a reset that cut a GROUP_END names its span's starts again", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
@@ -2250,7 +2406,6 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		});
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2313,11 +2468,36 @@ test.each([
 	}
 });
 
+// Lite-07: a stream reset after its header but before its GROUP_END still accounts for its group, but
+// tells none of the starts inside its span: once the group finishes whole, they are skipped while the
+// track is live, and once only. Mirrors the Rust `lite07_a_reset_before_the_group_end_skips_its_span`.
+test("lite-07 a reset before the GROUP_END skips the span once the group ends", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
+	try {
+		// Left open, so the span is unknown when the stop ends its stream.
+		const group = hooks.createEmpty(sub.track, 0n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+		expect(await sub.stopAfterHeader(StreamCode.Cancel)).toBe(0n);
+		await flush();
+		expect(sub.reliable.resets).toHaveLength(1);
+		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
+		group.finishAt(3n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			skip: { start: 1n, end: 3n },
+		});
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToEnd(sub.client.reader)).toEqual([]);
+	} finally {
+		await sub.close();
+	}
+});
+
 // A lite-07 stream whose group expires mid-frame resets with OLD at once rather than wait for the
 // frame, as the Rust `GroupServe` does.
 test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n });
 	try {
@@ -2348,7 +2528,6 @@ test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2911,7 +3090,8 @@ test("lite draft-07: a finished track answers a live range and its withheld drop
 // judged it. Mirrors the Rust `lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age`.
 const heldOldCases = [
 	[100, 1000, { old: { start: 1n, end: 2n, maxAge: 100 } }],
-	[NO_MAX_DELAY, 100, { drop: { start: 1n, end: 2n } }],
+	[Number.MAX_SAFE_INTEGER, null, { old: { start: 1n, end: 2n, maxAge: Number.MAX_SAFE_INTEGER } }],
+	[null, 100, { drop: { start: 1n, end: 2n } }],
 ] as const;
 for (const resolved of [true, false]) {
 	test.each(heldOldCases)(`lite-07: held OLD %s (resolved ${resolved})`, async (max, nextMax, verdict) => {
@@ -4372,7 +4552,6 @@ for (const routed of [false, true, "nested"] as const) {
 		const on = `${routed === "nested" ? " on a front of a front" : routed ? " on a front" : ""}${widen ? " widened" : ""}`;
 		test(`lite draft-06: a join names no gap past a skipped group${on}`, async () => {
 			// Frozen, so no group goes stale by its arrival while the test runs.
-			const installed = new Manual().install();
 			const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 			const sub = await servedSubscription({
 				version: Version.DRAFT_06,
@@ -4427,14 +4606,17 @@ for (const routed of [false, true, "nested"] as const) {
 				);
 				const rest: string[] = [];
 				for (let key = 0n; key < start - 20n; key += 20n) rest.push(String([key + 1n, key + 20n]));
-				while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
+				while (!rest.every((gap) => named.has(gap))) {
+					const gap = String(await drop());
+					expect(named).not.toContain(gap);
+					named.add(gap);
+				}
 				// Nothing more: the next drop is a new one.
 				while (topPolicy(sub.track.subscription.peek())?.priority !== 3) await sub.track.subscription.changed();
 				hooks.dropTrackGroups(sub.track, 1041n, 1060n, { reason: "drop" });
 				expect(await drop()).toEqual([1041n, 1060n]);
 			} finally {
 				await sub.close();
-				installed.close();
 			}
 		});
 	}
@@ -4475,7 +4657,6 @@ test("lite draft-06: a narrowed budget leaves cached history for a later widenin
 for (const stale of [false, true]) {
 	test(`lite draft-06: a drop reaching the start after it resolved is named${stale ? " unless stale" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4500,7 +4681,6 @@ for (const stale of [false, true]) {
 			expect(await drop()).toEqual([1001n, 1020n]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -4511,7 +4691,6 @@ for (const stale of [false, true]) {
 for (const routed of [false, true] as const) {
 	test(`lite draft-06: a lowered start names only the drops within its end${routed ? " on a front" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4553,7 +4732,6 @@ for (const routed of [false, true] as const) {
 			]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -4564,7 +4742,6 @@ for (const routed of [false, true] as const) {
 // `a_lowered_start_names_a_stale_verdict_it_passes`.
 test("lite draft-06: a lowered start names a stale verdict it passes", async () => {
 	// Frozen, so no group goes stale by its arrival while the test runs.
-	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4593,7 +4770,6 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 		expect(named).toContain(stale);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -4603,7 +4779,6 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 // `a_lowered_start_judges_its_drops_within_the_raised_end`.
 test("lite draft-06: a lowered start judges its drops within the raised end", async () => {
 	// Frozen, so no group goes stale by its arrival while the test runs.
-	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4643,7 +4818,6 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 		expect(named).not.toContain(String([key, key + 1n]));
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -4656,7 +4830,6 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 for (const restated of [false, true]) {
 	test(`lite draft-06: a widened budget names no history below a copy's feed${restated ? " restated" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4695,7 +4868,6 @@ for (const restated of [false, true]) {
 			expect(await drop()).toEqual([1001n, 1020n]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -5262,8 +5434,7 @@ test.each(["open", "ended", "skipped"])(
 
 for (const version of [Version.DRAFT_03, Version.DRAFT_04, Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`Report consumes PROBE targets and observes their FIN (${version})`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN_05, { stats: { estimatedSendRate: 1_000_000, smoothedRtt: 12 } });
 		const publisher = new Publisher(pair.server, version, randomHop());
 		const client = await Stream.open(pair.client, { version });
@@ -5288,15 +5459,13 @@ for (const version of [Version.DRAFT_03, Version.DRAFT_04, Version.DRAFT_05, Ver
 			await serving;
 			reset.mockRestore();
 			close.mockRestore();
-			installed.close();
 		}
 	});
 }
 
 for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`malformed SUBSCRIBE_UPDATE closes the session after request setup (${version})`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN_05);
 		const origin = new OriginProducer();
 		const broadcast = publish(origin, Path.from("test"));
@@ -5327,7 +5496,6 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 			pair.client.close();
 			await serving;
 			close.mockRestore();
-			installed.close();
 		}
 	});
 }
@@ -5872,6 +6040,301 @@ test("a lite-07 claim filed above the handle's root is no more above than the pa
 		}
 		const told = msgs.flatMap((msg) => (msg.status === "start" ? [`${msg.suffix} above ${msg.claim.above}`] : []));
 		expect(told).toEqual([" above 0"]);
+	} finally {
+		claim.close();
+		close();
+		origin.close();
+	}
+});
+
+// A handle limited to exact `room` shows a lite-07 peer the claim at `room`, never the one beneath it.
+test("a lite-07 answer through an exact scope shows no claim beneath its paths", async () => {
+	const origin = new OriginProducer();
+	const room = origin.claim(Path.from("room"));
+	const beneath = origin.claim(Path.from("room/private"));
+	const { next, ok, close } = routedAnswer(origin.scopeExact(Path.empty(), [Path.from("room")]));
+	try {
+		await ok();
+		const msgs: AnnounceBroadcast[] = [];
+		for (;;) {
+			const msg = await next();
+			msgs.push(msg);
+			if (msg.status === "synced") break;
+		}
+		const told = msgs.flatMap((msg) => (msg.status === "start" ? [`${msg.suffix} above ${msg.claim.above}`] : []));
+		expect(told).toEqual(["room above 0"]);
+	} finally {
+		room.close();
+		beneath.close();
+		close();
+		origin.close();
+	}
+});
+
+// The claim at exact `room` is not shown at a prefix asked beneath it, which the handle never
+// reaches, whatever the grant; between nested exact paths it is, since it serves the deeper one.
+test("a lite-07 answer through an exact scope shows no covering claim beneath its paths", async () => {
+	const cases: [string[], string, string | undefined, string[]][] = [
+		[["room"], "room/private", undefined, []],
+		[["room"], "room", undefined, ["room above 0"]],
+		[["room"], "", "room/private", []],
+		[["room", "room/a/b"], "room/a", undefined, ["room/a above 1"]],
+		[["room", "room/a/b"], "room/a/b/c", undefined, []],
+		[["room", "room/a/b"], "room/x", undefined, []],
+	];
+	for (const [paths, asked, granted, told] of cases) {
+		for (const published of [false, true]) {
+			const origin = new OriginProducer();
+			const room = published ? publish(origin, Path.from("room")) : origin.claim(Path.from("room"));
+			const grant = granted === undefined ? undefined : new Signal<Grant | undefined>(grantOf(granted));
+			const exact = origin.scopeExact(
+				Path.empty(),
+				paths.map((path) => Path.from(path)),
+			);
+			const { next, ok, close } = routedAnswer(exact, grant, Path.from(asked));
+			try {
+				await ok();
+				const starts: string[] = [];
+				for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+					if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+				}
+				expect([paths, asked, starts]).toEqual([paths, asked, told]);
+			} finally {
+				room.close();
+				close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// The same before lite-07, for a prefix scope too.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a scope shows no covering claim where it reaches nothing (version %s)",
+	async (version) => {
+		using clock = manual();
+		const exact = (...paths: string[]) => ({ paths, exact: true });
+		const prefixes = (...paths: string[]) => ({ paths, exact: false });
+		const cases: [{ paths: string[]; exact: boolean }, string, boolean][] = [
+			[exact("room"), "room/private", false],
+			[exact("room"), "room", true],
+			[exact("room", "room/a/b"), "room/a", true],
+			[exact("room", "room/a/b"), "room/a/b/c", false],
+			[prefixes("room/a"), "room/private", false],
+			[prefixes("room/a"), "room/a/b", true],
+		];
+		for (const [scope, asked, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin.claim(Path.from("t/room"));
+			const paths = scope.paths.map((path) => Path.from(path));
+			const scoped = scope.exact
+				? origin.scopeExact(Path.from("t"), paths)
+				: origin.scope(Path.from("t"), Path.Prefixes.parse(paths));
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([scope, asked, written > before]).toEqual([scope, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// A claim from an exact scope covering the asked prefix from above is shown only when it serves a
+// path there that the publishing scope may ask for, as Rust's cursor rooted there shows it.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a covering exact claim is shown only where it serves the publishing scope (version %s)",
+	async (version) => {
+		using clock = manual();
+		// What the claim's scope and the publishing scope are limited to, and whether a peer asking
+		// for `room/a` is told the claim.
+		const cases: [string[], string[], boolean][] = [
+			[["room", "room/a"], ["room", "room/a/b"], false],
+			[["room", "room/a"], ["room", "room/a"], true],
+		];
+		for (const [claimed, publishing, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin
+				.scopeExact(
+					Path.from("t"),
+					claimed.map((path) => Path.from(path)),
+				)
+				.claim(Path.from("room"));
+			const scoped = origin.scopeExact(
+				Path.from("t"),
+				publishing.map((path) => Path.from(path)),
+			);
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from("room/a")), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([claimed, publishing, written > before]).toEqual([claimed, publishing, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a claim from an exact scope is shown at each exact path it serves (version %s)",
+	async (version) => {
+		using clock = manual();
+		for (const [root, asked, told] of [
+			["", "room/a/b", true],
+			["room/a", "b", true],
+			["", "room", true],
+			["", "room/a/x", false],
+			["room/a", "x", false],
+		] as const) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const claim = origin
+				.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+				.claim(Path.from("room"));
+			const served = origin.scope(Path.from(root), Path.Prefixes.all());
+			const publisher = new Publisher(pair.server, version, randomHop(), served.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			claim.close();
+			await clock.advance(Duration.millis(1000));
+			expect([root, asked, written > before]).toEqual([root, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// A broadcast from an exact scope claims nothing beneath its own path, so a peer asking there is
+// shown the broader claim its request resolves to.
+test("a lite-07 answer beneath a broadcast from an exact scope shows the broader claim", async () => {
+	for (const [limited, asked, shown] of [
+		[true, "room/x", "claim"],
+		[true, "room", "room"],
+		[false, "room/x", "room"],
+	] as const) {
+		const origin = new OriginProducer();
+		const claim = origin.claim(Path.empty());
+		const handle = limited ? origin.scopeExact(Path.empty(), [Path.from("room")]) : origin;
+		const room = handle.route(Path.from("room"));
+		const { next, ok, close } = routedAnswer(origin, undefined, Path.from(asked));
+		try {
+			await ok();
+			const { identity } = shown === "claim" ? claim : room;
+			expect(await next()).toMatchObject({ status: "start", suffix: asked, identity });
+			expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		} finally {
+			room.close();
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
+// A claim from an exact scope is shown to a lite-07 peer at each exact path it is filed at, as
+// many segments above it as it lies beneath the claim's prefix, and only where it serves a path the
+// peer may ask for. Mirrors the Rust `a_claim_through_exact_paths_is_told_at_each_on_lite07`.
+test("a lite-07 answer shows a claim from an exact scope at each of its paths", async () => {
+	for (const [root, asked, told] of [
+		["", "", ["room above 0", "room/a/b above 2"]],
+		["", "room", ["room above 0", "room/a/b above 2"]],
+		["", "room/a", ["room/a/b above 2"]],
+		["", "room/a/b", ["room/a/b above 2"]],
+		["", "room/b", []],
+		// No more above than the path is beneath the handle's root.
+		["room/a", "", ["b above 1"]],
+		["room/a/b", "", [" above 0"]],
+	] as const) {
+		const origin = new OriginProducer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const claim = exact.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all());
+		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
+		try {
+			await ok();
+			const starts: string[] = [];
+			for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+				if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+			}
+			expect([root, asked, starts.sort()]).toEqual([root, asked, [...told]]);
+		} finally {
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
+// A peer answered through a scope limited to exact `room/y` is shown nothing of a claim through
+// exact `room`, which serves nothing it may ask for. Mirrors the Rust `disjoint` on lite-07.
+test("a lite-07 answer shows no claim from a disjoint exact scope", async () => {
+	const origin = new OriginProducer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room")]).claim(Path.empty());
+	const answered = origin.scopeExact(Path.empty(), [Path.from("room/y")]);
+	const { next, ok, close } = routedAnswer(answered);
+	try {
+		await ok();
+		expect(await next()).toEqual({ status: "synced", prefix: 0n });
 	} finally {
 		claim.close();
 		close();
@@ -6453,6 +6916,16 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		const missResponses = await oneShot(1n, { absolute: 500n, frame: 0 }, { absolute: 501n, frame: 0 });
 		// No group starts there: a key inside a whole group's span is skipped.
 		expect(missResponses.some((r) => "skip" in r)).toBe(true);
+		// So is one there partway through, or at the span's first inner start: the skip names the
+		// starts asked, whatever frame the Position names. Mirrors the Rust
+		// `lite07_a_bounded_position_inside_a_span_settles_live`.
+		for (const [id, at, frame] of [
+			[8n, 500n, 2],
+			[9n, 1n, 0],
+		] as const) {
+			const inside = await oneShot(id, { absolute: at, frame }, { absolute: 501n, frame: 0 });
+			expect(inside.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", at, 501n]]);
+		}
 
 		// 3) Frame slice [Position(0, 1), Position(0, 3)) delivers f1, f2 and closes with bare FIN (NO GROUP_END).
 		const sliceGroup = readGroup();
@@ -6623,6 +7096,107 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 	}
 });
 
+test("lite-07 bounded Position inside a lone or open whole span settles live", async () => {
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	// Only group 0 exists, finished at 1000: no successor group is appended.
+	const g0 = hooks.createEmpty(track, 0n);
+	g0.writeFrame(textFrame("f0", Timestamp.fromMillis(0)));
+	g0.writeFrame(textFrame("f1", Timestamp.fromMillis(50)));
+	g0.finishAt(1000n);
+
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				const typ = await s.reader.u53();
+				if (typ === 2) {
+					const sub = await Subscribe.decode(s.reader, version);
+					void publisher.runSubscribe(sub, s);
+				}
+			}
+		} catch {}
+	})();
+
+	const uniReader = pair.client.incomingUnidirectionalStreams.getReader();
+
+	const oneShot = async (
+		id: bigint,
+		ranges: {
+			start: { absolute: bigint; frame: number };
+			end: { absolute: bigint; frame: number };
+		}[],
+	) => {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id,
+			broadcast: Path.from("room"),
+			track: "video",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges,
+		});
+		const bytes = await Writer.collect(version, async (w) => {
+			await w.u53(2);
+			await msg.encode(w, version);
+		});
+		await s.writer.write(bytes);
+		s.writer.close();
+		const responses = [];
+		for (;;) {
+			const resp = await decodeSubscribeResponseMaybe(s.reader, version);
+			if (!resp) break;
+			responses.push(resp);
+		}
+		return responses;
+	};
+
+	try {
+		// 1) Lone finished group [0, 1000) with no successor: Position(500, 0)..Position(501, 0) settles live.
+		const lone = await oneShot(0n, [{ start: { absolute: 500n, frame: 0 }, end: { absolute: 501n, frame: 0 } }]);
+		expect(lone.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 500n, 501n]]);
+
+		// 2) Frame-limited slice on group 0 sends bare FIN (no GROUP_END), so inner 500..501 is still skipped.
+		const sliceStream = uniReader.read();
+		const sliced = await oneShot(1n, [
+			{ start: { absolute: 0n, frame: 0 }, end: { absolute: 0n, frame: 1 } },
+			{ start: { absolute: 500n, frame: 0 }, end: { absolute: 501n, frame: 0 } },
+		]);
+		expect(sliced.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 500n, 501n]]);
+		expect((await sliceStream).done).toBe(false);
+
+		// 3) Open group 1000 parks the inner Position request until finishAt(2000n) wakes and closes it.
+		const g1000 = track.appendGroup(textFrame("g1", Timestamp.fromMillis(1000)));
+		let settled = false;
+		const pending = oneShot(2n, [
+			{ start: { absolute: 1100n, frame: 0 }, end: { absolute: 1200n, frame: 0 } },
+		]).then((responses) => {
+			settled = true;
+			return responses;
+		});
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(settled).toBe(false);
+		g1000.finishAt(2000n);
+		const woken = await pending;
+		expect(woken.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 1100n, 1200n]]);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
 test("lite-07 origin with no fill handler finds a fetched group it skipped not found", async () => {
 	// Mirrors the Rust `remove_fetch::an_origin_fetch_of_a_skipped_group_is_not_found`: a FETCH of
 	// the group is not found, so a bounded SUBSCRIBE of it is too, rather than wait on a group the
@@ -6751,6 +7325,9 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	const watching = track.demand().wanted.subscribe((value) => wanted.push(value));
 	const live: boolean[] = [];
 	const watchingLive = track.subscription.subscribe((value) => live.push(value !== undefined));
+	// The wire's aggregate, which a requested track's handler reads, leaves those fetches out too.
+	const requested: boolean[] = [];
+	const watchingRequested = hooks.requested(track).subscribe((value) => requested.push(value !== undefined));
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const serveBidi = (async () => {
 		const reader = pair.server.incomingBidirectionalStreams.getReader();
@@ -6821,11 +7398,13 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(served).toEqual([0n, 1n]);
 		expect(wanted).not.toContain(true);
 		expect(live).not.toContain(true);
+		expect(requested).not.toContain(true);
 
 		// 2) Group 2, past the newest, waits for live production, and asks for it.
 		const past = fetch(2n, 2n);
 		for (let i = 0; i < 5; i++) await yieldNow();
 		expect(track.demand().wanted.peek()).toBe(true);
+		expect(hooks.requested(track).peek()).toBeDefined();
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
 		// The group stream can still be in flight once its subscribe stream ends.
@@ -6834,6 +7413,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	} finally {
 		watching();
 		watchingLive();
+		watchingRequested();
 		pair.client.close();
 		pair.server.close();
 		await serveBidi;

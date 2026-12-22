@@ -98,8 +98,11 @@ class GroupProducer:
     def skip(self) -> None:
         """Give up this group for good: it will never be produced.
 
-        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
-        the group finished, since it was produced after all.
+        Its readers end with a skip, and creating it again fails while fresh Max Age and the bounded
+        retired skip history retain the verdict. Once both indexes forget it, an old group may be
+        admitted again. Keep a sufficiently long history handler authoritative for retired read
+        verdicts and preserve skipped keys across replay. Raises ``moq.Error.Closed`` once the group
+        finished, since it was produced after all.
         """
         self._inner.skip()
 
@@ -282,6 +285,21 @@ class Fill:
         return self._inner.start()
 
     @property
+    def floor(self) -> int:
+        """The oldest group the first group may start at.
+
+        :attr:`start`'s group, unless that is a reader's time start no cached group places: then
+        the first group is the one containing the time, the newest starting at or before it, from
+        the floor up. A handler with an index may :meth:`accept` that group, or drop the start's
+        key when none from the floor does; one knowing groups only by key serves the start as
+        any other. A drop starts the reader at the group just below the floor, at its end once
+        that group ended whole at or before the time, or past the time when the floor is 0.
+        Readers still want the start's key, not the group answering it, so watch
+        :meth:`is_wanted` and :meth:`unwanted` on the start's key while serving that group.
+        """
+        return self._inner.floor()
+
+    @property
     def end(self) -> int:
         """The exclusive end group."""
         return self._inner.end()
@@ -365,9 +383,11 @@ class TrackRequests(_Stream[Fill]):
     async def requested_fill(self) -> Fill | None:
         """Wait for the next fill.
 
-        Returns ``None`` when the track or its broadcast closes. Raises the track's error on
-        abort and ``Error.Cancelled`` on explicit :meth:`cancel`. This handler doesn't keep the
-        track open. A finished track stays available for late readers until its broadcast closes.
+        Returns ``None`` when the broadcast closes, or when a reader still on the track renews it,
+        whose next producer's own handler serves it. Raises the track's error on abort and
+        ``Error.Cancelled`` on explicit :meth:`cancel`. This handler doesn't keep the track live:
+        once the track closes, finished or not, it goes on serving the groups below where the
+        track ended until then.
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)
@@ -384,9 +404,12 @@ class TrackRequests(_Stream[Fill]):
     def skip_groups(self, start: int, end: int) -> None:
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
 
-        Below the newest group or not: readers move past them. A skip is final: creating a group
-        there then fails, while a group already finished keeps what it is and one still being
-        written ends skipped.
+        Below the newest group or not: readers move past them. A fresh skip is protected through
+        the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+        indexes forget it, creating a group there may succeed again. A group already finished
+        keeps what it is and one still being written ends skipped. Keep a sufficiently long
+        history handler authoritative for retired read verdicts and preserve skipped keys across
+        replay.
         """
         self._inner.skip_groups(start, end)
 

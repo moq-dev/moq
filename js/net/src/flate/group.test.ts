@@ -1,4 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { StreamCode } from "../error.ts";
 import { Producer as Group } from "../group.ts";
 import { hooks } from "../internal.ts";
@@ -6,6 +8,14 @@ import { Timestamp } from "../time.ts";
 import { Producer as Track } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const payload = new TextEncoder().encode("one shared compression window ".repeat(100));
 

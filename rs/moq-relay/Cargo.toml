@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -53,6 +53,7 @@ hyper = { workspace = true }
 # `server-auto` reclaims the socket from under the auto builder `axum_server` serves with.
 hyper-util = { workspace = true, features = ["server-auto"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
+kixel-net = { workspace = true }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
@@ -62,7 +63,7 @@ moq-stats = { workspace = true, features = ["async"] }
 moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
-qmux = { workspace = true }
+qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 reqwest-middleware = "0.5"
@@ -71,7 +72,6 @@ rustls = { version = "0.23", features = ["std"], default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["json", "base64"] }
-socket2 = { workspace = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -103,8 +103,10 @@ sd-notify = { workspace = true }
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 kongest = { path = "../kongest" }
+# relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
+kuic = { path = "../kuic", features = ["_retransmits"] }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
@@ -113,6 +115,7 @@ moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 pem = { workspace = true }
+proptest = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
@@ -139,6 +142,10 @@ socket2 = { workspace = true, features = ["all"] }
 libc = { workspace = true }
 
 [[bench]]
+name = "activity"
+harness = false
+
+[[bench]]
 name = "http_idle"
 harness = false
 
@@ -157,6 +164,17 @@ required-features = ["test-support"]
 
 [[bench]]
 name = "relay_endpoints"
+harness = false
+required-features = ["test-support"]
+
+# A relay crashing under a reconnecting fleet, on kio's simulator.
+[[bench]]
+name = "relay_reconnect_burst"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "relay_sim"
 harness = false
 required-features = ["test-support"]
 

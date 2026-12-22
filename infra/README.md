@@ -59,7 +59,7 @@ names the Environment, and a branch that is not on the list fails to start it.
 
 | Environment | Deployable from | Holds |
 | --- | --- | --- |
-| `bot` | `main`, `release`, `moq-ffi-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
+| `bot` | `main`, `release`, `moq-ffi-v*`, `moq-cli-v*`, `moq-relay-v*`, `moq-gst-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
 | `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
 | `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
 | `cache-write` | `main`, binary release tags | The Nix cache write keys ([below](#bootstrapping-the-nix-cache)) |
@@ -72,9 +72,9 @@ names the Environment, and a branch that is not on the list fails to start it.
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
 reusable workflows or dispatches them with `--ref` naming the tag or `release`
-(`sh/gh/trigger-repo-publish.sh`). The `workflow_run` publishers that remain
-need only the moq-bot key and name `bot`. `publish` admits only `release` and
-the release tags.
+(`sh/gh/trigger-repo-publish.sh`). The one `workflow_run` publisher left,
+`release-py.yml`, names `pypi`, which holds no secrets. `publish` admits only
+`release` and the release tags.
 A job that needs only the moq-bot key, such as Dependabot's, names `bot`; the merge queue's
 build holds no secrets, and the queue watcher runs on the maintainer's host, outside Actions. A job that also runs dry on other refs names the Environment
 only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
@@ -232,34 +232,28 @@ build closure from `nix develop --profile`, uploading only missing paths, plus
 `moq-libav`, its wasm build, and its downloaded sources, which `bun install`
 builds outside the dev shell. Both Linux runners also publish the pinned
 `.#swole` benchmark runner for Instructions and Weekly.
-An independent x86 Linux job builds and pushes
-the `moq-relay`, `moq`, and `moq-boy` closures that Smoke's nix channel and
-demo deploys pin by commit (`just gh cache-rev`), which read them without
-write keys. They build one derivation per crate (`nix/crates.nix`), and the
-crates they link (`.#<package>.deps`) are published first, so a later build
-rebuilds only the crates whose source, features, or dependencies changed. The other
-platforms have no Smoke nix lane. Runtime warms serialize: the active run
-finishes and new pushes replace only the pending run, avoiding duplicate
-builds without starving publication or delaying the dev-shell matrix.
-Its lifecycle rule (`infra/nix/lifecycle.json`) hides each object 14 days
-after its newest upload and deletes it a day later. `nix copy` never re-uploads a path the bucket already has, so a
-path many commits reuse keeps its first upload's age. Each job therefore
-records the store paths it pushed under `roots/<commit>/`, the runtime job its
-dependency crates too, since no runtime closure references them, then copies every
-object in that commit's recorded closures that is over a week old onto itself,
-restarting its age; it fails if any is already gone. The newest cached
-commit, the one Smoke pins, therefore substitutes in full while `main` keeps
-merging; older commits' paths still expire. `flake.nix` sets `fallback = true` because
-that expiry can remove a path before one that depends on it.
 
-The dev-shell matrix is its own workflow, `cache-warm.yml`: it runs only for a
-push that changed its inputs (the `paths` list there) or a dispatch, and keeps
-one active and one pending run per runner. The runtime job stays in `cache.yml`
-and runs on every push, so a `cache.yml` run's success still means its runtime
-closures are published. A push that skips the matrix refreshes no dev-shell
-paths, and a refresh restarts only objects already a week old, so after 7 to 14
-days without a change to its inputs they expire; the next such push or a
-dispatch of Cache warm republishes them.
+On every push to `main`, `cache.yml` publishes `moq-relay`, `moq`, `moq-boy`
+and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active
+upload while newer pushes replace only its pending job. Smoke's Nix lane uses
+`just gh cache-rev` to pin the newest push whose x86_64 job succeeded, even if
+the ARM job failed or is still running. Each package builds one derivation per
+crate (`nix/crates.nix`). Publishing `.#<package>.deps` first lets later builds
+reuse unchanged crates even if the package build fails.
+
+The CI bucket's lifecycle rule (`infra/nix/lifecycle.json`) hides each object
+14 days after its newest upload and deletes it a day later. `nix copy` skips
+existing paths, so a reused path keeps its first upload's age. Each job records
+its store paths under `roots/<commit>/runtime-<system>` or
+`roots/<commit>/dev-<system>`. Runtime manifests include dependency crates
+because the runtime closures do not reference them. Each job refreshes only
+its own manifest and closures, copying objects over a week old onto themselves
+to restart their age. A missing object fails that job. Older commits can lose
+paths before their dependents expire, so `flake.nix` sets `fallback = true`.
+
+`cache-warm.yml` keeps one active and one pending run per runner. A push that
+skips the dev-shell matrix leaves its objects to expire 7 to 14 days after the
+last refresh. The next input change or manual dispatch republishes them.
 
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody
@@ -428,8 +422,8 @@ All of this runs once and is done, except where marked.
    To rotate it, create a new key, replace both secrets, rerun a publish, then
    delete the old key.
 
-3. **Serve it.** With a `CLOUDFLARE_API_TOKEN` that may edit moq.dev's DNS,
-   Transform Rules, and Config Rules:
+3. **Serve it.** Supply a dedicated scoped `CLOUDFLARE_API_TOKEN` holding only
+   DNS Write, Zone Transform Rules Write, and Config Settings Write on `moq.dev`:
 
    ```bash
    just infra maven serve
@@ -438,8 +432,11 @@ All of this runs once and is done, except where marked.
 
    It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
    `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
-   Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
-   permissions on moq.dev. (Done 2026-11-29.)
+   Cloudflare validates against B2's certificate for the CNAME target. To rotate
+   the token, create a new scoped token with those three grants, run
+   `just infra maven serve` with it, verify the proxied CNAME, rewrite, strict
+   TLS rule, and served `maven-metadata.xml`, and only then revoke the previous
+   token. (Done 2026-11-29; verified with dedicated scoped grants 2026-12-17.)
 
 ## The Pages report bucket
 
@@ -525,8 +522,9 @@ release in flight between steps 3 and 5.
 
 4. **Cut over moq.dev.** In moq-dev/moq.dev's `worker/vanity.ts`, serve
    `<meta name="go-import" content="moq.dev/moq-ffi mod https://go.moq.dev">`
-   for `/moq-ffi` and drop its `go-source` tag, since the generated `moq.go`
-   lives in no repository. Allow an hour for the cached page to expire
+   for `/moq-ffi` and every path under it (the `/moq-ffi/lib/<goos>_<goarch>`
+   modules resolve through the same tag), and drop its `go-source` tag, since
+   the generated `moq.go` lives in no repository. Allow an hour for the cached page to expire
    before verifying direct downloads.
 
 5. **Catch up and verify the paths users take**, from a clean module cache:

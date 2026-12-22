@@ -1,4 +1,4 @@
-//! A capped grant over QUIC is admitted and holds its session to its caps, and every
+//! QMux and QUIC enforce live grants in both directions. Every QUIC
 //! session holds only the SETUP window until it is admitted, on kio's QUIC simulator and
 //! the io_uring workers alike.
 //!
@@ -33,11 +33,10 @@ fn grant(publish: Option<u64>, subscribe: Option<u64>) -> moq_auth::Grant {
 	grant
 }
 
-/// Where a relay's QUIC listener is, and the clients and sockets that reach it.
+/// Where a relay's listener is, and the clients and sockets that reach it.
 enum Dial {
 	/// Real sockets on loopback.
-	#[cfg(uring)]
-	Real(u16),
+	Real(url::Url),
 	/// A simulated host serving at `addr`, trusting `fingerprints`.
 	#[cfg(feature = "test-support")]
 	Sim {
@@ -52,8 +51,7 @@ impl Dial {
 	fn client(&self, host: std::net::IpAddr) -> moq_tokio::Client {
 		let _ = host;
 		match self {
-			#[cfg(uring)]
-			Dial::Real(_) => {
+			Dial::Real(..) => {
 				let mut config = moq_tokio::connect::Config::default();
 				config.tls.insecure = Some(true);
 				config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
@@ -79,8 +77,7 @@ impl Dial {
 
 	fn addr(&self) -> SocketAddr {
 		match self {
-			#[cfg(uring)]
-			Dial::Real(port) => ([127, 0, 0, 1], *port).into(),
+			Dial::Real(url) => ([127, 0, 0, 1], url.port().unwrap()).into(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { addr, .. } => *addr,
 		}
@@ -88,8 +85,7 @@ impl Dial {
 
 	fn url(&self) -> url::Url {
 		match self {
-			#[cfg(uring)]
-			Dial::Real(port) => format!("https://localhost:{port}/room").parse().unwrap(),
+			Dial::Real(url) => url.clone(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { addr, .. } => format!("moqt://{addr}/room").parse().unwrap(),
 		}
@@ -99,8 +95,7 @@ impl Dial {
 	fn endpoint(&self, host: std::net::IpAddr) -> driver::endpoint::Endpoint {
 		let _ = host;
 		let socket: driver::endpoint::Socket = match self {
-			#[cfg(uring)]
-			Dial::Real(_) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+			Dial::Real(..) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
 			#[cfg(feature = "test-support")]
 			Dial::Sim { network, .. } => (Box::new(network.bind(SocketAddr::new(host, 4433)))
 				as Box<dyn driver::endpoint::AsyncUdpSocket>)
@@ -116,16 +111,27 @@ async fn connect(
 	client: moq_tokio::Client,
 	admissions: &mut Admissions,
 	grant: moq_auth::Grant,
-) -> moq_tokio::Connection {
+) -> (moq_tokio::Connection, moq_auth::lease::Producer) {
+	// Exercise both admission and a live revalidation on every QMux listener.
+	let revalidate = matches!(dial, Dial::Real(url) if url.scheme() != "https") && grant.subscribe.rate.is_some();
+	let mut initial = grant.clone();
+	if revalidate {
+		initial.subscribe.rate = None;
+	}
+	let (producer, consumer) = moq_auth::lease::Producer::new(initial);
 	let connecting = client.connect(dial.url());
 	let admitting = async {
 		let admission = admissions.next().await.expect("admission");
-		admission.grant(moq_auth::lease::Consumer::fixed(grant));
+		admission.grant(consumer);
 	};
 	let (connection, ()) = kio::clock::timeout(TIMEOUT, async { tokio::join!(connecting, admitting) })
 		.await
 		.expect("connect timeout");
-	connection.expect("connect failed")
+	let connection = connection.expect("connect failed");
+	if revalidate {
+		producer.update(grant);
+	}
+	(connection, producer)
 }
 
 /// Publish one [`FRAME`] on `<path>/video` from the host at `publisher`, and how long a
@@ -212,6 +218,75 @@ async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std:
 	)
 	.await;
 	[published, subscribed]
+}
+
+async fn qmux(scheme: &'static str) {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let mut config = moq_relay::Config::default();
+	config.listen.tls.generate = vec!["localhost".into()];
+	let addr = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	#[cfg(unix)]
+	let dir = tempfile::tempdir_in("/tmp").unwrap();
+	match scheme {
+		#[cfg(unix)]
+		"unix" => config.listen.unix.bind = Some(dir.path().join("relay.sock")),
+		"ws" => {
+			config.web.ws = true;
+			config.web.http.listen = addr;
+		}
+		_ => {
+			config.listen.tcp.bind = addr;
+			config.listen.tcp.tls = Some(scheme == "tls");
+		}
+	}
+	let mut relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
+	let mut admissions = relay.admissions().unwrap();
+	let url = match scheme {
+		#[cfg(unix)]
+		"unix" => format!("unix://{}/relay.sock", dir.path().display()),
+		"ws" => format!("ws://localhost:{}/room", relay.web_addrs().http.unwrap().port()),
+		_ => format!("{scheme}://localhost:{}/room", relay.tcp_addr().unwrap().port()),
+	};
+	let dial = Dial::Real(url.parse().unwrap());
+	let running = tokio::spawn(relay.run());
+	let hosts = [std::net::Ipv4Addr::LOCALHOST.into(); 2];
+	for elapsed in held_to_its_caps(&dial, &mut admissions, hosts).await {
+		assert!(elapsed >= LEAST, "{scheme} moved {FRAME} bytes in {elapsed:?}");
+	}
+	transfer(
+		"uncapped",
+		&dial,
+		&mut admissions,
+		hosts,
+		grant(None, None),
+		grant(None, None),
+	)
+	.await;
+	running.abort();
+	let _ = running.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn qmux_unix() {
+	qmux("unix").await;
+}
+
+#[tokio::test]
+async fn qmux_tcp() {
+	qmux("tcp").await;
+}
+
+#[tokio::test]
+async fn qmux_tls() {
+	qmux("tls").await;
+}
+
+#[tokio::test]
+async fn qmux_websocket() {
+	qmux("ws").await;
 }
 
 /// Before admission the relay credits only the SETUP window, so a client cannot bank
@@ -390,7 +465,13 @@ mod uring {
 		};
 		let mut admissions = relay.admissions().expect("embedded auth");
 		let running = tokio::spawn(relay.run());
-		for elapsed in super::held_to_its_caps(&Dial::Real(port), &mut admissions, [HOST; 2]).await {
+		for elapsed in super::held_to_its_caps(
+			&Dial::Real(format!("https://localhost:{port}/room").parse().unwrap()),
+			&mut admissions,
+			[HOST; 2],
+		)
+		.await
+		{
 			assert!(elapsed >= LEAST, "{FRAME} bytes took only {elapsed:?}");
 		}
 		running.abort();
@@ -404,7 +485,12 @@ mod uring {
 		};
 		let mut admissions = relay.admissions().expect("embedded auth");
 		let running = tokio::spawn(relay.run());
-		super::window_opens_once_admitted(&Dial::Real(port), &mut admissions, HOST).await;
+		super::window_opens_once_admitted(
+			&Dial::Real(format!("https://localhost:{port}/room").parse().unwrap()),
+			&mut admissions,
+			HOST,
+		)
+		.await;
 		running.abort();
 		let _ = running.await;
 	}

@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { Wall, wall } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { type Installed, Wall, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { base64url, CompactSign, exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { Algorithm } from "./algorithm.ts";
@@ -56,10 +56,18 @@ async function generateAsymmetricKeyPair(
 	};
 }
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 test("verify refuses unsafe signed payloads without dropping their restrictions", async () => {
-	const clock = new Manual();
 	clock.stepWall(Wall.unixMillis(1_000_000));
-	const installed = clock.install();
 	try {
 		const key = Key.parse(encodeJwk(testKey));
 		const secret = new TextEncoder().encode("test-secret-that-is-long-enough-for-hmac-sha256");
@@ -105,7 +113,6 @@ test("verify refuses unsafe signed payloads without dropping their restrictions"
 			Key.verify(key, await signed({ publish: [""] }, { alg: "HS384", kid: testKey.kid })),
 		).rejects.toThrow();
 	} finally {
-		installed.close();
 	}
 });
 

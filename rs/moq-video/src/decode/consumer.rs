@@ -258,8 +258,9 @@ impl Consumer {
 		&self.options
 	}
 
-	/// Current playout target from encoded arrivals, excluding the encoder's catalog delay.
-	/// Pass this plus the encoder delay to [`moq_mux::sync::Track::set_target`] for shared playback.
+	/// Current network playout target from encoded arrivals, excluding the encoder's catalog delay.
+	/// Pass this as `Delay::network` and the encoder delay as `Delay::extra` to
+	/// [`moq_mux::sync::Track::set_estimated_delay`] for shared playback, which eases video onto it.
 	pub fn delay(&self) -> Duration {
 		self.tuning.lock().delay
 	}

@@ -23,9 +23,11 @@ import {
 	Application,
 	type JSONOutput,
 	normalizePath,
+	type ProjectReflection,
 	type Reflection,
 	type ReflectionGroup,
 	ReflectionKind,
+	ReflectionType,
 	type TypeDocOptions,
 	TypeScript as ts,
 	ValidatingFileRegistry,
@@ -67,7 +69,8 @@ export async function generate(
 	// typedoc-vitepress-theme declares `docsRoot` without typing it.
 	const options: TypeDocOptions & PluginOptions & { docsRoot: string } = {
 		entryPointStrategy: "packages",
-		entryPoints: packages,
+		// Globs, so `/` separators even on Windows.
+		entryPoints: packages.map(normalizePath),
 		// Each package converts with these alone.
 		packageOptions: {
 			// `@internal` is how the workspace hides a symbol (`stripInternal`).
@@ -110,7 +113,7 @@ export async function generate(
 	app.renderer.on(MarkdownPageEvent.END, finish);
 
 	const dirs = new Map<string, string>();
-	for (const dir of packages) dirs.set(manifest(dir).name, relative(root, dir));
+	for (const dir of packages) dirs.set(manifest(dir).name, normalizePath(relative(root, dir)));
 	app.on(Application.EVENT_PROJECT_REVIVE, (project) => {
 		// Packages mode names a package's `.` entrypoint "" and the rest by subpath; name each by its import specifier.
 		for (const pkg of project.children ?? []) {
@@ -158,9 +161,39 @@ export async function generate(
 	if (!project) throw new Error("TypeDoc: conversion failed");
 	app.validate(project);
 	check();
+	const missing = undocumented(project);
+	if (missing.length) throw new Error(`TypeDoc: ${missing.length} undocumented:\n${missing.join("\n")}`);
 	await app.generateOutputs(project);
 	check();
 }
+
+/** Each public declaration in a package's own source without a comment, as `path:line:character name`. */
+function undocumented(project: ProjectReflection): string[] {
+	const documented = new Map<string, boolean>();
+	for (const reflection of Object.values(project.reflections)) {
+		if (!reflection.isDeclaration() || reflection.inheritedFrom || reflection.flags.isPrivate) continue;
+		if (reflection.kindOf(SKIPPED)) continue;
+		// A comment on any signature documents the declaration, as TypeDoc renders it there.
+		const signatures = [
+			...reflection.getAllSignatures(),
+			...(reflection.type instanceof ReflectionType ? reflection.type.declaration.getAllSignatures() : []),
+		];
+		const has = reflection.hasComment() || signatures.some((signature) => signature.hasComment());
+		for (const { fileName, line, character } of reflection.sources ?? []) {
+			if (fileName.includes("node_modules/")) continue;
+			const key = `${fileName}:${line}:${character + 1} ${reflection.name}`;
+			documented.set(key, has || documented.get(key) === true);
+		}
+	}
+	return [...documented]
+		.filter(([, has]) => !has)
+		.map(([key]) => key)
+		.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+}
+
+/** Kinds documented elsewhere: a module by its `@module` block, a constructor by its class, a type literal by its owner. */
+const SKIPPED =
+	ReflectionKind.Module | ReflectionKind.Reference | ReflectionKind.Constructor | ReflectionKind.TypeLiteral;
 
 /**
  * Convert each package on its own, as TypeDoc's packages strategy does, then revive them as one project.

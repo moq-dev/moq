@@ -22,7 +22,7 @@ jobs:
   # cross-night history on the benchmark site stays informational.
   nightly:
     name: Nightly (${{ matrix.name }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -85,6 +85,22 @@ jobs:
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
             paired: true
+          # Not paired: its 1,000 and 10,000-client fleets would not fit the hour twice.
+          - name: Relay reconnect burst benchmarks
+            recipe: gh nightly rust-relay-burst
+            shell: .#rs
+            artifact: bench-rust-relay-burst
+            artifact-path: target/bench/nightly/rust-relay-burst
+            benchmark: true
+          # Unpaired, since a paired run of its seconds-long calls outgrows the hour, and on
+          # x86-64, where swole counts allocations, so `retained_bytes` is reported.
+          - name: Simulated relay benchmarks
+            recipe: gh nightly rust-relay-sim
+            shell: .#rs
+            runner: ubuntu-24.04
+            artifact: bench-rust-relay-sim
+            artifact-path: target/bench/nightly/rust-relay-sim
+            benchmark: true
           - name: Rust gateway benchmarks
             recipe: gh nightly rust-gateways
             shell: .#rs
@@ -251,6 +267,9 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - name: Start
+        id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -283,7 +302,7 @@ jobs:
           PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - id: pages
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-bench
           path: benchmark-site
@@ -298,17 +317,16 @@ jobs:
       - name: Write Kixel Quest metrics
         id: kixel
         if: ${{ !cancelled() && steps.reports.outcome == 'success' }}
-        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report nightly-metrics benchmark-inputs kixel-metrics/metrics.json
-      # Kixel Quest reads it once the run attempt finishes; a rerun overwrites it.
-      # No file when every source failed: their series are missing, not zero.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !cancelled() && steps.kixel.outcome == 'success' }}
-        with:
-          name: kixel-metrics
-          path: kixel-metrics/metrics.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 30
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report nightly-metrics benchmark-inputs kixel-metrics/benchmark-site/metrics.json
+      # No metrics when every source failed: their series are missing, not zero.
+      # Kixel Quest being down or refusing the post never fails the job.
+      - name: Post results
+        if: ${{ always() }}
+        continue-on-error: true
+        run: nix shell --inputs-from . nixpkgs#just --command just gh ci-post benchmark-site "$STATUS" "$STARTED" kixel-metrics
+        env:
+          STATUS: ${{ job.status }}
+          STARTED: ${{ steps.start.outputs.at }}
 
   swift-bench:
     name: Swift binding benchmark runner
@@ -340,12 +358,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The largest model gets a runner of its own, as do the warm model
-        # (its configs take about an hour together) and the four large
-        # subscribe configs over two legs
-        # (about 100 minutes each here, past one leg's limit together;
-        # SubscribeDedupThree's estimate is scaled from a local run); the
-        # `rest` leg takes every other config, so a new one is checked without
+        # Resume and warm each need a runner of their own. The rest leg
+        # takes every other config, so a new one is checked without
         # editing this list. A new leg goes last, since each leg's cache key
         # holds its index.
         # sh/gh/nightly.test.py fails on a path that no longer exists.
@@ -353,13 +367,9 @@ jobs:
           - name: resume
             paths: rs/moq-net/verify/resume
           - name: warm
-            paths: rs/moq-net/verify/warm
+            paths: rs/kixel-net/verify/warm
           - name: rest
-            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
-          - name: subscribe
-            paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg rs/moq-net/verify/subscribe/SubscribeDedup.cfg
-          - name: subscribe dedup three
-            paths: rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg
+            paths: ":!rs/moq-net/verify/resume :!rs/kixel-net/verify/warm"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -389,7 +399,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # Twenty-eight rows at a minute each and twelve A/V rows at 85 s, plus the relay, CLI, and
     # shaper built from source.
     timeout-minutes: 90
     steps:
@@ -561,15 +571,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
-        # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
-        # after five minutes, so it gets fifteen.
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe]
+        # A whole session or gateway ingest runs at 50 to 300 inputs a second, and its
+        # coverage still climbs after five minutes, so it gets fifteen.
         include:
           - target: session_lite
             seconds: 900
           - target: session_ietf
             seconds: 900
           - target: qmux
+            seconds: 900
+          - target: rtmp_publish
+            seconds: 900
+          - target: rtp
+            seconds: 900
+          - target: srt
+            seconds: 900
+          - target: rtsp
+            seconds: 900
+          - target: rtsp_describe
             seconds: 900
     steps:
       - name: Checkout

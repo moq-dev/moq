@@ -131,9 +131,9 @@ jobs:
           path: ${{ runner.temp }}/moq-test-runs
           if-no-files-found: error
 
-  # Linux Playwright builds lack the platform AAC encoder.
+  # Linux Playwright builds lack the platform AAC encoder, and Playwright's macOS Firefox decodes no audio.
   priming-macos:
-    name: Audio priming (Chrome and Safari)
+    name: Audio priming and playout (Chrome, Safari and Firefox)
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -145,6 +145,10 @@ jobs:
         run: sudo safaridriver --enable
       - name: Check platform audio encoders
         run: nix develop .#base --command just test priming-macos
+      - name: Check audio playout
+        if: ${{ !cancelled() }}
+        # Chrome only: desktop Safari has not passed here yet (quest safari-bt-native-av).
+        run: nix develop .#base --command just test playout-macos chrome
 
   # Native macOS and Windows coverage for main. Pushes to release run it too.
   platform:
@@ -178,11 +182,8 @@ jobs:
   release-swift-lib:
     name: Release Swift Lib
     uses: ./.github/workflows/release-swift-lib.yml
-    # Its publisher check reads upstream run jobs; a called workflow can't
-    # exceed the permissions granted here.
     permissions:
       contents: read
-      actions: read
 
   release-shared-ffi:
     name: Release FFI

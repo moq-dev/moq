@@ -32,6 +32,59 @@ class Instructions(unittest.TestCase):
         ]
         self.load = [dict(timestamp_ms=t, frames_recv=t * 2) for t in [1000, 1500, 2000, 2500]]
 
+    def test_ring_budget_includes_metadata_and_shares_memlock(self):
+        self.assertEqual(instructions.mmap_pages(516, 0, 64, 4096), 64)
+        self.assertEqual(instructions.mmap_pages(64, 4 * 4096, 4, 4096), 16)
+        self.assertEqual(instructions.mmap_pages(64, 0, 4, 4096), 8)
+        self.assertEqual(instructions.mmap_pages(11, 4096, 4, 4096), 1)
+        with self.assertRaisesRegex(ValueError, "locked memory"):
+            instructions.mmap_pages(4, 0, 4, 4096)
+
+    def test_probe_requires_working_counters_and_recording(self):
+        with (
+            patch.object(Path, "read_text", return_value="516"),
+            patch.object(instructions, "settings", return_value=dict(period=123)),
+            patch.object(instructions, "events", return_value=self.window["events"]),
+            patch.object(subprocess, "run") as run,
+        ):
+            run.return_value.stderr = "\n".join(map(json.dumps, self.stats))
+            instructions.probe("2 8")
+            stat, record = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(run.call_args_list[0].kwargs["env"]["LC_ALL"], "C")
+            self.assertIn("instructions,cycles,task-clock", stat)
+            self.assertEqual(record[record.index("-c") + 1], "123")
+            self.assertIn("-m", record)
+            run.side_effect = [run.return_value, subprocess.CalledProcessError(1, record)]
+            with self.assertRaisesRegex(ValueError, "record probe failed"):
+                instructions.probe("2 8")
+            run.side_effect = None
+            run.return_value.stderr = json.dumps(dict(self.stats[0], **{"counter-value": "<not supported>"}))
+            with self.assertRaisesRegex(ValueError, "cannot count instructions"):
+                instructions.probe("2 8")
+
+    def test_inline_changes_attribution_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            directory = Path(tmp)
+            header = bytearray(56)
+            header[:8] = b"PERFILE2"
+            struct.pack_into("<QQ", header, 40, 56, 8)
+            (directory / "perf.data").write_bytes(header + struct.pack("<IHH", 9, 0, 8))
+            (directory / "window.json").write_text(json.dumps(dict(self.window, period=123, threads={"7": "worker"})))
+            (directory / "stat.json").write_text("\n".join(map(json.dumps, self.stats)))
+            load = directory / "load.jsonl"
+            load.write_text("\n".join(map(json.dumps, self.load)))
+            sample = "7 1.0: instructions:\n  123 moq_net::read (/relay)\n"
+            for inline in (False, True):
+                run.return_value.stdout = (sample + ("  123 poll (inlined)\n" if inline else "")) * 2
+                instructions.report(directory, load, inline)
+                self.assertIn("--inline" if inline else "--no-inline", run.call_args.args[0])
+                self.assertEqual(json.loads((directory / "instructions.json").read_text())["instruction_samples"], 2)
+                folded = (directory / "instructions.folded").read_text()
+                self.assertEqual(folded, "worker;" + ("poll;" if inline else "") + "moq_net::read 246\n")
+            run.return_value.stdout = sample.replace("moq_net::read", "unknown")
+            with self.assertRaisesRegex(ValueError, "resolved MoQ"):
+                instructions.report(directory, load)
+
     def test_frames_match_the_acknowledged_counter_window(self):
         result = instructions.reduce(self.window, self.stats, self.load)
         self.assertEqual(result["delivered_frames"], 2000)
@@ -72,6 +125,16 @@ class Instructions(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     instructions.settings("1")
+
+    def test_pinning_gives_every_worker_a_relay_cpu(self):
+        with (
+            patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+            patch.object(instructions.Path, "exists", return_value=False),
+            patch.dict(os.environ, BENCH_RELAY_CPUS="0-3", BENCH_GENERATOR_CPUS="4-7"),
+        ):
+            self.assertEqual(instructions.affinity("4"), ({0, 1, 2, 3}, {4, 5, 6, 7}))
+            with self.assertRaisesRegex(ValueError, "fewer CPUs than workers"):
+                instructions.affinity("5")
 
     def test_summary_reports_each_revision_across_rounds(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -160,6 +223,8 @@ class Runtime(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         for environment, diagnostic in [
             ({"BENCH_PROFILE_RUNTIME": "tokio-shared"}, "profile runtime"),
+            ({"BENCH_PROFILE_WORKLOAD": "idle"}, "no traffic to profile"),
+            ({"BENCH_PROFILE_WORKLOAD": "idle", "BENCH_PROFILE_MODES": "cpu heap"}, "no traffic to profile"),
             ({"BENCH_PROFILE_WORKERS": "0"}, "profile workers"),
             ({"BENCH_PROFILE_WORKERS": "1 257"}, "profile workers"),
             ({"BENCH_PROFILE_WORKERS": "1 nope"}, "profile workers"),
@@ -169,7 +234,7 @@ class Runtime(unittest.TestCase):
             with self.subTest(environment=environment):
                 result = subprocess.run(
                     ["bash", str(root / "bench/run.sh"), "--profile"],
-                    env=dict(os.environ, BENCH_PROFILE_MODES="cpu", **environment),
+                    env={**os.environ, "BENCH_PROFILE_MODES": "cpu", **environment},
                     capture_output=True,
                     text=True,
                 )
@@ -238,6 +303,7 @@ run_workload() {
 """)
         # The fixture Cargo only builds worker binaries. Use the host helper for certificates.
         (checkout / "sh").mkdir()
+        (checkout / "sh/jq.sh").write_text((root / "sh/jq.sh").read_text())
         xtask = subprocess.check_output([root / "sh/xtask"], text=True).strip()
         (checkout / "sh/xtask").symlink_to(xtask)
         commands = Path(directory) / "bin"
@@ -364,6 +430,14 @@ class Classify(unittest.TestCase):
         self.assertEqual(profile.classify(stacks[ALLOCATOR]), "futex")
         self.assertEqual(profile.classify(stacks[IDLE]), "other")
 
+    def test_kio_lock_wait_is_a_mutex_wait(self):
+        # A thread blocked in parking_lot 0.13's Mutex, as kio::Lock is.
+        waiting = ["syscall", "raw_futex_syscall", "futex_syscall", "futex_wait", "park", "{closure#0}", "park"]
+        self.assertEqual(profile.classify([*waiting, "<parking_lot::raw_mutex::RawMutex>::lock_slow"]), "mutex")
+        # Its condvar and its own hash table's lock park the same way.
+        for other in ["<parking_lot::condvar::Condvar>::wait", "<parking_lot_core::word_lock::WordLock>::lock_slow"]:
+            self.assertEqual(profile.classify([*waiting, other]), "futex")
+
     def test_spinning_is_not_a_wait(self):
         self.assertEqual(
             profile.classify(["<std::sys::sync::mutex::futex::Mutex>::lock_contended", "moq_net::serve"]), "other"
@@ -382,7 +456,7 @@ class Reduce(unittest.TestCase):
 
     def test_recorded_cpu_ignores_outer_schedstat_window(self):
         result, _ = profile.reduce({"1": "kuic-0"}, self.records(), {"1": 0}, {"1": 999})
-        self.assertEqual(result["version"], 3)
+        self.assertEqual(result["version"], 4)
         self.assertEqual(result["window_ns"], 30)
         # CPU ends at the sampled switch-out, where the wait begins, so the two tile the window.
         self.assertEqual(result["workers"]["1"]["cpu_ns"], 10)
@@ -452,6 +526,25 @@ class Reduce(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no resolved MoQ frames"):
             profile.reduce({"1": "kuic-0", "2": "kuic-1"}, records, {"1": 0, "2": 0}, {"1": 1, "2": 1})
 
+    def test_barely_seen_shared_threads_do_not_refuse_the_capture(self):
+        waiting = ["futex_wait", "<parking_lot::raw_mutex::RawMutex>::lock_slow", "moq_relay::serve"]
+        records = [*self.records(), *self.records("2", waiting), *self.records("3", ["tokio::runtime::park"])]
+        records += [("4", 25, "PERF_RECORD_SWITCH IN", []), *self.records("6"), *self.records("7", waiting)]
+        names = {"1": "kuic-0", **dict.fromkeys("2346", "tokio-rt-worker"), "5": "moq-tokio", "7": "moq-relay"}
+        # 4 only switched in, 5 ran outside the window, 6 exited and 7 is the main thread.
+        before = dict.fromkeys(names, 0)
+        after = {tid: 1 for tid in names if tid != "6"}
+        result, folded = profile.reduce(names, records, before, after)
+        self.assertEqual(set(result["workers"]), {"1", "2", "3", "7"})
+        for tid in "27":
+            self.assertEqual(result["workers"][tid]["mutex_wait_ns"], 20)
+        self.assertEqual(result["ambiguous"], ["moq-tokio"] + ["tokio-rt-worker"] * 2)
+        self.assertEqual(len(folded), 1)
+        with self.assertRaisesRegex(ValueError, "no worker has resolved MoQ frames"):
+            profile.reduce({"3": "tokio-rt-worker"}, records, before, after)
+        with self.assertRaisesRegex(ValueError, "kuic-1 .6. exited"):
+            profile.reduce({"6": "kuic-1"}, records, before, after)
+
     def test_duplicate_same_switch_is_idempotent(self):
         records = self.records()
         expected, _ = profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
@@ -462,8 +555,9 @@ class Reduce(unittest.TestCase):
 
     def test_invalid_switch_stream_refused(self):
         records = self.records() + [("1", 15, "PERF_RECORD_SWITCH IN", [])]
-        with self.assertRaisesRegex(ValueError, "nonalternating"):
-            profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
+        for name in ["kuic-0", "tokio-rt-worker"]:
+            with self.assertRaisesRegex(ValueError, "nonalternating"):
+                profile.reduce({"1": name}, records, {"1": 0}, {"1": 1})
         for records in [[], [("1", 10, "PERF_RECORD_SWITCH IN", [])]]:
             with self.assertRaisesRegex(ValueError, "no recorded switch window"):
                 profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
@@ -572,6 +666,41 @@ class Heap(unittest.TestCase):
             # A teardown snapshot of live sessions would read as a leak; none is taken.
             kill.assert_not_called()
 
+    def report(self, stacks, connections):
+        """Report 1 MiB retained before the load and 5 MiB at the end, with these stacks by sample type."""
+
+        def jeprof(binary, dump, *args):
+            kind = "--alloc_space" if "--alloc_space" in args else "--inuse_space"
+            if "--collapsed" in args:
+                return stacks[kind]
+            if not stacks[kind]:
+                return "Using local file relay.\n"
+            return f"Total: {(1 if dump.name == 'before.heap' else 5) << 20} B\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "snapshots.tsv").write_text(
+                "".join(f"{label}\t{at}\n" for at, label in enumerate(profile.SNAPSHOTS))
+            )
+            with patch.object(profile, "jeprof", side_effect=jeprof):
+                profile.heap(Path("relay"), directory, connections)
+            return json.loads((directory / "heap.json").read_text())
+
+    def test_only_an_idle_run_may_churn_no_moq_frames(self):
+        moq, other = "moq_relay::main;alloc 4096\n", "tokio::main;alloc 4096\n"
+        quiet = {"--alloc_space": other, "--inuse_space": moq}
+        result = self.report(quiet, connections=2048)
+        self.assertEqual(result["connections"], 2048)
+        # The growth since before the load, not the whole process.
+        self.assertEqual(result["heap_bytes_per_connection"], 2048)
+        # jeprof prints no total when nothing was allocated in the window.
+        silent = self.report({"--alloc_space": "", "--inuse_space": moq}, connections=2048)
+        self.assertEqual(silent["churn_bytes_per_s"], 0)
+        with self.assertRaisesRegex(ValueError, "resolved MoQ frames"):
+            self.report(quiet, connections=None)
+        with self.assertRaisesRegex(ValueError, "resolved MoQ frames"):
+            self.report({"--alloc_space": moq, "--inuse_space": other}, connections=2048)
+
     def test_missing_snapshot_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "snapshots.tsv").write_text("before\t0\n")
@@ -579,10 +708,78 @@ class Heap(unittest.TestCase):
                 profile.heap(Path("relay"), Path(directory))
 
 
+class Idle(unittest.TestCase):
+    def measure(self, counts, live):
+        """Measure a relay holding `live` sessions, one second of generator samples per poll."""
+        self.dumps = []
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "idle.json").write_text('{"rss_bytes": {"before": 1000}}')
+            stats = directory / "load.jsonl"
+            samples, clock = iter(enumerate(counts)), [0]
+
+            def sleep(_):
+                clock[0] += 1
+                if sample := next(samples, None):
+                    at, count = sample
+                    row = {"timestamp_ms": at * 1000, "connections": {"target": 100, "established": count}}
+                    with stats.open("a") as file:
+                        file.write(json.dumps(row) + "\n")
+
+            def resident(_):
+                self.measured = clock[0] - 1
+                return 91000
+
+            with (
+                patch.object(profile.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(profile.time, "sleep", side_effect=sleep),
+                patch.object(profile, "resident", side_effect=resident),
+                patch.object(profile, "sessions", return_value=live),
+                patch.object(profile, "snapshot", side_effect=lambda *args: self.dumps.append((args[2], clock[0] - 1))),
+            ):
+                profile.idle(1, directory, stats, "http://relay/sessions", directory)
+            return json.loads((directory / "idle.json").read_text())
+
+    def test_measures_the_live_connections_once_the_last_connect_settles(self):
+        # The hold restarts at the last connect, and ten of the hundred asked for never arrive.
+        result = self.measure([0, 50] + [80] * profile.SETTLE + [90] * 50, live=90)
+        self.assertEqual(self.measured, 2 + 2 * profile.SETTLE)
+        # The churn window restarts with the hold, so it never spans the late connects.
+        window = self.measured - profile.IDLE_WINDOW
+        self.assertEqual(self.dumps[-2:], [(["steady-start"], window), (["steady-end"], self.measured)])
+        self.assertEqual(result["connections"], 90)
+        self.assertEqual(result["rss_bytes_per_connection"], 1000)
+
+    def test_refuses_a_count_the_relay_does_not_hold(self):
+        with self.assertRaisesRegex(ValueError, "the relay holds 89, the generator 90"):
+            self.measure([90] * 50, live=89)
+
+    def test_refuses_connections_that_never_arrive_or_settle(self):
+        for counts in [[0] * 200, list(range(1, 200))]:
+            with self.assertRaisesRegex(ValueError, "never held"):
+                self.measure(counts, live=counts[-1])
+
+    def test_skips_a_sample_still_being_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stats = Path(directory) / "load.jsonl"
+            self.assertEqual(profile.established(stats), [])
+            stats.write_text('{"timestamp_ms": 1, "connections": {"established": 2}}\n{"timestamp_ms": 5')
+            self.assertEqual(profile.established(stats), [(1, 2)])
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_resident_matches_the_kernel(self):
+        self.assertGreater(profile.resident(os.getpid()), 1 << 20)
+
+
 class Require(unittest.TestCase):
     def check(self, mode, paranoid):
         with patch.object(profile.Path, "read_text", return_value=paranoid + "\n"):
             profile.require(mode)
+
+    def test_instructions_allow_limited_buffers_but_require_kernel_access(self):
+        self.check("instructions", "1")
+        with self.assertRaisesRegex(ValueError, "kernel samples"):
+            self.check("instructions", "2")
 
     def test_refusal_names_the_command(self):
         # Ubuntu's default is 4; 2 forbids kernel samples; 1 and 0 cap the locked buffer.

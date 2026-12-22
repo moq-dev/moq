@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { worklet } from "@moq/common/vite-plugin-worklet";
-import { chromium } from "playwright";
+import { chromium, firefox } from "playwright";
 import { createServer } from "vite";
 import { type Engine, launch } from "./harness";
 import type { run } from "./priming/main";
@@ -30,8 +30,14 @@ async function measure(cases: typeof CASES) {
 	return { results, errors: (window as typeof window & { errors: string[] }).errors };
 }
 
-async function play(engine: Engine | "chrome", url: string, cases: typeof CASES) {
-	const browser = engine === "chrome" ? await chromium.launch({ channel: "chrome" }) : await launch([], engine);
+async function play(engine: Engine | "chrome" | "moz-firefox", url: string, cases: typeof CASES) {
+	const browser =
+		engine === "chrome"
+			? await chromium.launch({ channel: "chrome" })
+			: engine === "moz-firefox"
+				? // The installed Firefox, driven over WebDriver BiDi.
+					await firefox.launch({ channel: "moz-firefox" })
+				: await launch([], engine);
 	try {
 		const page = await browser.newPage();
 		const errors: string[] = [];
@@ -45,13 +51,16 @@ async function play(engine: Engine | "chrome", url: string, cases: typeof CASES)
 	}
 }
 
-const defaults = process.platform === "darwin" ? "chromium,firefox,webkit" : "chromium,firefox";
+// Playwright's macOS Firefox build queues every AudioDecoder input without decoding it, so the
+// codec probe never publishes a catalog. `moz-firefox` covers macOS Firefox (`just test priming-macos`).
+const defaults = process.platform === "darwin" ? "chromium,webkit" : "chromium,firefox";
 for (const engine of (process.env.PRIMING_ENGINES ?? defaults).split(",")) {
 	if (
 		engine !== "chromium" &&
 		engine !== "firefox" &&
 		engine !== "webkit" &&
 		engine !== "chrome" &&
+		engine !== "moz-firefox" &&
 		engine !== "safari"
 	)
 		throw new Error(`Unknown priming engine: ${engine}`);
@@ -66,17 +75,21 @@ for (const engine of (process.env.PRIMING_ENGINES ?? defaults).split(",")) {
 			await server.listen();
 			const url = server.resolvedUrls?.local[0];
 			if (!url) throw new Error("Missing priming page URL");
-			const cases = engine === "webkit" ? CASES.filter(([codec]) => codec === "aac") : CASES;
 			const { results, errors } =
-				engine === "safari" ? await safari(url, measure, cases) : await play(engine, url, cases);
+				engine === "safari"
+					? await safari(async (page) => {
+							await page.goto(url);
+							return page.evaluate(measure, CASES);
+						})
+					: await play(engine, url, CASES);
 			expect(errors).toEqual([]);
-			for (const [i, [codec, rate, channels, gap, bitrate]] of cases.entries()) {
+			for (const [i, [codec, rate, channels, gap, bitrate]] of CASES.entries()) {
 				const result = results[i];
 				const label = `${engine} ${codec} ${rate} Hz x${channels}${gap ? ` after ${gap === true ? "a gap" : gap}` : ""}${bitrate ? ` at ${bitrate} bps` : ""}`;
-				// Linux Playwright builds lack an AAC encoder. WebKit, Chrome and Safari must measure it.
+				// Linux Playwright builds and Firefox lack an AAC encoder. WebKit, Chrome and Safari must measure it.
 				if (
 					codec === "aac" &&
-					(engine === "chromium" || engine === "firefox") &&
+					(engine === "chromium" || engine === "firefox" || engine === "moz-firefox") &&
 					result.kind === "unsupported"
 				) {
 					console.info(`unsupported: ${label}`);

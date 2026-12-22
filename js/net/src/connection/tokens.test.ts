@@ -1,10 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import type { Handle } from "../auth.ts";
 import type { Pending } from "../auth_session.ts";
 import * as Ietf from "../ietf/index.ts";
-import { createMockTransportPair } from "../mock.ts";
+import * as Lite from "../lite/index.ts";
+import { createMockTransportPair, manual } from "../mock.ts";
 import { Reader } from "../stream.ts";
-import { exchangeSetup } from "./handshake.ts";
+import { Connection } from "./pool.ts";
 import type { Session } from "./session.ts";
 import { credential, extra, fallback, Held, hold } from "./tokens.ts";
 
@@ -187,21 +189,64 @@ test("sessions sharing an auth handle present each configured token once", async
 	expect(closed).toEqual([]);
 });
 
-test("an IETF client presents its token in SETUP", async () => {
-	const version = Ietf.Version.DRAFT_18;
-	const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
-	const token = new TextEncoder().encode("credential");
-	// Never answered: only the SETUP the client writes matters here.
-	void exchangeSetup(pair.client, version, "test", { client: true, token }).catch(() => {});
+const binary = { kind: 300n, value: new Uint8Array([0, 255, 128]) };
 
-	const streams = pair.server.incomingUnidirectionalStreams.getReader();
-	const next = await streams.read();
-	if (next.done) throw new Error("no SETUP stream");
-	const reader = new Reader(next.value, undefined, version);
-	expect(await reader.u53()).toBe(Ietf.Setup.id);
-	const setup = await Ietf.Setup.decode(reader, version);
-	const presented = Ietf.tokenFromSetup(setup.parameters);
-	expect(presented?.kind).toBe(Ietf.TOKEN_OUT_OF_BAND);
-	expect(new TextDecoder().decode(presented?.value)).toBe("credential");
-	pair.client.close();
+test("a binary SETUP token excludes other credentials before dialing", async () => {
+	const jwt = new URL("?jwt=", URL_);
+	for (const props of [{ tokens: [] }, { url: jwt }, { websocket: { url: jwt } }]) {
+		await expect(Connection.connect({ url: URL_, setupToken: binary, ...props })).rejects.toThrow(TypeError);
+	}
 });
+
+for (const [protocol, kind] of [
+	[Lite.ALPN_07, 300n],
+	[Lite.ALPN_06, 0n],
+] as const) {
+	test(`a binary token of kind ${kind} fails on ${protocol}`, async () => {
+		using clock = manual();
+		const pair = createMockTransportPair(protocol);
+		const connecting = Connection.connect({ url: URL_, transport: pair.client, setupToken: { ...binary, kind } });
+		await clock.drive(connecting.catch(() => {}));
+		await expect(connecting).rejects.toThrow(/SETUP token/);
+	});
+}
+
+test("lite-07 carries the raw bytes of a kind-zero SETUP token", async () => {
+	onTestFinished(new Manual().install().close);
+	const pair = createMockTransportPair(Lite.ALPN_07);
+	const session = await Connection.connect({
+		url: URL_,
+		transport: pair.client,
+		setupToken: { ...binary, kind: 0n },
+	});
+	onTestFinished(() => session.close());
+	const next = await pair.server.incomingUnidirectionalStreams.getReader().read();
+	if (next.done) throw new Error("no SETUP stream");
+	const reader = new Reader(next.value, undefined, Lite.Version.DRAFT_07);
+	expect(await reader.u53()).toBe(Lite.DataType.Setup);
+	expect((await Lite.Setup.decode(reader, Lite.Version.DRAFT_07)).token).toEqual(binary.value);
+});
+
+for (const props of [{ tokens: ["credential"] }, { setupToken: binary }]) {
+	test(`an IETF client presents ${Object.keys(props)} in SETUP`, async () => {
+		onTestFinished(new Manual().install().close);
+		const version = Ietf.Version.DRAFT_18;
+		const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
+		onTestFinished(() => pair.client.close());
+		// Never answered: only the SETUP the client writes matters here.
+		void Connection.connect({ url: URL_, transport: pair.client, ...props }).catch(() => {});
+
+		const streams = pair.server.incomingUnidirectionalStreams.getReader();
+		const next = await streams.read();
+		if (next.done) throw new Error("no SETUP stream");
+		const reader = new Reader(next.value, undefined, version);
+		expect(await reader.u53()).toBe(Ietf.Setup.id);
+		const setup = await Ietf.Setup.decode(reader, version);
+		expect(Ietf.tokenFromSetup(setup.parameters)).toEqual(
+			props.setupToken ?? {
+				kind: Ietf.TOKEN_OUT_OF_BAND,
+				value: new TextEncoder().encode("credential"),
+			},
+		);
+	});
+}

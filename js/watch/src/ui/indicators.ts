@@ -2,7 +2,7 @@ import type { Connection } from "@moq/net";
 import type { Effect, Getter } from "@moq/signals";
 import type { Status } from "../broadcast.ts";
 import type { Player } from "../player.ts";
-import { primary } from "./components/primary.ts";
+import { primary, videoError } from "./components/primary.ts";
 
 type Input = {
 	url?: URL;
@@ -10,6 +10,7 @@ type Input = {
 	broadcast: Status;
 	connectionError?: Error;
 	broadcastError?: Error;
+	videoError?: Error;
 	paused: boolean;
 	codec?: { kind: "video" | "audio"; names: string[] };
 	videoStalled: boolean;
@@ -18,19 +19,21 @@ type Input = {
 
 type Badge = { variant: "live" | "loading" | "connecting" | "error"; text: string };
 
-function badge({ url, connection, broadcast }: Input): Badge | undefined {
+function badge({ url, connection, broadcast, videoError }: Input): Badge | undefined {
 	// The center overlay already explains these states.
 	if (broadcast === "offline" || broadcast === "error" || broadcast === "unsupported") return;
 	if (!url) return { variant: "error", text: "No URL" };
 	if (connection === "disconnected") return { variant: "error", text: "Disconnected" };
 	if (connection === "connecting" || broadcast === "connecting") return { variant: "connecting", text: "Connecting" };
+	// Neither loading nor live once its video failed, which the center notice says.
+	if (videoError) return;
 	if (broadcast === "loading") return { variant: "loading", text: "Loading" };
 	return { variant: "live", text: "Live" };
 }
 
 // What a viewer sees. The live badge describes the broadcast and can coexist with the spinner.
 export function indicators(input: Input) {
-	const { broadcast, videoStalled, audioStalled, paused, codec, connectionError, broadcastError } = input;
+	const { broadcast, videoStalled, audioStalled, paused, codec, connectionError, broadcastError, videoError } = input;
 	const online = broadcast === "loading" || broadcast === "live";
 	let unsupported: string | undefined;
 	if (broadcast === "unsupported") unsupported = "Update your player to watch this broadcast";
@@ -39,19 +42,28 @@ export function indicators(input: Input) {
 		if (codec.names.length) unsupported += `: ${codec.names.join(", ")}`;
 	}
 
-	// A connection that gave up explains more than an older refusal of the broadcast.
+	// A connection that gave up explains more than an older refusal of the broadcast. Its error means
+	// nothing to a viewer, and the connection already logged it.
 	let refused: string | undefined;
-	if (connectionError || broadcastError) {
-		refused = connectionError ? "Could not connect" : "This broadcast was refused";
-		const message = (connectionError ?? broadcastError)?.message;
-		if (message) refused += `: ${message}`;
+	if (connectionError) refused = "Could not connect";
+	else if (broadcastError) {
+		refused = "This broadcast was refused";
+		if (broadcastError.message) refused += `: ${broadcastError.message}`;
 	}
+
+	// Anything that already explains why nothing plays takes the center.
+	const failed = online && !refused && !unsupported && videoError ? "Could not play this video" : undefined;
 
 	return {
 		badge: badge(input),
 		buffering:
-			online && !paused && codec?.kind !== "video" && (broadcast === "loading" || videoStalled || audioStalled),
+			online &&
+			!paused &&
+			!videoError &&
+			codec?.kind !== "video" &&
+			(broadcast === "loading" || videoStalled || audioStalled),
 		offline: broadcast === "offline",
+		failed,
 		refused,
 		unsupported,
 	};
@@ -62,13 +74,16 @@ export type Indicators = Getter<ReturnType<typeof indicators> | undefined>;
 
 type Viewer = Pick<Player, "video" | "audio" | "broadcast"> & {
 	connection: Pick<Connection, "status" | "url" | "error">;
+	/** The connection in use when it can be swapped, as `<moq-watch>`'s can; otherwise `connection`. */
+	out?: { readonly connection: Getter<Pick<Connection, "status" | "url" | "error">> };
 	controls: Pick<Player["in"], "paused" | "delay">;
 };
 
 /** Follow the same player and connection signals in the custom element and headless playback. */
 export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
-		const { video, audio, broadcast, connection, controls } = player;
+		const { video, audio, broadcast, controls } = player;
+		const connection = player.out ? effect.get(player.out.connection) : player.connection;
 		const { kind, source } = primary(effect, player);
 		// Startup can finish while disabled renditions are still being checked.
 		const codec = effect.get(source.out.error)
@@ -85,6 +100,7 @@ export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 			connectionError: effect.get(connection.error),
 			broadcast: effect.get(broadcast.out.status),
 			broadcastError: effect.get(broadcast.out.error),
+			videoError: videoError(effect, player),
 			paused: effect.get(controls.paused),
 			codec,
 			videoStalled: !!effect.get(video.source.out.config) && effect.get(video.out.stalled),

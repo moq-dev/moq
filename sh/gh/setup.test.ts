@@ -2,7 +2,9 @@
 // Runner timing and action execution stay in CI. These tests check the cache and corpus setup.
 
 import { expect, test } from "bun:test";
-import { readdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 type Step = {
 	name?: string;
@@ -106,6 +108,33 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 	expect(firstMbx).toBeGreaterThan(incremental);
 });
 
+test("macOS proc-macro path setup creates a fresh Cargo home", async () => {
+	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
+	const step = action.runs.steps.find(
+		(candidate: Step) => candidate.name === "Stabilize native macOS proc macro paths",
+	);
+	expect(step?.run).toContain('mkdir -p "${CARGO_HOME:-$HOME/.cargo}"');
+
+	const home = await mkdtemp(join(tmpdir(), "moq-rust-cache-"));
+	const physicalHome = await realpath(home);
+	const githubEnv = join(home, "github-env");
+	try {
+		const result = Bun.spawnSync(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", step.run], {
+			env: {
+				...process.env,
+				HOME: home,
+				GITHUB_ENV: githubEnv,
+				CARGO_HOME: "",
+				CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "",
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(await readFile(githubEnv, "utf8")).toContain(`CARGO_HOME=${physicalHome}/.cargo\n`);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("the queue build keeps the runner's dependency caches and drops everything else untracked", async () => {
 	const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/queue-build.yml").text());
 	const steps: (Step & { with?: Record<string, unknown> })[] = workflow.jobs.build.steps;
@@ -114,7 +143,12 @@ test("the queue build keeps the runner's dependency caches and drops everything 
 	const clean = steps.findIndex((step) => step.run?.startsWith("git clean -ffdx"));
 	expect(clean).toBe(checkout + 1);
 	const kept = [...(steps[clean].run ?? "").matchAll(/-e (\S+)/g)].map((match) => match[1]);
-	expect(kept).toEqual(expect.arrayContaining(["node_modules", "/target", "/js/libav/dist"]));
+	expect(kept).toEqual(
+		expect.arrayContaining(["node_modules", "/target", "/js/libav/dist", "/demo/relay-free/target"]),
+	);
+	expect(steps[clean].run).toMatch(
+		/^rm -rf target\/doc demo\/carla\/bridge\/target\/doc demo\/relay-free\/target\/doc$/m,
+	);
 	// A package build recreates only its own dist, so another tree's would go stale.
 	expect(kept.some((pattern) => pattern.includes("*/dist") || pattern === "dist")).toBe(false);
 });

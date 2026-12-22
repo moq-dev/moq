@@ -1,6 +1,6 @@
 //! Shared test certificates.
 
-#![allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
+#![expect(dead_code, reason = "shared by several test binaries, each using only part of it")]
 
 /// A self-signed certificate on disk for `localhost` and `127.0.0.1`.
 pub struct Certs {

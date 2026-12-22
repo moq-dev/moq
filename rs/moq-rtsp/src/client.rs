@@ -206,9 +206,13 @@ impl Client {
 	/// renditions, then tears down the session whenever no media track is wanted. Demand for
 	/// any rendition resumes the camera on the same tracks and clock, at fresh keyframes.
 	///
+	/// The broadcast's route fixes what the camera may hold in cache: open it on an origin handle
+	/// from [`with_live_edges`](moq_net::origin::Producer::with_live_edges) to bound the newest
+	/// groups of all its tracks.
+	///
 	/// Never retries a failure or server close. The caller owns the broadcast and decides
 	/// whether to retry, using a fresh broadcast and catalog after [`End::Jumped`].
-	/// Dropping the future stops the session and finishes its tracks.
+	/// Dropping the future stops the session and finishes its tracks; a failure aborts them.
 	pub async fn pull(
 		&self,
 		broadcast: &moq_net::broadcast::Producer,
@@ -217,52 +221,64 @@ impl Client {
 		let group = Arc::new(SessionGroup::default());
 		let (session, tracks) = self.describe(&group, true).await?;
 		let mut ingest = Ingest::new(self, &tracks, broadcast, catalog)?;
-		let mut session = self.play(session, &tracks).await?;
+		// A failure aborts the tracks, since it is not the content's end. Only a stop the
+		// caller chose (an `Ok`, or dropping the future) finishes them.
+		let pulled = async {
+			let mut session = self.play(session, &tracks).await?;
 
-		let mut mode = if self.on_demand {
-			Mode::Probing
-		} else {
-			Mode::Continuous
-		};
-		let end = 'pull: loop {
-			let mut demand = match self.receive(&mut session, &mut ingest, mode).await? {
-				Outcome::End(end) => break end,
-				Outcome::Idle(demand) => demand,
+			let mut mode = if self.on_demand {
+				Mode::Probing
+			} else {
+				Mode::Continuous
 			};
-			drop(session);
-			ingest.pause()?;
-			// Retina sends TEARDOWN on drop. Don't race the next SETUP against it on cameras
-			// with a single session slot, even when another viewer joins right away.
-			session = loop {
-				self.within(group.await_teardown()).await??;
-				// A closed broadcast can never acquire another reader.
-				let closed = kio::wait(|waiter| broadcast.consume().poll_closed(waiter));
-				match select(closed, std::pin::pin!(demand.until(true))).await {
-					Either::Left(_) => break 'pull End::Closed,
-					Either::Right((ready, _)) => ready?,
-				}
-				let reconnect = async {
-					let (session, offered) = self.describe(&group, false).await?;
-					if offered != tracks {
-						return Ok(None);
+			let end = 'pull: loop {
+				let mut demand = match self.receive(&mut session, &mut ingest, mode).await? {
+					Outcome::End(end) => break end,
+					Outcome::Idle(demand) => demand,
+				};
+				drop(session);
+				ingest.pause()?;
+				// Retina sends TEARDOWN on drop. Don't race the next SETUP against it on cameras
+				// with a single session slot, even when another viewer joins right away.
+				session = loop {
+					self.within(group.await_teardown()).await??;
+					// A closed broadcast can never acquire another reader.
+					let closed = kio::wait(|waiter| broadcast.consume().poll_closed(waiter));
+					match select(closed, std::pin::pin!(demand.until(true))).await {
+						Either::Left(_) => break 'pull End::Closed,
+						Either::Right((ready, _)) => ready?,
 					}
-					self.play(session, &tracks).await.map(Some)
+					let reconnect = async {
+						let (session, offered) = self.describe(&group, false).await?;
+						if offered != tracks {
+							return Ok(None);
+						}
+						self.play(session, &tracks).await.map(Some)
+					};
+					let Some(resumed) = demand.while_wanted(reconnect).await? else {
+						continue;
+					};
+					let Some(playing) = resumed? else {
+						break 'pull End::Jumped;
+					};
+					break playing;
 				};
-				let Some(resumed) = demand.while_wanted(reconnect).await? else {
-					continue;
-				};
-				let Some(playing) = resumed? else {
-					break 'pull End::Jumped;
-				};
-				break playing;
+				mode = Mode::Watching(demand);
+				ingest.timebase = catalog.timebase();
+				ingest.timing = Timing::waiting(catalog, self.report_wait);
 			};
-			mode = Mode::Watching(demand);
-			ingest.timebase = catalog.timebase();
-			ingest.timing = Timing::waiting(catalog, self.report_wait);
+			if end == End::Jumped {
+				tracing::warn!(url = %RedactedUrl::new(&self.url), "RTSP timeline or stream configuration changed");
+			}
+			Ok(end)
 		};
-		if end == End::Jumped {
-			tracing::warn!(url = %RedactedUrl::new(&self.url), "RTSP timeline or stream configuration changed");
-		}
+		let end = match pulled.await {
+			Ok(end) => end,
+			Err(err) => {
+				ingest.abort();
+				return Err(err);
+			}
+		};
 		ingest.finish()?;
 		Ok(end)
 	}
@@ -919,7 +935,8 @@ fn media(item: &CodecItem) -> Option<(usize, retina::Timestamp, kio::clock::Inst
 }
 
 /// Dropping the [`Client::pull`] future stops the session: its tracks end cleanly, so a caller
-/// restarting a broadcast never leaves subscribers with a dropped track.
+/// restarting a broadcast never leaves subscribers with a dropped track. A failed pull
+/// [aborts](Ingest::abort) them first.
 impl Drop for Ingest {
 	fn drop(&mut self) {
 		if let Err(err) = self.finish() {
@@ -1328,6 +1345,11 @@ impl Ingest {
 			.min()
 	}
 
+	/// Drop every track unfinished, aborting it for its readers.
+	fn abort(&mut self) {
+		self.streams.clear();
+	}
+
 	/// Flush every track and end it cleanly, reporting the first failure.
 	fn finish(&mut self) -> Result<()> {
 		let mut result = Ok(());
@@ -1337,6 +1359,9 @@ impl Ingest {
 		result
 	}
 }
+
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
 
 #[cfg(test)]
 mod test;

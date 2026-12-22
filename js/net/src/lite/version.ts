@@ -14,7 +14,8 @@ export const Version = {
 	/// Lite-07.
 	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
-	/// Work-in-progress lite-08, only negotiated when explicitly offered. Its wire is lite-07's so far.
+	/// Work-in-progress lite-08, only negotiated when explicitly offered.
+	/// Metadata frames carry timestamps without lengths.
 	DRAFT_08: 0xff0dad08,
 } as const;
 
@@ -69,6 +70,21 @@ export function hasTrackStream(version: Version): boolean {
 			return false;
 		default:
 			return true;
+	}
+}
+
+/**
+ * Whether the session serves the FETCH control stream (0x3).
+ *
+ * Present in lite-05 and lite-06; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
+ */
+export function hasFetch(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return true;
+		default:
+			return false;
 	}
 }
 

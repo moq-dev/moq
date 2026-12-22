@@ -40,7 +40,7 @@ import dev.moq.media.*
 import kotlinx.coroutines.flow.collect
 
 // connect() wires up an internal origin and returns a live connection.
-Moq.connect("https://relay.example.com").use { moq ->
+Moq.connect("https://relay.example.com") { moq ->
     moq.announced(AnnounceConfig(prefix = "demos")).updates().collect { event ->
         // The listing reports each path once while it stays present, even as its publisher
         // restarts; `moq.follow(path)` hands out each new run, or null once it goes offline.
@@ -57,7 +57,7 @@ Moq.connect("https://relay.example.com").use { moq ->
 }
 ```
 
-`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq` you can `use {}`. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised, except that cancelling `requestedBroadcasts()` while it waits retracts the claim, as in every binding.
+`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq`. Given a block, it drains finished tracks before returning, unless the block throws or is cancelled; `Moq.connect(...).use {}` and `Moq.close()` cancel immediately, so they are safe on a UI thread. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised, except that cancelling `requestedBroadcasts()` while it waits retracts the claim, as in every binding.
 
 ### What the wrapper adds
 
@@ -88,6 +88,8 @@ The wrapper resolves `moq-ffi` from the sibling project (a Gradle `dependencySub
 
 The Android target is opt-in via `-Pandroid.enabled=true`. Without the flag the JVM variant builds without an Android SDK, though Gradle still resolves the AGP plugin marker against `google()` at sync time. CI sets the flag automatically when packaging.
 
+`just kt android-test` runs the SDK on an Android device or emulator, from `nix develop .#android-test`, which carries the SDK, Gradle 9, and an x86_64 emulator image. It cross-compiles `libmoq_ffi.so` and `rs/moq-android-test`'s test library for the device's ABI, builds `:android-test`'s app and instrumentation APKs, and installs and runs them with `adb` (`am instrument`): each `rs/moq-android-test` test (moq-video's MediaCodec encoder and decoder) as its own JUnit case, beside Kotlin cases for a loopback relay and MediaCodec through the bindings. Nothing checks the platform TLS verifier on a device yet ([#11987](https://github.com/moq-dev/moq/issues/11987)). `--build-only` stops at the APKs, for the device's ABI or, with no `ANDROID_ABI` and no device, `arm64-v8a` for a device farm; `--run-only` then runs exactly that build on the device. `just rs android-test` runs the same Rust tests as a shell process, the quicker loop when only Rust changed. The nightly `android.yml` emulator job runs both. To boot that image headless, create an AVD with `avdmanager create avd -n moq -k 'system-images;android-34;default;x86_64'` and run `emulator -avd moq -no-window -no-audio -no-snapshot -gpu swangle_indirect` (needs a writable `/dev/kvm`; if the emulator crashes while booting under `-gpu swiftshader_indirect`, this renderer avoids it).
+
 ## Layout
 
 ```
@@ -107,6 +109,9 @@ kt/
     src/
       jvmAndAndroidMain/kotlin/dev/moq/ Wrapper sources (Moq, Server, Aliases, Flows, Timestamp, Errors)
       jvmAndAndroidTest/                Facade smoke test
+  android-test/             Test-only app (with -Pandroid.test=true): `just kt android-test`
+    src/main/                           RustTests JNI bridge; jniLibs/ staged, gitignored
+    src/androidTest/                    On-device JUnit cases
 ```
 
 The native/UniFFI layer stays in a single `dev.moq:moq-ffi` artifact because uniffi-linked libraries can't be split across separately packaged artifacts (the Python `moq-rs` wheel is one umbrella for the same reason). That constraint is about the *native* layer; the pure-Kotlin `dev.moq:moq` wrapper sits cleanly on top of it as its own artifact because it ships no native code.

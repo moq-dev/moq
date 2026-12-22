@@ -45,7 +45,7 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 	assert_eq!(monitor.presence().sessions_ended, 1);
 }
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_net::reconnect::model::{Event, Model, Write};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -93,8 +93,11 @@ impl Machine for Connection {
 					self.state.end(Some(()));
 				}
 			}
-			// No transition consults the absolute revision, which grows on each failed retry.
+			// No transition consults the absolute revision, which grows on each failed retry,
+			// or the drop count and time.
 			self.state.lifecycle_revision = 0;
+			self.state.disconnects = 0;
+			self.state.last_disconnected = None;
 			let pairs = self.state.connects.min(self.state.ended);
 			self.state.connects -= pairs;
 			self.state.ended -= pairs;
@@ -171,7 +174,7 @@ fn check_handover(init: Connection, restart: Restart) {
 			));
 		}
 	}
-	let stats = kla::checker(init).live(&properties).unwrap();
+	let stats = klaw::checker(init).live(&properties).unwrap();
 	eprintln!("{stats:?}");
 }
 
@@ -359,8 +362,8 @@ async fn retirement_keeps_a_new_fallback() {
 	let dial = client.dialer.take().unwrap();
 	let state = std::sync::Arc::new(std::sync::Mutex::new(None::<Monitor>));
 	let second = state.clone();
-	client.dialer = Some(std::sync::Arc::new(move |addr, moq| {
-		let dialed = dial(addr, moq);
+	client.dialer = Some(std::sync::Arc::new(move |addr, moq, record| {
+		let dialed = dial(addr, moq, record);
 		let monitor = second.lock().unwrap().take();
 		Box::pin(async move {
 			let result = dialed.await?;

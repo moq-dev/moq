@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, type Installed, Wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
@@ -7,6 +7,16 @@ import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { identity } from "./publication.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 test("catalog producer seeds subscribers and fans out edits", async () => {
 	const catalog = new CatalogProducer();
@@ -146,9 +156,7 @@ test("catalog producer publishes every update as a snapshot group", async () => 
 });
 
 test("catalog producer advertises the page clock from the first snapshot", async () => {
-	const clock = new Manual();
 	clock.jump(Duration.millis(5000));
-	const installed = clock.install();
 	const catalog = new CatalogProducer();
 
 	const effect = new Effect();
@@ -176,32 +184,25 @@ test("catalog producer advertises the page clock from the first snapshot", async
 	expect(second.sync?.clock).toEqual(mapping);
 
 	effect.close();
-	installed.close();
 });
 
 test("catalog producer omits the clock when the page's wall clock is unset", async () => {
 	// A device booted before it synced its clock: the page began in 1970.
-	const clock = new Manual();
 	clock.stepWall(Wall.unixMillis(86_400_000));
-	const installed = clock.install();
-	try {
-		const catalog = new CatalogProducer();
-		catalog.mutate((c) => {
-			c.video = { renditions: {} };
-		});
+	const catalog = new CatalogProducer();
+	catalog.mutate((c) => {
+		c.video = { renditions: {} };
+	});
 
-		const effect = new Effect();
-		const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
-		serveCatalog(catalog, track, effect);
-		const subscriber = track.subscribe().ordered();
-		const group = await subscriber.nextGroup();
-		expect(
-			await group?.readFrame().then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload))),
-		).toEqual({ video: { renditions: {} } });
-		effect.close();
-	} finally {
-		installed.close();
-	}
+	const effect = new Effect();
+	const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
+	serveCatalog(catalog, track, effect);
+	const subscriber = track.subscribe().ordered();
+	const group = await subscriber.nextGroup();
+	expect(
+		await group?.readFrame().then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload))),
+	).toEqual({ video: { renditions: {} } });
+	effect.close();
 });
 
 test("a reconnecting subscriber is seeded with the full current catalog", async () => {
@@ -361,161 +362,24 @@ for (const section of ["json", "binary"] as const) {
 	});
 }
 
-describe("estimate publication window", () => {
-	let clock = new Manual();
-	let installed: Installed | undefined;
-	const scopes: Effect[] = [];
-	const advance = (ms: number) => clock.advance(Duration.millis(ms));
-	afterEach(() => {
-		for (const scope of scopes.splice(0)) scope.close();
-		installed?.close();
+test("every estimate change publishes at once", async () => {
+	const producer = new CatalogProducer();
+	producer.mutate((catalog) => {
+		catalog.video = { renditions: { v: { codec: "avc1.640028", container: { kind: "legacy" } } } };
 	});
-	function fixture() {
-		clock = new Manual();
-		installed = clock.install();
-		const producer = new CatalogProducer();
+	const effect = new Effect();
+	const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
+	serveCatalog(producer, track, effect);
+	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
+	await consumer.latest();
+	for (const jitter of [1, 2, 17]) {
 		producer.mutate((catalog) => {
-			catalog.video = { renditions: { v: { codec: "avc1.640028", container: { kind: "legacy" } } } };
+			if (!catalog.video) throw new Error("video missing");
+			catalog.video.renditions.v.jitter = Catalog.u53(jitter);
 		});
-		const effect = new Effect();
-		scopes.push(effect);
-		const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
-		serveCatalog(producer, track, effect);
-		const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
-		const estimate = (jitter: number) =>
-			producer.mutate((catalog) => {
-				if (!catalog.video) throw new Error("video missing");
-				catalog.video.renditions.v.jitter = Catalog.u53(jitter);
-			});
-		// The newest catalog group published so far, followed through the live largest stream.
-		let newest: bigint | undefined;
-		const observer = track.subscribe();
-		void (async () => {
-			for (let largest = await observer.largest(); largest; largest = await observer.largest()) {
-				newest = largest.group;
-			}
-		})();
-		const sent = async () => {
-			await clock.advance(Duration.nanos(0));
-			return newest;
-		};
-		return { producer, effect, sent, consumer, estimate };
+		expect((await consumer.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(jitter));
 	}
-
-	test("estimate rises publish at the leading edge and coalesce to the latest trailing value", async () => {
-		const { sent, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		expect((await consumer.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(1));
-		const first = await sent();
-		await advance(100);
-		estimate(2);
-		await advance(899);
-		estimate(17);
-		expect(await sent()).toBe(first);
-		await advance(1);
-		expect((await consumer.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(17));
-		const trailing = await sent();
-		await advance(1000);
-		expect(await sent()).toBe(trailing);
-		estimate(18);
-		expect((await consumer.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(18));
-	});
-
-	test("a structural edit publishes immediately with any pending estimate", async () => {
-		const { producer, sent, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		await consumer.latest();
-		await advance(100);
-		estimate(2);
-		producer.mutate((catalog) => {
-			if (!catalog.video) throw new Error("video missing");
-			catalog.video.renditions.v.codedWidth = Catalog.u53(1280);
-		});
-		const catalog = (await consumer.latest())?.value;
-		expect(catalog?.video?.renditions.v.jitter).toBe(Catalog.u53(2));
-		expect(catalog?.video?.renditions.v.codedWidth).toBe(Catalog.u53(1280));
-		const folded = await sent();
-		await advance(900);
-		expect(await sent()).toBe(folded);
-	});
-
-	test("removing a track cancels the pending estimate and publishes immediately", async () => {
-		const { producer, sent, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		await consumer.latest();
-		estimate(2);
-		producer.mutate((catalog) => {
-			delete catalog.video;
-		});
-		expect((await consumer.latest())?.value.video).toBeUndefined();
-		const removed = await sent();
-		await advance(1000);
-		expect(await sent()).toBe(removed);
-	});
-
-	test("closing the last output cancels its trailing timer", async () => {
-		const { producer, effect, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		await consumer.latest();
-		estimate(2);
-		effect.close();
-		await advance(1000);
-
-		// The window closed with the output, so a new subscriber's first estimate is immediate.
-		const again = new Effect();
-		scopes.push(again);
-		const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
-		serveCatalog(producer, track, again);
-		const reader = new Json.Snapshot.Consumer<Catalog.Root>({ track });
-		await reader.latest();
-		estimate(3);
-		expect((await reader.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(3));
-	});
-	test("delay shares the window across tracks and new tracks remain immediate", async () => {
-		const { producer, sent, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		await consumer.latest();
-		await advance(10);
-		producer.mutate((catalog) => {
-			if (!catalog.video) throw new Error("video missing");
-			catalog.video.renditions.v.delay = Catalog.u53(7);
-		});
-		const leading = await sent();
-		await advance(990);
-		expect((await consumer.latest())?.value.video?.renditions.v.delay).toBe(Catalog.u53(7));
-		// One trailing group, starting where the window ends.
-		expect(leading).toBe(1n);
-		expect(await sent()).toBe(1000n);
-		producer.mutate((catalog) => {
-			if (!catalog.video) throw new Error("video missing");
-			catalog.video.renditions.other = { codec: "avc1.640028", container: { kind: "legacy" } };
-		});
-		expect((await consumer.latest())?.value.video?.renditions.other).toBeDefined();
-	});
-
-	test("a folded estimate starts a new window and an extension edit stays immediate", async () => {
-		const { producer, sent, consumer, estimate } = fixture();
-		await consumer.latest();
-		estimate(1);
-		await consumer.latest();
-		await advance(100);
-		estimate(2);
-		producer.mutate((catalog) => {
-			catalog.scte35 = { jitter: 3 };
-		});
-		expect((await consumer.latest())?.value.scte35).toEqual({ jitter: 3 });
-		estimate(3);
-		const folded = await sent();
-		await advance(900);
-		expect(await sent()).toBe(folded);
-		await advance(100);
-		expect((await consumer.latest())?.value.video?.renditions.v.jitter).toBe(Catalog.u53(3));
-	});
+	effect.close();
 });
 
 // Each ID's estimate is checked on its own, even when two IDs alias one track.

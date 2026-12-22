@@ -5,7 +5,6 @@ import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
-import { Estimator, type Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
@@ -34,6 +33,7 @@ type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
  * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
+	/** The bitrate the encoder targets, in bits per second, absent while none is resolved. */
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
 };
 
@@ -91,26 +91,32 @@ export interface Config {
 
 /** Signals the encoder reads. */
 export type EncoderInput = {
-	// Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
-	// catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
-	// an idle track.
+	/**
+	 * Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
+	 * catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
+	 * an idle track.
+	 */
 	enabled: Getter<boolean>;
 
-	// The broadcast to register the rendition on. Undefined resolves the config for a local preview
-	// but has nowhere to publish.
+	/**
+	 * The broadcast to register the rendition on. Undefined resolves the config for a local preview
+	 * but has nowhere to publish.
+	 */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The capture pipeline supplying frames and the source track.
+	/** The capture pipeline supplying frames and the source track. */
 	capture: Getter<Capture | undefined>;
 
-	// The connection's bandwidth allocator. While a subscriber is attached, the encoder
-	// reserves its ceiling and follows the grant instead of the whole-session estimate.
+	/**
+	 * Overrides the broadcast's bandwidth allocator. While a subscriber is attached, the encoder
+	 * reserves its ceiling and follows the grant instead of the whole-session estimate.
+	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
 /** Constructor options: the wired inputs plus the live-editable {@link Config} tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	/** User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`. */
 	config?: Config | Signal<Config | undefined>;
 };
 
@@ -118,20 +124,28 @@ export type EncoderProps = Inputs<EncoderInput> & {
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
 	error: Getter<Error | undefined>;
-	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
-	// until one resolves.
+	/**
+	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
+	 * until one resolves.
+	 */
 	catalog: Getter<Catalog.VideoConfig | undefined>;
-	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
-	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	// constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
-	// can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
-	// frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	/**
+	 * The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
+	 * Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
+	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
+	 * can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
+	 * frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	 */
 	resolved: Getter<VideoEncoderConfig | undefined>;
-	// True while encoding: enabled and the rendition has a track, which with the broadcast's
-	// `onDemand: "all"` also takes a subscriber.
+	/**
+	 * True while encoding: enabled and the rendition has a track, which with the broadcast's
+	 * `onDemand: "all"` also takes a subscriber.
+	 */
 	active: Getter<boolean>;
-	// Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
-	// target bitrate.
+	/**
+	 * Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
+	 * target bitrate.
+	 */
 	stats: Getter<Stats>;
 };
 
@@ -227,9 +241,6 @@ export class Encoder {
 		display?: { width: number; height: number; scale?: number };
 	};
 	#signals = new Effect();
-	#estimator = new Estimator();
-	// The estimator's delay, republished whenever it rises.
-	#estimate = new Signal<Estimator["estimate"]>({});
 	// What this rendition keeps for the current network broadcast's track: its ceiling, maxima, last
 	// config, and failure. A network broadcast keeps a rendition's track when it re-registers, so
 	// returning to one continues them, while a new one starts its own.
@@ -361,6 +372,12 @@ export class Encoder {
 		if (!broadcast) return;
 
 		const rendition = broadcast.video(this.name);
+		rendition.capture = effect.computed((inner) => {
+			if (!inner.get(this.in.enabled)) return;
+			const capture = inner.get(this.in.capture);
+			const source = capture && inner.get(capture.in.source);
+			return source ? capture : undefined;
+		});
 		effect.cleanup(() => rendition.close());
 		effect.proxy(this.#slot, rendition.slot);
 		effect.cleanup(() => this.#slot.set(undefined));
@@ -383,7 +400,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition.track, broadcast.order, broadcast.out.join, effect);
+			this.#encode(rendition.track, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -393,7 +410,8 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled);
 			const track = effect.get(rendition.track);
-			const allocator = effect.get(this.in.bandwidth);
+			const allocator =
+				effect.get(this.in.bandwidth) ?? (broadcast.out.bandwidth && effect.get(broadcast.out.bandwidth));
 			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
 
 			const demanded = track.demand().wanted;
@@ -415,12 +433,7 @@ export class Encoder {
 	}
 
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
-	#encode(
-		tracks: Getter<Moq.Track.Producer | undefined>,
-		order: Order,
-		join: Getter<Duration | undefined>,
-		effect: Effect,
-	): void {
+	#encode(tracks: Getter<Moq.Track.Producer | undefined>, join: Getter<Duration | undefined>, effect: Effect): void {
 		const track = effect.get(tracks);
 		if (!track) return;
 		const capture = effect.get(this.in.capture);
@@ -496,9 +509,6 @@ export class Encoder {
 					producer.encode(frame, Duration.micros(frame.timestamp), key);
 					// Including a keyframe the encoder placed on its own, which opened a group too.
 					if (key) answer();
-					if (!tearingDown && this.#estimator.write(frame.timestamp, order, key)) {
-						this.#estimate.set({ ...this.#estimator.estimate });
-					}
 				},
 				error: (err: Error) => {
 					// The black keyframe is cosmetic; failing it must not end the track the broadcast owns.
@@ -580,7 +590,7 @@ export class Encoder {
 							const held = !quantizer && bitrate === 0;
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
-							// growing a stale encode queue whose lateness becomes permanent catalog delay.
+							// growing a stale encode queue whose lateness every viewer has to buffer.
 							// Drop before answering a keyframe request or advancing the frame-rate cursor.
 							// Likewise while quantizer mode's bucket is full: the scene outgrew the largest QP,
 							// and while a zero grant holds a constant bitrate back.
@@ -655,8 +665,6 @@ export class Encoder {
 			// and shows black instead of a frozen picture.
 			await new Promise((resolve) => effect.abort.addEventListener("abort", resolve, { once: true }));
 			tearingDown = true;
-			// A cosmetic flush must not hold sibling renditions to our stale delay.
-			order.leave(this.#estimator);
 			try {
 				const config = configured;
 				if (
@@ -716,14 +724,13 @@ export class Encoder {
 	// stays disabled after re-enabling until the reopened capture resolves, so an unmute is one field
 	// changing too.
 	#runCatalog(effect: Effect): void {
-		const estimate = effect.get(this.#estimate);
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
 		const slot = this.#current(effect);
 		if (!enabled) this.#paused = true;
 		const live = enabled ? effect.get(this.#live) : undefined;
 		if (!live) {
 			const last = this.#paused ? slot.last : undefined;
-			effect.set(this.#out.catalog, last && { ...last, ...estimate, enabled: false });
+			effect.set(this.#out.catalog, last && { ...last, enabled: false });
 			return;
 		}
 		this.#paused = false;
@@ -743,7 +750,6 @@ export class Encoder {
 			// Realtime WebCodecs encoders emit no B-frames; the output callback refuses one that does.
 			reorder: Catalog.u8(0),
 			container: { kind: "legacy" } as const,
-			...estimate,
 		};
 
 		slot.last = catalog;
@@ -1043,29 +1049,16 @@ type Target = {
 // A probe and the slot it ran for; another slot starts its own ceiling.
 type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 
-// The most this rendition ever sends with `codec`, before a bandwidth grant caps it.
-//
-// One formula with moq-video's default cap: `7.2 Mbps x Mpx / (1 + Mpx / 1.38)` for H.264 at 30 fps,
-// which levels off toward 10 Mbps (720p30 = 4.0, 1080p30 = 6.0, 4K30 = 8.5 Mbps), then the frame rate
-// and the codec's scale. Change them together.
+// The most this rendition ever sends with `codec`, before a bandwidth grant caps it: the cap a typical
+// encoder sets for the picture ({@link Catalog.Video.typicalBitrate}, which moq-video and watchers
+// pricing an unlabelled rendition share), scaled by the knob.
 function ceiling(codec: string, dimensions: { width: number; height: number }, target: Target): number {
 	if (!Number.isFinite(target.framerate) || target.framerate <= 0)
 		throw new Error(`frameRate must be a finite number greater than 0: ${target.framerate}`);
 
 	// NOTE: dimensions already factors in user provided maxPixels.
-	const megapixels = (target.maxPixels ?? dimensions.width * dimensions.height) / 1e6;
-
-	// 30fps is the baseline, applying a multiplier for higher framerates.
-	// Framerate does not cause a multiplicative increase in bitrate because of delta encoding:
-	// 60fps costs 1.5x.
-	const framerateFactor = (30 + (target.framerate - 30) / 2) / 30;
-
-	const bitrate = Math.round(
-		((7_200_000 * megapixels) / (1 + megapixels / 1.38)) *
-			framerateFactor *
-			target.bitrateScale *
-			codecBitrateScale(codec),
-	);
+	const pixels = target.maxPixels ?? dimensions.width * dimensions.height;
+	const bitrate = Math.round(Catalog.Video.typicalBitrate(pixels, target.framerate, codec) * target.bitrateScale);
 	const capped = Math.round(Math.min(bitrate, target.maxBitrate || bitrate));
 
 	// Refuse a bad knob here, before the browser coerces it into an unsigned bitrate.
@@ -1088,19 +1081,6 @@ function black(config: VideoEncoderConfig, timestamp: number): VideoFrame {
 	data.fill(0x10, 0, luma);
 	data.fill(0x80, luma);
 	return new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
-}
-
-// Scale the bitrate for more efficient codecs, relative to H.264.
-// TODO This shouldn't be linear, as the efficiency is very similar at low bitrates.
-function codecBitrateScale(codec: string): number {
-	if (codec.startsWith("avc1")) return 1.0;
-	if (codec.startsWith("hev1")) return 0.7;
-	if (codec.startsWith("vp09")) return 0.8;
-	if (codec.startsWith("av01")) return 0.6;
-	// Worse than H.264 but it's a backup plan.
-	if (codec === "vp8") return 1.1;
-
-	throw new Error(`unknown codec: ${codec}`);
 }
 
 function sourceConstraintPixels(source: Source): number | undefined {

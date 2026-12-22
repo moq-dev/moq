@@ -1,6 +1,7 @@
-import { beforeEach, expect, test } from "bun:test";
-import { StreamCode, Track } from "@moq/net";
-import fc from "fast-check";
+import { beforeEach, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
+import { Errors as NetError, Track } from "@moq/net";
+import * as fc from "fast-check";
 import { key, resetKeys } from "./key.test-util.ts";
 import { parse, stringify } from "./parse.ts";
 import * as Snapshot from "./snapshot/index.ts";
@@ -39,7 +40,7 @@ const accepted: [string, unknown][] = [
 ];
 
 // `stringify` succeeds exactly when the frame it builds, `envelope` containers deep, parses.
-test("stringify accepts what parse accepts inside any envelope", () => {
+test("stringify accepts what parse accepts inside any envelope", async () => {
 	const unit = fc.oneof(
 		fc.constantFrom("\ud800", "\udfff", "😀", "\\", '"', "u", "d", "8", "\\ud800", "[", "{"),
 		fc.integer({ min: 0, max: 0xffff }).map((code) => String.fromCharCode(code)),
@@ -58,7 +59,7 @@ test("stringify accepts what parse accepts inside any envelope", () => {
 	// Wrap a small value in enough arrays to straddle the limit.
 	const deep = fc.tuple(fc.integer({ min: 120, max: 130 }), value).map(([levels, inner]) => nest(levels, inner));
 
-	fc.assert(
+	await fc.assert(
 		fc.property(fc.oneof(value, deep), fc.integer({ min: 0, max: 3 }), (value, envelope) => {
 			const framed = `${"[".repeat(envelope)}${JSON.stringify(value)}${"]".repeat(envelope)}`;
 			let readable = true;
@@ -79,7 +80,7 @@ test("stringify accepts what parse accepts inside any envelope", () => {
 	);
 });
 
-test("each encoder refuses what its decoder refuses and keeps encoding", () => {
+test("each encoder refuses what its decoder refuses and keeps encoding", async () => {
 	for (const [name, value] of [...refused, ["a 126-deep window record", nest(126)] as const]) {
 		const window = new Window.Encoder<unknown>();
 		expect(() => window.push(value), name).toThrow(TypeError);
@@ -113,7 +114,7 @@ test("each encoder refuses what its decoder refuses and keeps encoding", () => {
 	}
 });
 
-test("the deepest record each encoder accepts decodes", () => {
+test("the deepest record each encoder accepts decodes", async () => {
 	const stream = nest(127);
 	expect(new Stream.Decoder<unknown>().decode(new Stream.Encoder<unknown>().encode(stream))).toEqual(stream);
 
@@ -148,6 +149,7 @@ test("the deepest record each encoder accepts decodes", () => {
 });
 
 test("producers publish only records their consumers read", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const [name, value] of refused) {
 		// A snapshot keeps its last value and takes the next one.
 		const snapshotTrack = new Track.Producer("snapshot", {});
@@ -180,8 +182,8 @@ test("producers publish only records their consumers read", async () => {
 		stream.append(0, key());
 		expect((await records.next())?.value, name).toBe(0);
 		expect(() => stream.append(value, key()), name).toThrow(TypeError);
-		await expect(records.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(records.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
 		const late = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
-		await expect(late.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(late.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
 	}
 });

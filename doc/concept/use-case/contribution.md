@@ -49,3 +49,9 @@ UDP stack.
 
 Existing encoders still work: the [OBS plugin](/bin/obs) publishes MoQ
 directly, and [moq-cli](/bin/cli) accepts RTMP, SRT, and WHIP pushes.
+
+## How to build it
+
+- **Native publishers**: stream directly from [OBS](/bin/obs), [GStreamer](/bin/gstreamer), [`moq import capture`](/bin/cli#capture), or [`<moq-publish>`](/lib/js/publish).
+- **Legacy ingests**: run [`moq import rtmp`](/bin/rtmp), [`moq import srt`](/bin/srt), or [`moq import webrtc`](/bin/webrtc) to bridge existing studio encoders.
+- **Redundancy & security**: pair dual ingests with [Redundant ingest](/setup/redundancy) and scope per-stream publish tokens with [Authentication](/guide/auth).

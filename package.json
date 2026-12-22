@@ -2,7 +2,7 @@
 	"name": "moq",
 	"version": "0.0.0",
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.10",
+		"@biomejs/biome": "^2.6.11",
 		"@kixelated/libavjs-webcodecs-polyfill": "^0.5.6",
 		"@moq/auth": "workspace:*",
 		"@moq/clock": "workspace:*",
@@ -14,8 +14,8 @@
 		"@moq/web-transport": "^0.1.6",
 		"concurrently": "^10.1.0",
 		"esbuild": "^0.28.1",
-		"fallow": "3.54.0",
-		"fallow-type-aware": "3.54.0"
+		"fallow": "3.59.1",
+		"fallow-type-aware": "3.59.1"
 	},
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
@@ -57,6 +57,7 @@
 		"demo/boy",
 		"demo/web",
 		"demo/carla/web",
+		"demo/relay-free",
 		"test/audio-quality/clients/js",
 		"test/interop/clients/js",
 		"test/interop/clients/js-native",

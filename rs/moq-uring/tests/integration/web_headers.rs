@@ -156,7 +156,6 @@ impl Fixture {
 	}
 
 	/// Complete every pending partial-header stream and verify its payload arrives intact.
-	#[allow(dead_code, reason = "called by the integration test; benchmarks drop after rounds")]
 	pub fn finish(mut self) {
 		let start = self.start.take().expect("fixture active");
 		let acked = self.acked.take().expect("fixture active");
@@ -192,10 +191,6 @@ impl Drop for Fixture {
 }
 
 /// Serve ready uni and bi streams while other streams hold partial headers, then finish them.
-#[allow(
-	dead_code,
-	reason = "called by the integration test; benchmarks use Fixture directly"
-)]
 pub fn run(pending: usize, ready: usize, iterations: u64) {
 	let mut fixture = Fixture::new(pending, ready);
 	for _ in 0..iterations {

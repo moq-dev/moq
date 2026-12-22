@@ -2,7 +2,6 @@
 //! - import `--listen` = WHIP server (accept publishes); `--connect` = WHEP client (pull).
 //! - export `--listen` = WHEP server (serve plays); `--connect` = WHIP client (push).
 
-use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 
 use anyhow::Context;
@@ -61,7 +60,12 @@ pub struct Listen {
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
 	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
-	serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen).await
+	let stop = target.ingest.stop.clone();
+	let router = server.publish_router(publisher, target.ingest, None);
+	let result = crate::moq::until_stopped(&stop, serve(router, "WHIP", listen)).await;
+	stop.stop();
+	server.wait_ingests().await;
+	result.unwrap_or(Ok(()))
 }
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).
@@ -89,34 +93,14 @@ fn scope_producer(origin: &moq_net::origin::Producer, name: &str) -> anyhow::Res
 /// WHEP client: pull a remote broadcast into the Origin under `target.name` (import),
 /// announced under `identity` once its catalog names a track.
 pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::Identity) -> anyhow::Result<()> {
-	let name = &target.name;
-	// Hidden until the catalog exists: a viewer or export that resolved the broadcast earlier
-	// would find no catalog track. Held until the pull ends.
-	let route = target
-		.origin
-		.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
-		.context("failed to create broadcast")?;
-	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), target.ingest.catalog())?;
+	let name = moq_net::Path::new(&target.name)?;
 	let client = moq_webrtc::Client::new()?;
-
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHEP client pulling");
+	let mut pull = moq_webrtc::client::Pull::new(url, &target.origin, name);
+	pull.identity = identity;
+	pull.ingest = target.ingest;
 	notify_ready();
-
-	let announce = async {
-		let mut updates = catalog.consume()?;
-		// Only waits for the first catalog: the pull finishes the catalog when its session ends
-		// cleanly, and either way ends the select below and reports why itself.
-		if let Ok(Some(_)) = updates.next().await {
-			route.announce().context("failed to announce broadcast")?;
-			tracing::info!(%name, "publishing WHEP broadcast");
-		}
-		std::future::pending::<anyhow::Result<()>>().await
-	};
-
-	tokio::select! {
-		end = client.pull(url, route.broadcast(), &catalog) => Ok(end?),
-		err = announce => err,
-	}
+	Ok(client.pull_ingest(pull).await?)
 }
 
 /// WHIP client: push a broadcast from the Origin to a remote (export), once it is served,
@@ -157,7 +141,8 @@ async fn serve(router: axum::Router, role: &str, listen: Listen) -> anyhow::Resu
 		.cors
 		.layer([Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])?;
 	let app = router.layer(cors);
-	let listener = moq_tokio::bind::tcp(listen.addr)?;
+	let listener = moq_tokio::bind::tcp(listen.addr)
+		.with_context(|| format!("failed to bind WebRTC listener at {}", listen.addr))?;
 
 	tracing::info!(listen = %listen.addr, role, "serving WebRTC");
 	notify_ready();

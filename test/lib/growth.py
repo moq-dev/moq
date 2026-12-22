@@ -9,12 +9,15 @@ Two subcommands, so a harness samples while its workload runs and judges once it
 its resident set (VmRSS), descriptor count and I/O counters from /proc, sends it SIGUSR1, and waits for the
 `jemalloc heap allocated=N resident=N tasks=N` line that `moq_tokio::jemalloc` logs in answer, so every
 sample pairs with the exact live heap at that moment. A process that exits, or never answers,
-fails the run: a gap is not a flat line.
+fails the run: a gap is not a flat line. `--rss-only` samples processes on the system allocator,
+which have no heap to report, for their resident set and counters alone.
 
 `judge` fits each process's slope after warm-up with the Theil-Sen estimator, the median of the
 slopes between every pair of samples, which in-flight data swinging between samples (cached
 groups, receive buffers) moves far less than a least-squares fit. It fails naming the process
-and measure whose slope exceeds its limit, in bytes or counts per second.
+and measure whose slope exceeds its limit in bytes per second. Descriptor and task counts churn
+in a bounded band instead, so they fail only when the later half's floor rises above the earlier
+half's ceiling by more than their limit, in counts.
 """
 
 import argparse
@@ -55,13 +58,15 @@ def proc_fields(path):
 
 
 class Process:
-    def __init__(self, spec):
+    def __init__(self, spec, heap=True):
         try:
             self.label, pid, log = spec.split("=", 2)
             self.pid = int(pid)
         except ValueError:
             raise SystemExit(f"error: expected label=pid=log, got {spec!r}")
         self.log = Path(log)
+        # Without a jemalloc heap to ask for, a sample is the resident set and counters alone.
+        self.heap = heap
         self.offset = 0
         self.pending = ""
 
@@ -84,6 +89,8 @@ class Process:
         return complete + "\n"
 
     def wait_ready(self):
+        if not self.heap:
+            return
         deadline = time.monotonic() + READY_SECONDS
         while READY not in ANSI.sub("", self._read_lines()):
             if not self.alive():
@@ -113,6 +120,9 @@ class Process:
             raise SystemExit(f"error: {self.label} (pid {self.pid}) exited while being sampled")
         # VmRSS reads `1234 kB`.
         rss = int(status["VmRSS"].split()[0]) * 1024
+        counters = {"label": self.label, "rss": rss, "fds": fds, "rchar": int(io["rchar"]), "wchar": int(io["wchar"])}
+        if not self.heap:
+            return counters
         # Drain any non-heap log output written since the previous sample before signalling.
         if heap_lines(self._read_lines()):
             raise SystemExit(f"error: {self.label} logged an unsolicited jemalloc heap report before SIGUSR1")
@@ -131,18 +141,11 @@ class Process:
             time.sleep(0.02)
         if len(answers) != 1:
             raise SystemExit(f"error: {self.label} answered {len(answers)} heap reports to one SIGUSR1")
-        return {
-            "label": self.label,
-            "rss": rss,
-            "fds": fds,
-            **answers[0],
-            "rchar": int(io["rchar"]),
-            "wchar": int(io["wchar"]),
-        }
+        return {**counters, **answers[0]}
 
 
 def sample(args):
-    processes = [Process(spec) for spec in args.process]
+    processes = [Process(spec, heap=not args.rss_only) for spec in args.process]
     for process in processes:
         process.wait_ready()
     start = time.monotonic()
@@ -172,10 +175,17 @@ def theil_sen(points):
 COUNTS = {"tasks", "worker_tasks", "fds"}
 
 
-def human(rate, measure):
-    """A signed byte or count rate per second, as a short string."""
-    if measure in COUNTS:
-        return f"{rate:+.4f}/s"
+def rise(points):
+    """How far the later half's floor sits above the earlier half's ceiling.
+
+    Bounded churn, spikes and declines stay at or under zero; a leak keeps lifting the floor."""
+    values = [value for _, value in points]
+    half = len(values) // 2
+    return min(values[half:]) - max(values[:half])
+
+
+def human(rate):
+    """A signed byte rate per second, as a short string."""
     for unit in ("B", "KiB", "MiB"):
         if abs(rate) < 1024 or unit == "MiB":
             return f"{rate:+.1f} {unit}/s"
@@ -221,10 +231,14 @@ def judge(args):
             points = [(r["t"], r[measure]) for r in after]
             slope = theil_sen(points)
             entry[measure] = {"slope": slope, "first": points[0][1], "last": points[-1][1]}
-            rate = human(slope, measure)
-            bound = human(limit, measure)
+            if measure in COUNTS:
+                growth = entry[measure]["rise"] = rise(points)
+                rate, bound = f"{growth:+g} rise", f"{limit:+g}"
+            else:
+                growth = slope
+                rate, bound = human(slope), human(limit)
             verdict = "ok"
-            if slope > limit:
+            if growth > limit:
                 verdict = "GROWING"
                 failures.append(f"{label} {measure} grew {rate}, over its {bound} limit")
             first, last = points[0][1], points[-1][1]
@@ -264,6 +278,9 @@ def main(argv=None):
     s.add_argument("--out", required=True, help="JSON lines to write, one per process per tick")
     s.add_argument("--interval", type=float, default=5, help="seconds between ticks")
     s.add_argument("--seconds", type=float, required=True, help="how long to sample")
+    s.add_argument(
+        "--rss-only", action="store_true", help="sample VmRSS and counters alone, of processes built without jemalloc"
+    )
     s.add_argument("process", nargs="+", help="label=pid=log, the log the process writes its heap reports to")
 
     j = commands.add_parser("judge", help="fail on a slope after warm-up")
@@ -274,7 +291,7 @@ def main(argv=None):
         action="append",
         default=[],
         required=True,
-        help="measure=units-per-second (rss, allocated, resident, tasks, worker_tasks, fds)",
+        help="measure=limit: bytes/s for rss, allocated or resident; a count rise for tasks, worker_tasks or fds",
     )
     j.add_argument("--flow", action="append", default=[], help="label=rchar|wchar, a counter that must keep moving")
     j.add_argument(

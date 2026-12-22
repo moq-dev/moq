@@ -1,13 +1,20 @@
-import { describe, expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import { Source as Thumbnail } from "./thumbnail.ts";
+import { Reader, Source, type SourceProps } from "./thumbnail.ts";
 import { waitFor } from "./wait-for.test-util.ts";
+
+let clock: Installed;
+beforeEach(() => {
+	clock = new Manual().install();
+});
+afterEach(() => clock.close());
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -41,10 +48,20 @@ function setup(catalog: Catalog.Root, tracks: string[]) {
 	return { source, producers, wanted, close };
 }
 
+function read(props: { broadcast: SourceProps["broadcast"]; enabled?: Signal<boolean> | boolean }) {
+	const source = new Source({ broadcast: props.broadcast });
+	const reader = new Reader({ source, enabled: props.enabled });
+	const close = () => {
+		reader.close();
+		source.close();
+	};
+	return { source, reader, out: { ...source.out, ...reader.out }, close };
+}
+
 const text = async (blob: Blob | undefined) => (blob ? new TextDecoder().decode(await blob.arrayBuffer()) : undefined);
 
 describe("Thumbnail", () => {
-	it("reads one still each time it is enabled and holds no subscription in between", async () => {
+	it("reads the latest still and each newer one while enabled, and subscribes to nothing otherwise", async () => {
 		const { source, producers, wanted, close } = setup(
 			{ video: { renditions: { video } }, thumbnail: { renditions: { preview: still("image/jpeg", 320, 180) } } },
 			["video", "preview"],
@@ -52,10 +69,10 @@ describe("Thumbnail", () => {
 		const preview = defined(producers.get("preview"));
 		preview.writeFrame({ payload: bytes("first"), timestamp: Moq.Time.Timestamp.unscaled(0n) });
 		const enabled = new Signal(false);
-		const thumbnail = new Thumbnail({ broadcast: source, enabled });
+		const thumbnail = read({ broadcast: source, enabled });
 		try {
 			await waitFor(source.out.status, (status) => status === "live");
-			expect(thumbnail.out.selected.peek()?.[0]).toBe("preview");
+			expect(thumbnail.out.track.peek()).toBe("preview");
 			// Selected but not enabled, as an offscreen tile: nothing is subscribed.
 			await Promise.resolve();
 			expect(wanted()).toEqual([]);
@@ -65,19 +82,21 @@ describe("Thumbnail", () => {
 			const first = await waitFor(thumbnail.out.image, (image) => image !== undefined);
 			expect(first?.type).toBe("image/jpeg");
 			expect(await text(first)).toBe("first");
-			// The read released its subscription, and video was never asked for.
-			await waitFor(wanted, (names) => names.length === 0);
+			// Held for a fresher still than the cached one it joined at, and video was never asked for.
+			expect(wanted()).toEqual(["preview"]);
+			preview.writeFrame({ payload: bytes("fresh"), timestamp: Moq.Time.Timestamp.unscaled(1n) });
+			const fresh = await waitFor(thumbnail.out.image, (image) => image !== first);
+			expect(await text(fresh)).toBe("fresh");
 
 			// Disabled, as while a tile plays video: the still stays for when it is shown again.
 			enabled.set(false);
-			preview.writeFrame({ payload: bytes("second"), timestamp: Moq.Time.Timestamp.unscaled(1n) });
-			expect(await text(thumbnail.out.image.peek())).toBe("first");
-			expect(wanted()).toEqual([]);
+			await waitFor(wanted, (names) => names.length === 0);
+			preview.writeFrame({ payload: bytes("second"), timestamp: Moq.Time.Timestamp.unscaled(2n) });
+			expect(await text(thumbnail.out.image.peek())).toBe("fresh");
 
 			enabled.set(true);
-			const second = await waitFor(thumbnail.out.image, (image) => image !== first);
+			const second = await waitFor(thumbnail.out.image, (image) => image !== fresh);
 			expect(await text(second)).toBe("second");
-			await waitFor(wanted, (names) => names.length === 0);
 		} finally {
 			thumbnail.close();
 			close();
@@ -94,14 +113,14 @@ describe("Thumbnail", () => {
 		});
 		const broadcast = new Signal<Broadcast | undefined>(first.source);
 		const enabled = new Signal(true);
-		const thumbnail = new Thumbnail({ broadcast, enabled });
+		const thumbnail = read({ broadcast, enabled });
 		try {
 			expect(await text(await waitFor(thumbnail.out.image, (image) => image !== undefined))).toBe("first");
 			enabled.set(false);
 			// Same rendition ID, mime and size: only the source differs.
 			broadcast.set(second.source);
 			await waitFor(thumbnail.out.image, (image) => image === undefined);
-			expect(thumbnail.out.selected.peek()?.[0]).toBe("preview");
+			expect(thumbnail.out.track.peek()).toBe("preview");
 		} finally {
 			thumbnail.close();
 			first.close();
@@ -132,7 +151,7 @@ describe("Thumbnail", () => {
 			},
 		});
 		const enabled = new Signal(true);
-		const thumbnail = new Thumbnail({ broadcast: source, enabled });
+		const thumbnail = read({ broadcast: source, enabled });
 		const images: (Blob | undefined)[] = [];
 		const watcher = new Effect();
 		watcher.run((effect) => {
@@ -178,47 +197,74 @@ describe("Thumbnail", () => {
 			},
 			[],
 		);
-		const box = new Signal<Catalog.ThumbnailBox | undefined>({ width: 320, height: 180 });
-		const thumbnail = new Thumbnail({ broadcast: source, enabled: false, box });
+		const target = new Signal<Catalog.ThumbnailBox | undefined>({ width: 320, height: 180 });
+		const thumbnail = new Source({ broadcast: source, target });
 		try {
-			await waitFor(thumbnail.out.selected, (selected) => selected?.[0] === "large");
-			box.set({ width: 100 });
-			await waitFor(thumbnail.out.selected, (selected) => selected?.[0] === "small");
+			await waitFor(thumbnail.out.track, (track) => track === "large");
+			target.set({ width: 100 });
+			await waitFor(thumbnail.out.track, (track) => track === "small");
 		} finally {
 			thumbnail.close();
 			close();
 		}
 	});
 
-	it("takes a still the caller decodes, though the default skips it", async () => {
-		const catalog = { thumbnail: { renditions: { preview: still("image/avif", 320, 180) } } };
-		const { source, close } = setup(catalog, ["preview"]);
-		const fallback = new Thumbnail({ broadcast: source, enabled: false });
-		const avif = new Thumbnail({ broadcast: source, enabled: false, supported: (mime) => mime === "image/avif" });
+	it("exposes the section and its decodable renditions", async () => {
+		const [jpeg, avif] = [still("image/jpeg", 320, 180), still("image/avif", 160, 90)];
+		const { source, close } = setup({ thumbnail: { renditions: { jpeg, avif } } }, []);
+		const thumbnail = new Source({ broadcast: source });
 		try {
-			await waitFor(avif.out.selected, (selected) => selected?.[0] === "preview");
-			expect(fallback.out.selected.peek()).toBeUndefined();
+			await waitFor(thumbnail.out.track, (track) => track === "jpeg");
+			expect(thumbnail.out.config.peek()).toEqual(jpeg);
+			expect(thumbnail.out.available.peek()).toEqual({ jpeg });
+			expect(Object.keys(thumbnail.out.catalog.peek()?.renditions ?? {})).toEqual(["jpeg", "avif"]);
+			expect(thumbnail.out.error.peek()).toBeUndefined();
 		} finally {
-			fallback.close();
-			avif.close();
+			thumbnail.close();
 			close();
 		}
 	});
 
-	for (const [name, catalog] of [
-		["video only", { video: { renditions: { video } } }],
-		["data only", { json: { tracks: { chat: { mode: "stream" } } } }],
-		["an undecodable still", { thumbnail: { renditions: { preview: still("image/avif", 320, 180) } } }],
-	] as [string, Catalog.Root][]) {
+	it("surfaces a failed read, keeps the still shown, and clears the error on the next read", async () => {
+		const { source, producers, close } = setup(
+			{ thumbnail: { renditions: { preview: still("image/jpeg", 320, 180) } } },
+			["preview"],
+		);
+		const preview = defined(producers.get("preview"));
+		preview.writeFrame({ payload: bytes("first"), timestamp: Moq.Time.Timestamp.unscaled(0n) });
+		const enabled = new Signal(true);
+		const thumbnail = read({ broadcast: source, enabled });
+		try {
+			await waitFor(thumbnail.out.image, (image) => image !== undefined);
+			expect(thumbnail.reader.out.error.peek()).toBeUndefined();
+			// Closed without finishing, as a publisher that vanished.
+			preview.close();
+			await waitFor(thumbnail.reader.out.error, (error) => error !== undefined);
+			expect(await text(thumbnail.out.image.peek())).toBe("first");
+			enabled.set(false);
+			await waitFor(thumbnail.reader.out.error, (error) => error === undefined);
+		} finally {
+			thumbnail.close();
+			close();
+		}
+	});
+
+	for (const [name, catalog, unsupported] of [
+		["video only", { video: { renditions: { video } } }, false],
+		["data only", { json: { tracks: { chat: { mode: "stream" } } } }, false],
+		["an undecodable still", { thumbnail: { renditions: { preview: still("image/avif", 320, 180) } } }, true],
+	] as [string, Catalog.Root, boolean][]) {
 		it(`selects nothing and subscribes to nothing for ${name}`, async () => {
 			const { source, wanted, close } = setup(catalog, ["video", "chat", "preview"]);
-			const thumbnail = new Thumbnail({ broadcast: source });
+			const thumbnail = read({ broadcast: source });
 			try {
 				await waitFor(source.out.status, (status) => status === "live");
 				await Promise.resolve();
-				expect(thumbnail.out.selected.peek()).toBeUndefined();
+				expect(thumbnail.out.track.peek()).toBeUndefined();
 				expect(thumbnail.out.image.peek()).toBeUndefined();
 				expect(wanted()).toEqual([]);
+				const error = thumbnail.source.out.error.peek();
+				expect(error instanceof DOMException && error.name === "NotSupportedError").toBe(unsupported);
 			} finally {
 				thumbnail.close();
 				close();

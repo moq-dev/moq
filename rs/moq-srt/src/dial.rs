@@ -20,11 +20,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kodecs_srt::options::{KeySize, MediaDirection, StreamId};
+use kodecs_srt::options::{MediaDirection, StreamId};
 
 use crate::server::{options, serve_publish, serve_subscribe};
 use crate::srt::Connection;
-use crate::{Config, Export, Import, Passphrase, Result};
+use crate::{Config, Encryption, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
 #[derive(Debug, Clone)]
@@ -39,6 +39,8 @@ pub struct Client {
 	request: StreamId,
 	/// The latency to request when dialing.
 	latency: Duration,
+	/// Where the caller's socket binds.
+	network: crate::srt::Network,
 }
 
 impl Client {
@@ -56,19 +58,21 @@ impl Client {
 		let (Some(publish), Some(request)) = (stream_id(Mode::Publish), stream_id(Mode::Request)) else {
 			return Err(crate::Error::InvalidResource(resource));
 		};
-		let Config { latency } = config;
+		let (latency, network) = config.into_parts();
 		Ok(Self {
 			addr,
 			resource,
 			publish,
 			request,
 			latency,
+			network,
 		})
 	}
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
+		let encryption = export.encryption()?;
+		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
 		serve_subscribe(socket, export).await
 	}
 
@@ -79,30 +83,36 @@ impl Client {
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
 		import.selection()?;
-		let socket = self.call(Mode::Request, import.passphrase.as_ref()).await?;
+		let encryption = import.encryption()?;
+		let socket = tokio::select! {
+			biased;
+			() = import.ingest.stop.stopped() => return Ok(()),
+			result = self.call(Mode::Request, encryption.as_ref()) => result?,
+		};
 		serve_publish(socket, import).await
 	}
 
-	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
-	/// the size it keys with, as libsrt does by default.
-	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<Connection> {
+	/// Call the remote, encrypting with `encryption` when there is one.
+	async fn call(&self, mode: Mode, encryption: Option<&Encryption>) -> Result<Connection> {
 		let (stream_id, direction) = match mode {
 			Mode::Publish => (&self.publish, MediaDirection::Send),
 			Mode::Request => (&self.request, MediaDirection::Receive),
 		};
 		let mut options = options(self.latency);
-		if let Some(passphrase) = passphrase {
+		if let Some(encryption) = encryption {
 			options.encryption.direction = direction;
-			options.encryption.key_size = KeySize::AES128;
-			options.encryption.passphrase = Some(passphrase.options());
+			let (passphrase, key_size) = encryption.options();
+			options.encryption.key_size = key_size;
+			options.encryption.passphrase = Some(passphrase);
 		}
-		let socket = crate::srt::call(self.addr, Some(stream_id.clone()), options).await?;
+		let socket = crate::srt::call(&self.network, self.addr, Some(stream_id.clone()), options).await?;
 		let settings = socket.settings();
 		tracing::info!(
 			addr = %self.addr,
 			resource = %self.resource,
 			mode = mode.as_str(),
-			encrypted = passphrase.is_some(),
+			encrypted = encryption.is_some(),
+			key_size = encryption.map(|encryption| encryption.key_size.as_str()),
 			send_latency = ?settings.send_tsbpd_latency,
 			recv_latency = ?settings.recv_tsbpd_latency,
 			"SRT caller connected",
@@ -288,36 +298,39 @@ mod tests {
 		assert_eq!(i32::from(RejectReason::Server(expected)), code);
 	}
 
-	/// A caller's passphrase reaches the listener, which connects it.
+	/// A caller's passphrase and chosen AES key size reach the listener, which connects it.
 	#[tokio::test]
 	async fn a_passphrase_encrypts_the_call() {
 		const PASSPHRASE: &str = "correct horse battery";
 		let (mut server, addr) = loopback().await;
 		let origin = produce_origin();
 		let client = Client::new(addr, "cam0", Config::default()).unwrap();
-		let passphrase: Passphrase = PASSPHRASE.parse().unwrap();
-		let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
-			tokio::join!(
-				async {
-					let Request::Publish(publish) = server.accept().await.expect("a request") else {
-						panic!("m=publish must create a publish request");
-					};
-					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
-					import.ingest.linger = Duration::ZERO;
-					import.passphrase = Some(PASSPHRASE.parse().unwrap());
-					// Runs until the caller hangs up, which dropping its socket below does, and
-					// then fails for want of any media, which this test does not send.
-					publish.accept(import).await.ok();
-				},
-				async {
-					let called = client.call(Mode::Publish, Some(&passphrase)).await;
-					called.map(drop)
-				},
-			)
-		})
-		.await
-		.expect("the SRT handshake hung");
-		called.expect("the caller with the passphrase connects");
+		for key_size in [crate::KeySize::Aes128, crate::KeySize::Aes192, crate::KeySize::Aes256] {
+			let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+			encryption.key_size = key_size;
+			let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
+				tokio::join!(
+					async {
+						let Request::Publish(publish) = server.accept().await.expect("a request") else {
+							panic!("m=publish must create a publish request");
+						};
+						let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
+						import.ingest.linger = Duration::ZERO;
+						import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
+						// Runs until the caller hangs up, which dropping its socket below does, and
+						// then fails for want of any media, which this test does not send.
+						publish.accept(import).await.ok();
+					},
+					async {
+						let called = client.call(Mode::Publish, Some(&encryption)).await;
+						called.map(drop)
+					},
+				)
+			})
+			.await
+			.expect("the SRT handshake hung");
+			called.unwrap_or_else(|err| panic!("the caller with {key_size:?} failed to connect: {err}"));
+		}
 	}
 
 	// libsrt puts a rejection on the wire as 1000 plus its reason, so its predefined

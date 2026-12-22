@@ -364,7 +364,7 @@ type TextConfig = {
 - `channel`: the in-band caption channel carried (`CC1` to `CC4` for `cea608`); `label` stays display-only. Unrecognized values MUST be preserved verbatim on republish.
 
 Each frame's container timestamp is the authoritative cue start time; every frame except `cea608` is self-contained, so groups MAY hold multiple frames.
-An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing, refusing unrepresentable text packaging or missing codecs rather than guessing or dropping tracks.
+An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing. A text track in a packaging no `container` represents (such as `eventtimeline`) becomes a rendition whose `container` `kind` is that packaging and whose `format` is its `codec`, else that packaging, which consumers ignore, rather than being refused or dropped; a missing codec refuses the catalog only for a packaging a `container` represents.
 
 ### Transcript {#transcript}
 
@@ -678,6 +678,7 @@ This document has no IANA actions.
 - Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).
+- MSF text tracks in a packaging no `container` represents convert to an unrecognized `container` `kind` instead of refusing the catalog.
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.
 - Added optional `bitrate`, `jitter`, and `delay` fields to `json` and `binary` track entries.
 - Video groups use `GROUP_END` instead of a trailing empty codec payload to time the last picture.

@@ -312,6 +312,7 @@ fn paths(text: &str) -> Paths {
 }
 
 /// Observe one corpus input, resolving the fuzzer selectors to a version and message name.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn record(target: &str, data: &[u8]) -> impl Serialize {
 	match (target, data) {
 		("lite", [s, k, rest @ ..]) => {

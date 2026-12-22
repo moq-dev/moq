@@ -9,7 +9,7 @@ The head is this checkout's working tree; the base defaults to its merge-base wi
 when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
 pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction
 under `perf stat`, each against the A/A spread over copies of both sides' binaries, time per call
-from `swole bench`'s paired change against its noise floor, and the paired QUIC relay rounds
+from `swole bench`'s paired change, flagged past 2%, and the paired QUIC relay rounds
 against their A/A. It prints the Markdown table and exits 1 on a miss, or 2 on a number it
 refuses to stand behind.
 """
@@ -24,7 +24,6 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from fractions import Fraction
 from pathlib import Path
 
 import legacy_fuzz
@@ -33,33 +32,31 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
-# Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
-# Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
-# A row with every opt-in extension unnegotiated has no bound against its base: the PR explains each
-# row that rose and reports how much it changed.
+# A counted row has no instruction bound against its base, rows that negotiate an opt-in
+# extension (multipath's `*_negotiated*`) included: the PR explains each row that rose and
+# reports how much it changed (rs/kuic/AGENTS.md).
+# Hardware pass bounds below come from bench/README.md.
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
 # `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
-# an idle backup, on its own budget rather than against its base: it may cost at most this much more than
-# the one-path row of its workload at the head, the row named without the suffix. The maintainer set
-# 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208, 2026-12-09), 8% per
-# packet at either limit (moq-dev/moq#11206), and 8% per packet with the backup open
-# (moq-dev/moq#11395, 2026-12-12).
-NEGOTIATED_BOUND = Fraction(8, 100)
-# The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
-# for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
-# the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
-NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
-NEGOTIATED = "_negotiated"
-NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
+# an idle backup. Each is also shown against the one-path row of its workload at the head, the row
+# named without the suffix, for information only.
+NEGOTIATED_SUFFIX = re.compile(r"_negotiated4?(?:_backup)?(?=\[|$)")
+
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then reported like any other row.
 CONTROLS = {
-    "streams.rs::schedule::": ("rs/kuic/src/connection/streams/schedule.rs",),
+    "streams.rs::schedule::": (
+        "rs/kuic/src/connection/streams/schedule.rs",
+        "rs/kuic/benches/streams.rs",
+    ),
     "sent_packets.rs::": (
         "rs/kuic/src/connection/sent_packets.rs",
+        # Each sent packet stores its stream metadata inline.
+        "rs/kuic/src/frame.rs",
         "rs/kuic/src/connection/slots.rs",
         "rs/kuic/src/connection/spaces.rs",
+        "rs/kuic/benches/sent_packets.rs",
     ),
 }
 # What builds every bench: dependencies, the release profile (LTO, codegen units), the toolchain, and the count.
@@ -68,8 +65,16 @@ BUILD_INPUTS = (
     "Cargo.toml",
     "rust-toolchain.toml",
     "flake.lock",
+    ".cargo/config.toml",
+    "flake.nix",
     "rs/kuic/Cargo.toml",
     "sh/rs/instructions.sh",
+)
+BUILD_DIRS = (
+    "rs/kio/",
+    "rs/kongest/",
+    "rs/moq-crypto/",
+    "rs/workspace-hack/",
 )
 
 # Where a binary's pages land moved cycles per instruction by up to 9%, and refills by up to 12%,
@@ -122,8 +127,7 @@ def change(base, head):
 
 
 def pct(value):
-    # A float only for printing: a Fraction formats with `.2f` from Python 3.12 alone
-    return f"{float(value) * 100:+.2f}%"
+    return f"{value * 100:+.2f}%"
 
 
 # ---- Inputs -----------------------------------------------------------------------------------
@@ -137,24 +141,21 @@ def environment():
     if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
         raise Refused("CARGO_ENCODED_RUSTFLAGS is set, which overrides the remapped RUSTFLAGS; set RUSTFLAGS instead")
     # One end's limit (`server:1`, `client:1`) leaves every connection on the one-path route; a
-    # limit on both would negotiate the one-path rows too, which the base and each `*_negotiated`
-    # row's pair are then compared against.
+    # limit on both would negotiate the one-path rows too, leaving no one-path route to count.
     paths = os.environ.get("KUIC_BENCH_MAX_PATHS", "")
     if paths:
         end, colon, count = paths.partition(":")
         if not colon:
             raise Refused(
                 f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
-                "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
+                "count; set `server:` or `client:` before it to advertise from one end, or unset it"
             )
         if end not in ("server", "client"):
             raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} names neither `server:` nor `client:`")
         # The benches read it as a nonzero u8, and would panic on anything else after building
         if not (count.isdigit() and 1 <= int(count) <= 255):
             raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} needs a path count from 1 to 255 after `{end}:`")
-    # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
-    # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
-    env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
+    env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0")
     cargo_home = os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")).rstrip("/")
     flags = os.environ.get("RUSTFLAGS", "")
     env["RUSTFLAGS"] = f"{flags + ' ' if flags else ''}--remap-path-prefix={cargo_home}=/cargo"
@@ -173,7 +174,7 @@ def bench_only(paths):
 
 def touched_controls(paths):
     """The control prefixes whose code, or the build that compiles it, the change touched."""
-    if any(path in BUILD_INPUTS for path in paths):
+    if any(path in BUILD_INPUTS or path.startswith(BUILD_DIRS) for path in paths):
         return set(CONTROLS)
     return {prefix for prefix, sources in CONTROLS.items() if any(source in paths for source in sources)}
 
@@ -236,7 +237,7 @@ class Row:
     head: int | None
     bound: str = ""  # what the row is held to
     miss: bool = False
-    # A negotiated row's one-path row, whose count at the head it is compared with
+    # A negotiated row's one-path row at the head, shown beside it for information
     paired: "Row | None" = None
 
     @property
@@ -307,25 +308,15 @@ def one_path(name):
     return None if paired == name else paired
 
 
-def negotiated_bound(name):
-    """The budget a negotiated row is held to against its one-path row: the handshake's at a limit
-    of four paths, or the one every other negotiated row shares."""
-    four = NEGOTIATED_SUFFIX.search(name).group(1) == "4"
-    handshake = local(name).startswith("endpoint.rs::endpoint_handshake::")
-    return NEGOTIATED_FOUR_HANDSHAKE_BOUND if four and handshake else NEGOTIATED_BOUND
-
-
 def rows(report, touched):
     """Each counted row's instructions both sides, judged against the bounds, and each negotiated
-    row paired with its one-path row at the head."""
+    row paired with its one-path row at the head, if both have one there."""
     result = []
     for name, sides in sorted(report["benchmarks"].items()):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
         control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
-        if one_path(name) and row.head is not None:
-            row.bound = "paired (below)"
-        elif row.base is None or row.head is None:
+        if row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"
         elif control and control not in touched:
             row.bound = "unmoved (control)"
@@ -337,75 +328,43 @@ def rows(report, touched):
         raise Refused("the count reported no kuic rows")
     by_name = {row.name: row for row in result}
     for row in result:
-        paired = one_path(row.name)
-        if paired is None or row.head is None:
-            continue
-        row.paired = by_name.get(paired)
-        if row.paired is None or row.paired.head is None:
-            raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
-        # Compared as a difference, so exactly the budget is inside it.
-        row.miss = row.head - row.paired.head > negotiated_bound(row.name) * row.paired.head
+        paired = by_name.get(one_path(row.name))
+        if row.head is not None and paired is not None and paired.head is not None:
+            row.paired = paired
     return result
 
 
-def callgrind(binaries, bench, scratch):
-    """Per-function instructions of one run of `bench` on each side, by Callgrind, largest changes first."""
-    profile = {}
-    for side, binary in binaries.items():
-        out = scratch / f"callgrind.{side}.{bench}"
-        # With no arguments, swole's harness calls each row once after its setup: the same work on each side.
-        run(
-            [
-                "nix",
-                "run",
-                "--inputs-from",
-                ROOT,
-                "swole#valgrind",
-                "--",
-                "--tool=callgrind",
-                "--quiet",
-                f"--callgrind-out-file={out}",
-                binary,
-            ],
-            stdout=subprocess.DEVNULL,
-            cwd=ROOT,
+def inspect(name, base, env):
+    """The hottest functions of one row whose instructions moved from `base`, largest changes first."""
+    env = dict(env, RUSTFLAGS=os.environ.get("RUSTFLAGS", ""))  # As `count` passes it
+    command = [ROOT / "sh/rs/instructions.sh", "inspect", name, base]
+    text = run(command, stdout=subprocess.PIPE, text=True, env=env).stdout
+    log(text)  # The table holds only functions; the source lines and assembly that moved are here
+    return sorted((d for d in functions(text) if d[0]), key=lambda d: -abs(d[0]))
+
+
+def functions(text):
+    """Each function's change in instructions, from the function table `swole inspect` prints against a base."""
+    header = "| function | cycles | instructions | code bytes |\n|---|---:|---:|---:|\n"
+    _, found, table = text.partition(header)
+    if not found:
+        raise Refused("swole inspect printed no function table")
+    result = []
+    for line in table.split("\n\n", 1)[0].splitlines():
+        # From the right, since a function's name can hold an escaped `|`
+        name, _, instructions, _ = line.removeprefix("| ").removesuffix(" |").rsplit(" | ", 3)
+        match = re.fullmatch(
+            r"(?P<was>[\d,]+) → (?P<now>[\d,]+)(?: \(\S+%\))?|(?P<only>[\d,]+) \((?P<side>base|head), \w+\)",
+            instructions,
         )
-        profile[side] = {}
-        # swole's harness dumps a part per row (`out.1`, `out.2`, ...), leaving `out` the empty
-        # remainder, and callgrind_annotate reads only its first file, so each part is summed.
-        for part in [out, *scratch.glob(f"{out.name}.*")]:
-            text = subprocess.run(
-                [
-                    "nix",
-                    "shell",
-                    "--inputs-from",
-                    ROOT,
-                    "swole#valgrind",
-                    "--command",
-                    "callgrind_annotate",
-                    "--inclusive=no",
-                    "--threshold=100",
-                    str(part),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                cwd=ROOT,
-            ).stdout
-            for name, ir in functions(text).items():
-                profile[side][name] = profile[side].get(name, 0) + ir
-    names = set(profile["base"]) | set(profile["head"])
-    deltas = [(profile["head"].get(n, 0) - profile["base"].get(n, 0), n) for n in names]
-    return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
-
-
-def functions(annotate):
-    """callgrind_annotate's per-function Ir, summed over any file a function appears under."""
-    result = {}
-    for line in annotate.splitlines():
-        match = re.match(r"\s*([\d,]+)\s+(?:\([^)]*\)\s+)?(?:[^:]*:)?(\S.*?)(?:\s+\[[^\]]*\])?$", line)
-        if match and "PROGRAM TOTALS" not in line:
-            result[match[2]] = result.get(match[2], 0) + int(match[1].replace(",", ""))
+        if not match:
+            raise Refused(f"swole inspect printed instructions this cannot read: {instructions}")
+        value = lambda group: int(match[group].replace(",", ""))  # noqa: E731
+        if match["side"]:
+            delta = value("only") if match["side"] == "head" else -value("only")
+        else:
+            delta = value("now") - value("was")
+        result.append((delta, name))
     return result
 
 
@@ -695,7 +654,7 @@ def side_figure(row, metric, sets, medians, judged, watch):
 
 @dataclass
 class Timed:
-    """One row's time per call, `swole bench`'s paired change judged against its noise floor."""
+    """One row's time per call, `swole bench`'s paired change, flagged past 2%."""
 
     row: str
     base: float  # median nanoseconds per call
@@ -704,6 +663,8 @@ class Timed:
     lower: float
     upper: float
     verdict: str  # swole's: unchanged, slower, or faster
+    reason: str | None = None
+    windows: dict = field(default_factory=dict)
 
     @property
     def miss(self):
@@ -720,7 +681,7 @@ def timing(sides, env, scratch):
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
     command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
     command += [arg for name in targets for arg in ("--bench", name)]
-    # swole leases its own core and times both sides in pairs; the head is this checkout.
+    # swole holds its host-wide bench lock, pins one CPU, and times both sides in pairs; the head is this checkout.
     run(command, stdout=sys.stderr, env=env)
     return timed(json.loads(report.read_text()))
 
@@ -732,6 +693,8 @@ def timed(report):
         change = (benchmark or {}).get("change")
         if change is None or "verdict" not in change:
             raise Refused(f"swole bench paired no change with a verdict for {name}")
+        if change["verdict"] not in {"unchanged", "slower", "faster", "unresolved"}:
+            raise Refused(f"swole bench returned an unknown verdict for {name}: {change['verdict']!r}")
         figures.append(
             Timed(
                 row_id(name),
@@ -741,6 +704,8 @@ def timed(report):
                 change["lower"],
                 change["upper"],
                 change["verdict"],
+                change.get("reason"),
+                benchmark.get("windows", []),
             )
         )
     return figures
@@ -860,16 +825,15 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
     if negotiated:
         lines += [
             "",
-            "#### Negotiated multipath (head, against the one-path row)",
+            "#### Negotiated multipath (head, against the one-path row; information only)",
             "",
-            "| row | one-path | negotiated | ratio | bound | |",
-            "|---|---:|---:|---:|---|---|",
+            "| row | one-path | negotiated | ratio |",
+            "|---|---:|---:|---:|",
         ]
         for r in negotiated:
-            ratio = pct(change(r.paired.head, r.head))
             lines.append(
-                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
-                f"≤ {pct(negotiated_bound(r.name))} | {'**miss**' if r.miss else 'ok'} |"
+                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | "
+                f"{pct(change(r.paired.head, r.head))} |"
             )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
@@ -898,7 +862,18 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             "|---|---:|---:|---:|---:|---|",
         ]
         for t in hardware["timed"]:
-            verdict = f"**{t.verdict}**" if t.miss else t.verdict
+            verdict = t.verdict
+            if t.reason:
+                verdict += f" ({t.reason})"
+            if t.windows:
+                summary = ", ".join(
+                    f"{side}: {window.get('window', 'unknown')}"
+                    + (f" ({', '.join(window.get('reasons', []))})" if window.get("reasons") else "")
+                    for side, window in t.windows.items()
+                )
+                verdict += f" [{summary}]"
+            if t.miss:
+                verdict = f"**{verdict}**"
             lines.append(
                 f"| {t.row} | {t.base:.4g} | {t.head:.4g} | {pct(t.change - 1)} | "
                 f"{pct(t.lower - 1)} to {pct(t.upper - 1)} | {verdict} |"
@@ -936,6 +911,7 @@ def main(argv=None):
     parser.add_argument("--repetitions", type=int, default=10, help="perf stat runs of each copy and row (default 10)")
     parser.add_argument("--cpu", type=int, help="the CPU every hardware run pins to (default: the last of the fastest)")
     parser.add_argument("--out", type=Path, help="also write the Markdown here")
+    parser.add_argument("--landing-report", type=Path, help="write count results for the landing workflow")
     args = parser.parse_args(argv)
     if args.copies < 2 or args.repetitions < 3:
         parser.error("an A/A needs at least 2 copies a side and 3 repetitions")
@@ -958,12 +934,10 @@ def main(argv=None):
             binaries = {"base": build(sides.tree, "base", env), "head": build(Path.cwd(), "head", env)}
         both = [name for name in TARGETS if name in binaries.get("base", {}) and name in binaries.get("head", {})]
         for bench in sorted({target(r.name) for r in missed} & set(both)):
-            # The bench's worst miss stands for it: one Callgrind run a side takes a while.
+            # The bench's worst miss stands for it, since each row is inspected in a run of its own.
+            worst = max((r for r in missed if target(r.name) == bench), key=lambda r: abs(change(r.base, r.head)))
             attribution.append(
-                (
-                    f"Instructions by function, one run of every {bench} row (Callgrind)",
-                    callgrind({s: binaries[s][bench] for s in ("base", "head")}, bench, scratch),
-                )
+                (f"Instructions by function, {local(worst.name)} (SwoleSim)", inspect(worst.name, sides.counted, env))
             )
         if args.mode == "compare":
             sizes = {name: (text_size(binaries["base"][name]), text_size(binaries["head"][name])) for name in both}
@@ -996,6 +970,24 @@ def main(argv=None):
         if args.out:
             args.out.write_text(text)
         misses = len(missed) + hardware_misses + sum(c[5] for c in relays)
+        if args.landing_report:
+            # A missing report distinguishes a refused count from a measured control miss.
+            args.landing_report.write_text(
+                json.dumps(
+                    {
+                        "head": sides.head,
+                        "base": sides.base,
+                        "rows": [
+                            {"name": local(r.name), "base": r.base, "head": r.head, "miss": r.miss}
+                            for r in counted
+                            if r.rose or r.miss
+                        ],
+                        "functions": [
+                            (title, changes) for title, changes in attribution if title.startswith("Instructions")
+                        ],
+                    }
+                )
+            )
         if misses:
             log(f"{misses} figure(s) outside their bound")
             return 1

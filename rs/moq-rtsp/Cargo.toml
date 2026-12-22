@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.0.1"
+version = "0.0.5"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,6 +13,8 @@ keywords = ["rtsp", "moq", "media", "live", "camera"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = ["test-support"]
 # A scripted RTSP server for downstream integration tests, such as `moq-cli`'s.
 test-support = ["dep:base64", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync"]
 
@@ -37,13 +39,28 @@ url = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+hang = { path = "../hang" }
 # A clock only the stall tests move, so a loaded runner never fires a deadline early.
 kio = { path = "../kio", features = ["manual"] }
 # The tests await the exported catalog and media.
 moq-mux = { path = "../moq-mux", features = ["async"] }
+# The benches await the broadcasts they check.
+moq-net = { path = "../moq-net", features = ["async"] }
+# The benches script the fake cameras.
+moq-rtsp = { path = ".", features = ["test-support"] }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "rtsp_ingest"
+harness = false
+
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

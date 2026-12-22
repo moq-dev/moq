@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
@@ -13,6 +14,14 @@ import {
 	VERSION,
 	watch,
 } from "./root";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 function catalog(count: number): Root {
 	return {

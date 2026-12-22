@@ -7,15 +7,30 @@ import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
-import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "../media.ts";
-import type { Mode, Sync, Track } from "../sync.ts";
+import {
+	type Exhausted,
+	type Failure,
+	failureMoved,
+	mediaOrder,
+	nextMedia,
+	resolving,
+	subscribeDvr,
+	subscribeMedia,
+} from "../media.ts";
+import type { Sync, Track, TrackDelay } from "../sync.ts";
 import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { Meter } from "./meter.ts";
+import { caughtUp, renditionDelay, switchDelay } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
+
+// Maximum decoded VideoFrames parked awaiting presentation plus chunks queued in the codec.
+// Leaves remaining playout delay or lookahead encoded so a high shared delay (e.g. audio NetEQ +
+// device output latency) cannot exhaust hardware WebCodecs surface pools (~8-16 surfaces).
+const MAX_DECODED = 4;
 
 // The startup floor counts received media across holes, without counting the missing spans.
 function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start: Duration; end: Duration } {
@@ -24,9 +39,27 @@ function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start
 	return { start: first, end: first.add(duration) };
 }
 
+// One timeline: renditions sharing it can be compared by timestamp.
+type Stream = {
+	origin?: number;
+	path: Moq.Path.Valid;
+	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+};
+
+function sameStream(a: Stream, b: Stream): boolean {
+	return a.path === b.path && a.identity === b.identity && a.origin === b.origin;
+}
+
 // The rendition #runPending chose, or the failure that stopped its source until another is selected.
 // A selected rendition is pending until it replaces the active one, and stays selected on screen.
-type Selection = { kind: "none" } | { kind: "selected"; rendition: Rendition } | { kind: "failed"; failure: Failure };
+type Selection =
+	| { kind: "none" }
+	| { kind: "selected"; rendition: Rendition }
+	| { kind: "failed"; failure: Failure; error: Error; attempt: number };
+
+// What ended a rendition. Any failure of a codec after its first configure is worth another rendition.
+// A setup or read one says nothing about whether this browser can decode the media.
+type Fault = { kind: "codec" | "read"; error: Error };
 
 // One run of the active rendition's playback. A poster may show while it starts, and only a picture
 // that played and then froze is a stall.
@@ -66,7 +99,7 @@ export interface Stats {
 	/** Frames that arrived after their playout time. */
 	late: number;
 
-	/** Renditions that failed to decode. */
+	/** Decoder errors, including the ones a restart recovered from, and renditions that failed to read. */
 	errors: number;
 
 	/** Times playback stalled: no new picture for half a second once one had played. */
@@ -76,7 +109,12 @@ export interface Stats {
 	stalled: Duration;
 
 	/** The newest received media timestamp and the wall time it arrived. */
-	arrival?: { timestamp: Duration; wall: Wall };
+	arrival?: {
+		/** The newest received media timestamp. */
+		timestamp: Duration;
+		/** The wall time it arrived. */
+		wall: Wall;
+	};
 }
 
 // The running totals before anything is counted.
@@ -84,7 +122,10 @@ const EMPTY: Stats = { frames: 0, bytes: 0, late: 0, errors: 0, stalls: 0, stall
 
 /** Signals the decoder derives. */
 export type DecoderOutput = {
-	/** Fatal decode failure, cleared when another source is selected. */
+	/**
+	 * Fatal decode failure, cleared when another source is selected. A decoder error only gets here
+	 * once a restart failed too and no other rendition is left to try, or the selected one is pinned.
+	 */
 	error: Getter<Error | undefined>;
 	/**
 	 * The current frame to render.
@@ -102,17 +143,27 @@ export type DecoderOutput = {
 	 */
 	interlaced: Getter<boolean>;
 
-	// The timestamp of the current frame.
+	/** The timestamp of the current frame. */
 	timestamp: Getter<Duration | undefined>;
 
-	// The display size of the video in pixels, ideally sourced from the catalog.
-	display: Getter<{ width: number; height: number } | undefined>;
+	/** The display size of the video in pixels, ideally sourced from the catalog. */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
 
+	/** Whether playback is waiting on a picture: true until the first one paints, and again after half a second without a new one. */
 	stalled: Getter<boolean>;
 
-	// Whether the publisher finished the selected rendition and the clock reached its last picture.
+	/** Whether the publisher finished the selected rendition and the clock reached its last picture. */
 	ended: Getter<boolean>;
 
+	/** Cumulative decode counters, or undefined before any. */
 	stats: Getter<Stats | undefined>;
 
 	/**
@@ -122,7 +173,7 @@ export type DecoderOutput = {
 	 */
 	jitter: Getter<Duration | undefined>;
 
-	// Combined buffered ranges (network jitter + decode buffer)
+	/** Combined buffered ranges (network jitter + decode buffer) */
 	buffered: Getter<Container.BufferedRanges>;
 };
 
@@ -161,35 +212,55 @@ export class Decoder {
 		jitter: new Signal<Duration | undefined>(undefined),
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
+	readonly #delay = new Signal<TrackDelay | undefined>(undefined);
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
-	// The active track's arrival estimate from its container consumer.
-	#spread = new Signal<Duration | undefined>(undefined);
-	// The path of the media the last rendition read, and its identity. Every handle to one identity
-	// shares `closed`, so it identifies the identity where the handle itself does not.
-	#stream?: { mode: Mode; path: Moq.Path.Valid; closed: unknown };
-	// The picture can outlive its rendition and even a selection that hasn't produced a frame yet.
-	#pictureOwner?: Moq.Broadcast.Consumer["closed"];
+	// A routed stream can return through a new session after its old handle closes.
+	// Standalone broadcasts have no route identity, but their clones share closed.
+	#stream?: Stream;
+	// The newest picture shown, kept as history after the canvas clears. `holder` is the rendition that
+	// showed it while it is still on screen.
+	#picture?: { stream: Stream; timestamp: Duration; holder?: Rendition };
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
 
 	#signals = new Effect();
 
+	readonly #exhausted = new Signal<Exhausted | undefined>(undefined);
+	/**
+	 * The catalog snapshot this decoder has nothing to start from: its source selected nothing there
+	 * (absent), or the rendition it selected finished without a picture (finished). A disabled decoder
+	 * holding a selection judges nothing, since it may still play once enabled. @internal
+	 */
+	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
+
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
 
-	#publish(frame: VideoFrame): void {
+	// Whether showing `timestamp` from `rendition` would step back from another rendition's picture of the
+	// same stream. A promoted rendition may still trail it, and holds it until it has one as new.
+	#behind(rendition: Rendition, timestamp: Duration): boolean {
+		const picture = this.#picture;
+		if (!picture?.holder || picture.holder === rendition) return false;
+		return sameStream(picture.stream, rendition.stream) && timestamp.lt(picture.timestamp);
+	}
+
+	#publish(rendition: Rendition, frame: VideoFrame): void {
+		const timestamp = Duration.micros(frame.timestamp);
+		if (this.#behind(rendition, timestamp)) return;
+		// Recorded now, not once #runActive runs, so a promotion queued behind this frame sees it.
+		this.#picture = { stream: rendition.stream, timestamp, holder: rendition };
 		this.#frames.publish(frame);
 		this.#out.paced.set(true);
 	}
 
 	#clearCurrentFrame(): void {
-		this.#pictureOwner = undefined;
+		if (this.#picture) this.#picture.holder = undefined;
 		this.#out.paced.set(false);
 		this.#out.frame.update((prev) => {
 			prev?.close();
@@ -206,18 +277,6 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
-		// "auto" holds the arrival estimate plus the active rendition's catalog `delay`, floored at the
-		// catalog requirement. The estimate cancels any offset between tracks, so the delay is added
-		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
-		// frame interval.
-		const target = this.#signals.computed((effect) => {
-			const jitter = effect.get(this.out.jitter);
-			const spread = effect.get(this.#spread);
-			if (spread === undefined) return jitter;
-			const active = effect.get(this.#active);
-			const delay = active && effect.get(active.catalog)?.video?.renditions?.[active.track]?.delay;
-			return spread.add(Duration.millis(delay ?? 0)).max(jitter ?? Duration.ZERO);
-		});
 		const startup = this.#signals.computed((effect) => {
 			if (!effect.get(this.in.enabled)) return undefined;
 			if (effect.get(this.source.pending)) return null;
@@ -234,7 +293,7 @@ export class Decoder {
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
 		this.#clock = this.sync.track({
-			target,
+			target: this.#delay,
 			startup,
 			active: () => {
 				const active = this.#active.peek();
@@ -243,6 +302,7 @@ export class Decoder {
 		});
 		this.#signals.cleanup(() => this.#clock.close());
 
+		this.#signals.run(this.#runTimeline.bind(this));
 		this.#signals.run(this.#runJitter.bind(this));
 		this.#signals.run(this.#runPending.bind(this));
 		this.#signals.run(this.#runActive.bind(this));
@@ -250,6 +310,31 @@ export class Decoder {
 		this.#signals.run(this.#runBuffering.bind(this));
 		this.#signals.run(this.#runEnded.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
+		this.#signals.run(this.#runExhausted.bind(this));
+	}
+
+	// A seek or a mode change reads other media, which may decode where the last didn't.
+	#runTimeline(effect: Effect): void {
+		if (effect.get(this.sync.mode) === "dvr") effect.get(this.sync.origin);
+		this.source.forget();
+	}
+
+	#runExhausted(effect: Effect): void {
+		const snapshot = effect.get(this.source.snapshot);
+		if (snapshot === undefined || effect.get(this.source.pending)) return;
+		const track = effect.get(this.source.out.track);
+		if (track !== undefined) {
+			if (!effect.get(this.in.enabled)) return;
+			// Only the rendition opened for this selection speaks for it, not one a change left active.
+			const mode = effect.get(this.sync.mode);
+			const origin = mode === "dvr" ? effect.get(this.sync.origin) : undefined;
+			const playback = effect.get(this.source.playback);
+			const active = effect.get(this.#active);
+			if (!playback || active?.track !== track) return;
+			if (active.identity !== JSON.stringify([mode, origin?.id, playback])) return;
+			if (effect.get(active.first) !== undefined || effect.get(active.finish) === undefined) return;
+		}
+		effect.set(this.#exhausted, { snapshot, finished: track !== undefined });
 	}
 
 	/**
@@ -269,13 +354,23 @@ export class Decoder {
 		const floor = (track: string | undefined, catalog: Getter<Catalog.Root | undefined> | undefined) => {
 			if (track === undefined || catalog === undefined) return undefined;
 			const config = effect.get(catalog)?.video?.renditions?.[track];
-			return config && renditionJitter(config);
+			return config && renditionDelay(config);
 		};
 		const activeTrack = effect.get(this.#active);
 		const active = floor(activeTrack?.track, activeTrack?.catalog);
 		const pendingTrack = this.#pending(effect.get(this.#selection), activeTrack);
 		const pending = floor(pendingTrack?.track, pendingTrack?.catalog);
-		effect.set(this.#out.jitter, switchJitter({ active, pending }));
+		const delay = switchDelay({ active, pending });
+		effect.set(this.#out.jitter, delay?.network.add(delay.extra));
+		// Only the active rendition owns the measured spread and its catalog offset.
+		const spread = activeTrack && effect.get(activeTrack.spread);
+		const measured = spread
+			? {
+					network: spread.max(active?.network ?? Duration.ZERO),
+					extra: active?.extra ?? Duration.ZERO,
+				}
+			: active;
+		effect.set(this.#delay, switchDelay({ active: measured, pending }));
 	}
 
 	// The selected rendition still preparing to replace `active`.
@@ -285,10 +380,14 @@ export class Decoder {
 
 	#runPending(effect: Effect): void {
 		const mode = effect.get(this.sync.mode);
+		// A seek starts the history over, from another origin.
+		const origin = mode === "dvr" ? effect.get(this.sync.origin) : undefined;
 		const enabled = effect.get(this.in.enabled);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
 		const playback = effect.get(this.source.playback);
+		const attempt = effect.get(this.source.attempt);
+		const unplayable = effect.get(this.source.failed);
 		const selection = this.#selection.peek();
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
@@ -298,23 +397,39 @@ export class Decoder {
 			broadcast && track && playback && (enabled || selection.kind === "failed")
 				? broadcast.relativeBroadcast(effect, playback.broadcast)
 				: undefined;
-		const key = playback && JSON.stringify([mode, playback]);
+		const key = playback && JSON.stringify([mode, origin?.id, playback]);
 
-		// A failure belongs to its source: selecting another clears it, even while disabled. Without a
-		// latched failure, any error shown is an outgoing rendition's, which a selection change clears.
-		if (selection.kind !== "failed") {
-			this.#out.error.set(undefined);
-		} else {
+		// A failure belongs to its source: selecting another clears it, even while disabled, unless that
+		// one failed as well.
+		if (selection.kind === "failed") {
 			const selected = broadcast ? effect.get(broadcast.out.active)?.closed : undefined;
-			if (failureMoved(selection.failure, { broadcast: selected, media: active?.closed, track, identity: key })) {
+			const moved = failureMoved(selection.failure, {
+				broadcast: selected,
+				media: active?.closed,
+				track,
+				identity: key,
+			});
+			if (attempt !== selection.attempt || (moved && !unplayable)) {
 				this.#selection.set({ kind: "none" });
 				this.#out.error.set(undefined);
+			} else if (unplayable && this.#out.error.peek() === undefined) {
+				// The rendition it was moving on to went away first.
+				this.#out.error.set(selection.error);
+				if (!this.#active.peek()) this.#clearCurrentFrame();
 			}
 		}
 		// Nothing is selected without a source, but a failure stays latched.
 		const deselect = () => {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
 		};
+
+		if (broadcast && resolving(effect, this.sync, broadcast, this.source.origin)) {
+			// Keep the picture until the media at the new origin replaces it.
+			deselect();
+			this.#active.set(undefined);
+			this.#clock.reset();
+			return;
+		}
 
 		if (!enabled || !broadcast || !track || !playback) {
 			deselect();
@@ -350,12 +465,18 @@ export class Decoder {
 		// it to catch up to the old picture would freeze video until it passed the old timestamps,
 		// so switch at once and re-anchor the clock. A rendition switch within one identity, or a
 		// switch to another path, still waits.
+		const identity = active.identity ?? active.closed;
 		const republished =
-			this.#stream !== undefined &&
-			(this.#stream.mode !== mode ||
-				(this.#stream.path === active.path && this.#stream.closed !== active.closed));
-		this.#stream = { path: active.path, closed: active.closed, mode };
+			this.#stream !== undefined && this.#stream.path === active.path && this.#stream.identity !== identity;
+		// A seek or mode change already reset the shared clock, which audio may have anchored since, as
+		// while video was hidden. Nothing of the timeline it left carries over, but the playhead does.
+		// Live playback has no origin, so a mode change always moves it.
+		const moved = this.#stream !== undefined && this.#stream.origin !== origin?.id;
+		const stream = { path: active.path, identity, origin: origin?.id };
+		this.#stream = stream;
+		const picture = this.#picture;
 		if (republished) this.sync.reset();
+		const fresh = republished || moved;
 
 		// Only a rendition read from the same path continues the outgoing arrival estimate, or the one
 		// released last when none is active: another path's arrivals have nothing to do with what this
@@ -364,9 +485,15 @@ export class Decoder {
 		const previous = outgoing ? { path: outgoing.broadcast.path, consumer: outgoing.consumer } : this.#retired;
 		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
+		const feedback: Key = { path: broadcast.in.name.peek(), id: track };
+		const catalogActive = broadcast.out.active.peek();
 		const rendition = new Rendition({
 			onFrame: (track, frame) => {
-				if (track === this.#active.peek()) this.#publish(frame);
+				if (track === this.#active.peek()) this.#publish(track, frame);
+			},
+			// The timeline on screen starts over, maybe lower, so nothing compares with its old pictures.
+			onRestart: (track) => {
+				if (track === this.#active.peek()) this.#picture = undefined;
 			},
 			sync: this.sync,
 			clock: this.#clock,
@@ -377,19 +504,22 @@ export class Decoder {
 			identity: key,
 			stats: this.#out.stats,
 			tally: this.#tally,
-			key: { path: broadcast.in.name.peek(), id: track },
+			key: feedback,
+			observe: (rate) => this.source.observe(feedback, playback, rate, catalogActive),
+			fail: () => this.source.fail(feedback, playback, active.closed, catalogActive),
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
-			// A selection may change again before the resumed rendition produces its first picture.
-			resume:
-				!republished && !outgoing?.frame.peek() && this.#pictureOwner === active.closed
-					? this.#out.timestamp.peek()
-					: undefined,
-			playhead:
-				!republished &&
-				(mode === "dvr" ||
-					(predecessor && outgoing?.broadcast.closed === active.closed && this.sync.out.buffered.peek()))
+			stream,
+			// Going offline clears the canvas but does not erase presentation history.
+			resume: picture && sameStream(picture.stream, stream) ? picture.timestamp : undefined,
+			// History presents from the playhead, or from a seek's target before anything anchored it.
+			playhead: origin
+				? ((republished ? undefined : this.sync.now()) ?? origin.start)
+				: !republished &&
+						predecessor &&
+						outgoing?.broadcast.closed === active.closed &&
+						this.sync.out.buffered.peek()
 					? this.sync.now()
 					: undefined,
 		});
@@ -402,9 +532,9 @@ export class Decoder {
 				inner.close(); // Promoted tracks are observed by their active lifetime.
 				return;
 			}
-			const error = inner.get(rendition.error);
-			if (!error) return;
-			this.#recordError(rendition, error);
+			const fault = inner.get(rendition.fault);
+			if (!fault) return;
+			this.#recordFault(rendition, fault);
 			rendition.close();
 			// With no active rendition left, nothing holds video's timeline.
 			if (!this.#active.peek()) this.#clock.reset();
@@ -422,7 +552,10 @@ export class Decoder {
 			}
 
 			const current = effect.get(this.#active);
-			if (current && !republished) {
+			// One that finished without a picture has nothing to hand over, as across a gap between sessions.
+			const empty =
+				!!current && effect.get(current.first) === undefined && effect.get(current.finish) !== undefined;
+			if (current && !fresh && !empty) {
 				// A zero timestamp is a rendered frame, not a missing one.
 				const pendingTimestamp = effect.get(rendition.timestamp);
 				if (pendingTimestamp === undefined) return;
@@ -435,7 +568,7 @@ export class Decoder {
 			this.#active.set(rendition);
 			// A replacement has already played its handoff picture while it was pending.
 			const frame = rendition.frame.peek();
-			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(frame);
+			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(rendition, frame);
 
 			// This effect is done; close it to avoid a useless re-run.
 			effect.close();
@@ -447,7 +580,6 @@ export class Decoder {
 		if (!active) {
 			// Clear stale data when disabled (e.g. paused or not visible).
 			this.#out.buffered.set([]);
-			this.#spread.set(undefined);
 			return;
 		}
 
@@ -457,13 +589,14 @@ export class Decoder {
 		});
 
 		effect.run((inner) => {
-			const error = inner.get(active.error);
-			if (!error) return;
-			this.#recordError(active, error);
+			const fault = inner.get(active.fault);
+			if (!fault) return;
+			const recovering = this.#recordFault(active, fault);
 			this.#active.set(undefined);
 			// A pending replacement carries video's timeline on; its parked frames must stay.
 			if (!this.#pending(this.#selection.peek(), undefined)) this.#clock.reset();
-			this.#clearCurrentFrame();
+			// Another rendition of the same stream takes over from this picture.
+			if (!recovering) this.#clearCurrentFrame();
 		});
 
 		// Clone the frame so we own it independently of the Rendition.
@@ -471,12 +604,14 @@ export class Decoder {
 		effect.run((inner) => {
 			const frame = inner.get(active.frame);
 			if (!frame) return; // A promoted track holds the previous picture until its first frame.
-			if (active.error.peek()) return;
+			if (active.fault.peek()) return;
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
-			this.#pictureOwner = active.broadcast.closed;
-			this.#out.timestamp.set(Duration.micros(frame.timestamp));
+			const timestamp = Duration.micros(frame.timestamp);
+			if (this.#behind(active, timestamp)) return;
+			this.#picture = { stream: active.stream, timestamp, holder: active };
+			this.#out.timestamp.set(timestamp);
 			this.#out.interlaced.set(active.config.interlaced);
 			this.#out.frame.update((prev) => {
 				prev?.close();
@@ -484,26 +619,36 @@ export class Decoder {
 			});
 		});
 		effect.proxy(this.#out.buffered, active.buffered);
-		effect.proxy(this.#spread, active.spread);
 	}
 
-	// Only the selected rendition's failure stops its source. An outgoing one's shows until the
-	// selected rendition plays, and never replaces the selected one's.
-	#recordError(track: Rendition, error: Error): void {
+	// Only the selected rendition's failure stops its source, and shows unless selection moves on to
+	// another rendition, which this returns. An outgoing one's replacement is already on its way.
+	#recordFault(track: Rendition, { kind, error }: Fault): boolean {
 		this.#tally.count(track.key, { errors: 1 });
 		this.#out.stats.update((stats) => ({ ...(stats ?? EMPTY), errors: (stats?.errors ?? 0) + 1 }));
+		console.warn("video rendition failed", track.track, error);
 		const selection = this.#selection.peek();
-		if (selection.kind === "failed") return;
-		if (selection.kind === "selected" && selection.rendition === track) {
-			const failure: Failure = {
-				broadcast: this.source.in.broadcast.peek()?.out.active.peek()?.closed,
-				media: track.broadcast.closed,
-				track: track.track,
-				identity: track.identity,
-			};
-			this.#selection.set({ kind: "failed", failure });
-		}
-		this.#out.error.set(error);
+		if (selection.kind !== "selected" || selection.rendition !== track) return false;
+		const failure: Failure = {
+			broadcast: this.source.in.broadcast.peek()?.out.active.peek()?.closed,
+			media: track.broadcast.closed,
+			track: track.track,
+			identity: track.identity,
+		};
+		this.#selection.set({ kind: "failed", failure, error, attempt: this.source.attempt.peek() });
+		const recovering = kind === "codec" && track.fail();
+		if (!recovering) this.#out.error.set(error);
+		return recovering;
+	}
+
+	/**
+	 * Try again after {@link DecoderOutput.error}, giving every rendition that failed another chance.
+	 * Does nothing while healthy.
+	 *
+	 * @internal Behind the overlay's Retry button.
+	 */
+	retry(): void {
+		if (this.#selection.peek().kind === "failed") this.source.retry();
 	}
 
 	#runDisplay(effect: Effect): void {
@@ -587,7 +732,10 @@ export class Decoder {
 }
 
 interface RenditionProps {
+	stream: Stream;
 	onFrame: (track: Rendition, frame: VideoFrame) => void;
+	// Told when a declared end is followed by a later group, which starts the timeline over.
+	onRestart: (track: Rendition) => void;
 	sync: Sync;
 	// Video's hold on the clock, shared by every rendition: their frames are one timeline.
 	clock: Track;
@@ -612,14 +760,24 @@ interface RenditionProps {
 	// The rendition's feedback counters, under `key`: its ID in the catalog it was selected from.
 	tally: Tally;
 	key: Key;
+	// Told each rate, in bits per second, the rendition's media was measured to need.
+	observe: (rate: number) => void;
+	// Rules the rendition out of automatic selection, returning whether another takes over.
+	fail: () => boolean;
 	// The subscription's priority.
 	priority: Getter<number>;
 }
 
 /** One rendition's playback through one WebCodecs decoder. */
 class Rendition {
+	readonly stream: Stream;
 	readonly #onFrame: RenditionProps["onFrame"];
-	error = new Signal<Error | undefined>(undefined);
+	readonly #onRestart: RenditionProps["onRestart"];
+	readonly #observe: RenditionProps["observe"];
+	// Measures what the accepted media needs, for selection to price it.
+	readonly #meter = new Meter();
+	readonly fail: RenditionProps["fail"];
+	readonly fault = new Signal<Fault | undefined>(undefined);
 	sync: Sync;
 	clock: Track;
 	broadcast: Moq.Broadcast.Consumer;
@@ -654,6 +812,14 @@ class Rendition {
 	// Decoded frames waiting to be rendered.
 	#buffered = new Signal<Container.BufferedRanges>([]);
 
+	// The codec being fed, or undefined from its failure until a keyframe opens the next one.
+	#codec?: VideoDecoder;
+	// The codec error this rendition restarted after. It restarts once, so the next one is fatal.
+	#restarted?: Error;
+	#recovery = new Recovery();
+	// The last frame accepted for decode, unless a cut came after it.
+	#previous?: Duration;
+
 	// Codec description from the last configure, reused after a playhead reset.
 	#description?: Uint8Array;
 
@@ -669,7 +835,7 @@ class Rendition {
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
-	// The publisher finishing the track: "read" once every frame is fed to the codec, then "played"
+	// The publisher finishing the track: "read" once the codec drained every frame, then "played"
 	// once the clock reached the last one.
 	readonly finish = new Signal<Finish | undefined>(undefined);
 	// Whether the running subscription's media all arrived, its track finished. The read loop reaches
@@ -684,11 +850,41 @@ class Rendition {
 	#seekGroup?: Once<bigint>;
 	#refill?: Container.ConsumerProps["refill"];
 	#resume?: Duration;
+	// Where a seek or switch presents from: earlier pictures only prime the codec, except, at a history
+	// startup, the one showing at the start. `#cover` is one whose known duration covers it (in microseconds).
+	#start?: Duration;
+	#cover?: number;
+	// Whether the codec was handed a picture that shows from the start, while it primes.
+	#eligible = false;
+	// Without a covering duration, the latest picture out of the codec before the start, with the
+	// stretch it was fed in. Pictures come out in presentation order, so it shows at the start once the
+	// next one passes the start from the same stretch, and never when the next one lands exactly on it.
+	#held?: { frame: VideoFrame; stretch?: number };
+	// Cuts (gaps and declared ends) read so far, and the count each timestamp (in microseconds) was fed
+	// at while priming: two pictures fed at the same count have nothing cut between them.
+	#cuts = 0;
+	#stretches = new Map<number, number>();
+	// Decoded VideoFrames currently parked in present() awaiting the playback clock.
+	#parked = 0;
+	// Accepted encoded media waiting for codec headroom before submission.
+	#queue: Array<
+		| { kind: "frame"; frame: Container.ReceivedFrame }
+		| { kind: "gap" }
+		| { kind: "finish"; latest: bigint | undefined }
+	> = [];
+	// Wakes the decode loop when items arrive, a parked frame closes, or the codec dequeues.
+	#decodeWake?: () => void;
+	// Wakes callers waiting for #queue to drain before flushing the codec.
+	#drainWake?: () => void;
 
 	#signals = new Effect();
 
 	constructor(props: RenditionProps) {
+		this.stream = props.stream;
 		this.#onFrame = props.onFrame;
+		this.#onRestart = props.onRestart;
+		this.#observe = props.observe;
+		this.fail = props.fail;
 		this.sync = props.sync;
 		this.clock = props.clock;
 		this.broadcast = props.broadcast;
@@ -720,6 +916,9 @@ class Rendition {
 	// arrived too late for playout. Classifies ingress before decoder backpressure changes the
 	// delivery clock.
 	#receive(frame: Container.ReceivedFrame, accepted: boolean): void {
+		// Only accepted frames play, so a superseded group's never moves the window.
+		const rate = accepted ? this.#meter.frame(frame) : undefined;
+		if (rate !== undefined) this.#observe(rate);
 		const timestamp = frame.timestamp as Duration;
 		const late = accepted && this.clock.received(timestamp, frame.arrival);
 		const bytes = frame.payload.byteLength;
@@ -772,7 +971,15 @@ class Rendition {
 		this.#seekGroup = seek?.group;
 		const props = { broadcast: this.broadcast, track: this.name, priority: this.#priority };
 		const history = dvr ? await subscribeDvr(effect, this.sync, props) : undefined;
-		this.#refill = history?.refill;
+		this.#start = seek || dvr ? playhead : undefined;
+		// A startup window holding only pictures before the start probes on rather than waiting on a
+		// clock that this track's first picture must start. It primes until a picture that shows comes
+		// out of the codec.
+		this.#refill = history && { ...history.refill, priming: this.sync.now() === undefined };
+		this.#eligible = false;
+		this.#cover = undefined;
+		this.#stretches.clear();
+		effect.cleanup(() => this.#drop());
 		const sub =
 			history?.sub ??
 			subscribeMedia(effect, {
@@ -785,88 +992,148 @@ class Rendition {
 
 		// Keep output tied to this codec lifetime even if the effect opens another run.
 		const signal = effect.abort;
-		const decoder = new VideoDecoder({
-			output: async (frame: VideoFrame) => {
-				try {
+		// Show a decoded picture once the clock reaches it.
+		const present = async (frame: VideoFrame, generation: number) => {
+			this.#parked++;
+			try {
+				const timestamp = Duration.micros(frame.timestamp);
+				if (this.first.peek() === undefined) this.first.set(timestamp);
+				if (this.#refill?.priming) {
+					this.#refill.priming = false;
+					this.#stretches.clear();
+					this.#wakeDrain();
+				}
+
+				// Render something while we wait for the sync to catch up, unless the frame is
+				// already off the timeline: WebCodecs can hold a picture past a reset or a skip.
+				if (this.frame.peek() === undefined && this.clock.presentable(timestamp)) {
+					this.frame.set(frame.clone());
+				}
+
+				// Resolves at once when the delay is "instant". Closing the track releases it.
+				// Check the captured signal again in case cancellation followed the resolved wait.
+				if (!(await this.clock.wait(timestamp, signal)) || signal.aborted) return;
+				// The wait checks the clock's epoch, but a break can still land between its resolution
+				// and this continuation, clearing the state #late reads below.
+				if (this.#generation !== generation) return;
+
+				if (this.#late(timestamp)) {
+					// Late frame, don't render it.
+					// NOTE: This can happen when the ref is updated, such as on playback start.
+					return;
+				}
+
+				// Deliver each paced picture before the renderer signal can coalesce a burst.
+				this.#onFrame(this, frame);
+				this.timestamp.set(timestamp);
+
+				// Trim the decode buffer as frames are rendered
+				this.#trimBuffered(timestamp);
+
+				this.frame.update((prev) => {
+					prev?.close();
+					return frame.clone(); // avoid closing the frame here
+				});
+			} finally {
+				frame.close();
+				this.#parked--;
+				this.#wakeDecode();
+			}
+		};
+
+		const open = () => {
+			const decoder: VideoDecoder = new VideoDecoder({
+				output: async (frame: VideoFrame) => {
 					// A cancelled codec must not recreate the poster its track already released. Firefox can
 					// still deliver output after close().
-					if (signal.aborted) return;
+					if (signal.aborted || this.#codec !== decoder) return frame.close();
 					this.#count({ decoded: 1 });
 					const timestamp = Duration.micros(frame.timestamp);
 					const generation = this.#generation;
-					// Decode the group's preroll for references, but never promote it through
-					// the normal handoff slack before the switch point.
+					// Decode the group's preroll for references, but never promote it through the normal
+					// handoff slack before the switch point. A history startup holds the latest one, in
+					// case it is the picture showing at the start.
 					if (
-						(generation === 0 && (seek || dvr) && playhead && timestamp.lt(playhead)) ||
-						this.#late(timestamp)
-					)
+						generation === 0 &&
+						this.#start &&
+						timestamp.lt(this.#start) &&
+						frame.timestamp !== this.#cover
+					) {
+						if (this.#refill?.priming && !this.#late(timestamp)) this.#hold(frame);
+						else frame.close();
+						this.#wakeDecode();
 						return;
-
-					if (this.first.peek() === undefined) this.first.set(timestamp);
-
-					// Render something while we wait for the sync to catch up, unless the frame is
-					// already off the timeline: WebCodecs can hold a picture past a reset or a skip.
-					if (this.frame.peek() === undefined && this.clock.presentable(timestamp)) {
-						this.frame.set(frame.clone());
 					}
-
-					// Resolves at once when the delay is "instant". Closing the track releases it.
-					// Check the captured signal again in case cancellation followed the resolved wait.
-					if (!(await this.clock.wait(timestamp, signal)) || signal.aborted) return;
-					// The wait checks the clock's epoch, but a break can still land between its resolution
-					// and this continuation, clearing the state #late reads below.
-					if (this.#generation !== generation) return;
-
 					if (this.#late(timestamp)) {
-						// Late frame, don't render it.
-						// NOTE: This can happen when the ref is updated, such as on playback start.
+						frame.close();
+						this.#wakeDecode();
 						return;
 					}
 
-					// Deliver each paced picture before the renderer signal can coalesce a burst.
-					this.#onFrame(this, frame);
-					this.timestamp.set(timestamp);
-
-					// Trim the decode buffer as frames are rendered
-					this.#trimBuffered(timestamp);
-
-					this.frame.update((prev) => {
-						prev?.close();
-						return frame.clone(); // avoid closing the frame here
-					});
-				} finally {
-					frame.close();
-				}
-			},
-			error: (error) => {
-				this.error.set(error);
-				effect.close();
-			},
-		});
+					const held = this.#release(timestamp);
+					if (held) void present(held, generation);
+					await present(frame, generation);
+				},
+				error: (error) => this.#fail(effect, decoder, error),
+			});
+			this.#codec = decoder;
+			const onDequeue = () => this.#wakeDecode();
+			if (typeof decoder.addEventListener === "function") {
+				decoder.addEventListener("dequeue", onDequeue);
+				effect.cleanup(() => decoder.removeEventListener("dequeue", onDequeue));
+			}
+			return decoder;
+		};
 		effect.cleanup(() => {
-			if (decoder.state !== "closed") decoder.close();
+			this.#queue.length = 0;
+			this.#wakeDecode();
+			this.#wakeDrain();
+			if (this.#codec && this.#codec.state !== "closed") this.#codec.close();
+			this.#codec = undefined;
 		});
+
+		// The reader probes on only once it handed the codec every frame of the window. When one of them
+		// shows from the start but nothing came out, the codec holds it for more input, as one that
+		// reorders frames does: drain it and wait on playback, rather than reading past the start. The
+		// next group opens on the keyframe a flushed codec requires.
+		const refill = this.#refill;
+		if (refill) {
+			const next = refill.next;
+			refill.next = async (media) => {
+				if (!media && refill.priming && this.#eligible && this.#codec?.state === "configured") {
+					await this.#waitForDrain(signal);
+					if (signal.aborted) return false;
+					if (refill.priming && this.#codec?.state === "configured") {
+						await this.#codec.flush().catch(() => {});
+						if (signal.aborted) return false;
+					}
+					media = !refill.priming;
+				}
+				return next(media);
+			};
+		}
 
 		// Input processing - depends on container type
-		if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, decoder);
-		else await this.#runLegacy(effect, sub, decoder);
+		if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, open);
+		else await this.#runLegacy(effect, sub, open);
 	}
 
-	// Run `task` for this track. A setup, read, or decode failure that is not its cancellation is
-	// fatal: reported through `error`, which the decoder latches, with the track's effect closed.
+	// Run `task` for this track. A setup or read failure that is not its cancellation is fatal at
+	// once, unlike a configured codec's (see #fail): reported through `fault`, which the decoder latches, with the
+	// track's effect closed.
 	#spawn(effect: Effect, task: () => Promise<void>): void {
 		effect.spawn(async () => {
 			try {
 				await task();
 			} catch (err) {
 				if (effect.abort.aborted) return;
-				this.error.set(err instanceof Error ? err : new Error(String(err)));
+				this.fault.set({ kind: "read", error: err instanceof Error ? err : new Error(String(err)) });
 				effect.close();
 			}
 		});
 	}
 
-	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, decoder: VideoDecoder): Promise<void> {
+	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
 		const format =
 			this.config.container.kind === "loc"
 				? new Container.Loc.Format("video")
@@ -888,58 +1155,11 @@ class Rendition {
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
 		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
-		this.#configure(decoder);
-
-		let previous: Duration | undefined;
-		let latest: bigint | undefined;
-		const recovery = new Recovery();
-
-		this.#spawn(effect, async () => {
-			for (;;) {
-				const next = await nextMedia(consumer, effect.abort);
-				if (!next) break;
-				if (next.kind === "finish") {
-					await this.#onFinish(effect, decoder, latest);
-					break;
-				}
-				this.#onRead(next, latest);
-
-				// A gap or declared end cuts the decoded span; neither bridges buffered ranges.
-				if (next.kind !== "frame") {
-					if (next.kind === "gap") recovery.gap();
-					previous = undefined;
-					continue;
-				}
-				const { frame } = next;
-
-				// An older keyframe would replace the codec references needed by live deltas. Group
-				// starts only grow within a subscription, so neither a hole nor an endpoint
-				// resets this guard. Rejected payloads still count as received bytes.
-				const stale = latest !== undefined && next.group < latest;
-				const accepted = !stale && recovery.accept(frame);
-				this.#receive(frame, accepted);
-				if (!accepted) continue;
-
-				// Track decode buffer: frames sent to decoder but not yet rendered. Only bridge from
-				// the previous frame when no gap or end came between them. Group ids can't answer that:
-				// they aren't required to be sequential (some encoders derive them from DTS), so
-				// adjacency neither proves continuity nor rules out a gap the consumer skipped, and
-				// reporting a skipped span as decoded overstates the buffer.
-				if (previous !== undefined) {
-					this.#addBuffered(previous, frame.timestamp);
-				}
-
-				previous = frame.timestamp;
-
-				latest = next.group;
-				this.#resetAtKeyframe(decoder, frame);
-				this.#submit(decoder, frame);
-				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
-			}
-		});
+		this.#configure(open());
+		this.#pump(effect, consumer, open);
 	}
 
-	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, decoder: VideoDecoder): Promise<void> {
+	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
 		const container = this.config.container;
 		if (container.kind !== "cmaf") return;
 
@@ -965,26 +1185,38 @@ class Rendition {
 
 		// Configure decoder with description from catalog
 		this.#description = description;
-		this.#configure(decoder);
+		this.#configure(open());
+		this.#pump(effect, consumer, open);
+	}
 
-		let previous: Duration | undefined;
+	// Read encoded media from `consumer` without stalling ingress accounting or arrival tracking, and
+	// submit it to the codec only while parked + queued pictures stay within `MAX_DECODED`. `open`
+	// replaces a codec that failed.
+	#pump(effect: Effect, consumer: Container.Consumer, open: () => VideoDecoder): void {
 		let latest: bigint | undefined;
-		const recovery = new Recovery();
 
 		this.#spawn(effect, async () => {
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
 				if (!next) break;
 				if (next.kind === "finish") {
-					await this.#onFinish(effect, decoder, latest);
+					if (this.ended.peek() === undefined) this.ended.set(latest ?? 0n);
+					this.#queue.push({ kind: "finish", latest });
+					this.#wakeDecode();
 					break;
 				}
 				this.#onRead(next, latest);
 
-				// Do not bridge buffered ranges across a gap or end (see #runLegacy).
+				// A gap or declared end cuts the decoded span; neither bridges buffered ranges.
 				if (next.kind !== "frame") {
-					if (next.kind === "gap") recovery.gap();
-					previous = undefined;
+					if (next.kind === "gap") {
+						this.#recovery.gap();
+						if (latest !== undefined) {
+							this.#queue.push({ kind: "gap" });
+							this.#wakeDecode();
+						}
+					}
+					this.#cut();
 					continue;
 				}
 				const { frame } = next;
@@ -993,25 +1225,109 @@ class Rendition {
 				// starts only grow within a subscription, so neither a hole nor an endpoint
 				// resets this guard. Rejected payloads still count as received bytes.
 				const stale = latest !== undefined && next.group < latest;
-				const accepted = !stale && recovery.accept(frame);
+				const accepted = !stale && this.#recovery.accept(frame);
 				this.#receive(frame, accepted);
 				if (!accepted) continue;
 
-				// Track decode buffer (see #runLegacy: bridge only when no gap or end came between,
-				// never on group adjacency, which proves nothing about the timeline).
-				if (previous !== undefined) {
-					this.#addBuffered(previous, frame.timestamp);
-				}
-
-				previous = frame.timestamp;
-
-				if (decoder.state === "closed") break;
+				// Track decode buffer: frames received and accepted for decode, not yet rendered. Only
+				// bridge from the previous frame when no gap or end came between them. Group ids can't
+				// answer that: they aren't required to be sequential (some encoders derive them from
+				// DTS), so adjacency neither proves continuity nor rules out a gap the consumer skipped,
+				// and reporting a skipped span as decoded overstates the buffer.
+				this.#extend(frame.timestamp);
 				latest = next.group;
-				this.#resetAtKeyframe(decoder, frame);
-				this.#submit(decoder, frame);
+				this.#prime(frame);
+				this.#queue.push({ kind: "frame", frame });
+				this.#wakeDecode();
 				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
 			}
 		});
+
+		this.#spawn(effect, async () => {
+			for (;;) {
+				while (!effect.abort.aborted && this.#queue.length === 0) {
+					await this.#waitDecode(effect.abort);
+				}
+				if (effect.abort.aborted) break;
+				const item = this.#queue[0];
+				if (item.kind === "gap") {
+					this.#queue.shift();
+					this.#holed = true;
+					this.#wakeDrain();
+					continue;
+				}
+				if (item.kind === "finish") {
+					this.#queue.shift();
+					this.#wakeDrain();
+					await this.#onFinish(effect, item.latest);
+					break;
+				}
+				// Reordered codecs drop decodeQueueSize back to 0 once they ingest an input into their
+				// DPB, so they keep receiving input until they emit MAX_DECODED parked VideoFrames.
+				while (!effect.abort.aborted && this.#parked + (this.#codec?.decodeQueueSize ?? 0) >= MAX_DECODED) {
+					await this.#waitDecode(effect.abort);
+				}
+				if (effect.abort.aborted) break;
+				// #onBreak() and #restart() can discard the queued timeline while waiting for headroom.
+				if (this.#queue[0] !== item) continue;
+				this.#queue.shift();
+				this.#wakeDrain();
+				// After a failure every frame before the keyframe was refused, so it opens the replacement.
+				const replaced = this.#codec === undefined;
+				const decoder = this.#codec ?? open();
+				try {
+					if (replaced) {
+						this.#resetPending = false;
+						this.#holed = false;
+						this.#configure(decoder);
+					} else this.#resetAtKeyframe(decoder, item.frame);
+					this.#submit(decoder, item.frame);
+				} catch (err) {
+					// A corrupt keyframe that opens the codec throws in Chrome rather than calling its `error`.
+					this.#fail(effect, decoder, err);
+				}
+			}
+		});
+	}
+
+	#wakeDecode(): void {
+		const wake = this.#decodeWake;
+		this.#decodeWake = undefined;
+		wake?.();
+	}
+
+	#waitDecode(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const done = () => {
+				signal.removeEventListener("abort", done);
+				if (this.#decodeWake === done) this.#decodeWake = undefined;
+				resolve();
+			};
+			this.#decodeWake = done;
+			signal.addEventListener("abort", done, { once: true });
+		});
+	}
+
+	#wakeDrain(): void {
+		if (this.#queue.length > 0 && this.#refill?.priming) return;
+		const wake = this.#drainWake;
+		this.#drainWake = undefined;
+		wake?.();
+	}
+
+	async #waitForDrain(signal: AbortSignal): Promise<void> {
+		while (this.#queue.length > 0 && this.#refill?.priming && !signal.aborted) {
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					signal.removeEventListener("abort", done);
+					if (this.#drainWake === done) this.#drainWake = undefined;
+					resolve();
+				};
+				this.#drainWake = done;
+				signal.addEventListener("abort", done, { once: true });
+			});
+		}
 	}
 
 	// Decoded pictures park until startup releases, so leave further media encoded upstream once this
@@ -1062,7 +1378,8 @@ class Rendition {
 			this.#seekGroup = undefined;
 		}
 		if (read.kind === "gap") {
-			if (latest !== undefined) this.#holed = true;
+			// Gap handling runs in decode order via #queue so #resetAtKeyframe sees #holed
+			// against the exact #submitted frontier.
 		} else if (read.kind === "end") {
 			// A live join can replay the marker from before the picture we're still showing.
 			if (this.#resume && read.end.lt(this.#resume)) return;
@@ -1077,11 +1394,29 @@ class Rendition {
 
 	// The publisher finished the track, which ends it like a declared end. Drain the pictures the codec
 	// still holds, and mark it finished once the clock reaches the last one.
-	async #onFinish(effect: Effect, decoder: VideoDecoder, latest: bigint | undefined): Promise<void> {
+	async #onFinish(effect: Effect, latest: bigint | undefined): Promise<void> {
 		if (effect.abort.aborted) return;
 		if (this.ended.peek() === undefined) this.ended.set(latest ?? 0n);
+		// Startup reads a finish without a picture as nothing to start, so drain the codec first: a
+		// seek near the end reads the whole rest of the track before its first picture comes out.
+		const decoder = this.#codec;
+		// Whether everything after a failure was refused, with no keyframe left to restart at.
+		const refused = decoder === undefined;
+		if (decoder?.state === "configured") {
+			try {
+				await decoder.flush();
+			} catch (err) {
+				this.#fail(effect, decoder, err);
+			}
+		}
+		if (effect.abort.aborted) return;
+		// Losing only the last pictures to the drain is still an end, unless there were no others.
+		if (!this.#codec && this.#restarted && (refused || this.first.peek() === undefined)) {
+			this.fault.set({ kind: "codec", error: this.#restarted });
+			effect.close();
+			return;
+		}
 		this.finish.set("read");
-		if (decoder.state === "configured") await decoder.flush();
 		const last = this.#submitted;
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
 		if (!effect.abort.aborted) this.finish.set("played");
@@ -1091,16 +1426,65 @@ class Rendition {
 	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
 	#onBreak(): void {
 		this.#generation++;
+		this.#onRestart(this);
 		this.#resume = undefined;
+		this.#holed = false;
+		this.#queue.length = 0;
+		this.#wakeDecode();
+		this.#wakeDrain();
 		this.first.set(undefined);
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
 		this.clock.reset();
+		this.#meter.reset();
 		this.#resetPending = true;
 	}
 
-	// Re-prime at a keyframe after a restart, or a hole that resumes at or below a picture already fed
+	// `decoder` failed, however it said so: its `error` callback, a throw, or a rejected flush. The first
+	// failure restarts it, and the next is final. A codec already out of use has nothing left to say.
+	#fail(effect: Effect, decoder: VideoDecoder, err: unknown): void {
+		if (effect.abort.aborted || this.#codec !== decoder) return;
+		this.#codec = undefined;
+		if (decoder.state !== "closed") decoder.close();
+		const error = err instanceof Error ? err : new Error(String(err));
+		if (this.#restarted) {
+			this.fault.set({ kind: "codec", error });
+			effect.close();
+			return;
+		}
+		this.#restarted = error;
+		this.#count({ errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
+		console.warn("video decoder failed, restarting at the next keyframe", this.track, error);
+		this.#restart();
+	}
+
+	// The codec failed, taking the pictures inside it. Keep the subscription, the clock, and whatever is
+	// queued from the next keyframe on, which opens the replacement.
+	#restart(): void {
+		const queue = this.#queue.splice(0);
+		this.#recovery.restart();
+		this.#cut();
+		this.#buffered.set([]);
+		this.#eligible = false;
+		this.#cover = undefined;
+		this.#drop();
+		for (const item of queue) {
+			if (item.kind === "gap") {
+				this.#recovery.gap();
+				this.#cut();
+			} else if (item.kind === "frame") {
+				if (!this.#recovery.accept(item.frame)) continue;
+				this.#extend(item.frame.timestamp);
+				this.#prime(item.frame);
+			}
+			this.#queue.push(item);
+		}
+		this.#wakeDecode();
+		this.#wakeDrain();
+	}
+
+	// Re-prime at a keyframe after a timeline restart, or a hole that resumes at or below a picture already fed
 	// to the codec, dropping pictures still queued there: one could sit above the new keyframe and
 	// late-reject it. A delta may continue a group that a max-delay hole interrupted and still need its
 	// references; resetting before it would make WebCodecs require a key chunk. An output callback that
@@ -1128,10 +1512,63 @@ class Rendition {
 		);
 	}
 
+	// While a history startup primes, note the picture whose duration covers its start, the stretch
+	// each picture is fed in, and whether the codec holds one that shows. Priming ends once such a
+	// picture comes out. A switch hands over after its start instead.
+	#prime(frame: Container.ReceivedFrame): void {
+		const refill = this.#refill;
+		if (!refill?.priming) return;
+		const start = this.#start;
+		if (!start) {
+			refill.priming = false;
+			return;
+		}
+		const { timestamp, duration } = frame;
+		if (timestamp.ge(start)) this.#eligible = true;
+		else if (duration) {
+			// A known duration settles whether it covers the start; it never waits on the next picture.
+			if (timestamp.add(duration).gt(start)) {
+				this.#cover = timestamp.asMicros();
+				this.#eligible = true;
+			}
+			return;
+		}
+		this.#stretches.set(timestamp.asMicros(), this.#cuts);
+	}
+
+	// Keep `frame`, the latest picture out of the codec before the start, in place of the previous one.
+	#hold(frame: VideoFrame): void {
+		this.#drop();
+		this.#held = { frame, stretch: this.#stretches.get(frame.timestamp) };
+	}
+
+	// The held picture, if it shows at the start now that `timestamp` came out after it: past the start
+	// with nothing cut between, and no picture whose duration covers the start. Otherwise drop it.
+	#release(timestamp: Duration): VideoFrame | undefined {
+		const held = this.#held;
+		if (!held) return undefined;
+		this.#held = undefined;
+		const start = this.#start;
+		const shows =
+			start !== undefined &&
+			timestamp.gt(start) &&
+			this.#cover === undefined &&
+			held.stretch !== undefined &&
+			held.stretch === this.#stretches.get(timestamp.asMicros());
+		if (shows) return held.frame;
+		held.frame.close();
+		return undefined;
+	}
+
+	#drop(): void {
+		this.#held?.frame.close();
+		this.#held = undefined;
+	}
+
 	// Whether a picture at `timestamp` is behind the one already rendered.
 	#late(timestamp: Duration): boolean {
 		const rendered = this.timestamp.peek() ?? this.#resume;
-		return rendered !== undefined && timestamp.lt(rendered);
+		return rendered !== undefined && timestamp.le(rendered);
 	}
 
 	#configure(decoder: VideoDecoder): void {
@@ -1145,6 +1582,18 @@ class Rendition {
 			// @ts-expect-error Only supported by Chrome, so the renderer has to flip manually.
 			flip: false,
 		});
+	}
+
+	// Media was lost here: nothing after it continues the buffer, or is covered by the picture before it.
+	#cut(): void {
+		this.#previous = undefined;
+		this.#cuts++;
+	}
+
+	// Extend the decode buffer to a frame accepted for decode.
+	#extend(timestamp: Duration): void {
+		if (this.#previous !== undefined) this.#addBuffered(this.#previous, timestamp);
+		this.#previous = timestamp;
 	}
 
 	// Add a range to the decode buffer (decoded, waiting to render)

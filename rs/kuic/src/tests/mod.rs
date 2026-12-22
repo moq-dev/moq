@@ -33,7 +33,7 @@ use crate::{
 	datagram,
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::{Datagram, FrameStruct, FrameType},
-	packet::{Header, InitialHeader, PacketNumber, SpaceId},
+	packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode, SpaceId},
 	range_set::ArrayRangeSet,
 	transport_parameters::TransportParameters,
 };
@@ -68,6 +68,7 @@ mod scream;
 mod set_congestion;
 mod sim;
 mod token;
+mod unacked;
 mod waits;
 
 #[test]
@@ -2745,6 +2746,29 @@ fn conn_flow_control() {
 	);
 }
 
+/// With no `receive_window` set, one peer can make the other buffer at most 4 MiB across all of its
+/// streams, however many it opens.
+#[test]
+fn default_conn_window_is_bounded() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	let stream_window = transport::Config::default().stream_receive_window().into_inner() as usize;
+	let msg = vec![0xAB; stream_window];
+
+	let mut written = 0;
+	for _ in 0..8 {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		if let Poll::Ready(result) = pair.client_send(client_ch, s).try_write(&mut &msg[..]) {
+			written += result.unwrap();
+		}
+	}
+	assert_eq!(written, 4 << 20);
+}
+
 #[test]
 fn stop_opens_bidi() {
 	let _guard = subscribe();
@@ -3244,6 +3268,41 @@ fn handshake_1rtt_handling() {
 		chunks.next(usize::MAX),
 		Ok(Some(chunk)) if chunk == MSG
 	);
+}
+
+#[test]
+fn handshake_packet_before_initial() {
+	let _guard = subscribe();
+	let mut server = server_config();
+	let mut client = client_config();
+	server.transport.max_paths = Some(std::num::NonZeroU8::MIN);
+	client.transport.max_paths = server.transport.max_paths;
+	let mut pair = Pair::new(Default::default(), server);
+	let client_ch = pair.begin_connect(client);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+
+	// Split the server's first flight and deliver its Handshake packet before its Initial.
+	let (time, ecn, mut initial) = pair.client.inbound.pop_front().unwrap();
+	let (first, _) = PartialDecode::new(initial.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
+	assert_eq!(first.space(), Some(SpaceId::Initial));
+	let handshake = initial.split_off(first.len());
+	pair.client.inbound.push_front((time, ecn, initial));
+	// A 1-RTT PING arrives even earlier. Replaying the Handshake promotes the route
+	// before the PING can be read.
+	let ping = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(time, SpaceId::Data, &[0x01]);
+	pair.client.inbound.push_front((time, ecn, handshake));
+	pair.client.inbound.push_front((time, ecn, ping.as_slice().into()));
+	pair.drive_client();
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.ping, 1);
+	pair.drive();
+
+	assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
 #[test]
@@ -5145,30 +5204,29 @@ fn established_idles_out_at_negotiated_timeout() {
 	);
 }
 
-/// Ensures that the server can respond with 3 initial packets during the handshake
-/// before the anti-amplification limit kicks in when MTUs are similar.
+/// The server can send its full anti-amplification allowance across a shallow link.
 #[test]
-fn server_can_send_3_inital_packets() {
+fn server_can_send_three_initial_datagrams() {
 	let _guard = subscribe();
-	let transport = transport::Config {
-		// Assume a low-latency connection so pacing doesn't interfere with the test
-		initial_rtt: Duration::from_millis(10),
-		..transport::Config::default()
-	};
-
 	let (cert, key) = big_cert_and_key();
-	let mut server = server_config_with_cert(cert.clone(), key);
-	server.transport = transport;
+	let server = server_config_with_cert(cert.clone(), key);
 	let client = client_config_with_certs(vec![cert]);
 	let mut pair = Pair::new(Default::default(), server);
+	pair.latency = Duration::from_millis(50);
+	pair.to_client.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(5)));
 
 	let client_ch = pair.begin_connect(client);
-	// Client sends initial
 	pair.drive_client();
-	// Server sends first flight, gets blocked on anti-amplification
+	// The Initial and two Handshake datagrams should cross the shallow queue
+	// before the client can return any anti-amplification credit.
+	pair.time = pair.server.next_wakeup().unwrap();
 	pair.drive_server();
-	// Server should have queued 3 packets at this time
+	while pair.server.next_wakeup() < pair.client.next_wakeup() {
+		pair.time = pair.server.next_wakeup().unwrap();
+		pair.drive_server();
+	}
 	assert_eq!(pair.client.inbound.len(), 3);
+	assert_eq!(pair.to_client.bottleneck.as_ref().unwrap().stats.dropped, 0);
 
 	pair.drive();
 	assert!(has_handshake_data(pair.client_conn_mut(client_ch)));
@@ -5177,12 +5235,17 @@ fn server_can_send_3_inital_packets() {
 
 /// Generate a big fat certificate that can't fit inside the initial anti-amplification limit
 fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+	cert_with_names(1000)
+}
+
+/// Vary the certificate size to control how many datagrams carry the first flight.
+fn cert_with_names(names: usize) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
 		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(
 			Some("localhost".into())
 				.into_iter()
-				.chain((0..1000).map(|x| format!("foo_{x}")))
+				.chain((0..names).map(|x| format!("foo_{x}")))
 				.collect::<Vec<_>>(),
 		)?;
 		params.serial_number = Some(1u64.into());
@@ -7077,6 +7140,98 @@ fn preferred_address() {
 }
 
 #[test]
+fn preferred_address_probe_and_rollback() {
+	let _guard = subscribe();
+	for rebind in [false, true] {
+		let mut config = server_config();
+		config.preferred_address_v4 = Some("127.0.0.2:4434".parse().unwrap());
+		let mut pair = Pair::new(Default::default(), config);
+		let original = Some(Ipv4Addr::LOCALHOST.into());
+		let preferred = Some(Ipv4Addr::new(127, 0, 0, 2).into());
+		pair.server.local_ip = original;
+		let (client, server) = pair.connect();
+		let old = pair.client.addr;
+		let mut remote = old;
+		if rebind {
+			remote.set_port(pair.next_port());
+		}
+		pair.server.local_ip = preferred;
+		let now = pair.time;
+		let probe = pair
+			.client_conn_mut(client)
+			.forge_packet(now, SpaceId::Data, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+		pair.server.inbound.push_back((now, None, probe.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert_eq!(pair.server_conn_mut(server).stats().frame_tx.path_response, 1);
+		assert!(!pair.server_conn_mut(server).has_prev_path());
+		assert_eq!(pair.server_conn_mut(server).remote_address(), old);
+		assert!(
+			pair.server
+				.outbound
+				.drain(..)
+				.any(|(tx, _)| (tx.remote, tx.local_ip) == (remote, preferred))
+		);
+
+		// Only a non-probing packet moves the path. Challenge both pairs from their own IPs.
+		let ping = pair.client_conn_mut(client).forge_packet(now, SpaceId::Data, &[1]);
+		pair.server.inbound.push_back((now, None, ping.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert!(pair.server_conn_mut(server).has_prev_path());
+		let (challenge, _) = pair.server.outbound.pop_front().unwrap();
+		assert_eq!((challenge.remote, challenge.local_ip), (old, original));
+		assert!(
+			pair.server
+				.outbound
+				.drain(..)
+				.any(|(tx, _)| (tx.remote, tx.local_ip) == (remote, preferred))
+		);
+
+		// Rebind again before validation. Only the original pair is a valid fallback.
+		remote.set_port(pair.next_port());
+		let ping = pair.client_conn_mut(client).forge_packet(now, SpaceId::Data, &[1]);
+		pair.server.inbound.push_back((now, None, ping.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert_eq!(pair.server_conn_mut(server).remote_address(), remote);
+		while pair.server_conn_mut(server).has_prev_path() {
+			pair.server.outbound.clear();
+			pair.time = pair.server_conn_mut(server).poll_timeout().unwrap();
+			pair.server.drive(pair.time, remote);
+		}
+		assert_eq!(pair.server_conn_mut(server).remote_address(), old);
+		pair.server_conn_mut(server).ping();
+		pair.server.drive(pair.time, old);
+		assert!(!pair.server.outbound.is_empty());
+		assert!(
+			pair.server
+				.outbound
+				.iter()
+				.all(|(tx, _)| (tx.remote, tx.local_ip) == (old, original))
+		);
+	}
+}
+
+#[test]
+fn preferred_address_ignores_disabled_migration_and_mapped_aliases() {
+	let _guard = subscribe();
+	for migration in [false, true] {
+		let mut config = server_config();
+		config.migration = migration;
+		let mut pair = Pair::new(Default::default(), config);
+		pair.server.local_ip = Some(Ipv4Addr::LOCALHOST.into());
+		let (client, server) = pair.connect();
+		pair.server.local_ip = Some(if migration {
+			Ipv4Addr::LOCALHOST.to_ipv6_mapped().into()
+		} else {
+			Ipv4Addr::new(127, 0, 0, 2).into()
+		});
+		pair.client_conn_mut(client).ping();
+		pair.drive_client();
+		pair.server.drive(pair.time, pair.client.addr);
+		assert!(!pair.server_conn_mut(server).has_prev_path());
+	}
+}
+
+#[test]
 fn handshake_sequence() {
 	let _guard = subscribe();
 
@@ -7099,6 +7254,47 @@ fn handshake_sequence() {
 
 	pair.drive_client();
 	assert_eq!(handshake_progress(pair.client_conn_mut(ch)), (true, true, true));
+}
+
+/// A connection frees the handshake's spaces once the handshake is confirmed, on whichever route
+/// it runs, and a handshake packet arriving after that finds no keys and is dropped
+#[test]
+fn confirmed_handshake_frees_its_spaces() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.sent = Some(Vec::new());
+	let ch = pair.begin_connect(client_config());
+	assert!(pair.client_conn_mut(ch).holds_handshake_spaces());
+
+	// Keep the client's Initial and Handshake flights to deliver again once the server freed its
+	// spaces
+	let flights = |pair: &mut Pair| pair.sent.as_ref().unwrap().len();
+	pair.drive_client();
+	let client_initial = flights(&mut pair);
+	pair.drive_server();
+	let server_flight = flights(&mut pair);
+	pair.drive_client();
+	let client_handshake = flights(&mut pair);
+	let sent = pair.sent.take().unwrap();
+	let to_server = [&sent[..client_initial], &sent[server_flight..client_handshake]].concat();
+	assert!(client_initial > 0 && client_handshake > server_flight);
+
+	pair.drive();
+	let sh = pair.server.assert_accept();
+	pair.drive();
+	assert!(!pair.client_conn_mut(ch).holds_handshake_spaces());
+	assert!(!pair.server_conn_mut(sh).holds_handshake_spaces());
+
+	let now = pair.time;
+	pair.server
+		.inbound
+		.extend(to_server.iter().map(|d| (now, None, d[..].into())));
+	let pings = pair.server_conn_mut(sh).stats().frame_rx.ping;
+	pair.client_conn_mut(ch).ping();
+	pair.drive();
+	assert!(!pair.client_conn_mut(ch).is_closed());
+	assert!(!pair.server_conn_mut(sh).is_closed());
+	assert_eq!(pair.server_conn_mut(sh).stats().frame_rx.ping, pings + 1);
 }
 
 #[test]

@@ -201,6 +201,28 @@ fn expiring(expiry: Duration) -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_expiry(expiry))
 }
 
+/// Only the publisher has seen this history when the readers join after expiry.
+#[kio::test]
+async fn publisher_skip_boundary_reaches_late_readers() {
+	let pool = expiring(Duration::from_secs(1));
+	let chain = Chain::new([LITE07, LITE07], [pool, forever(), forever()]).await;
+	write(&chain.source, 0);
+	write(&chain.source, 3);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	let history = reading(None, [support::keys(0..4)]);
+	let direct = chain.source.subscribe(history.clone());
+	let relayed = chain.subscribe(history).await;
+	for mut reader in [direct.ordered(), relayed.ordered()] {
+		let Some(track::Item::Gap { range, error, .. }) = reader.next_item().await.unwrap() else {
+			panic!("the evicted group is missing");
+		};
+		assert_eq!(range, 0..1);
+		assert!(matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)));
+		assert_eq!(reader.next_group().await.unwrap().unwrap().start, 3);
+		assert_eq!(reader.next_skip().await, Some(1..3));
+	}
+}
+
 /// A group a relay evicted while its publisher still holds it is never reported dropped: a
 /// new reader, a reader that widens its budget, and a reader still owed it each fill it by
 /// range from the publisher.
@@ -662,5 +684,67 @@ async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration
 				group.abort();
 			}
 		}
+	}
+}
+
+/// A viewer's live join placed at the track's first group learns the skip below it, though the
+/// relay learns that skip only after serving the group: a skip rides the subscribe stream and a
+/// group its own, so either may land first. The viewer tells the track's first group by it.
+#[kio::test]
+async fn a_skip_below_the_first_group_learned_after_the_join_reaches_the_viewer() {
+	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
+	let mut viewer = chain.subscribe(Subscription::default()).await;
+	let writer = chain.source.requests();
+	create(&writer, 5);
+	assert_eq!(received(&mut viewer).await, [5].into());
+	assert!(!viewer.is_skipped(0..5), "nothing declared the skip yet");
+	writer.skip_groups(0..5);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(viewer.is_skipped(0..5), "the viewer learned the skip");
+	chain.assert_open("late skip");
+}
+
+/// A relay whose pool has no room still carries the open live group whole. A lite-06 hop has no
+/// request for part of a group, so a front frame shed before the viewer's session took it is
+/// gone for good, and an idle publisher sends the viewer nothing else.
+#[kio::test]
+async fn a_relay_without_cache_room_carries_the_open_group() {
+	const FRAMES: u64 = 8;
+	const PAYLOAD: usize = 4 * 1024;
+	for version in [LITE06, LITE07, "moq-transport-18"] {
+		let pool = cache::Pool::new(cache::Config::default().with_capacity(0));
+		let chain = Chain::new([version, version], [forever(), pool, forever()]).await;
+		let frame = |index: u64| {
+			let at = Timestamp::from_millis(index * 10).unwrap();
+			Frame::new(at, vec![index as u8; PAYLOAD])
+		};
+		// Written before the viewer joins, so the relay receives every frame at once.
+		let mut open = chain.source.append_group(frame(0)).unwrap();
+		for index in 1..FRAMES {
+			open.write_frame(frame(index)).unwrap();
+		}
+		let mut reader = chain.subscribe(Subscription::default()).await;
+		let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the open group never arrived"))
+			.unwrap()
+			.expect("the track is live");
+		for index in 0..=FRAMES {
+			if index == FRAMES {
+				// The group carries on once the viewer caught up.
+				open.write_frame(frame(index)).unwrap();
+			}
+			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: frame {index} never arrived"))
+				.unwrap_or_else(|err| panic!("{version}: frame {index}: {err}"))
+				.expect("the group is open");
+			assert_eq!(
+				read.payload[..],
+				vec![index as u8; PAYLOAD][..],
+				"{version}: frame {index}"
+			);
+		}
+		chain.assert_open(version);
 	}
 }

@@ -3,6 +3,8 @@
 //! `bbb.ts` is `fmp4/test_data/bbb.mp4` remuxed to MPEG-TS with `ffmpeg -c copy`
 //! (H.264 + AAC), so it exercises the real demux -> codec path.
 
+use std::time::Duration;
+
 use bytes::BytesMut;
 
 use super::import::pcr;
@@ -105,25 +107,6 @@ async fn public_container_preserves_loc_for_ts() {
 		.unwrap();
 	assert!(frame.keyframe);
 	assert!(!frame.payload.is_empty());
-}
-
-/// The Kyrion capture is H.264 1080i with B-frames (open-GOP, ~5-frame reorder despite only
-/// 3 consecutive B-frames). Its video rendition's `jitter` must capture that reorder delay
-/// (the source `PTS - DTS`), not just the ~33 ms frame interval, so a transmuxer/player sizes
-/// its decode buffer correctly. The stream is ~30 fps, so the reorder is ~5 * 33 ms.
-#[test]
-fn import_kyrion_video_jitter_captures_reorder() {
-	let _clock = crate::clock::mock();
-	let data = include_bytes!("test_data/scte35/kyrion_dirtystart.ts");
-	let catalog = import_ts(data);
-
-	let video = catalog.video.renditions.values().next().expect("a video track");
-	let jitter = video.jitter.expect("B-frame stream must publish jitter").as_millis();
-	// ~5 frames of reorder at ~30 fps is ~167 ms, far above the ~33 ms frame interval.
-	assert!(
-		(150..=200).contains(&jitter),
-		"jitter {jitter} ms should reflect the ~5-frame reorder, not the frame interval"
-	);
 }
 
 /// The Kyrion capture carries two real MP2 programs (stream_type 0x03, 48 kHz
@@ -1006,4 +989,126 @@ fn import_reports_every_elementary_stream() {
 			assert!(stream.quiet.is_some(), "{pid:#x} has no program clock: {stream:?}");
 		}
 	}
+}
+
+/// Stopping mid-stream while an unbounded video PES holds a cut trailing access unit must not
+/// flush that partial frame into a cleanly finished track.
+#[tokio::test(start_paused = true)]
+async fn partial_finish_drops_cut_unbounded_video_pes() {
+	let data = include_bytes!("test_data/scte35/bbb5s.ts");
+	// Find a prefix that ends inside a multi-packet video PES after at least one complete video
+	// frame has already been emitted (so `finish()` flushes an extra cut frame while
+	// `finish_partial()` drops it).
+	async fn read_video_frames(input: &[u8], partial: bool) -> Vec<bytes::Bytes> {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode_at(input, None).unwrap();
+		let _finished = if partial {
+			import.finish_partial().unwrap()
+		} else {
+			import.finish().unwrap()
+		};
+		let snapshot = catalog.snapshot();
+		let name = snapshot.video.renditions.keys().next().unwrap().clone();
+		let track = consumer
+			.track(&name)
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(RECORDING_MAX_AGE),
+						max: Some(RECORDING_MAX_AGE),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+		let mut frames = Vec::new();
+		while let Some(frame) = reader.read_frame().await.unwrap() {
+			frames.push(frame.payload);
+		}
+		frames
+	}
+
+	let full = read_video_frames(data, false).await;
+	assert!(full.len() >= 3, "fixture must contain multiple video frames");
+
+	// Pick a packet boundary mid-stream after the initial keyframe where the trailing video PES is
+	// cut mid-frame (so `finish()` flushes a truncated frame that differs from the full decode).
+	let cut = (30..data.len() / 188)
+		.map(|pkts| pkts * 188)
+		.find(|&end| {
+			let pkt = &data[end - 188..end];
+			let pid = u16::from_be_bytes([pkt[1] & 0x1f, pkt[2]]);
+			let pusi = pkt[1] & 0x40 != 0;
+			let next = &data[end..end + 188];
+			let next_pid = u16::from_be_bytes([next[1] & 0x1f, next[2]]);
+			let next_pusi = next[1] & 0x40 != 0;
+			pid == 0x100 && pusi && next_pid == 0x100 && !next_pusi
+		})
+		.expect("bbb5s.ts must contain a multi-packet video PES after the first keyframe");
+
+	let prefix = &data[..cut];
+	let flushed = read_video_frames(prefix, false).await;
+	let partial = read_video_frames(prefix, true).await;
+	assert!(
+		!partial.is_empty(),
+		"partial finish must preserve already-completed video frames"
+	);
+	assert!(
+		flushed.len() > partial.len(),
+		"EOF finish flushes the cut trailing AU ({} vs {})",
+		flushed.len(),
+		partial.len()
+	);
+	assert_eq!(
+		partial,
+		full[..partial.len()],
+		"partial finish must emit only intact frames matching the full decode"
+	);
+	assert_ne!(
+		flushed[partial.len()],
+		full[partial.len()],
+		"the flushed trailing frame was cut mid-PES"
+	);
+}
+
+/// The Kyrion capture's first catalog declares the two reordered 29.97 fps frames its SPS allows. Its
+/// MP2 comes one frame per PES, so it declares no burst.
+#[test]
+fn kyrion_declares_its_reorder() {
+	let _clock = crate::clock::mock();
+	let catalog = import_ts(include_bytes!("test_data/scte35/kyrion_dirtystart.ts"));
+	let video = catalog.video.renditions.values().next().unwrap();
+	assert_eq!(video.jitter, Some(Duration::from_nanos(66_733_334)));
+	assert_eq!(catalog.audio.renditions.len(), 2);
+	assert!(catalog.audio.renditions.values().all(|audio| audio.jitter.is_none()));
+}
+
+/// Its muxer stamps decode times earlier than its SPS needs, which only a measurement sees.
+#[test]
+fn kyrion_measures_its_reorder_when_waited_for() {
+	let _clock = crate::clock::mock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let config = crate::catalog::Config::default().with_estimate_wait(Duration::from_secs(5));
+	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+	import
+		.decode_at(&include_bytes!("test_data/scte35/kyrion_dirtystart.ts")[..], None)
+		.unwrap();
+	let _finished = import.finish().unwrap();
+
+	let catalog = catalog.snapshot();
+	let video = catalog.video.renditions.values().next().unwrap();
+	let jitter = video.jitter.unwrap();
+	assert!(
+		(Duration::from_millis(150)..=Duration::from_millis(200)).contains(&jitter),
+		"{jitter:?}"
+	);
+	assert!(video.bitrate.is_some());
+	assert!(catalog.audio.renditions.values().all(|audio| audio.bitrate.is_some()));
 }

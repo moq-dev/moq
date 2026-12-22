@@ -620,6 +620,13 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(!include.audio.demand().wanted());
 	assert!(include.catalog.demand().wanted());
 
+	let root_media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer&_HLS_skip=YES");
+	let (status, root_playlist) = request(&server, &root_media).await;
+	assert_eq!(status, StatusCode::OK, "{root_playlist}");
+	assert!(!root_playlist.contains("RENDITION-REPORT"));
+	assert!(!include.video.demand().wanted());
+	assert!(!include.audio.demand().wanted());
+
 	let uri = format!("/room/live/{prefix}/video/same/@{child_url}/media.m3u8");
 	let mut pending = Box::pin(request(&server, &uri));
 	assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -631,12 +638,30 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	tokio::time::advance(Duration::from_secs(21)).await;
 	assert!(futures::poll!(pending.as_mut()).is_pending());
 	assert!(include.video.demand().wanted());
+	// Renew the root after its index went idle. Reports may read an existing
+	// index, but must never start the other included track.
+	assert_eq!(request(&server, &root_media).await.0, StatusCode::OK);
 	frames(&include.video, 0);
 	let (status, playlist) = pending.await;
 	assert_eq!(status, StatusCode::OK, "{playlist}");
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:0"));
 	assert!(playlist.contains("#EXT-X-TARGETDURATION:4"));
 	assert!(!playlist.contains("#EXT-X-ENDLIST"));
+	assert!(
+		playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../../../../@{root_url}/video/same/media.m3u8\",LAST-MSN="
+		)),
+		"{playlist}"
+	);
+	let (_, root_playlist) = request(&server, &root_media).await;
+	assert!(
+		root_playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../{prefix}/video/same/@{child_url}/media.m3u8?jwt=viewer\",LAST-MSN="
+		)),
+		"{root_playlist}"
+	);
+	assert!(!root_playlist.contains("_HLS_"));
+	assert!(!include.audio.demand().wanted());
 	let held = server
 		.router()
 		.oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
@@ -964,4 +989,214 @@ async fn included_resources_name_both_catalog_and_referenced_media() {
 		.trim_end_matches('"');
 	get(init).await;
 	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
+}
+
+/// An include named `.msf` is read from its MSF catalog alone, segmented on the root's grid.
+#[tokio::test(start_paused = true)]
+async fn an_msf_include_is_read_from_its_msf_catalog() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.include.clear();
+	value.include.insert(
+		"rung/a".into(),
+		Include::new(moq_net::path::Relative::new("./ladder.msf").unwrap()),
+	);
+	let parent = publish(&origin, "room/live", &Identity::random(), &value);
+	frames(&parent.video, 0);
+
+	let route = origin
+		.route(
+			"room/ladder.msf",
+			moq_net::origin::RouteOptions::hidden().with_identity(Identity::random(), 0),
+		)
+		.unwrap();
+	let publication = route.broadcast();
+	let mut requests = publication.requests();
+	let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let asking = asked.clone();
+	tokio::spawn(async move {
+		while let Ok(track) = requests.requested_track().await {
+			asking.lock().unwrap().push(track.name().to_string());
+		}
+	});
+	let mut track = moq_msf::Track::new("same", moq_msf::Packaging::Legacy);
+	track.role = Some(moq_msf::Role::Video);
+	track.codec = Some("vp8".into());
+	track.width = Some(320);
+	track.height = Some(240);
+	// No maxGroupDuration: an include takes the root's grid whatever it declares.
+	let json = moq_msf::Catalog::new(vec![track]).to_json().unwrap();
+	let catalog = publication
+		.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	catalog
+		.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from(json)))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let video = publication
+		.create_track("same", hang::container::track_info(1))
+		.unwrap();
+	frames(&video, 0);
+	route.announce().unwrap();
+
+	let server = Server::new(origin.consume(), Default::default());
+	let body = master(&server, "include/rung%2Fa/video/same/", true).await;
+	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert_eq!(
+		*asked.lock().unwrap(),
+		Vec::<String>::new(),
+		"the Hang catalog is never asked for"
+	);
+}
+
+/// A root listing only includes numbers them on its fallback grid, and keeps that grid once its
+/// catalog lists its own media and declares another interval.
+#[tokio::test(start_paused = true)]
+async fn an_include_pins_the_fallback_grid() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.sync.interval = None;
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let mut parent = publish(&origin, "room/live", &root, &value);
+	let ladder = Identity::random();
+	let _child = publish(&origin, "room/ladder", &ladder, &catalog());
+	let mut config = super::Config::default();
+	config.export.fallback_interval = Some(Duration::from_secs(4));
+	let server = Server::new(origin.consume(), config);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&ladder).to_string(),
+	};
+	let lookup = async || {
+		let crate::export::include::Lookup::Found(rendition) = broadcaster
+			.include(&at, crate::export::Kind::Video, "same")
+			.await
+			.unwrap()
+		else {
+			panic!("the include lists its rendition");
+		};
+		rendition
+	};
+	let included = lookup().await;
+	assert_eq!(included.target_duration(), 8, "4s segments");
+
+	// The root now lists its own media and declares a 2s interval.
+	parent
+		.catalog
+		.update(&parent_catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	frames(&parent.video, 0);
+	master(&server, &format!("@{}/video/same/", crate::export::token(&root)), true).await;
+	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
+	assert_eq!(own.target_duration(), 8, "still 4s segments");
+	let kept = lookup().await;
+	assert!(
+		std::sync::Arc::ptr_eq(&included, &kept),
+		"the include was rebuilt on another grid"
+	);
+}
+
+/// An include that has listed nothing yet leaves the fallback unpinned, so the interval the root
+/// declares along with its own media still takes over, for the include as well.
+#[tokio::test(start_paused = true)]
+async fn a_pending_include_leaves_the_fallback_unpinned() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.sync.interval = None;
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let mut parent = publish(&origin, "room/live", &root, &value);
+	let ladder = Identity::random();
+	// Announced, but its catalog has not answered yet.
+	let mut child = announce(&origin, "room/ladder", &ladder);
+	let mut config = super::Config::default();
+	config.export.fallback_interval = Some(Duration::from_secs(4));
+	let server = Server::new(origin.consume(), config);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	// The include's catalog is wanted only once the root watcher synced the first root catalog.
+	let mut demand = child.catalog.demand();
+	while !demand.wanted_changed().await.unwrap() {}
+
+	// The root lists its own media and declares a 2s interval before the include answers.
+	parent
+		.catalog
+		.update(&parent_catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
+	frames(&parent.video, 0);
+	master(&server, &format!("@{}/video/same/", crate::export::token(&root)), true).await;
+	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
+	assert_eq!(own.target_duration(), 4, "2s segments");
+
+	child.catalog.update(&catalog(), Timestamp::ZERO).unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&ladder).to_string(),
+	};
+	let crate::export::include::Lookup::Found(included) = broadcaster
+		.include(&at, crate::export::Kind::Video, "same")
+		.await
+		.unwrap()
+	else {
+		panic!("the include lists its rendition");
+	};
+	assert_eq!(included.target_duration(), 4, "2s segments");
+}
+
+// An included rendition that goes idle releases its predecessors too, outside its own claim:
+// closing theirs under it nests two locks of one class, which `KIO_LOCK_ORDER=1` refuses.
+// Resized twice, since the first identity's claim is another class.
+#[tokio::test(start_paused = true)]
+async fn an_idle_include_releases_a_replaced_replacement() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let parent = publish(&origin, "room/live", &root, &parent_catalog());
+	frames(&parent.video, 0);
+	let mut value = catalog();
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let uri = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}/media.m3u8",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	master(&server, "include/", true).await;
+	let mut demand = include.video.demand();
+	let mut pending = Box::pin(request(&server, &uri));
+	assert!(futures::poll!(pending.as_mut()).is_pending());
+	while !demand.wanted_changed().await.unwrap() {}
+	frames(&include.video, 0);
+	assert_eq!(pending.await.0, StatusCode::OK);
+	for (width, first, last) in [(640, 3, 4), (1280, 6, 7)] {
+		value.video.renditions.get_mut("same").unwrap().coded_width = Some(width);
+		include
+			.catalog
+			.update(&value, Timestamp::from_secs(first * 2).unwrap())
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		frames(&include.video, first);
+		let listed = format!(".{last}.m4s");
+		let deadline = kio::clock::now().saturating_add(Duration::from_secs(5));
+		loop {
+			let (status, playlist) = request(&server, &uri).await;
+			if status == StatusCode::OK && playlist.contains(&listed) {
+				assert!(playlist.contains(".0.m4s"), "the predecessors stay listed: {playlist}");
+				break;
+			}
+			assert!(
+				kio::clock::now() < deadline,
+				"never listed {listed}: {status} {playlist}"
+			);
+			kio::clock::sleep(Duration::from_millis(10)).await;
+		}
+	}
+	// No request for longer than the idle window.
+	kio::clock::sleep(Duration::from_secs(30)).await;
+	while demand.wanted_changed().await.unwrap() {}
 }

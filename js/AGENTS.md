@@ -1,4 +1,4 @@
-The `/js` Bun workspace (`@moq/<package>`). Run recipes via `just js <recipe>`. Generic TS rules live in `quest context ts`.
+Run recipes via `just js <recipe>`. Generic TS rules live in `quest context ts`.
 
 # Signals (`@moq/signals`)
 

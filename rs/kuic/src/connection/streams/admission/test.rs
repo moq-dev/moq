@@ -28,6 +28,35 @@ enum Limit {
 
 const LIMITS: [Limit; 2] = [Limit::SendWindow, Limit::MaxData];
 
+#[test]
+fn a_writer_blocked_on_both_limits_reports_both_before_it_sleeps() {
+	for connection_first in [true, false] {
+		let mut conn = Conn::new(Limit::MaxData);
+		let window = VarInt::from_u64(WINDOW).unwrap();
+		conn.state.set_params(&TransportParameters {
+			initial_max_streams_uni: 1u32.into(),
+			initial_max_data: window,
+			initial_max_stream_data_uni: window,
+			..TransportParameters::default()
+		});
+		let id = conn.open(None, 0);
+		let writer = Counter::new();
+		assert_eq!(conn.fill(id, &writer), WINDOW);
+		assert!(conn.pending.data_blocked);
+		assert!(conn.pending.stream_data_blocked.contains(&id));
+		for connection in [connection_first, !connection_first] {
+			assert_eq!(writer.wakes(), 0);
+			if connection {
+				conn.free(1);
+			} else {
+				conn.state.received_max_stream_data(id, WINDOW + 1).unwrap();
+			}
+		}
+		assert_eq!(writer.wakes(), 1);
+		assert_eq!(conn.poll(id, &writer, 1), 1);
+	}
+}
+
 struct Conn {
 	state: StreamsState,
 	pending: Retransmits,

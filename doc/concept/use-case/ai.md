@@ -44,10 +44,9 @@ Send prompts, tool calls, transcripts, or vertex data as their own tracks next
 to the audio. The relay treats them all the same, and a JSON snapshot track
 gives late joiners the current state in one step.
 
-## In practice
+## How to build it
 
-Server-side agents use [Rust](/lib/rs/) with hardware codecs, or
-[Python](/lib/py/) where the ML stack lives. Browsers use
-[`@moq/publish`](/lib/js/publish) for the microphone and
-[`@moq/watch`](/lib/js/watch) for playback. Background reading:
-[WebRTC is the problem](https://moq.dev/blog/webrtc-is-the-problem).
+- **Server-side agent**: use [Python](/lib/py/) alongside your ML stack (or [Rust](/lib/rs/) with hardware codecs) to subscribe to user audio/video and publish TTS audio and JSON tool/transcript tracks.
+- **Browser client**: publish microphone/camera with [`<moq-publish>`](/lib/js/publish) and play bursts with [`<moq-watch lookahead="30s">`](/lib/js/watch#buffered-playback) (call `el.reset()` on barge-in).
+- **Auth & media**: isolate per-session prefixes with [Authentication](/guide/auth) and tune Opus/latency defaults in [Media & latency](/guide/media).
+- **Background reading**: [WebRTC is the problem](https://moq.dev/blog/webrtc-is-the-problem).

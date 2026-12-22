@@ -39,11 +39,11 @@ pub(crate) fn decode_implementation(bytes: Option<&[u8]>) -> Result<Option<Strin
 /// `None` until then. The protocol holds a clone for the life of its driver, so a
 /// dropped driver closes the channel; `Session::peer_implementation` also watches the
 /// session's end, for a finished driver the caller keeps.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 #[derive(Clone, Default)]
 pub(crate) struct PeerImplementation(kio::Producer<Option<Option<String>>>);
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl PeerImplementation {
 	/// A slot for a SETUP read before the session started, or a version that carries none.
 	pub fn known(value: Option<String>) -> Self {
@@ -64,7 +64,7 @@ impl PeerImplementation {
 	}
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 /// Our Implementation value to send, or `None` when the caller configured it empty.
 pub(crate) fn implementation(value: &str) -> Option<String> {
 	(!value.is_empty()).then(|| value.to_owned())
@@ -216,7 +216,7 @@ impl std::fmt::Debug for Client {
 
 impl Client {
 	/// The moq-lite version a server answers with: the first one offered that `supported` holds.
-	#[cfg_attr(not(any(test, feature = "async")), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(test, feature = "async")), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn select(&self, supported: &crate::Versions) -> Result<lite::Version, crate::Error> {
 		let version = self
 			.versions

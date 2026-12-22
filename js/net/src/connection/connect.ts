@@ -16,6 +16,7 @@ import {
 	sessionCause,
 } from "../error.ts";
 import type { Cost } from "../hop.ts";
+import type { Token } from "../ietf/token.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
 import { lines } from "../open.ts";
@@ -250,7 +251,7 @@ export interface ConnectProps {
 	 * nothing.
 	 *
 	 * What the peer announces under the prefixes the origin's readers watch
-	 * (`announced(scope)`, `request(path)`, or `follow(path)`) appears in its table for
+	 * (`announced(scope)`, `routes(scope)`, `request(path)`, or `follow(path)`) appears in its table for
 	 * the session's lifetime, consumable by path; nothing is asked until something watches,
 	 * and the entries retract when the session dies. Pass the producer behind
 	 * `publish` to route both directions through one origin: a locally
@@ -278,6 +279,13 @@ export interface ConnectProps {
 	 * keeps it as the connection credential, and then every token rides AUTH.
 	 */
 	tokens?: readonly string[];
+
+	/**
+	 * A binary credential presented only in SETUP. Mutually exclusive with `tokens` and
+	 * a `jwt` query parameter on either URL. Requires moq-transport or, for kind zero,
+	 * moq-lite-07 or later.
+	 */
+	setupToken?: Token;
 
 	/**
 	 * Build the session on `auth`, so it presents every token the handle holds and a route
@@ -405,6 +413,13 @@ export function connect(props: ConnectProps): Promise<Session> {
  */
 export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
+	if (props.setupToken !== undefined) {
+		if (props.tokens !== undefined) throw new TypeError("setupToken cannot be combined with tokens");
+		if (url.searchParams.has("jwt") || props.websocket?.url?.searchParams.has("jwt"))
+			throw new TypeError("setupToken cannot be combined with a URL jwt");
+		const { kind, value } = props.setupToken;
+		props.setupToken = { kind, value: new Uint8Array(value) };
+	}
 	const offered = offer(normalizeVersions(props));
 	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
 	// session already negotiated past any `versions`.
@@ -533,7 +548,7 @@ async function connectInner(
 		publish: props.publish,
 		handle: props.auth,
 		client: true,
-		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		token: props.setupToken ?? presented.setup,
 		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,

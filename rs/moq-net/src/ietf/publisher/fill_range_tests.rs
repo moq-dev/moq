@@ -19,10 +19,10 @@ fn fill(filter: Filter) -> ietf::Fill {
 fn current_group_fill() {
 	assert_eq!(
 		fill_range(fill(Filter::Relative(1)), Filter::NextObject, LARGEST),
-		FillServe::Group {
-			key: 100,
-			skip: 0,
-			until: Some(5),
+		FillServe::Range {
+			start: Location { group: 100, object: 0 },
+			last: 100,
+			until: Some(5)
 		}
 	);
 }
@@ -54,9 +54,9 @@ fn no_content_means_no_fill() {
 	);
 }
 
-/// A fill of a past group is refused even when it names only one group.
+/// A fill of a past group is served whole.
 #[test]
-fn a_past_group_fill_is_unsupported() {
+fn a_past_group_fill_is_served_whole() {
 	assert_eq!(
 		fill_range(
 			fill(Filter::Absolute {
@@ -66,7 +66,11 @@ fn a_past_group_fill_is_unsupported() {
 			Filter::NextObject,
 			LARGEST
 		),
-		FillServe::Unsupported
+		FillServe::Range {
+			start: Location { group: 7, object: 0 },
+			last: 7,
+			until: None
+		}
 	);
 }
 
@@ -85,10 +89,10 @@ fn object_bounds_trim_the_group() {
 			Filter::NextObject,
 			LARGEST
 		),
-		FillServe::Group {
-			key: 100,
-			skip: 2,
-			until: Some(4),
+		FillServe::Range {
+			start: Location { group: 100, object: 2 },
+			last: 100,
+			until: Some(4)
 		}
 	);
 }
@@ -108,29 +112,53 @@ fn the_end_is_capped_at_the_largest_object() {
 			Filter::NextObject,
 			LARGEST
 		),
-		FillServe::Group {
-			key: 100,
-			skip: 0,
-			until: Some(5),
+		FillServe::Range {
+			start: Location { group: 100, object: 0 },
+			last: 100,
+			until: Some(5)
 		}
 	);
 }
 
-/// A fill never promises history spanning several groups, regardless of group order.
+/// A fill spanning several groups is served oldest first, capped at Largest Object, and
+/// refused only newest first. Counting groups back from Largest is still refused.
 #[test]
-fn a_multi_group_fill_is_unsupported() {
-	for filter in [
-		Filter::Unfiltered,
-		Filter::Relative(3),
-		Filter::Absolute {
-			start: Location { group: 7, object: 2 },
-			end: Some(EndLocation { group: 9, object: None }),
-		},
+fn a_multi_group_fill_is_served_ascending() {
+	let whole = Filter::Absolute {
+		start: Location { group: 7, object: 2 },
+		end: Some(EndLocation { group: 9, object: None }),
+	};
+	for (filter, served) in [
+		(
+			Filter::Unfiltered,
+			Some(FillServe::Range {
+				start: Location { group: 0, object: 0 },
+				last: 100,
+				until: Some(5),
+			}),
+		),
+		(Filter::Relative(3), None),
+		(
+			whole,
+			Some(FillServe::Range {
+				start: Location { group: 7, object: 2 },
+				last: 9,
+				until: None,
+			}),
+		),
 	] {
 		for order in [GroupOrder::Ascending, GroupOrder::Descending] {
 			let mut request = fill(filter);
 			request.group_order = Some(order);
-			assert_eq!(fill_range(request, Filter::NextObject, LARGEST), FillServe::Unsupported);
+			let want = match order {
+				GroupOrder::Ascending => served.unwrap_or(FillServe::Unsupported),
+				_ => FillServe::Unsupported,
+			};
+			assert_eq!(
+				fill_range(request, Filter::NextObject, LARGEST),
+				want,
+				"{filter:?} {order:?}"
+			);
 		}
 	}
 }
@@ -157,10 +185,10 @@ fn an_omitted_filter_inherits_the_subscription() {
 	// A current-group subscription inherited into the fill covers its head.
 	assert_eq!(
 		fill_range(empty, Filter::Relative(1), LARGEST),
-		FillServe::Group {
-			key: 100,
-			skip: 0,
-			until: Some(5),
+		FillServe::Range {
+			start: Location { group: 100, object: 0 },
+			last: 100,
+			until: Some(5)
 		}
 	);
 }
@@ -193,10 +221,10 @@ fn unfiltered_with_one_group_is_the_canonical_fill() {
 			Filter::NextObject,
 			Some(Location { group: 0, object: 9 })
 		),
-		FillServe::Group {
-			key: 0,
-			skip: 0,
-			until: Some(10),
+		FillServe::Range {
+			start: Location { group: 0, object: 0 },
+			last: 0,
+			until: Some(10)
 		}
 	);
 }

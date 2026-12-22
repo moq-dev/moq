@@ -99,7 +99,6 @@ async fn suppression_cleans_a_live_capture() {
 	listen(&mut sink, &mut reader, &mut noise, Duration::from_secs(1)).await;
 	let wet = listen(&mut sink, &mut reader, &mut noise, Duration::from_secs(1)).await;
 	let wet_db = 10.0 * wet.max(1e-12).log10();
-	assert_eq!(chain.status(), vec![filter::Status::Running]);
 	eprintln!("noise captured at {dry_db:.1} dBFS, {wet_db:.1} dBFS with suppression");
 	assert!(
 		dry_db - wet_db > 20.0,

@@ -298,6 +298,11 @@ impl Ladder {
 		self.ending.0.send_replace(true);
 	}
 
+	/// Whether a rung has this name right now.
+	pub(crate) fn serves(&self, name: &str) -> bool {
+		self.rungs.values().any(|rung| rung.name == name)
+	}
+
 	pub(crate) fn serve(
 		&self,
 		source: &broadcast::Consumer,

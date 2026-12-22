@@ -177,6 +177,85 @@ impl Bucket {
 	}
 }
 
+/// The token bucket driven by five-byte operations, as `poll_read` drives it: an operation byte
+/// and a big-endian `u32` value.
+///
+/// The operation byte's low two bits pick it. 0 sets a cap of `value` bits per second, its burst
+/// `1 << (op >> 2)` microseconds, carrying the earned credit over as a cap change does. 1 lets
+/// `value << (op >> 2 & 15)` nanoseconds pass. 2 and 3 read up to `value % 65536 + 1` bytes,
+/// taking what the credit
+/// covers once that reaches the read target, and otherwise asking how long to wait, which must be
+/// exactly long enough to earn the target. Credit never exceeds the burst.
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) fn fuzz(data: &[u8]) -> bool {
+	let mut now = Instant::ZERO;
+	let mut bucket: Option<Bucket> = None;
+	for &[op, a, b, c, d] in data.as_chunks::<5>().0 {
+		let value = u32::from_be_bytes([a, b, c, d]);
+		match op & 3 {
+			0 => {
+				let burst = Duration::from_micros(1 << (op >> 2).min(40));
+				let cap = Cap::new(moq_net::bandwidth::Rate::from_bps(value.into())).with_burst(burst);
+				bucket = Some(Bucket::new(cap, now, bucket.as_mut()));
+			}
+			1 => now = now.saturating_add(Duration::from_nanos(u64::from(value) << (op >> 2 & 15))),
+			_ => {
+				// A zero rate reads nothing, before the bucket is asked.
+				let Some(bucket) = bucket.as_mut().filter(|bucket| bucket.cap.rate.as_bps() != 0) else {
+					continue;
+				};
+				bucket.refill(now);
+				let remaining = (value & 0xffff) as usize + 1;
+				let target = bucket.read_target(remaining);
+				assert!((1..=remaining).contains(&target), "read target {target} of {remaining}");
+				let available = usize::try_from(bucket.credit / BYTE).unwrap_or(usize::MAX);
+				if available < target {
+					let rate = u128::from(bucket.cap.rate.as_bps());
+					let needed = target as u128 * BYTE;
+					let wait = bucket.wait_for(target).as_nanos();
+					assert!(
+						bucket.credit + wait * rate >= needed,
+						"waiting {wait}ns does not earn {target} bytes"
+					);
+					assert!(
+						bucket.credit + (wait - 1) * rate < needed,
+						"waiting {wait}ns is longer than {target} bytes need"
+					);
+				} else {
+					let read = available.min(remaining);
+					bucket.credit -= read as u128 * BYTE;
+				}
+			}
+		}
+		if let Some(bucket) = &bucket {
+			assert!(bucket.credit <= bucket.burst(), "credit beyond the burst");
+		}
+	}
+	true
+}
+
+/// Operation sequences for [`fuzz`]: a cap, reads past its burst, waits, and a cap change.
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) fn seeds() -> Vec<Vec<u8>> {
+	let op = |op: u8, value: u32| [&[op][..], &value.to_be_bytes()].concat();
+	// A 4 Mb/s cap with a 1.024 s burst, then a 1 b/s one with a 16 µs burst.
+	let fast = [
+		op(10 << 2, 4_000_000),
+		op(2, 8191),
+		op(2, 8191),
+		op(1, 2_000_000),
+		op(2, 512),
+	];
+	let slow = [
+		op(4 << 2, 1),
+		op(2, 0),
+		op(1 | 4 << 2, 1_000_000_000),
+		op(2, 3),
+		op(9 << 2, 9),
+	];
+	vec![fast.concat(), [fast.concat(), slow.concat()].concat()]
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

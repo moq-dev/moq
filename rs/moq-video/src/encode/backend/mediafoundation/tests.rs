@@ -18,9 +18,32 @@ fn a_missing_adapter_never_selects_another_encoder() {
 /// than skipping it.
 fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
 	let _com = ComGuard::new().ok()?;
-	let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype, None).ok()?;
+	let (transform, _) = enumerate_encoder(OutputFormat::for_codec(codec).ok()?.subtype, None).ok()?;
 	let codec_api = transform.cast::<ICodecAPI>().ok()?;
 	Some(Rate::probe(&codec_api, qp).expect("the MFT refused the QP bounds"))
+}
+
+/// Dropping an activated MFT shuts it down, which its event queue reports to
+/// anyone still holding it. Skips without a hardware MFT.
+#[test]
+fn dropping_an_activated_mft_shuts_it_down() {
+	use windows::Win32::Media::MediaFoundation::MF_E_SHUTDOWN;
+
+	let _com = ComGuard::new().unwrap();
+	for codec in [Codec::H264, Codec::H265] {
+		let format = OutputFormat::for_codec(codec).unwrap();
+		let Ok((transform, name)) = enumerate_encoder(format.subtype, None) else {
+			eprintln!("skipping: no hardware {codec:?} MFT");
+			continue;
+		};
+		let attributes = unsafe { transform.GetAttributes() }.unwrap();
+		unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }.unwrap();
+		let events = transform.cast::<IMFMediaEventGenerator>().unwrap();
+		let poll = || unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) }.unwrap_err().code();
+		assert_eq!(poll(), MF_E_NO_EVENTS_AVAILABLE, "{name}");
+		drop(transform);
+		assert_eq!(poll(), MF_E_SHUTDOWN, "{name}");
+	}
 }
 
 /// A still, detailed picture's periodic keyframe is held to a few frames of

@@ -1,6 +1,8 @@
 // One dispatch for named regression fixtures and the weekly JSON Lines stream.
 // Rust removes only the fuzzer selectors. Always decode the complete remaining input.
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { select } from "../connection/accept.ts";
 import { ObjectDatagram } from "../ietf/datagram.ts";
 import { decodeFetchType, encodeFetchType, Fetch, FetchHeader, FetchOk } from "../ietf/fetch.ts";
@@ -40,6 +42,7 @@ import {
 import { AuthError, AuthMessage, AuthOk, decodeAuthReplyMaybe } from "./auth.ts";
 import { ClientSetup, ServerSetup } from "./compat.ts";
 import { Datagram, Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
+import { Fetch as LiteFetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { Probe } from "./probe.ts";
@@ -59,12 +62,16 @@ import { Track, TrackInfo } from "./track.ts";
 import { decodeTracksEventMaybe, encodeTracksEvent, Tracks } from "./tracks.ts";
 import { Version, versionName } from "./version.ts";
 
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 type Comparison =
-	| "exact"
-	| "routing"
-	| "rust_only"
-	| { decode_only: string }
-	| { projected: { field: string; hex: string | null } };
+	"exact" | "routing" | "rust_only" | { decode_only: string } | { projected: { field: string; hex: string | null } };
 interface Wire {
 	target: "wire";
 	version: string;
@@ -153,6 +160,7 @@ const lite: Record<string, Decode<Version>> = {
 	ServerSetup: codec(ServerSetup),
 	Datagrams: codec(Datagrams),
 	DatagramsInfo: codec(DatagramsInfo),
+	Fetch: codec(LiteFetch),
 	DatagramsUpdate: async (r, v) => {
 		const m = required(await DatagramsUpdate.decodeMaybe(r, v));
 		return (w) => m.encode(w, v);

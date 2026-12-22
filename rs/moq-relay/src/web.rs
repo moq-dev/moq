@@ -104,7 +104,7 @@ pub struct Https {
 	)]
 	pub listen: Option<net::SocketAddr>,
 
-	/// Load the given certificate chain files from disk.
+	/// Load certificate chains from disk. The relay defaults both files to listen.tls unless a resolver is set.
 	///
 	/// In config files, accepts either a single string or a TOML array.
 	#[usage(
@@ -383,12 +383,14 @@ impl Web {
 			"web::Https::acme_tls_alpn01 needs web::Https::resolver to serve the validation certificate"
 		);
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			self.https_tls = Some(build_https_tls(&self.config.https)?);
+			self.https_tls =
+				Some(build_https_tls(&self.config.https).context("check --web-https-cert and --web-https-key")?);
 		}
 		if let Some(listen) = self.config.http.listen
 			&& self.http_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTP listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTP listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTP bind address")?;
 			self.addrs.http = Some(addr);
 			tracing::info!(%addr, kind = "http", "listening");
@@ -397,7 +399,8 @@ impl Web {
 		if let Some(listen) = self.config.https.listen
 			&& self.https_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTPS listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTPS listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTPS bind address")?;
 			self.addrs.https = Some(addr);
 			tracing::info!(%addr, kind = "https", "listening");
@@ -448,6 +451,12 @@ impl Web {
 		configured.then(|| self.health.clone())
 	}
 
+	/// A live handle to the certificates the HTTPS listener serves from
+	/// [`Https::cert`], or `None` before [`bind`](Self::bind) or without `https.listen`.
+	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
+		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
+	}
+
 	/// Build the default web router with `state` applied, returning a
 	/// state-erased [`Router`] an embedder can extend (`merge`/`nest` extra
 	/// routes) before handing it to [`crate::Relay::with_web`] or
@@ -484,6 +493,7 @@ impl Web {
 			}));
 		let app = Router::new()
 			.route("/health", get(serve_health))
+			.route("/ready", get(serve_ready))
 			.route("/certificate.sha256", get(serve_fingerprint))
 			.merge(granted);
 
@@ -689,7 +699,9 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	tls.root = https.root.clone();
 	tls.resolver = https.resolver.clone();
 
-	let serve = tls.load().context("failed to load https TLS")?;
+	let serve = tls
+		.load()
+		.context("failed to load HTTPS TLS (--web-https-cert, --web-https-key, --web-https-root)")?;
 	let config = serve
 		.config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
 		.context("failed to build https TLS config")?;
@@ -947,11 +959,33 @@ async fn serve_landing() -> Response {
 	landing_response()
 }
 
-/// Liveness probe. Always returns `200 ok`. Unauthenticated so load-balancer
+/// Liveness probe. Always returns `200 ok`, even while draining, so a supervisor
+/// never restarts a relay that is still serving its sessions. Unauthenticated so
 /// probes don't need a JWT. Host overload monitoring belongs in a separate
 /// process, not the relay.
 async fn serve_health() -> Response {
 	(StatusCode::OK, "ok\n").into_response()
+}
+
+/// Readiness probe for load balancers, unauthenticated like `/health`.
+async fn serve_ready(State(state): State<Arc<WebState>>) -> Response {
+	ready_response(state.shutdown.is_draining())
+}
+
+/// The `/ready` answer on both the public and internal listeners.
+///
+/// A draining relay closes the connection too: after a handoff, a prober reusing it
+/// would keep reading this process's drain instead of reaching the relay that replaced it.
+pub(crate) fn ready_response(draining: bool) -> Response {
+	match draining {
+		false => (StatusCode::OK, "ok\n").into_response(),
+		true => (
+			StatusCode::SERVICE_UNAVAILABLE,
+			[(http::header::CONNECTION, "close")],
+			"draining\n",
+		)
+			.into_response(),
+	}
 }
 
 async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {
@@ -1195,7 +1229,9 @@ async fn serve_fetch(
 			Ok(group) => group,
 			// A miss upstream arrives as the stream reset that refused the FETCH. A group past
 			// the track's max age is gone, so it is a miss too.
-			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Old)) => {
+			Err(moq_net::Error::Stream(
+				moq_net::StreamError::NotFound | moq_net::StreamError::Skip | moq_net::StreamError::Old,
+			)) => {
 				return Err(StatusCode::NOT_FOUND);
 			}
 			Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -2148,7 +2184,9 @@ mod tests {
 				roots.add(cert.unwrap()).unwrap();
 			}
 		}
-		let client = rustls::ClientConfig::builder()
+		let client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
@@ -2232,7 +2270,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 		// Both clients share one session store, as a browser-like client would.
-		let base = rustls::ClientConfig::builder()
+		let base = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		let client = |alpn: &[u8]| {
@@ -2404,7 +2444,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 
-		let mut config = rustls::ClientConfig::builder()
+		let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		// The listener advertises h2 first, and this speaks HTTP/1.1 by hand.
@@ -2666,7 +2708,9 @@ mod tests {
 		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
 			roots.add(cert.unwrap()).unwrap();
 		}
-		let mut client = rustls::ClientConfig::builder()
+		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		client.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -2749,7 +2793,9 @@ mod tests {
 		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
 			roots.add(cert.unwrap()).unwrap();
 		}
-		let mut client = rustls::ClientConfig::builder()
+		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		client.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -2789,7 +2835,9 @@ mod tests {
 			roots.add(cert.unwrap()).unwrap();
 		}
 		let connector = |alpn: &[&[u8]]| {
-			let mut config = rustls::ClientConfig::builder()
+			let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+				.with_safe_default_protocol_versions()
+				.unwrap()
 				.with_root_certificates(roots.clone())
 				.with_no_client_auth();
 			config.alpn_protocols = alpn.iter().map(|alpn| alpn.to_vec()).collect();
@@ -3431,7 +3479,9 @@ mod tests {
 					for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 						roots.add(cert.unwrap()).unwrap();
 					}
-					let mut config = rustls::ClientConfig::builder()
+					let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+						.with_safe_default_protocol_versions()
+						.unwrap()
 						.with_root_certificates(roots)
 						.with_no_client_auth();
 					config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -3564,7 +3614,9 @@ mod tests {
 			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 				roots.add(cert.unwrap()).unwrap();
 			}
-			let mut client = rustls::ClientConfig::builder()
+			let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+				.with_safe_default_protocol_versions()
+				.unwrap()
 				.with_root_certificates(roots)
 				.with_no_client_auth();
 			client.alpn_protocols = vec![b"h2".to_vec()];

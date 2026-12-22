@@ -86,7 +86,7 @@ fn a_recovery_refusal_is_taken_once() {
 	let mut fresh = RangeMap::new();
 	let mut released = RangeSet::new();
 	fresh.insert(1..3, Refusal::Passing(StreamError::Cancel));
-	fills.take_refused(&mut fresh, &mut released);
+	fills.take_refused(&mut fresh, &mut released, None);
 	assert!(fills.refused.get(&1).is_some(), "handed over");
 	// No longer covered, so a later request asks again rather than waiting on the rest.
 	assert!(!fills.recovering.contains(&1), "released");
@@ -95,7 +95,7 @@ fn a_recovery_refusal_is_taken_once() {
 
 	// No fill owes it any more, and the recovery is still out.
 	fills.forget_answered();
-	fills.take_refused(&mut fresh, &mut released);
+	fills.take_refused(&mut fresh, &mut released, None);
 	assert!(fills.refused.is_empty(), "not read back");
 }
 

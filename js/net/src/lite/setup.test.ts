@@ -1,10 +1,20 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import { toHop } from "../hop.ts";
 import { encodeVarint, Reader, Writer } from "../stream.ts";
 import * as Varint from "../varint.ts";
 import { ProbeLevel, Role, Setup } from "./setup.ts";
 import { Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Parameter ids, duplicated from setup.ts so a typo there fails a test rather than
 // silently agreeing with itself.

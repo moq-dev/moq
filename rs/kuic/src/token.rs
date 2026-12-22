@@ -510,3 +510,6 @@ mod test {
 		assert!(Token::decode(&key, &invalid_token).is_none());
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

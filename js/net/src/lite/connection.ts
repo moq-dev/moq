@@ -7,6 +7,7 @@ import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import type { SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
@@ -37,6 +38,7 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { LiteAuthWire } from "./auth.ts";
 import { Datagrams } from "./datagram.ts";
 import { closeViolation, unsupported } from "./error.ts";
+import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { probeBitrate } from "./probe.ts";
@@ -52,6 +54,7 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
+	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -61,9 +64,6 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
-
-// A buffered initial listing can span thousands of messages without yielding to the browser.
-const announceBudget = new Budget();
 
 /**
  * Constructor options for {@link Connection}.
@@ -84,13 +84,13 @@ export interface ConnectionProps {
 	/** The auth handle to build the session on, or undefined for one of its own. */
 	handle?: Auth.Handle;
 	/**
-	 * Whether this side dialed. Only the dialing side aborts on a publication its grant does
+	 * Whether this side dialed. Only the dialing side reports a publication its grant does
 	 * not cover: a server publishes whatever the peer may read, not what it intends to push.
 	 * Defaults to true.
 	 */
 	client?: boolean;
 	/** The connection credential the client's SETUP presents, on versions that carry one (lite-07+). */
-	token?: Uint8Array;
+	token?: SessionProps["token"];
 	/** The implementation our SETUP advertises (lite-05+). Defaults to this library's; empty sends nothing. */
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
@@ -173,8 +173,14 @@ export class Connection implements Session {
 	#setupSeen = false;
 	// Lite-07: the peer opened its one Announce Stream.
 	#announceSeen = false;
+	// Lite-07: told once the peer leaves its Announce Stream, before its routes end, and whether
+	// it finished the stream cleanly.
+	#onPeerLeaving = new Set<(finished: boolean) => void>();
+	#peerLeft: { finished: boolean } | undefined;
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
+	// A buffered initial listing can span thousands of messages without yielding to the browser.
+	#announceBudget = new Budget();
 
 	// Written by the Subscriber as PROBE messages arrive.
 	#probe = new Observed<Probe>({});
@@ -226,8 +232,16 @@ export class Connection implements Session {
 		if (cost === 0n && hasRoutes(version)) throw new RangeError("a moq-lite-07 link cannot cost 0");
 		this.#cost = cost;
 		this.url = url;
-		// Older versions carry the credential in the URL instead.
-		this.#token = client && hasAuth(version) ? token : undefined;
+		if (client && token !== undefined) {
+			if (typeof token === "string") {
+				// Older versions carry string credentials in the URL instead.
+				if (hasAuth(version)) this.#token = new TextEncoder().encode(token);
+			} else {
+				if (!hasAuth(version)) throw new Error("moq-lite before 07 cannot carry a binary SETUP token");
+				if (token.kind !== 0n) throw new Error("moq-lite requires SETUP token kind zero");
+				this.#token = token.value;
+			}
+		}
 		this.#quic = quic;
 		this.#session = session;
 		// The session stream was opened at the SETUP exchange's version; the rest of it speaks this one.
@@ -284,7 +298,7 @@ export class Connection implements Session {
 		if (hasRoutes(version)) {
 			void AnnounceStream.of(quic, version).broken.then((err) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
-				if (peerEnded(quic, err)) return this.#subscriber.announceFinished();
+				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
 				this.#fail(error(err));
@@ -318,6 +332,7 @@ export class Connection implements Session {
 			undefined,
 			this.#auth,
 			{ cost, priority },
+			liveness,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -329,6 +344,14 @@ export class Connection implements Session {
 			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
 			leave: () => this.#leave(),
+			onPeerLeaving: (fn) => {
+				if (this.#peerLeft) {
+					fn(this.#peerLeft.finished);
+					return () => {};
+				}
+				this.#onPeerLeaving.add(fn);
+				return () => this.#onPeerLeaving.delete(fn);
+			},
 			auth: this.#auth,
 		});
 
@@ -428,7 +451,7 @@ export class Connection implements Session {
 			effect.spawn(() => this.#subscriber.runProbe(effect.abort, this.#probeTarget));
 		});
 
-		// Fail loud on a publication our grant never covers, once the peer has answered the
+		// Report a publication our grant never covers, once the peer has answered the
 		// credential we presented at setup.
 		if (this.#client && hasAuth(this.#version)) {
 			tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
@@ -470,12 +493,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
 	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	wireRoutes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	async #runSession() {
@@ -572,6 +595,14 @@ export class Connection implements Session {
 					await this.#publisher.runDatagrams(msg, stream);
 				})(),
 			);
+		} else if (typ === StreamId.Fetch) {
+			if (!hasFetch(this.#version)) throw unsupported("FETCH");
+			await this.#publisher.owe(
+				(async () => {
+					const msg = await Fetch.decode(stream.reader, this.#version);
+					await this.#publisher.runFetch(msg, stream);
+				})(),
+			);
 		} else if (typ === StreamId.Track) {
 			if (!hasTrackStream(this.#version)) throw unsupported("TRACK");
 			await this.#publisher.owe(
@@ -666,8 +697,9 @@ export class Connection implements Session {
 	// The peer leaves by finishing the stream, or, on native WebTransport, resetting it with no
 	// code of its own.
 	async #runAnnounce(stream: Reader) {
+		let finished = true;
 		for (;;) {
-			const pause = announceBudget.poll();
+			const pause = this.#announceBudget.poll();
 			if (pause !== undefined) await pause;
 			let msg: AnnounceBroadcast | undefined;
 			try {
@@ -679,7 +711,10 @@ export class Connection implements Session {
 				// application's 0. Any other reset, a message cut short, or one that does not decode
 				// lost what the peer said.
 				if (this.#transportClosed || this.#phase.kind === "closed") throw err;
-				if (peerEnded(this.#quic, err)) break;
+				if (peerEnded(this.#quic, err)) {
+					finished = false;
+					break;
+				}
 				throw new ProtocolViolation("Announce Stream broke", { cause: err });
 			}
 			if (!msg) break;
@@ -690,6 +725,15 @@ export class Connection implements Session {
 			if (msg.status === "request") this.#publisher.request(msg.more, msg.remove, msg.add);
 		}
 		// The peer is leaving: its routes end, and what it asked for is still answered.
+		this.#announceFinished(finished);
+	}
+
+	#announceFinished(finished: boolean): void {
+		if (!this.#peerLeft) {
+			this.#peerLeft = { finished };
+			for (const fn of this.#onPeerLeaving) fn(finished);
+			this.#onPeerLeaving.clear();
+		}
 		this.#subscriber.announceFinished();
 	}
 

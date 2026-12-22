@@ -23,6 +23,8 @@ const CAP: usize = 50;
 fn connected(paths: Option<u8>) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	let mut server_config = server_config();
 	server_config.transport.max_paths = paths.and_then(NonZeroU8::new);
+	// The tests forge ACKs over ranges of sent numbers, so none may be a skipped one.
+	server_config.transport.deterministic_packet_numbers = true;
 	let mut pair = Pair::new(Default::default(), server_config);
 	let mut client_config = client_config();
 	client_config.transport.max_paths = paths.and_then(NonZeroU8::new);

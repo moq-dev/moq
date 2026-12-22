@@ -2,6 +2,8 @@ package moq
 
 import (
 	"context"
+	"errors"
+	"iter"
 
 	ffi "moq.dev/moq-ffi/moq"
 	"moq.dev/moq/internal/bridge"
@@ -166,6 +168,41 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 	return grantFromFFI(grant), err
 }
 
+// All ranges over the current grant and each change until the session ends, a call errors, or
+// the loop breaks.
+func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
+	return watchAll(ctx, g.inner.Cancel, func() *Grant { return grantFromFFI(g.inner.Read()) }, g.Changed)
+}
+
+func watchAll[T any](ctx context.Context, cancel func(), read func() T, changed func(context.Context) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		if err := ctx.Err(); err != nil {
+			cancel()
+			yield(*new(T), err)
+			return
+		}
+		if !yield(read(), nil) {
+			return
+		}
+		for {
+			value, err := changed(ctx)
+			if err != nil {
+				if ctx.Err() == nil && errors.Is(err, ErrClosed) {
+					return
+				}
+				if ctx.Err() != nil {
+					cancel()
+				}
+				yield(*new(T), err)
+				return
+			}
+			if !yield(value, nil) {
+				return
+			}
+		}
+	}
+}
+
 // Cancel ends every current and future Changed call.
 func (g *GrantConsumer) Cancel() { g.inner.Cancel() }
 
@@ -313,14 +350,20 @@ func (w *TokenWatch) Status() TokenStatus {
 	return tokenStatusFromFFI(w.inner.Status())
 }
 
-// Next returns the current status on the first call, then waits for changes.
+// Changed waits for the status to differ from the one this last returned, or held when it was made.
 // A refusal arrives in the status. Cancelling ctx ends only this call.
-func (w *TokenWatch) Next(ctx context.Context) (TokenStatus, error) {
-	status, err := bridge.Call(ctx, nil, w.inner.Next)
+func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
+	status, err := bridge.Call(ctx, nil, w.inner.Changed)
 	if err != nil {
 		return TokenStatus{}, err
 	}
 	return tokenStatusFromFFI(status), nil
+}
+
+// All ranges over the current status and each change until shutdown, a call errors, or the loop
+// breaks.
+func (w *TokenWatch) All(ctx context.Context) iter.Seq2[TokenStatus, error] {
+	return watchAll(ctx, w.inner.Cancel, func() TokenStatus { return tokenStatusFromFFI(w.inner.Read()) }, w.Changed)
 }
 
 // Cancel ends current and future waits without withdrawing the token.
@@ -430,15 +473,13 @@ func (v *Viewer) Update(maxBps uint64) error {
 
 // Close releases the claim, handing its share to the other viewers, lowering
 // the PROBE target, and ending its receive-estimate demand without waiting for
-// garbage collection. Call it from the goroutine that last used the viewer;
-// the viewer is unusable afterwards.
+// garbage collection. Afterwards Rate returns nil and Update fails with
+// ErrCancelled, as after Cancel; closing again does nothing.
 func (v *Viewer) Close() {
-	v.inner.Destroy()
+	v.inner.Cancel()
 }
 
-// Cancel stops watching the broadcast now, from any goroutine, returning its
-// slice of the receive estimate to the other viewers; Close still releases the
-// handle. Terminal.
+// Cancel stops watching the broadcast now, as Close does. Terminal.
 func (v *Viewer) Cancel() {
 	v.inner.Cancel()
 }

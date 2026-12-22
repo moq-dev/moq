@@ -1,6 +1,6 @@
 // A consumer reading an ordered reader: the reader decides every hole, and the arrival subscription
 // only feeds the estimate.
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Time, Track } from "@moq/net";
@@ -133,6 +133,7 @@ test("a group that lands within the reader's wait fills its hole", async () => {
 });
 
 test.each(["observer", "consumer"])("closing the %s releases a stalled observed group", async (which) => {
+	onTestFinished(new Manual().install().close);
 	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const sub = track.subscribe(within(Duration.secs(2)));
 	const observer = new Signal<Track.Subscriber | undefined>(sub);

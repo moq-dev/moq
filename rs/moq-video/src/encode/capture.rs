@@ -1,7 +1,8 @@
 //! Capture a source, encode it, and publish it as a moq video track.
 //!
-//! The track and its catalog rendition are advertised immediately (the rendition is probed from
-//! the encoder, since nothing has been encoded yet). Capture opens its camera at startup to learn
+//! The track and its catalog rendition are advertised once the camera opens and the encoder probes
+//! succeed (before any frame is encoded), holding the initial catalog so concurrent audio joins the
+//! first publish with `sync.interval`. Capture opens its camera at startup to learn
 //! the mode it negotiates, then keeps it open and encodes whether or not anyone is watching, so a
 //! late subscriber can reach the recent past within its `max_delay`. With
 //! `Capture::on_demand` it instead closes the camera between viewers, encoding only while
@@ -22,8 +23,9 @@ use std::task::Poll;
 
 use moq_net::Timestamp;
 
-use crate::{Color, Error, FrameRate, Size, capture};
+use crate::{Color, Error, FrameRate, Size, capture, thumbnail};
 
+use super::Rendition;
 use super::cuts::Cuts;
 use super::encoder::{self, Codec};
 use super::producer::{Producer, suffix};
@@ -100,84 +102,8 @@ pub struct Capture {
 	/// [`on_demand`](Self::on_demand) says, and with `on_demand` the source stays open while any
 	/// rendition is watched. A name that repeats fails [`publish_capture`].
 	pub renditions: Vec<Rendition>,
-}
-
-/// A smaller rendition a [`Capture`] scales from its frames, published as `video/<name>`.
-///
-/// Its bitrate is the default for its size, frame rate, and codec, which must come out below
-/// the next larger rendition's, or the capture fails once it learns the source's size.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Rendition {
-	name: String,
-	scale: f64,
-}
-
-impl Rendition {
-	/// A rendition named `name` holding `scale` of the captured pixels, such as 0.25 for half
-	/// the width and half the height.
-	///
-	/// Refuses a scale outside (0, 1), and a name that is empty or holds a `/`.
-	pub fn new(name: impl Into<String>, scale: f64) -> Result<Self, Error> {
-		let name = name.into();
-		if name.is_empty() || name.contains('/') {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition name `{name}` must be non-empty without a `/`"
-			)));
-		}
-		// Written so NaN fails too.
-		if !(scale > 0.0 && scale < 1.0) {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition `{name}` scale {scale} is not between 0 and 1"
-			)));
-		}
-		Ok(Self { name, scale })
-	}
-
-	/// The name, which publishes as `video/<name>`.
-	pub fn name(&self) -> &str {
-		&self.name
-	}
-
-	/// The fraction of the captured pixels it holds.
-	pub fn scale(&self) -> f64 {
-		self.scale
-	}
-
-	/// The track it publishes on.
-	fn track(&self) -> String {
-		format!("video/{}", self.name)
-	}
-
-	/// Its size for a `source` frame: each side scaled by the square root, rounded down to even
-	/// for 4:2:0 chroma.
-	fn size(&self, source: Size) -> Result<Size, Error> {
-		let ratio = self.scale.sqrt();
-		// Truncating is the rounding down; the product never exceeds the source side.
-		let side = |pixels: u32| (f64::from(pixels) * ratio) as u32 & !1;
-		let size = Size::new(side(source.width), side(source.height));
-		if size.width == 0 || size.height == 0 {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition `{}` scales a {source} source to nothing",
-				self.name
-			)));
-		}
-		Ok(size)
-	}
-}
-
-/// Parses `name=scale`, as the `moq` CLI's `--rendition` takes it.
-impl std::str::FromStr for Rendition {
-	type Err = Error;
-
-	fn from_str(arg: &str) -> Result<Self, Error> {
-		let (name, scale) = arg
-			.split_once('=')
-			.ok_or_else(|| Error::UnsupportedConfig(format!("expected NAME=SCALE, got `{arg}`")))?;
-		let scale = scale
-			.parse()
-			.map_err(|err| Error::UnsupportedConfig(format!("invalid rendition scale `{scale}`: {err}")))?;
-		Self::new(name, scale)
-	}
+	/// Publish an on-demand JPEG thumbnail rendition.
+	pub thumbnail: bool,
 }
 
 impl Capture {
@@ -203,19 +129,15 @@ impl Capture {
 		color: Option<Color>,
 	) -> Result<Vec<encoder::Config>, Error> {
 		let mut configs = Vec::with_capacity(self.renditions.len() + 1);
-		for rendition in &self.renditions {
-			let size = rendition.size(source)?;
-			let mut config = self.encoder(size.width, size.height, framerate);
-			// Derived from the scaled size: the caller's bitrate is the captured rendition's.
-			config.bitrate = None;
-			// The encoder scales each frame on its own thread or device.
-			config.resize = Some(crate::resize::Config::default());
-			// A scaled frame keeps its source's space, which the scaled size could infer otherwise.
-			config.color = Some(color.unwrap_or_else(|| Color::infer(source)));
-			configs.push(config);
-		}
 		let mut captured = self.encoder(source.width, source.height, framerate);
 		captured.color = color;
+		// A window or display is any even size, and an AV1 encoder can need a coarser one.
+		if self.codec == Codec::Av1 {
+			captured.resize = Some(crate::resize::Config::default());
+		}
+		for rendition in &self.renditions {
+			configs.push(rendition.config(&captured)?);
+		}
 		configs.push(captured);
 
 		let names = self.renditions.iter().map(Rendition::track);
@@ -311,6 +233,10 @@ fn publish_status(state: &kio::Producer<Published>, status: Status) {
 /// rendition is exact before a frame is published, then captures and encodes
 /// whether or not anyone is watching. Set [`Capture::on_demand`] to capture only
 /// while a subscriber is watching instead.
+///
+/// The driver holds the catalog's first publish (a [`Reserved`](moq_mux::catalog::Reserved)) from
+/// here until the probe registers its renditions, so they and any track the caller reserves
+/// meanwhile open it together, with a join interval declared from their hints at once.
 pub fn publish_capture<E: CatalogExt>(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
@@ -328,27 +254,36 @@ pub fn publish_capture<E: CatalogExt>(
 		)));
 	}
 	// Ladder order, which every later step follows.
-	options.renditions.sort_by(|a, b| a.scale.total_cmp(&b.scale));
-	let tracks = capture_tracks(broadcast, &catalog, &options)?;
+	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
+	let tracks = capture_tracks(broadcast.clone(), &catalog, &options)?;
 	let state = starting();
+	let finish = moq_mux::Stop::default();
 	let publication = Publication {
 		state: state.consume(),
+		finish: finish.clone(),
 		observed: 0,
 	};
 	let driver = Driver {
-		owned: Owned::Tracks(tracks),
+		owned: Owned::Tracks {
+			tracks,
+			_gate: Box::new(catalog.reserve()),
+		},
 		catalog,
+		broadcast: options.thumbnail.then_some(broadcast),
 		options,
 		state,
+		finish,
 	};
 	Ok((publication, driver))
 }
 
-/// A handle that observes a capture publication.
+/// A handle that observes or ends a capture publication.
 ///
 /// Clones observe the same publication. Dropping it changes nothing: the
 /// [`Driver`] owns the publication.
 pub struct Publication {
+	// Its own signal, so the state still closes once the driver drops.
+	finish: moq_mux::Stop,
 	state: kio::Consumer<Published>,
 	observed: u64,
 }
@@ -357,6 +292,7 @@ impl Clone for Publication {
 	fn clone(&self) -> Self {
 		Self {
 			state: self.state.clone(),
+			finish: self.finish.clone(),
 			observed: self.state.read().revision,
 		}
 	}
@@ -403,6 +339,12 @@ impl Publication {
 		Some(published.state)
 	}
 
+	/// Stop reading frames and finish all renditions after draining the encoder.
+	/// Repeated requests are harmless. Await the driver for completion.
+	pub fn finish(&self) {
+		self.finish.stop();
+	}
+
 	/// Whether the driver has exited.
 	pub fn is_finished(&self) -> bool {
 		self.state.is_closed()
@@ -414,30 +356,38 @@ impl Publication {
 /// Dropping it, or its [`run`](Self::run) future, stops the capture, which also
 /// abandons a camera open or permission prompt still in flight.
 pub struct Driver<E: CatalogExt = ()> {
-	owned: Owned,
+	owned: Owned<E>,
 	catalog: moq_mux::catalog::Producer<E>,
+	broadcast: Option<moq_net::broadcast::Producer>,
 	options: Capture,
 	state: kio::Producer<Published>,
+	finish: moq_mux::Stop,
 }
 
 /// What a [`Driver`] owns of its tracks, one phase at a time, held in the driver so a
 /// dropped [`run`](Driver::run) future still cancels them. Each phase holds one per rendition, in
 /// ladder order.
-enum Owned {
+enum Owned<E: CatalogExt> {
 	/// Registered, until the probe knows their renditions.
-	Tracks(Vec<moq_net::track::Producer>),
+	Tracks {
+		tracks: Vec<moq_net::track::Producer>,
+		/// Holds the catalog's first publish from [`publish_capture`] until the probe registers
+		/// every rendition, so those renditions, and any other track reserved meanwhile, open it
+		/// together. Leaving this phase, by registering, failing, or cancelling, releases it.
+		_gate: Box<moq_mux::catalog::Reserved<E>>,
+	},
 	/// Probed, and wrapped in the producers that encode and publish them.
 	Producers(Vec<Producer>),
 	/// Ended or cancelled, so nothing is left to end.
 	Done,
 }
 
-impl Owned {
+impl<E: CatalogExt> Owned<E> {
 	/// End the tracks cleanly, best effort: they are usually already going away.
 	async fn finish(self) {
 		let ended: Vec<Result<(), Error>> = match self {
 			// The caller is done with the tracks, so the finished handles go with them.
-			Self::Tracks(tracks) => tracks
+			Self::Tracks { tracks, .. } => tracks
 				.into_iter()
 				.map(|track| track.finish().map(drop).map_err(Error::from))
 				.collect(),
@@ -518,7 +468,7 @@ impl<E: CatalogExt> Driver<E> {
 		// This buys renditions that say exactly what the streams will carry, rather than ones every
 		// consumer has to treat as provisional, and lets a consumer size itself against them without
 		// waiting for an encoder that may not run yet.
-		let (renditions, configs, camera) = async {
+		let probe = async {
 			let camera = source.open(&options.capture).await?;
 			let framerate = options
 				.capture
@@ -534,12 +484,16 @@ impl<E: CatalogExt> Driver<E> {
 			// The encoders are built from the same defaults, so each probe's join is the one its
 			// encoder emits, and its ceiling the one its track first claims.
 			Ok::<_, Error>((renditions, configs, camera))
-		}
-		.await?;
+		};
+		let (renditions, configs, camera) = tokio::select! {
+			biased;
+			() = self.finish.stopped() => return Ok(()),
+			result = probe => result?,
+		};
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
 		// to drop, and success drops ours so they never outlive the producers'.
-		let Owned::Tracks(tracks) = &self.owned else {
+		let Owned::Tracks { tracks, .. } = &self.owned else {
 			unreachable!("a driver runs once")
 		};
 		let mut producers: Vec<Producer> = Vec::with_capacity(tracks.len());
@@ -555,6 +509,17 @@ impl<E: CatalogExt> Driver<E> {
 				lower,
 			)?);
 		}
+		// Every rendition is registered: leaving the registered phase releases the catalog before
+		// waiting for a viewer.
+		let thumbnail = self
+			.broadcast
+			.take()
+			.map(|broadcast| {
+				let size = Size::new(camera.width(), camera.height());
+				let options = Preview::options(&mut self.catalog, size, camera.rotation())?;
+				Preview::new(broadcast, &self.catalog, options)
+			})
+			.transpose()?;
 		self.owned = Owned::Producers(producers);
 		let Owned::Producers(producers) = &mut self.owned else {
 			unreachable!("just set")
@@ -565,7 +530,16 @@ impl<E: CatalogExt> Driver<E> {
 			stream: (!options.on_demand).then_some(camera),
 			source,
 		};
-		capture_loop(producers, &mut source, options, &mut self.catalog, &self.state).await
+		capture_loop(
+			producers,
+			&mut source,
+			options,
+			&mut self.catalog,
+			&self.state,
+			thumbnail,
+			&self.finish,
+		)
+		.await
 	}
 }
 
@@ -688,14 +662,70 @@ struct Watched {
 	moving: bool,
 }
 
+/// A camera can reopen at a different aspect ratio. Each image size owns a fresh track.
+struct Preview {
+	broadcast: moq_net::broadcast::Producer,
+	options: thumbnail::Options,
+	producer: thumbnail::Producer,
+}
+
+impl Preview {
+	/// The camera's own turn wins over the catalog's rotation. Fails once the catalog has closed.
+	fn options<E: CatalogExt>(
+		catalog: &mut moq_mux::catalog::Producer<E>,
+		size: Size,
+		degrees: Option<u16>,
+	) -> Result<thumbnail::Options, moq_mux::Error> {
+		// Read through a guard, since a snapshot clones every rendition. Never edited, it
+		// publishes nothing.
+		let guard = catalog.modify(None)?;
+		let degrees = degrees.map(f64::from).or(guard.video.rotation).unwrap_or_default();
+		Ok(thumbnail::Options::preview_oriented(
+			size,
+			thumbnail::Rotation::from_degrees(degrees),
+			guard.video.flip.unwrap_or_default(),
+		))
+	}
+
+	fn new<E: CatalogExt>(
+		broadcast: moq_net::broadcast::Producer,
+		catalog: &moq_mux::catalog::Producer<E>,
+		options: thumbnail::Options,
+	) -> Result<Self, Error> {
+		Ok(Self {
+			producer: thumbnail::Producer::new(&broadcast, catalog, options.clone())?,
+			options,
+			broadcast,
+		})
+	}
+
+	/// Move to a fresh track if the picture's size or orientation changed.
+	fn follow<E: CatalogExt>(
+		&mut self,
+		catalog: &mut moq_mux::catalog::Producer<E>,
+		size: Size,
+		degrees: Option<u16>,
+	) -> Result<(), Error> {
+		// A closed catalog can't list a new track, so the current one stays while the capture runs on.
+		let Ok(options) = Self::options(catalog, size, degrees) else {
+			return Ok(());
+		};
+		if self.options != options {
+			let next = Self::new(self.broadcast.clone(), catalog, options)?;
+			let old = std::mem::replace(self, next);
+			let _ = old.producer.finish();
+		}
+		Ok(())
+	}
+}
+
 /// The track each rendition publishes on now.
-fn demands(producers: &[Producer]) -> Vec<Watched> {
+fn demands(producers: &[Producer], thumbnail: Option<&Preview>) -> Vec<Watched> {
 	producers
 		.iter()
-		.map(|producer| Watched {
-			demand: producer.demand(),
-			moving: false,
-		})
+		.map(Producer::demand)
+		.chain(thumbnail.map(|still| still.producer.demand()))
+		.map(|demand| Watched { demand, moving: false })
 		.collect()
 }
 
@@ -761,8 +791,8 @@ fn next_step<F: std::future::Future + Unpin>(
 
 /// What a rendition does with one source frame.
 enum Work {
-	/// Nobody watches it: stop its encoder if one was encoding, and follow the grant unwritten.
-	Unwatched { stop: bool },
+	/// Nobody watches it: close its encoder and follow the grant with nothing written.
+	Unwatched,
 	/// Encode the frame, cutting a group at it first when asked.
 	Write {
 		frame: std::sync::Arc<crate::Frame>,
@@ -778,15 +808,7 @@ async fn step(producer: &mut Producer, work: Work) -> (&mut Producer, Result<(),
 
 async fn run_step(producer: &mut Producer, work: Work) -> Result<(), Error> {
 	match work {
-		Work::Unwatched { stop } => {
-			// Its last viewer left: drain and close its encoder, so the next opens fresh.
-			if stop {
-				producer.stop().await?;
-			}
-			// A rung disabled under congestion loses its viewers to the one below, so it follows
-			// the grant meanwhile to re-enable once funded, and they can come back.
-			producer.follow_unwritten().await;
-		}
+		Work::Unwatched => producer.skip().await?,
 		Work::Write { frame, cut } => {
 			if cut {
 				producer.cut().await?;
@@ -829,9 +851,8 @@ impl Lane {
 	fn take(&mut self, producer: &Producer, seq: u64, frame: &std::sync::Arc<crate::Frame>, watched: bool) -> Work {
 		let seen = self.seen.replace(seq);
 		if !watched {
-			return Work::Unwatched {
-				stop: std::mem::take(&mut self.encoding),
-			};
+			self.encoding = false;
+			return Work::Unwatched;
 		}
 		match (self.encoding, seen) {
 			// The frames between went to no encoder of its: the camera replaced them, or this
@@ -887,6 +908,8 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	options: &Capture,
 	catalog: &mut moq_mux::catalog::Producer<E>,
 	state: &kio::Producer<Published>,
+	mut thumbnail: Option<Preview>,
+	finish: &moq_mux::Stop,
 ) -> Result<(), Error> {
 	let clock = &catalog.clock();
 	let capture = &options.capture;
@@ -898,7 +921,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	// The last timestamp sent to an encoder, which a reopened camera's frames must exceed.
 	let mut last: Option<Timestamp> = None;
 
-	loop {
+	'capture: loop {
 		// Draining the previous camera can move the capture to a new track too.
 		if let Ok(mut published) = state.write() {
 			published.reservation = Arc::downgrade(producers[original].reservation());
@@ -909,14 +932,24 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		if on_demand {
 			publish_status(state, Status::Waiting);
 		}
-		if let Err(err) = until_capturing(demands(producers), on_demand, true).await {
+		let demand = tokio::select! {
+			biased;
+			() = finish.stopped() => break 'capture,
+			result = until_capturing(demands(producers, thumbnail.as_ref()), on_demand, true) => result,
+		};
+		if let Err(err) = demand {
 			log_track_ended(err);
-			return Ok(());
+			break;
 		}
 		publish_status(state, Status::Starting);
 
 		// Open the camera, and size every encoder to its negotiated mode.
-		let Some(mut camera) = wait_capture(demands(producers), on_demand, source.open(capture)).await? else {
+		let opened = tokio::select! {
+			biased;
+			() = finish.stopped() => break 'capture,
+			result = wait_capture(demands(producers, thumbnail.as_ref()), on_demand, source.open(capture)) => result?,
+		};
+		let Some(mut camera) = opened else {
 			continue;
 		};
 		// The broadcast clock's lead over this stream's timeline, in microseconds, sampled per frame.
@@ -929,7 +962,11 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 			.framerate
 			.or_else(|| camera.framerate())
 			.unwrap_or(DEFAULT_FRAMERATE);
-		let configs = options.encoders(Size::new(camera.width(), camera.height()), framerate, camera.color())?;
+		let size = Size::new(camera.width(), camera.height());
+		let configs = options.encoders(size, framerate, camera.color())?;
+		if let Some(still) = &mut thumbnail {
+			still.follow(catalog, size, camera.rotation())?;
+		}
 		// Smallest first, so each rung's ceiling moves before the one above reads it. No encoder
 		// opens until a frame is written: a fresh one opens with a keyframe on every backend, so
 		// the viewer whose subscription reopened the camera can decode from its first frame, and a
@@ -982,9 +1019,14 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 						demand: lane.demand.clone(),
 						moving: step.is_some(),
 					})
+					.chain(thumbnail.as_ref().map(|still| Watched {
+						demand: still.producer.demand(),
+						moving: false,
+					}))
 					.collect();
 				tokio::select! {
 					biased;
+					() = finish.stopped(), if stopping.is_none() => stopping = Some(Stopping::Ended),
 					released = until_capturing(watching, on_demand, false), if stopping.is_none() => match released {
 						Ok(()) => {
 							// A write released mid-encode leaves its encoder refusing the next call,
@@ -998,7 +1040,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 						}
 						Err(err) => {
 							log_track_ended(err);
-							return Ok(());
+							break 'capture;
 						}
 					},
 					(index, (producer, result)) = next_step(&mut steps) => {
@@ -1020,6 +1062,15 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 						}
 						lane.demand = demand;
 						idle[index] = Some(producer);
+					},
+					result = async {
+						match thumbnail.as_mut() {
+							Some(still) => still.producer.refresh().await,
+							None => std::future::pending().await,
+						}
+					}, if stopping.is_none() => if let Err(err) = result {
+						tracing::warn!(%err, "thumbnail unavailable");
+						thumbnail = None;
 					},
 					// A read error is terminal for this selection (the source is gone or was
 					// refused); `None` just ends the stream, so reopen below.
@@ -1066,12 +1117,19 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 							let mapped = map_capture_timestamp(micros)?;
 							last = Some(mapped);
 							frame.timestamp = mapped;
-							latest = Some((seq, std::sync::Arc::new(frame)));
+							let frame = std::sync::Arc::new(frame);
 							// A phone that turned shows its pictures upright once the catalog says
 							// so, written before the frame that first shows the turn is encoded.
 							if let Some(degrees) = camera.rotation() {
 								turn.set(degrees);
 							}
+							if let Some(still) = &mut thumbnail {
+								still.follow(catalog, size, camera.rotation())?;
+							}
+							if let Some(still) = &mut thumbnail {
+								still.producer.update(frame.clone());
+							}
+							latest = Some((seq, frame));
 						}
 					},
 				}
@@ -1098,6 +1156,9 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		// drained frames can move a rendition to a new track, as any written frame can, which the
 		// next `until_capturing` reads.
 		drop(camera);
+		if let Some(still) = thumbnail.as_mut() {
+			still.producer.clear();
+		}
 		let stops = producers.iter_mut().zip(&lanes).map(|(producer, lane)| async move {
 			match (lane.cancelled, lane.encoding) {
 				(true, _) => producer.release(),
@@ -1106,8 +1167,15 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 			}
 		});
 		join_all(stops).await?;
+		if finish.is_stopped() {
+			break 'capture;
+		}
 		tracing::info!("capture stopped; released source");
 	}
+	if let Some(still) = thumbnail {
+		let _ = still.producer.finish();
+	}
+	Ok(())
 }
 
 /// A capture's clockwise turn in the catalog, as the video's shared

@@ -558,7 +558,7 @@ fn room_runs_from_the_fastest_reader() {
 fn a_writer_paces_at_the_window_it_last_asked() {
 	let pace = Pace::default();
 	assert_eq!(pace.window(), AHEAD);
-	assert!(!pace.ahead(0, LOCAL));
+	pace.pace_at(LOCAL);
 	assert_eq!(pace.window(), LOCAL);
 	assert!(group::admit(AHEAD) < AHEAD);
 	assert!(group::admit(LOCAL) > MAX_CACHE_BYTES - 2 * LOCAL);

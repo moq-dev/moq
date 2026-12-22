@@ -728,6 +728,9 @@ function assertMedia(samples: Sample[], label: string): void {
 	);
 }
 
+/** What `gap-worklet.js` measured: frames rendered, the longest silence, and when it started, in ms. */
+type GapReport = { rendered: number; millis: number; at: number };
+
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
@@ -753,7 +756,7 @@ async function followAudio(
 		};
 		// Wait for the audio thread to start measuring before triggering the change.
 		const ready = Promise.withResolvers<void>();
-		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		const report = Promise.withResolvers<GapReport | undefined>();
 		node.onprocessorerror = () => {
 			ready.resolve();
 			report.resolve(undefined);
@@ -774,7 +777,7 @@ async function followAudio(
 		};
 	}, AUDIBLE_RMS);
 	let window: Awaited<ReturnType<typeof observe>>;
-	let report: { rendered: number; millis: number } | undefined;
+	let report: GapReport | undefined;
 	try {
 		await change();
 		window = await observe(player, playerErrors, label);
@@ -792,7 +795,12 @@ async function followAudio(
 		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
 		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
 		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
-		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
+		check(
+			gap <= limit,
+			"audio gap",
+			() =>
+				`${label}: ${gap}ms of silence ${report?.at.toFixed(0)}ms into the measurement exceeds one frame (${limit}ms)`,
+		);
 	});
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +
@@ -911,18 +919,17 @@ async function capabilities(browser: Browser, engine: Engine, role: Role): Promi
 		} finally {
 			await page.close();
 		}
-		const publisher = native ? undefined : observed.get(publisherEngine)?.found;
 		console.error(`=== engine capabilities: ${engine} ${record.version} ===`);
 		for (const [name, ok] of Object.entries(record.found)) console.error(`  ${ok ? "yes" : "NO "} ${name}`);
 		console.error(
-			`  engine matrix: ${JSON.stringify({ engine, version: record.version, publisherMissing: missing(record.found, "publisher"), playerMissing: missing(record.found, "player", publisher) })}`,
+			`  engine matrix: ${JSON.stringify({ engine, version: record.version, publisherMissing: missing(record.found, "publisher"), playerMissing: missing(record.found, "player") })}`,
 		);
 		if (engine === "webkit")
 			console.error(
 				"  Playwright WebKit is not Safari; Safari transport and device defects still need a manual run",
 			);
 	}
-	const absent = missing(record.found, role, native ? undefined : observed.get(publisherEngine)?.found);
+	const absent = missing(record.found, role);
 	check(
 		absent.length === 0,
 		"capabilities",
@@ -1283,56 +1290,87 @@ try {
 	// transition, then keep checking pixels after its first new-generation picture.
 	if (wants("rename")) {
 		console.error("=== codec identity and coded-size changes ===");
-		const before = await readPlayerState(player);
-		await command(publisher, "changeVideoCodec");
-		const change = await observe(player, playerErrors, "codec rename");
-		const changed = change.samples;
-		const first = changed.findIndex(
-			(sample) =>
-				sample.generation === 1 &&
-				sample.videoCodec?.startsWith("vp8") &&
-				sample.videoTrack !== before.videoTrack,
-		);
-		await change.grade(() => {
-			check(first >= 0, "codec rename", () => `no renamed VP8 picture: ${JSON.stringify(changed.at(-1))}`);
-			check(
-				changed.slice(first).every((sample) => sample.frameId === undefined || sample.generation === 1),
-				"old track picture",
-				() => "a pre-switch picture appeared after the new codec's first picture",
-			);
-		});
-		const renamed = changed[first].videoTrack;
-		await measurePlayback(player, playerErrors, "after codec rename");
+		// Each transition paints the next generation.
+		let generation = 0;
 
-		await command(publisher, "resizeVideo");
-		const resize = await observe(player, playerErrors, "coded-size growth");
-		const resized = resize.samples;
-		const grown = resized.findIndex(
-			(sample) =>
-				sample.generation === 2 &&
-				sample.frameWidth === Pattern.WIDTH * 2 &&
-				sample.frameHeight === Pattern.HEIGHT * 2 &&
-				sample.videoCodedWidth === Pattern.WIDTH * 2 &&
-				sample.videoCodedHeight === Pattern.HEIGHT * 2,
-		);
-		await resize.grade(() => {
-			check(
-				grown >= 0,
-				"coded-size growth",
-				() => `no larger presented picture: ${JSON.stringify(resized.at(-1))}`,
+		const rename = async () => {
+			const before = await readPlayerState(player);
+			const target = before.videoCodec?.startsWith("vp8") ? "vp09" : "vp8";
+			const marked = ++generation;
+			await command(publisher, "changeVideoCodec");
+			const change = await observe(player, playerErrors, "codec rename");
+			const changed = change.samples;
+			const first = changed.findIndex(
+				(sample) =>
+					sample.generation === marked &&
+					sample.videoCodec?.startsWith(target) &&
+					sample.videoTrack !== before.videoTrack,
 			);
-			check(
-				resized.every((sample) => sample.videoTrack === renamed && sample.videoCodec?.startsWith("vp8")),
-				"resize keeps identity",
-				() => `VP8 resize changed track: ${JSON.stringify(resized.at(-1))}`,
+			await change.grade(() => {
+				check(
+					first >= 0,
+					"codec rename",
+					() => `no renamed ${target} picture: ${JSON.stringify(changed.at(-1))}`,
+				);
+				check(
+					changed
+						.slice(first)
+						.every((sample) => sample.frameId === undefined || sample.generation === marked),
+					"old track picture",
+					() => "a pre-switch picture appeared after the new codec's first picture",
+				);
+			});
+			await measurePlayback(player, playerErrors, "after codec rename");
+		};
+
+		// VP8 has no level in its codec string, so growing past the ceiling keeps its track.
+		const resize = async () => {
+			const before = await readPlayerState(player);
+			const marked = ++generation;
+			await command(publisher, "resizeVideo");
+			const resize = await observe(player, playerErrors, "coded-size growth");
+			const resized = resize.samples;
+			const grown = resized.findIndex(
+				(sample) =>
+					sample.generation === marked &&
+					sample.frameWidth === Pattern.WIDTH * 2 &&
+					sample.frameHeight === Pattern.HEIGHT * 2 &&
+					sample.videoCodedWidth === Pattern.WIDTH * 2 &&
+					sample.videoCodedHeight === Pattern.HEIGHT * 2,
 			);
-			check(
-				resized.slice(grown).every((sample) => sample.frameId === undefined || sample.generation === 2),
-				"old track picture",
-				() => "a pre-resize picture appeared after the first larger picture",
-			);
-		});
-		await measurePlayback(player, playerErrors, "after coded-size growth");
+			await resize.grade(() => {
+				check(
+					grown >= 0,
+					"coded-size growth",
+					() => `no larger presented picture: ${JSON.stringify(resized.at(-1))}`,
+				);
+				check(
+					resized.every(
+						(sample) => sample.videoTrack === before.videoTrack && sample.videoCodec?.startsWith("vp8"),
+					),
+					"resize keeps identity",
+					() => `VP8 resize changed track: ${JSON.stringify(resized.at(-1))}`,
+				);
+				check(
+					resized
+						.slice(grown)
+						.every((sample) => sample.frameId === undefined || sample.generation === marked),
+					"old track picture",
+					() => "a pre-resize picture appeared after the first larger picture",
+				);
+			});
+			await measurePlayback(player, playerErrors, "after coded-size growth");
+		};
+
+		// Rename onto VP8 and resize it, or, when default selection already chose VP8 (Firefox), resize
+		// it first and then rename onto VP9.
+		if ((await readPlayerState(player)).videoCodec?.startsWith("vp8")) {
+			await resize();
+			await rename();
+		} else {
+			await rename();
+			await resize();
+		}
 	}
 
 	// ── pause and resume ─────────────────────────────────────────────────────

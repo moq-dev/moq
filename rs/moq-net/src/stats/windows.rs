@@ -12,7 +12,7 @@ use crate::{Identity, util::SendCell};
 
 impl Config {
 	/// Observe the union of accepted egress readers on these tiers, independently of
-	/// [`Self::track_activity`]. A reader keeps its opening tier across session retags.
+	///. A reader keeps its opening tier across session retags.
 	///
 	/// A full registry retains up to `limit` distinct live (path, track) pairs and the
 	/// last `limit` completed windows across the node. Zero or no tiers disables it.

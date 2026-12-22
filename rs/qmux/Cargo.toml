@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.8.0"
+version = "0.8.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -13,32 +13,49 @@ keywords = ["quic", "qmux", "websocket", "tcp", "multiplexing"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
+default = ["native"]
+# Built-in native transports and their runtime dependencies.
+native = [
+    "kio/runtime",
+    "moq-crypto/provider",
+    "dep:futures",
+    "dep:libc",
+    "dep:moq-crypto",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:socket2",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:tokio-util",
+]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
-_fuzz = ["kio/sim", "tokio/io-util"]
+_fuzz = ["native", "kio/sim", "tokio/io-util"]
 
 [dependencies]
 bytes = { workspace = true }
-futures = { workspace = true }
-kio = { workspace = true, features = ["runtime"] }
+futures = { workspace = true, optional = true }
+kio = { workspace = true }
 # The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
 kuic = { workspace = true }
 # The rustls provider the transport crates share: the process default, installing rind's when none is.
-moq-crypto = { workspace = true, features = ["provider"] }
+moq-crypto = { workspace = true, optional = true }
 moq-net = { workspace = true }
-rustls = { version = "0.23", default-features = false }
+rustls = { version = "0.23", default-features = false, optional = true }
 # The OS trust store for `wss://` dials given no TLS config, as moq-tokio verifies.
-rustls-platform-verifier = "0.7"
+rustls-platform-verifier = { version = "0.7", optional = true }
+socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
-tokio-rustls = { workspace = true }
+tokio = { workspace = true, features = ["net"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 # Only rustls itself: `ws::Client` always passes its own config, so tungstenite loads no roots.
-tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "__rustls-tls"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "__rustls-tls"], optional = true }
 # `poll_read_buf`, which reads into a `BytesMut` without zeroing it first.
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io"], optional = true }
 tracing = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
@@ -62,8 +79,29 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
 
+[[example]]
+name = "bench"
+required-features = ["native"]
+
+[[example]]
+name = "interop-client"
+required-features = ["native"]
+
+[[example]]
+name = "interop-server"
+required-features = ["native"]
+
+[[test]]
+name = "interop"
+required-features = ["native"]
+
+[[test]]
+name = "tcp"
+required-features = ["native"]
+
 [[bench]]
 name = "receive"
+required-features = ["native"]
 harness = false
 
 [lints]

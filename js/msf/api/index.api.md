@@ -35,6 +35,7 @@ export const CatalogSchema: ZodMiniObject<{
 		jitter: ZodMiniOptional<ZodMiniNumber<number>>;
 		label: ZodMiniOptional<ZodMiniString<string>>;
 		lang: ZodMiniOptional<ZodMiniString<string>>;
+		maxGroupDuration: ZodMiniOptional<ZodMiniNumber<number>>;
 		maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 		maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 		mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
@@ -110,6 +111,7 @@ export const TrackSchema: ZodMiniObject<{
 	jitter: ZodMiniOptional<ZodMiniNumber<number>>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	lang: ZodMiniOptional<ZodMiniString<string>>;
+	maxGroupDuration: ZodMiniOptional<ZodMiniNumber<number>>;
 	maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 	maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
 	mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;

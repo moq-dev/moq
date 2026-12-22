@@ -8,17 +8,26 @@ cache:
 cache-runtime:
     bash sh/gh/cache-runtime.sh
 
-# Print the newest main commit whose Cache push run succeeded: its closures are all on nix.moq.dev.
+# Smoke needs only the x86_64 upload, even while ARM is still running.
 cache-rev:
     #!/usr/bin/env bash
     set -euo pipefail
-    rev=$(gh run list --repo moq-dev/moq --workflow cache.yml --branch main --event push \
-        --status success --limit 1 --json headSha --jq '.[0].headSha // empty')
-    if [[ -z "$rev" ]]; then
-        echo "no successful Cache run found on main" >&2
-        exit 1
-    fi
-    echo "$rev"
+    api=repos/moq-dev/moq/actions
+    for ((page=1; ; page++)); do
+        runs=$(gh api "$api/workflows/cache.yml/runs?branch=main&event=push&per_page=100&page=$page" \
+            --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+        [[ -n "$runs" ]] || break
+        while IFS=$'\t' read -r run rev; do
+            published=$(gh api "$api/runs/$run/jobs" \
+                --jq 'any(.jobs[]; .name == "Runtime (ubuntu-24.04)" and .conclusion == "success")')
+            if [[ "$published" == true ]]; then
+                echo "$rev"
+                exit 0
+            fi
+        done <<<"$runs"
+    done
+    echo "no successful ubuntu-24.04 Cache job found on main" >&2
+    exit 1
 
 # Build the runner image with a temporary policy on a disposable hosted runner.
 runner-vm-ci:
@@ -48,12 +57,11 @@ runner-userns:
 runner-vm:
     bash sh/local.sh nix build --no-link .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-image .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-config --print-build-logs
 
-# Check the tools visible to bash steps after the just composite action.
+# Check that bash steps can find just after the composite action.
 action-smoke:
     #!/usr/bin/env bash
     set -euo pipefail
     just --version
-    jq -rn '"a", "b"' | od -An -c | tr -d ' \n' | grep -Fx 'a\nb\n'
 
 # Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
@@ -74,6 +82,11 @@ release *args:
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"
+
+# Validate a WinGet dry run's installer, or fast-forward the WinGet token owner's winget-pkgs fork.
+[positional-arguments]
+winget *args:
+    bash sh/gh/winget.sh "$@"
 
 # Render a Homebrew formula template for a release.
 [positional-arguments]
@@ -117,12 +130,17 @@ gst-formula *args:
 nightly group:
     sh/gh/nightly.sh {{ quote(group) }}
 
+# Post a CI job's status, tests, and benchmarks to Kixel Quest.
+[positional-arguments]
+ci-post *args:
+    sh/gh/ci-post.sh "$@"
+
 # Convert, validate, and stage nightly benchmark history.
 [positional-arguments]
 benchmark-report *args:
     python3 sh/gh/bench-report.py "$@"
 
-# Select shared native artifacts or check an upstream FFI publisher.
+# Select and stage shared native artifacts for the FFI publishers.
 [positional-arguments]
 ffi *args:
     python3 sh/gh/ffi.py "$@"

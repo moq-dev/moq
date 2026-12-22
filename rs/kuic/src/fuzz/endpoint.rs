@@ -148,6 +148,7 @@ fn decode_token(data: &[u8]) -> bool {
 	true
 }
 
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	let mut seeds = Vec::new();
 	let mut push = |mode, bytes: &[u8]| {

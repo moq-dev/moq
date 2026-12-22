@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../sh/jq.sh"
 
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.
@@ -101,6 +103,10 @@ case $MODE in
             printf 'BENCH_PROFILE_MODES=instructions runs alone, not with %q\n' "$PROFILE_MODES" >&2
             exit 1
         fi
+        if [[ $PROFILE_WORKLOAD == idle && $PROFILE_MODES != heap ]]; then
+            printf 'the idle workload has no traffic to profile; it runs with BENCH_PROFILE_MODES=heap, got %q\n' "$PROFILE_MODES" >&2
+            exit 1
+        fi
         if { ((${#BASES[@]} > 1)) || [[ -n $GENERATOR ]]; } && [[ $PROFILE_MODES != instructions ]]; then
             printf 'only BENCH_PROFILE_MODES=instructions accepts several BENCH_BASE revisions or BENCH_GENERATOR\n' >&2
             exit 1
@@ -171,6 +177,11 @@ case $MODE in
             exit 1
         fi
         RUNTIME_WORKERS=$((10#$RUNTIME_WORKERS))
+        # Separate CPU sets keep the generator from stealing the relay's cores.
+        if [[ -n ${BENCH_RELAY_CPUS:-}${BENCH_GENERATOR_CPUS:-} ]]; then
+            python3 "$(dirname "${BASH_SOURCE[0]}")/instructions.py" affinity "$RUNTIME_WORKERS"
+            PIN_CPUS=true
+        fi
         ;;
     *)
         if (($# > 1)); then
@@ -310,7 +321,7 @@ print_current_relay() {
         case send-Mbps recv-Mbps send-fps recv-fps loss-% p99-ms CPU-cores CPU-us/frame cores/Gbps RSS-MiB
     for case in "${RELAY_CASES[@]}"; do
         # Host CPU and RSS exist only where the sampler ran (Linux).
-        jq -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
+        jq --binary -r --arg case "$case" 'def fixed: if . == null then "n/a" else (. * 1000 | round / 1000 | tostring) end; [
 			$case,
 			(.send_mbps | tostring),
 			(.recv_mbps | tostring),
@@ -336,7 +347,7 @@ aggregate_runtime() {
     local output=$RUN/relay/$runtime/$workload.json
     local -a samples=("$RUN"/relay/"$runtime"/round-*/"$workload"/summary.json)
 
-    jq -s --arg runtime "$runtime" --arg workload "$workload" '
+    jq --binary -s --arg runtime "$runtime" --arg workload "$workload" '
 		def median:
 			sort as $values
 			| ($values | length) as $count
@@ -377,7 +388,7 @@ print_runtime_comparison() {
         workload runtime recv-Mbps p99-ms loss-% CPU user-CPU sys-CPU vol-ctx/s invol/s RSS-MiB threads
     for workload in video fanout video-heavy fanout-heavy; do
         for runtime in tokio-shared tokio-workers io-uring-workers; do
-            jq -r '[
+            jq --binary -r '[
 				.workload,
 				.runtime,
 				.recv_mbps,
@@ -402,7 +413,7 @@ print_runtime_comparison() {
     printf '\nMedian deltas (negative CPU means the second mode used less)\n'
     printf '%-13s %-29s %12s %12s %12s\n' workload comparison CPU p99-ms sys-CPU
     for workload in video fanout video-heavy fanout-heavy; do
-        jq -r -s '
+        jq --binary -r -s '
 			def change($before; $after):
 				if $before == 0 then "n/a" else
 					((($after / $before - 1) * 10000 | round) / 100 | tostring) + "%"
@@ -457,7 +468,7 @@ run_audio_comparison() {
 print_audio_sample() {
     local label=$1
     local workload=$2
-    jq -r --arg shape "$label" '[
+    jq --binary -r --arg shape "$label" '[
         $shape, .recv_fps, .latency_p99_ms, (.cpu_cores // "n/a"),
         (if .rss_bytes then .rss_bytes / 1048576 else "n/a" end)
     ] | @tsv' "$RUN/relay/$label/$workload/summary.json"
@@ -592,7 +603,7 @@ run_shard_sweep() {
     for workload in video fanout; do
         for connections in $SHARD_CONNECTIONS; do
             for shards in $SHARD_COUNTS; do
-                jq -r --arg connections "$connections" --arg shards "$shards" '[
+                jq --binary -r --arg connections "$connections" --arg shards "$shards" '[
                     .workload, $connections, $shards, .recv_mbps, .recv_fps, .latency_p99_ms, .loss_pct,
                     .cpu_cores, (.cpu_cores / ($connections | tonumber)), (.rss_bytes / 1048576),
                     (.udp_drops // "n/a"), (.generator.udp_drops // "n/a")
@@ -843,10 +854,13 @@ run_fanout() {
 run_profile() {
     local mode=$1 label=$2 relay=$3
     local workers control profiled
-    local INSTRUCTION_AFFINITY=false
-    if [[ $mode == instructions ]]; then INSTRUCTION_AFFINITY=true; fi
+    local PIN_CPUS=false
+    if [[ $mode == instructions ]]; then PIN_CPUS=true; fi
+    # An idle heap run reports each connection's memory, with no throughput to compare.
+    local view=$mode
+    if [[ $PROFILE_WORKLOAD == idle ]]; then view=idle; fi
     TRANSPORT=$PROFILE_TRANSPORT
-    case $mode in
+    case $view in
         lock)
             printf '\nLock wait: %s over %s, %s, %s\n' "$PROFILE_WORKLOAD" "$TRANSPORT" "$PROFILE_RUNTIME" "$label"
             printf '%-8s %5s %8s %13s %13s %10s %10s %13s %9s\n' \
@@ -863,6 +877,11 @@ run_profile() {
                 workers control-fps profiled-fps control-CPU profiled-CPU control-RSS profiled-RSS \
                 before steady teardown churn-MiB/s allocs/s
             ;;
+        idle)
+            printf '\nIdle heap over %s, %s, %s: KiB per live connection, retained MiB and churn\n' "$TRANSPORT" "$PROFILE_RUNTIME" "$label"
+            printf '%-8s %11s %13s %14s %10s %9s %9s %9s %11s\n' \
+                workers connections control-RSS/c profiled-RSS/c heap/c before steady teardown churn-MiB/s
+            ;;
         instructions)
             printf '\nInstructions: %s over %s, %s, %s\n' "$PROFILE_WORKLOAD" "$TRANSPORT" "$PROFILE_RUNTIME" "$label"
             ;;
@@ -878,15 +897,29 @@ run_profile() {
         PROFILE=
         control=$RUN/relay/$label/control-$mode-$workers/$PROFILE_WORKLOAD/summary.json
         profiled=$RUN/relay/$label/$mode-$workers/$PROFILE_WORKLOAD
-        case $mode in
+        case $view in
+            idle)
+                jq --binary -r -s '[
+                    .[0].connections, (.[0].rss_bytes_per_connection / 1024), (.[1].rss_bytes_per_connection / 1024),
+                    (.[2].heap_bytes_per_connection / 1024),
+                    (.[2].retained_bytes | .before, .["steady-end"], .teardown | . / 1048576),
+                    (.[2].churn_bytes_per_s / 1048576)
+                ] | @tsv' "${control%/*}/idle.json" "$profiled/idle.json" "$profiled/heap/heap.json" |
+                    while IFS=$'\t' read -r connections control_rss profiled_rss heap before steady teardown churn; do
+                        printf '%-8s %11s %13.1f %14.1f %10.1f %9.1f %9.1f %9.1f %11.2f\n' "$workers" "$connections" \
+                            "$control_rss" "$profiled_rss" "$heap" "$before" "$steady" "$teardown" "$churn"
+                    done
+                ;;
             instructions)
-                jq -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
+                jq --binary -r '"\(.instructions_per_frame / 1000 | round) kinstr/frame at \(.recv_fps | round) fps"' \
                     "$profiled/instructions/instructions.json"
                 ;;
             lock)
-                jq -r -s '[
-                    .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, (.[2].idle | length),
-                    ([.[2].workers[].switches] | min),
+                jq --binary -r -s '[
+                    .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores,
+                    # The QUIC workers only: a shared runtime thread may barely run.
+                    ([.[2].idle[] | select(test("-[0-9]+$"))] | length),
+                    ([.[2].workers[] | select(.comm | test("-[0-9]+$")).switches] | min // 0),
                     ([.[2].workers[].mutex_wait_ns] | add / 1000000),
                     ([.[2].workers[].mutex_wait_ns] | add) / ([.[2].workers[].cpu_ns] | add)
                 ] | @tsv' "$control" "$profiled/summary.json" "$profiled/lock/lock.json" |
@@ -894,9 +927,11 @@ run_profile() {
                         printf '%-8s %5s %8s %13.1f %13.1f %10.3f %10.3f %13.1f %9.4f\n' "$workers" "$idle" "$switches" \
                             "$control_fps" "$profiled_fps" "$control_cpu" "$profiled_cpu" "$wait" "$share"
                     done
+                jq --binary -r '.ambiguous | select(length > 0) | "  left out \(length) shared threads barely seen in the window"' \
+                    "$profiled/lock/lock.json"
                 ;;
             cpu)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, .[2].samples, .[2].sampled_cores
                 ] | @tsv' "$control" "$profiled/summary.json" "$profiled/cpu/cpu.json" |
                     while IFS=$'\t' read -r control_fps profiled_fps control_cpu profiled_cpu samples sampled; do
@@ -905,7 +940,7 @@ run_profile() {
                     done
                 ;;
             heap)
-                jq -r -s '[
+                jq --binary -r -s '[
                     .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores,
                     (.[0].rss_bytes / 1048576), (.[1].rss_bytes / 1048576),
                     (.[2].retained_bytes | .before, .["steady-end"], .teardown | . / 1048576),
@@ -920,9 +955,11 @@ run_profile() {
                 ;;
         esac
     done
-    case $mode in
+    case $view in
         lock) printf '\nMutex stacks (flamegraph folded format): %s/relay/%s/lock-*/%s/lock/mutex.folded\n' "$RUN" "$label" "$PROFILE_WORKLOAD" ;;
         cpu) printf '\nCPU stacks (flamegraph folded format): %s/relay/%s/cpu-*/%s/cpu/cpu.folded\n' "$RUN" "$label" "$PROFILE_WORKLOAD" ;;
+        idle) printf '\nHeap stacks (flamegraph folded format): %s/relay/%s/heap-*/idle/heap/{growth,churn,retained,teardown}.folded\n' \
+            "$RUN" "$label" ;;
         heap) printf '\nHeap stacks (flamegraph folded format): %s/relay/%s/heap-*/%s/heap/{churn,retained,teardown}.folded\n' \
             "$RUN" "$label" "$PROFILE_WORKLOAD" ;;
     esac

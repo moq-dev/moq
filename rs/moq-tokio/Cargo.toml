@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -65,7 +65,7 @@ mdns-sd = { workspace = true }
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["async"] }
-qmux = { workspace = true }
+qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true }
 rind = { workspace = true }
@@ -105,8 +105,9 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
+log = "0.4"
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }

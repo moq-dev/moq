@@ -2,6 +2,14 @@ use super::*;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::ServerName;
 
+#[test]
+fn reload_alone_configures_listen() {
+	let mut listen = Listen::default();
+	assert!(!listen.configured());
+	listen.reload = Some(ReloadTrigger::default());
+	assert!(listen.configured());
+}
+
 /// The SHA-256 digest of `data` on the process's provider.
 fn sha256(data: &[u8]) -> [u8; 32] {
 	sha(&crypto::provider()).unwrap().hash(data)
@@ -124,13 +132,14 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.unwrap();
-	let config = Listen {
+	let mut config = Listen {
 		cert: vec![cert_path.clone()],
 		key: vec![key_path.clone()],
 		..Default::default()
 	};
 	let trigger = ReloadTrigger::default();
-	let serving = config.load_manual(&trigger).unwrap();
+	config.reload = Some(trigger.clone());
+	let serving = config.load().unwrap();
 	let sibling = serving.clone();
 	let certificates = sibling.certificates();
 	let previous = certificates.fingerprints();
@@ -1278,9 +1287,10 @@ fn reloadable_roots_disable_session_resumption() {
 		.with_no_client_auth();
 	let reloadable = Connect {
 		root: vec![root_file.path().to_path_buf()],
+		reload: Some(ReloadTrigger::default()),
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let server = rustls::ServerConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
@@ -1317,9 +1327,10 @@ fn reloadable_roots_disable_session_resumption() {
 		insecure: Some(true),
 		cert: Some(cert),
 		key: Some(key),
+		reload: Some(ReloadTrigger::default()),
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let identity = Arc::new(identity);
 	for _ in 0..2 {
@@ -1355,9 +1366,10 @@ fn client_certificate_reloads_for_new_handshakes() {
 		insecure: Some(true),
 		cert: Some(cert.clone()),
 		key: Some(key.clone()),
+		reload: Some(trigger.clone()),
 		..Default::default()
 	}
-	.build_manual(&trigger)
+	.build()
 	.unwrap();
 	let leaf = || config.client_auth_cert_resolver.resolve(&[], &[]).unwrap().cert[0].clone();
 	assert_eq!(leaf(), read_certs(&cert).unwrap()[0]);
@@ -1493,23 +1505,25 @@ fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
 		}
 		(server, client)
 	};
-	let build = |trigger| {
+	let build = |trigger: &ReloadTrigger| {
 		let serve = Listen {
 			cert: vec![path("server.pem")],
 			key: vec![path("server.key")],
 			root: vec![path("root.pem")],
 			require: true,
+			reload: Some(trigger.clone()),
 			..Default::default()
 		}
-		.load_manual(trigger)
+		.load()
 		.unwrap();
 		let client = Connect {
 			cert: Some(path("client.pem")),
 			key: Some(path("client.key")),
 			root: vec![path("root.pem")],
+			reload: Some(trigger.clone()),
 			..Default::default()
 		}
-		.build_manual(trigger)
+		.build()
 		.unwrap();
 		(Arc::new(client), serve.config(Vec::new()).unwrap())
 	};
@@ -1558,12 +1572,16 @@ fn manual_reload_stops_with_the_last_config() {
 		root: vec![root.clone()],
 		..Default::default()
 	};
-	let client = connect.build_manual(&trigger).unwrap();
+	let mut connect = connect;
+	connect.reload = Some(trigger.clone());
+	let client = connect.build().unwrap();
 	let listen = Listen {
 		root: vec![root.clone()],
 		..pem_identity(dir.path())
 	};
-	let serve = listen.load_manual(&trigger).unwrap();
+	let mut listen = listen;
+	listen.reload = Some(trigger.clone());
+	let serve = listen.load().unwrap();
 	let server = serve.config(Vec::new()).unwrap();
 	let server_roots = serve.0.roots.clone();
 	let owner = Arc::downgrade(&serve.0);
@@ -1784,4 +1802,115 @@ fn released_listen_spellings_are_reported_not_applied() {
 	] {
 		assert!(reported.contains(line), "missing {line:?} from {reported}");
 	}
+}
+
+/// Write a certificate for `key` that expires at `not_after`.
+fn write_cert(path: &Path, key: &rind_rcgen::KeyPair, not_after: i64) {
+	let mut params = rcgen::CertificateParams::new(vec!["expiry.invalid".to_string()]).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.not_after = ::time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+	std::fs::write(path, params.self_signed(key).unwrap().pem()).unwrap();
+}
+
+/// A manually reloaded listener whose one certificate expires at `not_after`, and its key.
+fn expiring(dir: &Path, not_after: i64) -> (Listen, rind_rcgen::KeyPair) {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let listen = Listen {
+		cert: vec![dir.join("cert.pem")],
+		key: vec![dir.join("key.pem")],
+		reload: Some(ReloadTrigger::default()),
+		..Default::default()
+	};
+	write_cert(&listen.cert[0], &key, not_after);
+	std::fs::write(
+		&listen.key[0],
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+	)
+	.unwrap();
+	(listen, key)
+}
+
+/// The one served certificate's expiry in Unix seconds.
+fn served_expiry(certificates: &Certificates) -> u64 {
+	let [cert] = &certificates.served()[..] else {
+		panic!("expected one certificate")
+	};
+	assert_eq!(cert.name.as_deref(), Some("expiry.invalid"));
+	assert_eq!(cert.fingerprint, certificates.fingerprints().pop());
+	let expiry = cert.expiry.unwrap();
+	expiry.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs()
+}
+
+/// How many expiry warnings were logged, each naming the certificate and when it expired.
+fn expiry_warnings(lines: &[&str], expected: usize) -> std::result::Result<(), String> {
+	let warnings: Vec<_> = lines
+		.iter()
+		.filter(|line| line.contains("serving an expired TLS certificate"))
+		.collect();
+	let detailed = warnings
+		.iter()
+		.all(|line| line.contains("WARN") && line.contains("expiry.invalid") && line.contains("not_after=1000000000"));
+	if warnings.len() == expected && detailed {
+		Ok(())
+	} else {
+		Err(format!("expected {expected} expiry warnings: {warnings:?}"))
+	}
+}
+
+/// An expired certificate still loads and serves, with one warning per load.
+#[tracing_test::traced_test]
+#[test]
+fn an_expired_certificate_warns_and_serves() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut listen, key) = expiring(dir.path(), 1_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	assert_eq!(served_expiry(&serve.certificates()), 1_000_000_000);
+	assert!(serve.0.certs.select(None).is_some());
+	logs_assert(|lines| expiry_warnings(lines, 1));
+
+	trigger.reload();
+	logs_assert(|lines| expiry_warnings(lines, 2));
+
+	// The default source reads the files again once its watch is up, and still warns once.
+	listen.reload = None;
+	let _watched = listen.load().unwrap();
+	logs_assert(|lines| expiry_warnings(lines, 3));
+
+	write_cert(&listen.cert[0], &key, 3_200_000_000);
+	trigger.reload();
+	assert_eq!(served_expiry(&serve.certificates()), 3_200_000_000);
+	assert_eq!(serve.certificates().reload_failures(), 0);
+}
+
+/// A bad rotation is counted and keeps the previous certificate, and a good one replaces it.
+#[test]
+fn a_failed_reload_is_counted_and_keeps_the_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, key) = expiring(dir.path(), 2_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	let certificates = serve.certificates();
+	assert_eq!(certificates.reload_failures(), 0);
+
+	std::fs::write(&listen.cert[0], "broken").unwrap();
+	trigger.reload();
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+
+	write_cert(&listen.cert[0], &key, 2_100_000_000);
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_100_000_000);
+}
+
+#[test]
+fn a_fixed_handle_reports_each_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, _) = expiring(dir.path(), 2_000_000_000);
+	let certificates = Certificates::from_pem(&std::fs::read(&listen.cert[0]).unwrap()).unwrap();
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+	assert_eq!(certificates.reload_failures(), 0);
+	assert!(Certificates::default().served().is_empty());
 }

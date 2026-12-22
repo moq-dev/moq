@@ -1,7 +1,8 @@
 # Content-addressed tasks for the non-Rust checks. A local `just check` or `just ci` still picks
 # the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test`,
 # which skips a task, or a JS package, whose inputs match a pass this user recorded on this host
-# (~/.cache/quest/tasks). The merge queue runs each module's own command instead, uncached.
+# (~/.cache/quest/tasks) or one a task cache server holds (task_cache below). The merge queue runs
+# each module's own command instead, uncached.
 #
 # A task's digest is the dev shell's derivation, its `run`, and the files its `paths` and `inputs`
 # name, so they cover at least what selects its module in sh/dispatch.sh (sh/quest-tasks.test.py
@@ -13,6 +14,21 @@
 invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
+# After a disk miss, look the digest up on the host's configured cache server, else Kixel Quest,
+# without credentials. Only a host holding a write token shares its own passes.
+task_cache = "public"
+
+# `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
+# Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack
+# would change, since those carry upgrade intent or need a verified git revision.
+[land.generated]
+paths = ["rs/Cargo.nix"]
+command = ["nix", "run", ".#cargo-nix-land"]
+
+[land.landing_checks.kuic]
+workflow = "kuic-landing.yml"
+artifact = "kuic-landing"
+file = "result.json"
 
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
@@ -40,6 +56,7 @@ inputs = [
     "test/*.*",
     "test/justfile",
     "test/audio-quality/*.*",
+    "test/audio-quality/clips/",
     "test/audio-quality/profiles/",
     "test/audio-quality/traces/",
     "test/cc608/",
@@ -58,6 +75,7 @@ inputs = [
     "test/lib/",
     "test/max-age/",
     "test/mesh-replay/",
+    "test/mixed-cache/",
     "test/native-play/",
     "test/portrait/",
     "test/quic-interop/",
@@ -66,6 +84,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -94,6 +113,7 @@ inputs = [
     "test/*.*",
     "test/justfile",
     "test/audio-quality/*.*",
+    "test/audio-quality/clips/",
     "test/audio-quality/profiles/",
     "test/audio-quality/traces/",
     "test/cc608/",
@@ -112,6 +132,7 @@ inputs = [
     "test/lib/",
     "test/max-age/",
     "test/mesh-replay/",
+    "test/mixed-cache/",
     "test/native-play/",
     "test/portrait/",
     "test/quic-interop/",
@@ -120,6 +141,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -142,6 +164,7 @@ paths = [
     "demo/boy/",
     "demo/web/",
     "demo/carla/web/",
+    "demo/relay-free/",
     "test/",
     "rs/**/*.json",
     "vectors/",
@@ -156,6 +179,7 @@ paths = [
 ]
 run = """
 python3 sh/js/workspace.py check --units moq-doc
+python3 doc/lib/snippets/check.py ts
 python3 sh/js/workspace.py test --units moq-doc
 """
 
@@ -164,7 +188,7 @@ python3 sh/js/workspace.py test --units moq-doc
 [tests.go]
 tier = "pr"
 paths = ["sdk/", "go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE"]
 run = "just go check"
 
 [tests.c]
@@ -219,7 +243,8 @@ run = "sh/ls-files.sh '*.md' '*.markdown' | xargs -0 -r rumdl check --quiet --"
 # Any file can be a script, which shfmt finds by shebang, so every file is an input.
 [tests.shell]
 tier = "pr"
-run = "sh/shell.sh check"
+# A cached pass must always cover formatting, even when populated by just check.
+run = "CI_STRICT=1 sh/shell.sh check"
 
 [tests.toml]
 tier = "pr"
@@ -243,6 +268,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/version.test.py", "sh/version.py", ".release-plz.toml"]
 run = "python3 sh/version.test.py"
+
+[tests.tooling-release-audit]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/release-audit.test.py", "sh/release-audit.py", ".release-plz.toml"]
+run = "python3 sh/release-audit.test.py"
 
 [tests.tooling-local]
 tier = "pr"
@@ -302,6 +333,7 @@ paths = [
     "bench/runtime.py",
     "bench/instructions.py",
     "bench/run.sh",
+    "sh/jq.sh",
     "bench/metadata.py",
     "bench/lock.sh",
     "bench/relay.sh",
@@ -335,7 +367,14 @@ run = "python3 bench/targets.test.py"
 [tests.tooling-kuic]
 tier = "pr"
 tags = ["tooling"]
-paths = ["bench/kuic.test.py", "bench/kuic.py", "bench/legacy_fuzz.py", "rs/kuic/Cargo.toml"]
+paths = [
+    "bench/kuic.test.py",
+    "bench/kuic.py",
+    "bench/kuic_landing.py",
+    ".github/workflows/kuic-landing.yml",
+    "bench/legacy_fuzz.py",
+    "rs/kuic/Cargo.toml",
+]
 run = "python3 bench/kuic.test.py"
 
 [tests.tooling-legacy-fuzz]
@@ -343,6 +382,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["bench/legacy_fuzz.test.py", "bench/legacy_fuzz.py"]
 run = "python3 bench/legacy_fuzz.test.py"
+
+[tests.tooling-swole-base]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/swole_base.test.py", "bench/swole_base.py"]
+run = "python3 bench/swole_base.test.py"
 
 [tests.tooling-bench-local]
 tier = "pr"
@@ -420,6 +465,7 @@ paths = [
     "sh/dispatch-query.test.py",
     "quest.toml",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "sh/changed.sh",
     "sh/ls-files.sh",
     "sh/flake-inputs.py",
@@ -466,6 +512,7 @@ tags = ["tooling"]
 paths = [
     "sh/gh/cache.test.ts",
     "sh/gh/cache.sh",
+    "sh/gh/cache-runtime.sh",
     ".github/workflows/cache.yml",
     ".github/workflows/cache-warm.yml",
     ".github/actions/nix/",
@@ -490,6 +537,12 @@ tags = ["tooling"]
 paths = ["sh/gh/dependabot.test.py", "sh/gh/dependabot.py"]
 run = "python3 sh/gh/dependabot.test.py"
 
+[tests.tooling-py-package]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/py/package.test.py", "sh/py/package.py", "py/moq-rs/pyproject.toml"]
+run = "python3 sh/py/package.test.py"
+
 [tests.tooling-install-formula]
 tier = "pr"
 tags = ["tooling"]
@@ -501,6 +554,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/gh/release.test.sh", "sh/gh/release.sh"]
 run = "sh/gh/release.test.sh"
+
+[tests.tooling-winget]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/winget.test.ts", "sh/gh/winget.sh", ".github/workflows/release-winget.yml", ".github/justfile"]
+run = "bun test ./sh/gh/winget.test.ts"
 
 [tests.tooling-breaks]
 tier = "pr"
@@ -520,6 +579,7 @@ tags = ["tooling"]
 paths = [
     "sh/api-diff/scope.test.py",
     "sh/api-diff/scope.py",
+    "sh/api-diff/floors.py",
     "sh/changed.sh",
     "sh/flake-inputs.py",
     "sh/rs/lock-seeds.py",
@@ -534,11 +594,33 @@ paths = [
 ]
 run = "python3 sh/api-diff/scope.test.py"
 
+[tests.tooling-floors]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/api-diff/floors.test.py",
+    "sh/api-diff/floors.py",
+    "sh/api-diff/run.sh",
+    "sh/jq.sh",
+    "**/package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/**/Cargo.toml",
+    "**/pyproject.toml",
+]
+run = "python3 sh/api-diff/floors.test.py"
+
 [tests.tooling-reexports]
 tier = "pr"
 tags = ["tooling"]
 paths = ["sh/api-diff/reexports.test.py", "sh/api-diff/reexports.py"]
 run = "python3 sh/api-diff/reexports.test.py"
+
+[tests.tooling-api-diff-run]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/", "sh/jq.sh", "sh/rs/lock-seeds.py"]
+run = "python3 sh/api-diff/run.test.py"
 
 [tests.tooling-rustdoc-additions]
 tier = "pr"
@@ -564,6 +646,12 @@ tags = ["tooling"]
 paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
 run = "bun test ./sh/gh/publish.test.ts"
 
+[tests.tooling-notices]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/notices.test.py", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE", "Cargo.toml", "Cargo.lock"]
+run = "python3 sh/notices.test.py"
+
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
@@ -582,6 +670,12 @@ tags = ["tooling"]
 paths = ["infra/maven/upload.test.py", "infra/maven/upload.py"]
 run = "python3 infra/maven/upload.test.py"
 
+[tests.tooling-go-upload]
+tier = "pr"
+tags = ["tooling"]
+paths = ["infra/go/upload.test.sh", "infra/go/upload.sh", "infra/go/r2.sh"]
+run = "infra/go/upload.test.sh"
+
 [tests.tooling-select]
 tier = "pr"
 tags = ["tooling"]
@@ -590,6 +684,7 @@ paths = [
     "sh/rs/select.sh",
     "sh/rs/",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "sh/parallel_tests.py",
     "sh/changed.sh",
     "rs/",
@@ -600,6 +695,24 @@ paths = [
     "rust-toolchain.toml",
 ]
 run = "python3 sh/rs/select.test.py"
+
+[tests.tooling-tsan]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/tsan.test.sh", "sh/rs/tsan.sh", "sh/rs/nightly.sh", "sh/rs/nextest.sh", "sh/local.sh", "flake.nix"]
+run = "sh/rs/tsan.test.sh"
+
+[tests.tooling-standalone-locks]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/standalone-locks.test.py", "sh/xtask", "rs/xtask/", "Cargo.toml", "Cargo.lock", "rs/**/Cargo.toml", ".cargo/"]
+run = "python3 sh/rs/standalone-locks.test.py"
+
+[tests.tooling-rs-audit]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/audit.test.py", "sh/rs/audit.sh"]
+run = "python3 sh/rs/audit.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"
@@ -669,6 +782,7 @@ paths = [
     "sh/js/workspace.py",
     "sh/test_env.py",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "js/",
     "test/",
     "doc/",
@@ -701,7 +815,9 @@ paths = [
     "sh/checks.sh",
     "bench/lock.sh",
     "bench/legacy_fuzz.py",
+    "bench/swole_base.py",
     ".github/workflows/nightly.yml",
+    ".github/workflows/suite-kani.yml",
     "flake.lock",
     "Cargo.lock",
     "fuzz/",
@@ -713,14 +829,7 @@ run = "python3 sh/gh/nightly.test.py"
 [tests.tooling-bench-report]
 tier = "pr"
 tags = ["tooling"]
-paths = [
-    "sh/gh/bench-report.test.py",
-    "sh/gh/bench-report.py",
-    "sh/gh/bench-publish.sh",
-    "sh/gh/pages-publish.sh",
-    "sh/gh/pages-migrate.sh",
-    "sh/gh/pages-bucket.sh",
-]
+paths = ["sh/gh/bench-report.test.py", "sh/gh/bench-report.py", "sh/gh/bench-publish.sh", "sh/gh/pages-publish.sh", "sh/gh/pages-bucket.sh"]
 run = "python3 sh/gh/bench-report.test.py"
 
 [tests.tooling-publish-wrapper]

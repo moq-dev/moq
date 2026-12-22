@@ -29,7 +29,7 @@ pub(crate) enum Wait {
 	/// The deadline already passed: run another turn instead of parking.
 	#[cfg_attr(
 		not(feature = "_manual"),
-		allow(dead_code, reason = "only the `_manual` feature uses it")
+		expect(dead_code, reason = "only the `_manual` feature uses it")
 	)]
 	Elapsed,
 	/// Park until a completion or a wake, with no timeout.

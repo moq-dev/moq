@@ -595,7 +595,7 @@ for (const checkout of request.steps.filter((step: { uses?: string }) => step.us
 }
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "post", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
@@ -614,7 +614,14 @@ assert.equal(weekly.jobs.tests.with.weekly, true);
 const suites = await workflow("suite-tests");
 const recipes = (job: string) =>
 	suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
-const slow = ["rs miri", "rs miri-seeds", "test drill-sensitivity", "test route-bench", "test steady"];
+const slow = [
+	"rs miri",
+	"rs miri-seeds",
+	"test drill-sensitivity",
+	"test route-bench",
+	"test steady",
+	"test steady --semantic",
+];
 assert.deepEqual(recipes("weekly").sort(), slow);
 assert.ok(recipes("tests").includes("rs uring"));
 assert.ok(slow.every((recipe) => !recipes("tests").includes(recipe)));

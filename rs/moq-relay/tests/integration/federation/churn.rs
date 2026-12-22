@@ -26,7 +26,7 @@ use moq_net::origin;
 use moq_relay::cluster;
 use moq_relay::sim::Net;
 
-use super::{Publisher, client, lan, publish, relay, subscriptions, uplink, viewer};
+use super::{Publisher, client, lan, publish, relay, relay_with_dial, subscriptions, uplink, viewer};
 use crate::memory;
 
 /// The large end of the broadcasts axis.
@@ -116,8 +116,10 @@ fn routes(origin: &origin::Producer) -> usize {
 struct Work {
 	/// Sessions it connected.
 	sessions: u64,
-	/// Broadcasts announced to it and by it.
-	announces: u64,
+	/// Announcements received from peers.
+	received: u64,
+	/// Announcements sent to peers and viewers.
+	sent: u64,
 	/// Subscriptions it served.
 	subscribed: u64,
 	/// Control messages it sent and received.
@@ -129,9 +131,11 @@ impl Work {
 		let snapshot = cluster.stats.snapshot();
 		let mut work = Self::default();
 		for (_, role, traffic) in snapshot.traffic() {
-			work.announces += traffic.announces_started;
 			if role == moq_net::stats::Role::Publisher {
+				work.sent += traffic.announces_started;
 				work.subscribed += traffic.subscriptions_started;
+			} else {
+				work.received += traffic.announces_started;
 			}
 		}
 		for (_, presence) in snapshot.sessions() {
@@ -147,7 +151,8 @@ impl Work {
 	fn since(self, before: Self) -> Self {
 		Self {
 			sessions: self.sessions - before.sessions,
-			announces: self.announces - before.announces,
+			received: self.received - before.received,
+			sent: self.sent - before.sent,
 			subscribed: self.subscribed - before.subscribed,
 			control: self.control - before.control,
 		}
@@ -290,7 +295,12 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 	let net = Net::new();
 	let core = relay(&net, "core", vec![]).await;
 	let edge = relay(&net, "edge", vec![lan(&net, "core")]).await;
-	let local = relay(&net, "local", vec![uplink(&net, "core")]).await;
+	// A short-lived session carries backoff into the next cut. The default cap
+	// exceeds WINDOW, so give the simulated uplink at most one outage's worth
+	// of backoff, leaving the rest of WINDOW for every reader to make progress.
+	let mut dial = moq_tokio::connect::Config::default();
+	dial.backoff.max = Some(OUTAGE.into());
+	let local = relay_with_dial(&net, "local", vec![uplink(&net, "core")], dial).await;
 	let _publishers: Vec<Publisher> = (0..broadcasts)
 		.map(|index| publish(&local.origin, &format!("tenant-a/b{index}")))
 		.collect();
@@ -302,12 +312,8 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 	}
 	settle(&viewers, &shape).await;
 
-	// The mesh at rest. Every relay shows every broadcast. The edge holds a session per
-	// viewer and its dial to the core, and serves each viewer; the core holds the edge's
-	// and the uplink's sessions and serves the edge once; the local relay holds its uplink
-	// and serves the core once. A relay's stats track only broadcasts that carried
-	// traffic or an announce: the local relay's claims cross on the route stream, so it
-	// holds no announce, while the core and the edge each hold one per broadcast.
+	// Each broadcast crosses local -> core -> edge, counted at both ends of each hop.
+	// The edge also announces the one broadcast each viewer reads on its own session.
 	let mesh = [
 		(
 			"edge",
@@ -315,7 +321,7 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			Held {
 				broadcasts,
 				routes: broadcasts,
-				announced: broadcasts as u64,
+				announced: broadcasts as u64 + readers as u64,
 				sessions: readers as u64 + 1,
 				subscriptions: readers as u64,
 			},
@@ -326,7 +332,7 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			Held {
 				broadcasts,
 				routes: broadcasts,
-				announced: broadcasts as u64,
+				announced: 2 * broadcasts as u64,
 				sessions: 2,
 				subscriptions: 1,
 			},
@@ -335,9 +341,9 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			"local",
 			&local,
 			Held {
-				broadcasts: 1,
+				broadcasts,
 				routes: broadcasts,
-				announced: 0,
+				announced: broadcasts as u64,
 				sessions: 1,
 				subscriptions: 1,
 			},
@@ -414,8 +420,8 @@ async fn bounded<const BROADCASTS: usize, const READERS: usize>() {
 		for (relay, work) in [("core", cycle.core), ("local", cycle.local)] {
 			assert!(work.subscribed <= 1, "{name}: a reconnect asked {relay} per viewer");
 			assert_eq!(
-				(work.sessions, work.announces),
-				(0, 0),
+				(work.sessions, work.received, work.sent),
+				(0, 0, 0),
 				"{name}: a viewer's reconnect reached {relay}'s sessions or broadcasts"
 			);
 		}
@@ -427,12 +433,12 @@ async fn bounded<const BROADCASTS: usize, const READERS: usize>() {
 		assert!(cycle.resubscribed <= readers, "{name}: a viewer subscribed again twice");
 		assert_eq!(cycle.core.sessions, 1, "{name}: the uplink's sessions at the core");
 		assert_eq!(
-			cycle.core.announces, broadcasts,
+			cycle.core.received, broadcasts,
 			"{name}: broadcasts arriving at the core"
 		);
 		assert!(cycle.core.subscribed <= 1, "{name}: the edge asked the core per viewer");
 		assert!(
-			cycle.edge.announces <= broadcasts,
+			cycle.edge.received <= broadcasts,
 			"{name}: a broadcast arrived at the edge twice"
 		);
 		assert_eq!(cycle.edge.sessions, 0, "{name}: the edge redialed");
@@ -466,4 +472,10 @@ fn churn_many_readers() {
 #[test]
 fn churn_many_broadcasts_and_readers() {
 	memory::run(bounded::<BROADCASTS, READERS>);
+}
+
+/// With default backoff this seed spends the second viewer window waiting for a redial.
+#[test]
+fn readers_resume_after_extended_backoff() {
+	memory::run_seeded(2044378211076093401, bounded::<1, READERS>);
 }

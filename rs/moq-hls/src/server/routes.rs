@@ -34,6 +34,50 @@ const MINTED: &str = "publisher identity is minted, not named";
 /// A media playlist with nothing to list yet.
 const NOT_PLAYABLE: &str = "rendition not playable";
 
+fn child_query(query: Option<&str>) -> Option<String> {
+	let query = query?;
+	let kept: Vec<_> = query
+		.split('&')
+		.filter(|field| {
+			let name = field.split_once('=').map_or(*field, |(name, _)| name);
+			!matches!(name, "_HLS_msn" | "_HLS_part" | "_HLS_skip")
+		})
+		.collect();
+	(!kept.is_empty()).then(|| kept.join("&"))
+}
+
+fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+	query?.split('&').find_map(|field| {
+		let (name, value) = field.split_once('=').unwrap_or((field, ""));
+		(name == key).then_some(value)
+	})
+}
+
+/// A blocking reload holds a rendition from the first lookup through the response.
+fn delivery(query: Option<&str>) -> Result<Option<(u64, Option<usize>)>, Response> {
+	let invalid = || refused(StatusCode::BAD_REQUEST, "invalid blocking reload directives");
+	let number = |name| {
+		query_value(query, name)
+			.map(|value| {
+				if !value.bytes().all(|b| b.is_ascii_digit()) {
+					return Err(invalid());
+				}
+				value.parse::<u64>().map_err(|_| invalid())
+			})
+			.transpose()
+	};
+	let msn = number("_HLS_msn")?;
+	let part = number("_HLS_part")?
+		.map(usize::try_from)
+		.transpose()
+		.map_err(|_| invalid())?;
+	match (msn, part) {
+		(None, None) => Ok(None),
+		(None, Some(_)) => Err(invalid()),
+		(Some(msn), part) => Ok(Some((msn, part))),
+	}
+}
+
 /// What [`Server::respond`] needs to know about a request besides its [`Route`].
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
@@ -138,7 +182,8 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
-	let (video, audio, sources) = broadcaster.variants(query);
+	let child = child_query(query);
+	let (video, audio, sources) = broadcaster.variants(child.as_deref());
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
@@ -165,7 +210,8 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	// A player keeps the adaptation sets of the first manifest it loads, so wait for one video
 	// init rather than every init: a stuck rendition never holds a sibling that can play.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.video_init()).await;
-	match broadcaster.manifest_with_sources(query) {
+	let child = child_query(query);
+	match broadcaster.manifest_with_sources(child.as_deref()) {
 		Ok(Some(manifest)) => mpd(manifest),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
 		Err(err) => server_error(err),
@@ -174,31 +220,102 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 
 async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let (mut visit, mut rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	visit.answer(media_of(&rendition, query).await)
-}
-
-async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
-	let demand = rendition.demand();
-	if rendition.is_lazy() {
-		// Unbounded on purpose: this request's demand is what starts an on-demand encode, whose
-		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
-		// the rendition is missing while it is still starting. The wait ends with the client's
-		// connection, which drops the demand with it.
-		let response = match rendition.playlist_with_sources(query).await {
-			Ok(Some(playlist)) => m3u8(playlist),
+	let directives = if rendition.ended() {
+		None
+	} else {
+		match delivery(query) {
+			Ok(target) => target,
+			Err(response) => return response,
+		}
+	};
+	let blocking = directives.is_some();
+	let child = child_query(query);
+	let query = child.as_deref();
+	let timeout_duration = Duration::from_secs(rendition.target_duration().saturating_mul(3));
+	let lazy = rendition.is_lazy();
+	let mut demand = rendition.request(true);
+	let serve = async {
+		loop {
+			let reload = directives.map(|(msn, part)| (msn, part, rendition.resets()));
+			let reloaded = if !blocking && !lazy {
+				kio::clock::timeout(READY_TIMEOUT, rendition.reload(reload))
+					.await
+					.is_ok()
+			} else {
+				rendition.reload(reload).await
+			};
+			if !reloaded && blocking {
+				return refused(StatusCode::BAD_REQUEST, "blocking reload too far ahead");
+			}
+			if !reloaded {
+				break;
+			}
+			if !rendition.ended() {
+				break;
+			}
+			let Ok((replacement_visit, replacement)) = rendition_for(server, at).await else {
+				break;
+			};
+			if Arc::ptr_eq(&replacement, &rendition) {
+				break;
+			}
+			drop(demand);
+			visit = replacement_visit;
+			rendition = replacement;
+			demand = rendition.request(true);
+		}
+		let siblings = visit.broadcaster.playlists(query, at.route.include.is_some());
+		let hold_back = siblings
+			.iter()
+			.filter_map(|(r, _)| r.known_playlist_target())
+			.chain(rendition.known_playlist_target())
+			.max();
+		let loaded = if !blocking && !lazy {
+			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, hold_back)).await {
+				Ok(result) => result,
+				Err(_) => rendition.render_playlist(query, hold_back),
+			}
+		} else {
+			rendition.load_playlist(query, hold_back).await
+		};
+		let response = match loaded {
+			Ok(Some((mut body, mut sources))) => {
+				if !body.ends_with("#EXT-X-ENDLIST\n") {
+					for (sibling, uri) in siblings {
+						if Arc::ptr_eq(&sibling, &rendition) {
+							continue;
+						}
+						let Some((msn, part)) = sibling.last_part() else {
+							continue;
+						};
+						sibling.add_sources(&mut sources);
+						use std::fmt::Write;
+						let _ = writeln!(
+							body,
+							"#EXT-X-RENDITION-REPORT:URI=\"{uri}\",LAST-MSN={msn},LAST-PART={part}"
+						);
+					}
+				}
+				m3u8((body, sources))
+			}
+			Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 			Err(err) => server_error(err),
 		};
-		return demanded(response, demand);
-	}
-	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(query)).await {
-		Ok(Ok(Some(playlist))) => m3u8(playlist),
-		Ok(Ok(None)) | Err(_) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
-		Ok(Err(err)) => server_error(err),
+		visit.answer(demanded(response, demand))
+	};
+	// A lazy encode may take longer than catalog discovery. Blocking reloads have
+	// their own deadline of three target durations.
+	if blocking {
+		kio::clock::timeout(timeout_duration, serve)
+			.await
+			.unwrap_or_else(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "blocking reload timed out"))
+	} else {
+		serve.await
 	}
 }
 
@@ -209,11 +326,10 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(
-		rendition.init_with_sources(hash).await,
-		server,
-		"init segment not available",
-	);
+	let response = match rendition.init_with_sources(hash).await {
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		result => media_result(result, server, "init segment not available"),
+	};
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -268,7 +384,10 @@ enum Served {
 
 /// The whole segment `id` names: its bytes once listed, else streamed part by part while open.
 async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
 	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
 		return Err(missing());
 	};
@@ -302,7 +421,10 @@ async fn ranged(
 	id: &segments::Id,
 	range: super::Range,
 ) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
 	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
 		return Err(missing());
 	};
@@ -640,9 +762,20 @@ fn server_error(err: crate::Error) -> Response {
 #[cfg(test)]
 mod tests {
 	mod cold_master;
+	mod continuity;
 	mod parts;
 
 	use super::*;
+
+	#[test]
+	fn ll_query_directives_stay_on_the_playlist_request() {
+		assert_eq!(
+			child_query(Some("jwt=abc&_HLS_msn=12&_HLS_part=3&x=1&_HLS_skip=YES")),
+			Some("jwt=abc&x=1".to_string())
+		);
+		assert_eq!(child_query(Some("_HLS_msn=12")), None);
+		assert_eq!(query_value(Some("jwt=abc&_HLS_msn=12"), "_HLS_msn"), Some("12"));
+	}
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no publisher max
 	/// age, so the segments a playlist lists stay fetchable once superseded.
@@ -775,6 +908,24 @@ mod tests {
 
 		write_three_gops(&mut media);
 		wait_listed(&app, "/live/master.m3u8", "video/video0/media.m3u8").await;
+	}
+
+	/// A plain live playlist never falls back to a classic render when its only segment is still
+	/// open. The bounded wait answers not playable instead of publishing a segment without parts.
+	#[tokio::test(start_paused = true)]
+	async fn a_stalled_plain_playlist_does_not_fall_back_to_classic() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
+		media.write(vp8_frame(0, true)).unwrap();
+
+		let app = Server::new(origin.consume(), Default::default()).router();
+		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
+		let request = tokio::spawn(async move { oneshot(app, &playlist).await });
+		kio::clock::sleep(READY_TIMEOUT.saturating_mul(2)).await;
+		let response = request.await.unwrap();
+		assert_eq!(response.status(), StatusCode::NOT_FOUND);
 	}
 
 	/// A player keeps the adaptation sets of the first manifest it loads, so a fresh edge's first
@@ -1263,7 +1414,7 @@ mod tests {
 		let server = Server::new(restricted, Default::default());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		broadcaster.ready().await;
-		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().tag().to_string();
+		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().resolved_tag();
 		let allowed_uri = &format!("/room/live/@{AT}/video/video0/seg/{}.0.m4s", tag("video0"));
 		let denied_uri = &format!("/room/live/@{AT}/video/video1/seg/{}.0.m4s", tag("video1"));
 		let app = server.router();
@@ -1297,7 +1448,7 @@ mod tests {
 		assert!(!master.contains("video/video1/"));
 		let first = |rendition: &Rendition| segments::Id {
 			generation: rendition.generation().map(|generation| generation.to_string()),
-			tag: rendition.tag().into(),
+			tag: rendition.resolved_tag().to_string(),
 			at: segments::At::Sequence(0),
 		};
 		let rendition = broadcaster.rendition(Kind::Video, "video1").unwrap();

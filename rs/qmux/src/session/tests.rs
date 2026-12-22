@@ -511,7 +511,7 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 	}
 }
 
-/// A running session widens its windows, and refuses a rate cap it could never pace, while an
+/// A running session widens its windows, and refuses a rate cap in kuic limits, while an
 /// explicit "no cap" is fine.
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {

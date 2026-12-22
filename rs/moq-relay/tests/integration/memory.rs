@@ -116,7 +116,9 @@ pub fn cluster() -> cluster::Cluster {
 /// Build a cluster and drive it on a simulator task, as [`crate::spawn_cluster`]
 /// does on Tokio. A failed driver panics the run.
 #[cfg(feature = "test-support")]
-pub fn spawn_cluster(options: cluster::Options) -> cluster::Cluster {
+pub fn spawn_cluster(mut options: cluster::Options) -> cluster::Cluster {
+	// Unbounded unless the test brings a cache, so evictions never depend on host memory.
+	options.cache.get_or_insert_with(moq_relay::cache::Cache::unbounded);
 	let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 	drop(kio::clock::sim::spawn(async move {
 		if let Err(err) = driver.run().await {
@@ -184,6 +186,17 @@ pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
 		.spawn(move || kio::clock::sim::run(test()))
+		.expect("spawn test thread")
+		.join()
+		.expect("test thread panicked");
+}
+
+/// Run `test` on a fixed simulator seed for a reproducible regression.
+#[cfg(feature = "test-support")]
+pub fn run_seeded<F: std::future::Future<Output = ()> + 'static>(seed: u64, test: fn() -> F) {
+	std::thread::Builder::new()
+		.stack_size(32 * 1024 * 1024)
+		.spawn(move || kio::clock::sim::run_seeded(seed, test()))
 		.expect("spawn test thread")
 		.join()
 		.expect("test thread panicked");

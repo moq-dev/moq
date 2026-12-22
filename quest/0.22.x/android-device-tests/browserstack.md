@@ -25,10 +25,6 @@ Public API: none. Wire: none.
   - Proceed with named missing OEM/SoC models (Recommended) - activate BrowserStack App Automate, store `BROWSERSTACK_USERNAME` and `BROWSERSTACK_ACCESS_KEY` in `bws` and the `main`-only GitHub Environment, and list the target models in the Plan
   - Drop this quest - Firebase Test Lab's physical matrix already covers the target SoC vendors and OEMs
 
-## Required
-
-- [Android instrumentation test harness](/quest/0.22.x/android-device-tests/instrumentation-harness.md) - builds the app and `androidTest` APKs that BrowserStack executes
-
 ## Related
 
 - [Firebase Test Lab nightly runs](/quest/0.22.x/android-device-tests/firebase-test-lab.md) - primary cloud farm whose live catalog establishes which OEM/SoC gaps BrowserStack fills and shares the nightly APK artifact

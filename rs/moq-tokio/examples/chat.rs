@@ -40,14 +40,15 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 
 // Produce a broadcast and publish it to the origin.
 async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
-	// Create a route on the origin, which announces a new broadcast. A broadcast is a
+	// Create a route on the origin, which owns a new broadcast. A broadcast is a
 	// collection of tracks, but in this example we'll only create one.
 	// NOTE: The path is empty because we're using the URL to scope the broadcast.
 	// If you put "alice" here, it would be published as "anon/chat-example/alice".
+	// It starts hidden, so no viewer finds the broadcast before its track exists.
 	// Dropping the route withdraws the broadcast, so keep it for as long as it should be live.
 	let route = origin
-		.route("", moq_net::origin::RouteOptions::default())
-		.context("failed to announce broadcast")?;
+		.route("", moq_net::origin::RouteOptions::hidden())
+		.context("failed to create the route")?;
 
 	// Create a track that we'll insert into the broadcast.
 	// A track is a series of groups representing a live stream.
@@ -58,6 +59,9 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 		.broadcast()
 		.create_track("chat", info)
 		.context("the track already exists")?;
+
+	// The track exists, so let viewers find the broadcast.
+	route.announce().context("failed to announce broadcast")?;
 
 	// Create a group, which starts at its first frame's timestamp.
 	// Each group is independent and the newest group(s) will be prioritized.
@@ -78,10 +82,13 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
 	tracing::info!("wrote foobarbaz");
 
-	// Sleep before exiting and closing the broadcast.
+	// No more messages: finish the track so readers see its end rather than an abort.
+	let _finished = track.finish()?;
+
+	// Keep serving the finished track for late readers.
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
-	// End the broadcast. Dropping the route withdraws it; closing ends it for good.
+	// Take the broadcast offline. Dropping the route withdraws it too.
 	route.broadcast().close();
 
 	Ok(())

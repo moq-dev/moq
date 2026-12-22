@@ -955,8 +955,8 @@ func TestFetchGroupAndServeDynamicMiss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if priority, err := fill.Priority(); err != nil || fill.Start() != (moq.Position{Group: 7, Frame: 0}) || fill.End() != 8 || priority != 11 {
-		t.Fatalf("unexpected fill: start=%+v end=%d priority=%d err=%v", fill.Start(), fill.End(), priority, err)
+	if priority, err := fill.Priority(); err != nil || fill.Start() != (moq.Position{Group: 7, Frame: 0}) || fill.Floor() != 7 || fill.End() != 8 || priority != 11 {
+		t.Fatalf("unexpected fill: start=%+v floor=%d end=%d priority=%d err=%v", fill.Start(), fill.Floor(), fill.End(), priority, err)
 	}
 	if wanted := fill.Wanted(); wanted == nil || *wanted != 7 {
 		t.Fatalf("unexpected fill: wanted=%v", wanted)

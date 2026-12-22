@@ -9,7 +9,7 @@
 //! [`open`] picks the best backend for a [`Codec`] and [`Config`], trying
 //! hardware candidates (platform-gated: VideoToolbox on macOS and iOS, Media Foundation
 //! / DXVA on Windows, MediaCodec on Android, NVDEC, VAAPI, then V4L2 on Linux) before
-//! the software decoders this build enables (OpenH264 for H.264, libvpx for VP8
+//! the software decoders this build enables (OpenH264 then kodecs-h264 for H.264, libvpx for VP8
 //! and VP9), exactly like the encode side. Only backends that support the
 //! requested codec are considered: there is no software H.265 or AV1 decoder, so
 //! those tracks have no fallback below the hardware path. VP8 / VP9 backends
@@ -28,6 +28,7 @@ use super::decoder::{Backend as Choice, Config};
 use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -38,7 +39,6 @@ pub(crate) mod probe;
 mod vpx;
 
 #[cfg(any(apple, test))]
-#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
 mod reorder;
 
 #[cfg(apple)]
@@ -50,14 +50,10 @@ mod mediafoundation;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod mediacodec;
 
-#[cfg(any(
-	all(target_os = "android", feature = "mediacodec"),
-	all(target_os = "linux", any(feature = "nvidia", feature = "v4l2", feature = "vaapi")),
-))]
 mod submitted;
 
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
-mod nvdec;
+pub(crate) mod nvdec;
 
 // Crate-visible so `decode::Consumer`'s end-of-track test can name the one
 // backend that holds pictures back; nothing outside the tests reaches for it.
@@ -107,10 +103,6 @@ pub(crate) struct Stream {
 	/// Field coding declared by the catalog.
 	pub interlaced: bool,
 	/// The H.264 `profile_idc` the codec string declares.
-	#[cfg_attr(
-		not(all(target_os = "linux", feature = "vaapi")),
-		allow(dead_code, reason = "only VA-API asks its driver by profile")
-	)]
 	pub h264_profile: Option<u8>,
 	/// The catalog's coded size, when the description's SPS pins it. It may be
 	/// the cropped picture size, so the macroblock-aligned size a decoder
@@ -118,20 +110,20 @@ pub(crate) struct Stream {
 	/// ceiling the picture resizes below in band, so it says nothing a device
 	/// could refuse.
 	#[cfg_attr(
-		not(all(target_os = "linux", feature = "nvidia")),
-		allow(dead_code, reason = "only NVDEC checks a size before the first keyframe")
+		not(any(test, all(target_os = "linux", feature = "nvidia"))),
+		expect(dead_code, reason = "only NVDEC checks a size before the first keyframe")
 	)]
 	pub size: Option<Size>,
 	/// Annex-B parameter sets from the description, for a track that carries
 	/// them out of band.
 	#[cfg_attr(
-		not(apple),
-		allow(dead_code, reason = "only VideoToolbox builds its session from them")
+		not(any(apple, test)),
+		expect(dead_code, reason = "only VideoToolbox builds its session from them")
 	)]
 	pub parameter_sets: Option<Bytes>,
 	/// The catalog's `reorder`: the most pictures the publisher declares any
 	/// picture follows in decode order and precedes in presentation order.
-	#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+	#[cfg_attr(not(apple), expect(dead_code, reason = "only VideoToolbox reorders its output"))]
 	pub reorder: Option<u8>,
 }
 
@@ -209,7 +201,6 @@ pub(crate) trait Backend {
 
 	/// Flush and collect the tail.
 	#[cfg(test)]
-	#[allow(dead_code, reason = "only the platform backends' tests use it")]
 	fn flush_all(&mut self) -> Result<Vec<Frame>, Error> {
 		self.flush()?;
 		self.receive_all()
@@ -241,6 +232,7 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 	"vpx",
 ];
 
@@ -322,6 +314,13 @@ const SOFTWARE: &[Candidate] = &[
 		supports: |c| matches!(c, Codec::H264),
 		configured: |stream| openh264::Openh264::configuration(stream).is_ok(),
 		open: openh264::Openh264::open,
+		drives: Drives::Own,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		supports: |c| matches!(c, Codec::H264),
+		configured: |stream| kodecs_h264::KodecsH264::configuration(stream).is_ok(),
+		open: kodecs_h264::KodecsH264::open,
 		drives: Drives::Own,
 	},
 	#[cfg(feature = "vpx")]
@@ -806,13 +805,10 @@ mod tests {
 
 	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = Config::new();
 		config.backend = Choice::Software;
-		assert!(matches!(
-			open(&Codec::H264.into(), &config),
-			Err(Error::UnsupportedCodec(_))
-		));
+		assert_eq!(open(&Codec::H264.into(), &config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(

@@ -23,9 +23,11 @@ export type Role = z.infer<typeof RoleSchema>;
 // Shared track fields. This is the version-agnostic shape callers see: init data
 // is exposed inline via `initData`, regardless of how it was carried on the wire.
 const trackShape = {
+	/** The track name, unique and case-sensitive. */
 	name: z.string(),
 	/** The track's absolute namespace; absent inherits the catalog's namespace. */
 	namespace: z.optional(z.string()),
+	/** How the track's objects are packaged on the wire. */
 	packaging: PackagingSchema,
 	/** MPEG-2 TS carriage mode. */
 	mpeg2tsMode: z.optional(z.string()),
@@ -39,37 +41,58 @@ const trackShape = {
 	mpeg2tsRandomAccess: z.optional(z.boolean()),
 	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
 	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
-	// draft-00 marks isLive required but omits it on mediatimeline/eventtimeline
-	// tracks, so accept its absence rather than reject the whole catalog.
+	/**
+	 * Whether the track is live. draft-00 marks it required but omits it on mediatimeline and
+	 * eventtimeline tracks, so its absence is accepted rather than refusing the whole catalog.
+	 */
 	isLive: z.optional(z.boolean()),
+	/** The content role the track plays. */
 	role: z.optional(RoleSchema),
 	/** A human-readable label for the track. */
 	label: z.optional(z.string()),
 	/** The BCP-47 language tag of the track. */
 	lang: z.optional(z.string()),
+	/** The WebCodecs codec string. */
 	codec: z.optional(z.string()),
+	/** The video frame width in pixels. */
 	width: z.optional(z.number()),
+	/** The video frame height in pixels. */
 	height: z.optional(z.number()),
+	/** The video frame rate, in frames per second. */
 	framerate: z.optional(z.number()),
+	/** The audio sample rate in Hz. */
 	samplerate: z.optional(z.number()),
+	/** The audio channel configuration. */
 	channelConfig: z.optional(z.string()),
+	/** The bitrate in bits per second. */
 	bitrate: z.optional(z.number()),
 	/** Resolved base64 initialization data (draft-01's initRef indirection is resolved away). */
 	initData: z.optional(z.string()),
+	/** Tracks sharing a render group play together, synchronized. */
 	renderGroup: z.optional(z.number()),
+	/** Tracks sharing an alternate group are alternatives to switch between, such as qualities. */
 	altGroup: z.optional(z.number()),
+	/** The highest SAP type any group starts with (CMSF 3.5.2); 1 means every group starts with a closed-GOP IDR. */
 	maxGrpSapStartingType: z.optional(z.number()),
+	/** The highest SAP type any object starts with (CMSF 3.5.2); 1 means every object starts with a closed-GOP IDR. */
 	maxObjSapStartingType: z.optional(z.number()),
 
-	// Non-standard: maximum delay (ms) between consecutive frames on this track.
-	// The player's buffer must be at least this large to avoid underruns.
-	// Mirrors the `jitter` field in the hang catalog.
+	/**
+	 * Non-standard: maximum delay (ms) between consecutive frames on this track.
+	 * The player's buffer must be at least this large to avoid underruns.
+	 * Mirrors the `jitter` field in the hang catalog.
+	 */
 	jitter: z.optional(z.number().check(z.nonnegative())),
 
-	// Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
-	// Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
-	// A rendition cannot trail the earliest by a negative amount, so that is malformed.
+	/**
+	 * Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
+	 * Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
+	 * A rendition cannot trail the earliest by a negative amount, so that is malformed.
+	 */
 	delay: z.optional(z.number().check(z.nonnegative())),
+
+	/** The longest any group of this track lasts, in milliseconds (draft-ietf-moq-msf-02 §5.2.26). */
+	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 };
 
 /** Zod schema describing a single track entry in an MSF catalog. */
@@ -82,19 +105,24 @@ export type Track = z.infer<typeof TrackSchema>;
 export const DEFAULT_NAME = "catalog";
 
 const metadata = {
+	/** When the catalog was generated, in Unix epoch milliseconds. */
 	generatedAt: z.optional(z.int().check(z.nonnegative())),
+	/** Whether the broadcast has finished and no more tracks will appear. */
 	isComplete: z.optional(z.boolean()),
 };
 
 /** Zod schema for the top-level MSF catalog: a version-agnostic snapshot of tracks. */
 export const CatalogSchema = z.object({
 	...metadata,
+	/** The broadcast's tracks. */
 	tracks: z.array(TrackSchema),
-	// The application extension: root members beyond the ones MSF defines, kept
-	// verbatim. An extension adds a section here, e.g. the `mpegts` section of
-	// draft-lcurley-moq-mpegts. Mirrors `Catalog::ext` in `moq-msf`, which is typed;
-	// here it stays an untyped map, so members this build has never seen survive a
-	// decode/encode round trip unchanged.
+	/**
+	 * The application extension: root members beyond the ones MSF defines, kept
+	 * verbatim. An extension adds a section here, e.g. the `mpegts` section of
+	 * draft-lcurley-moq-mpegts. Mirrors `Catalog::ext` in `moq-msf`, which is typed;
+	 * here it stays an untyped map, so members this build has never seen survive a
+	 * decode/encode round trip unchanged.
+	 */
 	ext: z.optional(
 		z.pipe(
 			// A record parser drops `__proto__`; every own extension member is application data.

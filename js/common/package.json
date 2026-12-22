@@ -7,15 +7,16 @@
 		"test": "bun test --only-failures"
 	},
 	"exports": {
+		"./test": "./globals.test-util.ts",
 		"./vite-plugin-worklet": "./vite-plugin-worklet.ts",
 		"./vite-plugin-libav": "./vite-plugin-libav.ts"
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:^",
-		"@babel/parser": "^8.1.5",
+		"@babel/parser": "^8.1.9",
 		"publint": "^0.3.25",
-		"rolldown": "^1.4.0",
+		"rolldown": "^1.5.1",
 		"typedoc": "^0.28.20",
-		"vite": "^8.4.1"
+		"vite": "^8.4.5"
 	}
 }

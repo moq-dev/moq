@@ -12,11 +12,11 @@ player, which helps separate delivery from media playback.
 | Symptom or question | Look here |
 | --- | --- |
 | The local demo does not start | [Quick start](/setup/), [development tools and Windows setup](/setup/dev) |
-| A client cannot connect, or uses WebSocket | [Transport](/concept/transport), [browser support](/lib/js/#browser-support), [production TLS](/setup/prod) |
-| Authentication fails or a path is inaccessible | [Authentication](/bin/relay/auth): URL scope, tokens, and permissions; [relay configuration](/bin/relay/config) |
+| A client cannot connect, or uses WebSocket | [Hosting & proxies](/setup/hosting), [Transport](/concept/transport), [browser support](/lib/js/#browser-support), [production TLS](/setup/prod) |
+| Authentication fails or a path is inaccessible | [Authentication guide](/guide/auth), [Relay auth reference](/bin/relay/auth), [relay configuration](/bin/relay/config) |
 | Connected, but a broadcast is missing | [Inspect a relay](/bin/inspect#what-is-live), then [discovery and subscriptions](/concept/moq-lite) |
-| A broadcast exists, but there is no playable media | [Fetch its catalog](/bin/inspect#what-is-in-a-group), [hang media model](/concept/hang), [player](/lib/js/watch) and [publisher](/lib/js/publish) guides |
-| Audio gaps, stalls, or growing latency | [Audio jitter](/concept/audio-jitter), [subscription behavior](/concept/moq-lite), [stats](/concept/stats) |
+| A broadcast exists, but there is no playable media | [Fetch its catalog](/bin/inspect#what-is-in-a-group), [Media & latency](/guide/media), [player](/lib/js/watch) and [publisher](/lib/js/publish) guides |
+| Audio gaps, stalls, or growing latency | [Media & latency](/guide/media), [Audio jitter](/concept/audio-jitter), [stats](/concept/stats) |
 | An existing RTMP, SRT, WebRTC, or HLS tool cannot exchange media | The corresponding [gateway guide](/bin/#gateways) and its CLI `--help` |
 | Traffic takes the wrong relay route, or failover behaves unexpectedly | [Clustering](/bin/relay/cluster), [redundant ingest](/setup/redundancy) |
 | An example uses an API missing from the installed package | [Upgrade](/setup/upgrade), [source and package versions](/setup/repository#read-the-right-version) |

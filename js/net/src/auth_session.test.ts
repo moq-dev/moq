@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { type Getter, Signal } from "@moq/signals";
 import { type Grant, Handle } from "./auth.ts";
@@ -6,6 +6,7 @@ import { AuthSession, enforceGrant, renewCarried } from "./auth_session.ts";
 import { GrantView, Tally } from "./auth_tally.ts";
 import { Held } from "./connection/tokens.ts";
 import * as Path from "./path.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 
 /** How many reactions `run` attached to each promise, by `then` on it. */
 async function reactions(run: () => Promise<void>): Promise<number[]> {
@@ -28,8 +29,8 @@ async function reactions(run: () => Promise<void>): Promise<number[]> {
 test.each([2, 64])("churn over %i live broadcasts leaves no reaction behind per change", async (live) => {
 	const everything = new Path.Prefixes([Path.Prefix.parse("")]);
 	const counts = await reactions(async () => {
-		const { promise: closed, resolve: close } = Promise.withResolvers<void>();
-		const quic = { closed, close: () => {} } as unknown as WebTransport;
+		const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
+		const quic = fakeTransport({ closed, close: () => {} });
 		const advertised = new Signal<ReadonlyMap<Path.Valid, unknown> | undefined>(new Map());
 		const grant = new Signal<Grant | undefined>({ publish: everything, subscribe: everything });
 		const enforcing = enforceGrant({ quic, advertised, grant, setupAnswered: Promise.resolve() });
@@ -38,16 +39,16 @@ test.each([2, 64])("churn over %i live broadcasts leaves no reaction behind per 
 			advertised.set(new Map(Array.from({ length: live }, (_, j) => [Path.from(`live/${i + j}`), i])));
 			await yieldNow();
 		}
-		close();
+		close({});
 		await enforcing;
 	});
 	expect(Math.max(...counts)).toBeLessThan(10);
 });
 
 test("a session that closes during an authorization wait ends enforcement without closing it again", async () => {
-	const { promise: closed, resolve: close } = Promise.withResolvers<void>();
-	let closes = 0;
-	const quic = { closed, close: () => closes++ } as unknown as WebTransport;
+	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	// Nothing granted yet, and an authorization that is never answered.
 	const grant = new Signal<Grant | undefined>({ publish: new Path.Prefixes(), subscribe: new Path.Prefixes() });
 	const table = new Signal<ReadonlyMap<Path.Valid, unknown> | undefined>(new Map([[Path.from("live"), 0]]));
@@ -80,18 +81,18 @@ test("a session that closes during an authorization wait ends enforcement withou
 	for (let i = 0; i < 10 && waiting === 0; i++) await yieldNow();
 	expect(waiting).toBe(1);
 
-	close();
+	close({});
 	for (let i = 0; i < 10 && !done; i++) await yieldNow();
 	expect(done).toBe(true);
-	expect(closes).toBe(0);
+	expect(reported).not.toHaveBeenCalled();
 	await enforcing;
 	expect(registered).toBe(0);
 });
 
 test("a session close that releases an authorization wait judges nothing", async () => {
-	const { promise: closed, resolve: close } = Promise.withResolvers<void>();
-	let closes = 0;
-	const quic = { closed, close: () => closes++ } as unknown as WebTransport;
+	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	const grant = new Signal<Grant | undefined>({
 		publish: new Path.Prefixes([Path.Prefix.parse("baz")]),
 		subscribe: new Path.Prefixes(),
@@ -119,8 +120,8 @@ test("a session close that releases an authorization wait judges nothing", async
 	isClosed = true;
 	release(true);
 	await enforcing;
-	expect(closes).toBe(0);
-	close();
+	expect(reported).not.toHaveBeenCalled();
+	close({});
 });
 
 /** A token change renews what a moq-transport session's requests carry, unless its URL pinned its own. */
@@ -181,9 +182,9 @@ test("an unanswered session leaves an absent handle grant quiet", async () => {
 });
 
 test("a grant shrinking during authorization does not invalidate a sibling admitted in the same table", async () => {
-	const { promise: closed, resolve: close } = Promise.withResolvers<void>();
-	let closes = 0;
-	const quic = { closed, close: () => closes++ } as unknown as WebTransport;
+	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	const advertised = new Signal(
 		new Map([
 			[Path.from("pending"), 0],
@@ -205,7 +206,7 @@ test("a grant shrinking during authorization does not invalidate a sibling admit
 	} as unknown as AuthSession;
 	const enforcing = enforceGrant({ quic, advertised, grant: view, setupAnswered: Promise.resolve(), auth });
 	await yieldNow();
-	close();
+	close({});
 	await enforcing;
-	expect(closes).toBe(0);
+	expect(reported).not.toHaveBeenCalled();
 });

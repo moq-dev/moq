@@ -3,8 +3,9 @@
  * Rust `meta` module.
  *
  * A metadata subscription is a subscription of its own beside any payload subscription to the
- * same track, with its mode fixed for its life. Lite-08 carries timestamps alone.
- * Lite-07 also carries exact plain lengths. Where the upstream cannot supply the
+ * same track, with its mode fixed for its life. `Broadcast.Consumer.meta` reads each frame's
+ * timestamp and exact plain length, and `Broadcast.Consumer.timestamps` its timestamp alone.
+ * Lite-07 carries both and lite-08 only timestamps. Where the upstream cannot supply the
  * requested metadata, the reader shares the payload copy and drops its bytes.
  *
  * A reader that wants the payload after all opens a payload subscription from the group it reached
@@ -22,19 +23,20 @@ import { hooks } from "./internal.ts";
 import { readSize } from "./payload.ts";
 import type * as track from "./track.ts";
 
-let makeConsumer: (track: track.Consumer) => Consumer;
-let makeSubscriber: (inner: track.Subscriber) => Subscriber;
-let makeOrdered: (inner: track.Ordered) => Ordered;
-let makeGroup: (inner: GroupConsumer) => Group;
+let makeConsumer: (track: track.Consumer, sized: boolean) => Consumer;
+let makeSubscriber: (inner: track.Subscriber, sized: boolean) => Subscriber;
+let makeOrdered: (inner: track.Ordered, sized: boolean) => Ordered;
+let makeGroup: (inner: GroupConsumer, sized: boolean) => Group;
 
-/** A metadata handle to `track`, which must resolve the copy a metadata reader takes. @internal */
-export function consumerOf(track: track.Consumer): Consumer {
-	return makeConsumer(track);
+/** A metadata handle to `track`, which must resolve the copy a reader of sizes (or not) takes. @internal */
+export function consumerOf(track: track.Consumer, sized: boolean): Consumer {
+	return makeConsumer(track, sized);
 }
 
 /**
- * A lazy handle to a track's metadata, from `Broadcast.Consumer.meta`. Like `Track.Consumer`,
- * holding it requests nothing: only a {@link subscribe} made from it is demand.
+ * A lazy handle to a track's metadata, from `Broadcast.Consumer.meta` or
+ * `Broadcast.Consumer.timestamps`. Like `Track.Consumer`, holding it requests nothing: only a
+ * {@link subscribe} made from it is demand.
  *
  * @public
  */
@@ -43,14 +45,16 @@ export class Consumer {
 	readonly name: string;
 
 	#track: track.Consumer;
+	#sized: boolean;
 
-	private constructor(track: track.Consumer) {
+	private constructor(track: track.Consumer, sized: boolean) {
 		this.name = track.name;
 		this.#track = track;
+		this.#sized = sized;
 	}
 
 	static {
-		makeConsumer = (track) => new Consumer(track);
+		makeConsumer = (track, sized) => new Consumer(track, sized);
 	}
 
 	/**
@@ -58,7 +62,7 @@ export class Consumer {
 	 * `Track.Consumer.subscribe` does, each frame as its header alone.
 	 */
 	subscribe(options?: track.Subscription): Subscriber {
-		return makeSubscriber(this.#track.subscribe(options));
+		return makeSubscriber(this.#track.subscribe(options), this.#sized);
 	}
 }
 
@@ -69,13 +73,15 @@ export class Consumer {
  */
 export class Subscriber {
 	#inner: track.Subscriber;
+	#sized: boolean;
 
-	private constructor(inner: track.Subscriber) {
+	private constructor(inner: track.Subscriber, sized: boolean) {
 		this.#inner = inner;
+		this.#sized = sized;
 	}
 
 	static {
-		makeSubscriber = (inner) => new Subscriber(inner);
+		makeSubscriber = (inner, sized) => new Subscriber(inner, sized);
 	}
 
 	/** The track's publisher properties, once the subscription is established. */
@@ -91,7 +97,7 @@ export class Subscriber {
 	/** Receive the next group, as `Track.Subscriber.recvGroup` does. */
 	async recvGroup(): Promise<Group | undefined> {
 		const group = await this.#inner.recvGroup();
-		return group ? makeGroup(group) : undefined;
+		return group ? makeGroup(group, this.#sized) : undefined;
 	}
 
 	/** Replace this subscription's options; see `Track.Subscriber.update`. */
@@ -104,7 +110,7 @@ export class Subscriber {
 	 * does, handing the subscription to the returned {@link Ordered}.
 	 */
 	ordered(): Ordered {
-		return makeOrdered(this.#inner.ordered());
+		return makeOrdered(this.#inner.ordered(), this.#sized);
 	}
 
 	/** Close the subscription (optionally with an error). Idempotent. */
@@ -116,9 +122,27 @@ export class Subscriber {
 /** What {@link Ordered.nextItem} returns next, as `Track.Item` does. Mirrors the Rust `meta::Item`. */
 export type Item =
 	/** A group, with a higher key than any group or gap returned before. */
-	| { kind: "group"; group: Group }
+	| {
+			/** A group to read. */
+			kind: "group";
+			/** The group, with a higher key than any group or gap returned before. */
+			group: Group;
+	  }
 	/** Groups `[start, end)` this reader gave up on; see `Track.Item`. */
-	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+	| {
+			/** Groups this reader gave up on. */
+			kind: "gap";
+			/** The first skipped group key. */
+			start: bigint;
+			/** The group key after the last skipped one. */
+			end: bigint;
+			/** What a read of the skipped groups would have ended with. */
+			error: Error;
+			/** When the latest skipped group landed here; undefined when none did or the cache evicted it. */
+			landed?: Instant;
+			/** Always absent, so `item?.group` reads a group or nothing. */
+			group?: never;
+	  };
 
 /**
  * A metadata subscription read in key order: a `Track.Ordered` whose groups hold headers alone.
@@ -127,19 +151,21 @@ export type Item =
  */
 export class Ordered {
 	#inner: track.Ordered;
+	#sized: boolean;
 
-	private constructor(inner: track.Ordered) {
+	private constructor(inner: track.Ordered, sized: boolean) {
 		this.#inner = inner;
+		this.#sized = sized;
 	}
 
 	static {
-		makeOrdered = (inner) => new Ordered(inner);
+		makeOrdered = (inner, sized) => new Ordered(inner, sized);
 	}
 
 	/** The next group in key order, passing over gaps as `Track.Ordered.nextGroup` does. */
 	async nextGroup(): Promise<Group | undefined> {
 		const group = await this.#inner.nextGroup();
-		return group && makeGroup(group);
+		return group && makeGroup(group, this.#sized);
 	}
 
 	/** Whether the publisher declared the entire range [start, end) skipped. */
@@ -156,7 +182,7 @@ export class Ordered {
 	async nextItem(): Promise<Item | undefined> {
 		const item = await this.#inner.nextItem();
 		if (item?.kind !== "group") return item;
-		return { kind: "group", group: makeGroup(item.group) };
+		return { kind: "group", group: makeGroup(item.group, this.#sized) };
 	}
 
 	/** Close the subscription (optionally with an error). Idempotent. */
@@ -183,17 +209,19 @@ export class Group {
 	readonly start: bigint;
 
 	#inner: GroupConsumer;
+	#sized: boolean;
 	// Starts at the copy's first frame, which a group joined mid-way places past 0.
 	#index: number;
 
-	private constructor(inner: GroupConsumer) {
+	private constructor(inner: GroupConsumer, sized: boolean) {
 		this.start = inner.start;
 		this.#inner = inner;
+		this.#sized = sized;
 		this.#index = hooks.groupIndex(inner);
 	}
 
 	static {
-		makeGroup = (inner) => new Group(inner);
+		makeGroup = (inner, sized) => new Group(inner, sized);
 	}
 
 	/** The index of the next frame this reader returns. */
@@ -214,9 +242,13 @@ export class Group {
 
 	/**
 	 * The next frame's header: its timestamp and declared plain size, without its payload, or
-	 * undefined once the group ends. A real empty frame reads as size 0. When a copy carries only timing, this rejects with NotSupported. Use {@link nextFrame} to read either kind.
+	 * undefined once the group ends. A real empty frame reads as size 0. A group from
+	 * `Broadcast.Consumer.timestamps` rejects with `NotSupported`, as its publisher may not know
+	 * sizes: read it with {@link nextFrame}.
 	 */
 	async nextHeader(): Promise<frame.Info | undefined> {
+		// Refused whatever this copy holds, so a reader never works on one peer's version alone.
+		if (!this.#sized) throw new StreamError(StreamCode.NotSupported);
 		const frame = await this.nextFrame();
 		if (!frame) return undefined;
 		if (frame.size === undefined) throw new StreamError(StreamCode.NotSupported);

@@ -206,6 +206,19 @@ impl Config {
 	}
 }
 
+impl Cache {
+	/// A pool with no byte budget, reclaiming groups only after the standard idle window,
+	/// for an embedder or test that bounds memory some other way
+	#[expect(deprecated, reason = "the deprecated field still has to be set")]
+	pub fn unbounded() -> Self {
+		Self {
+			pool: cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)),
+			duration: None,
+			governor: None,
+		}
+	}
+}
+
 /// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
 /// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
@@ -276,6 +289,13 @@ enum Pressure {
 impl Pressure {
 	/// Watch PSI triggers where the host offers them, or fall back to the interval.
 	fn arm() -> anyhow::Result<Self> {
+		// A simulator has no host memory-pressure timeline. Keeping the fallback on its
+		// clock also keeps every governor wake scheduler-local, so the cross-thread wake
+		// probe continues to cover the simulated relay rather than an OS poll thread.
+		#[cfg(any(test, feature = "test-support"))]
+		if kio::clock::sim::is_running() {
+			return Ok(Self::Interval);
+		}
 		#[cfg(target_os = "linux")]
 		if let Some(watch) =
 			psi::Watch::start().map_err(|err| anyhow::anyhow!("failed to watch memory pressure: {err}"))?
@@ -292,6 +312,10 @@ impl Pressure {
 			Self::Psi(watch) => {
 				let interval = !watch.covers_cgroup();
 				let fired = async {
+					#[expect(
+						clippy::panic,
+						reason = "losing the cgroup trigger requires a driver restart to re-arm it"
+					)]
 					if let Err(err) = watch.fired().await {
 						// A trigger is lost only with its cgroup, which cannot go while this
 						// process is in it; a process moved out watches the wrong cgroup anyway.

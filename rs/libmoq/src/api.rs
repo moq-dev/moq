@@ -193,8 +193,9 @@ pub struct moq_audio_init {
 /// Optional catalog fields for [moq_audio_init::hint].
 ///
 /// Zero the struct and set only the `has_*` flags you want. A supplied field is
-/// published as given and is never re-estimated. An absent one is measured from
-/// the frames, as without a hint. A flag set with a 0 value is an invalid config.
+/// published as given. An absent bitrate is left out of the catalog, and an
+/// absent join is measured from the frames. A flag set with a 0 value is an
+/// invalid config.
 ///
 /// New optional fields are appended so existing initializers keep their meaning.
 #[repr(C)]
@@ -287,8 +288,8 @@ pub struct moq_video_init {
 ///
 /// Zero the struct and set only the `has_*` flags you want. Hints fill gaps the
 /// bitstream leaves (especially bitrate); a value the stream detects later wins
-/// for dimensions. The MSF catalog declares a bitrate or frame rate only when
-/// it is hinted here.
+/// for dimensions. The catalog declares a bitrate only when it is hinted here,
+/// since nothing measures one.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_video_hint {
@@ -3931,8 +3932,9 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 /// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
 /// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
 /// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
-/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
-/// negative code if the handle is unknown.
+/// the track keeps nothing live: it goes on serving the groups below where the track ended until
+/// the broadcast closes, or that next track request renews it, either ending it with code 0.
+/// Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -3996,8 +3998,9 @@ pub unsafe extern "C" fn moq_publish_requests(
 ///
 /// Without a live handler a fetch that misses the cache fails as not found. While one is
 /// live, `on_group` is invoked with a positive group-request handle for each miss, then
-/// exactly once more with a terminal code: `0` (the track ended, or
-/// [moq_publish_requests_cancel] was called) or a negative error. After the terminal
+/// exactly once more with a terminal code: `0` (the broadcast closed, a reader still on the track
+/// renewed it, or [moq_publish_requests_cancel] was called) or a negative error. A track freed or
+/// finished meanwhile keeps the handler serving the groups below where it ended. After the terminal
 /// (`<= 0`) callback, `user_data` is never touched again. Cached groups never reach the
 /// handler. Answer each request with [moq_group_request_accept] or [moq_group_request_abort].
 /// A request whose group nobody reads any more is withdrawn: answering it then fails as not
@@ -4068,8 +4071,11 @@ pub unsafe extern "C" fn moq_publish_requests_create_group(
 /// that its track will never produce groups `start` up to the exclusive `end`, below the newest
 /// group or not.
 ///
-/// Readers waiting on them move past without ending. The skip is final: creating a group there
-/// with [moq_publish_requests_create_group] then fails, though a group already written stays.
+/// Readers waiting on them move past without ending. A fresh skip is protected through the
+/// publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both indexes
+/// forget it, an old group may be admitted again. Keep a sufficiently long history handler
+/// authoritative for retired read verdicts and preserve skipped keys across replay. A group already
+/// written stays.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -4462,7 +4468,10 @@ pub extern "C" fn moq_publish_group_abort(group: u32) -> i32 {
 }
 
 /// Give up a raw group for good: it will never be produced. Its readers end with a skip, and
-/// creating it again fails. Consumes the handle.
+/// creating it again fails while fresh Max Age and the bounded retired skip history retain the
+/// verdict. Once both indexes forget it, an old group may be admitted again. Keep a sufficiently
+/// long history handler authoritative for retired read verdicts and preserve skipped keys across
+/// replay. Consumes the handle.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

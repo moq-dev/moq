@@ -612,7 +612,7 @@ mod tests {
 	/// color math itself is covered by [`super::super::color`]'s tests, which
 	/// need no device and do run in CI.
 	async fn gpu() -> (wgpu::Device, wgpu::Queue) {
-		let instance = wgpu::Instance::default();
+		let instance = crate::render::tests::instance();
 		let adapter = instance
 			.request_adapter(&wgpu::RequestAdapterOptions::default())
 			.await
@@ -711,7 +711,7 @@ mod tests {
 	/// The sibling tests all run at 64x64, below the threshold where the guess
 	/// happens to agree.
 	#[tokio::test]
-	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
 	async fn the_declared_color_space_beats_the_size_guess() {
 		let (device, queue) = gpu().await;
 		let size = Size::new(1280, 720);
@@ -760,7 +760,7 @@ mod tests {
 	/// The universal path end to end: a CPU frame uploaded as three planes,
 	/// converted by the shader, read back.
 	#[tokio::test]
-	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
 	async fn cpu_frames_survive_the_round_trip() {
 		let (device, queue) = gpu().await;
 		let size = Size::new(64, 64);
@@ -795,7 +795,7 @@ mod tests {
 	/// The output follows `Config::size` rather than the frame's, so a caller
 	/// can render straight into a fixed target.
 	#[tokio::test]
-	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
 	async fn config_size_overrides_the_frame_size() {
 		let (device, queue) = gpu().await;
 		let config = Config {

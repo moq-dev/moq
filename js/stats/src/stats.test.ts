@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import { type Broadcast, Origin, Path, Time } from "@moq/net";
 import { defined } from "./defined.test-util.ts";
@@ -52,6 +53,7 @@ test("discovers each node under the prefix", async () => {
 });
 
 test("a bucket follows the listing to each new run", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
 	const bucket = new Consumer(broadcast.consume()).bucket("");
@@ -93,6 +95,7 @@ test("a bucket follows the listing to each new run", async () => {
 });
 
 test("totals, presence, and prefix tracks decode with defaults", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node")).broadcast;
 	const consumer = new Consumer(broadcast.consume());
@@ -110,6 +113,7 @@ test("totals, presence, and prefix tracks decode with defaults", async () => {
 });
 
 test("concurrent bucket reads each get a frame", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
 	const bucket = new Consumer(broadcast.consume()).bucket("");
@@ -137,9 +141,11 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 	expect(PresenceSchema.parse({ sessions_started: 4, sessions_ended: 2 })).toMatchObject({
 		sessions_started: 4,
 		sessions_ended: 2,
+		tracks_peak: 0,
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
+	expect(PresenceSchema.parse({ tracks_peak: 7 }).tracks_peak).toBe(7);
 	// A node that predates a reading leaves it absent, distinct from a measured zero.
 	expect(PresenceSchema.parse({}).subscribers).toBeUndefined();
 	expect(PresenceSchema.parse({ subscribers: 0 }).subscribers).toBe(0);
@@ -195,6 +201,7 @@ test("track and node names", () => {
 });
 
 test("a finished run yields its final frame before it ends", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
 	const bucket = new Consumer(broadcast.consume()).bucket("");
@@ -223,6 +230,7 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 });
 
 test("outcomes preserve distinct records across groups", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
 	expect(outcomesTrack("")).toBe("outcomes.json");
@@ -244,6 +252,7 @@ test("outcomes preserve distinct records across groups", async () => {
 });
 
 test("a slow bucket reader drains the active run before switching or reporting listing failure", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
 	const consumer = broadcast.consume();

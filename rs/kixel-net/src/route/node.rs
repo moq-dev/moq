@@ -137,7 +137,6 @@ pub struct Served {
 
 /// A change to what a session serves into the origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
@@ -168,7 +167,6 @@ pub enum Output {
 
 /// Why a session stops serving a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Gone {
 	/// Another session serves it now.
 	Moved,
@@ -191,7 +189,6 @@ pub trait Orphan: Send {
 
 /// Where a request a peer sent goes; see [`Node::poll_forward`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Via {
 	/// The origin serves it itself.
 	Here,
@@ -752,6 +749,21 @@ impl Stream {
 		result
 	}
 
+	/// Edit in place what the peer asks for, as the session reading for it does when what it
+	/// may be shown changes: nothing goes to the peer to ask for it, and what the old and new
+	/// prefixes both show stays told ([`relay::Router::reshape`]). The queue then holds an
+	/// `Edited` where it takes effect, behind everything queued before, what changed, and
+	/// `Synced` for each added prefix, ahead of anything a later edit queues. What it changes
+	/// reaches the other sessions at the next [`Self::flush`].
+	pub fn reshape(&self, edit: relay::Edit) -> Result<(), Error> {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		let result = state.router.reshape(self.key, edit);
+		state.note(Some(self.key));
+		result
+	}
+
 	/// Tell the other sessions what the messages taken in changed.
 	pub fn flush(&self) {
 		self.node.lock().flush(&self.node);
@@ -792,7 +804,7 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
-	/// The peer turned stale, or was heard again: while stale, what it gave ranks below
+	/// The peer turned stale, or live again: while stale, what it gave ranks below
 	/// everything else.
 	pub fn stale(&self, stale: bool) {
 		let mut state = self.node.lock();

@@ -75,7 +75,7 @@ test-changed list:
 coverage package="":
     python3 ../sh/js/coverage.py '{{ package }}'
 
-# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, initial-listing, watches, or timed-joins.
+# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, exact-claims, initial-listing, watches, or timed-joins.
 bench name:
     uv run --no-project python ../sh/js/install.py frozen
     bun net/bench/{{ name }}.ts
@@ -85,11 +85,6 @@ serve-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/serve-browser.ts
-
-# Sweep catalog estimate publishes and subscribe updates over tracks x viewers.
-catalog-bench:
-    uv run --no-project python ../sh/js/install.py frozen
-    bun publish/bench/catalog.ts
 
 # Sweep paced video frame distribution over decoders x readers.
 video-fanout-bench:

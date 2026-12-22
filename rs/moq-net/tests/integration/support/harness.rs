@@ -5,8 +5,6 @@
 //! over a [`super::mock::MockSession`] pair and spawns both protocol drivers, giving tests
 //! two live sessions ready for pub/sub without any real QUIC or network I/O.
 
-#![allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,7 +36,7 @@ pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) 
 /// woken polls keeps the probe out of the numbers while every timer or channel wake still counts.
 #[derive(Clone, Default)]
 pub struct DriverWork {
-	polls: Arc<AtomicUsize>,
+	polls: kio::Shared<usize>,
 	stats_reads: Arc<AtomicUsize>,
 	// Set by a wake and taken by the next task poll.
 	woken: Arc<AtomicBool>,
@@ -49,7 +47,21 @@ pub struct DriverWork {
 impl DriverWork {
 	/// Driver polls a wake caused.
 	pub fn polls(&self) -> usize {
-		self.polls.load(Ordering::Relaxed)
+		*self.polls.read()
+	}
+
+	/// Wait for a driver poll to make a condition true, without advancing simulated time.
+	pub async fn at_this_instant(&self, ready: impl Fn() -> bool) {
+		let at = now();
+		drop(
+			self.polls
+				.wait(|_| {
+					let done = ready();
+					assert_eq!(now(), at, "driver missed the deadline");
+					if done { Poll::Ready(()) } else { Poll::Pending }
+				})
+				.await,
+		);
 	}
 
 	/// Transport stats reads made inside those polls.
@@ -132,9 +144,9 @@ impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Controlled<D> {
 		else {
 			return self.driver.poll(now, waiter);
 		};
-		work.polls.fetch_add(1, Ordering::Relaxed);
 		let reads = transport.stats_reads();
 		let result = self.driver.poll(now, waiter);
+		*work.polls.lock() += 1;
 		work.stats_reads
 			.fetch_add(transport.stats_reads() - reads, Ordering::Relaxed);
 		result
@@ -178,6 +190,8 @@ pub struct MockConnectOptions {
 	pub stats: MockStats,
 	/// Whether both transports have a sender that probes up to a target.
 	pub probe: bool,
+	/// The context the client records under.
+	pub client_stats: moq_net::stats::Session,
 	/// The context the server records under.
 	pub server_stats: moq_net::stats::Session,
 	/// Count the server driver's woken work into this when supplied.
@@ -213,6 +227,7 @@ impl MockConnectOptions {
 			server_cost: None,
 			stats: MockStats::default(),
 			probe: false,
+			client_stats: Default::default(),
 			server_stats: Default::default(),
 			server_work: None,
 			client_discovers_all: true,
@@ -276,6 +291,7 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 	let transports = (client_transport.clone(), server_transport.clone());
 
 	let mut client = Client::new()
+		.with_stats(opts.client_stats)
 		.with_versions(opts.version.into())
 		.with_solicit(opts.client_extensions.solicit)
 		.with_ietf(opts.client_extensions.ietf);

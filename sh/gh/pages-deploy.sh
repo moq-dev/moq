@@ -9,6 +9,8 @@
 # returns the ID, so this deploys it directly and nothing waits on the listing.
 # Needs `pages: write` and `id-token: write`; writes page_url to GITHUB_OUTPUT.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 if [[ $# != 1 || ! "$1" =~ ^[0-9]+$ ]]; then
     echo 'usage: pages-deploy ARTIFACT_ID' >&2

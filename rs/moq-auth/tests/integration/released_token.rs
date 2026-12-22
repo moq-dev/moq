@@ -63,7 +63,7 @@ async fn grants_are_written_as_subtree_patterns() {
 	] {
 		assert_eq!(wire(&claims), expected, "{claims:?}");
 		let mut grant_json = expected;
-		grant_json.as_object_mut().unwrap().remove("root");
+		grant_json.as_object_mut().unwrap().retain(|k, _| k != "root");
 		assert_eq!(grant(&claims), grant_json, "{claims:?}");
 	}
 }

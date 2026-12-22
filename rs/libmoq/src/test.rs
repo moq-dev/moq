@@ -5539,27 +5539,46 @@ fn closing_a_broadcast_ends_its_fill_handlers() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A live fill handler keeps no track open: freeing the track unfinished ends it for its readers,
-/// and ends the handler with `0`.
+/// A fill handler live when its track is freed unfinished goes on serving the track's history, the
+/// groups below where it dropped, until its broadcast closes, which ends the handler with `0`.
 #[test]
-fn freeing_a_track_ends_its_fill_handler() {
+fn a_freed_track_s_fill_handler_serves_until_its_broadcast_closes() {
 	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"fill-handler-free");
 	let name = b"data";
-	let track =
-		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	// Kept past newer groups, so the history below the newest stays readable.
+	let info = moq_track_info {
+		max_age_unlimited: true,
+		..MICRO_TRACK
+	};
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) });
 	let demand_cb = ProtocolCallback::new();
 	let _watcher = id(unsafe { moq_publish_track_demand(track, Some(protocol_callback), demand_cb.ptr) });
 	assert_eq!(demand_cb.recv().0, moq_demand::MOQ_DEMAND_UNWANTED as i32);
 	let fill_cb = Callback::new();
-	let _requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	let requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	// Created through the handler, so the groups below it stay owed rather than skipped.
+	let live = b"live";
+	let group = id(unsafe { moq_publish_requests_create_group(requests, live.as_ptr(), live.len(), &micros(10)) });
+	assert_eq!(moq_publish_group_finish(group), 0);
 
 	assert_eq!(moq_publish_track_free(track), 0);
-	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its track");
+	let fetch = fetch_group(broadcast, "data", 5, 0);
+	let request = id(fill_cb.recv());
+	let group = id(moq_group_request_accept(request));
+	let payload = b"history";
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(5)) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(fetch.recv_timeout(TIMEOUT).unwrap().unwrap(), (0, payload.to_vec()));
+
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its broadcast");
 	let (code, protocol) = demand_cb.recv();
 	assert_eq!(code, 0, "the released track nobody wants ends cleanly");
 	assert!(protocol.is_none());
-	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
@@ -6370,13 +6389,14 @@ fn outstanding_group_request(path: &[u8]) -> Outstanding {
 	}
 }
 
-/// A handler that ends with its track withdraws a group request still unanswered, as it would
+/// A handler that ends with its broadcast withdraws a group request still unanswered, as it would
 /// once its reader left: nothing watches for that reader any more, and the request would hold its
-/// fill.
+/// fill. Freeing the track first ends neither: the handler goes on serving the track's history.
 #[test]
-fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
+fn a_handler_ended_by_its_broadcast_withdraws_its_unanswered_group_request() {
 	let outstanding = outstanding_group_request(b"track-dynamic-withdrawn");
 	assert_eq!(moq_publish_track_free(outstanding.track), 0);
+	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(outstanding.group_cb.recv_terminal(), 0);
 	let mut start = 0u64;
 	assert!(
@@ -6384,7 +6404,6 @@ fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
 		"withdrawn with its handler"
 	);
 	drop(outstanding.reader);
-	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(moq_origin_close(outstanding.origin), 0);
 }
 
@@ -7836,6 +7855,99 @@ fn video_raw_publish_consume() {
 	assert_eq!(catalog_cb.recv_catalog_terminal(), 0);
 	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_encode_video_finish(producer), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A simulcast rung written while nobody watches it stays in the catalog and publishes nothing;
+/// its first viewer starts at the first frame written after it joined.
+#[test]
+fn an_unwatched_video_rung_publishes_nothing() {
+	let (bandwidth, _estimate) = test_allocator();
+	let origin = id(moq_origin_create());
+	let path = b"video-rung-demand-test";
+	let broadcast = publish_broadcast(origin, path);
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: moq_video_frame_rate {
+			numerator: 30,
+			denominator: 1,
+		},
+	};
+	let encode = |name: &[u8], bitrate, lower| {
+		let output = moq_video_encoder_output {
+			codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+			bitrate,
+			join_us: 0,
+			backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
+			encoder: std::ptr::null(),
+			encoder_len: 0,
+		};
+		let options = moq_video_encode_options { bandwidth, lower };
+		id(unsafe { moq_encode_video(broadcast, name.as_ptr().cast(), name.len(), &input, &output, &options) })
+	};
+	let low = encode(b"low", 500_000, 0);
+	let high = encode(b"high", 1_000_000, low);
+	let rgba = gray_rgba(320, 240);
+	let write = |index: u64| {
+		let frame = moq_video_encoder_frame {
+			timestamp: micros(index * 33_333),
+			data: rgba.as_ptr(),
+			data_size: rgba.len(),
+		};
+		assert_eq!(unsafe { moq_encode_video_frame(high, &frame) }, 0);
+	};
+	for index in 0..5 {
+		write(index);
+	}
+
+	let consume = request_broadcast(origin, path);
+	let catalog_cb = Callback::new();
+	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
+	let catalog_id = id(catalog_cb.recv());
+	let decoder = moq_video_decoder_output {
+		delay: moq_delay {
+			max_us: 10_000_000,
+			..moq_delay::default()
+		},
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_I420 as u32,
+		..Default::default()
+	};
+	// Renditions are listed by name, so the first is "high".
+	let frame_cb = Callback::new();
+	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
+	wait_video_viewer(high);
+	for index in 5..25 {
+		write(index);
+	}
+
+	let first = id(frame_cb.recv());
+	assert_eq!(
+		video_frame(first).timestamp,
+		micros(5 * 33_333),
+		"an unwatched frame was published"
+	);
+	assert_eq!(moq_decode_video_read_free(first), 0);
+	assert_eq!(moq_decode_video_cancel(consumer), 0);
+	loop {
+		let code = frame_cb.recv();
+		if code <= 0 {
+			assert_eq!(code, 0);
+			break;
+		}
+		assert_eq!(moq_decode_video_read_free(id(code)), 0);
+	}
+
+	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
+	assert_eq!(moq_consume_catalog_cancel(catalog_task), 0);
+	assert_eq!(catalog_cb.recv_catalog_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_encode_video_finish(high), 0);
+	assert_eq!(moq_encode_video_finish(low), 0);
+	assert_eq!(moq_allocator_close(bandwidth), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
@@ -10570,8 +10682,8 @@ fn write_opus(media: u32, start_us: u64, count: u64, size: usize) {
 	}
 }
 
-/// A supplied audio bitrate is published as given and never estimated: writes that measure a
-/// different one leave the rendition unchanged, while an unhinted track still measures its own.
+/// A supplied audio bitrate is published as given and never estimated: writes at a different rate
+/// leave the rendition unchanged, and an unhinted track advertises none.
 #[test]
 fn audio_hint_is_authoritative() {
 	let origin = id(moq_origin_create());
@@ -10617,40 +10729,12 @@ fn audio_hint_is_authoritative() {
 	);
 	assert_eq!(
 		audio_rendition(broadcast, &before[0]).bitrate,
-		Some(400_000),
-		"an unhinted track still measures its bitrate"
+		None,
+		"writes never republish a measured bitrate"
 	);
 
 	assert_eq!(moq_publish_media_finish(hinted), 0);
 	assert_eq!(moq_publish_media_finish(free), 0);
-	assert_eq!(moq_publish_close(broadcast), 0);
-	assert_eq!(moq_origin_close(origin), 0);
-}
-
-/// A zeroed audio hint behaves as before: the bitrate is measured.
-#[test]
-fn zeroed_audio_hint_measures() {
-	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"audio-hint-zeroed");
-	let media = id(publish_audio(
-		broadcast,
-		moq_audio_format::MOQ_AUDIO_FORMAT_OPUS,
-		&opus_head(),
-		None,
-	));
-	let name = published_catalog(broadcast)
-		.audio
-		.renditions
-		.keys()
-		.next()
-		.unwrap()
-		.clone();
-	assert_eq!(audio_rendition(broadcast, &name).bitrate, None);
-
-	write_opus(media, 0, 75, 1000);
-	assert_eq!(audio_rendition(broadcast, &name).bitrate, Some(400_000));
-
-	assert_eq!(moq_publish_media_finish(media), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }

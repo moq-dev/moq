@@ -4,7 +4,7 @@
 
 Cut test CPU and lines in `moq-net` by deleting unit tests added during mutation testing or for individual bugs where existing model, property, fuzz, or kept unit checks already guard the same behavior. Keep coverage of distinct cases by consolidating duplicated version and scenario permutations into table-driven or property suites, and shrink redundant cases in the heavy integration sweeps. Keep a unit test when it is the only check for an observable behavior: a shared code path, or killing the same mutants, is not by itself evidence of overlap.
 
-Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `kla` proofs, fuzzers, or `resume_model.rs`.
+Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `klaw` proofs, fuzzers, or `resume_model.rs`.
 
 ## Plan
 
@@ -26,5 +26,7 @@ Apply it to what remains, largest first:
 Decided 2026-12-11 (maintainer, /quest-run): Give each seeded integration sweep (`route_audit::failures::failures_at_one_instant`, `route_failover::live_mesh_link_failure_keeps_presence_p*`, and `catalog_churn`) the `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` settings used by `mesh_withdraw::random_meshes_retract_once`. Lower the default case count on PRs and add the sweeps to `test/route-sweep.sh` so Nightly runs fresh seeds. Preserve any bug found by a seed as a named regression test using the minimized operations. Rejected ranking seeds by mutation because mutant kills miss ordering and interleaving bugs.
 
 Report before/after test compile time, test CPU, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires, using `cargo llvm-cov nextest` with the timed runs' features (`_fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too. A campaign over a 1,000-mutant module took about four hours on a shared 20-core host: run campaigns in parallel and resumably.
+
+Progress in this PR: converted the two genuinely seeded integration sweeps, `route_audit::failures::failures_at_one_instant` and `catalog_churn`, to `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES`, and added them to `test/route-sweep.sh` at 1/20 scale under the `sweep` profile. The route sweep keeps 500 cases for the existing fast mesh and anycast checks and runs the new full-session sweeps with 25 cases by default. `route_failover::live_mesh_link_failure_keeps_presence_p*` remains five fixed PR checks because it tests fixed publishers on the 34-relay production topology. The remaining module slices still require the mutation and coverage campaign described above.
 
 Public API: none. Wire: none.

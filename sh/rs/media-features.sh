@@ -56,6 +56,13 @@ for crate in openh264 openh264-sys2 wgpu cpal; do
 done
 run cargo nextest run --locked -p moq-video --no-default-features
 
+# The Vulkan Video shader compiler stays out of default builds.
+defaults=$(tree -p moq-video)
+forbid_crate "$defaults" naga "moq-video defaults"
+if [[ $(uname -s) == Linux ]]; then
+    run cargo nextest run --locked -p moq-video --no-default-features --features vulkan-video -E 'test(/::vulkan::codec::/)'
+fi
+
 if ((all)); then check -p moq-video --no-default-features --features openh264; fi
 software=$(tree -p moq-video --no-default-features --features openh264)
 require_crate "$software" openh264 "moq-video software-only"
@@ -107,6 +114,20 @@ transcode_native=$(tree -p moq-transcode --no-default-features --features nvidia
 require_crate "$transcode_native" kodecs-nvenc "moq-transcode native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
+done
+
+check -p moq-watch --no-default-features
+watch_minimal=$(tree -p moq-watch --no-default-features)
+for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
+    forbid_crate "$watch_minimal" "$crate" "moq-watch minimal"
+done
+
+# The player decodes on the host's hardware out of the box, and links no software
+# codec, renderer, or audio device unless asked.
+watch_defaults=$(tree -p moq-watch)
+require_crate "$watch_defaults" kodecs-nvenc "moq-watch defaults"
+for crate in openh264 openh264-sys2 wgpu cpal; do
+    forbid_crate "$watch_defaults" "$crate" "moq-watch defaults"
 done
 
 check -p moq-audio --no-default-features --features pipewire

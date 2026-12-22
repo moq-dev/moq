@@ -283,6 +283,10 @@ impl Fetcher {
 		// Same origin, so a file URL exactly when the entry is one.
 		let Some(client) = &self.client else {
 			let path = url.to_file_path().map_err(|_| Error::InvalidFileUrl)?;
+			#[cfg(any(test, feature = "_fuzz"))]
+			if !fuzz::readable(&path) {
+				return Err(Error::ResourceRefused);
+			}
 			let mut file = tokio::fs::File::open(&path).await?;
 			let source = match resource.range {
 				Some(range) => {
@@ -1029,13 +1033,15 @@ impl Import {
 	/// broadcast to a [`moq_mux::Linger`] to keep them up for late subscribers.
 	///
 	/// A rendition that fails to finish fails the whole import, dropping every track and the
-	/// catalog unfinished. Dropping the [`Import`] without finishing does the same. A track that
-	/// failed on its own is listed in [`Finished::failed`] instead.
+	/// catalog unfinished. Naturally ended renditions already ran strict `finish` during rendition
+	/// ingestion, while live renditions finish at their last complete media.
+	/// Dropping the [`Import`] without finishing does the same. A track that failed on its own is
+	/// listed in [`Finished::failed`] instead.
 	pub fn finish(mut self) -> Result<Finished> {
 		let mut failed = Vec::new();
 		for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
 			if let Some(generation) = track.generation.take() {
-				let finished = generation.importer.finish()?;
+				let finished = generation.importer.finish_partial()?;
 				track.failed.extend_from_slice(finished.failed());
 				track.finished = Some(finished);
 			}
@@ -1395,9 +1401,15 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 	})
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
 #[cfg(test)]
 mod tests {
+	mod bitrate;
 	mod languages;
+	mod segments;
+	use super::fuzz::fmp4_parts;
 	use super::*;
 	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
@@ -1427,33 +1439,6 @@ mod tests {
 		let cfg = Config::new(Url::from_file_path(&playlist_path).unwrap());
 		let import = Import::new(broadcast, catalog.clone(), cfg).unwrap();
 		(import, catalog)
-	}
-
-	/// The init segment plus `count` media fragments carved out of the fMP4 fixture.
-	fn fmp4_parts(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-		let data = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
-		let mut moofs = Vec::new();
-		let mut position = 0usize;
-		while position + 8 <= data.len() {
-			let size = u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize;
-			if size < 8 || position + size > data.len() {
-				break;
-			}
-			if &data[position + 4..position + 8] == b"moof" {
-				moofs.push(position);
-			}
-			position += size;
-		}
-		// `windows(2)` yields one fragment per adjacent moof pair.
-		assert!(moofs.len() > count, "fixture has too few fragments for {count}");
-
-		let init = data[..moofs[0]].to_vec();
-		let fragments = moofs
-			.windows(2)
-			.take(count)
-			.map(|window| data[window[0]..window[1]].to_vec())
-			.collect();
-		(init, fragments)
 	}
 
 	fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -2170,6 +2155,27 @@ mod tests {
 		assert_eq!(snapshot.video.renditions.len(), 1);
 		assert_eq!(snapshot.audio.renditions.len(), 1);
 		assert_eq!(import.video[0].next_sequence, Some(2));
+	}
+
+	/// A cooperative stop may land in the middle of the current fMP4 fragment. The complete
+	/// fragments before it still finish the tracks and catalog cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_after_an_incomplete_fragment() {
+		let (init, fragments) = fmp4_parts(2);
+		let partial = &fragments[1][..fragments[1].len() - 1];
+		let mut resource = init.clone();
+		resource.extend_from_slice(&fragments[0]);
+		resource.extend_from_slice(partial);
+		let first = init.len();
+		let second = first + fragments[0].len();
+		let playlist = format!(
+			"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"{first}@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:{}@{first}\nmedia.mp4\n#EXTINF:1,\n#EXT-X-BYTERANGE:{}@{second}\nmedia.mp4\n",
+			fragments[0].len(),
+			partial.len(),
+		);
+		let (mut import, _) = write_import(&temp_dir(), &resource, &playlist);
+		import.init().await.unwrap();
+		assert!(import.finish().is_ok());
 	}
 
 	/// One file holding the fixture's init and four complete fragments, and a playlist

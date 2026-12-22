@@ -84,6 +84,9 @@ in
 
   moq-bench = crates.build { root = "moq-bench"; };
 
+  # The impairment relay, for harnesses outside this repository (moq-dev/bench).
+  moq-shaper = crates.build { root = "moq-shaper"; };
+
   moq-boy = crates.build {
     root = "moq-boy";
     # moq-boy encodes 160x144, below every hardware encoder's minimum.
@@ -112,8 +115,7 @@ in
       # keeps build.rs's OUT_DIR, where it writes the header.
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
-      # libmoq links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
-      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/libmoq/LICENSE-OPUS
+      install -Dm644 ${libmoqCrate.notices} $out/share/doc/libmoq/THIRD-PARTY-NOTICES
 
       # Rendered here rather than by build.rs: the template's paths are relative
       # to the .pc, which only holds once libmoq.a sits beside pkgconfig/.
@@ -164,8 +166,7 @@ in
       mkdir -p $out/lib/gstreamer-1.0
       cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
-      # The plugin links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
-      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-gst/LICENSE-OPUS
+      install -Dm644 ${moqGstCrate.notices} $out/share/doc/moq-gst/THIRD-PARTY-NOTICES
       runHook postInstall
     '';
 

@@ -8,6 +8,7 @@ import { Connection } from "@moq/net";
 import { Delay } from "@moq/watch";
 import { Duration } from "@moq/clock";
 import { Effect } from "@moq/signals";
+import { Getter } from "@moq/signals";
 import { Mode } from "@moq/watch";
 import { Path } from "@moq/net";
 import { Root } from "@moq/hang/catalog";
@@ -33,7 +34,8 @@ export default class extends HTMLElement {
 	set catalogFormat(value: CatalogFormat | undefined);
 	close(): void;
 	connectedCallback(): void;
-	readonly connection: Connection;
+	get connection(): Connection;
+	set connection(value: Connection | undefined);
 	readonly controls: {
 		audio: {
 			muted: Signal<boolean>;
@@ -60,8 +62,6 @@ export default class extends HTMLElement {
 	};
 	get delay(): Delay;
 	set delay(value: Delay);
-	get direct(): boolean;
-	set direct(value: boolean);
 	disconnectedCallback(): void;
 	get echo(): string | undefined;
 	set echo(value: string | undefined);
@@ -77,10 +77,14 @@ export default class extends HTMLElement {
 	get name(): Path.Valid;
 	set name(value: Path.Valid | string);
 	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
+	readonly out: {
+		readonly connection: Getter<Connection>;
+	};
 	get paused(): boolean;
 	set paused(value: boolean);
 	readonly renderer: Video.Renderer;
 	reset(): void;
+	seek(timestamp: Duration): void;
 	readonly signals: Effect;
 	get stretch(): Duration;
 	set stretch(value: Duration);

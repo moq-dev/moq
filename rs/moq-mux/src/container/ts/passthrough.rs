@@ -403,6 +403,15 @@ impl<E: super::Catalog> Passthrough<E> {
 		Ok(Finished { passthrough: self })
 	}
 
+	/// Finish at the last complete 188-byte packet while cooperatively stopping an import.
+	///
+	/// Unlike [`finish`](Self::finish), this skips short-stream packet-size probing if the input
+	/// stopped before framing settled.
+	pub fn finish_partial(mut self) -> crate::Result<Finished<E>> {
+		self.end_partial()?;
+		Ok(Finished { passthrough: self })
+	}
+
 	/// Publish the rest of the input and finish the track, stopping at the first failure.
 	fn end(&mut self) -> crate::Result<()> {
 		if !self.sized {
@@ -411,6 +420,17 @@ impl<E: super::Catalog> Passthrough<E> {
 		}
 		self.close_object();
 		self.drain_queue()?;
+		self.reservation = None;
+		self.media.finish_in_place()?;
+		Ok(())
+	}
+
+	/// Finish the track with whole packets already framed, skipping EOF packet-size probing.
+	fn end_partial(&mut self) -> crate::Result<()> {
+		if self.sized {
+			self.close_object();
+			self.drain_queue()?;
+		}
 		self.reservation = None;
 		self.media.finish_in_place()?;
 		Ok(())
@@ -780,7 +800,8 @@ impl<E: super::Catalog> Passthrough<E> {
 
 	fn pat_packet(&mut self, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
 		// A section with a bad CRC is dropped: the passthrough reports no table health.
-		let Some(pat) = self.pat.push(pkt, &mut 0) else {
+		// The programs already follow a repeated table.
+		let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(pkt, &mut 0) else {
 			return Ok(());
 		};
 		let programs: Vec<_> = pat

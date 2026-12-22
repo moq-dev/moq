@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -6,6 +7,7 @@ import { Timescale, Timestamp } from "./time.ts";
 // An ordered metadata read returns groups in key order with headers alone, and a group a newer one
 // superseded before the read reached it as its gap. Mirrors the libmoq `meta_reads_dropped_groups_as_gaps`.
 test("an ordered metadata read returns gaps and header-only groups in key order", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const reader = broadcast.consume().meta("video").subscribe().ordered();
@@ -30,6 +32,7 @@ test("an ordered metadata read returns gaps and header-only groups in key order"
 });
 
 test("metadata completion leaves headers readable and skips separate from groups", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const requests = track.requests();

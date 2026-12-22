@@ -55,8 +55,8 @@ pub struct ExportArgs {
 	pub tls: Tls,
 
 	/// Minimum media listed in each rendition's playlist window, at most 256 segments.
-	/// Keep it within the media's max age and the relay's group-cache retention, since
-	/// segments are fetched from there on request.
+	/// Keep it within the publisher's `--max-age`, since a segment is fetched from the
+	/// publisher's cache when it is first requested.
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 
@@ -184,6 +184,11 @@ impl Tls {
 /// announced under `identity`. Once the playlist ends, serve the finished broadcast for the linger.
 pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::Identity) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
+	// A budget of its own, so this import's newest groups never crowd out another publisher's.
+	let origin = match ingest.live_edges {
+		Some(limit) => origin.with_live_edges(Some(limit)),
+		None => origin,
+	};
 	// Held through the linger, so the finished broadcast stays announced while it serves the tail.
 	let route = origin
 		.route(
@@ -204,26 +209,25 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 
 	tracing::info!(%name, "importing HLS");
 
-	let ran = match importer.init().await {
-		Ok(()) => {
-			notify_ready();
-			run_announced(&mut importer, &mut listed, &route).await
-		}
-		Err(err) => Err(err.into()),
-	};
-	// A failure returns, dropping the import's tracks unfinished.
-	ran?;
+	let ran = crate::moq::until_stopped(&ingest.stop, async {
+		importer.init().await?;
+		notify_ready();
+		run_announced(&mut importer, &mut listed, &route).await
+	})
+	.await;
+	// A failure returns, dropping the import's tracks unfinished. A stop ends the content where
+	// the import got to, finishing its tracks like the playlist's end.
+	ran.transpose()?;
 
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
-	// arrives after the end still gets the tail. An interrupt drops it at once.
+	// arrives after the end still gets the tail. A stop skips it.
 	let finished = importer.finish()?;
 	// The other tracks finished, so they still linger; the failed ones fail the import after.
 	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
-	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
-		.wait()
-		.await;
+	let tail = moq_mux::Linger::new([route.broadcast().clone()], finished, linger);
+	crate::moq::until_stopped(&ingest.stop, tail.wait()).await;
 	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
@@ -273,12 +277,14 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 
 /// Serve HLS and DASH over HTTP for the single broadcast `name` (reached at
 /// `/<name>/master.m3u8` and `/<name>/manifest.mpd`); other broadcasts in the
-/// Origin are not served. A recording waits for the broadcast to be served, unless `stop` is
+/// Origin are not served. Only one catalog is read: the format `catalog` names, else the one
+/// `name`'s suffix picks (Hang by default). A recording waits for the broadcast to be served, unless `stop` is
 /// cancelled first.
 pub async fn export(
 	origin: moq_net::origin::Consumer,
 	args: ExportArgs,
 	name: String,
+	catalog: Option<moq_mux::catalog::CatalogFormat>,
 	stop: CancellationToken,
 ) -> anyhow::Result<()> {
 	let scope = moq_net::Prefixes::from(
@@ -290,6 +296,7 @@ pub async fn export(
 
 	let mut config = moq_hls::export::Config::default();
 	config.window = args.window.into();
+	config.catalog_format = catalog;
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
@@ -324,7 +331,9 @@ pub async fn export(
 		// Wait for a covering route rather than asking on the spot: a recording started beside
 		// its publisher, or over a session that discovers only watched paths, sees no route yet.
 		let path = moq_net::Path::new(&name)?;
-		let format = moq_mux::catalog::CatalogFormat::Hang;
+		let format = catalog
+			.or_else(|| moq_mux::catalog::CatalogFormat::detect(&name))
+			.unwrap_or_default();
 		if crate::follow::serving(&scoped, path, format, stop.cancelled_owned())
 			.await?
 			.is_none()
@@ -352,25 +361,28 @@ fn serve(
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = server.router().layer(cors.layer([Method::GET])?);
-	let tls = if tls.cert.is_empty() && tls.generate.is_empty() {
+	let tls = if tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() {
 		None
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-		Some(tls.server_config(alpn)?)
+		Some(
+			tls.server_config(alpn)
+				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
+		)
 	};
-	let listener = moq_tokio::bind::tcp(listen)?;
+	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HLS listener at {listen}"))?;
 	tracing::info!(%listen, "serving HLS");
 	Ok(crate::web::serve(listener, app, tls))
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 	use super::*;
 
 	/// Write bbb's init and fragments to `media.mp4` in `dir`, and a `media.m3u8` listing the first
 	/// `segments` of them, ended with `EXT-X-ENDLIST` or not. The media file is the same whatever
 	/// `segments`, so rewriting the playlist models a live window that ends.
-	fn write_playlist(dir: &std::path::Path, segments: usize, end_list: bool) {
+	pub(crate) fn write_playlist(dir: &std::path::Path, segments: usize, end_list: bool) {
 		let data = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
 		let mut moofs = Vec::new();
 		let mut position = 0usize;
@@ -481,9 +493,160 @@ mod test {
 			cors: Default::default(),
 		};
 		let origin = moq_tokio::origin::spawn();
-		let exporting = export(origin.consume(), args, "live".to_string(), CancellationToken::new());
+		let exporting = export(
+			origin.consume(),
+			args,
+			"live".to_string(),
+			None,
+			CancellationToken::new(),
+		);
 		let result = kio::clock::timeout(std::time::Duration::from_secs(1), exporting).await;
 		assert!(result.is_err(), "the recording gave up: {result:?}");
+	}
+
+	/// `--catalog-format msf` records an un-suffixed broadcast that publishes only an MSF catalog,
+	/// segmented on its `maxGroupDuration`.
+	#[tokio::test(start_paused = true)]
+	async fn a_recording_reads_the_configured_catalog() {
+		let origin = moq_tokio::origin::spawn();
+		let route = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let broadcast = route.broadcast();
+		let mut track = moq_msf::Track::new("video0", moq_msf::Packaging::Legacy);
+		track.role = Some(moq_msf::Role::Video);
+		track.codec = Some("vp8".into());
+		track.width = Some(320);
+		track.height = Some(240);
+		track.max_group_duration = Some(std::time::Duration::from_secs(2));
+		let json = moq_msf::Catalog::new(vec![track]).to_json().unwrap();
+		let catalog = broadcast
+			.create_track(moq_msf::DEFAULT_NAME, hang::Catalog::default_track_info())
+			.unwrap();
+		catalog
+			.append_group(moq_net::frame::Frame::new(
+				moq_net::Timestamp::ZERO,
+				bytes::Bytes::from(json),
+			))
+			.unwrap()
+			.finish()
+			.unwrap();
+		let info = moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(hang::container::MAX_AGE);
+		let video = broadcast.create_track("video0", info).unwrap();
+		for n in 0..3 {
+			let timestamp = moq_net::Timestamp::from_secs(n * 2).unwrap();
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp,
+				payload: bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
+			}
+			.encode(&mut buf)
+			.unwrap();
+			video
+				.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+				.unwrap()
+				.finish()
+				.unwrap();
+		}
+		route.announce().unwrap();
+
+		let dir = tempfile::tempdir().unwrap();
+		let args = ExportArgs {
+			listen: None,
+			output: Some(dir.path().join("recording")),
+			legacy_listen: None,
+			tls: Tls::default(),
+			window: std::time::Duration::from_secs(16).into(),
+			cors: Default::default(),
+		};
+		let format = Some(moq_mux::catalog::CatalogFormat::Msf);
+		let exporting = tokio::spawn(export(
+			origin.consume(),
+			args,
+			"live".into(),
+			format,
+			CancellationToken::new(),
+		));
+		let playlist = dir.path().join("recording/video/video0/media.m3u8");
+		// The recording writes from blocking threads, which wake nothing here. Spinning keeps paused
+		// time from advancing, so an export that ends early fails here rather than hanging.
+		while !std::fs::read_to_string(&playlist).is_ok_and(|text| text.contains("\n0.m4s\n")) {
+			assert!(
+				!exporting.is_finished(),
+				"the export ended before recording the MSF rendition"
+			);
+			tokio::task::yield_now().await;
+		}
+		exporting.abort();
+	}
+
+	/// A stop mid-pull finishes the live import's tracks and catalog and returns without
+	/// waiting through the linger.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_a_live_import_without_lingering() {
+		let dir = tempfile::tempdir().unwrap();
+		write_playlist(dir.path(), 2, false);
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = std::time::Duration::MAX;
+		let stop = ingest.stop.clone();
+		let target = ImportTarget {
+			origin,
+			name: "hls".to_string(),
+			ingest,
+		};
+		let args = ImportArgs {
+			playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
+			cmaf: false,
+		};
+		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
+
+		announced.next().await.expect("announced");
+		let broadcast = consumer.request("hls", None).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+		let name = catalog.video.renditions.keys().next().expect("a video rendition");
+		let mut media = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast.track("catalog.json").unwrap().subscribe(None).await.unwrap();
+
+		stop.stop();
+		kio::clock::timeout(std::time::Duration::from_secs(60), importing)
+			.await
+			.expect("the stop waited through the linger")
+			.unwrap()
+			.unwrap();
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
+	/// An import publishes under the ingest's `live_edges` in place of the caller's budget, which
+	/// `None` keeps.
+	#[tokio::test(start_paused = true)]
+	async fn an_import_applies_its_live_edge_limit() {
+		for limit in [moq_mux::Ingest::default().live_edges, None] {
+			let dir = tempfile::tempdir().unwrap();
+			write_playlist(dir.path(), 2, false);
+			let origin = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let consumer = origin.consume();
+			let mut ingest = moq_mux::Ingest::default();
+			ingest.live_edges = limit;
+			let target = ImportTarget {
+				origin,
+				name: "hls".to_string(),
+				ingest,
+			};
+			let args = ImportArgs {
+				playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
+				cmaf: false,
+			};
+			let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
+			let kept = crate::moq::test::cached(&consumer, "hls", std::time::Duration::from_secs(10)).await;
+			assert_eq!(kept, limit.is_some());
+			importing.abort();
+		}
 	}
 
 	/// The next group a subscriber reads after the import stopped: the error it ended with.

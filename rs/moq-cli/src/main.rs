@@ -14,6 +14,7 @@ mod devices;
 mod fetch;
 mod follow;
 mod hls;
+mod inbound;
 #[cfg(test)]
 mod integration;
 mod moq;
@@ -29,8 +30,10 @@ mod srt;
 mod subscribe;
 #[cfg(feature = "transcode")]
 mod transcode;
+mod wav;
 mod web;
 mod webrtc;
+mod y4m;
 
 use args::{Command, Export, ExportSink, Import, ImportSource, Invocation, MoqSide, TsImport, TsProgram};
 use publish::Publish;
@@ -47,7 +50,6 @@ static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
 /// The device a render node flag (`--vaapi-device`) and a V4L2 node flag name.
 /// Each command declares the two in conflict, so at most one is set.
-#[cfg(any(feature = "capture", feature = "transcode", feature = "play"))]
 fn device(render: &Option<std::path::PathBuf>, video: &Option<std::path::PathBuf>) -> moq_video::Device {
 	match (render, video) {
 		(Some(node), _) => moq_video::Device::Render(node.clone()),
@@ -77,6 +79,13 @@ impl Net {
 	) -> anyhow::Result<moq_tokio::Server> {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen = config;
+		let listen = &mut server.listen;
+		if listen.serves_quic() || (listen.tcp.bind.is_some() && listen.tcp.tls == Some(true)) {
+			server.tls =
+				Some(std::mem::take(&mut listen.tls).load().context(
+					"check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root",
+				)?);
+		}
 		server.admission = admission;
 		server.quic = self.quic.clone();
 		Ok(server.init()?)
@@ -92,6 +101,7 @@ async fn spawn_server(
 	cluster: &moq_relay::cluster::Cluster,
 	net: &Net,
 	directions: Directions,
+	inbound: Option<inbound::Inbound>,
 ) -> anyhow::Result<(moq_relay::cluster::Started, Option<Shutdown>)> {
 	if !moq.serves() {
 		let started = boxed(|| cluster.clone().start())
@@ -140,6 +150,7 @@ async fn spawn_server(
 			shutdown: shutdown.clone(),
 			lan: moq.lan(),
 			public_quic: moq.server.bind.is_some(),
+			inbound,
 		},
 	);
 
@@ -189,6 +200,8 @@ struct Serving {
 	shutdown: moq_relay::shutdown::Observer,
 	lan: bool,
 	public_quic: bool,
+	/// The estimate the local publishers follow, from the sessions they publish to.
+	inbound: Option<inbound::Inbound>,
 }
 
 /// Admit one ordinary client through its lease and serve it until it closes.
@@ -199,7 +212,7 @@ struct Serving {
 impl Serving {
 	async fn serve_client(&self, mut request: moq_tokio::server::Request) -> anyhow::Result<()> {
 		let origin = &self.cluster.origin;
-		let directions = self.directions;
+		let directions = &self.directions;
 		let auth_request = moq_relay::auth::request_for(&self.auth, &request);
 		// The listener's handshake deadline covers admission; `expired` closes a session
 		// it gives up on with the timeout code.
@@ -222,20 +235,27 @@ impl Serving {
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
-		let subscribe = directions
-			.consume
-			.then(|| origin.scope(&token.root, &token.publish.path).ok())
-			.flatten();
+		// Restrict the local origin before re-rooting it at the peer's grant.
+		let subscribe = origin
+			.scope("", &directions.consume)
+			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
+			.ok();
 		if publish.is_none() && subscribe.is_none() {
 			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
+		// Only a session this endpoint publishes to carries the encoders' media, so only its
+		// estimate bounds them and only it probes for their reservations.
+		let inbound = self.inbound.as_ref().filter(|_| publish.is_some());
 		if let Some(publish) = publish {
 			request = request.with_publisher(publish.consume());
 		}
 		if let Some(subscribe) = subscribe {
 			request = request.with_subscriber(subscribe);
+		}
+		if let Some(inbound) = inbound {
+			request = request.with_allocator(inbound.allocator());
 		}
 		let serving = self.shutdown.serve();
 		let session = self
@@ -244,7 +264,14 @@ impl Serving {
 			.await
 			.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??;
 
-		moq_relay::supervise(session, lease, serving, None).await
+		let supervised = moq_relay::supervise(session.clone(), lease, serving, None);
+		match inbound {
+			Some(inbound) => tokio::select! {
+				result = supervised => result,
+				() = inbound.follow(session) => unreachable!("follows until dropped"),
+			},
+			None => supervised.await,
+		}
 	}
 }
 
@@ -301,32 +328,35 @@ struct Shutdown {
 	observer: moq_relay::shutdown::Observer,
 }
 
-/// The recordings, which finish their files on shutdown instead of being dropped with the
-/// other stages.
+/// Stages that must finish their tracks or files before the connection detaches: imports and
+/// recordings.
 #[derive(Default)]
-struct Recordings {
+struct Finishing {
 	/// Cancelled to tell every recording to finish its file.
 	finish: CancellationToken,
+	/// Fired to tell every import to finish its tracks, skipping the linger.
+	stop: moq_mux::Stop,
 	/// Cancelled before the MoQ side detaches, after any drain, telling every follower to stop
 	/// waiting for its broadcast: the origin closing next fails each wait at once.
 	detach: CancellationToken,
 	tasks: JoinSet<anyhow::Result<()>>,
 }
 
-impl Recordings {
-	/// Finish every recording and wait for them, or `None` when a signal cuts that short and
-	/// leaves the unfinished files fragmented.
+impl Finishing {
+	/// Finish every import and recording and wait for them, or `None` when a signal cuts that
+	/// short and leaves the unfinished tracks and files as they are.
 	async fn finish(&mut self, signals: &mut Signals) -> Option<anyhow::Result<()>> {
 		self.finish.cancel();
+		self.stop.stop();
 		if !self.tasks.is_empty() {
-			tracing::info!("finishing recordings (signal again to exit immediately)");
+			tracing::info!("finishing imports and recordings (signal again to exit immediately)");
 		}
 		let mut result = Ok(());
 		loop {
 			tokio::select! {
 				biased;
 				() = signals.recv() => {
-					tracing::warn!("second shutdown signal; leaving recordings unfinished");
+					tracing::warn!("second shutdown signal; leaving imports and recordings unfinished");
 					self.tasks.abort_all();
 					return None;
 				}
@@ -346,7 +376,10 @@ async fn drain(shutdown: Shutdown, signals: &mut Signals) {
 	tracing::info!(window = ?shutdown.observer.drain_timeout, "shutdown requested; draining sessions (signal again to exit immediately)");
 	tokio::select! {
 		() = signals.recv() => tracing::warn!("second shutdown signal; exiting immediately"),
-		_ = shutdown.observer.drained() => {},
+		drained = shutdown.observer.drained() => match drained.forced {
+			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
+			forced => tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting"),
+		},
 	}
 }
 
@@ -357,6 +390,90 @@ fn main() -> anyhow::Result<()> {
 	// runtime teardown must not wait for a pipe its producer still holds open.
 	runtime.shutdown_background();
 	result
+}
+
+#[cfg(test)]
+mod grant_tests {
+	use super::{ExplicitPublish, check_publish_grant, explicit_publish};
+	use crate::args::Invocation;
+
+	fn grant(paths: &[&str]) -> moq_net::auth::Grant {
+		let mut grant = moq_net::auth::Grant::default();
+		grant.publish = paths
+			.iter()
+			.map(|path| moq_net::Prefix::try_from(*path).unwrap())
+			.collect();
+		grant
+	}
+
+	#[test]
+	fn explicit_publish_is_an_error() {
+		let path = moq_net::Path::try_from("camera").unwrap();
+		assert!(check_publish_grant(&grant(&["room"]), &[ExplicitPublish::Broadcast(path)]).is_err());
+	}
+
+	#[test]
+	fn covered_publish_is_allowed() {
+		let path = moq_net::Path::try_from("room/viewer.echo").unwrap();
+		assert!(check_publish_grant(&grant(&["room"]), &[ExplicitPublish::Broadcast(path)]).is_ok());
+	}
+
+	#[test]
+	fn a_refused_root_broadcast_is_named() {
+		let root = moq_net::Path::try_from("").unwrap();
+		let error = check_publish_grant(&grant(&["room"]), &[ExplicitPublish::Broadcast(root)]).unwrap_err();
+		assert_eq!(error.to_string(), "publishing outside our grant: broadcast=<root>");
+	}
+
+	#[test]
+	fn program_all_checks_the_published_subtree() {
+		let cases: &[(&[&str], &[&str])] = &[
+			(
+				&["moq", "--broadcast", "event.hang", "import", "ts", "--program", "all"][..],
+				&["event.hang", "event", "event/1.hang", "other"][..],
+			),
+			(
+				&[
+					"moq",
+					"--broadcast",
+					"event.hang",
+					"import",
+					"srt",
+					"--listen",
+					"[::]:9000",
+					"--program",
+					"all",
+				][..],
+				&["event.hang", "event", "event/1.hang", "other"][..],
+			),
+			(
+				&["moq", "--broadcast", "event.hang", "import", "ts"][..],
+				&["event.hang", "event", "event/1.hang"][..],
+			),
+		];
+
+		for &(argv, grants) in cases {
+			let invocation = Invocation::try_parse_from(argv).unwrap();
+			let entries = invocation
+				.stages
+				.iter()
+				.filter_map(|stage| explicit_publish(stage, &invocation.moq))
+				.collect::<Result<Vec<_>, _>>()
+				.unwrap();
+			assert_eq!(entries.len(), 1);
+			for &path in grants {
+				let result = check_publish_grant(&grant(&[path]), &entries);
+				let should_pass = match entries[0] {
+					ExplicitPublish::Programs { .. } => path == "event" || path == "event/1.hang",
+					ExplicitPublish::Broadcast(_) => path == "event.hang",
+				};
+				assert_eq!(result.is_ok(), should_pass, "argv={argv:?}, grant={path}");
+				if !should_pass {
+					assert!(result.unwrap_err().to_string().contains("event.hang"));
+				}
+			}
+		}
+	}
 }
 
 /// Build a future straight onto the heap, outside the awaiting frame.
@@ -375,7 +492,12 @@ async fn run() -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 
 	let mut cli = boxed(Invocation::parse).await;
-	cli.log.init()?;
+	// Tracing into the alternate screen corrupts both image placement and the cell diff.
+	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal() && !args.files())
+		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
+	if !drawing {
+		cli.log.init()?;
+	}
 	cli.validate()?;
 
 	// The local verbs never touch the network, so answer them before binding any
@@ -435,7 +557,6 @@ async fn run() -> anyhow::Result<()> {
 			match stages.remove(0) {
 				Command::Fetch(args) => return boxed(|| fetch::run(cli.moq, args, net)).await,
 				Command::Announced(args) => return boxed(|| announced::run(cli.moq, args, net)).await,
-				#[cfg(feature = "play")]
 				Command::Play(args) => return boxed(|| run_play(cli.moq, args, net)).await,
 				#[cfg(feature = "transcode")]
 				Command::Transcode(args) => return boxed(|| transcode::run(cli.moq, args, net)).await,
@@ -453,26 +574,40 @@ async fn run() -> anyhow::Result<()> {
 }
 
 /// Which directions the stages need on the shared MoQ attachment.
-#[derive(Clone, Copy, Default)]
-pub struct Directions {
-	/// Any `import`, or an `export --echo`: the Origin is published outward.
-	pub publish: bool,
-	/// Any `export` or `play`: the Origin is filled from the network.
-	pub consume: bool,
+#[derive(Clone, Default)]
+struct Directions {
+	publish: bool,
+	consume: moq_net::Prefixes,
+}
+
+fn feedback_prefix(name: &str, path: &moq_net::path::Relative) -> anyhow::Result<moq_net::Path> {
+	moq_net::Path::new(name)?
+		.try_resolve(path)
+		.context("echo path walks above the broadcast root")
 }
 
 impl Directions {
-	/// The union of what the stages need, so one attachment serves them all.
-	fn of(stages: &[Command]) -> Self {
-		let publishes = |stage: &Command| match stage {
-			Command::Import(_) => true,
-			Command::Export(export) => export.echo.is_some(),
-			_ => false,
-		};
-		Self {
-			publish: stages.iter().any(publishes),
-			consume: stages.iter().any(|stage| matches!(stage, Command::Export(_))),
+	fn of(moq: &MoqSide, stages: &[Command]) -> anyhow::Result<Self> {
+		let mut directions = Self::default();
+		for stage in stages {
+			match stage {
+				Command::Import(import) => {
+					directions.publish = true;
+					if import.source.is_capture()
+						&& let Some(path) = &import.echo_path
+					{
+						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
+						directions.consume.insert(moq_net::Prefix::try_from(prefix.as_str())?);
+					}
+				}
+				Command::Export(export) => {
+					directions.publish |= export.echo.is_some();
+					directions.consume = moq_net::Prefixes::all();
+				}
+				_ => {}
+			}
 		}
+		Ok(directions)
 	}
 }
 
@@ -491,11 +626,12 @@ impl Directions {
 /// Returns the dial's [`Connecting`](moq_tokio::Connecting), if any, which may still be
 /// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
-/// their peak-hold bitrate so the encoder sees what is left. Only an outbound
-/// client has an estimate: a `--listen` publisher's sessions are inbound and
-/// never surfaced here, so it gets an
-/// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) allocator and those
-/// sources encode at their configured rate.
+/// their peak-hold bitrate so the encoder sees what is left. A `--listen`
+/// publisher follows the lowest send estimate among the inbound sessions it
+/// publishes to (see [`inbound`]), and one that also dials follows the lower of
+/// that and the uplink's. With neither, the allocator is
+/// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) and those sources encode
+/// at their configured rate.
 ///
 /// One allocator per connection, minted here rather than per stage, since dividing
 /// the estimate is only meaningful across everything sharing it. A stage that built
@@ -520,11 +656,17 @@ async fn spawn_moq(
 		None => None,
 	};
 
-	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions)).await?;
+	// Only a listener that publishes has encoders to follow its subscribers.
+	let inbound = (moq.serves() && directions.publish).then(inbound::Inbound::new);
+	let (started, shutdown) =
+		boxed(|| spawn_server(tasks, moq, &cluster, net, directions.clone(), inbound.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
 
-	let mut bandwidth = moq_net::bandwidth::Allocator::unlimited();
+	let mut bandwidth = match &inbound {
+		Some(inbound) => inbound.allocator(),
+		None => moq_net::bandwidth::Allocator::unlimited(),
+	};
 	let mut connection = None;
 	let mut client = None;
 	if let Some((url, mut dialer)) = dialer {
@@ -532,16 +674,20 @@ async fn spawn_moq(
 		if directions.publish {
 			dialer = dialer.with_publisher(origin.consume());
 		}
-		if directions.consume {
-			dialer = dialer.with_subscriber(origin.clone());
+		if !directions.consume.is_empty() {
+			dialer = dialer.with_subscriber(origin.scope("", &directions.consume)?);
 		}
 
 		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
-		// anything connects, and every session probes for its reservations.
-		bandwidth = reconnect.allocator();
+		// anything connects, and every session probes for its reservations. Publishing both ways,
+		// the encoders follow the lower of the uplink and the listener's subscribers.
+		bandwidth = match &inbound {
+			Some(inbound) => moq_net::bandwidth::Allocator::lowest([reconnect.allocator(), inbound.allocator()]),
+			None => reconnect.allocator(),
+		};
 		let closed = reconnect.clone();
 		tasks.spawn(boxed(|| async move { Ok(closed.await?.closed().await?) }));
 		connection = Some(reconnect);
@@ -572,22 +718,26 @@ struct Attached {
 /// The playback event loop runs on this task's thread rather than a spawned one:
 /// winit can only build an event loop on the process main thread, which is where
 /// the runtime polls this future.
-#[cfg(feature = "play")]
 async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()> {
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
+	args.supported()?;
+	anyhow::ensure!(
+		!args.terminal() || std::io::IsTerminal::is_terminal(&std::io::stdout()),
+		"terminal rendering requires a TTY on stdout"
+	);
 
 	let name = moq.broadcast.clone().unwrap_or_default();
 	anyhow::ensure!(
 		args.echo.is_none() || args.catalog_format(&name) != moq_mux::catalog::CatalogFormat::Msf,
 		"--echo follows the hang catalog’s echo section, which the MSF catalog does not carry"
 	);
-	let (cluster, driver) = moq.cluster()?;
+	let (cluster, driver) = moq.cluster(&[])?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(driver.run());
 
 	let directions = Directions {
-		consume: true,
+		consume: moq_net::Prefixes::all(),
 		publish: args.echo.is_some(),
 	};
 	let Attached {
@@ -602,8 +752,17 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		origin: origin.clone(),
 		name,
 		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
+		grant: connection
+			.as_ref()
+			.map(|connection| report::echo_grant(connection, &moq.target.tokens)),
+		recv_bandwidth: connection.as_ref().map(moq_tokio::Connecting::recv_bandwidth_weak),
 	});
-	let result = play::run(origin.consume(), name, args, echo, tasks).await;
+	let playing = play::Connection {
+		monitor: connection.as_ref().map(moq_tokio::Connecting::monitor),
+		network: tasks,
+		viewers: connection.as_ref().map(moq_tokio::Connecting::viewers),
+	};
+	let result = play::run(origin.consume(), name, args, echo, playing).await;
 	detach(connection, client, &cluster).await;
 	result
 }
@@ -614,10 +773,10 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 /// and the first endpoint to finish ends the process. A shutdown signal keeps
 /// accepted sessions serving through the configured drain window.
 async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
-	let (cluster, driver) = moq.cluster()?;
+	let (cluster, driver) = moq.cluster(&stages)?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(boxed(|| driver.run()));
-	let mut recordings = Recordings::default();
+	let mut finishing = Finishing::default();
 
 	// Before anything listens: a client can count its session established as soon
 	// as the listener is up, and a signal then must drain it, not kill the process.
@@ -628,6 +787,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let mut client = None;
 	let mut connection = None;
 	let local = tokio::task::LocalSet::new();
+	let directions = Directions::of(&moq, &stages)?;
 	let result = boxed(|| async {
 		let Attached {
 			bandwidth,
@@ -635,9 +795,22 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			client: dialer,
 			connection: attached,
 			shutdown,
-		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
+		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
+		if let Some(connection) = &connection {
+			let explicit = stages
+				.iter()
+				.filter_map(|stage| explicit_publish(stage, &moq))
+				.collect::<Result<Vec<_>, _>>()?;
+			if !explicit.is_empty() {
+				tasks.spawn(enforce_publish_grant(
+					connection.clone(),
+					moq.target.tokens.clone(),
+					explicit,
+				));
+			}
+		}
 		// A signal while attaching drains once `drive` takes it, with no READY first.
 		if signals.pending() {
 			moq::stop();
@@ -651,20 +824,21 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			&bandwidth,
 			connection.as_ref(),
 			&mut tasks,
-			&mut recordings,
+			&mut finishing,
 		)?;
 
 		if locals.is_empty() {
-			boxed(|| drive(&mut tasks, &mut recordings, signals, shutdown)).await
+			boxed(|| drive(&mut tasks, &mut finishing, signals, shutdown)).await
 		} else {
-			supervise(&local, locals.into_iter().map(Publish::run), &mut tasks);
-			boxed(|| local.run_until(drive(&mut tasks, &mut recordings, signals, shutdown))).await
+			let pipelines = locals.into_iter().map(|publish| publish.run(finishing.stop.clone()));
+			supervise(&local, pipelines, &mut finishing.tasks);
+			boxed(|| local.run_until(drive(&mut tasks, &mut finishing, signals, shutdown))).await
 		}
 	})
 	.await;
 
 	// Even on a setup error.
-	recordings.detach.cancel();
+	finishing.detach.cancel();
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
 }
@@ -679,7 +853,7 @@ fn spawn_stages(
 	bandwidth: &moq_net::bandwidth::Allocator,
 	connection: Option<&moq_tokio::Connecting>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<Vec<Publish>> {
 	let mut locals = Vec::new();
 	// stdin and stdout are one resource each, so two stages can't share them.
@@ -706,6 +880,14 @@ fn spawn_stages(
 					.map(moq_net::path::Relative::new)
 					.transpose()?
 					.map(hang::catalog::Echo::new);
+				if import.source.is_capture()
+					&& let Some(section) = &echo
+				{
+					let prefix = feedback_prefix(&name, &section.path)?;
+					let mut echo = moq_mux::echo::EchoBandwidth::new(origin.consume(), prefix)?;
+					ingest.bandwidth = bandwidth.capped(&echo.allocator());
+					tasks.spawn(async move { Ok(echo.run().await?) });
+				}
 				if import.source.stdin_format().is_none() && !import.source.is_capture() {
 					ingest.echo = echo.clone();
 					if report {
@@ -715,7 +897,9 @@ fn spawn_stages(
 						ingest.report = Some(reports);
 					}
 				}
-				if let Some(mut publish) = spawn_import(origin, import, name, identity.clone(), ingest, tasks)? {
+				if let Some(mut publish) =
+					spawn_import(origin, import, name, identity.clone(), ingest, tasks, finishing)?
+				{
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
@@ -731,9 +915,7 @@ fn spawn_stages(
 				if export.sink.is_stdout() {
 					claim("stdout", &mut stdout, &name)?;
 				}
-				let monitor = connection.map(moq_tokio::Connecting::monitor);
-				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
-				spawn_export(origin, export, name, ssrc, monitor, tasks, recordings)?;
+				spawn_export(origin, export, name, &moq.target, connection, tasks, finishing)?;
 			}
 			other => unreachable!("`{}` is not a stage", other.name()),
 		}
@@ -754,6 +936,99 @@ async fn stop(
 	leave.await;
 	tasks.shutdown().await;
 	drop(local);
+}
+
+/// What an explicit publisher announces for the grant check.
+#[derive(Clone, Debug)]
+pub(crate) enum ExplicitPublish {
+	/// An import whose configured name is the broadcast it publishes.
+	Broadcast(moq_net::Path),
+	/// An MPEG-TS/SRT multiplex whose programs publish below `stem`.
+	Programs { name: moq_net::Path, stem: String },
+}
+
+/// Build the grant check entry for an import stage.
+pub(crate) fn explicit_publish(stage: &Command, moq: &MoqSide) -> Option<anyhow::Result<ExplicitPublish>> {
+	let Command::Import(import) = stage else {
+		return None;
+	};
+	let name = stage.broadcast(moq);
+	let path = match moq_net::Path::try_from(name.as_str()) {
+		Ok(path) => path,
+		Err(err) => return Some(Err(err.into())),
+	};
+	if import.source.is_program_all() {
+		let stem = match moq_mux::catalog::CatalogFormat::detect(&name) {
+			Some(format) => &name[..name.len() - format.extension().len()],
+			None => name.as_str(),
+		};
+		// Keep this derivation in step with `program_broadcast` in moq-mux's TS importer.
+		let stem = stem.strip_suffix('/').unwrap_or(stem).to_string();
+		Some(Ok(ExplicitPublish::Programs { name: path, stem }))
+	} else {
+		Some(Ok(ExplicitPublish::Broadcast(path)))
+	}
+}
+
+/// Fail explicit publishers whose local broadcast is outside the settled session grant.
+pub(crate) async fn enforce_publish_grant(
+	connection: moq_tokio::Connecting,
+	tokens: Vec<moq_net::auth::Token>,
+	explicit: Vec<ExplicitPublish>,
+) -> anyhow::Result<()> {
+	if let Some(grant) = settled_grant(connection, tokens).await.peek() {
+		check_publish_grant(&grant, &explicit)?;
+	}
+	std::future::pending().await
+}
+
+/// The session's grant once it connects and every token has its answer, or never if either fails:
+/// the connection reports that itself.
+pub(crate) async fn settled_grant(
+	connection: moq_tokio::Connecting,
+	tokens: Vec<moq_net::auth::Token>,
+) -> moq_net::auth::Watch {
+	let connected = match connection.await {
+		Ok(connection) => connection,
+		Err(_) => std::future::pending().await,
+	};
+	for token in tokens {
+		let mut watch = connected.tokens().watch(&token);
+		while watch.peek().verdict.is_none() {
+			if watch.changed().await.is_err() {
+				std::future::pending::<()>().await;
+			}
+		}
+	}
+	let mut grant = connected.auth().grant();
+	while grant.peek().is_none() {
+		if grant.changed().await.is_err() {
+			std::future::pending::<()>().await;
+		}
+	}
+	grant
+}
+
+fn check_publish_grant(grant: &moq_net::auth::Grant, publishes: &[ExplicitPublish]) -> anyhow::Result<()> {
+	for publish in publishes {
+		match publish {
+			ExplicitPublish::Broadcast(path) if !grant.publish.matches(path.as_str()) => {
+				anyhow::bail!(
+					"publishing outside our grant: broadcast={}",
+					display_name(path.as_str())
+				);
+			}
+			ExplicitPublish::Programs { name, stem } if !grant.publish.overlaps(stem) => {
+				anyhow::bail!(
+					"publishing outside our grant: broadcast={name} (programs publish under {stem}/<number>)"
+				);
+			}
+			// A partly covered multiplex keeps running on purpose. moq-net withholds and logs
+			// each uncovered program by its actual broadcast name.
+			_ => {}
+		}
+	}
+	Ok(())
 }
 
 /// Close everything [`spawn_moq`] attached. The process exits next, so the relay
@@ -829,6 +1104,7 @@ fn spawn_import(
 	identity: moq_net::Identity,
 	mut ingest: moq_mux::Ingest,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<Option<Publish>> {
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
@@ -842,6 +1118,7 @@ fn spawn_import(
 	if let Some(linger) = import.linger {
 		ingest.linger = linger.into();
 	}
+	ingest.stop = finishing.stop.clone();
 	// The MoQ side every gateway publishes into, minted per source since each takes it
 	// by value onto its own task.
 	let target = |name: String| crate::moq::ImportTarget {
@@ -849,6 +1126,9 @@ fn spawn_import(
 		name,
 		ingest: ingest.clone(),
 	};
+	// Gateways that honour the stop finish their tracks on the first signal, so the driver waits
+	// for them before the MoQ side detaches. The rest stay in `tasks` and end with the session.
+	let gateways = &mut finishing.tasks;
 
 	let mut local = None;
 
@@ -872,31 +1152,31 @@ fn spawn_import(
 		match import.source {
 			ImportSource::Hls(hls) => {
 				warn_if_missing_format(&name);
-				tasks.spawn(hls::import(target(name), hls, identity));
+				gateways.spawn(hls::import(target(name), hls, identity));
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
 					let name = require_broadcast(name, "import rtmp --listen")?;
-					tasks.spawn(rtmp::listen_import(target(name), addr));
+					gateways.spawn(rtmp::listen_import(target(name), addr));
 				} else if let Some(url) = rtmp.connect {
-					tasks.spawn(rtmp::connect_import(target(name), url));
+					gateways.spawn(rtmp::connect_import(target(name), url));
 				}
 			}
 			ImportSource::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt));
+					gateways.spawn(srt::listen_import(target(name), addr, srt));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
-					tasks.spawn(srt::connect_import(target(name), url, srt));
+					gateways.spawn(srt::connect_import(target(name), url, srt));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
-				tasks.spawn(rtsp::connect_import(target(name), rtsp.connect));
+				gateways.spawn(rtsp::connect_import(target(name), rtsp.connect));
 			}
 			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "import webrtc --listen")?;
-					tasks.spawn(webrtc::listen_import(
+					gateways.spawn(webrtc::listen_import(
 						target(name),
 						webrtc::Listen {
 							addr,
@@ -906,18 +1186,18 @@ fn spawn_import(
 						},
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_import(target(name), url, identity));
+					gateways.spawn(webrtc::connect_import(target(name), url, identity));
 				}
 			}
 			ImportSource::Archive(args) => {
-				// A replay advertises no max age: the archive's retention bounds what it serves.
+				// A replay advertises no max age: the archive's retention bounds what it serves. A
+				// stopped replay is a lost route, not the recording's end, so it ends with the session.
 				anyhow::ensure!(
 					import.max_age.is_none(),
 					"`--max-age` does not apply to `import archive`"
 				);
 				tasks.spawn(archive::import(origin.clone(), name, args, identity));
 			}
-			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
 				warn_if_missing_format(&name);
 				let route = origin
@@ -926,7 +1206,8 @@ fn spawn_import(
 						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
-				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?;
+				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?
+					.with_linger(ingest.linger);
 				publish.announce()?;
 				local = Some(publish);
 			}
@@ -959,16 +1240,17 @@ fn default_ssrc(url: Option<&url::Url>, name: &str) -> u32 {
 }
 
 /// Route the shared Origin OUT to one stage's sink, filling it from the MoQ network.
-/// `ssrc` is an RTP export's SSRC unless it names one. `connection` supplies an `--echo`
-/// report's transport measurements. A recording to a file joins `recordings`, the rest `tasks`.
+/// `target` gives an RTP export its default SSRC, and an `--echo` report the tokens to wait for
+/// before judging its grant. `connection` supplies that report's transport measurements and grant.
+/// A recording to a file joins `finishing`, the rest `tasks`.
 fn spawn_export(
 	origin: &moq_net::origin::Producer,
 	export: Export,
 	name: String,
-	ssrc: u32,
-	connection: Option<moq_tokio::connection::Monitor>,
+	target: &moq_tokio::connect::Target,
+	connection: Option<&moq_tokio::Connecting>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 ) -> anyhow::Result<()> {
 	if let ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) = &export.sink
 		&& webrtc.connect.is_some()
@@ -977,9 +1259,9 @@ fn spawn_export(
 	}
 
 	if let Some(container) = export.sink.container() {
-		let stop = recordings.detach.clone();
+		let stop = finishing.detach.clone();
 		let (tasks, finish) = match container.output {
-			Some(_) => (&mut recordings.tasks, recordings.finish.clone()),
+			Some(_) => (&mut finishing.tasks, finishing.finish.clone()),
 			None => (tasks, CancellationToken::new()),
 		};
 		let args = SubscribeArgs {
@@ -992,7 +1274,7 @@ fn spawn_export(
 			tracks: container.tracks,
 			passthrough: container.passthrough,
 			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
-				ssrc: Some(rtp.ssrc.unwrap_or(ssrc)),
+				ssrc: Some(rtp.ssrc.unwrap_or_else(|| default_ssrc(target.url.as_ref(), &name))),
 				..rtp
 			}),
 			output: container.output,
@@ -1003,15 +1285,20 @@ fn spawn_export(
 		let echo = export.echo.map(|name| report::EchoTarget {
 			origin: origin.clone(),
 			name,
-			connection,
+			connection: connection.map(moq_tokio::Connecting::monitor),
+			grant: connection.map(|connection| report::echo_grant(connection, &target.tokens)),
+			// Unlike play, a container export has no Viewers probe target.
+			// Its application-limited rate could hold the encoder down indefinitely.
+			recv_bandwidth: None,
 		});
 		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
-		let stop = recordings.detach.clone();
+		let stop = finishing.detach.clone();
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
-				tasks.spawn(hls::export(origin.consume(), args, name, stop));
+				let catalog = export.catalog_format.map(Into::into);
+				tasks.spawn(hls::export(origin.consume(), args, name, catalog, stop));
 			}
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.into();
@@ -1052,17 +1339,6 @@ fn spawn_export(
 			}
 			ExportSink::Report => {
 				tasks.spawn(report::print_report(origin.consume(), name, stop));
-			}
-			ExportSink::Preflight(args) => {
-				let mut config = moq_mux::preflight::Config::new(
-					moq_video::decode::Decoder::candidates,
-					moq_audio::decode::Decoder::candidates,
-				);
-				config.window = args.window.into();
-				config.max_skew = args.max_skew.into();
-				config.max_jump = args.max_jump.into();
-				config.catalog = export.catalog_format.map(Into::into);
-				tasks.spawn(report::preflight(origin.consume(), name, config, stop));
 			}
 			ExportSink::Health => {
 				tasks.spawn(report::print_health(origin.consume(), name, stop));
@@ -1121,16 +1397,16 @@ async fn run_container(
 
 /// Run until an endpoint ends, keeping all tasks alive while a signalled listener drains.
 ///
-/// Either way the recordings finish their files before this returns. The tasks are left for
+/// Either way the imports finish their tracks and the recordings their files before this returns. The tasks are left for
 /// the caller to shut down once the MoQ side is detached.
 async fn drive(
 	tasks: &mut JoinSet<anyhow::Result<()>>,
-	recordings: &mut Recordings,
+	finishing: &mut Finishing,
 	mut signals: Signals,
 	shutdown: Option<Shutdown>,
 ) -> anyhow::Result<()> {
 	let result = loop {
-		if tasks.is_empty() && recordings.tasks.is_empty() {
+		if tasks.is_empty() && finishing.tasks.is_empty() {
 			break Ok(());
 		}
 		tokio::select! {
@@ -1139,7 +1415,7 @@ async fn drive(
 				moq::stop();
 				// Before the drain, so a second signal cutting the drain short can't cost a
 				// recording its index.
-				let Some(finished) = recordings.finish(&mut signals).await else {
+				let Some(finished) = finishing.finish(&mut signals).await else {
 					return Ok(());
 				};
 				if let Some(shutdown) = shutdown {
@@ -1152,13 +1428,13 @@ async fn drive(
 				Err(err) if err.is_cancelled() => continue,
 				Err(err) => break Err(err.into()),
 			},
-			Some(result) = recordings.tasks.join_next() => {
+			Some(result) = finishing.tasks.join_next() => {
 				break result.map_err(anyhow::Error::from).and_then(|ended| ended);
 			}
 		}
 	};
-	// The process is ending, so the other recordings finish their files too.
-	match recordings.finish(&mut signals).await {
+	// The process is ending, so the other imports and recordings finish too.
+	match finishing.finish(&mut signals).await {
 		Some(finished) => result.and(finished),
 		None => result,
 	}
@@ -1240,7 +1516,7 @@ mod tests {
 			observer: observer.clone(),
 		};
 		let driving =
-			tokio::spawn(async move { drive(&mut tasks, &mut Recordings::default(), signals, Some(shutdown)).await });
+			tokio::spawn(async move { drive(&mut tasks, &mut Finishing::default(), signals, Some(shutdown)).await });
 		observer.started().await;
 		assert!(!driving.is_finished(), "drain ended under an established session");
 		drop(session);
@@ -1248,11 +1524,11 @@ mod tests {
 	}
 
 	/// A recording that sets `finished` once told to finish.
-	fn recording(recordings: &mut Recordings) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+	fn recording(finishing: &mut Finishing) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
 		let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let finish = recordings.finish.clone();
+		let finish = finishing.finish.clone();
 		let done = finished.clone();
-		recordings.tasks.spawn(async move {
+		finishing.tasks.spawn(async move {
 			finish.cancelled().await;
 			done.store(true, std::sync::atomic::Ordering::SeqCst);
 			Ok(())
@@ -1266,14 +1542,14 @@ mod tests {
 	async fn a_signal_finishes_recordings() {
 		let _signals = SIGNALS.lock().await;
 		let signals = Signals::new().unwrap();
-		let mut recordings = Recordings::default();
-		let first = recording(&mut recordings);
-		let second = recording(&mut recordings);
+		let mut finishing = Finishing::default();
+		let first = recording(&mut finishing);
+		let second = recording(&mut finishing);
 		let mut tasks = JoinSet::new();
 		tasks.spawn(std::future::pending());
 		// SAFETY: raise has no memory-safety preconditions.
 		assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-		drive(&mut tasks, &mut recordings, signals, None).await.unwrap();
+		drive(&mut tasks, &mut finishing, signals, None).await.unwrap();
 		assert!(first.load(std::sync::atomic::Ordering::SeqCst));
 		assert!(second.load(std::sync::atomic::Ordering::SeqCst));
 	}
@@ -1282,14 +1558,128 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_ending_stage_finishes_recordings() {
 		let _signals = SIGNALS.lock().await;
-		let mut recordings = Recordings::default();
-		let finished = recording(&mut recordings);
+		let mut finishing = Finishing::default();
+		let finished = recording(&mut finishing);
 		let mut tasks = JoinSet::new();
 		tasks.spawn(async { Ok(()) });
-		drive(&mut tasks, &mut recordings, Signals::new().unwrap(), None)
+		drive(&mut tasks, &mut finishing, Signals::new().unwrap(), None)
 			.await
 			.unwrap();
 		assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+	}
+
+	/// A WHEP endpoint can hold the HTTP offer indefinitely during shutdown.
+	#[tokio::test]
+	async fn stop_interrupts_a_pending_whep_offer() {
+		kio::clock::host_time();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/whep", listener.local_addr().unwrap());
+		let cli = Invocation::try_parse_from(["moq", "import", "--linger", "1h", "webrtc", "--connect", &url]).unwrap();
+		cli.validate().unwrap();
+		let Ok([Command::Import(import)]) = <[Command; 1]>::try_from(cli.stages) else {
+			panic!("expected one import");
+		};
+		let mut finishing = Finishing::default();
+		let mut tasks = JoinSet::new();
+		let origin = moq_tokio::origin::spawn();
+		spawn_import(
+			&origin,
+			import,
+			"pulled".into(),
+			moq_net::Identity::random(),
+			Default::default(),
+			&mut tasks,
+			&mut finishing,
+		)
+		.unwrap();
+		let (_offer, _) = listener.accept().await.unwrap();
+		finishing.stop.stop();
+		finishing.tasks.join_next().await.unwrap().unwrap().unwrap();
+	}
+
+	/// The first signal waits for a gateway import, here a live HLS pull, to finish its tracks
+	/// before the driver returns, and skips the linger.
+	#[cfg(unix)]
+	#[tokio::test(start_paused = true)]
+	async fn a_signal_finishes_gateway_imports() {
+		let _signals = SIGNALS.lock().await;
+		let dir = tempfile::tempdir().unwrap();
+		crate::hls::test::write_playlist(dir.path(), 2, false);
+		let playlist = dir.path().join("media.m3u8");
+		let cli =
+			Invocation::try_parse_from(["moq", "import", "--linger", "1h", "hls", playlist.to_str().unwrap()]).unwrap();
+		let Ok([Command::Import(import)]) = <[Command; 1]>::try_from(cli.stages) else {
+			panic!("expected one import");
+		};
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let mut tasks = JoinSet::new();
+		tasks.spawn(std::future::pending());
+		let mut finishing = Finishing::default();
+		let ingest = moq_mux::Ingest::default();
+		let identity = moq_net::Identity::random();
+		let local = spawn_import(
+			&origin,
+			import,
+			"hls".into(),
+			identity,
+			ingest,
+			&mut tasks,
+			&mut finishing,
+		)
+		.unwrap();
+		assert!(local.is_none());
+
+		announced.next().await.expect("announced");
+		let broadcast = consumer.request("hls", None).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+		let name = catalog.video.renditions.keys().next().expect("a video rendition");
+		let mut media = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast.track("catalog.json").unwrap().subscribe(None).await.unwrap();
+
+		let signals = Signals::new().unwrap();
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+		kio::clock::timeout(
+			std::time::Duration::from_secs(60),
+			drive(&mut tasks, &mut finishing, signals, None),
+		)
+		.await
+		.expect("the import waited through the linger")
+		.unwrap();
+		// What `stop` does next: anything still running ends unfinished.
+		tasks.shutdown().await;
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
+	/// A second signal abandons an import still finishing its tracks.
+	#[cfg(unix)]
+	#[tokio::test(start_paused = true)]
+	async fn a_second_signal_abandons_finishing_imports() {
+		let _signals = SIGNALS.lock().await;
+		let signals = Signals::new().unwrap();
+		let mut finishing = Finishing::default();
+		let stop = finishing.stop.clone();
+		let (begun, started) = tokio::sync::oneshot::channel();
+		finishing.tasks.spawn(async move {
+			stop.stopped().await;
+			let _ = begun.send(());
+			std::future::pending().await
+		});
+		let mut tasks = JoinSet::new();
+		tasks.spawn(std::future::pending());
+		let driving = tokio::spawn(async move { drive(&mut tasks, &mut finishing, signals, None).await });
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+		started.await.unwrap();
+		assert!(!driving.is_finished());
+		// SAFETY: raise has no memory-safety preconditions.
+		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+		driving.await.unwrap().unwrap();
 	}
 
 	/// A second signal exits at once, leaving a recording that is still finishing as it is.
@@ -1298,11 +1688,11 @@ mod tests {
 	async fn a_second_signal_leaves_recordings_unfinished() {
 		let _signals = SIGNALS.lock().await;
 		let mut signals = Signals::new().unwrap();
-		let mut recordings = Recordings::default();
-		recordings.tasks.spawn(std::future::pending());
+		let mut finishing = Finishing::default();
+		finishing.tasks.spawn(std::future::pending());
 		// SAFETY: raise has no memory-safety preconditions.
 		assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-		assert!(recordings.finish(&mut signals).await.is_none());
+		assert!(finishing.finish(&mut signals).await.is_none());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1439,11 +1829,12 @@ mod tests {
 					auth,
 					directions: Directions {
 						publish: true,
-						consume: false,
+						consume: Default::default(),
 					},
 					shutdown: observer.clone(),
 					lan: false,
 					public_quic: false,
+					inbound: None,
 				};
 				let mut tasks = JoinSet::new();
 				spawn_serve(&mut tasks, listener, serving);
@@ -1566,7 +1957,7 @@ mod tests {
 		let err = local
 			.run_until(drive(
 				&mut tasks,
-				&mut Recordings::default(),
+				&mut Finishing::default(),
 				Signals::new().unwrap(),
 				None,
 			))
@@ -1588,7 +1979,7 @@ mod tests {
 		local
 			.run_until(drive(
 				&mut tasks,
-				&mut Recordings::default(),
+				&mut Finishing::default(),
 				Signals::new().unwrap(),
 				None,
 			))
@@ -1693,7 +2084,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1701,12 +2092,13 @@ mod tests {
 		let mut tasks = JoinSet::new();
 		let directions = Directions {
 			publish: true,
-			consume: false,
+			consume: Default::default(),
 		};
 		let Err(err) = spawn_moq(&invocation.moq, &net, cluster, directions, &mut tasks).await else {
 			panic!("the occupied port must fail startup");
 		};
 		assert!(err.to_string().contains("failed to bind listeners"), "{err:#}");
+		assert!(format!("{err:#}").contains(&addr), "{err:#}");
 		assert!(tasks.is_empty(), "no dial starts before the listener is up");
 	}
 
@@ -1716,7 +2108,7 @@ mod tests {
 	async fn a_listener_without_auth_stops_startup() {
 		let invocation = Invocation::try_parse_from(["moq", "--listen-tcp-bind", "127.0.0.1:0", "import", "ts"])
 			.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1730,8 +2122,9 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
+			None,
 		)
 		.await
 		{
@@ -1755,7 +2148,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1769,8 +2162,9 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
+			None,
 		)
 		.await
 		{
@@ -1797,7 +2191,7 @@ mod tests {
 			Invocation::try_parse_from(["moq", "--cluster-api-url", "https://api.example/peers", "import", "ts"])
 				.expect("parse");
 		assert!(invocation.moq.validate().is_ok());
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("cluster");
 		tokio::spawn(driver.run());
 		let err = cluster
 			.clone()
@@ -1835,7 +2229,7 @@ mod tests {
 		])
 		.expect("parse");
 		invocation.moq.validate().expect("validate");
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -1847,7 +2241,7 @@ mod tests {
 			cluster,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
 			&mut tasks,
 		)
@@ -1881,10 +2275,10 @@ mod tests {
 			&origin,
 			export,
 			String::new(),
-			0,
+			&invocation.moq.target,
 			None,
 			&mut tasks,
-			&mut Recordings::default(),
+			&mut Finishing::default(),
 		)
 		.expect("the root is a broadcast");
 		tasks.abort_all();

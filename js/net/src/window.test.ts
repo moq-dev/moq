@@ -1009,3 +1009,23 @@ test("window: an edit by key matches building the edited ranges afresh", () => {
 		}
 	}
 });
+
+test("Budget.equals compares varied budgets structurally across fresh rebuilds", () => {
+	const ranges = new Map<bigint, Range>([
+		[0n, groups(0n, 5n)],
+		[1n, { start: { live: { min: null, max: Duration.secs(1) } } }],
+	]);
+	const keys = new Keys([0n, 5n]);
+	keys.joins = () => ({ group: 5n });
+	const window = Window.keyed(ranges, 5n, keys);
+	const first = window.budgetOf(ranges);
+	const second = window.budgetOf(ranges);
+	expect(first.equals(second)).toBe(true);
+	expect(first.clamped(2_000).equals(second.clamped(2_000))).toBe(true);
+	const wider = new Map<bigint, Range>([
+		[0n, groups(0n, 6n)],
+		[1n, { start: { live: { min: null, max: Duration.secs(1) } } }],
+	]);
+	const moved = Window.keyed(wider, 5n, keys).budgetOf(wider);
+	expect(first.equals(moved)).toBe(false);
+});

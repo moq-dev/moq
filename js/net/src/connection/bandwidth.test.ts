@@ -1,10 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Allocator, audience, type Handle } from "../bandwidth.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { hooks } from "../internal.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
+import { createMockTransportPair, type MockTransport } from "../mock.ts";
 import { type Subscriber, Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
@@ -39,6 +39,8 @@ afterEach(() => {
 	resetShared();
 	globalThis.WebTransport = original;
 });
+
+const manual = useManualClock();
 
 function stubTransport(stats: { estimatedSendRate?: number }): void {
 	const stub = function StubWebTransport() {
@@ -155,8 +157,7 @@ const silent: { name: string; shape: (quic: MockTransport) => void }[] = [
 
 for (const kind of silent) {
 	test(`a reservation over ${kind.name} starts no sampling`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const stub = function StubWebTransport() {
 			const pair = createMockTransportPair(Lite.ALPN_06, { stats: { estimatedSendRate: 2_000_000 } });
 			kind.shape(pair.client);
@@ -185,7 +186,6 @@ for (const kind of silent) {
 		} finally {
 			connection.close();
 			snapshots.mockRestore();
-			installed.close();
 		}
 	});
 }

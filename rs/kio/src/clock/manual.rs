@@ -89,12 +89,12 @@ impl Default for Manual {
 }
 
 /// Where an armed timer sits in [`Timers`]: its instant, then the order it was armed in.
-#[cfg(any(feature = "sim", feature = "manual"))]
+#[cfg(any(feature = "sim", all(feature = "manual", not(target_family = "wasm"))))]
 pub(crate) type Key = (Instant, u64);
 
 /// A [`Manual`] clock and the timers armed on it: the time the simulator and an
 /// installed clock both keep.
-#[cfg(any(feature = "sim", feature = "manual"))]
+#[cfg(any(feature = "sim", all(feature = "manual", not(target_family = "wasm"))))]
 pub(crate) struct Timers {
 	pub(crate) clock: Manual,
 	anchor: Option<(Instant, Wall)>,
@@ -103,7 +103,7 @@ pub(crate) struct Timers {
 	armed: std::collections::BTreeMap<Key, std::task::Waker>,
 }
 
-#[cfg(any(feature = "sim", feature = "manual"))]
+#[cfg(any(feature = "sim", all(feature = "manual", not(target_family = "wasm"))))]
 impl Timers {
 	pub(crate) fn new(clock: Manual) -> Self {
 		Self {

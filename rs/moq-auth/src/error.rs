@@ -152,6 +152,10 @@ pub enum Error {
 	#[error("invalid stats tier {0:?}: use segments of ASCII letters, digits, '.', '_', and '-' joined by '/'")]
 	InvalidTier(String),
 
+	/// A refusal detail is not 1 to 32 of `a-z`, `0-9`, `_`, and `-`.
+	#[error("invalid refusal detail {0:?}: use 1 to 32 of 'a-z', '0-9', '_', and '-'")]
+	InvalidDetail(String),
+
 	/// The auth server refused the session.
 	#[error(transparent)]
 	Refused(#[from] crate::Refusal),

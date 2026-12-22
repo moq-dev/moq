@@ -35,14 +35,16 @@ identity.
 let client = moq_rtsp::Client::new("rtsp://admin:secret@192.168.1.64/stream1".parse()?, Default::default())?;
 
 loop {
+	// Bound what the newest groups of this camera's tracks hold in cache.
+	let origin = origin.clone().with_live_edges(Some(256 << 20));
 	// Each route mints a fresh identity.
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
-	let end = client.pull(route.broadcast(), &catalog).await;
+	// A failed pull aborted its tracks: return, which drops the catalog unfinished too.
+	client.pull(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
 	route.broadcast().close();
-	end?;
 }
 ```
 

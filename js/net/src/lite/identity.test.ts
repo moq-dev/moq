@@ -1,10 +1,20 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import * as Identity from "../identity.ts";
 import * as Mint from "../mint.ts";
 import { Reader, Writer } from "../stream.ts";
 import { decodePin, decodeRoute, encodePin, encodeRoute } from "./identity.ts";
 import { Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 async function encoded(f: (w: Writer) => Promise<void>): Promise<Uint8Array> {
 	const written: Uint8Array[] = [];

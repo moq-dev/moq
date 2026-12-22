@@ -133,7 +133,12 @@ export type Access = z.output<typeof AccessSchema>;
  *
  * @internal
  */
-export const CappedWireSchema = z.strictObject({ path: WirePrefixListSchema, rate: RateSchema });
+export const CappedWireSchema = z.strictObject({
+	/** Prefixes the role reaches, relative to the root. */
+	path: WirePrefixListSchema,
+	/** The most the role may move, in bits per second. */
+	rate: RateSchema,
+});
 
 /** TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes. */
 export const WireAccessSchema = z.union([WirePrefixListSchema, CappedWireSchema]);

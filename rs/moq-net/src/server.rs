@@ -702,6 +702,7 @@ impl Handshaking {
 					};
 					self.step = Self::lite_step(runtime, session, version);
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				AcceptStep::Done => panic!("handshake polled after it resolved"),
 			}
 		}
@@ -1066,6 +1067,13 @@ impl Handshake {
 	/// Set the session's limits after authorizing the peer and before answering SETUP.
 	pub fn with_limits(self, limits: crate::session::Limits) -> Self {
 		self.configure(|server| server.limits = limits)
+	}
+
+	/// Share `allocator`'s reservations with this session; see [`Server::with_allocator`].
+	/// Overrides any value from the [`Server`] builder, so a server can share one only with
+	/// the sessions it publishes to.
+	pub fn with_allocator(self, allocator: crate::bandwidth::Allocator) -> Self {
+		self.configure(|server| server.allocator = Some(allocator))
 	}
 
 	/// Price this session's link; see [`Server::with_cost`]. Overrides any value from the

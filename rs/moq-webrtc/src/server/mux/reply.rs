@@ -11,7 +11,7 @@ async fn wildcard_replies_from_each_reached_ip() {
 		)
 		.await
 		.unwrap();
-		let (creds, inbound, _registration) = mux.register();
+		let (creds, inbound, _registration) = mux.register().unwrap();
 		let now = Instant::now().into_std();
 		let mut rtc = crate::session::rtc_config()
 			.set_local_ice_credentials(creds.clone())

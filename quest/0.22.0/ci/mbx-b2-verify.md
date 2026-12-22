@@ -50,6 +50,15 @@ retried 3,008 GETs and failed 110 blob prefetches, 18 action prefetches, and
 11 lookups. If throttling costs hits in later Nightlies, look first at how
 many prefetches the jobs run in parallel against one bucket.
 
+Found 2026-11-28 (R2 teardown): without conditional writes, writers on B2
+overwrite each other's task manifests. In one Nightly, 76 versions of the
+Linux-ARM64 manifest published 4,680 distinct predictions and the last kept
+2,327. It shows as a job's "not looked up" count rising while totals hold,
+and is raised upstream as
+[jdx/mr-boxington#1030](https://github.com/jdx/mr-boxington/issues/1030). A
+"loaded, but none matched" log line has another known cause: a new
+`Cargo.lock` whose first manifest came from a shallow checkout.
+
 Decided 2026-11-24 (maintainer, /quest-run on
 [moq-dev/moq#9558](https://github.com/moq-dev/moq/pull/9558)): ✅ after the
 first warm scheduled Nightly on mbx 1.31.0, which ships
@@ -130,7 +139,3 @@ Kixel Quest's account, read through the maintainer's agent Chrome.
   conditional writes; check once `#2144` is closed and 30 days of scheduled
   Nightlies on `main` have run against the R2-backed `mbx-public` bucket (so
   both warm hit rates and 30-day R2 size and Class A/B operation counts exist).
-
-## Required
-
-- [R2's Rust cache is torn down](/quest/0.22.0/ci/mbx-b2.md) - retires the old per-repo `mbx-moq-dev` R2 bucket and secrets

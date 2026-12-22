@@ -1,9 +1,10 @@
 //! Video encoder front end.
 //!
 //! Accepts raw [`Frame`]s and delegates the actual encode to a
-//! [`Backend`](super::backend::Backend). The resulting frames carry Annex-B in
-//! the framing the catalog importer for [`Config::codec`] expects: H.264
-//! (`moq_mux::codec::h264`) or H.265 (`moq_mux::codec::h265`).
+//! [`Backend`](super::backend::Backend). The resulting frames carry the framing
+//! the catalog importer for [`Config::codec`] expects: Annex-B for H.264
+//! (`moq_mux::codec::h264`) and H.265 (`moq_mux::codec::h265`), or OBUs for AV1
+//! (`moq_mux::codec::av1`).
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -15,8 +16,8 @@ use crate::{Color, Device, Error, Frame, FrameRate, Size};
 /// Output video codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
 ///
-/// Not every codec has a backend on every platform: H.265 is hardware-only
-/// (VideoToolbox on macOS and iOS today). Building an [`Encoder`] returns
+/// Not every codec has a backend on every platform: H.265 and AV1 are
+/// hardware-only. Building an [`Encoder`] returns
 /// [`Error::NoEncoder`](crate::Error::NoEncoder) when nothing can encode the
 /// requested codec on this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -30,6 +31,13 @@ pub enum Codec {
 	/// H.265 / HEVC, Annex-B with in-band VPS/SPS/PPS, published as hev1
 	/// with no description.
 	H265,
+	/// AV1 Main profile, low-overhead OBUs with a sequence header on every
+	/// keyframe, published as av01 with no description. Hardware-only
+	/// (VA-API on Linux).
+	///
+	/// AV1 cannot crop, so an encoder that codes whole blocks refuses a size
+	/// that is not a multiple of them.
+	Av1,
 }
 
 impl Codec {
@@ -38,14 +46,7 @@ impl Codec {
 		match self {
 			Self::H264 => "h264",
 			Self::H265 => "h265",
-		}
-	}
-
-	/// What this codec needs against H.264 for the same picture, which scales the default cap.
-	fn bitrate_scale(self) -> f64 {
-		match self {
-			Self::H264 => 1.0,
-			Self::H265 => 0.7,
+			Self::Av1 => "av1",
 		}
 	}
 }
@@ -64,6 +65,7 @@ impl std::str::FromStr for Codec {
 		match s {
 			"h264" => Ok(Self::H264),
 			"h265" => Ok(Self::H265),
+			"av1" => Ok(Self::Av1),
 			other => Err(Error::UnsupportedConfig(format!("unknown video codec: {other}"))),
 		}
 	}
@@ -74,16 +76,16 @@ impl std::str::FromStr for Codec {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-	/// Prefer a platform hardware encoder, falling back to OpenH264 when the
-	/// `openh264` feature is enabled.
+	/// Prefer a platform hardware encoder, falling back to software for H.264.
 	#[default]
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 for H.264 when its feature is enabled).
+	/// Software only, for H.264: OpenH264 when its feature is enabled, otherwise the
+	/// slower built-in kodecs-h264.
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, `"openh264"`, or `"kodecs-h264"`.
 	Named(String),
 }
 
@@ -187,14 +189,6 @@ impl Applied {
 	}
 
 	/// A report that `preset` took effect through `controls`.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
-		)),
-		allow(dead_code, reason = "only the encoder backends report a preset")
-	)]
 	pub(crate) fn new(preset: Preset, controls: impl Into<String>) -> Self {
 		Self {
 			preset: Some(preset),
@@ -222,21 +216,15 @@ impl Applied {
 	}
 
 	/// The same report, stating whether rate control may drop a frame.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2"))
-		)),
-		allow(dead_code, reason = "only these backends rule frame drops out")
-	)]
 	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
 		Self { frame_drops, ..self }
 	}
 }
 
 /// The quantizers an encoder's rate control may pick between, on the H.264 and
-/// H.265 scale of 0 (finest) to 51 (coarsest).
+/// H.265 scale of 0 (finest) to 51 (coarsest) for every codec. An AV1 encoder
+/// takes the index on its own 0 to 255 scale whose step is nearest, never the
+/// lossless 0.
 ///
 /// The rate control holds the stream to [`Config::bitrate`] by moving the
 /// quantizer; these bounds stop it short on either side. The floor
@@ -275,7 +263,8 @@ impl Applied {
 /// - NVENC: the minimum and maximum QP for every frame type, under its constant
 ///   quality target.
 /// - VA-API: the rate control parameters' minimum and maximum QP. It refuses
-///   a ceiling of 0, which libva reads as no ceiling.
+///   a ceiling of 0, which libva reads as no ceiling. [`Applied`] names AV1's
+///   bounds as `qindex`.
 /// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, read back from the
 ///   driver, which may clamp them to its range.
 /// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
@@ -289,7 +278,8 @@ pub struct Qp {
 	/// The finest quantizer the rate control may pick, or `None` for the
 	/// backend's own floor, tuned so a talking head stays transparent under the
 	/// cap: 22 for openh264, 25 (H.264) or 23 (H.265) for VideoToolbox, 24 for
-	/// Media Foundation and VA-API. NVENC holds a constant quality target
+	/// Media Foundation and VA-API (an index of 32 on AV1's own scale).
+	/// NVENC holds a constant quality target
 	/// instead, and V4L2 and MediaCodec keep the driver's floor.
 	///
 	/// Lower it to let the rate control code a picture finer when the cap
@@ -354,7 +344,7 @@ impl Qp {
 			target_os = "windows",
 			all(target_os = "linux", feature = "vaapi")
 		)),
-		allow(dead_code, reason = "only the backends with a floor of their own resolve one")
+		expect(dead_code, reason = "only the backends with a floor of their own resolve one")
 	)]
 	pub(crate) fn resolve(&self, floor: u8) -> (u8, u8) {
 		let max = self.max.unwrap_or(Self::LIMIT).min(Self::LIMIT);
@@ -429,6 +419,10 @@ pub struct Config {
 	/// with what [`Color::infer`] guesses for its original size. Set
 	/// [`color`](Self::color) to match, or a frame scaled across 576 lines is
 	/// refused with [`Error::ColorMismatch`].
+	///
+	/// It also lets an encoder that cannot code this exact size settle on the
+	/// nearest one below that it can, which [`Encoder::size`] reports: AV1 has no
+	/// cropping, so a GPU that codes whole blocks refuses other sizes otherwise.
 	pub resize: Option<crate::resize::Config>,
 	/// External Vulkan input device, required before opening a GPU-only encoder.
 	/// `None` retains selection for CPU and native decoder/capture surfaces.
@@ -527,7 +521,8 @@ impl Config {
 		}
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
-		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
+		// Labelled, since a backend that settles on another size scales it.
+		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?.with_color(self.resolved_color());
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
 		self.probe_sink(&mut sink, frame).await
 	}
@@ -548,25 +543,26 @@ impl Config {
 		// No cut: the first picture out of a fresh encoder is a keyframe on every backend, which
 		// is what carries the parameter sets, and a backend that cannot cut still probes.
 		sink.encode(frame).await?;
-		let mut annexb = Vec::new();
+		let mut bitstream = Vec::new();
 		while let Some(encoded) = sink.receive()? {
-			annexb.extend_from_slice(&encoded.payload);
+			bitstream.extend_from_slice(&encoded.payload);
 		}
 		// A backend that pipelines holds the first frame, so drain it rather than reading nothing.
-		if annexb.is_empty() {
+		if bitstream.is_empty() {
 			sink.flush().await?;
 			while let Some(encoded) = sink.receive()? {
-				annexb.extend_from_slice(&encoded.payload);
+				bitstream.extend_from_slice(&encoded.payload);
 			}
 		}
 
-		self.probed_rendition(sink, &annexb)
+		self.probed_rendition(sink, &bitstream)
 	}
 
-	fn probed_rendition(&self, sink: &super::Sink, annexb: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
+	fn probed_rendition(&self, sink: &super::Sink, bitstream: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(annexb),
-			Codec::H265 => moq_mux::codec::h265::config(annexb),
+			Codec::H264 => moq_mux::codec::h264::config(bitstream),
+			Codec::H265 => moq_mux::codec::h265::config(bitstream),
+			Codec::Av1 => moq_mux::codec::av1::config(bitstream),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::codec(anyhow::anyhow!(
@@ -575,9 +571,9 @@ impl Config {
 			))
 		})?;
 
-		// Neither is in the bitstream: the target bitrate is nowhere in it, and the framerate only
-		// rides in an optional VUI. Fill them from the config that produced the rest.
-		rendition.bitrate.get_or_insert(self.resolved_bitrate().as_bps());
+		// The target bitrate is nowhere in the bitstream, whose HRD only bounds the decoder's buffer, and
+		// the framerate only rides in an optional VUI. Fill them from the config that produced the rest.
+		rendition.bitrate = Some(self.resolved_bitrate().as_bps());
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
@@ -604,7 +600,8 @@ impl Config {
 	/// The default is `7.2 Mbps x Mpx / (1 + Mpx / 1.38)`, which levels off toward 10 Mbps, for
 	/// H.264 at 30 fps: 720p30 is 4 Mbps and 1080p30 is 6 Mbps. Frame rate scales it by
 	/// `(30 + (fps - 30) / 2) / 30`, since delta frames make it less than linear, and the codec by
-	/// its efficiency against H.264 (H.265 is 0.7). The JS publisher derives the same default.
+	/// its efficiency against H.264 (H.265 is 0.7, AV1 0.6): [`hang::catalog::typical_bitrate`], which the JS
+	/// publisher derives too.
 	pub fn resolved_bitrate(&self) -> moq_net::bandwidth::Rate {
 		self.bitrate
 			.unwrap_or_else(|| default_bitrate(self.size(), self.framerate, self.codec))
@@ -613,10 +610,12 @@ impl Config {
 
 /// The cap an unconfigured encode resolves to; see [`Config::resolved_bitrate`].
 pub(crate) fn default_bitrate(size: Size, framerate: FrameRate, codec: Codec) -> moq_net::bandwidth::Rate {
-	let megapixels = size.pixels() as f64 / 1e6;
-	let frames = (30.0 + (framerate.as_f64() - 30.0) / 2.0) / 30.0;
-	let bps = 7.2e6 * megapixels / (1.0 + megapixels / 1.38) * frames * codec.bitrate_scale();
-	moq_net::bandwidth::Rate::from_bps(bps as u64)
+	let kind = match codec {
+		Codec::H264 => hang::catalog::VideoCodecKind::H264,
+		Codec::H265 => hang::catalog::VideoCodecKind::H265,
+		Codec::Av1 => hang::catalog::VideoCodecKind::AV1,
+	};
+	moq_net::bandwidth::Rate::from_bps(hang::catalog::typical_bitrate(size.pixels(), framerate.as_f64(), kind))
 }
 
 /// Video encoder. Build one with [`Encoder::new`], submit raw [`Frame`]s via
@@ -674,9 +673,9 @@ impl Encoder {
 		let applied = backend.applied();
 		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
 		Ok(Self {
+			size: backend.size().unwrap_or(size),
 			backend,
 			codec: config.codec,
-			size,
 			bitrate: config.resolved_bitrate(),
 			color: config.resolved_color(),
 			pending_cut: false,
@@ -985,7 +984,7 @@ impl Join {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use std::collections::VecDeque;
@@ -996,10 +995,33 @@ mod tests {
 
 	#[test]
 	fn codec_names_round_trip() {
-		for codec in [Codec::H264, Codec::H265] {
+		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
 			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
 		}
 		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
+	}
+
+	/// The rate an encoder writes for its decoder's buffer is not the target it was asked for.
+	#[test]
+	fn a_probe_declares_the_configured_bitrate() {
+		let _probe = crate::encode::backend::probe::exclusive();
+		let mut config = Config::new(64, 64, crate::FrameRate::new(25, 1).unwrap());
+		config.codec = Codec::H264;
+		config.backend = Backend::Named(crate::encode::backend::probe::NAME.into());
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(5_000_000));
+		let sink = pollster::block_on(super::super::Sink::open(&config)).unwrap();
+		// x264's `nal-hrd=cbr:bitrate=9000`.
+		let annexb = [
+			0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1e, 0xac, 0xe4, 0x10, 0x9b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
+			0x00, 0x03, 0x03, 0x2e, 0x04, 0x00, 0x00, 0x89, 0x54, 0x40, 0x00, 0x11, 0x2a, 0x8e, 0x4c, 0x30, 0x07, 0x8b,
+			0x16, 0x89, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+		];
+		let declared = moq_mux::codec::h264::config(&annexb).unwrap().bitrate;
+		assert!(declared.is_some_and(|declared| declared > 5_000_000));
+		assert_eq!(
+			config.probed_rendition(&sink, &annexb).unwrap().bitrate,
+			Some(5_000_000)
+		);
 	}
 
 	#[test]
@@ -1569,6 +1591,7 @@ mod tests {
 		// Half the frames still cost more than half: 15 fps is 3/4 of 30.
 		assert!((cap(1280, 720, 15, h264) / cap(1280, 720, 30, h264) - 0.75).abs() < 1e-3);
 		assert!((cap(1280, 720, 30, Codec::H265) / cap(1280, 720, 30, h264) - 0.7).abs() < 1e-3);
+		assert!((cap(1280, 720, 30, Codec::Av1) / cap(1280, 720, 30, h264) - 0.6).abs() < 1e-3);
 		// It levels off below 10 Mbps at 30 fps however large the picture.
 		assert!(cap(16384, 8640, 30, h264) < 10.0);
 	}

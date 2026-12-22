@@ -28,7 +28,3 @@ Public API: none. Wire: none.
 ## Hosts
 
 - macos - Safari playback
-
-## Required
-
-- [Serve LL-HLS playlists](/quest/0.22.x/ll-hls/playlist.md) - the playlists it shortens

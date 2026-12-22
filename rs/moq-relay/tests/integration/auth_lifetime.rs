@@ -709,6 +709,31 @@ async fn refusals_and_outages_refuse_at_connect() {
 	relay.abort();
 }
 
+/// A refused session logs the path it dialed, escaped, and neither its token nor a LAN proof.
+#[tokio::test]
+async fn a_refusal_logs_the_dialed_path_without_credentials() {
+	let _clock = crate::manual();
+	let script = Script::new(grant(Duration::from_secs(3600)));
+	script.on_connect(Answer::Status(403));
+	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
+
+	for (dialed, logged) in [
+		("rooms/lobby?jwt=private-token", r#"path="/rooms/lobby""#),
+		(".cluster/private-proof", r#"path="/.cluster""#),
+	] {
+		let logs = crate::logs::Logs::default();
+		let _logging = logs.capture();
+		let url = format!("tcp://127.0.0.1:{port}/{dialed}").parse().unwrap();
+		assert_refused(&url).await;
+		logs.wait_for("connection closed").await;
+		let text = logs.text();
+		assert!(text.contains(logged), "{text}");
+		assert!(!text.contains("private"), "{text}");
+	}
+
+	relay.abort();
+}
+
 /// A re-check that moves the tier and stats label keeps the session and retags its
 /// stats live: both sessions' presence leaves the old tier and label for the new
 /// ones, and media sent afterwards records there in both directions.
@@ -1187,7 +1212,6 @@ async fn check_read_traces(listener: impl axum::serve::Listener<Addr: std::fmt::
 	);
 	assert_eq!(missing.unwrap().status(), StatusCode::OK);
 	assert_eq!(invalid.unwrap().status(), StatusCode::OK);
-
 	let mut events = std::collections::HashSet::new();
 	// One connect and one end per read, in any order across leases.
 	while events.len() < 8 {

@@ -16,11 +16,14 @@ name: Android
 # MediaCodec, so a build that stops linking logcat, or drops the bindings to
 # their OpenH264 fallback, fails here.
 #
-# The `emulator` job runs moq-video's ignored MediaCodec tests on an x86_64
-# emulator, through `just rs android-test`, the recipe a local phone or emulator
-# uses too, including that automatic selection opens MediaCodec ahead of
-# OpenH264. The emulator's software Codec2 H.264 pair is enough for them. Hosted
-# Linux runners expose KVM, so the emulator runs accelerated.
+# The `emulator` job runs rs/moq-android-test's MediaCodec tests on an x86_64
+# emulator twice, through the recipes a local phone or emulator uses too: `just
+# rs android-test` as a shell process, then `just kt android-test` as JUnit
+# cases in kt/android-test's instrumentation APK, beside the Kotlin SDK's
+# on-device tests (a loopback relay, MediaCodec through the bindings), the APK
+# pair built once before the emulator boots and run as built. The
+# emulator's software Codec2 H.264 pair is enough for them. Hosted Linux runners
+# expose KVM, so the emulator runs accelerated.
 #
 # Narrow trigger. The filter is moq-video's in-repo dependency
 # graph (`cargo metadata`, normal dependencies), plus moq-ffi and moq-tokio, which
@@ -114,9 +117,22 @@ jobs:
           cargo hakari disable
           cargo update --workspace
 
+      # The APK build's JDK and Gradle, as release-kt-ffi.yml stages the AAR. The
+      # runner's SDK holds the rest, or AGP fetches it.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-disabled: true
+
       # Compiled before the emulator boots, so a build failure doesn't hold one.
       - name: Build
-        run: just rs android-test --no-run
+        run: |
+          just rs android-test --no-run
+          just kt android-test --build-only
 
       # The runner's /dev/kvm is root-only; the emulator runs as the runner user.
       - name: Enable KVM
@@ -133,4 +149,6 @@ jobs:
           api-level: 34
           arch: x86_64
           target: default
-          script: just rs android-test
+          script: |
+            just rs android-test
+            just kt android-test --run-only

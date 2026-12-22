@@ -10,6 +10,7 @@ use crate::lease::{self, Due, DueTimers, Reason};
 use crate::{Bytes, Error, Event, Grant, Refusal, Request, Token};
 
 mod trace;
+pub use trace::TraceContext;
 
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,8 +107,8 @@ impl Client<Http> {
 	/// Each header is limited to 512 bytes. A missing, invalid or repeated
 	/// `traceparent` clears both. Invalid `tracestate` is dropped independently. The headers
 	/// accompany each POST for the lease, outside the authorization JSON.
-	pub fn set_trace_context(&mut self, headers: &reqwest::header::HeaderMap) {
-		let trace = trace::Trace::extract(headers);
+	pub fn set_trace_context(&mut self, context: Option<TraceContext>) {
+		let trace = context.map(trace::Trace::from_context);
 		if trace.is_some() || self.transport.trace.is_some() {
 			Arc::make_mut(&mut self.transport).trace = trace;
 		}
@@ -171,10 +172,31 @@ struct Connection {
 
 #[derive(Default)]
 struct Lifecycle {
-	ended: Option<(Reason, Bytes, Instant)>,
+	ended: Option<Ended>,
 	pending: usize,
 	/// The owner's driver stopped, so its `end` was posted or never will be.
 	reported: bool,
+}
+
+/// How a credential, or the connection, ended: what its `end` reports.
+#[derive(Clone)]
+struct Ended {
+	reason: Reason,
+	bytes: Bytes,
+	at: Instant,
+	/// The detail of the refusal that ended it [`Reason::Forbidden`].
+	detail: Option<crate::refusal::Detail>,
+}
+
+impl Ended {
+	fn new(reason: Reason, bytes: Bytes, detail: Option<crate::refusal::Detail>) -> Self {
+		Self {
+			detail: detail.filter(|_| reason == Reason::Forbidden),
+			reason,
+			bytes,
+			at: Instant::now(),
+		}
+	}
 }
 
 /// End must follow every request an attached credential has in flight for this
@@ -260,12 +282,12 @@ impl Context {
 		}
 	}
 
-	pub(crate) fn close(&self, reason: Reason, bytes: Bytes) {
+	pub(crate) fn close(&self, reason: Reason, bytes: Bytes, detail: Option<crate::refusal::Detail>) {
 		if self.owner {
 			self.lifecycle()
 				.lock()
 				.ended
-				.get_or_insert((reason, bytes, Instant::now()));
+				.get_or_insert_with(|| Ended::new(reason, bytes, detail));
 		}
 	}
 
@@ -292,12 +314,19 @@ impl Context {
 					std::task::Poll::Pending
 				}
 			}));
-			std::task::Poll::Ready(lifecycle.ended.as_ref().expect("waited for connection end").0.clone())
+			std::task::Poll::Ready(
+				lifecycle
+					.ended
+					.as_ref()
+					.expect("waited for connection end")
+					.reason
+					.clone(),
+			)
 		})
 		.await
 	}
 
-	async fn end(&self) -> (Reason, Bytes, Instant) {
+	async fn end(&self) -> Ended {
 		kio::wait(|waiter| {
 			let lifecycle = std::task::ready!(self.lifecycle().poll(waiter, |ended| {
 				if ended.ended.is_some() && ended.pending == 0 {
@@ -533,14 +562,15 @@ struct Driver<S> {
 impl<S: Server> Driver<S> {
 	async fn run(mut self) {
 		self.drive().await;
-		let (reason, bytes, ended) = self.context.end().await;
+		let ended = self.context.end().await;
 
 		let mut request = self.request.clone();
+		request.detail = ended.detail;
 		request.event = Event::End {
 			auth: self.context.auth(),
-			reason,
-			duration: ended.saturating_duration_since(self.started),
-			bytes,
+			reason: ended.reason,
+			duration: ended.at.saturating_duration_since(self.started),
+			bytes: ended.bytes,
 		};
 		// The session is already gone; nothing to do with a failure but say so.
 		if let Err(err) = bounded(self.server.end(&request)).await {
@@ -548,8 +578,8 @@ impl<S: Server> Driver<S> {
 		}
 	}
 
-	/// Re-check until the lease ends, returning why it did and the totals the session reported.
-	async fn drive(&mut self) -> (Reason, Bytes) {
+	/// Re-check until the lease ends.
+	async fn drive(&mut self) {
 		let producer = self
 			.producer
 			.take()
@@ -580,7 +610,7 @@ impl<S: Server> Driver<S> {
 					inflight = None;
 					match result {
 						Ok(fresh) => producer.update(fresh),
-						Err(Error::Refused(refusal)) => break producer.finish(refusal.reason.lease(), Bytes::default()),
+						Err(Error::Refused(refusal)) => break producer.finish_refused(refusal),
 						Err(err) if err.is_final_grant() => {
 							break producer.finish(Reason::Invalid, Bytes::default());
 						},
@@ -604,14 +634,13 @@ impl<S: Server> Driver<S> {
 				.lifecycle()
 				.lock()
 				.ended
-				.get_or_insert((ended.0.clone(), ended.1, Instant::now()));
+				.get_or_insert_with(|| Ended::new(ended.0, ended.1, producer.detail()));
 		}
 		// Land an in-flight Revalidate before releasing the connection's End, so
 		// End is the last request for this id however the lease ended.
 		if let Some(request) = inflight {
 			let _ = request.await;
 		}
-		ended
 	}
 
 	fn post_revalidate(&self) -> Pin<Box<dyn Future<Output = crate::Result<Grant>> + Send>> {
@@ -1258,15 +1287,16 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn typed_refusal_preserves_reason_root_and_tier() {
+	async fn typed_refusal_preserves_reason_root_tier_and_detail() {
 		use crate::refusal::Reason;
 		for reason in [Reason::Refused, Reason::Forbidden, Reason::Expired, Reason::Malformed] {
 			for root in [None, Some("tenant")] {
-				for tier in [None, Some("edge")] {
+				for (tier, detail) in [(None, None), (Some("edge"), Some("plan-limit"))] {
 					let expected = crate::Refusal {
 						reason,
 						root: root.map(str::to_owned),
 						tier: tier.map(str::to_owned),
+						detail: detail.map(|detail| crate::refusal::Detail::new(detail).unwrap()),
 					};
 					let body = expected.clone();
 					let server = server(Log::default(), move |_| ResponseTemplate::new(403).set_body_json(&body)).await;
@@ -1462,6 +1492,63 @@ mod tests {
 				.expect("revoked within the cadence");
 			assert_eq!(reason, expected);
 		}
+	}
+
+	/// A forbidding re-check's detail reaches the session and the `end` report; another
+	/// reason's never does.
+	#[tokio::test(start_paused = true)]
+	async fn a_forbidding_recheck_carries_its_detail_to_the_end() {
+		let detail = crate::refusal::Detail::new("plan-limit").unwrap();
+		for (reason, expected) in [
+			(crate::refusal::Reason::Forbidden, Some(detail.clone())),
+			(crate::refusal::Reason::Refused, None),
+		] {
+			let refusal = Refusal {
+				reason,
+				detail: Some(detail.clone()),
+				..Default::default()
+			};
+			let log = Log::default();
+			let script = Script::new(log.clone(), move |request| {
+				Some(match request.event {
+					Event::Connect | Event::Attach { .. } => {
+						Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))))
+					}
+					_ => Err(Failure::Refused(refusal.clone())),
+				})
+			});
+			let consumer = script.connect().await.unwrap();
+			let ended = consumer.closed().await;
+			assert_eq!(consumer.detail(), expected, "{reason}");
+			consumer.close(ended, Bytes::default());
+			assert_eq!(log.end().await.detail, expected, "{reason}");
+		}
+	}
+
+	/// A session forbidden by another of its credentials reports that verdict's detail,
+	/// not the lease's own.
+	#[tokio::test(start_paused = true)]
+	async fn forbid_reports_the_named_detail() {
+		let detail = crate::refusal::Detail::new("plan-limit").unwrap();
+		let log = Log::default();
+		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
+		let consumer = script.connect().await.unwrap();
+		assert_eq!(
+			consumer.forbid(Some(detail.clone()), Bytes::default()),
+			Reason::Forbidden
+		);
+		let end = log.end().await;
+		assert!(
+			matches!(
+				end.event,
+				Event::End {
+					reason: Reason::Forbidden,
+					..
+				}
+			),
+			"{end:?}"
+		);
+		assert_eq!(end.detail, Some(detail));
 	}
 
 	#[tokio::test(start_paused = true)]

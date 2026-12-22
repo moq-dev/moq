@@ -22,6 +22,8 @@ mod client;
 mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 
 pub use client::{Client, Config, End};
 pub use error::{Error, Result};

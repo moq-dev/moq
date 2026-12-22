@@ -1,15 +1,22 @@
 use super::*;
 use crate::Error;
+use crate::srt::{SHARED_PAYLOAD, SRT_PAYLOAD};
 use bytes::Bytes;
+use kio::clock::sim;
 use kodecs_srt::caller::ConnectionReject;
 use kodecs_srt::options::KeySize;
 use std::time::Duration;
 
 /// Dial `addr` with `stream_id` as the gateway's own client does.
 async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-	crate::srt::call(addr, Some(stream_id.parse().unwrap()), options(latency))
-		.await
-		.unwrap()
+	crate::srt::call(
+		&crate::srt::Network::Host,
+		addr,
+		Some(stream_id.parse().unwrap()),
+		options(latency),
+	)
+	.await
+	.unwrap()
 }
 
 /// kodecs-srt's default sender buffer holds libsrt's 8192 packets, which a large keyframe
@@ -35,7 +42,12 @@ async fn rejecting_a_stream_id_logs_no_credentials() {
 	let stream_id = format!("#!::m=publish,jwt={SECRET}").parse().unwrap();
 	let result = kio::clock::timeout(
 		Duration::from_secs(10),
-		crate::srt::call(addr, Some(stream_id), options(DEFAULT_LATENCY)),
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some(stream_id),
+			options(DEFAULT_LATENCY),
+		),
 	)
 	.await
 	.expect("the caller never heard back");
@@ -57,6 +69,7 @@ async fn accepted_socket_sends_a_burst_larger_than_the_default_buffer() {
 		"127.0.0.1:0".parse().unwrap(),
 		Config {
 			latency: Duration::from_millis(50),
+			..Config::default()
 		},
 	)
 	.await
@@ -99,9 +112,15 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
 	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
 	let Some(Request::Publish(publish)) = server.accept().await else {
 		panic!("m=publish must create a publish request");
@@ -174,6 +193,72 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 	);
 }
 
+/// A fired stop ends a live publish cleanly without the linger: its catalog finishes where it
+/// got to, and the ingest returns at once while the caller is still connected.
+#[tokio::test]
+async fn a_stop_finishes_the_ingest_without_lingering() {
+	kio::clock::host_time(); // real SRT sockets
+	const LATENCY: Duration = Duration::from_millis(300);
+	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
+	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+	let Some(Request::Publish(publish)) = server.accept().await else {
+		panic!("m=publish must create a publish request");
+	};
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let consumer = origin.consume();
+	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+	import.ingest.linger = Duration::from_secs(3600);
+	let stop = import.ingest.stop.clone();
+	let mut ingest = std::pin::pin!(publish.accept(import));
+
+	let listed = async {
+		let mut sender = caller.await.unwrap();
+		for payload in CLIP.chunks(SRT_PAYLOAD) {
+			sender
+				.send(kio::clock::now(), Bytes::copy_from_slice(payload))
+				.await
+				.unwrap();
+		}
+		let broadcast = consumer
+			.follow("live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalog = broadcast
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(catalog.recv_group().await.unwrap().is_some(), "a catalog");
+		(sender, catalog)
+	};
+	let (sender, mut catalog) = tokio::select! {
+		result = &mut ingest => panic!("the ingest ended: {result:?}"),
+		listed = kio::clock::timeout(Duration::from_secs(10), listed) => listed.expect("no catalog"),
+	};
+
+	stop.stop();
+	kio::clock::timeout(Duration::from_secs(10), ingest)
+		.await
+		.expect("the stop waited through the linger")
+		.unwrap();
+	while catalog.recv_group().await.expect("finished cleanly").is_some() {}
+	drop(sender);
+}
+
 /// A report counting `packets` packets of `payload` SRT payload bytes each, the way
 /// kodecs-srt does: IPv4, UDP, and SRT headers included.
 fn report(packets: u64, payload: u64) -> SocketStatistics {
@@ -202,6 +287,21 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
 }
 
+/// A serve that ends before its connection's last report still returns only once that report
+/// is on the wire counters, so an embedder dropping its stats guard right after counts it.
+#[tokio::test]
+async fn settled_waits_for_the_last_report() {
+	let (reporter, statistics) = watch::channel(SocketStatistics::default());
+	let wire = Wire::new();
+	// The connection reports after the serve has already ended, then closes.
+	tokio::spawn(async move {
+		tokio::task::yield_now().await;
+		reporter.send_replace(report(3, 1316));
+	});
+	assert_eq!(settled(statistics, wire.clone(), async { 7 }).await, 7);
+	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
+}
+
 /// A play's connection counts at least the SRT packets of the payload it sent.
 /// kodecs-srt's own data-only counters give the ground truth: payload plus a 16 byte SRT
 /// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
@@ -214,6 +314,7 @@ async fn wire_covers_the_payload_a_connection_carried() {
 		"127.0.0.1:0".parse().unwrap(),
 		Config {
 			latency: Duration::from_millis(50),
+			..Config::default()
 		},
 	)
 	.await
@@ -227,7 +328,10 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	let mut receiver = caller.await.unwrap();
 
 	let (sent, received) = (Wire::new(), Wire::new());
-	let tracking = [track(&sender, sent.clone()), track(&receiver, received.clone())];
+	let tracking = [
+		tokio::spawn(record(reports(sender.statistics()), sent.clone())),
+		tokio::spawn(record(reports(receiver.statistics()), received.clone())),
+	];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
 	for _ in 0..MESSAGES {
@@ -301,7 +405,7 @@ fn frame(micros: u64, payload: &[u8]) -> Frame {
 /// A timestamp that far behind would already have expired at the sender.
 #[test]
 fn passthrough_stamps_the_release_even_when_pcr_drifts() {
-	let mut egress = Egress::new(true);
+	let mut egress = Egress::new(true, SRT_PAYLOAD);
 	let start = Instant::ZERO;
 	egress.push(&frame(0, &[1; SRT_PAYLOAD]), 0, start);
 	let released = start.saturating_add(Duration::from_secs(43_200));
@@ -317,7 +421,7 @@ const SENDER_DROP_WINDOW: Duration = Duration::from_secs(1);
 /// return the most any run was stamped behind its send.
 fn slow_clock_lag(ppm: u64, hours: u64) -> Duration {
 	let start = Instant::ZERO;
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 	let mut worst = Duration::ZERO;
 	for second in 0..hours * 3_600 {
 		let now = start.saturating_add(Duration::from_secs(second));
@@ -342,7 +446,7 @@ fn semantic_stamps_follow_a_slow_publisher_clock() {
 fn following_keeps_reorder_spacing() {
 	const STEP: u64 = 40;
 	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 	egress.push(&frame(0, &[1; 188]), 0, start);
 
 	// Every run arrives 5 ms late. The first window opened on the anchoring run, so the
@@ -373,7 +477,7 @@ fn following_keeps_reorder_spacing() {
 #[test]
 fn a_stall_does_not_move_the_stamps() {
 	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 	egress.push(&frame(0, &[1; 188]), 0, start);
 
 	let resumed = start.saturating_add(Duration::from_secs(2));
@@ -391,16 +495,17 @@ fn a_stall_does_not_move_the_stamps() {
 	}
 }
 
-/// Publish `hours` of one-second frames from a media clock 25 ppm slow of the wall clock
+/// Publish `length` of one-second frames from a media clock 25 ppm slow of the wall clock
 /// (the most the export's release clock follows is 30) through the real semantic export,
 /// on a paused clock. Returns how far a fixed zero-lead anchor and the egress each stamped
 /// a run behind its send.
 ///
 /// The release clock steers onto the source's arrivals, the wall clock, while the runs
-/// carry the source's media clock, so once it settles (a couple of hours) a fixed anchor
-/// loses about 30 ms every quarter hour. Twelve hours carry it past [`SENDER_DROP_WINDOW`]
-/// (asserted once by hand: minutes in a debug build, too slow for every run).
-async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
+/// carry the source's media clock, so a fixed anchor falls behind ever faster until the clock
+/// settles: 8 ms at 40 minutes, 18 ms at an hour, 66 ms at two, then about 30 ms every quarter
+/// hour. Twelve hours carry it past [`SENDER_DROP_WINDOW`] (asserted once by hand: minutes in
+/// a debug build, too slow for every run).
+async fn slow_export_lag(length: Duration) -> (Duration, Duration) {
 	const PPM: u64 = 25;
 	const FRAME: u64 = 1_000;
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
@@ -414,7 +519,7 @@ async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
 
 	let start = kio::clock::now();
 	let publish = tokio::spawn(async move {
-		for i in 0..hours * 3_600 * 1_000 / FRAME {
+		for i in 0..length.as_millis() as u64 / FRAME {
 			kio::clock::sleep_until(start.saturating_add(Duration::from_millis(i * FRAME))).await;
 			let micros = i * FRAME * 1_000 - i * FRAME * PPM / 1_000;
 			source
@@ -439,7 +544,7 @@ async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
 		.unwrap()
 		.expect("the broadcast is served");
 	let mut fixed = moq_mux::Pacer::default();
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 	let (mut fixed_lag, mut followed_lag) = (Duration::ZERO, Duration::ZERO);
 	while let Some(run) = subscriber.next().await.unwrap() {
 		let now = kio::clock::now();
@@ -451,13 +556,14 @@ async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
 	(fixed_lag, followed_lag)
 }
 
-/// Two hours of a slow publisher through the semantic export: a fixed anchor is already
-/// tens of milliseconds behind and growing, while the egress keeps within a step.
+/// Forty minutes of a slow publisher through the semantic export: a fixed anchor is already
+/// several times the egress's bound behind and growing, while the egress keeps within a step.
+/// The paused clock replays the same lag every run, so a longer one only costs CPU.
 #[tokio::test(start_paused = true)]
 async fn semantic_export_follows_a_slow_publisher_clock() {
-	let (fixed, followed) = slow_export_lag(2).await;
+	let (fixed, followed) = slow_export_lag(Duration::from_secs(40 * 60)).await;
 	assert!(
-		fixed > Duration::from_millis(50),
+		fixed > Duration::from_millis(6),
 		"a fixed anchor fell only {fixed:?} behind"
 	);
 	assert!(
@@ -523,7 +629,7 @@ async fn a_send_past_the_drop_window_expires() {
 #[test]
 fn a_reorder_is_not_a_rewind() {
 	let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 
 	let first = egress.push(&frame(1_400_000, &[1; SRT_PAYLOAD]), 0, start);
 	let edge = egress.push(
@@ -554,7 +660,7 @@ fn the_33_bit_wrap_is_not_a_rewind() {
 	// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
 	const WRAP: u64 = (1u64 << 33) * 100 / 9;
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 
 	let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
 	let after = egress.push(
@@ -581,7 +687,7 @@ fn the_33_bit_wrap_is_not_a_rewind() {
 fn a_new_clock_re_anchors_the_pacing() {
 	const SLOT: Duration = Duration::from_millis(25);
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 
 	// Ten minutes into the program, on the muxer's 25ms grid.
 	let first = egress.push(&frame(600_000_000, &[1; SRT_PAYLOAD]), 0, start);
@@ -609,7 +715,7 @@ fn a_new_clock_re_anchors_the_pacing() {
 fn short_runs_leave_immediately_with_their_own_timestamp() {
 	const SLOT: Duration = Duration::from_millis(25);
 	let start = moq_net::clock::Instant::now();
-	let mut egress = Egress::new(false);
+	let mut egress = Egress::new(false, SRT_PAYLOAD);
 
 	let clock = egress.push(&frame(600_000_000, &[1; 188]), 0, start);
 	assert_eq!(clock, [(start, Bytes::from_static(&[1; 188]))]);
@@ -628,131 +734,61 @@ fn short_runs_leave_immediately_with_their_own_timestamp() {
 	assert_eq!(switched, [(next, Bytes::from_static(&[3; 188]))]);
 }
 
-/// End to end over a real SRT receiver: a publisher that declares a marker after
-/// ten minutes must keep the program flowing, with the new generation stamped at
-/// the wall clock it was muxed at rather than back at the connection's first packet.
-///
-/// The receiver's TSBPD releases each message at the origin instant the sender
-/// stamped, so what it observes is exactly the pacing decision under test: with a
-/// stale anchor the new generation carries the first packet's timestamp, which is
-/// already a latency in the past by the time it is sent, so it is released at once
-/// (or dropped as too late) instead of on the media clock.
-#[tokio::test]
+/// Check the origins handed to SRT on a paused clock. A stalled muxer can flag a
+/// skipped PCR interval with the same bit as a publisher marker, even while the
+/// old generation is still playing.
+#[tokio::test(start_paused = true)]
 async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-	use moq_mux::catalog::hang::Wire as MuxContainer;
-	use moq_mux::container::{Producer, ts};
-	use moq_net::Timestamp;
-
-	kio::clock::host_time(); // real SRT sockets
-
-	// Short enough to keep the test quick, long enough that the release instants
-	// either side of the marker are separated by more than clock noise.
 	const LATENCY: Duration = Duration::from_millis(300);
-	// Ten minutes in, the span from the evidence on #2833.
-	const OFFSET: u64 = 600_000_000;
+	const OFFSET: u64 = 600_000_000; // Ten minutes into the program.
 
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
-	let route = origin
-		.route("marker", moq_net::origin::RouteOptions::default())
-		.unwrap();
-	let broadcast = route.broadcast();
-	let mut catalog = moq_mux::catalog::Producer::new(
-		&mut broadcast.clone(),
-		moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default()),
-	)
-	.unwrap();
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
-		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		config.container = hang::catalog::Container::Legacy;
-		guard.audio.renditions.insert(track.name().to_string(), config);
-	}
-	let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
-
-	// 100ms audio frames in one-second groups.
-	fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
-		for i in 0..count {
-			producer
-				.write(
-					Frame::new(
-						Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-					)
-					.with_keyframe(i % 10 == 0),
-				)
-				.unwrap();
-			if i % 10 == 9 {
-				producer.cut(None).unwrap();
-			}
-		}
-	}
-
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
-	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=marker,m=request", LATENCY));
-
-	let Request::Play(play) = server.accept().await.expect("an SRT request") else {
-		panic!("m=request must create a play request");
-	};
+	let mut source = Identity::publish(&origin, "audio");
 	let consumer = origin.consume();
-	let egress = tokio::spawn(async move {
-		play.accept(Export::new(&consumer, moq_net::Path::from_static("marker")))
-			.await
-	});
-	let mut receiver = caller.await.unwrap();
+	let export = Export::new(&consumer, moq_net::Path::from_static("live"));
+	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+	let delivery = forward(
+		export,
+		LATENCY,
+		SRT_PAYLOAD,
+		Credit::default(),
+		tx,
+		std::future::pending(),
+	);
 
-	// Three seconds of program, then wait until the receiver is actually playing it
-	// so the marker lands a real wall-clock distance after the first packet.
-	write(&mut producer, 30, OFFSET);
-	let mut received = Vec::new();
-	let first = kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-		.await
-		.expect("the first payload never arrived")
-		.expect("the SRT egress closed early");
-	received.push(first);
+	let receive = async {
+		source.write(30, OFFSET);
+		let (first, payload) = rx.recv().await.unwrap();
+		assert!(!flags_a_break(&payload));
+		let mut previous = first;
+		// Drain on schedule until the first payload would have played out.
+		while previous < first.saturating_add(LATENCY) {
+			let (at, payload) = rx.recv().await.unwrap();
+			assert!(!flags_a_break(&payload));
+			previous = at;
+		}
 
-	// The publisher declares a break and continues forward, with half a second written at
-	// once: a longer burst would leave the marker's group stale before the egress reads it.
-	producer.discontinuity().unwrap();
-	write(&mut producer, 5, OFFSET + 3_000_000);
-
-	// Drain until the muxer flags the break, which it does exactly once, on the new
-	// generation's leading clock packet.
-	let boundary = loop {
-		let payload = kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-			.await
-			.expect("the resumed generation never arrived")
-			.expect("the SRT egress closed before the marker");
-		received.push(payload);
-		if let Some(index) = received.iter().position(|(_, payload)| flags_a_break(payload)) {
-			break index;
+		source.audio.discontinuity().unwrap();
+		source.write(5, OFFSET + 3_000_000);
+		loop {
+			let (at, payload) = rx.recv().await.unwrap();
+			if flags_a_break(&payload) {
+				assert_eq!(at, Instant::now(), "the marker must re-anchor at mux time");
+				assert!(
+					at > first.saturating_add(LATENCY),
+					"the first payload must have played out"
+				);
+				assert!(at > previous, "the new generation must start after the old tail");
+				break;
+			}
+			previous = at;
 		}
 	};
-
-	assert!(boundary > 0, "the break cannot be in the connection's first payload");
-	assert!(
-		received[boundary].0 > received[0].0.saturating_add(Duration::from_millis(100)),
-		"the new generation must be stamped at the wall clock it was muxed at, \
-		 not back at the first packet ({:?} after it)",
-		received[boundary].0.saturating_duration_since(received[0].0),
-	);
-	assert!(
-		received[boundary].0 > received[boundary - 1].0,
-		"the new generation starts its own payload rather than joining the old tail's",
-	);
-
-	drop(receiver);
-	egress.abort();
+	tokio::select! {
+		result = delivery => panic!("egress ended before the marker: {result:?}"),
+		result = kio::clock::timeout(Duration::from_secs(10), receive) => result.expect("marker never arrived"),
+	}
 }
 
 /// One publisher identity of `live`: an announced broadcast under its own identity with one
@@ -852,6 +888,7 @@ async fn export_uses_the_negotiated_send_latency() {
 
 /// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
 /// receiving socket and the egress task.
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn egress(
 	origin: &moq_net::origin::Producer,
 	follow: Duration,
@@ -859,9 +896,15 @@ async fn egress(
 ) -> (Connection, tokio::task::JoinHandle<Result<()>>) {
 	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
 	let addr = server.local_addr();
 	let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
 	let Request::Play(play) = server.accept().await.expect("an SRT request") else {
@@ -878,6 +921,8 @@ async fn egress(
 			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
+			encryption: None,
+			rate: None,
 		})
 		.await
 	});
@@ -990,8 +1035,7 @@ async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
 }
 
 /// Whether a payload carries a TS packet whose adaptation field sets
-/// `discontinuity_indicator`: the muxer flags the new generation's leading clock
-/// packet with it and nothing else.
+/// `discontinuity_indicator`.
 fn flags_a_break(payload: &[u8]) -> bool {
 	payload
 		.as_chunks::<188>()
@@ -1046,9 +1090,15 @@ const LATENCY: Duration = Duration::from_millis(50);
 
 async fn loopback() -> Server {
 	kio::clock::host_time(); // real SRT sockets
-	Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap()
+	Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap()
 }
 
 /// A caller's options, encrypting with `passphrase` and advertising `key_size`.
@@ -1068,6 +1118,17 @@ async fn handshake(
 	server: &mut Server,
 	mode: &str,
 	passphrase: Option<&str>,
+	caller: SocketOptions,
+) -> (Result<Connection>, std::io::Result<Connection>) {
+	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
+	handshake_with(server, mode, encryption.as_ref(), caller).await
+}
+
+/// [`handshake`] with the listener's whole `encryption`, key size included.
+async fn handshake_with(
+	server: &mut Server,
+	mode: &str,
+	encryption: Option<&Encryption>,
 	mut caller: SocketOptions,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
 	// The caller keys the direction it carries media in, as `Client` does.
@@ -1076,18 +1137,22 @@ async fn handshake(
 		_ => MediaDirection::Receive,
 	};
 	let addr = server.local_addr();
-	let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
 	let stream_id = format!("#!::r=encrypted,m={mode}");
 	let handshakes = async {
 		tokio::join!(
 			async {
 				match server.accept().await {
-					Some(Request::Publish(publish)) => publish.handshake(passphrase.as_ref()).await.map(|p| p.socket),
-					Some(Request::Play(play)) => play.handshake(passphrase.as_ref()).await.map(|p| p.socket),
+					Some(Request::Publish(publish)) => publish.handshake_encryption(encryption).await.map(|p| p.socket),
+					Some(Request::Play(play)) => play.handshake_encryption(encryption).await.map(|p| p.socket),
 					None => panic!("the listener stopped"),
 				}
 			},
-			crate::srt::call(addr, Some(stream_id.parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some(stream_id.parse().unwrap()),
+				caller
+			),
 		)
 	};
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -1153,11 +1218,15 @@ async fn a_publish_handshake_reads_no_media() {
 				let Some(Request::Publish(publish)) = server.accept().await else {
 					panic!("m=publish must create a publish request");
 				};
-				publish.handshake(Some(&passphrase)).await
+				publish
+					.handshake_encryption(Some(&Encryption::new(passphrase.clone())))
+					.await
 			},
 			async {
 				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
-				let mut caller = crate::srt::call(addr, Some(stream_id), caller).await.unwrap();
+				let mut caller = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller)
+					.await
+					.unwrap();
 				for payload in [&b"first"[..], b"second"] {
 					caller
 						.send(kio::clock::now(), Bytes::from_static(payload))
@@ -1188,6 +1257,71 @@ async fn a_caller_without_the_passphrase_is_refused() {
 		assert_eq!(refused(accepted), Refused::Unencrypted, "m={mode}");
 		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 	}
+}
+
+#[tokio::test]
+async fn published_serve_encryption_error_aborts_the_socket() {
+	let mut server = loopback().await;
+	let addr = server.local_addr();
+	let (published, caller) = tokio::join!(
+		async {
+			let Some(Request::Publish(publish)) = server.accept().await else {
+				panic!("m=publish must create a publish request");
+			};
+			publish.handshake_encryption(None).await
+		},
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some("#!::r=live,m=publish".parse().unwrap()),
+			options(LATENCY)
+		),
+	);
+	let published = published.unwrap();
+	let mut caller = caller.unwrap();
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+	import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
+	assert!(matches!(published.serve(import).await, Err(Error::EncryptionOnServe)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(3), caller.recv())
+			.await
+			.expect("the aborted publish socket stayed open")
+			.is_none()
+	);
+}
+
+#[tokio::test]
+async fn played_serve_encryption_error_aborts_the_socket() {
+	let mut server = loopback().await;
+	let addr = server.local_addr();
+	let (played, caller) = tokio::join!(
+		async {
+			let Some(Request::Play(play)) = server.accept().await else {
+				panic!("m=request must create a play request");
+			};
+			play.handshake_encryption(None).await
+		},
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some("#!::r=live,m=request".parse().unwrap()),
+			options(LATENCY)
+		),
+	);
+	let played = played.unwrap();
+	let mut caller = caller.unwrap();
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let consumer = origin.consume();
+	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+	export.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
+	assert!(matches!(played.serve(export).await, Err(Error::EncryptionOnServe)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(3), caller.recv())
+			.await
+			.expect("the aborted play socket stayed open")
+			.is_none()
+	);
 }
 
 /// A caller with another passphrase is refused in the handshake, in either direction.
@@ -1221,6 +1355,79 @@ async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
 	caller.expect("a plaintext caller connects");
 }
 
+/// A listener's key size is the shortest it accepts, in either direction: a caller with a
+/// shorter key is refused in the handshake, and one with that key or a longer one connects.
+#[tokio::test]
+async fn a_listener_enforces_its_minimum_key_size() {
+	use crate::KeySize::*;
+	let mut server = loopback().await;
+	for (minimum, accepted) in [
+		(Aes128, &[KeySize::AES128, KeySize::AES192, KeySize::AES256][..]),
+		(Aes192, &[KeySize::AES192, KeySize::AES256]),
+		(Aes256, &[KeySize::AES256]),
+	] {
+		let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+		encryption.key_size = minimum;
+		for key_size in [KeySize::AES128, KeySize::AES192, KeySize::AES256] {
+			for mode in MODES {
+				let case = format!("{key_size:?} calling a {minimum:?} listener, m={mode}");
+				let caller = encrypted(PASSPHRASE, key_size);
+				let (listener, caller) = handshake_with(&mut server, mode, Some(&encryption), caller).await;
+				if accepted.contains(&key_size) {
+					assert!(listener.is_ok() && caller.is_ok(), "{case}");
+				} else {
+					assert_eq!(refused(listener), Refused::Unencrypted, "{case}");
+					assert_eq!(
+						refusal(caller),
+						RejectReason::Core(CoreRejectReason::Unsecure),
+						"{case}"
+					);
+				}
+			}
+		}
+	}
+}
+
+/// The key size of an [`Import`] or [`Export`] is enforced by `accept`, before any session runs.
+#[tokio::test]
+async fn accept_enforces_the_minimum_key_size() {
+	let mut server = loopback().await;
+	let addr = server.local_addr();
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let consumer = origin.consume();
+	let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+	encryption.key_size = crate::KeySize::Aes256;
+
+	for (mode, direction) in MODES.into_iter().zip([MediaDirection::Send, MediaDirection::Receive]) {
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES192);
+		caller.encryption.direction = direction;
+		let stream_id = format!("#!::r=live,m={mode}").parse().unwrap();
+		let accept = async {
+			match server.accept().await.expect("a request") {
+				Request::Publish(publish) => {
+					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+					import.encryption = Some(encryption.clone());
+					publish.accept(import).await
+				}
+				Request::Play(play) => {
+					let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+					export.encryption = Some(encryption.clone());
+					play.accept(export).await
+				}
+			}
+		};
+		let call = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller);
+		let (accepted, caller) = kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, call) })
+			.await
+			.expect("a refused caller was served");
+		assert!(
+			matches!(accepted, Err(Error::Refused(Refused::Unencrypted))),
+			"m={mode}: {accepted:?}"
+		);
+		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
+	}
+}
+
 /// A caller asking for a feature the listener lacks, in a handshake extension srt-protocol
 /// panicked parsing, is refused with libsrt's reason before access control, and the listener
 /// keeps serving the next caller.
@@ -1243,7 +1450,6 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let now = kodecs_srt::Instant::ZERO;
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
@@ -1253,9 +1459,17 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 		(8, &[0; 4], CoreRejectReason::Group),
 	];
 	for (extension, body, expected) in cases {
+		// Each caller from its own port: the listener remembers only two callers per address.
+		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
 		let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-		let connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
+		let connect = Connect::new(
+			addr,
+			socket.local_addr().unwrap().ip(),
+			settings,
+			Some(stream_id),
+			&mut rand::rng(),
+		);
 		let (connect, (induction, _)) = connect.start();
 		let mut datagram = Vec::new();
 		induction.serialize(&mut datagram);
@@ -1313,12 +1527,12 @@ async fn link(from: &origin::Producer, to: &origin::Producer) -> (moq_net::Sessi
 	tokio::join!(
 		async {
 			let (session, driver) = publish.connect(Instant::now(), client).await.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			drop(sim::spawn(moq_net::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = subscribe.accept(Instant::now(), server).await.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			drop(sim::spawn(moq_net::clock::run(driver)));
 			session
 		}
 	)
@@ -1328,69 +1542,89 @@ const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/
 
 /// Both callers omit their stream ID. The first three packets establish the tables,
 /// then the first video packet marks a random access point and carries the first PCR.
-#[tokio::test]
-async fn passthrough_over_srt_and_a_relay_is_verbatim() {
-	let mut input = loopback().await;
-	let mut output = loopback().await;
-	let origin = |proxy| {
-		let mut config = origin::Config::default();
-		config.proxy = proxy;
-		let (origin, driver) = origin::Producer::new(config);
-		tokio::spawn(moq_net::clock::run(driver));
-		origin
-	};
-	let (source, relay, destination) = (origin(false), origin(true), origin(false));
-	let _up = link(&source, &relay).await;
-	let _down = link(&relay, &destination).await;
-	let name = moq_net::Path::from_static("live");
-	let (encoder, player) = (input.local_addr(), output.local_addr());
-	let serve = async {
-		let play = output.accept_play(&name).await.unwrap();
-		assert_eq!(play.resource(), "live");
-		assert_eq!(play.stream_id(), None);
-		let consumer = destination.consume();
-		let mut export = Export::new(&consumer, name.clone());
-		export.passthrough = true;
-		play.accept(export).await.unwrap();
-	};
-	let import = async {
-		let publish = input.accept_publish(&name).await.unwrap();
-		assert_eq!(publish.resource(), "live");
-		assert_eq!(publish.stream_id(), None);
-		let mut import = Import::new(&source, name.clone());
-		import.passthrough = true;
-		import.ingest.linger = Duration::from_secs(5);
-		publish.accept(import).await.unwrap();
-	};
-	let bridge = async {
-		let latency = Duration::from_millis(300);
-		let mut player = crate::srt::call(player, None, options(latency)).await.unwrap();
-		let mut encoder = crate::srt::call(encoder, None, options(latency)).await.unwrap();
-		let mut clip = CLIP[..48 * 188].to_vec();
-		clip[4 * 188 + 3] |= 0x80; // Scrambled video payload.
-		for chunk in clip.chunks(SRT_PAYLOAD) {
-			encoder
-				.send(Instant::now(), Bytes::copy_from_slice(chunk))
+#[test]
+fn passthrough_over_srt_and_a_relay_is_verbatim() {
+	sim::run_seeded(1, async {
+		let network = kuic::sim::udp::Network::new(1);
+		let host = |last: u8, port: u16| crate::sim::Host {
+			network: network.clone(),
+			bind: (std::net::Ipv4Addr::new(10, 0, 0, last), port).into(),
+		};
+		let caller = |last| crate::srt::Network::new(Some(host(last, 0)));
+		let server = async |last| {
+			let sim = host(last, 9000);
+			let addr = sim.bind;
+			let config = Config {
+				latency: LATENCY,
+				sim: Some(sim),
+			};
+			Server::bind(addr, config).await.unwrap()
+		};
+		let (mut input, mut output) = (server(1).await, server(2).await);
+		let origin = |proxy| {
+			let mut config = origin::Config::default();
+			config.proxy = proxy;
+			let (origin, driver) = origin::Producer::new(config);
+			drop(sim::spawn(moq_net::clock::run(driver)));
+			origin
+		};
+		let (source, relay, destination) = (origin(false), origin(true), origin(false));
+		let _up = link(&source, &relay).await;
+		let _down = link(&relay, &destination).await;
+		let name = moq_net::Path::from_static("live");
+		let (encoder, player) = (input.local_addr(), output.local_addr());
+		let serve = async {
+			let play = output.accept_play(&name).await.unwrap();
+			assert_eq!(play.resource(), "live");
+			assert_eq!(play.stream_id(), None);
+			let consumer = destination.consume();
+			let mut export = Export::new(&consumer, name.clone());
+			export.passthrough = true;
+			play.accept(export).await.unwrap();
+		};
+		let import = async {
+			let publish = input.accept_publish(&name).await.unwrap();
+			assert_eq!(publish.resource(), "live");
+			assert_eq!(publish.stream_id(), None);
+			let mut import = Import::new(&source, name.clone());
+			import.mode = ImportMode::Passthrough;
+			import.ingest.linger = Duration::from_secs(5);
+			publish.accept(import).await.unwrap();
+		};
+		let bridge = async {
+			let latency = Duration::from_millis(300);
+			let mut player = crate::srt::call(&caller(3), player, None, options(latency))
 				.await
 				.unwrap();
-		}
-		drop(encoder);
-		let mut received = Vec::new();
-		while let Some((_, bytes)) = player.recv().await {
-			assert!(bytes.len() <= SRT_PAYLOAD && bytes.len().is_multiple_of(188));
-			received.extend_from_slice(&bytes);
-		}
-		assert_eq!(received.len(), clip.len() - 3 * 188);
-		assert_eq!(received, &clip[3 * 188..]);
-	};
-	kio::clock::timeout(Duration::from_secs(10), async {
-		tokio::select! {
-			() = import => panic!("ingest withdrew before playback ended"),
-			_ = async { tokio::join!(serve, bridge) } => {}
-		}
-	})
-	.await
-	.expect("SRT loopback stalled");
+			let mut encoder = crate::srt::call(&caller(4), encoder, None, options(latency))
+				.await
+				.unwrap();
+			let mut clip = CLIP[..48 * 188].to_vec();
+			clip[4 * 188 + 3] |= 0x80; // Scrambled video payload.
+			for chunk in clip.chunks(SRT_PAYLOAD) {
+				encoder
+					.send(Instant::now(), Bytes::copy_from_slice(chunk))
+					.await
+					.unwrap();
+			}
+			drop(encoder);
+			let mut received = Vec::new();
+			while let Some((_, bytes)) = player.recv().await {
+				assert!(bytes.len() <= SRT_PAYLOAD && bytes.len().is_multiple_of(188));
+				received.extend_from_slice(&bytes);
+			}
+			assert_eq!(received.len(), clip.len() - 3 * 188);
+			assert_eq!(received, &clip[3 * 188..]);
+		};
+		kio::clock::timeout(Duration::from_secs(10), async {
+			tokio::select! {
+				() = import => panic!("ingest withdrew before playback ended"),
+				_ = async { tokio::join!(serve, bridge) } => {}
+			}
+		})
+		.await
+		.expect("SRT loopback stalled");
+	});
 }
 
 /// Once a payload has filled the queue, the next one must be cancellable even if
@@ -1400,14 +1634,21 @@ async fn a_disconnect_interrupts_a_blocked_send() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	publisher.feed(Bytes::from_static(&CLIP[..48 * 188]), None).unwrap();
 	let consumer = origin.consume();
 	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
 	export.passthrough = true;
 	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 	let (close, closed) = tokio::sync::oneshot::channel();
-	let delivery = forward(export, Duration::from_millis(300), tx, async { closed.await.unwrap() });
+	let delivery = forward(
+		export,
+		Duration::from_millis(300),
+		SRT_PAYLOAD,
+		Credit::default(),
+		tx,
+		async { closed.await.unwrap() },
+	);
 	tokio::pin!(delivery);
 	tokio::select! {
 		result = &mut delivery => panic!("egress ended: {result:?}"),
@@ -1429,7 +1670,7 @@ async fn passthrough_reanchors_at_the_pcr_break() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	let clip = Bytes::from_static(&CLIP[..48 * 188]);
 	publisher.feed(clip.clone(), None).unwrap();
 	let consumer = origin.consume();
@@ -1453,7 +1694,7 @@ async fn passthrough_reanchors_at_the_pcr_break() {
 		first_run(Duration::from_millis(300))
 	);
 	assert_eq!(at.saturating_duration_since(fast.0), Duration::from_millis(100));
-	let mut egress = Egress::new(true);
+	let mut egress = Egress::new(true, SRT_PAYLOAD);
 	let initial = subscriber.discontinuity();
 	egress.push(&first, initial, Instant::now());
 	publisher.feed(clip.clone(), None).unwrap();
@@ -1482,7 +1723,7 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
 	let mut publisher =
-		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::Selection::Passthrough).unwrap();
+		crate::ts::Publisher::new(&origin, "live", Default::default(), crate::ts::ImportMode::Passthrough).unwrap();
 	let publish = async move {
 		// This 400 kbit/s capture carries 25 TS packets per 94 ms.
 		for (i, chunk) in CLIP[..800 * 188].chunks(25 * 188).enumerate() {
@@ -1505,7 +1746,7 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 			.await
 			.unwrap()
 			.unwrap();
-		let mut egress = Egress::new(true);
+		let mut egress = Egress::new(true, SRT_PAYLOAD);
 		let mut last = None;
 		let mut resumed = false;
 		while let Some(frame) = subscriber.next().await.unwrap() {
@@ -1524,13 +1765,14 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn passthrough_rejects_program_selection_before_dialing() {
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-	import.passthrough = true;
+	import.mode = ImportMode::Passthrough;
 	import.program = Some(Program::All);
 	let client = crate::Client::new("127.0.0.1:0".parse().unwrap(), "live", Config::default()).unwrap();
-	assert!(matches!(client.pull(import).await, Err(Error::ProgramWithPassthrough)));
+	assert!(matches!(client.pull(import).await, Err(Error::ProgramModeConflict)));
 }
 
 /// A refused caller cannot change the listener's direction for the next handshake.
@@ -1542,15 +1784,15 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 	let accept = async {
 		let publish = server.accept_publish(&name).await.unwrap();
 		assert_eq!(publish.resource(), "live");
-		let _published = publish.handshake(None).await.unwrap();
+		let _published = publish.handshake_encryption(None).await.unwrap();
 		let play = server.accept_play(&name).await.unwrap();
 		assert_eq!(play.resource(), "live");
-		play.handshake(None).await.unwrap()
+		play.handshake_encryption(None).await.unwrap()
 	};
 	let dial = async {
 		for mode in ["request", "publish"] {
 			let id = format!("#!::r=live,m={mode}").parse().unwrap();
-			let refused = crate::srt::call(addr, Some(id), options(LATENCY)).await;
+			let refused = crate::srt::call(&crate::srt::Network::Host, addr, Some(id), options(LATENCY)).await;
 			assert_eq!(refusal(refused), Reject::Forbidden.reason());
 			let _connected = call(addr, "", LATENCY).await;
 		}
@@ -1562,8 +1804,18 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 
 #[tokio::test]
 async fn accept_libsrt() {
+	accept_libsrt_on(loopback().await).await;
+}
+
+/// FFmpeg's libsrt caller connects, or is refused, through a QUIC listener's demuxed port as
+/// through a bound one.
+#[tokio::test]
+async fn accept_libsrt_on_the_quic_port() {
+	accept_libsrt_on(shared_port().await.0).await;
+}
+
+async fn accept_libsrt_on(mut server: Server) {
 	use crate::libsrt::{cases, receive, sender};
-	let mut server = loopback().await;
 	for (options, local, rejection) in cases("passphrase=shared-secret&pbkeylen=32") {
 		let mut peer = sender(server.local_addr(), "caller", options).await;
 		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
@@ -1572,7 +1824,11 @@ async fn accept_libsrt() {
 		else {
 			panic!("expected a publish")
 		};
-		let result = publish.handshake(local.as_ref()).await.map(|p| p.socket);
+		let encryption = local.map(Encryption::new);
+		let result = publish
+			.handshake_encryption(encryption.as_ref())
+			.await
+			.map(|p| p.socket);
 		if let Some(reason) = rejection {
 			assert_eq!(refused(result), reason);
 			assert!(!peer.wait().await.unwrap().success());
@@ -1580,5 +1836,551 @@ async fn accept_libsrt() {
 			receive(result.unwrap()).await;
 			peer.kill().await.unwrap();
 		}
+	}
+}
+
+/// An AES-256 listener refuses libsrt callers with shorter keys, and serves one with AES-256.
+#[tokio::test]
+async fn accept_libsrt_minimum_key_size() {
+	use crate::libsrt::{receive, sender};
+	let mut server = loopback().await;
+	let mut encryption = Encryption::new("shared-secret".parse().unwrap());
+	encryption.key_size = crate::KeySize::Aes256;
+	for (pbkeylen, accepted) in [(16, false), (24, false), (32, true)] {
+		let options = format!("passphrase=shared-secret&pbkeylen={pbkeylen}");
+		let mut peer = sender(server.local_addr(), "caller", &options).await;
+		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
+			.await
+			.unwrap()
+		else {
+			panic!("expected a publish")
+		};
+		let result = publish.handshake_encryption(Some(&encryption)).await.map(|p| p.socket);
+		if accepted {
+			receive(result.unwrap()).await;
+			peer.kill().await.unwrap();
+		} else {
+			assert_eq!(refused(result), Refused::Unencrypted, "pbkeylen={pbkeylen}");
+			assert!(!peer.wait().await.unwrap().success(), "pbkeylen={pbkeylen}");
+		}
+	}
+}
+
+/// A publish accepted with `configure` applied to its import, ingesting on its own task; the
+/// caller sending it, through a relay that hides the server's shutdown from it when `deaf`; and
+/// the session's wire counters.
+async fn publishing(
+	configure: impl FnOnce(&mut Import<'_>) + Send + 'static,
+	deaf: bool,
+) -> (tokio::task::JoinHandle<Result<()>>, Connection, Wire) {
+	let mut server = loopback().await;
+	let mut addr = server.local_addr();
+	if deaf {
+		addr = deaf_relay(addr).await;
+	}
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let wire = Wire::new();
+	let counted = wire.clone();
+	let ingest = tokio::spawn(async move {
+		let Some(Request::Publish(publish)) = server.accept().await else {
+			panic!("m=publish must create a publish request");
+		};
+		let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+		import.ingest.linger = Duration::ZERO;
+		import.wire = counted;
+		configure(&mut import);
+		// Admitted first, so an import that fails fails after the handshake.
+		publish.handshake_encryption(None).await?.serve(import).await
+	});
+	(ingest, call(addr, "#!::r=live,m=publish", LATENCY).await, wire)
+}
+
+/// A publish accepted under `cap`, ingesting on its own task, and the caller sending it.
+async fn capped_publish(cap: moq_net::bandwidth::Cap) -> (tokio::task::JoinHandle<Result<()>>, Connection) {
+	let (ingest, caller, _) = publishing(
+		move |import| import.rate = Some(moq_net::bandwidth::Limit::new(cap)),
+		false,
+	)
+	.await;
+	(ingest, caller)
+}
+
+/// A UDP relay to `server` that passes everything but the server's SRT shutdown, so the caller
+/// behind it keeps sending as a peer that ignores the shutdown does. Returns its address.
+async fn deaf_relay(server: SocketAddr) -> SocketAddr {
+	let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	inside.connect(server).await.unwrap();
+	let addr = outside.local_addr().unwrap();
+	tokio::spawn(async move {
+		let mut caller = None;
+		let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+		loop {
+			tokio::select! {
+				Ok((len, from)) = outside.recv_from(&mut up) => {
+					caller = Some(from);
+					let _ = inside.send(&up[..len]).await;
+				}
+				Ok(len) = inside.recv(&mut down) => {
+					// A control packet sets the top bit; its type 5 is a shutdown.
+					let shutdown = len >= 2 && u16::from_be_bytes([down[0], down[1]]) == 0x8005;
+					if let (Some(caller), false) = (caller, shutdown) {
+						let _ = outside.send_to(&down[..len], caller).await;
+					}
+				}
+			}
+		}
+	});
+	addr
+}
+
+/// Seven TS null packets, one SRT payload.
+fn padding() -> Bytes {
+	let mut padding = Vec::new();
+	for _ in 0..7 {
+		padding.extend_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
+		padding.extend_from_slice(&[0xff; 184]);
+	}
+	Bytes::from(padding)
+}
+
+/// Send null padding at about 4 Mbps for as long as the connection takes it, then wait forever.
+async fn flood(caller: &mut Connection) {
+	let padding = padding();
+	while caller.send(Instant::now(), padding.clone()).await.is_ok() {
+		kio::clock::sleep(Duration::from_micros(2_600)).await;
+	}
+	std::future::pending::<()>().await
+}
+
+/// The ingest's verdict, waiting no longer than `wait` while the caller floods.
+async fn verdict(ingest: tokio::task::JoinHandle<Result<()>>, caller: &mut Connection, wait: Duration) -> Result<()> {
+	kio::clock::timeout(wait, async {
+		tokio::select! {
+			result = ingest => result.unwrap(),
+			() = flood(caller) => unreachable!(),
+		}
+	})
+	.await
+	.expect("the flood held the verdict back")
+}
+
+/// A failed ingest ends its session at once with its own error, its bytes counted, even for a
+/// publisher that never hears the shutdown and keeps sending: past its cap, or refused by its
+/// import after the handshake admitted it.
+#[tokio::test]
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
+async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
+	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
+		.with_burst(Duration::from_millis(100));
+	let (ingest, mut caller, wire) = publishing(
+		move |import| import.rate = Some(moq_net::bandwidth::Limit::new(cap)),
+		true,
+	)
+	.await;
+	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
+		Err(Error::RateLimited { cap: rate }) => assert_eq!(rate, cap.rate),
+		other => panic!("not rate limited: {other:?}"),
+	}
+	assert!(wire.received_bytes() > 0, "the session's bytes went uncounted");
+
+	let (ingest, mut caller, _) = publishing(
+		|import| {
+			import.mode = ImportMode::Passthrough;
+			import.program = Some(Program::All);
+		},
+		true,
+	)
+	.await;
+	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
+		Err(Error::ProgramModeConflict) => {}
+		other => panic!("not refused: {other:?}"),
+	}
+}
+
+/// A publisher past the cap plus its burst is closed mid-session with a reason for the
+/// embedder, after a handshake that admitted it, even while it keeps sending; null padding
+/// counts toward the cap.
+#[tokio::test]
+async fn a_publisher_past_its_cap_is_closed() {
+	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
+		.with_burst(Duration::from_millis(100));
+	let (ingest, mut caller) = capped_publish(cap).await;
+	// Ten times the cap.
+	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
+		Err(Error::RateLimited { cap: rate }) => assert_eq!(rate, cap.rate),
+		other => panic!("not rate limited: {other:?}"),
+	}
+	kio::clock::timeout(Duration::from_secs(3), async { while caller.recv().await.is_some() {} })
+		.await
+		.expect("the caller never heard the shutdown");
+}
+
+/// A publisher whose multiplex, padding included, runs just under the cap for longer than its
+/// burst is untouched.
+#[tokio::test]
+async fn a_publisher_under_its_cap_is_untouched() {
+	// The clip is five seconds of a constant rate multiplex; send two seconds of it at that rate.
+	let rate = CLIP.len() as u64 * 8 / 5;
+	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(rate * 11 / 10))
+		.with_burst(Duration::from_millis(200));
+	let (ingest, mut caller) = capped_publish(cap).await;
+	let start = Instant::now();
+	let mut sent = 0;
+	for chunk in CLIP[..CLIP.len() * 2 / 5].chunks(SRT_PAYLOAD) {
+		let due = start.saturating_add(Duration::from_nanos(sent * 8 * 1_000_000_000 / rate));
+		kio::clock::sleep_until(due).await;
+		caller
+			.send(Instant::now(), Bytes::copy_from_slice(chunk))
+			.await
+			.unwrap();
+		sent += chunk.len() as u64;
+	}
+	drop(caller);
+	kio::clock::timeout(Duration::from_secs(5), ingest)
+		.await
+		.expect("the ingest outlived its caller")
+		.unwrap()
+		.expect("an ingest under its cap ends cleanly");
+}
+
+/// Whether the publisher at `path` still caches its catalog and its first rendition's newest group
+/// once it settles, looked for until `wait`. With a budget of nothing, each frame written sheds
+/// what the other tracks hold.
+async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) -> bool {
+	async fn first(broadcast: &moq_net::broadcast::Consumer, name: &str) -> Option<bytes::Bytes> {
+		let mut track = broadcast.track(name).ok()?.subscribe(None).await.ok()?;
+		let frame = track.recv_group().await.ok()??.read_frame().await.ok()??;
+		Some(frame.payload)
+	}
+	let probe = async {
+		let broadcast = origin.follow(path, None).ok()?.available().await.ok()??;
+		kio::clock::sleep(Duration::from_millis(300)).await;
+		let listed = first(&broadcast, hang::Catalog::DEFAULT_NAME).await?;
+		let catalog = hang::Catalog::<()>::from_slice(&listed).unwrap();
+		let mut names = catalog.video.renditions.keys().chain(catalog.audio.renditions.keys());
+		first(&broadcast, names.next()?).await
+	};
+	matches!(kio::clock::timeout(wait, probe).await, Ok(Some(_)))
+}
+
+/// An ingest, whose import an accepted publish and a dialed pull share, gives the publisher its
+/// `live_edges` in place of the caller's budget, which `None` keeps.
+#[tokio::test]
+async fn an_ingest_applies_its_live_edge_limit() {
+	kio::clock::host_time(); // real SRT sockets
+	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
+	for limit in [moq_mux::Ingest::default().live_edges, None] {
+		let mut server = loopback().await;
+		let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+		let Some(Request::Publish(publish)) = server.accept().await else {
+			panic!("m=publish must create a publish request");
+		};
+		let (origin, driver) = origin::Producer::new(origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let origin = origin.with_live_edges(Some(0));
+		let consumer = origin.consume();
+		let ingest = tokio::spawn(async move {
+			let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+			import.ingest.live_edges = limit;
+			publish.accept(import).await
+		});
+		let mut sender = caller.await.unwrap();
+		for payload in CLIP.chunks(SRT_PAYLOAD) {
+			(sender.send(kio::clock::now(), Bytes::copy_from_slice(payload)).await).unwrap();
+		}
+		let wait = Duration::from_secs(if limit.is_some() { 10 } else { 1 });
+		assert_eq!(cached(&consumer, "live", wait).await, limit.is_some());
+		ingest.abort();
+	}
+}
+
+/// A QUIC listener accepting every MoQ session, the SRT share of its port, and its address.
+async fn quic_port() -> (moq_tokio::quic::demux::Srt, SocketAddr) {
+	kio::clock::host_time(); // real sockets
+	let demux = moq_tokio::quic::demux::Demux::default();
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.demux = demux.clone();
+	let mut listener = config.init().unwrap().listen().await.unwrap();
+	let quic = listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		while let Ok(request) = listener.accept().await {
+			tokio::spawn(async move {
+				if let Ok(session) = request.ok().await {
+					let _ = session.closed().await;
+				}
+			});
+		}
+	});
+	(demux.srt().unwrap(), quic)
+}
+
+/// An SRT listener on a QUIC listener's port.
+pub(super) async fn shared_port() -> (Server, SocketAddr) {
+	let (srt, quic) = quic_port().await;
+	let server = Server::feed(
+		srt,
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.unwrap();
+	assert_eq!(server.local_addr(), quic);
+	(server, quic)
+}
+
+/// A QUIC session with the listener at `quic`.
+async fn dial_quic(quic: SocketAddr) -> moq_tokio::Connection {
+	let mut client = moq_tokio::connect::Config::default();
+	client.tls.insecure = Some(true);
+	client.websocket.enabled = Some(false);
+	let client = client.init(Default::default()).unwrap();
+	let url: url::Url = format!("https://localhost:{}", quic.port()).parse().unwrap();
+	kio::clock::timeout(Duration::from_secs(10), client.with_reconnect(false).connect(url))
+		.await
+		.expect("the QUIC handshake hung")
+		.expect("the QUIC session failed")
+}
+
+/// A feed that always has another datagram still yields, so the connections it feeds run.
+#[tokio::test]
+async fn a_backlogged_shared_port_yields() {
+	// More than tokio's budget for one poll, 128.
+	const BACKLOG: usize = 200;
+	let (srt, quic) = quic_port().await;
+	let caller = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	let _pin = srt.pin(caller.local_addr().unwrap());
+	for _ in 0..BACKLOG {
+		caller.send_to(&[0x80, 0], quic).unwrap();
+	}
+	// The socket reads in order, so the whole backlog is queued once this session is up.
+	let _session = dial_quic(quic).await;
+
+	let socket = crate::srt::Socket::Fed(srt);
+	let mut buffer = [0; 16];
+	let mut drain = std::pin::pin!(async {
+		for _ in 0..BACKLOG {
+			socket.recv_from(&mut buffer).await.unwrap().expect("a datagram");
+		}
+	});
+	assert!(futures::poll!(&mut drain).is_pending(), "drained the feed in one poll");
+	assert!(
+		futures::poll!(&mut drain).is_pending(),
+		"a budget lasts one poll of the task"
+	);
+	tokio::task::yield_now().await;
+	assert!(futures::poll!(&mut drain).is_ready(), "the backlog was not all queued");
+}
+
+/// An SRT caller publishes to the QUIC port, and a QUIC client connecting from a new address
+/// mid-session still reaches QUIC, while the SRT session keeps flowing.
+#[tokio::test]
+async fn srt_shares_the_quic_port() {
+	let (mut server, quic) = shared_port().await;
+	let handshakes = async {
+		tokio::join!(
+			async {
+				let Some(Request::Publish(publish)) = server.accept().await else {
+					panic!("m=publish must create a publish request");
+				};
+				publish.handshake_encryption(None).await.unwrap()
+			},
+			call(quic, "#!::r=shared,m=publish", LATENCY),
+		)
+	};
+	let (mut published, mut caller) = kio::clock::timeout(Duration::from_secs(10), handshakes)
+		.await
+		.expect("the SRT handshake hung");
+
+	let mut deliver = async |payload: &'static [u8]| {
+		caller
+			.send(kio::clock::now(), Bytes::from_static(payload))
+			.await
+			.unwrap();
+		let (_, received) = kio::clock::timeout(Duration::from_secs(3), published.socket.recv())
+			.await
+			.expect("the SRT payload never arrived")
+			.expect("the SRT connection closed");
+		assert_eq!(received.as_ref(), payload);
+	};
+	deliver(b"before").await;
+
+	let session = dial_quic(quic).await;
+	deliver(b"after").await;
+	drop(session);
+}
+
+/// QUIC's socket forbids fragmentation, so a player on the shared port gets datagrams that fit any
+/// path QUIC does, where a port of SRT's own sends seven TS packets.
+#[tokio::test]
+async fn a_shared_port_sends_payloads_a_quic_path_carries() {
+	for (mut server, max) in [(loopback().await, SRT_PAYLOAD), (shared_port().await.0, SHARED_PAYLOAD)] {
+		let addr = server.local_addr();
+		let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
+		let Some(Request::Play(play)) = server.accept().await else {
+			panic!("expected a play request");
+		};
+		let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
+		let mut receiver = caller.await.unwrap();
+		let mut egress = Egress::new(true, socket.max_payload());
+		let (sender, _closed) = socket.into_egress();
+		for payload in egress.push(&frame(0, &[0x47; 2 * SRT_PAYLOAD]), 0, Instant::now()) {
+			sender.send(payload).await.unwrap();
+		}
+		let mut received = Vec::new();
+		while received.iter().sum::<usize>() < 2 * SRT_PAYLOAD {
+			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.recv())
+				.await
+				.expect("a payload never arrived")
+				.expect("the connection closed");
+			received.push(payload.len());
+		}
+		assert_eq!(received.iter().max(), Some(&max));
+		assert!(received.iter().all(|len| len.is_multiple_of(188)));
+	}
+}
+
+/// A caller's encryption is refused through a demuxed port as through a bound one, and the
+/// refusal reaches the caller.
+#[tokio::test]
+async fn a_shared_port_refuses_a_wrong_passphrase() {
+	let (mut server, _) = shared_port().await;
+	let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
+	let (accepted, caller) = handshake(&mut server, "publish", Some(PASSPHRASE), caller).await;
+	assert_eq!(refused(accepted), Refused::Passphrase);
+	assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
+}
+
+/// Which end of an ingest dials: the publisher into a [`Server`], or a [`Client`](crate::Client)
+/// pulling from it.
+#[derive(Clone, Copy, Debug)]
+enum Dials {
+	Publisher,
+	Puller,
+}
+
+/// Ingest a live stream over a simulated network until `end` ends its sender, given the
+/// connection and how to cut the network. Returns the ingest's verdict, how the broadcast's
+/// catalog track ended, and how long after `end` the verdict came.
+fn ingest_until(
+	dials: Dials,
+	end: impl FnOnce(Connection, &dyn Fn()) -> Option<Connection> + 'static,
+) -> (Result<()>, std::result::Result<(), moq_net::Error>, Duration) {
+	let listening: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+	let calling: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+	sim::run_seeded(1, async move {
+		let network = kuic::sim::udp::Network::new(1);
+		let config = |bind| Config {
+			latency: LATENCY,
+			sim: Some(crate::sim::Host {
+				network: network.clone(),
+				bind,
+			}),
+		};
+		let (origin, driver) = origin::Producer::new(origin::Config::default());
+		drop(sim::spawn(moq_net::clock::run(driver)));
+		let consumer = origin.consume();
+		let mut server = Server::bind(listening, config(listening)).await.unwrap();
+
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = Duration::ZERO;
+		let (ingest, mut sender) = match dials {
+			Dials::Publisher => {
+				let ingest = sim::spawn(async move {
+					let Some(Request::Publish(publish)) = server.accept().await else {
+						panic!("expected a publish request");
+					};
+					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+					import.ingest = ingest;
+					publish.accept(import).await
+				});
+				let (_, caller) = config(calling).into_parts();
+				let id = Some("#!::r=live,m=publish".parse().unwrap());
+				let sender = crate::srt::call(&caller, listening, id, options(LATENCY)).await;
+				(ingest, sender.unwrap())
+			}
+			Dials::Puller => {
+				let client = crate::Client::new(listening, "live", config(calling)).unwrap();
+				let ingest = sim::spawn(async move {
+					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+					import.ingest = ingest;
+					client.pull(import).await
+				});
+				let Some(Request::Play(play)) = server.accept().await else {
+					panic!("expected a play request");
+				};
+				(ingest, play.0.accept(None, MediaDirection::Send).await.unwrap())
+			}
+		};
+		for payload in CLIP[..CLIP.len() / 5].chunks(SRT_PAYLOAD) {
+			sender
+				.send(Instant::now(), Bytes::copy_from_slice(payload))
+				.await
+				.unwrap();
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+		let broadcast = consumer.follow("live", None).unwrap().available().await;
+		let mut catalog = broadcast
+			.unwrap()
+			.unwrap()
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(catalog.recv_group().await.unwrap().is_some(), "a catalog");
+
+		let ended = Instant::now();
+		let _kept = end(sender, &|| {
+			for (from, to) in [(calling, listening), (listening, calling)] {
+				network.path(from, to, |path| path.link.loss = 1.0);
+			}
+		});
+		let verdict = kio::clock::timeout(Duration::from_secs(60), ingest)
+			.await
+			.expect("the ingest outlived its peer")
+			.unwrap();
+		let took = Instant::now().saturating_duration_since(ended);
+		let track = loop {
+			match catalog.recv_group().await {
+				Ok(Some(_)) => {}
+				Ok(None) => break Ok(()),
+				Err(err) => break Err(err),
+			}
+		};
+		(verdict, track, took)
+	})
+}
+
+/// A peer that shuts its connection down ends the media, so the broadcast finishes.
+#[test]
+fn a_peer_shutdown_finishes_the_broadcast() {
+	for dials in [Dials::Publisher, Dials::Puller] {
+		let (verdict, track, _) = ingest_until(dials, |sender, _| {
+			drop(sender);
+			None
+		});
+		verdict.unwrap_or_else(|err| panic!("{dials:?}: a clean end failed: {err}"));
+		track.unwrap_or_else(|err| panic!("{dials:?}: the broadcast was cut short: {err}"));
+	}
+}
+
+/// A peer that goes silent has not ended the media, so once the idle timeout gives up on it the
+/// broadcast aborts rather than passing for a finished one.
+#[test]
+fn a_silent_peer_aborts_the_broadcast() {
+	for dials in [Dials::Publisher, Dials::Puller] {
+		let (verdict, track, took) = ingest_until(dials, |sender, cut| {
+			cut();
+			Some(sender)
+		});
+		assert!(verdict.is_err(), "{dials:?}: silence passed for a clean end");
+		assert!(track.is_err(), "{dials:?}: the broadcast finished");
+		let idle = options(LATENCY).session.peer_idle_timeout;
+		assert!(took >= idle - LATENCY, "{dials:?}: gave up after only {took:?}");
 	}
 }

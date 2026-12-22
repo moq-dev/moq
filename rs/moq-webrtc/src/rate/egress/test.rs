@@ -6,7 +6,7 @@ use super::*;
 
 async fn sender() -> Sender {
 	let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	Sender::new(udp.into(), None)
+	Sender::new(std::sync::Arc::new(udp).into(), None)
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn every_packet_nacked_spends_only_its_viewers_credit() {
 		for (i, viewer) in viewers.iter_mut().enumerate() {
 			viewer.meter.charge(100, at).unwrap();
 			sent[i] += 100;
-			if viewer.repair(100, at, || Ok(())) {
+			if viewer.repair(100, at, || Poll::Ready(Ok(()))) {
 				repairs[i] += 1;
 				sent[i] += 100;
 			} else {
@@ -78,7 +78,7 @@ fn depleted_video_credit_delays_audio_before_packetization() {
 	viewer.offer_audio(audio(now, 80), now);
 	assert!(viewer.take_ready_audio(now).is_none());
 	let due = now.saturating_add(Duration::from_millis(80));
-	assert!(!viewer.repair(1, due, || Ok(())));
+	assert!(!viewer.repair(1, due, || Poll::Ready(Ok(()))));
 	assert!(viewer.take_ready_audio(due).is_some());
 }
 
@@ -120,7 +120,7 @@ async fn only_sent_frames_are_billed() {
 			.sum::<u64>()
 	};
 	let socket = sender().await;
-	socket.udp.writable().await.unwrap();
+	socket.udp().writable().await.unwrap();
 	let now = Instant::now();
 	let limit = Limit::new(Cap::new(Rate::from_kbps(8)));
 	let mut viewer = Egress::new(limit.clone(), now);
@@ -131,7 +131,7 @@ async fn only_sent_frames_are_billed() {
 		charge: None,
 		bytes: 1,
 	};
-	let local = socket.udp.local_addr().unwrap();
+	let local = socket.udp().local_addr().unwrap();
 
 	// Credit was available at packetization, but expiry or a pause won before UDP.
 	for pause in [false, true] {
@@ -167,7 +167,7 @@ async fn only_sent_frames_are_billed() {
 		}
 		assert_eq!(billed(), u64::from(dst == local));
 	}
-	assert_eq!(socket.udp.recv(&mut [0]).await.unwrap(), 1);
+	assert_eq!(socket.udp().recv(&mut [0]).await.unwrap(), 1);
 }
 
 #[test]
@@ -182,13 +182,13 @@ fn repair_spends_only_credit_beyond_the_head() {
 		charge: None,
 		bytes: 600,
 	});
-	assert!(!viewer.repair(401, now, || Ok(())));
-	assert!(!viewer.repair(400, now, || Err(std::io::ErrorKind::WouldBlock.into())));
-	assert!(viewer.repair(400, now, || Ok(())));
-	assert!(!viewer.repair(1, now, || Ok(())));
+	assert!(!viewer.repair(401, now, || Poll::Ready(Ok(()))));
+	assert!(!viewer.repair(400, now, || Poll::Pending));
+	assert!(viewer.repair(400, now, || Poll::Ready(Ok(()))));
+	assert!(!viewer.repair(1, now, || Poll::Ready(Ok(()))));
 	viewer.meter.charge(600, now).unwrap();
 	limit.set(None);
-	assert!(viewer.repair(1000, now, || Ok(())));
+	assert!(viewer.repair(1000, now, || Poll::Ready(Ok(()))));
 }
 
 #[test]
@@ -229,10 +229,10 @@ fn rtp_padding_and_repair_headers_are_not_media() {
 #[tokio::test(start_paused = true)]
 async fn oversized_opus_preempts_without_starving_video() {
 	let socket = sender().await;
-	socket.udp.writable().await.unwrap();
+	socket.udp().writable().await.unwrap();
 	let packet = |bytes| Packet {
 		data: vec![1; bytes],
-		dst: socket.udp.local_addr().unwrap(),
+		dst: socket.udp().local_addr().unwrap(),
 		ip: None,
 		charge: None,
 		bytes: bytes as u64,

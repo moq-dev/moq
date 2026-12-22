@@ -6,7 +6,7 @@
 
 - Contracts sit in `#[cfg_attr(verus_keep_ghost, verus_spec(...))]`; proof steps in `proof!`, ghost `let`s in `proof_decl!`, and a call's ghost arguments in `proof_with!` just before it, so inside the `unsafe` block of a call to an `unsafe fn` (inside `open_atomic_invariant!`, a `verus_spec(with ...)` attribute on the statement instead). Ghost types, spec functions, and lemmas live in `verus!` blocks under `#[cfg(verus_keep_ghost)]`, and ghost fields under `#[cfg(verus_keep_ghost_body)]`. Plain builds expand all of these to nothing (`../src/log/erased.rs`).
 - Every atomic the proof tracks goes through `../src/log/atomic.rs` and is accessed inside `open_atomic_invariant!`, one atomic operation per block.
-- A change that publishes `filled` before writing its slot, passes an order weaker than `Release` to a tracked store, reads a slot past `filled`, or skips a ghost update fails `verify`, not the merge gate. Verus does not check the bodies of the `external_body` atomic wrappers in `../src/log/atomic.rs`, so weakening an ordering inside one passes `verify`. The proof is safety-only: storing `end` before `filled`, which makes a reader report a committed entry `Evicted`, still passes. Fix the code or extend the proof; never add an `assume`, and mark any new trusted (`external_body`) function `TRUSTED` with why.
+- A change that publishes `filled` before writing its slot, passes an order weaker than `Release` to a tracked store, reads a slot past `filled`, or skips a ghost update fails `verify`, not the merge gate. Verus does not check the bodies of the `external_body` atomic wrappers in `../src/log/atomic.rs`, so weakening an ordering inside one passes `verify`. The proof also covers visibility: every index from `base` to `end` lies in a live segment whose `filled` covers it, so storing `end` before `filled`, or retiring a segment that still holds an index at or above `base`, fails `verify`. `Read::get` reports `Evicted` only if the index was below `base`, and `None` only if it was at or past `end`, at a step of the log's ghost history no earlier than the `since` stamp its caller passes; returning `Evicted` for a live committed index fails `verify`. Fix the code or extend the proof; never add an `assume`, and mark any new trusted (`external_body`) function `TRUSTED` with why.
 
 ## Publication and registration
 
@@ -16,7 +16,7 @@ publication changes its version and preserves closure, including across wrap.
 The registration proof composes that step with the actual recheck and watch
 fast path. It assumes a drain before registration makes the publication
 visible and proves the recheck then requests a wake. For the opposite order
-the kla schedules check that the registered waiter is in the next drain.
+the klaw schedules check that the registered waiter is in the next drain.
 A fresh watch and a watch that judged the previous version must both run
 their predicate.
 

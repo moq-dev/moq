@@ -20,8 +20,12 @@ pub struct Sleep {
 	parked: Option<Waker>,
 }
 
+// Only 64-bit pointers push the queue's timer past clippy's size threshold.
 #[cfg_attr(
-	not(any(feature = "runtime", feature = "sim")),
+	all(
+		not(any(all(feature = "runtime", not(target_family = "wasm")), feature = "sim")),
+		target_pointer_width = "64"
+	),
 	expect(
 		clippy::large_enum_variant,
 		reason = "one per sleep; without `runtime` or `sim`, no other timer is as large as the queue's"
@@ -32,7 +36,7 @@ enum Timer {
 	Host(crate::clock::runtime::Timer),
 	#[cfg(feature = "sim")]
 	Sim(crate::clock::sim::Timer),
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	Installed(crate::clock::installed::Timer),
 }
 
@@ -47,7 +51,7 @@ impl Timer {
 		if let Some(timer) = crate::clock::sim::Timer::new(end) {
 			return Self::Sim(timer);
 		}
-		#[cfg(feature = "manual")]
+		#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 		if let Some(clock) = crate::clock::installed::current() {
 			return Self::Installed(crate::clock::installed::Timer::new(clock, end));
 		}
@@ -81,7 +85,7 @@ impl Sleep {
 	}
 
 	/// A sleep on an installed clock, whichever thread polls it.
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	pub(crate) fn installed(clock: crate::clock::Installed, at: Instant) -> Self {
 		Self {
 			at: Some(at),
@@ -112,7 +116,7 @@ impl Sleep {
 			Timer::Host(timer) => timer.reset(end),
 			#[cfg(feature = "sim")]
 			Timer::Sim(timer) => timer.reset(end),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Timer::Installed(timer) => timer.reset(end),
 		}
 		// The reset may come from another task than the one parked here.
@@ -136,7 +140,7 @@ impl Future for Sleep {
 			Timer::Host(timer) => timer.poll(cx),
 			#[cfg(feature = "sim")]
 			Timer::Sim(timer) => timer.poll(cx),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Timer::Installed(timer) => timer.poll(cx),
 		}
 	}
@@ -287,13 +291,16 @@ impl Interval {
 /// Run a caller-driven state machine on the ambient clock until it returns an error.
 ///
 /// `poll` is called with the current instant and returns when it next wants to be
-/// polled: `Ok(Some(at))` by `at` or on a wake, `Ok(None)` only on a wake.
+/// polled: `Ok(Some(at))` by `at` or on a wake, `Ok(None)` only on a wake. An `at` later
+/// than the one asked before takes effect once the earlier timer fires, so `poll` may be
+/// called at that earlier instant first.
 #[cfg(feature = "async")]
 pub async fn drive<E>(mut poll: impl FnMut(Instant, &crate::Waiter) -> Result<Option<Instant>, E> + Unpin) -> E {
 	let mut timer: Option<Sleep> = None;
 	crate::wait(move |waiter| {
 		loop {
-			let at = match poll(crate::clock::now(), waiter) {
+			let now = crate::clock::now();
+			let at = match poll(now, waiter) {
 				Ok(Some(at)) => at,
 				Ok(None) => {
 					timer = None;
@@ -302,7 +309,11 @@ pub async fn drive<E>(mut poll: impl FnMut(Instant, &crate::Waiter) -> Result<Op
 				Err(err) => return Poll::Ready(err),
 			};
 			let sleep = timer.get_or_insert_with(|| sleep_until(at));
-			if sleep.deadline() != at {
+			// A sleep still ahead of a later `at` only polls early, which the contract
+			// allows: keep it rather than postpone, so a deadline that moved later without
+			// waking the machine re-arms nothing until the sleep fires.
+			let armed = sleep.deadline();
+			if at < armed || (at != armed && armed <= now) {
 				sleep.reset(at);
 			}
 			if waiter.poll_future(Pin::new(sleep)).is_pending() {
@@ -329,7 +340,7 @@ mod tests {
 
 	/// An overflowed sleep keeps the backend it was created on, so resetting it
 	/// outside its runtime re-arms that runtime's timer.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	#[test]
 	fn an_overflowed_sleep_resets_on_its_own_clock() {
 		let runtime = tokio::runtime::Builder::new_current_thread()

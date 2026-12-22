@@ -1,4 +1,4 @@
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
 
@@ -329,12 +329,12 @@ fn lifecycle() {
 			|s| s.reported.is_some(),
 		),
 	];
-	kla::checker(State::new()).exact().live(&properties).unwrap();
+	klaw::checker(State::new()).exact().live(&properties).unwrap();
 	let stalled = State {
 		freeze_clock: true,
 		..State::new()
 	};
-	let Err(kla::Error::Violation(v)) = kla::checker(stalled).live(&properties) else {
+	let Err(klaw::Error::Violation(v)) = klaw::checker(stalled).live(&properties) else {
 		panic!("missed a stalled clock")
 	};
 	assert_eq!(v.rule, "EventuallyConnectsOrFails");
@@ -344,6 +344,6 @@ fn lifecycle() {
 		|s| s.now != Instant::ZERO && s.reported == Some(Error::Timeout),
 	];
 	for goal in goals {
-		assert!(kla::checker(State::new()).find(|s, _| goal(s)).unwrap().is_some());
+		assert!(klaw::checker(State::new()).find(|s, _| goal(s)).unwrap().is_some());
 	}
 }

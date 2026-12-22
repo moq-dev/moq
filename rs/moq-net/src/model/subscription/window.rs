@@ -819,7 +819,6 @@ impl Window {
 	}
 
 	/// The range keyed `key`, as given.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn range(&self, key: u64) -> Option<&Range> {
 		self.ranges.get(&key)
 	}
@@ -858,7 +857,6 @@ impl Window {
 	/// Whether group `key` is read through ranges that end alone: the window ends, or every placed
 	/// span reading it does. A range not placed yet reads nothing until it is, so it neither
 	/// counts nor exempts.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn reads_bounded(&self, key: u64) -> bool {
 		if self.end().is_some() {
 			return true;
@@ -877,7 +875,7 @@ impl Window {
 
 	/// Look up each requested range once for all streaming groups. A pending join
 	/// provisionally covers everything through its end until its placement arrives.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn coverage<'a>(
 		&self,
 		ids: impl Iterator<Item = u64>,
@@ -903,7 +901,7 @@ impl Window {
 
 	/// Changes whenever a span is placed or placed anew, by an edit or as what it waited on
 	/// arrives, so it changes whenever [`Self::coverage`] may report other groups.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn revision(&self) -> u64 {
 		self.revision
 	}
@@ -991,7 +989,6 @@ impl Window {
 
 	/// The live joins still waiting on an answer, with their lag, end, budget, and the join
 	/// tick each was added at: what a received copy asks its upstream to place.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn joins(&self) -> impl Iterator<Item = (Option<Duration>, Option<u64>, Duration, u64)> + '_ {
 		self.reaching.iter().filter_map(|key| {
 			let range = self.ranges.get(key)?;
@@ -1188,7 +1185,7 @@ impl Window {
 
 	/// The range keyed `key` while its time start waits on the groups held to place it: that
 	/// time, and the exclusive end it resolved to, `None` while it stays open.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn waiting_key(&self, key: u64) -> Option<(u64, Option<u64>)> {
 		let span = self.spans.get(&key)?;
 		span.waits_on().map(|time| (time, span.end))
@@ -1387,6 +1384,11 @@ impl Window {
 			let looking = self.spans[key].lookup();
 			(looking.time, looking.floor)
 		})
+	}
+
+	/// Whether any span is still looking up `time`.
+	pub fn looking_up(&self, time: u64) -> bool {
+		self.looking.range((time, 0)..=(time, u64::MAX)).next().is_some()
 	}
 
 	/// A live group arrived while a lookup was out. Keep asking if an intervening gap

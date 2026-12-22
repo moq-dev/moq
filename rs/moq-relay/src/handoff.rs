@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
 	/// A Unix socket where this relay serves its sockets to the relay that replaces
 	/// it, and where it first looks for the relay it replaces. Unset disables handoff.
-	/// Needs `runtime.workers`, since the QUIC port is handed on as a reuseport group.
+	/// Refuses `runtime.workers = "shared"`, since the QUIC port is handed on as a reuseport group.
 	#[usage(
 		long = "handoff-socket",
 		name = "handoff-socket",
@@ -507,7 +507,9 @@ mod imp {
 			};
 			// A predecessor gone already is noticed as the connection's end.
 			match send(predecessor, &[TOOK], &[]).await {
-				Ok(()) => tracing::info!("serving beside the relay this one replaces; it drains now"),
+				Ok(()) => tracing::info!(
+					"serving beside the relay this one replaces; it will drain once its stream listeners stop"
+				),
 				Err(err) => tracing::warn!(%err, "the relay this one replaces is gone"),
 			}
 		}
@@ -580,7 +582,6 @@ mod imp {
 							Ok(()) => {
 								successor = Some(stream);
 								handed.send_replace(true);
-								drain.start();
 							}
 							Err(err) => {
 								tracing::warn!(err = %format!("{err:#}"), "a relay failed to take over");

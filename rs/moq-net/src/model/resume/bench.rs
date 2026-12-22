@@ -69,6 +69,7 @@ impl SkipSwitch {
 	pub fn switch(self) {
 		self.routes.serve(self.incoming.consume());
 		for mut reader in self.readers {
+			#[expect(clippy::panic, reason = "the benchmark injects a skip before reading it")]
 			let Poll::Ready((run, track::Hole::Skip)) = reader.poll_drop(&kio::Waiter::noop()) else {
 				panic!("expected the incoming skip")
 			};

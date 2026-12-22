@@ -88,7 +88,7 @@ export class Connection implements Session {
 	#quic: WebTransport;
 
 	// Whether this side opened the session. Only a server may name a redirect, and only
-	// the dialing side fails loud on a publication its grant does not cover.
+	// the dialing side reports a publication its grant does not cover.
 	#client: boolean;
 
 	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
@@ -244,6 +244,7 @@ export class Connection implements Session {
 			cluster,
 			hidden,
 			goaway: this.#goaway,
+			liveness,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			link: { cost: linkCost ?? Cost.zero, priority },
@@ -252,6 +253,8 @@ export class Connection implements Session {
 			consume: (path) => this.#subscriber.consume(path),
 			// SOLICIT only governs unsolicited advertisements.
 			exclusive: true,
+			// No message ends the peer's routes before its close.
+			onPeerLeaving: () => () => {},
 			leave: () => {
 				if (this.#phase.kind !== "open") return;
 				this.#phase = { kind: "leaving" };
@@ -344,7 +347,7 @@ export class Connection implements Session {
 				this.#runDatagrams(),
 				this.#publisher.runPublishNamespaces(),
 			];
-			// Fail loud on a publication our grant never covers, once the peer has answered the
+			// Report a publication our grant never covers, once the peer has answered the
 			// credential we presented at setup.
 			if (this.#client) tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
 			await Promise.all(tasks);
@@ -363,12 +366,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
 	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.Options): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	wireRoutes(prefix?: Path.Valid, options?: announce.Options): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	/** Accepts request streams and dispatches them. */

@@ -8,9 +8,7 @@ secret is removed and revoked.
 
 ## Plan
 
-Moved to m2 on 2026-11-05 (/quest-unblock), with
-[crates.io trusts the workflow](/quest/0.22.0/crates-trusted-publisher.md), which
-waits on the cut's first publishes.
+Moved to m2 on 2026-11-05 (/quest-unblock) behind the cut's first publishes. All published crates now have crates.io trusted publishers configured for `moq-dev/moq`, workflow `release-rs.yml`, and environment `publish`.
 
 
 Moved from m2 to m1 on 2026-10-29 (maintainer): after
@@ -31,10 +29,6 @@ authentication Action is needed.
   the repository secret and revoke the token on crates.io.
 - This removes a reusable credential; it does not protect against a
   compromised authorized workflow.
-
-## Required
-
-- [crates.io trusts the workflow](/quest/0.22.0/crates-trusted-publisher.md) - every published crate has the trusted publisher configured
 
 ## Related
 

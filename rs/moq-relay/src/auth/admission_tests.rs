@@ -155,7 +155,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 #[tokio::test(start_paused = true)]
 async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		enabled: true,
+		mode: Some(crate::stats::Mode::Full),
 		..Default::default()
 	}))
 	.unwrap();
@@ -190,7 +190,7 @@ async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 	tokio::time::pause();
 	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		enabled: true,
+		mode: Some(crate::stats::Mode::Full),
 		..Default::default()
 	}))
 	.unwrap();
@@ -284,4 +284,66 @@ async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
 		panic!("an uncapped gateway admitted a subscribe cap");
 	};
 	unenforced(err);
+}
+
+fn tunnel(dial: &[&str], accept: &[&str]) -> Grant {
+	let mut grant = Grant::default();
+	grant.dial = prefixes(dial);
+	grant.accept = prefixes(accept);
+	grant
+}
+
+/// Tunnel rights alone admit a session, on every scoping path, with no origin to read or
+/// publish. A SETUP role asks for a MoQ direction, which they do not grant, and a mount the
+/// origin refuses still admits nothing.
+#[tokio::test]
+async fn a_tunnel_only_grant_admits_without_an_origin() {
+	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
+	for grant in [tunnel(&["svc"], &[]), tunnel(&[], &["svc"])] {
+		let admit = |grant: Grant, role: Option<Role>| {
+			let cluster = &cluster;
+			async move {
+				let (auth, mut admissions) = auth::Auth::embedded("edge");
+				let mut request = auth.request(Transport::Quic, "/room");
+				request.role = role;
+				let (admitted, ()) = tokio::join!(cluster.admit(&auth, request), async {
+					admissions.next().await.unwrap().grant(lease::Consumer::fixed(grant));
+				});
+				admitted
+			}
+		};
+		let admitted = admit(grant.clone(), None).await.unwrap();
+		assert!(admitted.publisher.is_none() && admitted.subscriber.is_none());
+		assert_eq!(admitted.lease.granted().dial, grant.dial);
+		assert_eq!(admitted.lease.granted().accept, grant.accept);
+
+		for role in [Role::Publisher, Role::Subscriber] {
+			assert!(matches!(
+				admit(grant.clone(), Some(role)).await,
+				Err(auth::Error::Forbidden(_))
+			));
+		}
+		let mut chained = grant;
+		chained.mounts.insert(".svc".into(), "a".into());
+		chained.mounts.insert(".svc/x".into(), "b".into());
+		assert!(matches!(admit(chained, None).await, Err(auth::Error::Forbidden(_))));
+	}
+}
+
+/// Without a session to re-authorize, narrower tunnel rights end a lease as narrower media
+/// rights do, and wider ones do not.
+#[tokio::test]
+async fn a_sessionless_lease_ends_on_narrower_tunnels() {
+	use futures::FutureExt;
+	for (narrow, wide) in [
+		(tunnel(&["svc/one"], &[]), tunnel(&["svc"], &[])),
+		(tunnel(&["svc"], &[]), tunnel(&["svc"], &["shell"])),
+	] {
+		let (producer, consumer) = lease::Producer::new(wide);
+		let mut lease = auth::Lease::new("/room", consumer).unwrap();
+		producer.update(tunnel(&["svc", "job"], &["shell"]));
+		assert!(lease.ended().now_or_never().is_none(), "wider rights ended the lease");
+		producer.update(narrow);
+		assert_eq!(lease.ended().await, lease::Reason::Narrowed);
+	}
 }

@@ -13,11 +13,11 @@ a group we stop the viewer process for half a second while the publisher
 keeps sending, resume it and let it close its sessions. We sample half a second later,
 at the same point in teardown each time.
 
-The relay keeps a five-second cache window. Two Tokio threads keep the
-number of allocator arenas comparable across hosts. The io_uring run adds
-one worker, whose local tasks are outside Tokio's count. On SIGUSR1, the relay sums
-the workers' task gauges and reports that count alongside Tokio's live
-tasks and jemalloc's allocated and resident bytes. Heap profiles sample sparsely
+The relay keeps a five-second cache window. Two Tokio threads, plus two QUIC
+workers on Tokio or one on io_uring, keep the number of allocator arenas
+comparable across hosts. On SIGUSR1, the relay sums the workers' live tasks
+and reports that count alongside the main runtime's and jemalloc's allocated
+and resident bytes. Heap profiles sample sparsely
 (one allocation per 64 MiB on average) to limit the profiler's own growth.
 The heap counters are exact regardless of that rate. The sampler also
 records Linux VmRSS, open descriptors and I/O counters.
@@ -32,12 +32,14 @@ cannot catch it. The other patches leak a descriptor at admission, park a
 Tokio task at teardown or park a local task on every accepted connection.
 Check that each seeded measure says `GROWING` independently.
 
-Grade the first 50 samples after 180 seconds of warm-up (about 255 seconds
-in all). Theil–Sen limits are 12 KiB/s for live heap, 64 KiB/s for RSS and
-zero for descriptor and task counts. Four late sessions every 1.5 seconds
-leave about 21 KiB/s of leaked heap in the mutation. RSS includes allocator
-retention and varies more. The RSS mutation adds about 85 KiB/s. Leaks
-below the limits can pass.
+Grade the first 100 samples after 180 seconds of warm-up (about 430 seconds
+in all). Theil–Sen limits are 12 KiB/s for live heap and 64 KiB/s for RSS.
+Descriptor and task counts churn in a bounded band, so they fail when the
+later half's lowest count exceeds the earlier half's highest. Four late
+sessions every 1.5 seconds leave about 21 KiB/s of leaked heap in the
+mutation. RSS includes allocator retention and varies more. The RSS mutation
+adds about 85 KiB/s. Leaks below the limits, and count leaks smaller than
+the band's width, can pass.
 
 To recalibrate, retain clean and mutated runs with `HARNESS_KEEP=1`. Replay
 `test/lib/growth.py judge` on prefixes of the JSONL files, varying the warm-up

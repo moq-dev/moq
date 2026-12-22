@@ -19,7 +19,7 @@ async fn relay(name: &str, peers: Vec<Peer>, version: &str) -> (url::Url, Regist
 	config.connect.version = vec![version.parse().unwrap()];
 	config.cluster.connect = peers;
 	config.cluster.tier = Some("internal".into());
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some(name.into());
 	config.stats.interval = Some(Duration::from_secs(3600).into());
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);

@@ -54,6 +54,8 @@ pub struct ClaimBench {
 	live: VecDeque<u64>,
 	/// The Announce ID the next START takes.
 	next: u64,
+	/// The identity of the newest claim.
+	last: Option<Identity>,
 	_peer: crate::transport::memory::Session,
 	_driver: crate::origin::Driver,
 }
@@ -97,6 +99,13 @@ impl ClaimBench {
 		self.subscriber.origin.reader_identity(&Self::shared(self.bytes))
 	}
 
+	/// Whether the newest claim at the stacked path serves a path there that the origin may be
+	/// asked for, as an answer judges each claim it tells a lite-07 peer.
+	pub fn serves(&self) -> bool {
+		let identity = self.last.as_ref().expect("a claim started");
+		(self.subscriber.origin.consume()).serves(&Self::shared(self.bytes), identity, None) != Some(false)
+	}
+
 	/// Narrow then restore our limit without disturbing any stacked claim.
 	pub fn limit(&mut self) {
 		let limit = Permit::limited(crate::Prefix::try_from(SHARED).unwrap().into());
@@ -136,6 +145,25 @@ impl ClaimBench {
 
 	/// Start `claims` claims laid out as `shape`, each at a path of about `bytes` bytes.
 	pub fn new(claims: usize, shape: ClaimShape, bytes: usize) -> Self {
+		Self::build(claims, shape, bytes, &[])
+	}
+
+	/// One claim at the stacked path, shown one segment beneath where it was made, on a session
+	/// whose origin is limited to that path and `paths` exact paths beneath it, so the claim is
+	/// filed at every one of them.
+	pub fn nested(paths: usize) -> Self {
+		let shared = Self::shared(16);
+		let exact: Vec<Path> = std::iter::once(shared.clone())
+			.chain((0..paths).map(|n| shared.join(&Path::new(&format!("{n:x}")).unwrap()).unwrap()))
+			.collect();
+		let mut bench = Self::build(0, ClaimShape::Shared, 16, &exact);
+		bench.claim(shared, 1);
+		bench.pump();
+		bench
+	}
+
+	/// [`Self::new`], on an origin limited to the `exact` paths when there are any.
+	fn build(claims: usize, shape: ClaimShape, bytes: usize, exact: &[Path]) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		// A relay's origin, which forwards.
 		let config = crate::origin::Config {
@@ -158,6 +186,10 @@ impl ClaimBench {
 						.routes(),
 				)
 			}
+		};
+		let origin = match exact.is_empty() {
+			true => origin,
+			false => origin.scope_exact("", exact).expect("the exact paths are in scope"),
 		};
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::clock::Deadlines::new(kio::clock::Instant::now()),
@@ -189,6 +221,7 @@ impl ClaimBench {
 			bytes,
 			live: VecDeque::new(),
 			next: 0,
+			last: None,
 			_peer: peer,
 			_driver: driver,
 		};
@@ -204,6 +237,18 @@ impl ClaimBench {
 		}
 		this.pump();
 		this
+	}
+
+	/// Change the oldest claim's cost, which keeps it filed where it is, serving the change into
+	/// the origin.
+	pub fn reprice(&mut self) {
+		let id = *self.live.front().expect("a live claim");
+		let mut claim = self.routed.claims[&id].claim.clone();
+		claim.cost ^= 1;
+		self.routed
+			.receive(Wire::Change { id, claim })
+			.expect("a live claim changes");
+		self.pump();
 	}
 
 	/// End the oldest claim and start a fresh one, serving both into the origin.
@@ -222,11 +267,18 @@ impl ClaimBench {
 
 	/// Start a claim at `path` as the next Announce ID, live until churned.
 	fn announce(&mut self, path: Path) {
+		self.claim(path, 0);
+	}
+
+	/// [`Self::announce`], for a claim shown `above` segments beneath where it was made.
+	fn claim(&mut self, path: Path, above: u64) {
+		let identity = Identity::random();
+		self.last = Some(identity.clone());
 		let start = Wire::Start {
 			suffix: PathRef::literal(path),
-			identity: Identity::random(),
+			identity,
 			claim: Claim {
-				item: Attr { epoch: 0, above: 0 },
+				item: Attr { epoch: 0, above },
 				cost: 0,
 				priority: i8::MAX,
 				draining: false,

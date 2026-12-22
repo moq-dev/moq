@@ -1565,7 +1565,7 @@ mod tests {
 		let original = serde_json::to_value(&key).unwrap();
 		for field in ["d", "p", "q", "dp", "dq", "qi"] {
 			let mut incomplete = original.clone();
-			incomplete.as_object_mut().unwrap().remove(field);
+			incomplete.as_object_mut().unwrap().retain(|k, _| k != field);
 			// A verify-only import must not silently discard malformed private material.
 			incomplete["key_ops"] = serde_json::json!(["verify"]);
 			let error = serde_json::from_value::<Key>(incomplete).expect_err(field);

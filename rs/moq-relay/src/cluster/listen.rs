@@ -7,10 +7,22 @@ use std::path::PathBuf;
 /// certificate chaining to [`root`](Self::root), so the public listener need
 /// ask no client for one.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
+	/// Maximum simultaneous pre-handshake connections accepted from one source IPv4 address or
+	/// IPv6 /64 prefix.
+	/// Address validation is always enabled for the cluster listener.
+	#[usage(
+		name = "cluster-listen-max-handshakes-per-source",
+		long = "cluster-listen-max-handshakes-per-source",
+		env = "MOQ_CLUSTER_LISTEN_MAX_HANDSHAKES_PER_SOURCE",
+		setting = "cluster.listen.max_handshakes_per_source",
+		default = "4"
+	)]
+	#[serde(skip_serializing_if = "is_default_max_handshakes_per_source")]
+	pub max_handshakes_per_source: usize,
 	/// Override the process-default rustls provider for this cluster listener.
 	#[usage(skip)]
 	#[serde(skip)]
@@ -31,7 +43,7 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bind: Option<moq_tokio::listen::Bind>,
 
-	/// Certificate(s) the cluster listener serves, selected by SNI like `--listen-tls-cert`.
+	/// Certificate(s) the cluster listener serves, defaulting with the key to the listen.tls files.
 	#[usage(
 		name = "cluster-listen-cert",
 		long = "cluster-listen-cert",
@@ -72,6 +84,25 @@ pub struct Config {
 	pub root: Vec<PathBuf>,
 }
 
+fn is_default_max_handshakes_per_source(value: &usize) -> bool {
+	*value == Config::default().max_handshakes_per_source
+}
+
+const DEFAULT_MAX_HANDSHAKES_PER_SOURCE: usize = 4;
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			provider: None,
+			bind: None,
+			cert: Vec::new(),
+			key: Vec::new(),
+			root: Vec::new(),
+			max_handshakes_per_source: DEFAULT_MAX_HANDSHAKES_PER_SOURCE,
+		}
+	}
+}
+
 // Like web::Https, these settings only forward the provider to the TLS builder.
 impl std::panic::UnwindSafe for Config {}
 impl std::panic::RefUnwindSafe for Config {}
@@ -92,12 +123,16 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(
-			!self.cert.is_empty() && !self.key.is_empty(),
-			"--cluster-listen needs --cluster-listen-cert and --cluster-listen-key"
+			!self.cert.is_empty() && self.cert.len() == self.key.len(),
+			"--cluster-listen needs --cluster-listen-cert and --cluster-listen-key in pairs (both default to --listen-tls-cert and --listen-tls-key)"
 		);
 		anyhow::ensure!(
 			!self.root.is_empty(),
 			"--cluster-listen needs --cluster-listen-root: it refuses every client without a certificate"
+		);
+		anyhow::ensure!(
+			self.max_handshakes_per_source > 0,
+			"cluster.listen.max_handshakes_per_source must be greater than zero"
 		);
 		Ok(())
 	}
@@ -117,6 +152,10 @@ impl Config {
 		listen.preferred_v4 = None;
 		listen.preferred_v6 = None;
 		listen.lb = Default::default();
+		listen.pre_handshake = Some(moq_tokio::listen::PreHandshake {
+			max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
+				.expect("cluster listener admission was validated"),
+		});
 		let mut tls = moq_tokio::tls::Listen::default();
 		tls.provider = self.provider.clone();
 		tls.cert = self.cert.clone();
@@ -172,6 +211,9 @@ mod tests {
 		let mut config = listen();
 		config.bind = None;
 		refuse(config, "need --cluster-listen");
+		let mut config = listen();
+		config.max_handshakes_per_source = 0;
+		refuse(config, "must be greater than zero");
 	}
 
 	/// The listener requires a certificate and drops what belongs to the public port.
@@ -198,5 +240,9 @@ mod tests {
 		assert!(server.tls.require);
 		assert_eq!(server.tls.cert, listen().cert);
 		assert_eq!(server.tls.root, listen().root);
+		assert_eq!(
+			server.pre_handshake.as_ref().unwrap().max_per_source.get(),
+			DEFAULT_MAX_HANDSHAKES_PER_SOURCE
+		);
 	}
 }

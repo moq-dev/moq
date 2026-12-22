@@ -1,4 +1,5 @@
-import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { type Dispose, Once } from "@moq/signals";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
@@ -123,6 +124,7 @@ for (const [name, alpn] of [
 	["ietf-19", Ietf.ALPN.DRAFT_18],
 ]) {
 	test(`${name}: the frames of one long group leave no listener behind`, async () => {
+		onTestFinished(new Manual().install().close);
 		const { producer, track, close } = await session(alpn);
 		const group = hooks.appendNext(producer);
 
@@ -143,6 +145,7 @@ for (const [name, alpn] of [
 	});
 
 	test(`${name}: single-frame groups leave no listener behind`, async () => {
+		onTestFinished(new Manual().install().close);
 		const { producer, track, close } = await session(alpn);
 
 		const send = async (count: number, offset: number) => {

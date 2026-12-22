@@ -48,7 +48,6 @@ impl Hole {
 	}
 
 	/// This verdict, judged within the exclusive group end `cap`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn capped(mut self, cap: Option<u64>) -> Self {
 		if let Self::Old { cap: judged, .. } = &mut self {
 			*judged = cap;
@@ -65,11 +64,11 @@ impl Hole {
 		}
 	}
 
-	/// The error a reader waiting on the key ends with: a key never produced, or dropped, is
-	/// simply not found.
+	/// The stream error a reader waiting on the key ends with.
 	pub fn error(&self) -> StreamError {
 		match self {
-			Self::Skip | Self::Drop => StreamError::NotFound,
+			Self::Skip => StreamError::Skip,
+			Self::Drop => StreamError::NotFound,
 			Self::Old { .. } => StreamError::Old,
 		}
 	}

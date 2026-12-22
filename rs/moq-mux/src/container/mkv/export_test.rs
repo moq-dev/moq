@@ -24,7 +24,13 @@ const RECORDING_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(
 
 /// An AVC rendition that declares a reorder depth of two.
 fn declared_avc() -> Live {
-	Live::new(".avc1", |catalog, name| {
+	pyramid_avc(Some(2))
+}
+
+/// An AVC rendition whose SPS declares a reorder depth of two at 25 fps, with the catalog
+/// `reorder` given.
+fn pyramid_avc(reorder: Option<u8>) -> Live {
+	Live::new(".avc1", move |catalog, name| {
 		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 			profile: 100,
 			constraints: 0,
@@ -33,7 +39,7 @@ fn declared_avc() -> Live {
 		});
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
-		config.reorder = Some(2);
+		config.reorder = reorder;
 		config.container = hang::catalog::Container::Legacy;
 		config.description = Some(
 			crate::codec::h264::build_avcc(
@@ -139,6 +145,62 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 	assert_eq!(
 		timestamps,
 		[0, 160, 80, 0, 40, 120, 120, 400, 560, 480, 400, 440, 520, 520]
+	);
+}
+
+/// A rendition whose catalog declares no reorder, presenting from PTS zero, decodes its leading
+/// frames the SPS's reorder delay before zero, so audio at zero orders after them rather than
+/// between frames bunched at zero.
+#[tokio::test(start_paused = true)]
+async fn inferred_reorder_starts_before_zero() {
+	let mut live = pyramid_avc(None);
+	let mut audio = add_aac(&mut live);
+	for (index, timestamp) in [0, 160, 80, 40, 120].into_iter().enumerate() {
+		live.track.write(video_frame(timestamp * 1_000, index == 0)).unwrap();
+	}
+	for timestamp in [0, 40_000] {
+		audio.write(raw_frame(timestamp, b"audio", true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let _finished = audio.finish().unwrap();
+	live.catalog.finish().unwrap();
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(
+			crate::container::Delay::default()
+				.with_min(std::time::Duration::from_secs(5))
+				.with_max(std::time::Duration::from_secs(5)),
+		)
+		.with_fragment_duration(std::time::Duration::ZERO)
+		.with_replay();
+	export.next().await.unwrap().unwrap();
+	let mut blocks = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		let mut cursor = Cursor::new(chunk);
+		let mut base = 0;
+		for tag in WebmIterator::new(&mut cursor, &[]) {
+			match tag.unwrap() {
+				MatroskaSpec::Timestamp(timestamp) => base = timestamp as i64,
+				MatroskaSpec::SimpleBlock(bytes) => {
+					let block = SimpleBlock::try_from(bytes.as_slice()).unwrap();
+					let kind = if block.raw_frame_data() == b"audio" { 'a' } else { 'v' };
+					blocks.push((kind, base + i64::from(block.timestamp)));
+				}
+				_ => {}
+			}
+		}
+	}
+	// The SPS's depth of two at 40 ms: the video decodes at -80, -40, 0, 40 and 80 ms.
+	assert_eq!(
+		blocks,
+		[
+			('v', 0),
+			('v', 160),
+			('v', 80),
+			('a', 0),
+			('v', 40),
+			('a', 40),
+			('v', 120),
+		]
 	);
 }
 
@@ -913,6 +975,12 @@ async fn a_moved_rendition_continues_on_its_new_track() {
 		}
 
 		moving.point(track, broadcast, SPS);
+		// Showing the picture at another aspect decodes the same.
+		{
+			let mut catalog = moving.catalog.modify(None).unwrap();
+			let config = catalog.video.renditions.get_mut(Moving::RENDITION).unwrap();
+			(config.display_aspect_width, config.display_aspect_height) = (Some(16), Some(9));
+		}
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let next = match broadcast {
 			None => &mut moving.b,
@@ -988,6 +1056,15 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		live.track.write(video_frame(100_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let mut replacement = replacement.unwrap_or_else(|| add_aac(&mut live));
+		// The new microphone is captioned in another language, which decodes the same.
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.audio
+			.renditions
+			.get_mut(replacement.name())
+			.unwrap()
+			.lang = Some("es".into());
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		for ms in [200, 220, 240] {
 			replacement.write(raw_frame(ms * 1000, b"new", true)).unwrap();
@@ -1176,6 +1253,37 @@ async fn a_rendition_moved_to_a_cmaf_track_fails() {
 		matches!(&err, crate::Error::Mkv(crate::container::mkv::Error::UnsupportedCmafTrack { name, .. }) if name == Moving::RENDITION),
 		"{err:?}"
 	);
+}
+
+/// Blocks whose size takes one byte more to state than the one before parse back whole, alone and
+/// sharing a cluster.
+#[tokio::test(start_paused = true)]
+async fn blocks_around_each_size_width_parse_back() {
+	// A block adds four bytes to its payload, and a width's last value is reserved.
+	let sizes = [
+		1, 122, 123, 124, 16_378, 16_379, 16_380, 2_097_146, 2_097_147, 2_097_148,
+	];
+	for duration in [None, Some(std::time::Duration::ZERO)] {
+		let mut live = declared_avc();
+		let mut expected = Vec::new();
+		for (index, size) in sizes.into_iter().enumerate() {
+			let mut frame = raw_frame(index as u64 * 40_000, b"", index == 0);
+			frame.payload = vec![index as u8; size].into();
+			expected.push(frame.payload.to_vec());
+			live.track.write(frame).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		live.catalog.finish().unwrap();
+		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_fragment_duration(duration);
+		let mut mkv = Vec::new();
+		while let Some(chunk) = export.next().await.unwrap() {
+			mkv.extend_from_slice(&chunk);
+		}
+		let payloads: Vec<_> = blocks(mkv).into_iter().map(|(_, payload)| payload).collect();
+		assert!(payloads == expected, "duration={duration:?}");
+	}
 }
 
 /// SimpleBlock count of one cluster, parsed behind the file header.
@@ -1654,4 +1762,380 @@ async fn live_reordered_video_keeps_every_frame() {
 		count(chunk);
 	}
 	assert_eq!(blocks, order.len());
+}
+
+/// Live B-frames of 720p H.264 High at level 3.1 that declare no timing, paced at 25 fps behind a
+/// 100 ms delay: the decode clock holds each picture until the level's five follow it, 200 ms, so
+/// a picture is released two delays after it was read. Judged by its release, the opening keyframe
+/// and every picture after it stay on time, starting a second in or at zero, where the opening
+/// pictures decode before the timeline's start.
+#[tokio::test(start_paused = true)]
+async fn paced_untimed_video_keeps_every_frame_behind_a_short_delay() {
+	for start in [1_000_000, 0] {
+		paced_untimed_video(start).await;
+	}
+}
+
+async fn paced_untimed_video(start: u64) {
+	use std::time::Duration;
+	let frame = 40_000;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+	let order: Vec<u64> = (0..10u64)
+		.flat_map(|group| pyramid.map(|i| start + (group * 9 + i) * frame))
+		.collect();
+	let mut blocks = 0;
+	let mut count = |chunk: Bytes| {
+		let mut cursor = Cursor::new(chunk);
+		blocks += WebmIterator::new(&mut cursor, &[])
+			.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+			.count();
+	};
+	for (index, &pts) in order.iter().enumerate() {
+		if index > 0 {
+			tokio::time::advance(Duration::from_micros(frame)).await;
+		}
+		live.track.write(video_frame(pts, index % 9 == 0)).unwrap();
+		tokio::task::yield_now().await;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			count(chunk.unwrap().unwrap());
+		}
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		count(chunk);
+	}
+	assert_eq!(blocks, order.len(), "starting at {start}");
+}
+
+/// Untimed High video beside audio, behind a 100 ms delay, whose opening keyframe is read just as
+/// the acquisition the audio began reaches its two-delay deadline: the export sees the decode clock
+/// holding that keyframe before it ends the acquisition, so it waits for the keyframe's release
+/// rather than anchoring on the audio and judging every picture late.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_read_at_the_acquisition_deadline_keeps_every_frame() {
+	use crate::container::test_util::{Live, PPS, SPS, raw_frame, video_frame};
+	use hang::catalog::{AAC, AudioConfig, Container};
+	use std::time::Duration;
+	let frame = 40_000;
+	let delay = Duration::from_millis(100);
+	let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+	config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+	config.container = Container::Legacy;
+	let mut live = Live::audio(config);
+	let mut video = live.add_track(".avc1", |catalog, name| {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		});
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.container = Container::Legacy;
+		config.description =
+			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
+	});
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	// The header declares both tracks from the catalog alone.
+	export.next().await.unwrap().unwrap();
+	let mut blocks = 0;
+	let mut count = |chunk: Bytes| {
+		let mut cursor = Cursor::new(chunk);
+		blocks += WebmIterator::new(&mut cursor, &[])
+			.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+			.count();
+	};
+	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+	// The video starts two delays, five frames, into the audio.
+	let lead = 2 * delay.as_micros() as u64 / frame;
+	let pictures: Vec<u64> = (0..4u64)
+		.flat_map(|group| pyramid.map(|i| 1_000_000 + (lead + group * 9 + i) * frame))
+		.collect();
+	let ticks = lead + pictures.len() as u64;
+	for tick in 0..ticks {
+		if tick > 0 {
+			tokio::time::advance(Duration::from_micros(frame)).await;
+		}
+		live.track
+			.write(raw_frame(1_000_000 + tick * frame, b"audio", true))
+			.unwrap();
+		if let Some(index) = tick.checked_sub(lead) {
+			let index = index as usize;
+			video
+				.write(video_frame(pictures[index], index.is_multiple_of(9)))
+				.unwrap();
+		}
+		tokio::task::yield_now().await;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			count(chunk.unwrap().unwrap());
+		}
+	}
+	live.track.finish_in_place().unwrap();
+	let _finished = video.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		count(chunk);
+	}
+	assert_eq!(blocks, ticks as usize + pictures.len());
+}
+
+/// One untimed 720p High keyframe behind a 100 ms delay, then silence from a source that stays
+/// open, as a static screen share's encoder sends nothing: the decode clock holding it for the
+/// level's five pictures finds it overdue on its own timer, so it goes out rather than waiting
+/// for pictures that never come.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_held_for_reordering_goes_out_through_silence() {
+	use std::time::Duration;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	// The header, declared once the keyframe carries the codec config.
+	export.next().await.unwrap().unwrap();
+	let silence = Duration::from_secs(10);
+	let cluster = kio::clock::timeout(silence, export.next())
+		.await
+		.expect("the keyframe went out through the silence")
+		.unwrap()
+		.expect("the export continues");
+	let blocks = WebmIterator::new(&mut Cursor::new(cluster), &[])
+		.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+		.count();
+	assert_eq!(blocks, 1);
+}
+
+/// An untimed keyframe held by a picture-counting clock still settles through silence after a
+/// catalog update refreshes timing fields (clearing the cached bound).
+#[tokio::test(start_paused = true)]
+async fn untimed_video_held_for_reordering_settles_when_catalog_adds_timing() {
+	use std::time::Duration;
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(Duration::ZERO);
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	// Emit the header, then poll once so the keyframe enters the picture-counting clock.
+	export.next().await.unwrap().unwrap();
+	assert!(export.poll_next(&kio::Waiter::noop()).is_pending());
+
+	// A catalog timing edit clears `track.reorder`; recomputing the bound must keep the held
+	// keyframe settling on its silence timer instead of leaving `track.reorder` unset.
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.framerate = Some(30.0);
+	}
+	let cluster = kio::clock::timeout(Duration::from_secs(10), export.next())
+		.await
+		.expect("the timing update kept the held keyframe settling")
+		.unwrap()
+		.expect("the export continues");
+	let blocks = WebmIterator::new(&mut Cursor::new(cluster), &[])
+		.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
+		.count();
+	assert_eq!(blocks, 1);
+}
+
+/// The fields of every TrackEntry in `mkv`.
+fn track_entries(mkv: &[u8]) -> Vec<Vec<MatroskaSpec>> {
+	WebmIterator::new(&mut Cursor::new(mkv), &[MatroskaSpec::Tracks(Master::Start)])
+		.filter_map(|tag| match tag.unwrap() {
+			MatroskaSpec::Tracks(Master::Full(entries)) => Some(entries),
+			_ => None,
+		})
+		.flatten()
+		.map(|entry| match entry {
+			MatroskaSpec::TrackEntry(Master::Full(fields)) => fields,
+			other => panic!("expected a TrackEntry, got {other:?}"),
+		})
+		.collect()
+}
+
+/// The catalog an import of `mkv` publishes.
+fn reimport(mkv: &[u8]) -> crate::catalog::hang::Catalog {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	import.decode(mkv).unwrap();
+	catalog.snapshot()
+}
+
+/// Every track states its language, since an omitted one means English, and the exact tag survives.
+#[tokio::test(start_paused = true)]
+async fn languages_round_trip() {
+	for (lang, language, ietf, restored) in [
+		(Some("en"), "eng", Some("en"), Some("en")),
+		(Some("es"), "spa", Some("es"), Some("es")),
+		(Some("es-419"), "spa", Some("es-419"), Some("es-419")),
+		(Some("fr-CA"), "fre", Some("fr-CA"), Some("fr-CA")),
+		(Some("x-dub"), "und", Some("x-dub"), Some("x-dub")),
+		(Some("not a tag"), "und", None, None),
+		(None, "und", None, None),
+	] {
+		let mut live = Live::avc3();
+		let mut audio = add_aac(&mut live);
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.audio
+			.renditions
+			.get_mut(audio.name())
+			.unwrap()
+			.lang = lang.map(str::to_owned);
+		live.track.write(video_frame(0, true)).unwrap();
+		audio.write(raw_frame(0, b"aac", true)).unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let stated: Vec<_> = track_entries(&mkv)
+			.into_iter()
+			.map(|fields| {
+				let language = fields.iter().find_map(|field| match field {
+					MatroskaSpec::Language(v) => Some(v.clone()),
+					_ => None,
+				});
+				let ietf = fields.iter().find_map(|field| match field {
+					MatroskaSpec::LanguageIETF(v) => Some(v.clone()),
+					_ => None,
+				});
+				(language.expect("a stated language"), ietf)
+			})
+			.collect();
+		let audio = (language.to_string(), ietf.map(str::to_owned));
+		assert_eq!(stated, [("und".to_string(), None), audio], "{lang:?}");
+
+		let catalog = reimport(&mkv);
+		let config = catalog.audio.renditions.values().next().unwrap();
+		assert_eq!(config.lang.as_deref(), restored, "{lang:?}");
+	}
+}
+
+/// A display aspect that differs from the coded picture's survives exactly, as a size in pixels no
+/// smaller than the picture.
+#[tokio::test(start_paused = true)]
+async fn display_aspect_round_trips() {
+	for (aspect, display) in [
+		(Some((16, 11)), Some((352, 242))),
+		(Some((16, 9)), Some((432, 243))),
+		(Some((1, 1)), Some((320, 320))),
+		// The coded 320x240 itself, in any terms, has square samples.
+		(Some((4, 3)), None),
+		(Some((640, 480)), None),
+		(None, None),
+	] {
+		let mut live = Live::avc3();
+		{
+			let mut catalog = live.catalog.modify(None).unwrap();
+			let config = catalog.video.renditions.values_mut().next().unwrap();
+			config.display_aspect_width = aspect.map(|(width, _)| width);
+			config.display_aspect_height = aspect.map(|(_, height)| height);
+		}
+		live.track.write(video_frame(0, true)).unwrap();
+		// An H.264 rendition publishes from its first keyframe, so the cluster has to close.
+		live.track.finish_in_place().unwrap();
+		live.catalog.finish().unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let entries = track_entries(&mkv);
+		let video = entries[0]
+			.iter()
+			.find_map(|field| match field {
+				MatroskaSpec::Video(Master::Full(video)) => Some(video),
+				_ => None,
+			})
+			.expect("a Video element");
+		let width = video.iter().find_map(|field| match field {
+			MatroskaSpec::DisplayWidth(v) => Some(*v),
+			_ => None,
+		});
+		let height = video.iter().find_map(|field| match field {
+			MatroskaSpec::DisplayHeight(v) => Some(*v),
+			_ => None,
+		});
+		assert_eq!(width.zip(height), display, "{aspect:?}");
+
+		let catalog = reimport(&mkv);
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!(
+			config.display_aspect_width.zip(config.display_aspect_height),
+			aspect.filter(|_| display.is_some()),
+			"{aspect:?}"
+		);
+	}
+}
+
+/// Every audio block is a seek point, whichever frames open a group, while only a video keyframe is.
+#[tokio::test(start_paused = true)]
+async fn every_audio_block_is_a_seek_point() {
+	for fragment in [None, Some(std::time::Duration::ZERO)] {
+		let mut live = Live::avc3();
+		let mut audio = add_aac(&mut live);
+		for i in 0..6 {
+			live.track.write(video_frame(i * 20_000, i == 0)).unwrap();
+			audio.write(raw_frame(i * 20_000, b"aac", i % 5 == 0)).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		let _finished = audio.finish().unwrap();
+		live.catalog.finish().unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_fragment_duration(fragment);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let (mut audio, mut video) = (Vec::new(), Vec::new());
+		for tag in WebmIterator::new(&mut Cursor::new(mkv), &[]) {
+			if let MatroskaSpec::SimpleBlock(data) = tag.unwrap() {
+				let block = SimpleBlock::try_from(&data).unwrap();
+				match block.raw_frame_data() {
+					b"aac" => audio.push(block.keyframe),
+					_ => video.push(block.keyframe),
+				}
+			}
+		}
+		assert_eq!(audio, [true; 6], "{fragment:?}");
+		assert_eq!(video, [true, false, false, false, false, false], "{fragment:?}");
+	}
 }

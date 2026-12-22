@@ -110,41 +110,6 @@ impl Import {
 		Ok(())
 	}
 
-	fn init(&mut self, seq_header: &SequenceHeaderObu) -> crate::Result<()> {
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
-			profile: seq_header.seq_profile,
-			level: seq_header
-				.operating_points
-				.first()
-				.map(|op| op.seq_level_idx)
-				.unwrap_or(0),
-			tier: if seq_header
-				.operating_points
-				.first()
-				.map(|op| op.seq_tier)
-				.unwrap_or(false)
-			{
-				hang::catalog::Tier::High
-			} else {
-				hang::catalog::Tier::Main
-			},
-			bit_depth: seq_header.color_config.bit_depth as u8,
-			mono_chrome: seq_header.color_config.mono_chrome,
-			chroma_subsampling_x: seq_header.color_config.subsampling_x,
-			chroma_subsampling_y: seq_header.color_config.subsampling_y,
-			chroma_sample_position: seq_header.color_config.chroma_sample_position,
-			color_primaries: seq_header.color_config.color_primaries,
-			transfer_characteristics: seq_header.color_config.transfer_characteristics,
-			matrix_coefficients: seq_header.color_config.matrix_coefficients,
-			full_range: seq_header.color_config.full_color_range,
-		});
-		config.coded_width = Some(seq_header.max_frame_width as u32);
-		config.coded_height = Some(seq_header.max_frame_height as u32);
-		config.color = sequence_color(seq_header);
-		self.apply_config(config)?;
-		Ok(())
-	}
-
 	/// Minimal config when sequence-header parsing fails, so the stream can still
 	/// flow (the catalog just won't carry full codec info).
 	fn init_minimal(&mut self) -> crate::Result<()> {
@@ -181,7 +146,7 @@ impl Import {
 		self.last_seq = Some(Bytes::copy_from_slice(seq_obu));
 
 		match parse_sequence_header(seq_obu)? {
-			Some(seq_header) => self.init(&seq_header)?,
+			Some(seq_header) => self.apply_config(config_from_sequence(&seq_header))?,
 			None if !self.catalog.configured() => {
 				tracing::debug!("sequence header parse failed, using minimal config");
 				self.init_minimal()?;
@@ -194,6 +159,12 @@ impl Import {
 	/// A watch-only handle to this track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.track().demand()
+	}
+
+	/// The track this importer publishes on, which a decoder identity change replaces with a
+	/// newly named one.
+	pub fn track(&self) -> &moq_net::track::Producer {
+		self.track.track()
 	}
 
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
@@ -224,8 +195,20 @@ impl Import {
 		self.catalog.set_enabled(&mut self.track, enabled)
 	}
 
+	/// Report frames the encoder feeding this track skipped. See
+	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
+	pub fn report_skipped(&self, frames: u64) {
+		self.track.report_skipped(frames);
+	}
+
+	/// Report the target bitrate of the encoder feeding this track. See
+	/// [`Producer::report_bitrate`](crate::container::Producer::report_bitrate).
+	pub fn report_bitrate(&self, bitrate: moq_net::bandwidth::Rate) {
+		self.track.report_bitrate(bitrate);
+	}
+
 	/// Write split frames to the track, resolving the config from the first
-	/// keyframe's inline sequence header and refining the catalog jitter.
+	/// keyframe's inline sequence header.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for mut frame in frames {
 			self.configure(&frame)?;
@@ -280,10 +263,49 @@ impl Import {
 	}
 
 	/// Publish split frames, resolving the config from the first keyframe's inline
-	/// sequence header and refining the catalog jitter.
+	/// sequence header.
 	pub fn decode(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		self.write_frames(frames)
 	}
+}
+
+/// The catalog config a stream's codec bytes describe, resolved without publishing anything: an
+/// AV1CodecConfigurationRecord (av1C) or OBUs carrying an inline sequence header.
+///
+/// The AV1 counterpart of [`h264::config`](crate::codec::h264::config).
+pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
+	if super::is_av1c(buf) {
+		return Ok(super::config_from_av1c(buf)?);
+	}
+	let obu = find_sequence_header(buf).ok_or(Error::NotInitialized)?;
+	let seq_header = parse_sequence_header(&obu)?.ok_or(Error::NotInitialized)?;
+	Ok(config_from_sequence(&seq_header))
+}
+
+/// The catalog config a parsed sequence header describes, carried inline.
+fn config_from_sequence(seq_header: &SequenceHeaderObu) -> hang::catalog::VideoConfig {
+	let point = seq_header.operating_points.first();
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
+		profile: seq_header.seq_profile,
+		level: point.map(|op| op.seq_level_idx).unwrap_or(0),
+		tier: match point.is_some_and(|op| op.seq_tier) {
+			true => hang::catalog::Tier::High,
+			false => hang::catalog::Tier::Main,
+		},
+		bit_depth: seq_header.color_config.bit_depth as u8,
+		mono_chrome: seq_header.color_config.mono_chrome,
+		chroma_subsampling_x: seq_header.color_config.subsampling_x,
+		chroma_subsampling_y: seq_header.color_config.subsampling_y,
+		chroma_sample_position: seq_header.color_config.chroma_sample_position,
+		color_primaries: seq_header.color_config.color_primaries,
+		transfer_characteristics: seq_header.color_config.transfer_characteristics,
+		matrix_coefficients: seq_header.color_config.matrix_coefficients,
+		full_range: seq_header.color_config.full_color_range,
+	});
+	config.coded_width = Some(seq_header.max_frame_width as u32);
+	config.coded_height = Some(seq_header.max_frame_height as u32);
+	config.color = sequence_color(seq_header);
+	config
 }
 
 /// `payload` with the sequence header `seq` after its leading temporal delimiter, where a temporal
@@ -597,11 +619,107 @@ fn find_hdr(payload: &Bytes) -> crate::codec::color::Hdr {
 	hdr
 }
 
+/// Where a temporal unit's leading OBUs leave its sequence header, read from its first bytes, so a
+/// streamed sample can be sized before the rest arrives.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lead {
+	/// The leading OBUs run past the bytes read: at least this many are needed.
+	Short(usize),
+	/// A sequence header precedes the first picture OBU; the range is the last one's.
+	Carries(std::ops::Range<usize>),
+	/// No sequence header precedes the first picture OBU, so one belongs at this offset: after a
+	/// leading temporal delimiter, as [`with_sequence_header`] places it.
+	Lacks(usize),
+	/// An OBU header is invalid or runs past the unit, or more than [`MAX_LEADING_OBUS`] precede
+	/// the first picture OBU.
+	Unreadable,
+}
+
+/// The most OBUs [`lead`] reads before a picture OBU. An encoder sends a few (a temporal delimiter,
+/// a sequence header, metadata), and the bound keeps a rescan cheap as a unit arrives.
+pub(crate) const MAX_LEADING_OBUS: usize = 32;
+
+/// Read the OBUs leading a temporal unit of `len` bytes from its first bytes, `prefix`, up to its
+/// first picture OBU (a frame, frame header, or tile group), skipping each payload unread.
+pub(crate) fn lead(prefix: &[u8], len: usize) -> Lead {
+	let mut pos = 0;
+	let mut at = 0;
+	let mut seq = None;
+	let mut read = 0;
+	while pos < len {
+		let Some(&header) = prefix.get(pos) else {
+			return Lead::Short(pos + 1);
+		};
+		if header & 0x80 != 0 {
+			return Lead::Unreadable;
+		}
+		let kind = (header >> 3) & 0x0f;
+		// OBU_FRAME_HEADER, OBU_TILE_GROUP, OBU_FRAME, OBU_REDUNDANT_FRAME_HEADER, OBU_TILE_LIST.
+		if matches!(kind, 3 | 4 | 6 | 7 | 8) {
+			break;
+		}
+		read += 1;
+		if read > MAX_LEADING_OBUS {
+			return Lead::Unreadable;
+		}
+		let mut cursor = pos + 1 + usize::from(header & 0x04 != 0);
+		let end = match header & 0x02 != 0 {
+			// The LEB128 size: at most eight bytes, holding at most `u32::MAX` (AV1 spec 4.10.5).
+			true => {
+				let mut size = 0u64;
+				for shift in (0..56).step_by(7) {
+					if cursor >= len {
+						return Lead::Unreadable;
+					}
+					let Some(&byte) = prefix.get(cursor) else {
+						return Lead::Short(cursor + 1);
+					};
+					cursor += 1;
+					size |= u64::from(byte & 0x7f) << shift;
+					if byte & 0x80 == 0 {
+						break;
+					}
+					if shift == 49 {
+						return Lead::Unreadable;
+					}
+				}
+				match u32::try_from(size)
+					.ok()
+					.and_then(|size| cursor.checked_add(size as usize))
+				{
+					Some(end) => end,
+					None => return Lead::Unreadable,
+				}
+			}
+			// An OBU without a size runs to the end of the unit.
+			false => len,
+		};
+		if cursor > len || end > len {
+			return Lead::Unreadable;
+		}
+		match kind {
+			1 => seq = Some(pos..end),
+			2 if pos == 0 => at = end,
+			_ => {}
+		}
+		pos = end;
+	}
+	// What the answer points at has to have arrived.
+	let need = seq.as_ref().map_or(at, |seq| seq.end);
+	if prefix.len() < need {
+		return Lead::Short(need);
+	}
+	match seq {
+		Some(seq) => Lead::Carries(seq),
+		None => Lead::Lacks(at),
+	}
+}
+
 /// Find the last sequence-header OBU in a payload, if any: the one a decoder applies.
 ///
 /// A splitter that retained its init's header across a reset puts it ahead of the keyframe's own,
 /// so the first one can be stale.
-fn find_sequence_header(payload: &[u8]) -> Option<Bytes> {
+pub(crate) fn find_sequence_header(payload: &[u8]) -> Option<Bytes> {
 	let mut buf = Bytes::copy_from_slice(payload);
 	let mut obus = ObuIterator::new(&mut buf);
 	let mut last = None;
@@ -686,6 +804,22 @@ mod tests {
 		let unit = [&RESIZED_KEY[..2], frame].concat();
 		assert_eq!(frame_size(&unit, sequence).unwrap(), Some((320, 240)));
 		assert_eq!(frame_size(&unit, &[]).unwrap(), None);
+	}
+
+	/// [`config`] reads the inline sequence header, and refuses bytes without a parseable one.
+	#[test]
+	fn config_reads_the_inline_sequence_header() {
+		let config = config(MODELLED_KEY).unwrap();
+		assert_eq!((config.coded_width, config.coded_height), (Some(320), Some(240)));
+		assert!(config.codec.to_string().starts_with("av01.1."), "{}", config.codec);
+		assert!(config.description.is_none(), "the sequence header is in band");
+
+		assert!(super::config(&[]).is_err());
+		assert!(super::config(&[0x12, 0x00]).is_err(), "a lone temporal delimiter");
+		assert!(
+			super::config(&[0x0a, 0x01, 0x04]).is_err(),
+			"a truncated sequence header"
+		);
 	}
 
 	/// A metadata OBU (type 5, with a size field) carrying `payload`.

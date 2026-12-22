@@ -416,9 +416,9 @@ async fn malformed_complete_goaway_closes_the_session() {
 #[kio::test]
 async fn unknown_control_types_reset_only_their_stream() {
 	use kio::Task;
-	// An unassigned type everywhere, FETCH's 3 included, then types a version predates:
-	// PROBE before lite-03, GOAWAY before lite-04, TRACK before lite-05, AUTH, TRACKS, and
-	// DATAGRAMS before lite-07.
+	// An unassigned type everywhere, then types a version predates or dropped: PROBE before
+	// lite-03, GOAWAY before lite-04, FETCH outside lite-05/06, TRACK before lite-05, AUTH,
+	// TRACKS, and DATAGRAMS before lite-07.
 	let cases = [
 		(Version::Lite03, 0),
 		(Version::Lite04, 0),
@@ -426,10 +426,10 @@ async fn unknown_control_types_reset_only_their_stream() {
 		(Version::Lite07, lite::ControlType::Probe as u8),
 		(Version::Lite06, 10),
 		(Version::Lite07, 10),
-		(Version::Lite04, 3),
-		(Version::Lite05, 3),
-		(Version::Lite06, 3),
-		(Version::Lite07, 3),
+		(Version::Lite03, lite::ControlType::Fetch as u8),
+		(Version::Lite04, lite::ControlType::Fetch as u8),
+		(Version::Lite07, lite::ControlType::Fetch as u8),
+		(Version::Lite08, lite::ControlType::Fetch as u8),
 		(Version::Lite02, lite::ControlType::Probe as u8),
 		(Version::Lite03, lite::ControlType::Goaway as u8),
 		(Version::Lite04, lite::ControlType::Track as u8),
@@ -768,6 +768,18 @@ async fn a_request_ends_when_the_requester_leaves() {
 				// deliver what was requested", so only Reset cancels a waiting SUBSCRIBE.
 				if !(version.keeps_subscribe_open() && matches!(close, Close::Fin)) {
 					leave_request::<SubscribeServe>(version, &subscribe, wait, close).await;
+				}
+
+				if version.has_fetch() {
+					let fetch = lite::Fetch {
+						broadcast: broadcast.clone(),
+						track: "video".into(),
+						priority: 0,
+						group: 0,
+						start_frame: 0,
+						end_frame: None,
+					};
+					leave_request::<FetchServe>(version, &fetch, wait, close).await;
 				}
 			}
 		}
@@ -2111,11 +2123,14 @@ async fn malformed_subscribe_update_closes_after_request_setup() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		assert!(
 			control.poll(&kio::Waiter::noop()).is_pending(),
@@ -2167,11 +2182,11 @@ async fn a_newer_listing_of_a_broadcast_replaces_the_older() {
 	);
 	probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 	let mut shared = probe.shared;
-	Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+	Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 	let control = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Tracks(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Tracks(Box::new(RequestServe::new(shared.clone(), stream))),
 	};
 
 	// Whether the control is still serving after the runtime settles.
@@ -2225,11 +2240,14 @@ async fn a_producer_decode_error_stays_on_its_request() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		let pending = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| control.poll(waiter))).await;
 		assert!(pending.is_err(), "{version}: request did not wait for its track");
@@ -2295,7 +2313,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut shared = probe.shared;
 	{
 		let shared = Arc::get_mut(&mut shared).expect("one owner");
-		shared.origin = origin.consume();
+		shared.origin = Arc::new(origin.consume());
 		shared.peer_setup = lite::PeerSetup::new(false, crate::transport::Address::Setup).offer_ietf(ietf);
 		shared
 			.peer_setup
@@ -2308,7 +2326,10 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut control = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+			shared,
+			probe.stream.unwrap(),
+		)))),
 	};
 	let serving = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| control.poll(waiter))).await;
 	assert!(serving.is_err(), "the subscription ended");
@@ -2778,7 +2799,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let subscribe = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(shared.clone(), stream)))),
 	};
 	let mut first = subscribe(probe.stream.unwrap());
 	assert!(first.poll(&kio::Waiter::noop()).is_pending());
@@ -2790,7 +2811,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let mut collision = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Datagrams(RequestServe::new(shared, stream)),
+		state: ControlState::Datagrams(Box::new(RequestServe::new(shared, stream))),
 	};
 	assert!(collision.poll(&kio::Waiter::noop()).is_ready());
 	assert_eq!(
@@ -2935,4 +2956,394 @@ async fn tracks_stay_compatible_with_0_22_3() {
 		]
 	);
 	assert!(log.resets().is_empty());
+}
+
+/// A lite-05/06 FETCH stream opened on a publisher serving `origin`: the stream type and
+/// the request as a released subscriber writes them, read by [`Control`].
+struct FetchWire {
+	control: Control,
+	session: ScriptedSession,
+}
+
+impl FetchWire {
+	async fn open(version: Version, origin: &crate::origin::Producer, fetch: &lite::Fetch<'_>) -> Self {
+		Self::raw_open(version, origin, fetch.encode_bytes(version).unwrap().to_vec()).await
+	}
+
+	async fn raw_open(version: Version, origin: &crate::origin::Producer, request: Vec<u8>) -> Self {
+		Self::build(version, origin.consume(), request, ScriptedSession::new).await
+	}
+
+	/// Over the session `session` builds from what the requester sends.
+	async fn build(
+		version: Version,
+		origin: crate::origin::Consumer,
+		request: Vec<u8>,
+		session: impl FnOnce(Vec<u8>) -> ScriptedSession,
+	) -> Self {
+		let mut script = vec![lite::ControlType::Fetch as u8];
+		script.extend(request);
+		let session = session(script);
+		let transport = crate::driver::Transport::new(session.clone());
+		let stream = Stream::open(&transport, version).await.unwrap();
+		let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
+		peer_setup.set(crate::lite::Setup::default()).unwrap();
+		let (_, goaway) = crate::goaway::Handle::new(true);
+		let publisher = Publisher::new(PublisherConfig {
+			probe: lite::ProbeLevel::None,
+			runtime: crate::clock::sim(),
+			session: transport,
+			origin,
+			version,
+			peer_setup,
+			goaway,
+			peer_node: crate::NodeId::TEST_PEER,
+			auth: crate::auth::Link::new(false),
+			peer_grant: Default::default(),
+			client: false,
+			subscriptions: Default::default(),
+			estimate: kio::Producer::default().passive(),
+		});
+		let control = Control {
+			shared: publisher.shared.clone(),
+			runtime: crate::clock::sim(),
+			state: ControlState::Start { stream },
+		};
+		Self { control, session }
+	}
+
+	/// Serve until the stream ends or everything parks: whether it ended.
+	async fn drive(&mut self) -> bool {
+		use kio::Task;
+		kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| self.control.poll(waiter)))
+			.await
+			.is_ok()
+	}
+
+	/// The reply's bytes and whether a FIN followed them.
+	fn reply(&self) -> (Vec<u8>, bool) {
+		let mut bytes = Vec::new();
+		let mut fin = false;
+		for (stream, sent) in self.session.log.trail() {
+			assert_eq!(stream, 0, "a FETCH answers on its own stream");
+			match sent {
+				Sent::Write(chunk) => bytes.extend(chunk),
+				Sent::Finish => fin = true,
+				_ => {}
+			}
+		}
+		(bytes, fin)
+	}
+
+	/// The reply's frames as `(timestamp delta, payload)`, once it ended with a FIN.
+	fn frames(&self) -> Vec<(i64, Vec<u8>)> {
+		assert!(self.session.log.resets().is_empty(), "{:?}", self.session.log.resets());
+		let (bytes, fin) = self.reply();
+		assert!(fin, "no FIN");
+		let mut r = crate::coding::Decoder::new(&bytes, Version::Lite06.into());
+		let mut frames = Vec::new();
+		while !r.is_empty() {
+			let zigzag = r.varint().unwrap();
+			let delta = ((zigzag >> 1) as i64) ^ -((zigzag & 1) as i64);
+			let size = r.varint().unwrap() as usize;
+			frames.push((delta, r.slice(size).unwrap().to_vec()));
+		}
+		frames
+	}
+
+	fn resets(&self) -> Vec<u32> {
+		self.session.log.resets()
+	}
+}
+
+fn fetch_request(group: u64, start_frame: u64, end_frame: Option<u64>) -> lite::Fetch<'static> {
+	lite::Fetch {
+		broadcast: crate::Path::from_static("room"),
+		track: "video".into(),
+		priority: 0,
+		group,
+		start_frame,
+		end_frame,
+	}
+}
+
+/// A broadcast with a finished `video` group 0 of `frames` frames, each named by its index,
+/// 10ms apart.
+fn fetch_origin(frames: u64) -> (crate::origin::Producer, crate::origin::Route, track::Producer) {
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track("video", track::Info::timed())
+		.unwrap();
+	broadcast.announce().unwrap();
+	let mut group = track.append_empty(crate::Timestamp::ZERO).unwrap();
+	for frame in 0..frames {
+		group
+			.write_frame(Frame::new(
+				crate::Timestamp::from_millis(frame * 10).unwrap(),
+				frame.to_string().into_bytes(),
+			))
+			.unwrap();
+	}
+	group.finish().unwrap();
+	(origin, broadcast, track)
+}
+
+fn payloads(frames: &[(i64, Vec<u8>)]) -> Vec<String> {
+	frames
+		.iter()
+		.map(|(_, payload)| String::from_utf8(payload.clone()).unwrap())
+		.collect()
+}
+
+/// A released lite-05/06 subscriber fetches a cached group whole: its frames, their
+/// times counted from 0, and a bare FIN (no GROUP_END).
+#[kio::test]
+async fn a_legacy_fetch_serves_a_cached_group() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let (origin, _broadcast, _track) = fetch_origin(3);
+		let mut wire = FetchWire::open(version, &origin, &fetch_request(0, 0, None)).await;
+		assert!(wire.drive().await, "{version}: the fetch never finished");
+		let frames = wire.frames();
+		assert_eq!(payloads(&frames), ["0", "1", "2"], "{version}");
+		assert_eq!(
+			frames.iter().map(|(delta, _)| *delta).collect::<Vec<_>>(),
+			[0, 10, 10],
+			"{version}"
+		);
+	}
+}
+
+/// Lite-06 frame bounds serve exactly `start_frame..=end_frame`, the first frame's time
+/// counted from 0 as the subscriber's reader expects.
+#[kio::test]
+async fn a_lite06_fetch_serves_a_frame_slice() {
+	let (origin, _broadcast, _track) = fetch_origin(5);
+	for (start, end, want) in [
+		(1, Some(2), &["1", "2"][..]),
+		(3, None, &["3", "4"][..]),
+		(4, Some(4), &["4"][..]),
+		(2, Some(9), &["2", "3", "4"][..]),
+	] {
+		let mut wire = FetchWire::open(Version::Lite06, &origin, &fetch_request(0, start, end)).await;
+		assert!(wire.drive().await, "{start}..={end:?}: never finished");
+		let frames = wire.frames();
+		assert_eq!(payloads(&frames), want, "{start}..={end:?}");
+		assert_eq!(frames[0].0, start as i64 * 10, "{start}..={end:?}");
+	}
+}
+
+/// A group the cache lacks is filled from upstream from its first frame, which the reply
+/// then slices to the requested frames.
+#[kio::test]
+async fn a_legacy_fetch_serves_an_upstream_fill() {
+	for (version, start, end, want) in [
+		(Version::Lite05, 0, None, &["0", "1", "2", "3"][..]),
+		(Version::Lite06, 0, None, &["0", "1", "2", "3"][..]),
+		(Version::Lite06, 2, Some(2), &["2"][..]),
+		(Version::Lite06, 1, None, &["1", "2", "3"][..]),
+	] {
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+		let request = broadcast.broadcast().reserve_track("video").unwrap();
+		let dynamic = request.requests();
+		broadcast.announce().unwrap();
+
+		let mut wire = FetchWire::open(version, &origin, &fetch_request(4, start, end)).await;
+		assert!(!wire.drive().await, "{version}: answered before the fill");
+		let fill = kio::wait(|waiter| dynamic.poll_requested_fill(waiter))
+			.await
+			.unwrap()
+			.expect("a fill");
+		assert_eq!(fill.frame_start(4), 0, "{version}: a cold relay keeps the prefix");
+		// The handler writes the whole group, past any cap the reply serves.
+		let mut fetched = fill.accept(4, track::Info::timed()).unwrap().expect("a fresh group");
+		for frame in 0..4u64 {
+			fetched
+				.write_frame(Frame::new(
+					crate::Timestamp::from_millis(4 + frame).unwrap(),
+					frame.to_string().into_bytes(),
+				))
+				.unwrap();
+		}
+		fetched.finish().unwrap();
+		assert!(wire.drive().await, "{version} {start}..={end:?}: never finished");
+		assert_eq!(payloads(&wire.frames()), want, "{version} {start}..={end:?}");
+	}
+}
+
+/// A lite-06 FETCH whose end precedes its start is malformed: it never reaches the cache.
+#[kio::test]
+async fn an_inverted_legacy_fetch_is_refused() {
+	let (origin, _broadcast, _track) = fetch_origin(3);
+	// Encoded by hand, since the encoder would refuse to write it: start 2, end 1 (its wire
+	// value is the end plus one).
+	let mut request = fetch_request(0, 0, None)
+		.encode_bytes(Version::Lite06)
+		.unwrap()
+		.to_vec();
+	let len = request.len();
+	request[len - 2] = 2;
+	request[len - 1] = 2;
+	let mut wire = FetchWire::raw_open(Version::Lite06, &origin, request).await;
+	assert!(wire.drive().await, "still serving");
+	assert_eq!(wire.reply(), (Vec::new(), false), "nothing served");
+	assert!(wire.resets().is_empty());
+	assert_eq!(
+		wire.session.log.closes(),
+		[(3, "invalid subscribe location".to_string())],
+		"a malformed request is a protocol violation"
+	);
+}
+
+/// A group that can never exist, or that the track's max age already dropped, resets the
+/// stream with why rather than finishing with nothing.
+#[kio::test]
+async fn a_legacy_fetch_of_a_missing_group_resets() {
+	let (origin, _broadcast, track) = fetch_origin(1);
+	track.finish_shared().unwrap();
+	let mut wire = FetchWire::open(Version::Lite06, &origin, &fetch_request(7, 0, None)).await;
+	assert!(wire.drive().await, "still waiting");
+	assert_eq!(wire.resets(), vec![crate::StreamError::NotFound.to_code()]);
+	assert_eq!(wire.reply().0, Vec::<u8>::new());
+}
+
+/// A FETCH whose group the publisher's max age gives up on partway resets as too old: a FIN
+/// would tell the requester the prefix it got is the whole group. One sent whole whose FIN
+/// the requester has yet to acknowledge resets too, so stale bytes stop holding the
+/// connection, as does one parked on the requester's flow control.
+#[kio::test]
+async fn an_expired_fetch_resets_rather_than_finishing() {
+	for (whole, window) in [(false, None), (true, None), (true, Some(4))] {
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("video", track::Info::timed().with_max_age(Duration::from_millis(500)))
+			.unwrap();
+		broadcast.announce().unwrap();
+		let mut open = track.append_next().unwrap();
+		open.write_frame(Frame::new(open.key_time(), vec![b'a'; 64])).unwrap();
+		if whole {
+			open.finish().unwrap();
+		}
+
+		let request = fetch_request(0, 0, None)
+			.encode_bytes(Version::Lite06)
+			.unwrap()
+			.to_vec();
+		let mut wire = FetchWire::build(Version::Lite06, origin.consume(), request, |script| {
+			match (whole, window) {
+				(_, Some(window)) => ScriptedSession::new(script).with_send_window(window),
+				(true, None) => ScriptedSession::new(script).with_unacked_fin(),
+				(false, None) => ScriptedSession::new(script),
+			}
+		})
+		.await;
+		let case = format!("whole={whole} window={window:?}");
+		assert!(!wire.drive().await, "{case}: the response is held");
+		assert!(wire.resets().is_empty(), "{case}");
+
+		// The track runs a full second past the group's successor.
+		for ms in [1000, 2000] {
+			let mut group = track.append_next().unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::from_millis(ms).unwrap(), b"x".to_vec()))
+				.unwrap();
+			group.finish().unwrap();
+		}
+		assert!(wire.drive().await, "{case}: the max age ends the response");
+		assert_eq!(wire.resets(), vec![crate::StreamError::Old.to_code()], "{case}");
+	}
+}
+
+/// A FETCH served from cache never stalls, so it bills what was delivered each time its
+/// loop yields rather than only at its end, when it would bill a whole transfer at once.
+#[kio::test]
+async fn a_fetch_that_never_stalls_bills_as_it_yields() {
+	const FRAMES: u64 = 1024;
+	let registry = crate::stats::Registry::new(crate::stats::Config::new());
+	let billed = || {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
+			.map(|(_, _, traffic)| traffic.frames)
+			.sum::<u64>()
+	};
+	let (origin, _broadcast, _track) = fetch_origin(FRAMES);
+	let viewer = registry
+		.tier(crate::stats::Tier::default())
+		.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer")));
+	let request = fetch_request(0, 0, None)
+		.encode_bytes(Version::Lite06)
+		.unwrap()
+		.to_vec();
+	let mut wire = FetchWire::build(
+		Version::Lite06,
+		origin.consume().with_stats(viewer),
+		request,
+		ScriptedSession::new,
+	)
+	.await;
+
+	// The most frames billed while the fetch was parked, before its end.
+	let mut parked = 0;
+	let served = kio::clock::timeout(
+		Duration::from_millis(1),
+		kio::wait(|waiter| {
+			use kio::Task;
+			let step = wire.control.poll(waiter);
+			if step.is_pending() {
+				parked = parked.max(billed());
+			}
+			step
+		}),
+	)
+	.await;
+	assert!(served.is_ok(), "the fetch never finished");
+	assert_eq!(wire.frames().len() as u64, FRAMES);
+	assert_eq!(billed(), FRAMES, "the whole group, once served");
+	assert!(parked > 0, "nothing billed before the end");
+}
+
+/// The accepted stream starts at control priority, ahead of every group stream, so a
+/// history FETCH would starve live media: its reply moves to a send group at the request's
+/// priority, or into the session's queue on a transport without groups.
+#[kio::test]
+async fn a_fetch_reply_ranks_with_the_group_streams() {
+	let (origin, _broadcast, _track) = fetch_origin(1);
+	let request = lite::Fetch {
+		priority: 3,
+		..fetch_request(0, 0, None)
+	}
+	.encode_bytes(Version::Lite06)
+	.unwrap()
+	.to_vec();
+
+	let mut wire = FetchWire::build(Version::Lite06, origin.consume(), request.clone(), |script| {
+		ScriptedSession::new(script).with_groups()
+	})
+	.await;
+	assert!(wire.drive().await);
+	assert_eq!(payloads(&wire.frames()), ["0"]);
+	let log = &wire.session.log;
+	let (group, priority) = *log.groups().last().expect("a send group");
+	assert_eq!(priority, crate::priority::group(3, 0));
+	assert!(log.joins().contains(&(0, group)), "{:?}", log.joins());
+	assert_eq!(
+		log.orders().last(),
+		Some(&(0, crate::priority::in_group(0, 0, Order::Descending)))
+	);
+
+	let mut wire = FetchWire::build(Version::Lite06, origin.consume(), request, ScriptedSession::new).await;
+	assert!(wire.drive().await);
+	assert_eq!(payloads(&wire.frames()), ["0"]);
+	assert_eq!(
+		wire.session.log.priorities().last(),
+		Some(&i64::from(PriorityHandle::send_order_of(0))),
+		"ranked by the queue, not at control priority"
+	);
 }

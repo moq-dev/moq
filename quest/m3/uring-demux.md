@@ -10,7 +10,8 @@ and WebRTC media and SRT reaching their tokio stacks from the same socket.
 
 Decided 2026-10-05: the uring workers host the demux. Rejected: keeping
 non-QUIC traffic on a separate tokio socket or port on uring nodes, which
-reverses the [one-port line](/quest/0.22.x/one-port/README.md)'s point.
+reverses the point of the one-port line, whose tokio half has landed (QUIC,
+WebRTC media, and SRT on one UDP port).
 
 Decided 2026-10-05: it ranks in m2 below the bitrate caps, not right after
 one-port. The uring rollout is a performance change and the caps are a
@@ -31,8 +32,10 @@ relay. The worker is thread-per-core and `!Send`, while the consumers
 of the other classes (`moq-webrtc`, `moq-srt`) run on
 tokio, so non-QUIC datagrams cross to them on a `Send` channel, and their
 replies come back through a remote-send path into the owning worker's ring,
-which is what a fed `moq-webrtc` takes as its `Transmit`
-([WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md)). A flow
+which a fed `moq-webrtc` sends through. `moq_webrtc::Server::feed` takes the
+tokio demux's `moq_tokio::quic::demux::WebRtc` today; its mux reads and sends
+through crate-private `Feed` and `ice::Transmit` traits, so the ring's feed
+implements those and gets its own constructor or joins that type. A flow
 pinned on one shard keeps landing there because reuseport steers only QUIC by
 connection ID.
 
@@ -47,11 +50,6 @@ same port, proving real WebRTC and SRT traffic reaches each stack and its
 replies return through the owning worker. An echoed packet can test the
 channel but does not prove stack integration. QUIC-bit greasing is already
 off on the ring, from shard steering.
-
-## Required
-
-- [WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md) - the fed RTC socket and transmit contract the ring integrates
-- [SRT on the shared socket](/quest/0.22.x/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
 
 ## Related
 

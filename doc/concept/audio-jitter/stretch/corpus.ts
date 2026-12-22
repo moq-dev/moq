@@ -1,4 +1,4 @@
-// Builds the time stretch's conformance corpus described in /concept/audio-jitter.
+// Builds the time stretch's conformance corpus described in doc/concept/audio-jitter/SPEC.md.
 //
 // Run `bun doc/concept/audio-jitter/stretch/corpus.ts` to rewrite the JSON; `corpus.test.ts`
 // fails when the checked-in files no longer match, so the corpus cannot be edited by hand to
@@ -440,6 +440,18 @@ export const cases: Case[] = [
 		1,
 		voiced(16000, ms(16000, 220), 160, 240, 29),
 		[behind(16000)],
+	),
+	stretch(
+		"silence-slowdown",
+		"A silent tail must not reuse the preceding speech when slowing down.",
+		8000,
+		1,
+		(() => {
+			const input = new Float32Array(ms(8000, 150));
+			input.set(voiced(8000, ms(8000, 90), 120, 180, 37));
+			return input;
+		})(),
+		[ahead(8000)],
 	),
 ];
 

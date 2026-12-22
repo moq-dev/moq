@@ -932,7 +932,7 @@ enum Closing {
 	Quiescing(driver_send::Stream),
 	Writing(driver_send::Stream),
 	Finished(
-		#[allow(dead_code, reason = "held so the finished stream lives until the connection closes")]
+		#[expect(dead_code, reason = "held so the finished stream lives until the connection closes")]
 		driver_send::Finished,
 	),
 }

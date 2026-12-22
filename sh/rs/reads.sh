@@ -16,6 +16,8 @@
 # outside rs/. The interop clients under test/ are moq-cli examples that only
 # the interop harness runs, so their scripts stay out.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 cd "$(git rev-parse --show-toplevel)"
 

@@ -19,6 +19,7 @@ use std::{
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 mod extensions;
 mod failover;
@@ -33,6 +34,7 @@ pub(super) use paths::PREFIX as PATHS;
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
 use crate::{
 	Dir, Duration, EcnCodepoint, Instant, Limits, Side, StreamId, Transmit,
+	cid_generator::ConnectionIdGenerator,
 	connection::{Connection, send},
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
@@ -64,6 +66,29 @@ const MAX_PATHS: u8 = 3;
 /// The most times one `poll` may call `transmit`, far past what the windows and pacer let a
 /// connection send at once, so one that never runs dry fails instead of spinning
 const MAX_TRANSMITS: usize = 4096;
+
+/// A deterministic CID generator for fuzz connections.
+struct FuzzCidGenerator {
+	rng: StdRng,
+	cid_len: usize,
+	lifetime: Option<Duration>,
+}
+
+impl ConnectionIdGenerator for FuzzCidGenerator {
+	fn generate_cid(&mut self) -> crate::ConnectionId {
+		let mut bytes = [0; CID_LEN];
+		self.rng.fill(&mut bytes[..self.cid_len]);
+		crate::ConnectionId::new(&bytes[..self.cid_len])
+	}
+
+	fn cid_len(&self) -> usize {
+		self.cid_len
+	}
+
+	fn cid_lifetime(&self) -> Option<Duration> {
+		self.lifetime
+	}
+}
 
 /// The most rounds of firing what is due that a side takes to catch up with the time: a probe
 /// timeout long past backs off a doubling at a time, up to 2^16 times its base
@@ -306,17 +331,21 @@ impl Peer {
 			config.transport = transport(side, variant);
 			config
 		});
-		// A fixed seed per side keeps connection IDs and packet number skips stable across
-		// runs; the reset and token keys still draw their own randomness.
-		let cid_generator = variant.cid_lifetime.map(|lifetime| -> endpoint::CidGenerator {
-			std::sync::Arc::new(move || {
-				Box::new(*crate::cid_generator::RandomConnectionIdGenerator::new(CID_LEN).set_lifetime(lifetime))
+		// A fixed seed per side keeps connection IDs, keep-alive jitter, and packet number skips
+		// stable across processes; the reset and token keys still draw their own randomness.
+		let rng_seed = [side as u8; 32];
+		let lifetime = variant.cid_lifetime;
+		let cid_generator: endpoint::CidGenerator = std::sync::Arc::new(move || {
+			Box::new(FuzzCidGenerator {
+				rng: StdRng::from_seed(rng_seed),
+				cid_len: CID_LEN,
+				lifetime,
 			})
 		});
 		let endpoint = endpoint::Config {
 			server,
-			rng_seed: Some([side as u8; 32]),
-			cid_generator,
+			rng_seed: Some(rng_seed),
+			cid_generator: Some(cid_generator),
 			..Default::default()
 		};
 		Self {
@@ -430,6 +459,7 @@ struct Wire {
 
 impl Wire {
 	/// Queue what `from` transmitted toward `to`'s side, split into its datagrams.
+	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], transmit: Transmit) {
 		for datagram in data.chunks(transmit.segment_size.unwrap_or(data.len()).max(1)) {
 			if let Err(violation) = self.rules.sent(now, from, transmit.remote, datagram) {
@@ -480,6 +510,9 @@ impl Pair {
 
 		let mut config = Plaintext::client();
 		config.transport = transport(Side::Client, variant);
+		// Keep the Initial destination ID deterministic too. The endpoint CID generator does not
+		// provide this ID, and keep-alive jitter is derived from it.
+		config.initial_dst_cid_provider = std::sync::Arc::new(|| crate::ConnectionId::new(&[0x1d; CID_LEN]));
 		let (ch, conn) = pair
 			.client
 			.endpoint
@@ -1089,6 +1122,7 @@ fn datagram_byte(seq: u64, i: u64) -> u8 {
 }
 
 /// Check a datagram against the sender's record and return the sequence number it carries.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 	let (seq, payload) = datagram
 		.split_first_chunk::<8>()
@@ -1125,6 +1159,9 @@ pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
 fn run(data: &[u8], plain_multipath: bool) -> bool {
 	if let Some(data) = data.strip_prefix(HOSTILE) {
 		return hostile::run(data);
+	}
+	if let Some(data) = data.strip_prefix(failover::LEGACY_PREFIX) {
+		return failover::legacy_run(data);
 	}
 	if let Some(data) = data.strip_prefix(FAILOVER) {
 		return failover::run(data);

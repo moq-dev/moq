@@ -11,7 +11,7 @@ Run the ordinary Rust tests with `just rs test -p kixel-net --lib`. To isolate t
 models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots)'`.
 The three larger, ignored meshes run in `just test route-sweep`.
 These are bounded checks of the Rust machines. The unbounded route algebra
-has a [separate proof](../moq-net/verify/route-algebra/README.md).
+has a [separate proof](verify/route-algebra/README.md).
 
 - `multicast_search` explores all orders of FIFO delivery, per-router flush
   and reader timeout. The initial interest exchange travels with the flush.
@@ -28,7 +28,7 @@ has a [separate proof](../moq-net/verify/route-algebra/README.md).
   Churn may stop at any prefix. Eventually the network stays quiet and each
   connected reader sees and can route to every live claim. This assumes
   reliable ordered sessions until close, finite churn and no bound on delay.
-  The search uses kla's 128-bit state matching, with relative deadlines,
+  The search uses klaw's 128-bit state matching, with relative deadlines,
   the router's revision history and the reader's record of ended claims.
   It omits derived indexes (checked by the router), counters used only for
   measurement and traffic logs.

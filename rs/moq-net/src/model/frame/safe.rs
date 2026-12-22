@@ -5,9 +5,16 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
+/// Heap a sealed segment holds besides its bytes: the reference count a `Bytes` built
+/// from a `Vec` allocates once it is first shared, as freezing it always does.
+pub(super) const SEALED_HEAP: usize = 3 * size_of::<usize>();
+
 pub(super) struct Open(Vec<u8>);
 
 impl Open {
+	/// Heap it holds besides its bytes.
+	pub(super) const HEAP: usize = 0;
+
 	pub(super) fn new(capacity: usize) -> Self {
 		Self(Vec::with_capacity(capacity))
 	}
@@ -22,7 +29,7 @@ impl Open {
 		self.0.extend_from_slice(src);
 	}
 
-	pub(super) fn slice(&self, range: Range<usize>, _published: impl FnOnce() -> usize) -> Bytes {
+	pub(super) fn slice(&self, range: Range<usize>, _written: usize, _base: usize) -> Bytes {
 		Bytes::copy_from_slice(&self.0[range])
 	}
 

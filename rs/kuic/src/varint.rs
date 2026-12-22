@@ -55,6 +55,7 @@ impl VarInt {
 	/// Compute the number of bytes needed to encode this value
 	pub(crate) const fn size(self) -> usize {
 		let x = self.0;
+		#[expect(clippy::panic, reason = "VarInt constructors enforce the 62-bit limit")]
 		if x < 2u64.pow(6) {
 			1
 		} else if x < 2u64.pow(14) {
@@ -186,3 +187,6 @@ impl Codec for VarInt {
 		}
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

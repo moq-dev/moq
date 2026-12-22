@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, type Installed } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "./clock.test-util.ts";
 import { Skips } from "./skips.ts";
+
+const manual = useManualClock();
 
 const installs: Installed[] = [];
 afterEach(() => {
@@ -48,8 +50,7 @@ test("learning known runs wakes nobody", () => {
 // Without a byte budget, sparse skips are bounded by the idle window: a run older than it and a
 // quarter is forgotten, unknown again, as the next one is learned.
 test("a run older than the idle window is forgotten", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const skips = new Skips(Duration.secs(30));
 	skips.learn([{ start: 0n, end: 1n }]);
 	await clock.advance(Duration.secs(38));
@@ -87,8 +88,7 @@ test("a harvest merges into the kept runs, leaving the runs it misses as they we
 // A read forgets the runs past the idle window too, so a record nothing harvests into again does
 // not hold them for as long as its track lives.
 test("a read forgets runs older than the idle window", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const skips = new Skips(Duration.secs(30));
 	skips.learn([{ start: 0n, end: 1n }]);
 	await clock.advance(Duration.secs(38));
@@ -99,8 +99,7 @@ test("a read forgets runs older than the idle window", async () => {
 // Runs learned within one quarter of the window share a deadline, so staggered harvests expire in
 // one walk rather than one walk per run.
 test("runs learned within a quarter of the window are forgotten together", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const skips = new Skips(Duration.secs(40));
 	skips.learn([{ start: 0n, end: 1n }]);
 	await clock.advance(Duration.secs(5));

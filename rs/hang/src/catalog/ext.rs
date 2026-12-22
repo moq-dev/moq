@@ -47,8 +47,8 @@ pub struct Extra(serde_json::Map<String, serde_json::Value>);
 impl<'de> Deserialize<'de> for Extra {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let mut sections = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-		sections.remove("clock");
-		sections.remove("media");
+		// One pass that keeps the other sections in order (see `remove`).
+		sections.retain(|name, _| !matches!(name.as_str(), "clock" | "media"));
 		if let Some(name) = sections.keys().find(|name| reserved(name)) {
 			return Err(serde::de::Error::custom(format!("reserved catalog section: {name}")));
 		}
@@ -70,7 +70,9 @@ impl Extra {
 		self.0.get(name)
 	}
 
-	/// Iterate over every section as `(name, value)` pairs, sorted by name.
+	/// Iterate over every section as `(name, value)` pairs, in the map's order: as decoded and set
+	/// when serde_json's `preserve_order` feature is on (as it is wherever qlog is), otherwise
+	/// sorted by name.
 	pub fn iter(&self) -> impl Iterator<Item = (&String, &serde_json::Value)> {
 		self.0.iter()
 	}
@@ -103,9 +105,9 @@ impl Extra {
 		Ok(())
 	}
 
-	/// Remove a section, returning its previous value if present.
+	/// Remove a section, returning its previous value if present. The other sections keep their order.
 	pub fn remove(&mut self, name: &str) -> Option<serde_json::Value> {
-		self.0.remove(name)
+		super::take(&mut self.0, name)
 	}
 }
 

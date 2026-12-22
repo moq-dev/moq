@@ -6,8 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use super::{Filter, Key, Reporter, Stage, amplitude, check_db, check_time};
-use crate::Error;
+use super::{Compressor, Duck, Filter, Gate, Limiter, Stage, amplitude};
 
 /// The one-pole coefficient that covers about 63% of a step in `time`.
 fn coefficient(time: Duration, sample_rate: u32) -> f32 {
@@ -30,59 +29,16 @@ fn peak(frame: &[f32]) -> f32 {
 	frame.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
 }
 
-/// Silences a source while it is below a level, such as a microphone between sentences.
-///
-/// Opens once the level rises past [`open_db`](Self::open_db), and closes
-/// [`hold`](Self::hold) after it last fell below [`close_db`](Self::close_db).
-/// The gap between the two keeps a level hovering at the threshold from
-/// chattering.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct Gate {
-	/// The level that opens the gate, in dBFS.
-	pub open_db: f32,
-	/// The level the gate closes below, in dBFS. At most [`open_db`](Self::open_db).
-	pub close_db: f32,
-	/// How long opening fades in.
-	pub attack: Duration,
-	/// How long the level must stay below [`close_db`](Self::close_db) before the gate closes.
-	pub hold: Duration,
-	/// How long closing fades out.
-	pub release: Duration,
-}
-
-/// Tuned for speech into a desk microphone.
-impl Default for Gate {
-	fn default() -> Self {
-		Self {
-			open_db: -26.0,
-			close_db: -32.0,
-			attack: Duration::from_millis(25),
-			hold: Duration::from_millis(200),
-			release: Duration::from_millis(150),
-		}
-	}
-}
-
 /// How fast the gate's level detector falls after a peak.
 ///
 /// Long enough to ride over the troughs of a low voice's waveform, short
 /// enough that the hold, not the detector, decides when the gate closes.
 pub(super) const GATE_DECAY: Duration = Duration::from_millis(20);
 
-impl Gate {
-	pub(super) fn validate(&self) -> Result<(), Error> {
-		check_db("gate open level", self.open_db, -120.0..=0.0)?;
-		check_db(
-			"gate close level",
-			self.close_db,
-			-120.0..=self.open_db.clamp(-120.0, 0.0),
-		)?;
-		check_time("gate attack", self.attack)?;
-		check_time("gate hold", self.hold)?;
-		check_time("gate release", self.release)
-	}
+/// How far ahead the limiter looks, which is also the delay it adds.
+const LOOKAHEAD: Duration = Duration::from_millis(5);
 
+impl Gate {
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> GateStage {
 		let mut stage = GateStage {
 			sample_rate,
@@ -160,7 +116,7 @@ impl Stage for GateStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Gate(gate) = filter else { return false };
 		if *gate != self.settings {
 			self.apply(gate);
@@ -169,59 +125,7 @@ impl Stage for GateStage {
 	}
 }
 
-/// Evens out a source by turning down what goes over a threshold.
-///
-/// Above [`threshold_db`](Self::threshold_db), every [`ratio`](Self::ratio) dB
-/// in comes out as 1 dB. [`makeup_db`](Self::makeup_db) then raises the whole
-/// source, which is how the chain fixes a quiet source's level.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct Compressor {
-	/// The level compression starts at, in dBFS.
-	pub threshold_db: f32,
-	/// dB in per dB out above the threshold, at least `1.0`.
-	pub ratio: f32,
-	/// How fast it turns down a level that crosses the threshold.
-	pub attack: Duration,
-	/// How fast it lets go once the level falls back.
-	pub release: Duration,
-	/// Gain added after compression, in dB.
-	pub makeup_db: f32,
-}
-
-/// A gentle voice compressor.
-impl Default for Compressor {
-	fn default() -> Self {
-		Self {
-			threshold_db: -18.0,
-			ratio: 4.0,
-			attack: Duration::from_millis(6),
-			release: Duration::from_millis(60),
-			makeup_db: 0.0,
-		}
-	}
-}
-
-/// The most a compressor's makeup gain or a duck's depth may be.
-const MAX_GAIN_DB: f32 = 60.0;
-
-/// The steepest ratio, which already compresses like a limiter.
-const MAX_RATIO: f32 = 100.0;
-
 impl Compressor {
-	pub(super) fn validate(&self) -> Result<(), Error> {
-		check_db("compressor threshold", self.threshold_db, -120.0..=0.0)?;
-		check_db("compressor makeup", self.makeup_db, -MAX_GAIN_DB..=MAX_GAIN_DB)?;
-		if !(1.0..=MAX_RATIO).contains(&self.ratio) {
-			return Err(Error::Unsupported(format!(
-				"compressor ratio {} is outside 1..={MAX_RATIO}",
-				self.ratio
-			)));
-		}
-		check_time("compressor attack", self.attack)?;
-		check_time("compressor release", self.release)
-	}
-
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> CompressorStage {
 		let mut stage = CompressorStage {
 			sample_rate,
@@ -286,7 +190,7 @@ impl Stage for CompressorStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Compressor(compressor) = filter else {
 			return false;
 		};
@@ -297,39 +201,7 @@ impl Stage for CompressorStage {
 	}
 }
 
-/// Never lets a source past a ceiling.
-///
-/// Looks 5 ms ahead, so it turns down before a peak rather than clipping it:
-/// no sample leaves above [`threshold_db`](Self::threshold_db), at the cost of
-/// delaying the source by that much.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct Limiter {
-	/// The ceiling, in dBFS.
-	pub threshold_db: f32,
-	/// How fast the gain recovers after a peak.
-	pub release: Duration,
-}
-
-/// Just under full scale, leaving room for an encoder's overshoot.
-impl Default for Limiter {
-	fn default() -> Self {
-		Self {
-			threshold_db: -1.0,
-			release: Duration::from_millis(60),
-		}
-	}
-}
-
-/// How far ahead the limiter looks, which is also the delay it adds.
-const LOOKAHEAD: Duration = Duration::from_millis(5);
-
 impl Limiter {
-	pub(super) fn validate(&self) -> Result<(), Error> {
-		check_db("limiter threshold", self.threshold_db, -60.0..=0.0)?;
-		check_time("limiter release", self.release)
-	}
-
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> LimiterStage {
 		let window = frames(LOOKAHEAD, sample_rate).max(1);
 		LimiterStage {
@@ -415,7 +287,7 @@ impl Stage for LimiterStage {
 		self.window - 1
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Limiter(limiter) = filter else { return false };
 		self.threshold = amplitude(limiter.threshold_db);
 		self.release = coefficient(limiter.release, self.sample_rate);
@@ -424,48 +296,7 @@ impl Stage for LimiterStage {
 	}
 }
 
-/// Turns a source down while another one is active, such as music under a microphone.
-///
-/// Listens to the other chain's [`Key`]: while its level is above
-/// [`threshold_db`](Self::threshold_db), this source fades down by
-/// [`depth_db`](Self::depth_db), and it fades back once the key falls quiet.
-/// The key is the other chain's output, so put a [`Gate`] there to keep room
-/// noise from ducking. A muted bus strip does not quiet a key: the chain runs
-/// before the bus.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct Duck {
-	/// The chain to listen to.
-	pub key: Key,
-	/// The key level that counts as active, in dBFS.
-	pub threshold_db: f32,
-	/// How far this source goes down while the key is active, in dB.
-	pub depth_db: f32,
-	/// How fast it goes down.
-	pub attack: Duration,
-	/// How fast it comes back up.
-	pub release: Duration,
-}
-
 impl Duck {
-	/// Duck under `key` with settings for music under speech.
-	pub fn new(key: Key) -> Self {
-		Self {
-			key,
-			threshold_db: -40.0,
-			depth_db: 15.0,
-			attack: Duration::from_millis(50),
-			release: Duration::from_millis(500),
-		}
-	}
-
-	pub(super) fn validate(&self) -> Result<(), Error> {
-		check_db("duck threshold", self.threshold_db, -120.0..=0.0)?;
-		check_db("duck depth", self.depth_db, 0.0..=MAX_GAIN_DB)?;
-		check_time("duck attack", self.attack)?;
-		check_time("duck release", self.release)
-	}
-
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> DuckStage {
 		let mut stage = DuckStage {
 			sample_rate,
@@ -479,17 +310,6 @@ impl Duck {
 		};
 		stage.apply(self);
 		stage
-	}
-}
-
-/// Ducks compare by settings and by which chain they listen to.
-impl PartialEq for Duck {
-	fn eq(&self, other: &Self) -> bool {
-		self.key.is(&other.key)
-			&& self.threshold_db == other.threshold_db
-			&& self.depth_db == other.depth_db
-			&& self.attack == other.attack
-			&& self.release == other.release
 	}
 }
 
@@ -532,7 +352,7 @@ impl Stage for DuckStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Duck(duck) = filter else { return false };
 		if *duck != self.settings {
 			self.apply(duck);

@@ -129,9 +129,13 @@ jobs:
 
       - uses: ./.github/actions/nix
 
+      # The FFI version becomes the wheel's `moq-ffi ~=` floor, so installs
+      # upgrade an older patch that lacks API this wrapper imports.
       - name: Build
         # A chained run checks out the moq-ffi tag, which can predate the named dev shells.
-        run: nix develop --command just py package
+        env:
+          FFI_VERSION: ${{ steps.ffi.outputs.version }}
+        run: nix develop --command just py package "$FFI_VERSION"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

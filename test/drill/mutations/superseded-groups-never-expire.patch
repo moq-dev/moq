@@ -6,7 +6,7 @@
 diff --git a/rs/moq-net/src/model/track/state.rs b/rs/moq-net/src/model/track/state.rs
 --- a/rs/moq-net/src/model/track/state.rs
 +++ b/rs/moq-net/src/model/track/state.rs
-@@ -2173,6 +2173,9 @@
+@@ -2246,6 +2246,9 @@ impl TrackState {
  		own: bool,
  		above: &mut Walk<'a>,
  	) -> bool {
@@ -16,12 +16,17 @@ diff --git a/rs/moq-net/src/model/track/state.rs b/rs/moq-net/src/model/track/st
  		if self.superseded(budget, above) {
  			return true;
  		}
-@@ -2302,6 +2305,9 @@
+@@ -2391,6 +2394,14 @@ impl TrackState {
  		waiter: &kio::Waiter,
- 		wall: impl FnOnce(crate::clock::Instant),
- 	) -> bool {
+ 		media: impl FnOnce(Timestamp, Duration),
+ 	) -> Drifting {
 +		if budget != Duration::MAX {
-+			return false;
++			return Drifting {
++				drifted: false,
++				wall: None,
++				read: None,
++				own_end: false,
++			};
 +		}
  		// Unbounded until a group lands above. Registered before judging, so a racing abort
  		// is observed or wakes us, and armed for whichever successor this pass selected, so

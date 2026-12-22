@@ -71,7 +71,7 @@ pub use fill::FillGroups;
 use fill::FillState;
 pub(crate) use hole::Hole;
 
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use fill::{GroupFill, Readers as FillReaders};
 
 use std::{
@@ -134,6 +134,28 @@ pub(super) struct ExpiryScan {
 /// track holds no upstream subscription, so waiting longer costs cached state, not a
 /// viewer.
 pub(crate) const IDLE_LINGER: Duration = Duration::from_secs(30);
+
+/// What a lookup reads of a track, which decides whether a track kept in its broadcast after
+/// its producer left answers it (see [`TrackWeak::answers`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Read<'a> {
+	/// A subscription with these ranges.
+	Subscribe(&'a Subscription),
+	/// One group.
+	Fetch(u64),
+	/// The track's info alone.
+	Info,
+}
+
+impl<'a> Read<'a> {
+	/// The subscription a subscribe registers.
+	pub(crate) fn subscription(self) -> Option<&'a Subscription> {
+		match self {
+			Self::Subscribe(subscription) => Some(subscription),
+			Self::Fetch(_) | Self::Info => None,
+		}
+	}
+}
 
 /// What a broadcast holds a track under: its name, and whether the entry is the metadata
 /// copy, each frame's header alone, kept apart from the payload copy so no payload reader
@@ -259,7 +281,6 @@ pub struct Info {
 	///
 	/// Relay-only: moq-lite carries them only between relays, with the `ietf` extension.
 	/// Shared, since every group holds a copy of the info.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
 }
 
@@ -457,7 +478,7 @@ enum Feed {
 	},
 	/// The upstream subscription ended with the copy still held, so how stale the cache
 	/// is cannot be told until the route answers again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Idle {
 		/// The newest group cached when the track went idle: what the route's answer is
 		/// judged against, whatever lands before it.
@@ -468,7 +489,7 @@ enum Feed {
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Answered { from: u64 },
 }
 
@@ -537,21 +558,91 @@ enum Outcome {
 		/// Where production stopped when the open groups went; see
 		/// [`TrackState::resume_position`].
 		resume: Option<Position>,
+		/// One past every group the producer made or gave up, frozen as it dropped (see
+		/// [`TrackState::settled_edge`]): no group at or past it exists, while one below it
+		/// may still be filled. A read capped at or below it ends cleanly, and one reaching
+		/// past it ends with [`Error::Dropped`].
+		edge: u64,
 	},
 	/// Aborted, or refused before anyone published it.
 	Aborted {
-		err: Error,
+		refusal: Refusal,
 		/// The end declared before the abort. Readers reaching it get the clean end only if it
 		/// had settled first ([`End::settled`]); otherwise a group below it was still open, and
-		/// they get `err`.
+		/// they get the refusal's error.
 		end: Option<End>,
 		/// Where production stopped when the open groups went.
 		resume: Option<Position>,
+		/// One past every group the track held or gave up when it aborted, as for
+		/// [`Self::Dropped`]: a read capped at or below it ends cleanly instead of with the
+		/// refusal's error.
+		edge: u64,
+	},
+}
+
+/// Why a track was refused or aborted, kept typed so a caller tells a name its source has no
+/// track of from any other failure without inspecting the error.
+#[derive(Clone, Debug)]
+pub(crate) enum Refusal {
+	/// The source has no track of the name, as a lookup answered `StreamError::NotFound`
+	/// without inviting a retry says. Readers fail with that error.
+	Absent,
+	/// Any other refusal or abort.
+	Failed {
+		err: Error,
 		/// How long the upstream refusing the request asked to wait before asking again, kept
 		/// so a relay refuses its own readers with the same interval rather than deriving one.
-		#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 		retry: Option<Duration>,
 	},
+}
+
+/// The error readers of an [`Refusal::Absent`] track get.
+static ABSENT: Error = Error::Stream(crate::StreamError::NotFound);
+
+impl Refusal {
+	/// The error readers get.
+	pub(crate) fn error(&self) -> &Error {
+		match self {
+			Self::Absent => &ABSENT,
+			Self::Failed { err, .. } => err,
+		}
+	}
+
+	/// How long the upstream refusing the request asked to wait before asking again.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn retry(&self) -> Option<Duration> {
+		match self {
+			Self::Absent => None,
+			Self::Failed { retry, .. } => *retry,
+		}
+	}
+
+	/// Whether the source has no track of the name.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn is_absent(&self) -> bool {
+		matches!(self, Self::Absent)
+	}
+
+	/// The refusal of a lookup answered `err`. One inviting a retry after `retry` is a failure,
+	/// since the name may yet resolve.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn new(err: Error, retry: Option<Duration>) -> Self {
+		match retry {
+			None => err.into(),
+			retry => Self::Failed { err, retry },
+		}
+	}
+}
+
+impl From<Error> for Refusal {
+	/// A lookup answered `NotFound` has no track of the name: the one place a refusal's error
+	/// is read, so every lookup, local or relayed, reports absence the same way.
+	fn from(err: Error) -> Self {
+		match err {
+			Error::Stream(StreamError::NotFound) => Self::Absent,
+			err => Self::Failed { err, retry: None },
+		}
+	}
 }
 
 /// A track's declared end.
@@ -626,8 +717,13 @@ impl Outcome {
 
 	/// The abort's error.
 	fn aborted(&self) -> Option<&Error> {
+		self.refusal().map(Refusal::error)
+	}
+
+	/// Why the track was refused or aborted.
+	fn refusal(&self) -> Option<&Refusal> {
 		match self {
-			Self::Aborted { err, .. } => Some(err),
+			Self::Aborted { refusal, .. } => Some(refusal),
 			_ => None,
 		}
 	}
@@ -635,16 +731,17 @@ impl Outcome {
 	/// The abort's error, if it cut the track off before its declared end settled.
 	fn cut_off(&self) -> Option<&Error> {
 		match self {
-			Self::Aborted { err, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(err),
+			Self::Aborted { refusal, end, .. } if !end.as_ref().is_some_and(End::settled) => Some(refusal.error()),
 			_ => None,
 		}
 	}
 
-	/// How long the upstream refusing the track asked to wait before asking again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn retry(&self) -> Option<Duration> {
+	/// Where a drop, or an abort before the declared end settled, cut the track off, and the
+	/// error a read reaching past it ends with.
+	fn cut(&self) -> Option<(u64, Error)> {
 		match self {
-			Self::Aborted { retry, .. } => *retry,
+			Self::Dropped { edge, .. } => Some((*edge, Error::Dropped)),
+			Self::Aborted { edge, .. } => self.cut_off().map(|err| (*edge, err.clone())),
 			_ => None,
 		}
 	}
@@ -703,13 +800,13 @@ pub(crate) enum Fed {
 	All,
 	/// Only these groups. None when its session holds no subscription for it, so nothing
 	/// reaches it but what fills answer.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Groups(RangeSet<u64>),
 }
 
 impl Fed {
 	/// No subscription feeds the copy.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn none() -> Self {
 		Self::Groups(RangeSet::new())
 	}
@@ -836,6 +933,9 @@ pub(crate) struct CacheState {
 	// while read, found before the groups it left open went: `resume_position` never reports
 	// less, so a renewal refused or abandoned later still resumes there.
 	handoff: Option<Position>,
+	// How far this copy was written when a teardown took the groups it left open, with their
+	// committed frames: see [`TrackState::written`].
+	torn: Option<Position>,
 	// The renewal budget: a reader joining refills it to one renewal, and a renewal spends it.
 	// So a handler failing every time is asked again at most once per reader join, whatever
 	// the cache holds. Atomic so a join refills it under the read lock it already takes.
@@ -857,6 +957,9 @@ pub(crate) struct CacheState {
 	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
 	// live content walk these, so fetched backfill between them costs nothing.
 	visible: BTreeSet<u64>,
+	// First verified timestamps of live groups, plus the lowest departed stamp per cache gap.
+	// A first frame publishes under a shared track guard so it wakes only affected readers.
+	stamps: std::sync::RwLock<BTreeMap<u64, Timestamp>>,
 	contents: group::Contents,
 
 	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
@@ -987,18 +1090,6 @@ pub(super) use routed::{RouteProducer, RouteRequest};
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// The lowest-keyed stamped group among it and those gone above it before the next cached
-	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
-	/// its own group, so a reader not serving that group never judges by it.
-	first: Option<(u64, Timestamp)>,
-}
-
-impl Departed {
-	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
-	/// lose or raise the bound.
-	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
-		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
-	}
 }
 
 /// A publisher-produced group in [`CacheState::arrival`].
@@ -1051,10 +1142,10 @@ pub(crate) use consumer::{FetchOptions, Opening};
 use cursor::Pick;
 pub(crate) use cursor::Rank;
 use cursor::{
-	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
-	WholeEdge, since_of,
+	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
+	since_of,
 };
-pub(super) use cursor::{FoldTerms, Live, Peeked, Scan};
+pub(super) use cursor::{FoldTerms, Live, Reservation, Scan};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};

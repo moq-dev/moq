@@ -14,7 +14,7 @@ mod export {
 	use std::time::Duration;
 }
 #[path = "../src/container/ts/schedule.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

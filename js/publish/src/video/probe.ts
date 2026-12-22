@@ -32,6 +32,10 @@ export function probeConfig(config: Probe["config"]): Probe["config"] {
 // is headroom.
 const PROBE_FRAMES = 4;
 
+// How many frames the probe feeds a lookahead suspect that has emitted nothing yet, half a second at
+// 30 fps: the most delay a realtime encoder may add.
+const LOOKAHEAD_FRAMES = 15;
+
 // Encode a few frames with a throwaway encoder and return the codec string it reports, like
 // moq-video's `Config::probe`. The encoder picks the profile and level it actually writes, so reading
 // them back lets the rendition be advertised before a subscriber starts the real encoder, without a
@@ -41,6 +45,10 @@ const PROBE_FRAMES = 4;
 // Refuses an encoder whose output the track can't carry, so the caller moves on to the next codec:
 // - Output that reorders. The catalog declares none, but Firefox's software H.264 still emits
 //   B-frames for High and Main under realtime latency.
+// - Firefox's software H.264 when it holds every frame until `flush()` despite realtime latency.
+//   Baseline holds 42, leaving audio seconds ahead of video. Only that encoder is fed until it
+//   emits, each frame waiting for it to take the last (its `dequeue`): any other, hardware ones
+//   included, may take a frame well before emitting it, so emitting nothing yet proves nothing.
 // - H.264 or HEVC that isn't Annex B. Safari 26 accepts `hevc: { format: "annexb" }` but emits
 //   length-prefixed NAL units with an hvcC description, which no subscriber can decode. A
 //   description means length-prefixed output (per the AVC and HEVC WebCodecs registrations), which
@@ -60,8 +68,11 @@ export async function probeEncoder(
 	let last: number | undefined;
 	let first: Uint8Array | undefined;
 	let described = false;
+	// Wakes a probe waiting for the encoder to take a frame, emit, or fail.
+	let wake: (() => void) | undefined;
 	const encoder = new VideoEncoder({
 		output: (chunk, metadata) => {
+			wake?.();
 			reported ??= metadata?.decoderConfig?.codec;
 			if (last !== undefined && chunk.timestamp <= last) reordered = true;
 			last = chunk.timestamp;
@@ -72,8 +83,9 @@ export async function probeEncoder(
 			}
 		},
 		// flush() rejects with the same error.
-		error: () => {},
+		error: () => wake?.(),
 	});
+	encoder.ondequeue = () => wake?.();
 
 	// A superseded probe must release its codec even if the browser never settles flush().
 	const close = () => {
@@ -87,7 +99,9 @@ export async function probeEncoder(
 		// Mid-gray, since the pictures only have to make the encoder emit its config and pick an order.
 		const { width, height } = config;
 		const data = new Uint8Array((width * height * 3) / 2).fill(0x80);
-		for (let i = 0; i < PROBE_FRAMES; i++) {
+		const suspect = looksAhead(config);
+		const most = suspect ? LOOKAHEAD_FRAMES : PROBE_FRAMES;
+		for (let i = 0; i < most && (i < PROBE_FRAMES || !first); i++) {
 			const frame = new VideoFrame(data, {
 				format: "I420",
 				codedWidth: width,
@@ -99,6 +113,15 @@ export async function probeEncoder(
 			} finally {
 				frame.close();
 			}
+
+			while (suspect && encoder.state === "configured" && encoder.encodeQueueSize > 0) {
+				await effect.race([new Promise<void>((resolve) => (wake = resolve))]);
+				if (effect.abort.aborted) return;
+			}
+		}
+		// A failed encoder falls through so flush() rejects with its error.
+		if (suspect && !first && encoder.state === "configured") {
+			return { refused: "its encoder buffers frames despite realtime latency" };
 		}
 
 		await effect.race([encoder.flush()]);
@@ -139,6 +162,18 @@ async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promi
 	if (!support) return;
 	if (!support.supported) return {};
 	return probeScale(config, codec, effect);
+}
+
+// Whether `config` runs Firefox's software H.264, which may hold dozens of frames before its first
+// output. Read per call, like `hardwareReliable`. Without a `dequeue` event the probe can't wait for
+// the encoder to take a frame, so it keeps the plain probe.
+function looksAhead(config: VideoEncoderConfig): boolean {
+	return (
+		"ondequeue" in VideoEncoder.prototype &&
+		config.codec.startsWith("avc1") &&
+		config.hardwareAcceleration === "prefer-software" &&
+		/firefox\//i.test(navigator.userAgent)
+	);
 }
 
 // The codecs the probe configures for Annex B output.

@@ -1,9 +1,8 @@
-import { expect, mock, test } from "bun:test";
-import { Duration, Instant } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Duration, type Installed, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Order } from "../order.ts";
 import type { StreamTrack } from "./types.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
@@ -14,13 +13,21 @@ const { Capture } = await import("./capture.ts");
 const { Encoder } = await import("./encoder.ts");
 const { Renderer } = await import("../preview.ts");
 
-/** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
+/** Set the test's Manual clock to `ms`, moved forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
-	const clock = new Manual();
-	const installed = clock.install();
 	const set = (to: number) => clock.jump(Duration.millis(to).sub(clock.now().since(Instant.ZERO)));
 	set(ms);
-	return { set, close: () => installed.close(), [Symbol.dispose]: () => installed.close() };
+	return { set, close: () => {}, [Symbol.dispose]: () => {} };
 }
 
 class Frame {
@@ -319,8 +326,6 @@ test("a reader attaching to a frame held late still starts at now", async () => 
 
 test("a replay never starts below an earlier replay", async () => {
 	using input = frameSource();
-	const clock = new Manual();
-	const installed = clock.install();
 	const advance = (ms: number) => clock.jump(Duration.millis(ms));
 	const capture = new Capture({ source: input.source });
 	const watch = new Effect();
@@ -359,7 +364,6 @@ test("a replay never starts below an earlier replay", async () => {
 		watch.close();
 		second.close();
 		capture.close();
-		installed.close();
 	}
 
 	expect(open()).toEqual([]);
@@ -530,7 +534,7 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 
@@ -644,7 +648,7 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, order: new Order(), out: { join: new Signal(undefined) } } as never,
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
 		capture,
 	});
 
@@ -768,8 +772,6 @@ test("a stopped track stops repeating its last picture", async () => {
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: Frame });
 	Frame.all = [];
 
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const track = { readyState: "live", getSettings: () => ({ width: 1280, height: 720 }) };
 	const capture = new Capture({ source: track as unknown as StreamTrack });
@@ -798,7 +800,6 @@ test("a stopped track stops repeating its last picture", async () => {
 	} finally {
 		effect.close();
 		capture.close();
-		installed.close();
 		if (processor) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", processor);
 		else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
 		if (videoFrame) Object.defineProperty(globalThis, "VideoFrame", videoFrame);
@@ -810,8 +811,6 @@ test("a stopped track stops repeating its last picture", async () => {
 
 test("a repeat after a demand gap is stamped past the new reader's replay", async () => {
 	using input = frameSource();
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const capture = new Capture({ source: input.source });
 	const first = new Effect();
@@ -850,7 +849,6 @@ test("a repeat after a demand gap is stamped past the new reader's replay", asyn
 		first.close();
 		second.close();
 		capture.close();
-		installed.close();
 	}
 
 	expect(open()).toEqual([]);
@@ -858,8 +856,6 @@ test("a repeat after a demand gap is stamped past the new reader's replay", asyn
 
 test("a quiet source repeats its last picture every 250 ms on its own timeline", async () => {
 	using input = frameSource();
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const capture = new Capture({ source: input.source });
 	const effect = new Effect();
@@ -900,7 +896,6 @@ test("a quiet source repeats its last picture every 250 ms on its own timeline",
 	} finally {
 		effect.close();
 		capture.close();
-		installed.close();
 	}
 
 	expect(open()).toEqual([]);
@@ -908,8 +903,6 @@ test("a quiet source repeats its last picture every 250 ms on its own timeline",
 
 test("closing capture while parked closes the source frame that resolved meanwhile", async () => {
 	using input = frameSource();
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const capture = new Capture({ source: input.source });
 	const first = new Effect();
@@ -935,7 +928,6 @@ test("closing capture while parked closes the source frame that resolved meanwhi
 	} finally {
 		first.close();
 		capture.close();
-		installed.close();
 	}
 
 	expect(open()).toEqual([]);

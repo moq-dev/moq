@@ -16,6 +16,11 @@ replaces them.
   (`c/moq`). This replaces the
   2026-10-25 decision that it ships as `moq-c`, and with it the code-free
   `rs/libmoq` stub and its two quests: there is no stub at this cut.
+- Decided 2026-12-21 (maintainer, repository audit): ✅ `libmoq` gets bug fixes
+  only until then, with no new functions, enum values, or struct fields
+  (rejected: mirroring binding features into it until `moq-c` ships). Its
+  internals still follow renames elsewhere so it keeps building. The next
+  breaking cut lists it under `exemptions` in `version.json` so it stays 0.22.
 - So the crate this deletes is `rs/libmoq`. Before its source goes, publish
   the pointer: a final `libmoq` patch whose README and description name
   `moq-c`, as [retired names](/quest/0.22.0/release/retired-names.md) does for

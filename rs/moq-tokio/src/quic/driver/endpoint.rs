@@ -135,7 +135,7 @@ impl Endpoint {
 	) -> Result<Self, Error> {
 		let runtime = crate::runtime::Spawner::current();
 		// Decide before the demux erases the socket's origin.
-		let io = match &socket.0 {
+		let io_runtime = match &socket.0 {
 			SocketKind::Std(_) => runtime.quic_io()?,
 			SocketKind::Custom(_) => runtime.clone(),
 		};
@@ -154,7 +154,7 @@ impl Endpoint {
 			forward,
 		);
 		let driver = EndpointDriver::run(rc.clone());
-		io.spawn(
+		io_runtime.spawn(
 			async {
 				if let Err(e) = driver.await {
 					tracing::error!("I/O error: {}", e);
@@ -574,10 +574,20 @@ impl EndpointInner {
 		// without holding the lock.
 		let accepted = accepting.accept();
 
+		self.finish_accept(accepted, &mut response_buffer)
+	}
+
+	// Keep the connection-sized phase-3 locals out of the handshake caller's frame.
+	#[inline(never)]
+	fn finish_accept(
+		&self,
+		accepted: kuic::endpoint::Accepted,
+		response_buffer: &mut Vec<u8>,
+	) -> Result<Connecting, ConnectionError> {
 		// Phase 3: register the connection, or release the reservation, under the lock.
 		let mut state = self.state.lock();
 		state.pending_accepts -= 1;
-		let result = match state.inner.finish_accept(accepted, &mut response_buffer) {
+		let result = match state.inner.finish_accept(accepted, response_buffer) {
 			Ok((handle, conn)) => {
 				Ok(state
 					.recv_state
@@ -586,7 +596,7 @@ impl EndpointInner {
 			}
 			Err(error) => {
 				if let Some(transmit) = error.response {
-					respond(transmit, &response_buffer, &self.slot);
+					respond(transmit, response_buffer, &self.slot);
 				}
 				Err(error.cause)
 			}
@@ -618,6 +628,10 @@ impl EndpointInner {
 		let mut response_buffer = Vec::new();
 		let transmit = state.inner.refuse(incoming, &mut response_buffer);
 		respond(transmit, &response_buffer, &self.slot);
+	}
+
+	pub(crate) fn ignore(&self, incoming: kuic::endpoint::Incoming) {
+		self.state.lock().inner.ignore(incoming);
 	}
 
 	/// Answer an unvalidated incoming with a Retry

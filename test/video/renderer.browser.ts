@@ -23,18 +23,14 @@ declare global {
 	}
 }
 
-// SwiftShader stands in for a GPU, so this runs the same with or without one. The fake camera
-// feeds `<moq-publish source="camera">` without a prompt.
+// The fake camera feeds `<moq-publish source="camera">` without a prompt.
+const ARGS = ["--enable-unsafe-webgpu", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"];
 
-const ARGS = [
-	"--enable-unsafe-webgpu",
-	"--enable-features=Vulkan",
-	"--use-vulkan=swiftshader",
-	"--use-gl=angle",
-	"--use-angle=swiftshader",
-	"--use-fake-device-for-media-stream",
-	"--use-fake-ui-for-media-stream",
-];
+// SwiftShader lets GPU-less CI run WebGPU. On macOS, forcing ANGLE to use SwiftShader
+// breaks WebGPU texture imports from the fake camera, so leave Chromium on Metal.
+if (process.platform !== "darwin") {
+	ARGS.push("--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-gl=angle", "--use-angle=swiftshader");
+}
 
 let dist: string;
 let server: ReturnType<typeof Bun.serve>;

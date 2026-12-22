@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use kodecs_srt::options::{self, KeySize, MediaDirection};
+use kodecs_srt::options::{self, KeySize as SrtKeySize, MediaDirection};
 use kodecs_srt::settings::KeySettings;
 
 use crate::{Error, Result};
@@ -15,25 +15,77 @@ use crate::{Error, Result};
 #[derive(Clone)]
 pub struct Passphrase(options::Passphrase);
 
+/// The AES key length used for an encrypted SRT connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeySize {
+	/// AES-128, the SRT default.
+	#[default]
+	Aes128,
+	/// AES-192.
+	Aes192,
+	/// AES-256.
+	Aes256,
+}
+
+/// Encryption settings for an SRT connection.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Encryption {
+	/// The passphrase used to derive the AES key.
+	pub passphrase: Passphrase,
+	/// The AES key length a caller encrypts with, or the shortest a listener accepts from its
+	/// callers, refusing the rest during the handshake. The default accepts every length.
+	pub key_size: KeySize,
+}
+
+impl Encryption {
+	/// Encrypt with the default AES-128 key length.
+	pub fn new(passphrase: Passphrase) -> Self {
+		Self {
+			passphrase,
+			key_size: KeySize::default(),
+		}
+	}
+}
+
 impl Passphrase {
 	/// The shortest passphrase SRT takes, in bytes.
 	pub const MIN: usize = 10;
 	/// The longest passphrase SRT takes, in bytes.
 	pub const MAX: usize = 79;
+}
 
-	/// The key settings for an accepted connection carrying media `direction` from here. A
-	/// listener takes the caller's keys at whatever size it sent them, so none is chosen here.
+impl KeySize {
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Aes128 => "aes-128",
+			Self::Aes192 => "aes-192",
+			Self::Aes256 => "aes-256",
+		}
+	}
+}
+
+impl Encryption {
+	/// The key settings for an accepted connection carrying media `direction` from here, which
+	/// refuse a caller whose keys are shorter than `key_size`.
 	pub(crate) fn key_settings(&self, direction: MediaDirection) -> KeySettings {
+		let (passphrase, key_size) = self.options();
 		KeySettings {
 			direction,
-			key_size: KeySize::Unspecified,
-			passphrase: self.0.clone(),
+			key_size,
+			passphrase,
 		}
 	}
 
-	/// The passphrase in kodecs-srt's form, for a caller's socket options.
-	pub(crate) fn options(&self) -> options::Passphrase {
-		self.0.clone()
+	/// The passphrase and key size in kodecs-srt's form.
+	pub(crate) fn options(&self) -> (options::Passphrase, SrtKeySize) {
+		let key_size = match self.key_size {
+			KeySize::Aes128 => SrtKeySize::AES128,
+			KeySize::Aes192 => SrtKeySize::AES192,
+			KeySize::Aes256 => SrtKeySize::AES256,
+		};
+		(self.passphrase.0.clone(), key_size)
 	}
 }
 

@@ -16,7 +16,7 @@ until it rejoins. Decoder-affecting changes still rotate the track.
 
 Implementation guidance:
 - Update `drafts/draft-lcurley-moq-mpegts.md` (`## tracks`) to distinguish metadata-only ES descriptor updates (allowed in place on `mpegts.tracks[name].descriptors`) from `pid`, `stream_type`, carriage (`verbatim` / `pesPacket` / decoded), or codec/decoder-affecting changes (which still end the track and open a new track name).
-- Update `ts::Import` (`rs/moq-mux/src/container/ts/import.rs`) to update `mpegts.tracks[name].descriptors` in place on metadata-only ES descriptor revisions instead of rotating the MoQ track.
+- Update `ts::Import` (`rs/moq-mux/src/container/ts/import.rs`) to update `mpegts.tracks[name].descriptors` in place on metadata-only ES descriptor revisions instead of rotating the MoQ track. An ISO 639 language edit also updates the decoded rendition's BCP-47 `lang` (derived from that descriptor by `language` in the same file) in place.
 - Update `ts::Export` (`rs/moq-mux/src/container/ts/export.rs`) to detect in-place `descriptors` updates on live tracks and emit an incremented PMT version without interrupting media delivery.
 - Add round-trip tests covering in-place language/metadata descriptor edits (PMT version increments, track stays continuous) alongside `pid`, `stream_type`, carriage, and decoder edits (track still rotates).
 

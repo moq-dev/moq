@@ -1,4 +1,4 @@
-// A reference implementation of the estimator described in /concept/audio-jitter,
+// A reference implementation of the estimator described in doc/concept/audio-jitter/SPEC.md,
 // used only to generate the conformance corpus beside it.
 //
 // It is not normative and is not shipped in any package. The document is normative:
@@ -128,7 +128,7 @@ export class Estimator {
 		// has all arrived.
 		if (this.#start === undefined) {
 			this.#start = arrival;
-			this.#joined = arrival;
+			this.#joined = Math.max(this.#joined, arrival);
 		} else if (media + this.#fastest() < this.#start) {
 			this.#joined = Math.max(this.#joined, arrival);
 		}
@@ -251,9 +251,9 @@ export class Estimator {
 
 	/** A frame produced before the subscription arrived at `arrival` but was skipped unread. */
 	backlog(arrival: number): void {
-		// Before any observation the join has not started, and starts later than this.
+		// A skipped group can have landed later than the first observation delivered in key order.
 		// Once an interval measured the path the join is over, and a skip is an outage's.
-		if (this.#start !== undefined && this.#open) this.#joined = Math.max(this.#joined, arrival);
+		if (this.#open) this.#joined = Math.max(this.#joined, arrival);
 	}
 
 	/** A declared end lies between the previous observation and the next. */

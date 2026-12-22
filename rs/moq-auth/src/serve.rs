@@ -373,7 +373,12 @@ impl Denial {
 		let root = root
 			.map(crate::path::normalize)
 			.filter(|root| crate::path::validate(root).is_ok());
-		crate::Refusal { reason, root, tier }
+		crate::Refusal {
+			reason,
+			root,
+			tier,
+			detail: None,
+		}
 	}
 }
 
@@ -820,7 +825,10 @@ async fn guard(
 		}
 		_ => {
 			// A relay reads this 401 as a refusal, so its log alone cannot tell a wrong secret from a denied token.
-			tracing::debug!(path = %request.uri().path(), presented = password.is_some(), "listen secret mismatch");
+			tracing::warn!(
+				presented = password.is_some(),
+				"listen secret mismatch; check the secret in the relay's --auth-url"
+			);
 			StatusCode::UNAUTHORIZED.into_response()
 		}
 	}
@@ -833,7 +841,7 @@ async fn handle(State(server): State<Server>, Json(request): Json<Request>) -> R
 		// The reason rides in the body, so an operator reading the relay's log knows
 		// which rule refused without the server saying anything to the client.
 		Err(denial) => {
-			tracing::debug!(id = ?request.id, path = ?request.path, ?denial, "refused");
+			tracing::info!(id = ?request.id, path = ?request.path, ?denial, "refused");
 			(StatusCode::FORBIDDEN, Json(denial.body(server.policy().tier.clone()))).into_response()
 		}
 	}

@@ -1,31 +1,209 @@
 use super::*;
+use crate::clock::Instant;
+use crate::util::{WindowMap, WindowSet};
 
 /// A peer can fragment a track even without an expiry window. Keep the highest final
 /// verdicts independently of the media budget, including across eviction of their groups.
 /// A late verdict below this window is deliberately forgotten even on insertion.
 pub(in super::super) const MAX_FINAL_RUNS: usize = 1024;
 
+/// Publisher deadlines are independent of both coalesced verdicts and idle expiry.
+/// Round up from the first insert so contiguous skips cost about 64 dates per lifetime.
+#[derive(Default)]
+pub(super) struct Fresh {
+	pub(super) runs: WindowMap<Instant>,
+	/// Ranges grouped by expiry deadline so [`Self::prune`] touches only expired buckets
+	/// instead of scanning every fresh run. Rebuilt when overwritten/removed entries accumulate.
+	by_expiry: BTreeMap<Instant, Vec<ops::Range<u64>>>,
+	queued: usize,
+	anchor: Option<Instant>,
+	oldest: Option<Instant>,
+	/// Only fresh verdicts below here. An insert or expiry can lower it again.
+	pub(super) scan_from: u64,
+}
+
+impl Fresh {
+	pub(super) fn expired(&self, now: Instant) -> bool {
+		self.oldest.is_some_and(|until| until <= now)
+	}
+
+	pub(super) fn prune(&mut self, now: Instant) {
+		if !self.expired(now) {
+			return;
+		}
+		let mut expired = Vec::new();
+		while self.by_expiry.first_key_value().is_some_and(|(&until, _)| until <= now) {
+			let (_, ranges) = self.by_expiry.pop_first().expect("checked non-empty");
+			self.queued = self.queued.saturating_sub(ranges.len());
+			for range in ranges {
+				expired.clear();
+				for (run, &held) in self.runs.overlapping(&range) {
+					if held <= now {
+						let cut = run.start.max(range.start)..run.end.min(range.end);
+						self.scan_from = self.scan_from.min(cut.start);
+						expired.push(cut);
+					}
+				}
+				for cut in expired.drain(..) {
+					self.runs.remove(cut);
+				}
+			}
+		}
+		if self.runs.is_empty() {
+			self.by_expiry.clear();
+			self.queued = 0;
+			self.oldest = None;
+		} else {
+			self.oldest = self.by_expiry.first_key_value().map(|(&until, _)| until);
+		}
+	}
+
+	pub(super) fn remove(&mut self, run: ops::Range<u64>) {
+		if self.runs.is_empty() {
+			return;
+		}
+		self.runs.remove(run);
+		if self.runs.is_empty() {
+			self.by_expiry.clear();
+			self.queued = 0;
+			self.oldest = None;
+		}
+	}
+
+	fn compact_expiry(&mut self) {
+		self.by_expiry.clear();
+		self.queued = 0;
+		for (run, &until) in self.runs.iter() {
+			let bucket = self.by_expiry.entry(until).or_default();
+			if let Some(last) = bucket.last_mut()
+				&& last.end == run.start
+			{
+				last.end = run.end;
+			} else {
+				bucket.push(run.clone());
+				self.queued += 1;
+			}
+		}
+		self.oldest = self.by_expiry.first_key_value().map(|(&until, _)| until);
+	}
+
+	/// Find the lowest unprotected part of a verdict. A long Max Age can keep
+	/// many thousands of runs fresh. Don't rescan that prefix on every append.
+	pub(super) fn victim<'a>(
+		&mut self,
+		runs: impl Iterator<Item = &'a ops::Range<u64>>,
+		kept: u64,
+		answer: Option<(&ops::Range<u64>, u64)>,
+	) -> Option<ops::Range<u64>> {
+		let mut first = None;
+		let mut fallback = None;
+		for mut gap in runs
+			.flat_map(|run| self.runs.gaps(run))
+			.take_while(|gap| gap.start < kept)
+		{
+			first.get_or_insert(gap.start);
+			gap.end = gap.end.min(kept);
+			if let Some((span, key)) = answer
+				&& gap.start < span.end
+				&& gap.end > span.start
+			{
+				// A fill wider than the window still evicts its own older answers.
+				if !gap.contains(&key) {
+					fallback.get_or_insert(gap);
+				}
+				continue;
+			}
+			fallback = Some(gap);
+			break;
+		}
+		self.scan_from = first.unwrap_or(kept);
+		fallback
+	}
+
+	pub(super) fn protect(&mut self, run: ops::Range<u64>, now: Instant, age: Duration, arrived: Option<Instant>) {
+		self.prune(now);
+		let until = match arrived {
+			// Evicting a finished group cannot extend its original lifetime.
+			Some(at) => at.saturating_add(age),
+			None => {
+				let bucket = (age / 64).max(Duration::from_millis(1)).as_nanos();
+				let elapsed = (now - *self.anchor.get_or_insert(now)).as_nanos();
+				let padding = (bucket - elapsed % bucket) % bucket;
+				now.saturating_add(age)
+					.saturating_add(Duration::from_nanos(padding as u64))
+			}
+		};
+		if until > now {
+			self.insert(run, until);
+		}
+	}
+
+	fn insert(&mut self, run: ops::Range<u64>, until: Instant) {
+		let bucket = self.by_expiry.entry(until).or_default();
+		if let Some(last) = bucket.last_mut()
+			&& last.end == run.start
+		{
+			last.end = run.end;
+		} else {
+			bucket.push(run.clone());
+			self.queued += 1;
+		}
+		self.runs.insert(run, until);
+		self.oldest = Some(self.oldest.map_or(until, |old| old.min(until)));
+		if self.queued > self.runs.len().saturating_mul(2).saturating_add(64) {
+			self.compact_expiry();
+		}
+	}
+
+	/// A skip changing hands keeps each part's original deadline.
+	pub(super) fn transfer(&mut self, run: &ops::Range<u64>, to: &mut Self, now: Instant) {
+		to.scan_from = to.scan_from.min(run.start);
+		if self.runs.is_empty() {
+			return;
+		}
+		self.prune(now);
+		if self.runs.is_empty() {
+			return;
+		}
+		let mut moved = false;
+		for (held, &until) in self.runs.overlapping(run) {
+			if !moved {
+				to.prune(now);
+				moved = true;
+			}
+			to.insert(held.start.max(run.start)..held.end.min(run.end), until);
+		}
+		if moved {
+			self.remove(run.clone());
+		}
+	}
+}
+
 /// Keys the upstream publisher or producer gave up, together with their change index, expiry
 /// timestamps, pool billing, and reclaimed-run ledger.
+///
+/// Every index is a flat window rather than a B-tree: a feed with sparse timestamps skips the
+/// keys between any two groups, so each group adds a run at the top of every index and, once
+/// [`MAX_FINAL_RUNS`] fill up, trims one at the bottom. A received copy holds at most that many
+/// final runs and [`ledger::MAX_RUNS`] stale ones, which bounds what a run in the middle shifts.
 #[derive(Default)]
 pub(super) struct Drops {
 	/// Keys the upstream publisher gave up, with why: an incoming SUBSCRIBE_SKIP or
 	/// SUBSCRIBE_DROP, or a producer cut. Kept apart from the cache so reclaiming a slot
 	/// cannot erase a disposition a relay must forward, and as ranges so a wide one costs
 	/// one entry.
-	pub(super) map: RangeMap<u64, Hole>,
-	/// The keys in `map`, whatever the reason, as coalesced runs, so whether drops cover a
-	/// span is one lookup rather than a walk of every run in it.
-	pub(super) keys: RangeSet<u64>,
+	pub(super) map: WindowMap<Hole>,
 	/// The keys in `map` no budget takes back, skips and final drops, as coalesced runs: a
 	/// stale drop says nothing of a reader wider than the budget it was judged under.
-	pub(super) gone: RangeSet<u64>,
+	pub(super) gone: WindowSet,
+	/// Coalesced union of `gone` and `old`, materialized lazily on the first stale drop and
+	/// cleared only once `map` empties, so `cover` stays O(log n) and a track with only final
+	/// drops pays nothing for it.
+	keys: Option<WindowSet>,
 	/// Coalesced withdrawable stale runs. Pressure can seek past all final verdicts.
-	pub(super) old: RangeSet<u64>,
+	pub(super) old: WindowSet,
 	/// Number of verdicts in `map` covered by `gone`, including a pre-07 drop with no budget.
 	pub(super) finals: usize,
-	/// Lowest key that might have an unpinned final run on a local track.
-	pub(super) trim_from: u64,
 	/// Bumped on every insert or removal in `map`, so a cursor rescans it only after a change.
 	pub(super) revision: u64,
 	/// Bumped whenever a stale run leaves `map` or another verdict replaces it, so a front's
@@ -34,8 +212,10 @@ pub(super) struct Drops {
 	pub(super) changes: ledger::Changes,
 	/// Expiry ticks rounded to a quarter window. Keep the two kinds separate so a
 	/// refresh can split an expiry entry without charging a final run to the pool.
-	pub(super) born: RangeMap<u64, u64>,
-	old_born: RangeMap<u64, u64>,
+	pub(super) born: WindowMap<u64>,
+	/// A finite publisher Max Age protects fresh skips independently of idle expiry.
+	pub(super) fresh: Fresh,
+	old_born: WindowMap<u64>,
 	/// Lower bound on the next expiry in either index.
 	pub(super) oldest: Option<u64>,
 	/// Only stale verdicts and their expiry entries can pay eviction debt.
@@ -45,9 +225,43 @@ pub(super) struct Drops {
 }
 
 impl Drops {
+	/// The contiguous dropped span covering `key`, whatever the reason.
+	pub(super) fn cover(&self, key: u64) -> Option<ops::Range<u64>> {
+		match &self.keys {
+			Some(keys) => keys.get(&key).cloned(),
+			None => self.gone.get(&key).cloned(),
+		}
+	}
+
 	/// Update `groups` to `hole` (or remove it when `None`), keeping the coalesced key sets,
 	/// change index, expiry schedule, revision counters, and pool bill aligned.
 	pub(super) fn change(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, pool: &cache::Pool) {
+		// Reclaiming one exact final run (the steady-state trim path) touches no neighbors,
+		// changes neither stale count nor bill, and needs no overlapping scans.
+		if hole.is_none()
+			&& self
+				.map
+				.get_key_value(&groups.start)
+				.is_some_and(|(run, held)| *run == groups && held.stale_budget().is_none())
+		{
+			self.changes.remove(groups.start);
+			self.finals -= 1;
+			self.map.remove(groups.clone());
+			self.gone.remove(groups.clone());
+			if let Some(keys) = &mut self.keys {
+				if self.map.is_empty() {
+					self.keys = None;
+				} else {
+					keys.remove(groups.clone());
+				}
+			}
+			self.fresh.remove(groups.clone());
+			if !self.born.is_empty() {
+				self.born.remove(groups);
+			}
+			self.revision += 1;
+			return;
+		}
 		let before = self.bill.size();
 		// A disjoint append touches no neighbours and needs no overlapping scans.
 		let at_tail = hole.is_some()
@@ -70,18 +284,28 @@ impl Drops {
 				self.stale_revision += 1;
 			}
 		}
-		// An insertion can add a lower run and a removal can unpin the piece above it.
-		self.trim_from = self.trim_from.min(groups.start);
 		match hole {
 			Some(hole) => {
+				self.fresh.scan_from = self.fresh.scan_from.min(groups.start);
+				if let Some(keys) = &mut self.keys {
+					keys.insert(groups.clone());
+				} else if hole.stale_budget().is_some() {
+					let mut keys = self.gone.clone();
+					keys.insert(groups.clone());
+					self.keys = Some(keys);
+				}
 				let (index, other, born, other_born) = match hole.stale_budget() {
 					Some(_) => (&mut self.old, &mut self.gone, &mut self.old_born, &mut self.born),
 					None => (&mut self.gone, &mut self.old, &mut self.born, &mut self.old_born),
 				};
 				index.insert(groups.clone());
 				if !at_tail {
-					other.remove(groups.clone());
-					other_born.remove(groups.clone());
+					if !other.is_empty() {
+						other.remove(groups.clone());
+					}
+					if !other_born.is_empty() {
+						other_born.remove(groups.clone());
+					}
 				}
 				let max_ticks = pool.expiry_ticks();
 				if max_ticks != u64::MAX {
@@ -97,16 +321,30 @@ impl Drops {
 					self.finals += usize::from(hole.stale_budget().is_none());
 					self.changes.insert(groups.clone());
 				}
-				self.map.insert(groups.clone(), hole);
-				self.keys.insert(groups);
+				self.map.insert(groups, hole);
 			}
 			None => {
 				self.map.remove(groups.clone());
-				self.keys.remove(groups.clone());
-				self.gone.remove(groups.clone());
-				self.old.remove(groups.clone());
-				self.born.remove(groups.clone());
-				self.old_born.remove(groups);
+				if let Some(keys) = &mut self.keys {
+					if self.map.is_empty() {
+						self.keys = None;
+					} else {
+						keys.remove(groups.clone());
+					}
+				}
+				if !self.gone.is_empty() {
+					self.gone.remove(groups.clone());
+				}
+				if !self.old.is_empty() {
+					self.old.remove(groups.clone());
+				}
+				self.fresh.remove(groups.clone());
+				if !self.born.is_empty() {
+					self.born.remove(groups.clone());
+				}
+				if !self.old_born.is_empty() {
+					self.old_born.remove(groups);
+				}
 			}
 		}
 		if !at_tail {
@@ -154,5 +392,21 @@ impl Drops {
 		if let Some(due) = due {
 			self.oldest = Some(self.oldest.map_or(due, |oldest| oldest.min(due)));
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn transfer_lowers_scan_from_even_when_source_is_empty() {
+		let mut from = Fresh::default();
+		let mut to = Fresh {
+			scan_from: 100,
+			..Fresh::default()
+		};
+		from.transfer(&(50..51), &mut to, Instant::ZERO);
+		assert_eq!(to.scan_from, 50);
 	}
 }

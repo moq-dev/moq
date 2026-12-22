@@ -167,6 +167,9 @@ pub struct Step {
 	/// The reorder from then on.
 	#[serde(default)]
 	pub reorder: Option<f64>,
+	/// Replace an active flow's target-facing UDP socket at this step.
+	#[serde(default)]
+	pub rebind: bool,
 	/// The rate limit's sustained rate from then on, which needs a rate limit to change.
 	#[serde(default)]
 	pub bits_per_second: Option<u64>,
@@ -238,7 +241,11 @@ impl Options {
 			// A step that leaves the profile as it was thinks it changes and does not.
 			let before = profile.clone();
 			step.apply(&mut profile);
-			anyhow::ensure!(profile != before, "the step at {:?} changes nothing", step.at);
+			anyhow::ensure!(
+				profile != before || step.rebind,
+				"the step at {:?} changes nothing",
+				step.at
+			);
 			profile
 				.validate(self.jitter_model)
 				.with_context(|| format!("after the step at {:?}", step.at))?;
@@ -448,6 +455,8 @@ pub struct Stats {
 	pub up: Counters,
 	/// From the target back toward clients.
 	pub down: Counters,
+	/// Target-facing UDP sockets replaced at configured rebind steps.
+	pub rebinds: u64,
 }
 
 impl fmt::Display for Stats {
@@ -479,6 +488,10 @@ impl Shaper {
 		let config = &setup.config;
 		setup.up.validate(&config.up).context("invalid up profile")?;
 		setup.down.validate(&config.down).context("invalid down profile")?;
+		anyhow::ensure!(
+			setup.down.steps.iter().all(|step| !step.rebind),
+			"rebind steps are only supported in the up direction"
+		);
 
 		let listen = UdpSocket::bind(config.bind)
 			.await
@@ -610,12 +623,14 @@ impl Shaper {
 		Stats {
 			up: self.tally[UP].snapshot(),
 			down: self.tally[DOWN].snapshot(),
+			rebinds: self.tally[UP].rebinds.lock().unwrap().values().sum(),
 		}
 	}
 
 	/// Fail unless the shaper is still forwarding, every impairment the profile
 	/// configures acted on some datagram, and some datagram saw every phase of
-	/// a direction with steps, before the first and after each.
+	/// a direction with steps, before the first and after each. Each rebind also
+	/// requires an existing flow to switch sockets, even on an otherwise idle path.
 	///
 	/// An impairment is only held to that once the traffic makes its silence
 	/// implausible: a short run can see no loss, but never no delay. The phases
@@ -660,6 +675,12 @@ impl Shaper {
 				}
 			}
 		}
+		let rebinds = self.tally[UP].rebinds.lock().unwrap();
+		for step in &self.setup.up.steps {
+			if step.rebind && !rebinds.contains_key(&step.at) {
+				missing.push(format!("the rebind step at {:?}", step.at));
+			}
+		}
 		anyhow::ensure!(
 			missing.is_empty(),
 			"the profile never applied {} ({stats}), so this run was not impaired as configured",
@@ -701,6 +722,8 @@ const DOWN: usize = 1;
 
 #[derive(Default)]
 struct Tally {
+	/// Successful socket changes per uplink rebind time, across all clients.
+	rebinds: Mutex<BTreeMap<Duration, u64>>,
 	packets: AtomicU64,
 	bytes: AtomicU64,
 	lost: AtomicU64,
@@ -760,6 +783,8 @@ async fn run(
 
 	// What a step's `at` counts from.
 	let start = Instant::now();
+	let mut changes = setup.up.steps.iter().peekable();
+	let mut mapping = None;
 
 	// A shared path is one link each way, drawing the streams the first flow would.
 	let shared = setup.shared.then(|| {
@@ -793,10 +818,28 @@ async fn run(
 		let to = *target.lock().expect("target poisoned");
 
 		let number = flows.len() as u64;
+		// A flow silent across several handoffs can only exercise the latest one.
+		while let Some(step) = changes.next_if(|step| step.at <= now - start) {
+			if step.rebind {
+				mapping = Some(step.at);
+			}
+		}
 		let flow = match flows.entry(from) {
-			hash_map::Entry::Occupied(entry) => entry.into_mut(),
+			hash_map::Entry::Occupied(entry) => {
+				let flow = entry.into_mut();
+				if let Some(at) = mapping
+					&& flow.mapping != mapping
+				{
+					// Bind while the old port is still occupied. Queued parcels keep their socket.
+					flow.updates.send_replace(Arc::new(bind_toward(to).await?));
+					flow.mapping = mapping;
+					*tally[UP].rebinds.lock().unwrap().entry(at).or_default() += 1;
+				}
+				flow
+			}
 			hash_map::Entry::Vacant(entry) => {
 				let upstream = Arc::new(bind_toward(to).await?);
+				let (updates, sockets) = tokio::sync::watch::channel(upstream);
 
 				let [up, down] = match &shared {
 					Some(links) => links.clone(),
@@ -814,7 +857,7 @@ async fn run(
 					}),
 				};
 				tasks.spawn(reply(
-					upstream.clone(),
+					sockets,
 					target.clone(),
 					down,
 					listen.clone(),
@@ -823,20 +866,22 @@ async fn run(
 					cuts.clone(),
 				));
 
-				entry.insert(Flow { upstream, up })
+				entry.insert(Flow { updates, up, mapping })
 			}
 		};
 		let datagram = buf[..size].to_vec();
 		tally[UP].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut up = flow.up.lock().expect("link poisoned");
-		up.push(now, datagram, &flow.upstream, to, &tally[UP]);
+		let upstream = flow.updates.borrow().clone();
+		up.push(now, datagram, &upstream, to, &tally[UP]);
 	}
 }
 
 /// One client: its socket toward the target, and the link it sends through.
 struct Flow {
-	upstream: Arc<UdpSocket>,
+	updates: tokio::sync::watch::Sender<Arc<UdpSocket>>,
 	up: Arc<Mutex<Link>>,
+	mapping: Option<Duration>,
 }
 
 /// One direction of the flow numbered `flow` as a link, and the task delivering
@@ -890,7 +935,7 @@ fn local_ip(target: SocketAddr) -> IpAddr {
 
 /// Feed what the target sends a flow into the link back toward its client.
 async fn reply(
-	socket: Arc<UdpSocket>,
+	mut updates: tokio::sync::watch::Receiver<Arc<UdpSocket>>,
 	target: Arc<Mutex<SocketAddr>>,
 	link: Arc<Mutex<Link>>,
 	listen: Arc<UdpSocket>,
@@ -900,7 +945,15 @@ async fn reply(
 ) -> anyhow::Result<()> {
 	let mut buf = vec![0u8; u16::MAX as usize];
 	loop {
-		let (size, from) = recv(&socket, &mut buf).await.context("receive from the target")?;
+		let active = updates.borrow_and_update().clone();
+		let (size, from) = tokio::select! {
+			biased;
+			changed = updates.changed() => {
+				if changed.is_err() { return Ok(()); }
+				continue;
+			}
+			res = recv(&active, &mut buf) => res.context("receive from the target")?,
+		};
 		// Anything else reaching this ephemeral port is not part of the path.
 		if from != *target.lock().expect("target poisoned") || is_cut(&cuts) {
 			continue;
@@ -1889,6 +1942,7 @@ mod tests {
 				packets,
 				..Default::default()
 			},
+			rebinds: 0,
 		};
 
 		// 0.95^20 is about a third: a short run seeing no loss proves nothing.
@@ -1935,6 +1989,7 @@ mod tests {
 				delayed: 227,
 				..Default::default()
 			},
+			rebinds: 0,
 		};
 
 		// Only the 436 survivors can skip delay: 0.98^436 is above 1e-4.
@@ -1966,6 +2021,7 @@ mod tests {
 			let stats = Stats {
 				up: tally.snapshot(),
 				down: Counters::default(),
+				rebinds: 0,
 			};
 			assert!(unapplied(&phased(&profile, &[], &counts), &stats).is_empty());
 		}
@@ -2004,6 +2060,7 @@ mod tests {
 				..Default::default()
 			},
 			down: Counters::default(),
+			rebinds: 0,
 		};
 		assert!(unapplied(&phases, &stats).is_empty());
 

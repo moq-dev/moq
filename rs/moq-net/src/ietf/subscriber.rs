@@ -574,6 +574,32 @@ impl RangeWriter {
 		}
 	}
 
+	/// Take an End of Range through Object `at` of group `key`. The entry after it names a
+	/// later group, since nothing can continue the range's own, so the range's Locations
+	/// end every group they reach: those never produced when `nonexistent`, else refused
+	/// for now. A group already being written ends whole at a suffix never produced, and
+	/// fails at any other.
+	fn end_range(&mut self, key: u64, at: u64, nonexistent: bool) -> Result<(), Error> {
+		let current = self.key() == Some(key);
+		if (key < self.next && !current) || key > self.fetch.last || self.bound(key).is_some_and(|end| at >= end) {
+			tracing::warn!(key, "an End of Range is out of order or past FETCH_OK's End Location");
+			return Err(Error::ProtocolViolation);
+		}
+		if current && !nonexistent {
+			return Err(Error::Stream(crate::StreamError::NotFound));
+		}
+		self.finish()?;
+		if !current {
+			let fill = &self.fetch.fill;
+			match nonexistent {
+				true => fill.skip_groups(self.next..key + 1),
+				false => fill.refuse_groups(self.next..key + 1, Error::Stream(crate::StreamError::NotFound)),
+			}
+			self.next = key + 1;
+		}
+		Ok(())
+	}
+
 	/// The group being written.
 	fn key(&self) -> Option<u64> {
 		self.current.as_ref().map(|(key, _)| *key)
@@ -903,8 +929,7 @@ fn largest_group(track: &track::Producer, answer: Option<ietf::Location>) -> Opt
 /// its ranges is open, counts back from the live edge, or reaches the group the publisher
 /// may still be writing. Ranges wholly below it read only history, which fills serve when
 /// each names one key. A wider one subscribes instead: its fill would FETCH every key in it,
-/// spanning groups the copy cannot tell apart, and our publishers answer only a one-group
-/// FETCH.
+/// which a previous release answers only for one group.
 fn wants_feed(subscription: &track::Subscription, edge: Option<u64>) -> bool {
 	if subscription.ranges.is_empty() {
 		return false;
@@ -1851,6 +1876,10 @@ impl Subscriber {
 								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
+								// A name no broadcast may have costs the peer only that namespace.
+								Err(Error::Path(err)) => {
+									tracing::debug!(path = ?path.as_str(), %err, "namespace refused; ignoring");
+								}
 								Err(err) => return Poll::Ready(Err(err)),
 							}
 						}
@@ -2005,6 +2034,7 @@ impl NamespaceSubscription {
 					self.state = NamespaceSubscriptionState::Done;
 					return Poll::Ready(Ok(namespaces::Ended::Local));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceSubscriptionState::Done => panic!("NamespaceSubscription polled after it finished"),
 			}
 		}
@@ -2313,7 +2343,10 @@ struct LiveAnnounce {
 	step: LiveStep,
 }
 
-#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")
+)]
 enum LiveStep {
 	/// Attaching the route and answering.
 	Attach,
@@ -2482,6 +2515,7 @@ impl ServePublishNamespace {
 					};
 					return Poll::Ready(delivered.and(result));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				ServeNamespaceState::Done => panic!("ServePublishNamespace polled after it finished"),
 			}
 		}
@@ -2602,6 +2636,7 @@ impl LiveAnnounce {
 				LiveStep::Updates(updates) => {
 					return updates.poll(waiter, this, stream, &self.path, &mut self.attached);
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				LiveStep::Ended => panic!("LiveAnnounce polled after it ended"),
 			}
 		}
@@ -3138,8 +3173,8 @@ impl Subscriber {
 		tasks.poll(waiter)
 	}
 
-	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it was
-	/// heard again): every other candidate outranks a draining one while it stays
+	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it is
+	/// live again): every other candidate outranks a draining one while it stays
 	/// selectable as the last path, at its real cost.
 	fn drain_route(&self, path: &Path, draining: bool) {
 		let mut state = self.state.lock();
@@ -3541,10 +3576,9 @@ struct RunSubscribe {
 	group_fetches: TaskSet,
 	step: RunStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum RunStep {
 	/// Waiting for the gate to admit the request. Nobody wanting the track any more ends a
@@ -3857,11 +3891,6 @@ struct Serving {
 	req: OnceRequest,
 	live: Established,
 }
-
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
-)]
 enum OnceStep {
 	/// Waiting for a listed track's paused subscription to be handed over.
 	Adopt {
@@ -4136,7 +4165,7 @@ impl SubscribeOnce {
 	}
 
 	/// Wait for a listed track's paused subscription to be handed over, and resume it.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn adopt(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -4229,7 +4258,7 @@ impl SubscribeOnce {
 	}
 
 	/// Open a fresh request stream and register the request under its ID.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn open(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -4317,7 +4346,6 @@ impl SubscribeOnce {
 
 	/// Write the SUBSCRIBE, or the update resuming a held subscription, and park the origin
 	/// request where a session abort can reject it.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
 	fn write(
 		&mut self,
 		this: &Subscriber,
@@ -4562,7 +4590,7 @@ impl SubscribeOnce {
 	/// alias releases any data stream that arrived ahead of this control response.
 	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request,
 	/// and `flate` when the peer's SETUP negotiated compressed properties.
-	#[expect(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn accept(
 		&mut self,
 		this: &Subscriber,
@@ -4607,12 +4635,10 @@ impl SubscribeOnce {
 				None => accepted,
 			},
 			Err((err, retry)) => {
-				tracing::debug!(%err, "subscribe response error");
+				tracing::debug!(id = %request_id, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe response error");
 				// Refuse before waiting on the peer to acknowledge the cancellation.
-				match (this.take_pending(request_id), retry) {
-					(Some(pending), Some(retry)) => pending.refuse(err.clone(), retry),
-					(Some(pending), None) => pending.reject(err.clone()),
-					(None, _) => {}
+				if let Some(pending) = this.take_pending(request_id) {
+					pending.refuse(crate::track::Refusal::new(err.clone(), retry));
 				}
 				this.remove_subscribe(request_id);
 				// A held subscription that the publisher ended before answering ends its
@@ -4706,13 +4732,15 @@ impl SubscribeOnce {
 		}
 		// A live join starts at the publisher's edge; an absolute one where it asked. With
 		// no Largest the join skips nothing, so every group is owed: a lower one's stream
-		// may still arrive after a higher one's. This resolves the pending start. The publisher
-		// placed a live join at its edge, so the groups below stay fillable for whatever each
-		// reader's budget reaches, even one from the oldest group, which names none of them.
-		let _ = match (plan.live, largest) {
-			(true, Some(largest)) => track.start_resolved(largest.group),
-			(true, None) => track.start_at(0),
-			(false, _) => track.start_at(plan.start),
+		// may still arrive after a higher one's. This resolves the pending start. A join
+		// from the oldest group leaves the groups below the edge fillable, since its readers
+		// want the backlog. A join at the live edge leaves them to readers naming them:
+		// moq-transport carries no max age to judge them by.
+		let _ = match (plan.live, plan.start, largest) {
+			(true, Some(0), Some(largest)) => track.start_resolved(largest.group),
+			(true, _, Some(largest)) => track.start_at(largest.group),
+			(true, _, None) => track.start_at(0),
+			(false, start, _) => track.start_at(start),
 		};
 		let shared = match (this.session.max_datagram_size() > 0, &self.source) {
 			(true, Some(source)) => Shared::new(this, source, self.key.clone(), &track),
@@ -5808,10 +5836,9 @@ struct TrackStatus {
 	timing: crate::util::Learning<Option<Timescale>>,
 	step: StatusStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum StatusStep {
 	Learn(LearnTrackStatus),
@@ -5887,11 +5914,6 @@ impl Asked {
 		Poll::Ready(Err(err))
 	}
 }
-
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
-)]
 enum LearnStep {
 	/// Opening the request stream.
 	Open {
@@ -7139,10 +7161,9 @@ struct RunFill {
 	ended: bool,
 	step: FillStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum FillStep {
 	/// Reading the next object's header.
@@ -7223,6 +7244,10 @@ impl RunFill {
 							self.ended = true;
 							self.step = FillStep::Pace;
 							continue;
+						}
+						Some(Fetched::Range { .. }) => {
+							tracing::warn!("a fill with an End of Range cannot be stitched");
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
 						Some(Fetched::Object(object)) => object,
 					};
@@ -7416,10 +7441,9 @@ struct ServeFill {
 	last: Option<std::ops::Range<u64>>,
 	step: ServeStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum ServeStep {
 	/// Picking the next run.
@@ -8249,9 +8273,9 @@ struct GroupFetchObjects {
 }
 
 /// Where a fetch object's payload goes.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum FetchPayloadRead {
 	Write(FetchPayloadRecv),
@@ -8272,6 +8296,35 @@ impl GroupFetchObjects {
 			payload: None,
 			budget: kio::coop::Budget::new(32),
 		}
+	}
+
+	/// Take an End of Range, its IDs as the wire spells them: the Locations from the prior
+	/// entry through it are missing. Draft-23 spells them against the prior entry (section
+	/// 11.4.2.1); earlier drafts spell them whole.
+	fn end_range(&mut self, writer: &mut RangeWriter, nonexistent: bool, group: u64, object: u64) -> Result<(), Error> {
+		let delta = ietf::FetchObject::has_group_end(self.version);
+		let (group, at) = match self.prior_group.filter(|_| delta) {
+			Some(prior) => {
+				let key = prior.checked_add(group).ok_or(Error::ProtocolViolation)?;
+				let at = match group {
+					0 => self.next.checked_add(object).ok_or(Error::ProtocolViolation)?,
+					_ => object,
+				};
+				(key, at)
+			}
+			None => (group, object),
+		};
+		if std::mem::take(&mut self.ended) && writer.key() == Some(group) {
+			tracing::warn!("an End of Range continues a group past its End of Group");
+			return Err(Error::ProtocolViolation);
+		}
+		writer.end_range(group, at, nonexistent)?;
+		self.prior_group = Some(group);
+		self.next = at.checked_add(1).ok_or(Error::ProtocolViolation)?;
+		// Nothing of the range's last Location carries over, so the next object names its
+		// group, which is a later one: the range's own group took its last entry.
+		self.first = true;
+		Ok(())
 	}
 
 	fn poll(
@@ -8317,6 +8370,14 @@ impl GroupFetchObjects {
 					// The group is whole now, so a stream that stalls or resets after this keeps it.
 					writer.finish()?;
 					self.ended = true;
+					continue;
+				}
+				Some(Fetched::Range {
+					nonexistent,
+					group,
+					object,
+				}) => {
+					self.end_range(writer, nonexistent, group, object)?;
 					continue;
 				}
 				Some(Fetched::Object(object)) => object,
@@ -8547,6 +8608,14 @@ struct FetchedObject {
 /// One entry on a fetch stream, as its readers act on it.
 enum Fetched {
 	Object(FetchedObject),
+	/// An End of Range: every Location after the prior entry, through this one, is missing,
+	/// proven never produced when `nonexistent`. The IDs are as the wire spells them, which
+	/// from draft-23 is against the prior entry.
+	Range {
+		nonexistent: bool,
+		group: u64,
+		object: u64,
+	},
 	/// Draft-23's End of Group, or with `track` its End of Track: the prior Object is the
 	/// last in its Group, or in the Track.
 	End {
@@ -8567,10 +8636,11 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 	Poll::Ready(Ok(
 		match ready!(stream.poll_decode_maybe::<ietf::FetchObject>(waiter))? {
 			None => None,
-			Some(ietf::FetchObject::EndOfRange { .. }) => {
-				tracing::warn!("a fill with an End of Range cannot be stitched");
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-			}
+			Some(ietf::FetchObject::EndOfRange { reason, group, object }) => Some(Fetched::Range {
+				nonexistent: reason == ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
+				group,
+				object,
+			}),
 			Some(ietf::FetchObject::EndOfGroup { track }) => {
 				if first {
 					tracing::warn!("a fetch stream starts with an End of Group");
@@ -8656,7 +8726,7 @@ fn open_fill_group(
 fn poll_settled(settle: &mut Settle, waiter: &kio::Waiter, fill: &kio::Producer<Fill>, count: u64) -> Poll<()> {
 	// Read before the tail: Done is terminal, so the answer cannot go stale.
 	let filled = !fill.read().outstanding();
-	settle.poll(waiter, |tail| filled && count > 0 && tail.streams() >= count)
+	settle.poll(waiter, |tail, _| filled && count > 0 && tail.streams() >= count)
 }
 
 /// Ready once a join's head is in the copy, or none is coming.

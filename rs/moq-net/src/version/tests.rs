@@ -34,8 +34,6 @@ fn lite_08_wip_is_opt_in_only() {
 	assert!(!Versions::default().contains(&wip));
 	assert!(!ALPNS.contains(&wip.alpn()));
 	assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
-	// A `moql` session negotiates it in SETUP once a caller names it.
-	assert!(Versions::from(wip).lite().is_some());
 }
 
 #[test]

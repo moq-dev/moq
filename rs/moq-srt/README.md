@@ -30,7 +30,7 @@ the direction and resource come from the SRT stream ID:
 - Otherwise the raw stream id (e.g. OBS-style `app/key`), always ingest.
 
 A request waits for its broadcast to be announced, so a player may connect
-before the publisher does. Set `Import::passthrough` and `Export::passthrough`
+before the publisher does. Set `Import::mode` and `Export::passthrough`
 to carry a complete multiplex verbatim, paced by PCR at the negotiated delay.
 In the default mode, a multi-program feed is refused unless
 `Import::program` picks one program (`Program::One(n)`) or every program
@@ -62,29 +62,63 @@ while let Some(request) = server.accept().await {
 }
 ```
 
+### One port with QUIC
+
+With the `demux` feature, `Server::feed` serves SRT on a QUIC listener's port instead of binding its own:
+pass it the `moq_tokio::quic::demux::Demux::srt` feed of the demux the QUIC
+server runs (`moq_relay::Relay::srt` for an embedded relay). The demux sends
+each SRT caller's handshake to the feed, and the listener pins the caller's
+address to SRT once the handshake completes, so the rest of its session reaches
+SRT whatever its first byte, while QUIC from any other address stays QUIC.
+
+```rust
+let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), moq_srt::Config::default())?;
+```
+
+### Rate caps
+
+Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
+publisher sends. SRT has no receiver backpressure, so a publisher past the cap
+plus its burst is closed with `Error::RateLimited`.
+
+Set `Export::rate` to cap the media a player pulls or a dial-out restream sends,
+retransmissions included. A group that starts past the cap plus its burst is
+skipped whole, and one that started is paced to its end. MPEG-TS, SRT, and UDP
+overhead is not counted, except that a passthrough multiplex counts whole TS
+packets. Traffic stats still count a skipped group; `Export::wire` counts what
+was sent.
+
+Either limit is live: changing it applies to every session that shares it.
+
 ### Encryption
 
-Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with
+Set `Import::encryption` or `Export::encryption` to encrypt a connection with
 AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
 accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
 and so is an encrypted caller accepted without one, each with libsrt's reason
 and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
-encrypts its call with the same fields.
+encrypts its call with the same fields. `Encryption::key_size` (`KeySize::Aes128`,
+`KeySize::Aes192`, or `KeySize::Aes256`; default AES-128) is the AES key length a
+`Client` encrypts with, and the shortest a listener accepts: a caller with a
+shorter key is refused with `Refused::Unencrypted`.
 
 For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
 `--passphrase`. A listener uses one passphrase for all callers. A dial can
-instead take `?passphrase=…` in its SRT `--connect` URL. Prefer the environment
-variable to keep the passphrase out of command arguments.
+instead take `?passphrase=…` in its SRT `--connect` URL. `--pbkeylen` or
+`MOQ_SRT_PBKEYLEN` (`16`, `24`, or `32` bytes) sets a dial's AES key length, also
+`?pbkeylen=` in its URL, or the shortest a listener accepts.
+Prefer the environment variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
 log only sessions whose handshake succeeded, split it:
 
 ```rust
-match publish.handshake(passphrase.as_ref()).await {
+let encryption = passphrase.map(moq_srt::Encryption::new);
+match publish.handshake_encryption(encryption.as_ref()).await {
     // Connected: no media has been read yet.
     Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
-    // Wrong or missing passphrase: no session started.
+    // Wrong or missing passphrase, or too short a key: no session started.
     Err(moq_srt::Error::Refused(refused)) => tracing::info!(%refused, "SRT caller refused"),
     Err(err) => return Err(err),
 }

@@ -10,10 +10,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::Ladder;
 
 /// An audio target offered for each language and label in the source catalog.
+/// AAC uses the platform encoder on macOS and Windows, and a pure-Rust one elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioRung {
-	/// Output codec. AAC requires a platform encoder.
+	/// Output codec.
 	pub codec: moq_audio::encode::Codec,
 	/// Target bits per second, or the encoder's default.
 	pub bitrate: Option<moq_net::bandwidth::Rate>,
@@ -38,14 +39,24 @@ impl AudioRung {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Offer JPEG previews from the shared video decode on demand. Off by default.
+	pub thumbnail: bool,
+
 	/// Candidate output renditions, lowest first. Never upscale. Rungs must
-	/// undercut the known source bitrate, and at equal size need a known
-	/// bitrate to undercut, except when converting fields to progressive video.
+	/// undercut the known source bitrate, and at equal size need a known bitrate
+	/// to undercut, except when converting fields to progressive video. A codec
+	/// fallback (see [`Self::codec_fallback`]) is kept at the source's
+	/// size and any bitrate.
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
 	/// takes the rungs in any order and refuses an ambiguous ladder.
 	pub ladder: Ladder,
+
+	/// Whether rungs whose codec differs from the source are fallbacks for players that cannot
+	/// decode the source. Fallbacks are kept at the source's size and any bitrate and ranked one
+	/// [preference](hang::catalog::VideoConfig::preference) below the source.
+	pub codec_fallback: bool,
 
 	/// Distinct audio targets, empty by default. With [`Self::source`], a source of the
 	/// same language, label and codec serves a target if it also meets any requested
@@ -83,7 +94,7 @@ pub struct Config {
 	/// open group, aborting it after eight seconds without a decoded frame.
 	/// Either way it releases the encoder and its share of the source decode.
 	/// [`crate::active::Rendition::frames`] includes video encoded while idle.
-	/// Defaults to zero and is ignored when [`Self::sessions`] sets a budget.
+	/// Defaults to zero. It cannot be combined with [`Self::sessions`].
 	pub linger: Duration,
 }
 
@@ -91,13 +102,18 @@ pub struct Config {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Decoder {
-	/// The decoder implementation. The default prefers hardware and falls back to OpenH264 when
-	/// enabled (H.264 only; H.265 sources need a hardware decoder).
+	/// The decoder implementation. The default prefers hardware and falls back to
+	/// software (H.264 only; H.265 sources need a hardware decoder).
 	pub backend: moq_video::decode::Backend,
 
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
 	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
 	pub device: moq_video::Device,
+	/// Idle hardware decoders shared by every transcoder whose config holds a clone: each
+	/// transcoder adds one per source track it moves to while there is room, and its decoder
+	/// goes back when nobody watches. `None` (the default) creates a decoder whenever a rung
+	/// gains demand.
+	pub pool: Option<moq_video::decode::Pool>,
 }
 
 /// Which implementation encodes the rungs, and on what hardware.
@@ -105,7 +121,7 @@ pub struct Decoder {
 #[non_exhaustive]
 pub struct Encoder {
 	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
-	/// macOS, Media Foundation on Windows) and falls back to OpenH264 when enabled.
+	/// macOS, Media Foundation on Windows) and falls back to software for H.264.
 	pub backend: moq_video::encode::Backend,
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
@@ -121,15 +137,18 @@ pub struct Encoder {
 	///
 	/// [`Transcoder::new`](crate::Transcoder::new) refuses bounds no encoder opens with.
 	pub qp: moq_video::encode::Qp,
+
+	/// Keep each rung's encoder open while the rung has no demand, so a viewer rarely waits for
+	/// one. They open one at a time once the ladder is published, and close as their rungs
+	/// retire. Each costs an idle hardware session, so [`Transcoder::new`](crate::Transcoder::new)
+	/// refuses it beside a [`Config::sessions`] budget. `false` (the default) opens an encoder
+	/// whenever a rung gains demand.
+	pub warm: bool,
 }
 
 impl Config {
 	pub(crate) fn effective_linger(&self) -> Duration {
-		if self.sessions.is_set() {
-			Duration::ZERO
-		} else {
-			self.linger
-		}
+		self.linger
 	}
 
 	/// The source decoder: the configured implementation and device,
@@ -140,13 +159,18 @@ impl Config {
 		decoder.output = self.output;
 		decoder.deinterlace = self.deinterlace;
 		decoder.device = self.decoder.device.clone();
+		decoder.pool = self.decoder.pool.clone();
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation, device and
-	/// quantizers, scaling frames into the configured output on that same device.
-	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
-		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
+	/// The encoder for `rung`: its size, frame rate (30 fps when the source advertises none),
+	/// bitrate and codec, on the configured implementation, device and quantizers, scaling
+	/// frames into the configured output on that same device.
+	pub(crate) fn encoder(&self, rung: &crate::catalog::Resolved) -> moq_video::encode::Config {
+		let framerate = rung.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
+		let mut encoder = moq_video::encode::Config::new(rung.size.width, rung.size.height, framerate);
+		encoder.bitrate = Some(rung.bitrate);
+		encoder.codec = rung.codec;
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
 		encoder.qp = self.encoder.qp;
@@ -184,7 +208,7 @@ impl Sessions {
 	}
 
 	/// Whether a budget is set.
-	fn is_set(&self) -> bool {
+	pub(crate) fn is_set(&self) -> bool {
 		self.0.is_some()
 	}
 

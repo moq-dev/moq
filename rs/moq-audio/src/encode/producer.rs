@@ -56,8 +56,9 @@ pub struct Options {
 	/// across a pause or [`Producer::reanchor`] until the next write; use
 	/// [`Producer::discontinuity`] to close it when capture stops.
 	pub join: std::time::Duration,
-	/// Which clock stamps the published audio. Defaults to [`Clock::Samples`].
-	pub clock: Clock,
+	/// Which clock stamps the published audio. `None` uses [`Clock::Samples`] for a
+	/// regular producer and [`Clock::Host`] for `publish_capture`.
+	pub clock: Option<Clock>,
 }
 
 /// The clock an encode follows when it stamps the audio it publishes, set by [`Options::clock`].
@@ -88,7 +89,7 @@ impl Default for Options {
 			config: Config::default(),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			join: moq_mux::container::Join::DEFAULT,
-			clock: Clock::default(),
+			clock: None,
 		}
 	}
 }
@@ -149,6 +150,52 @@ pub struct Producer {
 	activity: Activity,
 	/// Whether a voice encode declared the end of speech, and drops packets until it resumes.
 	silent: bool,
+	/// Where a capture publication counts what this encode writes and discards.
+	recording: Recording,
+}
+
+/// Counts a capture publication's packets and discarded input as they happen, so its stats never
+/// lag a write. Records nothing for an encode no capture publishes.
+#[derive(Default)]
+struct Recording {
+	#[cfg(feature = "capture")]
+	stats: Option<kio::Producer<super::Stats>>,
+}
+
+impl Recording {
+	/// Count a packet of `bytes` stamped `timestamp`, just written to the track.
+	#[cfg_attr(
+		not(feature = "capture"),
+		expect(unused_variables, reason = "only a capture publication records")
+	)]
+	fn wrote(&self, bytes: usize, timestamp: Timestamp) {
+		#[cfg(feature = "capture")]
+		if let Some(stats) = &self.stats
+			&& let Ok(mut stats) = stats.write()
+		{
+			stats.frames += 1;
+			stats.bytes += bytes as u64;
+			stats.last_write = Some(super::PacketWrite {
+				timestamp,
+				wall: kio::clock::wall(),
+			});
+		}
+	}
+
+	/// Count `samples` interleaved input samples discarded before encoding.
+	#[cfg_attr(
+		not(feature = "capture"),
+		expect(unused_variables, reason = "only a capture publication records")
+	)]
+	fn discarded(&self, samples: u64) {
+		#[cfg(feature = "capture")]
+		if samples > 0
+			&& let Some(stats) = &self.stats
+			&& let Ok(mut stats) = stats.write()
+		{
+			stats.dropped_samples += samples;
+		}
+	}
 }
 
 type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
@@ -192,13 +239,8 @@ struct Terminal {
 	codec_rate: u32,
 }
 
-/// A published track whose PCM layout is not known yet.
-///
-/// The track exists in the broadcast immediately, so its name and subscriber
-/// state are available, while the catalog rendition waits for
-/// [`encode`](Self::encode) to supply the layout it describes. Unlike a catalog
-/// [`Reserved`](moq_mux::catalog::Reserved) this does not withhold the catalog:
-/// subscribers see the broadcast without this rendition until it resolves.
+/// A published track and its catalog rendition, waiting for [`encode`](Self::encode) to spend it
+/// on an encoder.
 struct Reserved {
 	track: moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 }
@@ -215,8 +257,11 @@ impl Reserved {
 		// Lite05 subscribers know what scale to expect and the model layer accepts
 		// Frame::timestamp on append, plus whatever max age the catalog declared.
 		let track = create(catalog.track_info(hang::catalog::PRIORITY.audio))?;
-		// A rendition the catalog refuses drops the track unfinished.
-		let mut track = catalog.audio(
+		// Registered with its longest group, so a broadcast whose tracks all know theirs declares
+		// `sync.interval` in its first catalog rather than waiting for this track to write a window,
+		// which on-demand audio never does without a viewer. A rendition the catalog refuses drops
+		// the track unfinished.
+		let mut track = catalog.reserve().with_interval(registered.interval).audio(
 			track,
 			moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
 			None,
@@ -231,7 +276,8 @@ impl Registered {
 	/// so a layout the codec rejects fails before a request is accepted or a track created. A
 	/// [`Clock::Host`] encode always resamples, so its ratio can follow the input's timestamps.
 	fn new(input: Input, options: &Options) -> Result<Self, Error> {
-		let drift = (options.clock == Clock::Host).then(Drift::new);
+		let clock = options.clock.unwrap_or_default();
+		let drift = (clock == Clock::Host).then(Drift::new);
 		if options.join.is_zero() {
 			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
 		}
@@ -263,13 +309,18 @@ impl Registered {
 
 		let mut catalog = encoder.catalog();
 		// A resampler holds input past the frame it completes, so its frames trail by more than their
-		// own duration: measure the delay rather than state the encoder's zero.
+		// own duration: declare no delay rather than the encoder's zero.
 		if resampler.is_some() {
 			catalog.delay = None;
 		}
 
 		let group_samples = options.join.as_nanos() * u128::from(encoder.codec_rate());
 		let group_samples = u64::try_from(group_samples.div_ceil(1_000_000_000)).unwrap_or(u64::MAX);
+		// The packet reaching `group_samples` closes the group, so the longest is that many whole packets.
+		let frame_size = encoder.frame_size() as u128;
+		let longest = u128::from(group_samples).div_ceil(frame_size) * frame_size;
+		let nanos = (longest * 1_000_000_000).div_ceil(u128::from(encoder.codec_rate()));
+		let interval = std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
 
 		Ok(Self {
 			encoder,
@@ -278,6 +329,7 @@ impl Registered {
 			resampler,
 			drift,
 			group_samples,
+			interval,
 			config: catalog,
 		})
 	}
@@ -319,6 +371,7 @@ impl Reserved {
 			decoder_boundary: true,
 			activity: Activity::Active,
 			silent: false,
+			recording: Recording::default(),
 		}
 	}
 }
@@ -347,6 +400,9 @@ struct Registered {
 	resampler: Option<Resampler>,
 	drift: Option<Drift>,
 	group_samples: u64,
+	/// The longest group [`group_samples`](Self::group_samples) cuts: the whole packets that reach
+	/// it, which the catalog's `sync.interval` covers.
+	interval: std::time::Duration,
 	config: hang::catalog::AudioConfig,
 }
 
@@ -531,8 +587,12 @@ impl Producer {
 		let encoder = &mut self.encoder;
 		let previous = encoder.bitrate();
 		encoder.set_bitrate(bitrate)?;
-		// Advertise the configured target in place, so encoded-byte estimates cannot replace it.
-		if let Err(err) = self.track.live()?.set_bitrate(encoder.bitrate().as_bps()) {
+		// Advertise the configured target in place.
+		let advertised = self.track.live()?.modify().and_then(|mut config| {
+			config.bitrate = Some(encoder.bitrate().as_bps());
+			config.commit()
+		});
+		if let Err(err) = advertised {
 			// Keep the encoder on what the catalog still advertises. It accepted that rate before,
 			// so the publish error is the one to report.
 			let _ = encoder.set_bitrate(previous);
@@ -562,6 +622,12 @@ impl Producer {
 			self.pending_discontinuity = true;
 		}
 		self.reset_state();
+	}
+
+	/// Count packets, their latest write, and discarded input into `stats` from now on.
+	#[cfg(feature = "capture")]
+	pub(super) fn record(&mut self, stats: kio::Producer<super::Stats>) {
+		self.recording.stats = Some(stats);
 	}
 
 	#[cfg(feature = "capture")]
@@ -598,6 +664,26 @@ impl Producer {
 		if let Some(drift) = self.drift.as_mut() {
 			drift.restart();
 		}
+	}
+
+	/// [`reanchor`](Self::reanchor) after a gap, counting the input it discards as lost: what the
+	/// resampler and partial frame hold, which no codec frame took.
+	#[cfg(feature = "capture")]
+	pub(super) fn reanchor_lost(&mut self) {
+		self.recording.discarded(self.held_input());
+		self.reanchor();
+	}
+
+	/// Interleaved input samples given since the last reset that no codec frame took, filter delay
+	/// included, in the input's rate and layout.
+	fn held_input(&self) -> u64 {
+		// Codec frames everything written maps to, less those already stamped.
+		let held = match &self.resampler {
+			Some(resampler) => (resampler.position() - self.frames_produced as f64).max(0.0),
+			None => (self.pending.len() / self.encoder.codec_channels() as usize) as f64,
+		};
+		let input = held * f64::from(self.input.sample_rate) / f64::from(self.encoder.codec_rate());
+		input.round() as u64 * u64::from(self.input.layout.channels())
 	}
 
 	/// Push one [`Frame`] of PCM in the layout declared by [`Input`]. Encodes and
@@ -677,8 +763,14 @@ impl Producer {
 		match drift.observe(frame.timestamp, pts, duration) {
 			Steer::Hold => {}
 			Steer::Ratio(relative) => resampler.adjust(relative)?,
-			Steer::Resync => self.reanchor(),
-			Steer::Drop => return Ok(false),
+			Steer::Resync => {
+				self.recording.discarded(self.held_input());
+				self.reanchor();
+			}
+			Steer::Drop => {
+				self.recording.discarded(frames * channels as u64);
+				return Ok(false);
+			}
 		}
 		Ok(true)
 	}
@@ -953,8 +1045,10 @@ impl Producer {
 		if keyframe {
 			self.grouped = 0;
 		}
+		let bytes = encoded.payload.len();
 		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
 		self.track.live()?.write(mux_frame)?;
+		self.recording.wrote(bytes, stamp.start);
 		self.published = Some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
@@ -971,6 +1065,7 @@ impl Producer {
 	/// where their group ends.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+		recording: &Recording,
 		terminal: Terminal,
 	) -> Result<Timestamp, Error> {
 		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
@@ -983,7 +1078,9 @@ impl Producer {
 				.convert(terminal.start.scale().ok_or(moq_net::TimeOverflow)?)?;
 
 			let timestamp = terminal.start.checked_add(offset)?;
+			let bytes = packet.payload.len();
 			track.write(MuxFrame::new(timestamp, packet.payload))?;
+			recording.wrote(bytes, timestamp);
 			if timestamp > end {
 				end = timestamp;
 			}
@@ -1141,6 +1238,7 @@ impl Producer {
 		if discard_padding > 0 {
 			let cut = Self::publish_terminal(
 				self.track.live()?,
+				&self.recording,
 				Terminal {
 					packets,
 					end,
@@ -1292,7 +1390,7 @@ mod tests {
 			let input = Input::default();
 			let options = Options {
 				config: Config::from_input(super::super::Codec::Pcm, &input),
-				clock,
+				clock: Some(clock),
 				..Options::default()
 			};
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1426,6 +1524,7 @@ mod tests {
 
 	#[cfg(feature = "capture")]
 	mod capture;
+	mod interval;
 
 	/// The catalog's stats follow the encoder's target from the first rendition on.
 	#[tokio::test(start_paused = true)]
@@ -3530,7 +3629,7 @@ mod tests {
 		let options = Options {
 			track: Some("audio".into()),
 			config,
-			clock: Clock::Host,
+			clock: Some(Clock::Host),
 			..Options::default()
 		};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3651,7 +3750,7 @@ mod tests {
 			let options = Options {
 				track: Some("audio".to_string()),
 				config: Config::from_input(crate::encode::Codec::Aac, &input),
-				clock: Clock::Host,
+				clock: Some(Clock::Host),
 				..Options::default()
 			};
 			let _stub = crate::encode::backend::stub::install();

@@ -46,6 +46,7 @@ macro_rules! lite_message {
 			29 => $visit!(lite::Datagrams<'_>, "Datagrams", $version),
 			30 => $visit!(lite::DatagramsUpdate, "DatagramsUpdate", $version),
 			31 => $visit!(lite::DatagramsInfo, "DatagramsInfo", $version),
+			32 => $visit!(lite::Fetch<'_>, "Fetch", $version),
 			_ => unreachable!("kind is taken modulo LITE_KINDS"),
 		}
 	};
@@ -310,9 +311,20 @@ impl<const N: usize> ObjectBatch<N> {
 pub struct CanonicalStorage(crate::model::group::StorageBench);
 
 impl CanonicalStorage {
+	/// Heap and bill for an attached, indexed group, excluding sibling vector capacity.
+	#[cfg(feature = "_fuzz")]
+	pub fn group_heap(live: fn() -> usize) -> (usize, u64) {
+		crate::model::group::StorageBench::group_heap(live)
+	}
+
 	/// A group of `frames` 64-byte frames, each held by `views` extra owners.
 	pub fn new(frames: usize, views: usize) -> Self {
 		Self(crate::model::group::StorageBench::new(frames, views))
+	}
+
+	/// A group of `frames` 64-byte frames, each streamed in two chunks.
+	pub fn chunked(frames: usize) -> Self {
+		Self(crate::model::group::StorageBench::chunked(frames))
 	}
 
 	/// The group's stored bytes.
@@ -375,6 +387,11 @@ impl EmptyJoin {
 		Self(crate::model::track::JoinBench::new(empty))
 	}
 
+	/// Read from the first empty group, newest first.
+	pub fn reader(&self) -> track::Subscriber {
+		self.0.reader()
+	}
+
 	/// Place a live join at the oldest group, returning where it starts.
 	pub fn join(&self) -> u64 {
 		self.0.join()
@@ -391,6 +408,41 @@ impl Standbys {
 	}
 
 	/// A reader arriving on one more track and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+}
+
+/// A judge's path stacked with other identities, for the rivals bench.
+pub struct Rivals(crate::model::RivalBench);
+
+impl Rivals {
+	/// The judged identity winning a path with `identities` others announced behind it.
+	pub fn new(identities: usize) -> Self {
+		Self(crate::model::RivalBench::new(identities))
+	}
+
+	/// One more identity announcing at the path and leaving it, the judge looking again after each.
+	pub fn churn(&mut self) {
+		self.0.churn()
+	}
+
+	/// A pass beginning, walking the path's ranking once for its members.
+	pub fn pass(&self) -> usize {
+		self.0.pass()
+	}
+}
+
+/// An origin holding a verdict at each of many paths, for the rivals bench.
+pub struct Verdicts(crate::model::VerdictBench);
+
+impl Verdicts {
+	/// `verdicts` paths, each with a silent identity demoted for a live one.
+	pub fn new(verdicts: usize) -> Self {
+		Self(crate::model::VerdictBench::new(verdicts))
+	}
+
+	/// A route announcing at a path no verdict holds at, and leaving it.
 	pub fn churn(&mut self) {
 		self.0.churn()
 	}
@@ -442,7 +494,7 @@ fn ietf_versions() -> impl Iterator<Item = (u8, ietf::Version)> {
 }
 
 /// How many types [`lite_wire`] dispatches over.
-const LITE_KINDS: u8 = 32;
+const LITE_KINDS: u8 = 33;
 
 /// How many types [`ietf_wire`] dispatches over.
 const IETF_KINDS: u8 = 27;
@@ -461,6 +513,7 @@ const IETF_SETUP_KIND: u8 = 26;
 ///
 /// `scratch` holds our own encoding while the second decode borrows it, as the first
 /// borrows `data`.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn roundtrip<'a, T, V>(data: &'a [u8], scratch: &'a mut Vec<u8>, version: V) -> bool
 where
 	T: Decode<'a, V> + Encode<V>,
@@ -496,6 +549,7 @@ where
 /// Assert the invariant every path holds once built: its spelling parses back to it under
 /// the strict constructor, and so does every run of its leading segments, which is what
 /// stats grouping and announce compression derive from it.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn assert_strict(path: &Path) {
 	let reparsed = Path::new(path.as_str()).unwrap_or_else(|err| panic!("{path:?} is refused: {err}"));
 	assert_eq!(reparsed, *path, "{path:?} did not parse back to itself");
@@ -775,7 +829,9 @@ pub fn update_route(dynamic: &crate::origin::Claim, route: crate::origin::RouteI
 
 /// A session's snapshot of its peer's initial announcements, for the synced bench.
 /// Drop it to land the snapshot.
-pub struct Snapshot(#[allow(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot);
+pub struct Snapshot(
+	#[expect(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot,
+);
 
 /// Start a snapshot under `prefix`, as a session requesting announcements there does.
 pub fn snapshot(origin: &crate::origin::Producer, prefix: &str) -> Snapshot {
@@ -897,7 +953,7 @@ pub struct RouteRelay {
 	// Dropped first: a stream disconnects from its node on drop.
 	receive: Vec<crate::route::node::Stream>,
 	answer: Vec<crate::route::node::Stream>,
-	#[allow(dead_code, reason = "held so the streams keep a node to talk to")]
+	#[expect(dead_code, reason = "held so the streams keep a node to talk to")]
 	node: crate::route::Node,
 	identity: crate::Identity,
 	claims: usize,
@@ -1073,7 +1129,7 @@ impl RouteRelay {
 /// A lite-07 route node asking one peer for many prefixes, as a viewer session holding
 /// many announce prefixes does, for the routes bench.
 pub struct RouteFollower {
-	#[allow(dead_code, reason = "held so the stream keeps a node to talk to")]
+	#[expect(dead_code, reason = "held so the stream keeps a node to talk to")]
 	node: crate::route::Node,
 	stream: crate::route::node::Stream,
 	identity: crate::Identity,
@@ -1214,6 +1270,7 @@ impl ProbeTarget {
 
 /// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
 /// counts the subscription as its own reader, for the bandwidth bench.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
 	let scope = crate::stats::Session::default()
 		.with_audience(allocator.audience())
@@ -1841,6 +1898,7 @@ pub fn decode_subscribe(data: &[u8], ietf: bool) -> (Path, usize) {
 /// The input is UTF-8, split at the first newline into a target path and a base. The
 /// base doubles as a prefix and as a relative reference, so one input drives prefix
 /// matching, joining, and the [`Path::relative`] / [`Path::resolve`] inverse pair.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn path(data: &[u8]) -> bool {
 	let Ok(text) = std::str::from_utf8(data) else {
 		return false;

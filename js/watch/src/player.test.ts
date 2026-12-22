@@ -1,10 +1,20 @@
-import { expect, mock, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Duration, type Installed, Wall, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Bun does not run Vite's worklet loader; these tests never create an AudioContext.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
@@ -257,11 +267,14 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		await waitFor(viewers.target, (value) => value === 5_100_000);
 		// The 1080p rendition over the selection margin, plus audio.
 		expect(viewers.target.peek()).toBe(5_100_000);
+		// No estimate yet, so the claim has no grant.
+		expect(player.out.grant.peek()).toBeUndefined();
 
 		// An app-limited estimate funds only the small rendition.
 		estimate.set(1_200_000);
 		await waitFor(player.video.source.out.track, (value) => value === "360p");
 		expect(player.video.source.out.track.peek()).toBe("360p");
+		expect(player.out.grant.peek()).toBe(1_200_000);
 
 		// Short of the target by one bit, the audio's share leaves too little for 1080p.
 		estimate.set(5_099_999);
@@ -283,86 +296,36 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		player.close();
 		viewers.close();
 	}
+	// Closing releases the claim and its grant.
+	expect(player.out.grant.peek()).toBeUndefined();
 });
 
-const alternatives = ["unselected captions", "selected captions", "instant audio"];
-test.each(alternatives)("%s cannot hide a direct video refusal", async (other) => {
-	using _context = stubAudioContext();
-	using _audio = stubSupport({ audio: () => true });
-	const instant = other === "instant audio";
-	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
-	Object.defineProperty(globalThis, "VideoDecoder", {
-		configurable: true,
-		value: class {
-			static async isConfigSupported() {
-				return { supported: true };
-			}
-			configure() {}
-			close() {}
-		},
-	});
-	const owner = new Origin.Producer();
-	const name = Path.from("replay/a");
-	const recording = owner.route(name).broadcast;
-	const visible = new Signal<"always" | "never">("always");
-	const video = { codec: "vp8", container: { kind: "legacy" } };
-	const audio = { codec: "opus", sampleRate: 48000, numberOfChannels: 2, container: { kind: "legacy" } };
-	const catalog = new Signal(
-		Catalog.RootSchema.parse({
-			video: { renditions: { missing: video } },
-			audio: instant ? { renditions: { audio } } : undefined,
-			text: { renditions: { en: { format: "vtt", container: { kind: "raw" } } } },
-		}),
-	);
-	const player = new Player({
-		name,
-		direct: { status: new Signal("connected" as const), consumeBroadcast: () => recording.consume() },
-		catalogFormat: "manual",
-		catalog,
-		video: { visible },
-		audio: { muted: !instant },
-		delay: instant ? "instant" : "auto",
-		text: { target: other === "selected captions" ? "en" : undefined },
-	});
+test("Player feedback merges each decoder's counters for the watched catalog", () => {
+	const name = Path.from("room/live");
+	const player = new Player({ name });
 	try {
-		await waitFor(player.broadcast.out.catalog, (value) => !!value?.text && !value.video?.renditions.missing);
-		if (instant) await waitFor(player.audio.source.out.track, (value) => value === "audio");
-		if (other === "selected captions") await waitFor(player.text.out.track, (value) => value === "en");
-		await yieldNow();
-		expect(player.broadcast.out.status.peek()).toBe("error");
-		expect(player.broadcast.out.error.peek()).toBeInstanceOf(Error);
-		recording.createTrack("working");
-		catalog.set(Catalog.RootSchema.parse({ video: { renditions: { missing: video, working: video } } }));
-		await waitFor(player.video.source.out.track, (value) => value === "working");
-		await waitFor(player.broadcast.out.status, (value) => value === "live");
-		visible.set("never");
-		await waitFor(player.video.in.enabled, (value) => !value);
-		await yieldNow();
-		expect(player.broadcast.out.error.peek()).toBeUndefined();
-		expect(player.broadcast.out.status.peek()).toBe("live");
-	} finally {
-		player.close();
-		owner.close();
-		if (original) Object.defineProperty(globalThis, "VideoDecoder", original);
-		else Reflect.deleteProperty(globalThis, "VideoDecoder");
-	}
-});
+		const paths: Path.Valid[] = [];
+		player.video.feedback = (path) => {
+			paths.push(path);
+			return { "video/hd": { frames: 3, decoded: 2 } };
+		};
+		player.audio.feedback = (path) => {
+			paths.push(path);
+			return { audio: { frames: 5, stalled: 250, arrival: { timestamp: 40, wall: 7 } } };
+		};
+		const feedback = player.feedback();
+		expect(feedback).toEqual({
+			"video/hd": { frames: 3, decoded: 2 },
+			audio: { frames: 5, stalled: 250, arrival: { timestamp: 40, wall: 7 } },
+		});
+		expect(paths).toEqual([name, name]);
 
-test("Player can switch between direct and announced broadcasts", async () => {
-	const owner = new Origin.Producer();
-	const name = Path.from("replay/a");
-	const selected = owner.route(Path.from("recording")).broadcast;
-	const connection = { status: new Signal("connected" as const), consumeBroadcast: () => selected.consume() };
-	const direct = new Signal<typeof connection | undefined>(connection);
-	const player = new Player({ origin: owner, name, direct, catalogFormat: "manual", catalog: {} });
-	try {
-		await waitFor(player.broadcast.out.active, (broadcast) => broadcast?.path === Path.from("recording"));
-		direct.set(undefined);
-		owner.route(name);
-		await waitFor(player.broadcast.out.active, (broadcast) => broadcast?.path === name);
-		expect(selected.closed.peek()).toBeUndefined();
+		// The counters parse as a feedback snapshot, ready to grade.
+		const snapshot = Echo.SnapshotSchema.parse({ renditions: feedback });
+		expect(snapshot.renditions?.audio?.stalled).toEqual(Duration.millis(250));
+		expect(snapshot.renditions?.audio?.arrival?.timestamp).toEqual(Duration.millis(40));
+		expect(snapshot.renditions?.audio?.arrival?.wall).toEqual(Wall.unixMillis(Catalog.MOQ_EPOCH_UNIX_MILLIS + 7));
 	} finally {
 		player.close();
-		owner.close();
 	}
 });

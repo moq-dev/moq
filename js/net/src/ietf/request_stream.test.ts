@@ -1,8 +1,8 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode, StreamError } from "../error.ts";
-import { manual, settlesWithin } from "../mock.ts";
+import { settlesWithin } from "../mock.ts";
 import { Reader, Stream } from "../stream.ts";
 import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
 import * as Varint from "../varint.ts";
@@ -11,6 +11,8 @@ import { RequestError } from "./request.ts";
 import { namespaceUpdate, nextMessage, RequestStream, refuse } from "./request_stream.ts";
 import type { Session } from "./session.ts";
 import { type IetfVersion, Version, versionName } from "./version.ts";
+
+const manual = useManualClock();
 
 /**
  * A request stream the peer wrote `bytes` on, then optionally ended once they were read,
@@ -145,8 +147,7 @@ test("a refusal carries its reason", async () => {
 });
 
 test("a request's deadline ends it through the request, so later ends do nothing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		const stream = new Stream({
 			readable: new ReadableStream<Uint8Array>(),
@@ -170,13 +171,11 @@ test("a request's deadline ends it through the request, so later ends do nothing
 		expect(aborts).toHaveBeenCalledTimes(1);
 		expect(aborts.mock.calls[0]?.[0]).toBe(err as StreamError);
 	} finally {
-		installed.close();
 	}
 });
 
 test("a request waiting for stream credit outlasts its deadline, which runs from its open", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		const stream = new Stream({
 			readable: new ReadableStream<Uint8Array>(),
@@ -209,7 +208,6 @@ test("a request waiting for stream credit outlasts its deadline, which runs from
 		expect((failure as StreamError).code).toBe(StreamCode.ControlTimeout);
 		expect(aborts).toHaveBeenCalledTimes(1);
 	} finally {
-		installed.close();
 	}
 });
 

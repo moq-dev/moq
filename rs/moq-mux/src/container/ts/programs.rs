@@ -30,6 +30,7 @@ use crate::catalog;
 /// PAT's do, and each program follows its PMT to the PID the latest PAT names. One a later PAT
 /// drops is retired: its tracks finish and its broadcast is unannounced, while the other
 /// programs carry on. A program that returns publishes a new stream, under a new identity.
+/// A PAT listing more than 253 programs, as many as fit one section, is refused.
 ///
 /// The multiplex is parsed once: framing, continuity, the PAT and the SI sections are shared,
 /// and each program reads only the packets on the PIDs its PAT entry and PMT claim. A packet on a
@@ -90,6 +91,12 @@ pub struct Programs {
 	/// The packets on PIDs no program reads.
 	unclaimed: Unclaimed,
 }
+
+/// The most programs a PAT may list: as many 4-byte entries as fit one section of the 1,021
+/// bytes ISO/IEC 13818-1 allows after its length, beside 9 bytes of header and CRC. A table may
+/// span 256 sections, and each program it lists costs time and memory for as long as it is
+/// listed, however little of the input is its own.
+const PROGRAM_LIMIT: usize = (1021 - 9) / 4;
 
 /// `PMT_error_2`: a PMT recurs at least every 0.5 s of program clock.
 const PMT_LIMIT: u64 = super::passthrough::PCR_HZ / 2;
@@ -208,13 +215,12 @@ struct Count {
 }
 
 impl Count {
-	/// `pid`'s `checks` in a program's `stats` and `errors`.
-	fn read(stats: &stats::Snapshot, errors: &health::Errors, (pid, checks): (u16, Checks)) -> Self {
+	/// `pid`'s `checks` as `import` stands. It costs that PID, not the program: a packet may
+	/// move a count, so reading a whole program here would cost its size per packet.
+	fn read(import: &Import<Ext>, (pid, checks): (u16, Checks)) -> Self {
 		Self {
-			row: (checks == Checks::Stream)
-				.then(|| stats.streams.get(&pid).cloned())
-				.flatten(),
-			errors: errors.only(pid, checks),
+			row: (checks == Checks::Stream).then(|| import.row(pid)).flatten(),
+			errors: import.errors().only(pid, checks),
 		}
 	}
 
@@ -239,21 +245,40 @@ impl Count {
 	}
 }
 
-/// A program's counts and timers just before it read a packet on its PMT PID, which may move
-/// its counts to another program.
+/// A program's counts and timers just before it follows the PMTs a packet completes, which may
+/// move its counts to another program.
 struct Before {
-	stats: stats::Snapshot,
-	errors: health::Errors,
+	rows: BTreeMap<u16, stats::Stream>,
 	health: Health,
 }
 
 impl Before {
-	fn of(import: &Import<Ext>) -> Self {
-		let health = import.timing();
+	/// Only on the PIDs `program` claims and those `pmts` list, the ones a count may move on, so
+	/// it costs no more than the PMTs that listed them.
+	fn of(program: &Program, pmts: &[psi::Pmt]) -> Self {
+		let listed = pmts.iter().flat_map(|pmt| {
+			(pmt.streams.iter().map(|es| es.pid))
+				.chain(pmt.pcr_pid)
+				.map(|pid| pid.as_u16())
+		});
+		let mut pids: Vec<u16> = program.claims.iter().copied().chain(listed).collect();
+		pids.sort_unstable();
+		pids.dedup();
 		Self {
-			stats: import.stats(),
-			errors: import.errors().clone(),
-			health: health.clone(),
+			rows: (pids.iter())
+				.filter_map(|&pid| Some((pid, program.import.row(pid)?)))
+				.collect(),
+			health: program.import.timing().on(&pids),
+		}
+	}
+
+	/// `pid`'s `checks` as they stood.
+	fn count(&self, (pid, checks): (u16, Checks)) -> Count {
+		Count {
+			row: (checks == Checks::Stream)
+				.then(|| self.rows.get(&pid).cloned())
+				.flatten(),
+			errors: self.health.errors().only(pid, checks),
 		}
 	}
 }
@@ -400,8 +425,14 @@ impl Programs {
 					self.due = self.due.min(program.import.timing().due());
 				}
 			}
-			if let Some(pat) = &packet.pat {
-				self.follow(pat)?;
+			if let Some(update) = &packet.pat {
+				// A PAT repeats several times a second, mostly unchanged.
+				if let psi::PatUpdate::Changed(pat) = update
+					&& let Err(err) = self.follow(pat)
+				{
+					demux.refuse_pat();
+					return Err(err);
+				}
 			} else if self.pmt_pids[usize::from(packet.pid)] {
 				self.describe(&packet)?;
 			}
@@ -418,13 +449,23 @@ impl Programs {
 				if !std::mem::replace(&mut program.touched, true) {
 					self.touched.push(index);
 				}
-				let import = &mut program.import;
+				let pmts = match program.import.read(&packet) {
+					Ok(pmts) => pmts,
+					Err(err) => {
+						if packet.pat.is_some() {
+							demux.refuse_pat();
+						}
+						return Err(err);
+					}
+				};
 				// A PMT moves counts between programs as it stood before the PMT, so a tail its
 				// end flushes or a refusal on the way to a PID counts once, and an interval the
 				// PMT stops timing carries on.
-				let before = (self.pmt_pids[usize::from(packet.pid)] && import.pmt_pid() == Some(packet.pid))
-					.then(|| Before::of(import));
-				import.packet(&packet)?;
+				let before = (pmts.iter())
+					.any(|pmt| pmt.program_number == program.number)
+					.then(|| Before::of(program, &pmts));
+				let import = &mut program.import;
+				import.describe(pmts, &packet)?;
 				self.due = self.due.min(import.timing().due());
 				self.clock.offer(index, import);
 				if import.claims_changed() {
@@ -475,10 +516,11 @@ impl Programs {
 	/// no longer lists, move each waiting one to the PMT PID it names or drop it, and wait for
 	/// the PMT of each it adds. A started program follows its own PMT PID.
 	///
-	/// Fails on a PAT naming another transport stream while a program runs, as each program's
-	/// importer would, and when a retired program cannot finish.
+	/// Fails on a PAT listing more than [`PROGRAM_LIMIT`] programs, on one naming another
+	/// transport stream while a program runs, as each program's importer would, and when a
+	/// retired program cannot finish.
 	fn follow(&mut self, pat: &psi::Pat) -> Result<()> {
-		// The PAT repeats several times a second, mostly unchanged.
+		// Another version may carry the same table.
 		if self.pat.as_ref() == Some(pat) {
 			return Ok(());
 		}
@@ -497,6 +539,11 @@ impl Programs {
 				listed.entry(entry.program_number).or_insert(entry.pmt_pid.as_u16());
 			}
 		}
+		ensure_supported!(
+			listed.len() <= PROGRAM_LIMIT,
+			"the PAT lists {} programs, more than the {PROGRAM_LIMIT} one section holds",
+			listed.len()
+		);
 		if self.pat.is_none() && listed.is_empty() {
 			return Ok(());
 		}
@@ -611,10 +658,13 @@ impl Programs {
 		if !self.programs.iter().any(leaving) {
 			return Ok(());
 		}
-		// What each leaver had counted before its finish, by index.
-		let before: HashMap<usize, (stats::Snapshot, health::Errors)> = (self.programs.iter().enumerate())
-			.filter(|(_, program)| leaving(program))
-			.map(|(index, program)| (index, (program.import.stats(), program.import.errors().clone())))
+		// What each leaver had counted of each stream before its finish.
+		let before: HashMap<(u16, Checks), Count> = (self.tallies.iter())
+			.filter(|((_, checks), _)| *checks == Checks::Stream)
+			.filter_map(|(&read, tally)| {
+				let program = &self.programs[tally.owner.as_ref()?.0];
+				leaving(program).then(|| (read, Count::read(&program.import, read)))
+			})
 			.collect();
 		// A refusal leaves every program listed, so dropping the importer after it ends them all
 		// unfinished.
@@ -648,7 +698,7 @@ impl Programs {
 			match moved[index] {
 				Some(_) => self.programs.push(program),
 				None => {
-					gone.insert(index, (program, None));
+					gone.insert(index, program);
 				}
 			}
 		}
@@ -672,7 +722,6 @@ impl Programs {
 		// Each count a leaver kept passes to the next program reading the PID so. One a running
 		// program carrying the PID takes ends at the leaver's count before its finish: that
 		// program holds the tail the finish flushed, and counts it when it delivers it.
-		let mut readings = HashMap::new();
 		for (&read, tally) in &mut self.tallies {
 			let Some((owner, _)) = &mut tally.owner else {
 				continue;
@@ -681,29 +730,22 @@ impl Programs {
 				*owner = to;
 				continue;
 			}
-			let (program, after) = gone.get_mut(owner).expect("a leaver counted it");
+			let program = &gone[owner];
 			let next = counter(&self.programs, &self.readers, read, None);
 			let holds_tail =
 				read.1 == Checks::Stream && next.is_some_and(|next| self.programs[next].import.carries(read.0));
 			let ended = match holds_tail {
-				true => {
-					let (stats, errors) = &before[owner];
-					Count::read(stats, errors, read)
-				}
-				false => {
-					let stats = after.get_or_insert_with(|| program.import.stats());
-					Count::read(stats, program.import.errors(), read)
-				}
+				true => before[&read].clone(),
+				false => Count::read(&program.import, read),
 			};
 			tally.release(ended);
 			if let Some(next) = next {
 				let to = &mut self.programs[next].import;
 				to.take_over(read.0, program.import.timing());
-				let reading = readings.entry(next).or_insert_with(|| to.stats());
-				tally.owner = Some((next, Count::read(reading, to.errors(), read)));
+				tally.owner = Some((next, Count::read(to, read)));
 			}
 		}
-		for (program, _) in gone.values() {
+		for program in gone.values() {
 			program.route.broadcast().close();
 		}
 		Ok(())
@@ -825,16 +867,15 @@ impl Programs {
 		});
 		let index = self.programs.len() - 1;
 		self.reclaim(index, None);
-		let mut readings = HashMap::new();
 		for pid in std::iter::once(Pid::PAT).chain(SI_PIDS.iter().copied()) {
-			self.settle((pid, Checks::Stream), index, None, &mut readings);
+			self.settle((pid, Checks::Stream), index, None);
 		}
 		Ok(())
 	}
 
 	/// Move program `index` in [`Self::readers`] to the PIDs it claims now, and settle who
-	/// counts each PID in each way it reads it now or did, given its counts `before` the packet
-	/// that moved them, if that was a PMT.
+	/// counts each PID in each way it reads it now or did, given its counts `before` it followed
+	/// the PMTs that moved them, if any did.
 	fn reclaim(&mut self, index: usize, before: Option<&Before>) {
 		// A handover may bring an older interval into another program's health checks.
 		self.due = health::Due::NOW;
@@ -853,25 +894,18 @@ impl Programs {
 		let mut settled = difference(&program.reads, &reads);
 		settled.extend_from_slice(&reads);
 		program.reads = reads;
-		let mut readings = HashMap::new();
 		for read in settled {
-			self.settle(read, index, before, &mut readings);
+			self.settle(read, index, before);
 		}
 	}
 
 	/// Move `read`'s count to the program [`counter`] picks, if not the one counting it now. The
 	/// next counts on from its reading now, and the last counts up to its reading now, but for
-	/// program `index`, which read the packet that moved the count: its reading `before` it
-	/// stands where it starts counting, so what that packet counted on the way to the PID counts,
-	/// and where it stops in favour of a program carrying the PID, which holds the tail its
-	/// route's end flushed. `readings` caches the programs' stats.
-	fn settle(
-		&mut self,
-		read: (u16, Checks),
-		index: usize,
-		before: Option<&Before>,
-		readings: &mut HashMap<usize, stats::Snapshot>,
-	) {
+	/// program `index`, which followed the PMTs that moved the count: its reading `before` them
+	/// stands where it starts counting, so what following them counted on the way to the PID
+	/// counts, and where it stops in favour of a program carrying the PID, which holds the tail
+	/// its route's end flushed.
+	fn settle(&mut self, read: (u16, Checks), index: usize, before: Option<&Before>) {
 		let tally = self.tallies.entry(read).or_default();
 		let current = tally.owner.as_ref().map(|&(owner, _)| owner);
 		let next = counter(&self.programs, &self.readers, read, current);
@@ -879,13 +913,9 @@ impl Programs {
 			return;
 		}
 		let programs = &self.programs;
-		let mut reading = |at: usize, earlier: bool| match before.filter(|_| earlier && at == index) {
-			Some(before) => Count::read(&before.stats, &before.errors, read),
-			None => {
-				let import = &programs[at].import;
-				let stats = readings.entry(at).or_insert_with(|| import.stats());
-				Count::read(stats, import.errors(), read)
-			}
+		let reading = |at: usize, earlier: bool| match before.filter(|_| earlier && at == index) {
+			Some(before) => before.count(read),
+			None => Count::read(&programs[at].import, read),
 		};
 		if let Some(current) = current {
 			let holds_tail = read.1 == Checks::Stream && next.is_some_and(|next| programs[next].import.carries(read.0));
@@ -918,24 +948,24 @@ impl Programs {
 	/// no total goes back when a program leaves or returns. So are the packets on PIDs no
 	/// program reads, in the row of the program that reads the PID whenever one does.
 	pub fn stats(&self) -> stats::Snapshot {
-		let mut readings: Vec<Option<stats::Snapshot>> = (0..self.programs.len()).map(|_| None).collect();
 		let mut errors = self.demux.errors().clone();
 		let mut stats = stats::Snapshot::default();
 		for (&read, tally) in &self.tallies {
-			let now = tally.owner.as_ref().map(|&(index, _)| {
-				let import = &self.programs[index].import;
-				let reading = readings[index].get_or_insert_with(|| import.stats());
-				Count::read(reading, import.errors(), read)
-			});
+			let now = (tally.owner.as_ref()).map(|&(index, _)| Count::read(&self.programs[index].import, read));
 			let count = tally.total(now);
 			if let Some(row) = count.row {
 				stats.streams.insert(read.0, row);
 			}
 			errors.combine(&count.errors, u64::saturating_add);
 		}
-		self.unclaimed.report(&mut stats.streams, |pid| {
-			Unclaimed::fixed(pid, true) || self.pmt_pids[usize::from(pid)] || !self.readers[usize::from(pid)].is_empty()
-		});
+		for pid in self.unclaimed.pids() {
+			let claimed = Unclaimed::fixed(pid, true)
+				|| self.pmt_pids[usize::from(pid)]
+				|| !self.readers[usize::from(pid)].is_empty();
+			let mut row = stats.streams.remove(&pid);
+			self.unclaimed.report(pid, &mut row, claimed);
+			stats.streams.extend(row.map(|row| (pid, row)));
+		}
 		errors.combine(&self.pmt_errors, u64::saturating_add);
 		stats.crc_error = self.crc_errors.values().sum::<u64>() + self.demux.pat_crc_error();
 		errors.report(&mut stats);
@@ -958,6 +988,20 @@ impl Programs {
 		Ok(Finished { programs: self })
 	}
 
+	/// Finish each running program at the last complete media while cooperatively stopping an
+	/// import.
+	///
+	/// Unlike [`finish`](Self::finish), this discards unfinished PES packets and unclosed video
+	/// access units, leaves unannounced programs hidden, and succeeds if the input stopped before
+	/// its PAT or before any program declared a track.
+	pub fn finish_partial(mut self) -> Result<Finished> {
+		if let Err(err) = self.end_partial() {
+			self.fail(err.clone().into());
+			return Err(err);
+		}
+		Ok(Finished { programs: self })
+	}
+
 	/// Finish every program, stopping at the first failure.
 	fn end(&mut self) -> Result<()> {
 		self.demux.finish();
@@ -972,6 +1016,16 @@ impl Programs {
 		}
 		if !announced {
 			return Err(Error::Empty("any program declared a track"));
+		}
+		Ok(())
+	}
+
+	/// Finish every started program at its last complete unit without announcing hidden ones.
+	fn end_partial(&mut self) -> Result<()> {
+		self.demux.finish();
+		for program in &mut self.programs {
+			program.import.finish_partial_in_place()?;
+			program.catalog.finish()?;
 		}
 		Ok(())
 	}
@@ -1720,6 +1774,52 @@ mod test {
 		assert_eq!(stats.pcr_repetition_error, 1, "program 1 grades its clock");
 	}
 
+	/// A packet on a PMT PID costs what it moves, not what the programs reading it carry: neither
+	/// another table there nor a small program's PMT handing streams to a large one copies the
+	/// large one's counts.
+	#[test]
+	fn a_pmt_packet_costs_the_same_whatever_its_readers_carry() {
+		let _clock = crate::clock::mock();
+		let allocated = |streams: u16| {
+			let mut programs = Programs::new(
+				crate::source::produce_origin(),
+				moq_net::Path::from_static("event.hang"),
+				catalog::Config::default(),
+			);
+			let mut mux = Mux::default();
+			let large: Vec<_> = (0..streams).map(|at| (MP2, 0x300 + at)).collect();
+			mux.pat(&[(1, 0x100), (2, 0x100)])
+				.pmt(0x100, 1, 0x1f1, &[(MP2, 0x300)], 0)
+				.pmt(0x100, 2, 0x1f1, &large, 0);
+			programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
+			assert_eq!(programs.programs.len(), 2);
+
+			let mut usage = Vec::new();
+			let mut measure = |mux: &mut Mux| {
+				let data = std::mem::take(&mut mux.out);
+				let (result, used) = crate::allocation::measure(|| programs.decode_at(&data, None));
+				result.unwrap();
+				usage.push(used.allocated);
+			};
+			// The first of each pair sizes the buffers the second is measured with.
+			for _ in 0..2 {
+				mux.fill(0x100, 16);
+				measure(&mut mux);
+			}
+			for _ in 0..2 {
+				for version in 0..16 {
+					mux.pmt_at(version, 0x100, 9, 0x1f1, &[], 0);
+				}
+				measure(&mut mux);
+			}
+			// Program 1 counts the PID both read until its PMT drops it.
+			mux.pmt_at(1, 0x100, 1, 0x1f1, &[], 0);
+			measure(&mut mux);
+			[usage[1], usage[3], usage[4]]
+		};
+		assert_eq!(allocated(190), allocated(1));
+	}
+
 	/// A PMT that drops a shared H.264 PID from the program counting it flushes the picture it
 	/// held, which the program still carrying the PID delivers itself at the next picture, so
 	/// the picture counts once.
@@ -1841,6 +1941,61 @@ mod test {
 		assert_eq!(programs.programs.len(), 1, "a refused PAT retires nothing");
 	}
 
+	/// A PAT may list 253 programs besides its network PID and repeated numbers. One listing
+	/// another is refused each time it comes, before it starts, moves or retires any.
+	#[test]
+	fn a_pat_listing_too_many_programs_is_refused() {
+		let _clock = crate::clock::mock();
+		let mut programs = Programs::new(
+			crate::source::produce_origin(),
+			moq_net::Path::from_static("event.hang"),
+			catalog::Config::default(),
+		);
+		let mut steps = Steps::new();
+		steps.step(&mut programs, &[(1, 0x100), (2, 0x200)]);
+
+		// The first PAT also drops program 1 and moves program 2, and each spans two sections.
+		let mut send = |version: u8, listed: &[(u16, u16)]| {
+			let sections: Vec<_> = listed.chunks(200).collect();
+			for (number, entries) in sections.iter().enumerate() {
+				let body: Vec<u8> = (entries.iter())
+					.flat_map(|&(program, pid)| [program.to_be_bytes(), (0xe000 | pid).to_be_bytes()])
+					.flatten()
+					.collect();
+				let last = sections.len() as u8 - 1;
+				let section = psi::section(psi::PAT_TABLE_ID, 1, version, number as u8, last, &body);
+				steps.mux.section(0, &section);
+			}
+			let result = programs.decode_at(&std::mem::take(&mut steps.mux.out), None);
+			let running: Vec<_> = programs.programs.iter().map(|program| program.number).collect();
+			(
+				result,
+				running,
+				programs.waiting.values().map(HashMap::len).sum::<usize>(),
+			)
+		};
+		let over: Vec<(u16, u16)> = (2..=255).map(|number| (number, 0x300)).collect();
+		for _ in 0..2 {
+			let (result, running, waiting) = send(1, &over);
+			let err = result.unwrap_err();
+			assert!(
+				matches!(&err, Error::Unsupported(msg) if msg.contains("254 programs")),
+				"{err}"
+			);
+			assert_eq!((running, waiting), (vec![1, 2], 0), "a refused PAT changes nothing");
+		}
+
+		let mut most = vec![(0, 0x10), (2, 0x300), (2, 0x400)];
+		most.extend(&over[1..253]);
+		let (result, running, waiting) = send(2, &most);
+		result.unwrap();
+		assert_eq!(
+			(running, waiting),
+			(vec![2], 252),
+			"every program at the limit is followed"
+		);
+	}
+
 	/// A dropped program that cannot finish refuses the multiplex, as at the end of the input,
 	/// and stays listed, so dropping the importer leaves its catalog unfinished rather than
 	/// finished.
@@ -1922,7 +2077,7 @@ mod test {
 		let mut demux = Demux::new(false);
 		demux.push(data, None);
 		while let Some(packet) = demux.next() {
-			if let Some(pat) = packet.pat {
+			if let Some(psi::PatUpdate::Changed(pat)) = packet.pat {
 				return Some(pat.programs.iter().map(|entry| entry.program_number).collect());
 			}
 		}
@@ -2075,7 +2230,7 @@ mod test {
 		assert_eq!(arrived[1] - sent[1], secs(20).as_micros(), "program 2");
 	}
 
-	/// A PAT naming a thousand programs starts only the two whose PMTs the input carries, even
+	/// A PAT naming 253 programs starts only the two whose PMTs the input carries, even
 	/// where an undescribed program shares a described one's PMT PID.
 	#[tokio::test(start_paused = true)]
 	async fn only_programs_a_pmt_describes_publish() {
@@ -2089,22 +2244,14 @@ mod test {
 		let pmt_pid = |program: u16| 0x0100 + program / 2;
 		let mut cc = 0;
 		let mut data = Vec::new();
-		for section in 0..4u8 {
-			let entries: Vec<u8> = (1..=250)
-				.map(|n| u16::from(section) * 250 + n)
-				.flat_map(|n| {
-					let pid = pmt_pid(n);
-					[(n >> 8) as u8, n as u8, 0xe0 | (pid >> 8) as u8, pid as u8]
-				})
-				.collect();
-			data.extend(psi_packets(
-				0,
-				&mut cc,
-				&[],
-				&psi::section(0x00, 1, 0, section, 3, &entries),
-			));
-		}
-		for (program, pid, fills) in [(7u16, 0x0061, [0xAA, 0xBB]), (900, 0x0071, [0xCC, 0xDD])] {
+		let entries: Vec<u8> = (1..=253)
+			.flat_map(|n| {
+				let pid = pmt_pid(n);
+				[(n >> 8) as u8, n as u8, 0xe0 | (pid >> 8) as u8, pid as u8]
+			})
+			.collect();
+		data.extend(psi_packets(0, &mut cc, &[], &psi::section(0x00, 1, 0, 0, 0, &entries)));
+		for (program, pid, fills) in [(7u16, 0x0061, [0xAA, 0xBB]), (200, 0x0071, [0xCC, 0xDD])] {
 			let pmt = pmt_section(program, 0, &[(MP2, pid, &[])]);
 			data.extend(psi_packets(pmt_pid(program), &mut 0, &[], &pmt));
 			data.extend(mp2_pes(pid, 0, 90_000, fills));
@@ -2114,9 +2261,9 @@ mod test {
 		let programs = &finished.programs;
 
 		let started: Vec<_> = programs.programs.iter().map(|program| program.number).collect();
-		assert_eq!(started, [7, 900]);
+		assert_eq!(started, [7, 200]);
 		assert_eq!(renditions(&origin, "event/7.hang").await, 1);
-		assert_eq!(renditions(&origin, "event/900.hang").await, 1);
+		assert_eq!(renditions(&origin, "event/200.hang").await, 1);
 	}
 
 	/// A later PAT moves a waiting program to its new PMT PID and drops one it no longer lists,
@@ -2547,6 +2694,31 @@ mod test {
 				before - skew <= wall && wall <= after + skew,
 				"{path} is live on arrival: {wall:?} not in {before:?}..={after:?}"
 			);
+		}
+	}
+
+	/// Cooperatively stopping before the PAT or before any program declares a track succeeds
+	/// cleanly without returning `Error::Empty` or announcing an empty broadcast.
+	#[tokio::test(start_paused = true)]
+	async fn partial_finish_before_pat_or_tracks_is_clean() {
+		let input = two_programs();
+		for prefix in [&input[..100], &input[..3 * 188]] {
+			let origin = crate::source::produce_origin();
+			let mut announced = origin.consume().announced();
+			let mut programs = Programs::new(
+				origin,
+				moq_net::Path::from_static("event.hang"),
+				catalog::Config::default(),
+			);
+			programs.decode_at(prefix, None).unwrap();
+			let finished = programs.finish_partial().unwrap();
+			assert!(
+				kio::clock::timeout(std::time::Duration::from_millis(50), announced.next())
+					.await
+					.is_err(),
+				"an empty partial finish must not announce any broadcast"
+			);
+			drop(finished);
 		}
 	}
 }

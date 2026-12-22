@@ -106,6 +106,11 @@ struct Recording {
 
 impl Recording {
 	async fn new() -> Self {
+		Self::with_catalog(catalog()).await
+	}
+
+	/// Record a source publishing `source` as its catalog using the default archive format version.
+	async fn with_catalog(source: hang::Catalog) -> Self {
 		let counting = Counting::default();
 		let store = Store::new(counting.clone(), "rec");
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -115,7 +120,7 @@ impl Recording {
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(track, json);
-		catalog.update(&self::catalog(), Timestamp::ZERO).unwrap();
+		catalog.update(&source, Timestamp::ZERO).unwrap();
 
 		let mut sources = HashMap::new();
 		for name in ["360p", "1080p", "audio"] {
@@ -147,10 +152,11 @@ impl Recording {
 		}
 	}
 
-	/// Publish `groups` on `track`, each a list of frame timestamps in micros, starting at its first.
-	fn add(&mut self, track: &str, groups: &[&[u64]]) {
+	/// Publish `groups` on `track`, each a `(frames, end)` pair of frame timestamps in micros and
+	/// an optional declared GROUP_END (in micros), starting at its first frame.
+	fn add_ended(&mut self, track: &str, groups: &[(&[u64], Option<u64>)]) {
 		let source = self.sources.get_mut(track).unwrap();
-		for &frames in groups {
+		for &(frames, end) in groups {
 			let mut group = source
 				.media
 				.append_group(Frame::new(
@@ -164,8 +170,17 @@ impl Recording {
 					.write_frame(Frame::new(timestamp, legacy(track, micros, false)))
 					.unwrap();
 			}
-			group.finish().unwrap();
+			match end {
+				Some(end) => drop(group.finish_at(end).unwrap()),
+				None => drop(group.finish().unwrap()),
+			}
 		}
+	}
+
+	/// Publish `groups` on `track` without declared GROUP_ENDs.
+	fn add(&mut self, track: &str, groups: &[&[u64]]) {
+		let groups: Vec<_> = groups.iter().map(|frames| (*frames, None)).collect();
+		self.add_ended(track, &groups);
 	}
 
 	/// Wait until the recorder subscribed to every track and stored what was published.
@@ -228,12 +243,23 @@ struct Replay {
 	broadcaster: Broadcaster,
 	/// Keeps the served broadcast's origin open.
 	_origin: moq_net::origin::Producer,
+	/// Keeps the served broadcast announced.
+	_route: moq_net::origin::Route,
 	consumer: tokio::task::JoinHandle<moq_archive::Result<()>>,
 	driver: tokio::task::JoinHandle<moq_net::Error>,
 }
 
 impl Replay {
 	async fn open(store: &Store<Counting>, cache: u64) -> Self {
+		let replay = Self::serve(store, cache, Config::default()).await;
+		kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+			.await
+			.expect("a rendition becomes playable or fails");
+		replay
+	}
+
+	/// Serve `store` back, exporting it with `config` without waiting for a rendition.
+	async fn serve(store: &Store<Counting>, cache: u64, config: Config) -> Self {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
@@ -244,14 +270,12 @@ impl Replay {
 		let consumer = tokio::spawn(consumer.run());
 		broadcast.announce().unwrap();
 
-		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, Config::default());
-		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
-			.await
-			.expect("a rendition becomes playable or fails");
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, config);
 
 		Self {
 			broadcaster,
 			_origin: origin,
+			_route: broadcast,
 			consumer,
 			driver,
 		}
@@ -308,14 +332,34 @@ async fn segments(count: u64) -> Recording {
 	recording
 }
 
+async fn segments_ended(count: u64, ended: bool) -> Recording {
+	let mut recording = Recording::new().await;
+	for segment in 0..count {
+		if ended {
+			add_segment(&mut recording, segment);
+		} else {
+			let pts = segment * 2_000_000;
+			for video in ["360p", "1080p"] {
+				recording.add(video, &[&[pts, pts + 1_000_000]]);
+			}
+			let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
+			let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
+			recording.add("audio", &audio);
+		}
+	}
+	recording
+}
+
 fn add_segment(recording: &mut Recording, segment: u64) {
 	let pts = segment * 2_000_000;
 	for video in ["360p", "1080p"] {
-		recording.add(video, &[&[pts, pts + 1_000_000]]);
+		recording.add_ended(video, &[(&[pts, pts + 1_000_000], Some(pts + 2_000_000))]);
 	}
-	let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
-	let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
-	recording.add("audio", &audio);
+	let audio: Vec<([u64; 1], Option<u64>)> = (0..4)
+		.map(|i| ([pts + i * 500_000], Some(pts + (i + 1) * 500_000)))
+		.collect();
+	let audio: Vec<(&[u64], Option<u64>)> = audio.iter().map(|(frames, end)| (&frames[..], *end)).collect();
+	recording.add_ended("audio", &audio);
 }
 
 #[tokio::test(start_paused = true)]
@@ -327,15 +371,24 @@ async fn renditions_share_the_grid_and_segments_get_their_own_objects() {
 	let master = replay.broadcaster.master_playlist(None);
 	assert!(master.contains("video/360p/media.m3u8") && master.contains("video/1080p/media.m3u8"));
 
-	// Every rendition numbers its segments on the one grid. The newest waits for a later group.
-	for (kind, name) in [(Kind::Video, "1080p"), (Kind::Video, "360p"), (Kind::Audio, "audio")] {
+	// Every rendition numbers its segments on the one grid. Video's line-aligned segment 2 closes
+	// on its declared GROUP_END, while audio's final 5.5 s group still waits in `pending` for a
+	// successor or track end.
+	for (kind, name, expected) in [
+		(Kind::Video, "1080p", 3),
+		(Kind::Video, "360p", 3),
+		(Kind::Audio, "audio", 2),
+	] {
 		let tag = replay.broadcaster.rendition(kind, name).unwrap().tag().to_string();
+		let last = expected - 1;
 		let playlist = replay
-			.playlist_until(kind, name, |playlist| playlist.contains(&format!("seg/{tag}.1.m4s\n")))
+			.playlist_until(kind, name, |playlist| {
+				playlist.contains(&format!("seg/{tag}.{last}.m4s\n"))
+			})
 			.await;
 		for segment in 0..3 {
 			let line = format!("seg/{tag}.{segment}.m4s\n");
-			assert_eq!(playlist.contains(&line), segment < 2, "{name}: {playlist}");
+			assert_eq!(playlist.contains(&line), segment < expected, "{name}: {playlist}");
 		}
 		assert!(!playlist.contains("#EXT-X-ENDLIST"), "the recording is still growing");
 	}
@@ -378,18 +431,90 @@ async fn renditions_share_the_grid_and_segments_get_their_own_objects() {
 	assert_eq!(recording.gets(), Vec::<String>::new());
 }
 
+/// Default archive recordings with declared `GROUP_END` replay every segment complete, while
+/// default recordings lacking `GROUP_END` (and v3 skips) conservatively refuse unprovable slots
+/// as `EXT-X-GAP` rather than serving truncated media.
+#[tokio::test(start_paused = true)]
+async fn default_archive_replays_group_end_segments_and_refuses_unended_holes() {
+	let ended = segments_ended(3, true).await.finish().await;
+	let unended = segments_ended(3, false).await.finish().await;
+
+	let complete = Replay::open(&ended, 64 * 1024 * 1024).await;
+	let bare = Replay::open(&unended, 64 * 1024 * 1024).await;
+
+	let project = |segments: &[playlist::Segment]| {
+		segments
+			.iter()
+			.map(|s| {
+				(
+					s.segment,
+					s.tag.clone(),
+					s.map.clone(),
+					s.duration,
+					s.gap,
+					s.discontinuity,
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+
+	for name in ["360p", "1080p", "audio"] {
+		let kind = if name == "audio" { Kind::Audio } else { Kind::Video };
+		for replay in [&complete, &bare] {
+			replay
+				.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+				.await;
+		}
+		let c = project(&complete.rendition(kind, name).snapshot().segments);
+		let b = project(&bare.rendition(kind, name).snapshot().segments);
+
+		assert_eq!(c.len(), 3, "{name} default archive with GROUP_END lists all segments");
+		assert!(
+			c.iter().all(|segment| !segment.4),
+			"{name} default archive replay is complete: {c:?}"
+		);
+		// Without GROUP_END or v3 skips, the inter-group holes after segments 0 and 1 cannot be
+		// proven empty, so neither segment 0 nor segment 1 is served as media.
+		assert!(
+			!b.iter().any(|segment| segment.0 < 2 && !segment.4),
+			"{name} unended archive without skips refuses unprovable segments: {b:?}"
+		);
+		for segment in 0..3 {
+			let media = complete
+				.rendition(kind, name)
+				.listed_segment(segment)
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(&media[4..8], b"moof");
+		}
+	}
+}
+
 /// A pause and an overrun leave grid slots no group starts a segment in, listed as gaps without a
 /// discontinuity, since the timestamps never broke.
 #[tokio::test(start_paused = true)]
 async fn skipped_grid_slots_are_gaps() {
 	let mut recording = Recording::new().await;
 	// 1080p: two 2s groups, a pause, then content resumes at 10s.
-	recording.add("1080p", &[&[0, 1_000_000], &[2_000_000, 3_000_000]]);
-	recording.add("1080p", &[&[10_000_000, 11_000_000]]);
+	recording.add_ended(
+		"1080p",
+		&[
+			(&[0, 1_000_000], Some(2_000_000)),
+			(&[2_000_000, 3_000_000], Some(4_000_000)),
+		],
+	);
+	recording.add_ended("1080p", &[(&[10_000_000, 11_000_000], Some(12_000_000))]);
 	// 360p overruns its first group to 3.5s, so it starts segment 2 there, and pauses too.
-	recording.add("360p", &[&[0, 1_000_000], &[3_500_000, 4_500_000]]);
-	recording.add("360p", &[&[10_000_000, 11_000_000]]);
-	recording.add("audio", &[&[0, 1_000_000]]);
+	recording.add_ended(
+		"360p",
+		&[
+			(&[0, 1_000_000], Some(3_500_000)),
+			(&[3_500_000, 4_500_000], Some(6_000_000)),
+		],
+	);
+	recording.add_ended("360p", &[(&[10_000_000, 11_000_000], Some(12_000_000))]);
+	recording.add_ended("audio", &[(&[0, 1_000_000], Some(2_000_000))]);
 	let counting = recording.counting.clone();
 	let store = recording.finish().await;
 
@@ -492,10 +617,98 @@ async fn a_durable_recording_lists_the_window() {
 		.to_string();
 	let playlist = replay
 		.playlist_until(Kind::Video, "1080p", |playlist| {
-			playlist.contains(&format!("seg/{tag}.11.m4s\n"))
+			playlist.contains(&format!("seg/{tag}.12.m4s\n"))
 		})
 		.await;
-	// Eight 2s segments cover the window.
-	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:4\n"), "{playlist}");
-	assert!(!playlist.contains(&format!("seg/{tag}.3.m4s\n")), "{playlist}");
+	// Eight 2s segments cover the window (5..=12).
+	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:5\n"), "{playlist}");
+	assert!(!playlist.contains(&format!("seg/{tag}.4.m4s\n")), "{playlist}");
+}
+
+/// A finished three-segment recording whose catalog declares `interval`, if any.
+async fn recorded(interval: Option<Duration>) -> Store<Counting> {
+	let mut source = catalog();
+	source.sync.interval = interval;
+	let mut recording = Recording::with_catalog(source).await;
+	for segment in 0..3 {
+		add_segment(&mut recording, segment);
+	}
+	recording.finish().await
+}
+
+/// An export numbering segments on `interval` while the catalog declares none.
+fn fallback(interval: Duration) -> Config {
+	Config {
+		fallback_interval: Some(interval),
+		..Config::default()
+	}
+}
+
+/// Without a fallback, a recording whose catalog never declared a join interval lists nothing,
+/// since no grid numbers its segments.
+#[tokio::test(start_paused = true)]
+async fn a_recording_without_an_interval_lists_nothing_by_default() {
+	let store = recorded(None).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, Config::default()).await;
+	let ended = kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.renditions().next())
+		.await
+		.expect("the finished catalog ends the cursor");
+	assert!(matches!(ended, Ok(None)), "nothing was added before the catalog ended");
+	assert!(replay.broadcaster.rendition(Kind::Video, "1080p").is_none());
+	assert!(replay.broadcaster.rendition(Kind::Audio, "audio").is_none());
+	assert!(!replay.broadcaster.master_playlist(None).contains("media.m3u8"));
+}
+
+/// A fallback interval exports a recording whose catalog never declared one: a recorder reads
+/// every rendition, and each lists the whole recording on the fallback grid.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_interval_exports_a_recording_without_one() {
+	let store = recorded(None).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::from_secs(2))).await;
+
+	let mut cursor = replay.broadcaster.renditions();
+	let mut added = Vec::new();
+	while let Some(event) = kio::clock::timeout(Duration::from_secs(5), cursor.next())
+		.await
+		.expect("the rendition set settles")
+		.unwrap()
+	{
+		if let renditions::Event::Added(rendition) = event {
+			assert_eq!(rendition.interval(), Duration::from_secs(2), "{}", rendition.name);
+			added.push(rendition.name.clone());
+		}
+	}
+	added.sort();
+	assert_eq!(added, ["1080p", "360p", "audio"]);
+
+	for (kind, name) in [(Kind::Video, "1080p"), (Kind::Video, "360p"), (Kind::Audio, "audio")] {
+		let tag = replay.rendition(kind, name).tag().to_string();
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+			.await;
+		for segment in 0..3 {
+			assert!(
+				playlist.contains(&format!("seg/{tag}.{segment}.m4s\n")),
+				"{name}: {playlist}"
+			);
+		}
+		let media = replay.rendition(kind, name).listed_segment(2).await.unwrap().unwrap();
+		assert_eq!(&media[4..8], b"moof");
+	} // Every rendition has indexed the whole recording by now.
+	let master = replay.broadcaster.master_playlist(None);
+	assert!(master.contains("video/1080p/media.m3u8") && master.contains("audio/audio/media.m3u8"));
+}
+
+/// A catalog that declares its join interval keeps it over the fallback.
+#[tokio::test(start_paused = true)]
+async fn a_declared_interval_wins_over_the_fallback() {
+	let store = recorded(Some(Duration::from_secs(2))).await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, fallback(Duration::from_secs(4))).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	assert_eq!(
+		replay.rendition(Kind::Video, "1080p").interval(),
+		Duration::from_secs(2)
+	);
 }

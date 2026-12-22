@@ -3,9 +3,9 @@
  *
  * One subscription holds `ranges` one-group ranges on a track with no group yet, so nothing is
  * served. Each update retires the `edited` oldest ranges and adds as many past the newest, so the
- * union moves with every edit; `steer` moves only the priority. A cost that grows with
- * the live ranges rather than the edit shows up as a slope over `ranges`. Mirrors the Rust
- * `publisher_update` bench.
+ * union moves with every edit; `steer` moves only the priority, and `retune` retunes one range's
+ * priority in place, cycling through them, so the union holds two policies. A cost that grows with the live ranges rather than the
+ * edit shows up as a slope over `ranges`. Mirrors the Rust `publisher_update` bench.
  *
  * Run with `just js bench publisher-update`.
  */
@@ -28,13 +28,16 @@ const UPDATES = 1024;
 const REPS = 7;
 
 // One group per range, cycling over twice the live ranges so every key fits the SUBSCRIBE's varints.
-const range = (ranges: number, index: bigint): WireRange => {
-	const group = index % BigInt(2 * ranges);
+// `retune` leaves a gap after each, so the union holds every range apart rather than one run.
+const range = (ranges: number, index: bigint, edited: Edit): WireRange => {
+	const group = edited === "retune" ? 2n * index : index % BigInt(2 * ranges);
 	return { start: { time: group }, end: { time: group } };
 };
 
+type Edit = number | "steer" | "retune";
+
 // Serve one subscription of `ranges` ranges, send it `updates` updates, and time the whole run.
-async function run(ranges: number, edited: number | "steer", updates: number): Promise<number> {
+async function run(ranges: number, edited: Edit, updates: number): Promise<number> {
 	const origin = new OriginProducer();
 	const broadcast = origin.route(Path.from("bench")).broadcast;
 	const track = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
@@ -52,7 +55,7 @@ async function run(ranges: number, edited: number | "steer", updates: number): P
 			priority: 0,
 			maxDelay: 3_600_000,
 			order: "ascending",
-			ranges: Array.from({ length: ranges }, (_, index) => range(ranges, BigInt(index))),
+			ranges: Array.from({ length: ranges }, (_, index) => range(ranges, BigInt(index), edited)),
 		}),
 		server,
 	);
@@ -63,23 +66,38 @@ async function run(ranges: number, edited: number | "steer", updates: number): P
 	let oldest = 0n;
 	let next = BigInt(ranges);
 	for (let step = 0; step < updates; step++) {
-		const update =
-			edited === "steer"
-				? new SubscribeUpdate({
-						priority: step % 2,
-						order: "ascending",
-						maxDelay: 3_600_000,
-						remove: [],
-						ranges: [],
-					})
-				: new SubscribeUpdate({
-						priority: 0,
-						order: "ascending",
-						maxDelay: 3_600_000,
-						remove: Array.from({ length: edited }, (_, index) => oldest + BigInt(index)),
-						ranges: Array.from({ length: edited }, (_, index) => range(ranges, next + BigInt(index))),
-					});
-		if (edited !== "steer") {
+		let update: SubscribeUpdate;
+		if (edited === "steer")
+			update = new SubscribeUpdate({
+				priority: step % 2,
+				order: "ascending",
+				maxDelay: 3_600_000,
+				remove: [],
+				ranges: [],
+			});
+		else if (edited === "retune")
+			// Each pass over the ranges moves every one to the other priority.
+			update = new SubscribeUpdate({
+				priority: 0,
+				order: "ascending",
+				maxDelay: 3_600_000,
+				remove: [],
+				ranges: [],
+				retune: [
+					[
+						BigInt(step % ranges),
+						{ priority: (Math.floor(step / ranges) + 1) % 2, order: "descending", max: null },
+					],
+				],
+			});
+		else {
+			update = new SubscribeUpdate({
+				priority: 0,
+				order: "ascending",
+				maxDelay: 3_600_000,
+				remove: Array.from({ length: edited }, (_, index) => oldest + BigInt(index)),
+				ranges: Array.from({ length: edited }, (_, index) => range(ranges, next + BigInt(index), edited)),
+			});
 			oldest += BigInt(edited);
 			next += BigInt(edited);
 		}
@@ -106,7 +124,7 @@ console.debug = () => {};
 try {
 	console.log("ranges,edit,update_us");
 	for (const ranges of LIVE) {
-		for (const edited of [...EDITED, "steer" as const]) {
+		for (const edited of [...EDITED, "steer", "retune"] as Edit[]) {
 			// The fastest of each, since a shared host only ever adds time.
 			let base = Number.POSITIVE_INFINITY;
 			let timed = Number.POSITIVE_INFINITY;
@@ -114,7 +132,7 @@ try {
 				base = Math.min(base, await run(ranges, edited, 0));
 				timed = Math.min(timed, await run(ranges, edited, UPDATES));
 			}
-			const label = edited === "steer" ? "steer" : `edit${edited}`;
+			const label = typeof edited === "number" ? `edit${edited}` : edited;
 			console.log(`${ranges},${label},${(((timed - base) * 1000) / UPDATES).toFixed(1)}`);
 		}
 	}

@@ -99,7 +99,7 @@ impl From<Code> for crate::VarInt {
 
 macro_rules! errors {
     {$($name:ident($val:expr) $desc:expr;)*} => {
-        #[allow(non_snake_case, unused, reason = "constructors are named after the wire codes, and not every code is raised")]
+        #[expect(non_snake_case, unused, reason = "constructors are named after the wire codes, and not every code is raised")]
         impl Error {
             $(
             pub(crate) fn $name<T>(reason: T) -> Self where T: Into<String> {

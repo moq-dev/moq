@@ -11,9 +11,9 @@ past a series' own noise files a regression, and its bisect runs on the
 same host.
 
 This is the hardware-benchmark half of measuring kuic, paired with pre-release
-hardware comparisons ([Performance audit](/quest/0.22.x/audit-perf.md) and
+hardware comparisons ([Performance audit](/quest/0.24/audit-perf.md) and
 `RELEASE.md`). Per-PR instruction counts stay in
-[its own epic](/quest/0.22.0/kuic-perf/README.md).
+the [kuic performance procedure](/bench/README.md#kuic).
 
 ## Plan
 
@@ -30,9 +30,8 @@ Decided 2026-12-08 (maintainer, triggered by
 [moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
 ✅ hardware benchmarks are no longer required per PR; run them nightly (this
 quest, once its dedicated runner is active) and before releases
-([Performance audit](/quest/0.22.x/audit-perf.md) and `RELEASE.md`) instead
-(superseding the 2026-11-30 PR-time hardware rule in
-[kuic-perf](/quest/0.22.0/kuic-perf/README.md)). Until the dedicated nightly runner
+([Performance audit](/quest/0.24/audit-perf.md) and `RELEASE.md`) instead
+(superseding the 2026-11-30 PR-time hardware rule). Until the dedicated nightly runner
 exists, pre-release runs on the quiet measurement host provide kuic's hardware
 coverage. This quest stays in `m4` (blocked on the host wait below) and blocks
 nothing.
@@ -47,7 +46,7 @@ What exists, to build on and not beside:
   night's commit and keeps what it prints. It adds no second way to
   measure.
 - **Instructions, per landing and per batch.**
-  [kuic's landing count](/quest/0.22.0/kuic-perf/landing.md) counts each
+  [kuic's landing count](/bench/README.md#kuic) counts each
   landing that can move kuic against its parent, and
   [the batch count](/quest/0.22.0/landing-counts/batch-count.md) counts every
   other crate's range, and kuic for landings the landing count missed, and
@@ -88,8 +87,8 @@ What this quest adds:
    which bisects the night's range on this host, one step at a time, and
    reports the culprit PR. The series is signal, not a release check, so
    a red run files in m3 as a signal-only suite does
-   ([questline](/quest/README.md)), never in m0. It still uploads
-   `kixel-metrics` as evidence. A cycles change with no change in instructions or refills
+   ([questline](/quest/README.md)), never in m0. It still posts its
+   metrics (`just gh ci-post`) as evidence. A cycles change with no change in instructions or refills
    is checked against more copies of each binary before anything is
    tuned.
 
@@ -113,6 +112,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kuic's cost is measured before a change merges](/quest/0.22.0/kuic-perf/README.md) - the per-PR instruction-count rule and epic
-- [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
+- [Performance audit](/quest/0.24/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run

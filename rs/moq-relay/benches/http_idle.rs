@@ -2,6 +2,11 @@
 //!
 //! Run with `cargo bench -p moq-relay --bench http_idle`.
 
+#[expect(
+	dead_code,
+	unused_imports,
+	reason = "the benchmark omits the WebSocket route and test harness"
+)]
 #[path = "../src/listener/idle.rs"]
 mod idle;
 

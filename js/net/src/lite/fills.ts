@@ -72,7 +72,7 @@ export function recoveryGaps(tail: Tail, refused: readonly Refused[], start: big
 }
 
 /**
- * A subscription asking again, as history that never goes stale, for groups another one dropped as stale or
+ * A subscription asking again, for groups another one dropped as stale or
  * already delivered, which a fill still owes: what the subscriber opens for a {@link RangeFills}.
  */
 export interface RecoveryHandle {
@@ -137,10 +137,8 @@ export interface FillAsk {
  * refuses a fill. A range start speaks only for its range: once the range retires, a later one
  * asking for the same groups may start lower. A group it drops as stale is officially dropped,
  * and one it already accounted for (delivered before and since evicted) it never sends again, so
- * a recovery asks for either on its own history subscription: a stale run once, and an
- * accounted group as often as it is evicted again before its fill answers. This cache evicts only
- * groups idle past their expiry, so each recovery lands a group its fill answers. Nothing newer
- * judges it stale there, so once every hop forgot a run, a narrow reader takes its stale groups.
+ * a recovery asks for either on its own subscription. A finite recovery uses the widest budget of
+ * the fills it covers, with an unlimited request for unresolved keys.
  *
  * A group stays asked until its stream finishes, since narrowing the subscription under a stream
  * still arriving would reset it.
@@ -155,7 +153,7 @@ export class RangeFills {
 	readonly #copy: track.Producer;
 	// Each run goes on its own subscription before lite-07 or after the original feed ends.
 	#perRun: boolean;
-	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
+	readonly #recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
 	ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
@@ -172,6 +170,8 @@ export class RangeFills {
 	#skipped: (Run & { asked: Run })[] = [];
 	// Groups dropped as stale, which a recovery has yet to ask for.
 	#toRecover: Run[] = [];
+	// Joined prefixes to check against fresh demand after readers see the verdict.
+	#recheck: Run[] = [];
 	// Groups a recovery asks for now, which the subscription leaves out meanwhile.
 	#recovering: Run[] = [];
 	// Groups recovered once already, which a second stale drop refuses.
@@ -180,7 +180,11 @@ export class RangeFills {
 	#closed = false;
 
 	/** The fills of `copy`, whose upstream speaks `version`, each recovery opened by `recover`. */
-	constructor(copy: track.Producer, version: Version, recover: (groups: Run, priority: number) => RecoveryHandle) {
+	constructor(
+		copy: track.Producer,
+		version: Version,
+		recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle,
+	) {
 		this.#copy = copy;
 		this.#perRun = !hasRanges(version);
 		this.#recover = recover;
@@ -269,28 +273,37 @@ export class RangeFills {
 						insertRun(this.#toRecover, owed.start, owed.end);
 			}
 		}
-		// Each stale run goes out on its own history subscription, once, with the priority
-		// of the fills held now: the last ask may predate them.
+		// Only fills covering this run contribute to its budget. History needs all of it.
 		let priority = this.ask.priority;
 		for (const fill of this.#held) priority = Math.max(priority, fill.priority);
 		for (const run of this.#toRecover.splice(0)) {
+			let maxAge: number | null | undefined;
+			for (const fill of this.#held) {
+				if (fill.start >= run.end || fill.end <= run.start) continue;
+				const age = fill.maxAge;
+				if (age === undefined) {
+					maxAge = null;
+					break;
+				}
+				maxAge = Math.max(maxAge ?? 0, age);
+			}
 			insertRun(this.#recovered, run.start, run.end);
-			insertRun(this.#recovering, run.start, run.end);
-			this.#recoveries.add(new Recovery(this.#recover(run, priority), () => this.#bump()));
+			this.#recoveries.add(new Recovery(this.#recover(run, priority, maxAge ?? null), () => this.#bump()));
 		}
-		// What a finished recovery did not deliver stands refused.
-		for (const done of this.#recoveries) {
-			if (!done.refused) continue;
-			this.#recoveries.delete(done);
-			for (const refused of done.refused) this.#setRefused(refused.start, refused.end, refused.refusal);
-		}
-		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams. Taken once, so once those fills end, a later
-		// request for the same groups asks again rather than reading it back.
+		// Only the track can settle OLD against each reader's budget and end. A finite
+		// start can also omit a prefix without a verdict. Ask once without expiry for
+		// outstanding keys, even when the original subscription is still draining.
+		for (const gap of this.#recheck.splice(0))
+			for (const run of clip(asked, gap.start, gap.end))
+				this.#recoveries.add(new Recovery(this.#recover(run, priority, null), () => this.#bump()));
 		for (const recovery of this.#recoveries) {
-			for (const refused of recovery.handle.takeRefused()) {
-				this.#setRefused(refused.start, refused.end, refused.refusal);
-				insertRun(recovery.released, refused.start, refused.end);
+			if (recovery.refused) this.#recoveries.delete(recovery);
+			for (const { start, end, refusal } of recovery.refused ?? recovery.handle.takeRefused()) {
+				if (refusal.kind === "stale") {
+					for (const gap of runGaps(recovery.released, start, end))
+						insertRun(this.#recheck, gap.start, gap.end);
+				} else this.#setRefused(start, end, refusal);
+				insertRun(recovery.released, start, end);
 			}
 		}
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
@@ -407,6 +420,7 @@ export class RangeFills {
 
 	/** Resolves once any input {@link poll} reads may have changed, whether `demand` reads among them. */
 	changed(tail: Tail, demand: track.Demand): Promise<unknown> {
+		if (this.#recheck.length > 0) return Promise.resolve();
 		const wakes: unknown[] = [
 			Signal.race(
 				this.#bumped,
@@ -460,7 +474,7 @@ export class RangeFills {
 
 	// What the recoveries still out cover: each its groups less what it refused and handed over.
 	#cover(): void {
-		this.#recovering = [];
+		this.#recovering = [...this.#recheck];
 		for (const { groups, released } of this.#recoveries)
 			for (const gap of runGaps(released, groups.start, groups.end))
 				insertRun(this.#recovering, gap.start, gap.end);

@@ -1,4 +1,4 @@
-//! Replay each bounded schedule on fresh handles. Cloning the handles for kla
+//! Replay each bounded schedule on fresh handles. Cloning the handles for klaw
 //! would otherwise share the watches, admission permits and peer table across branches.
 //! Here disconnects are external inputs to the observer. cluster::model::handoff
 //! checks the dial supervisor that produces them.
@@ -10,7 +10,7 @@ use crate::{
 	session,
 };
 use futures::FutureExt;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_tokio::connection::Observation;
 use std::time::Duration;
 
@@ -61,9 +61,12 @@ impl Drain {
 				&Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]),
 			);
 			let link = cluster.peer_link(moq_auth::Link::Peer);
-			let route = link.subscriber.route(format!("room/{id}"), Default::default()).unwrap();
+			let route = link
+				.subscriber()
+				.route(format!("room/{id}"), Default::default())
+				.unwrap();
 			let sibling = link
-				.subscriber
+				.subscriber()
 				.route(format!("room2/{id}"), Default::default())
 				.unwrap();
 			(dial, route, sibling, link)
@@ -200,7 +203,7 @@ fn replacement_and_drain() {
 	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 	let _entered = runtime.enter();
 	kio::clock::Manual::new().install(runtime.handle());
-	kla::checker(Drain::default())
+	klaw::checker(Drain::default())
 		.exact()
 		.live(&[Property::<Drain>::leads_to(
 			"shutdown completes",

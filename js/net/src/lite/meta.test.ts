@@ -8,14 +8,16 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
+import { StreamCode } from "../error.ts";
 import { Producer as GroupProducer } from "../group.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import type * as Meta from "../meta.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -23,6 +25,8 @@ import type { InfoInit } from "../track.ts";
 import { trackMetaOf, wireOf } from "../wire.ts";
 import { Subscribe } from "./subscribe.ts";
 import { ALPN_06, ALPN_07, ALPN_08_WIP, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -317,7 +321,7 @@ test("a metadata lookup reads the payload copy where none is kept apart", async 
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({ payload: new Uint8Array(9), timestamp: Timestamp.fromMillis(0) });
 	group.finish();
-	const reader = trackMetaOf("video", broadcast.consume()).subscribe();
+	const reader = trackMetaOf("video", broadcast.consume(), true).subscribe();
 	const read = defined(await hooks.readGroupFrame(defined(await reader.recvGroup()), false, 0, true));
 	expect(read.frame.payload.byteLength).toBe(9);
 	reader.close();
@@ -523,7 +527,7 @@ test.each(VIA)("lite-08 carries timestamps without lengths through a %s", async 
 		chained.broadcast.serveTimestamps();
 		using handler = chained.broadcast.requests();
 		const pending = handler.requestedTrack();
-		const reader = chained.remote.meta("video").subscribe();
+		const reader = chained.remote.timestamps("video").subscribe();
 		const request = defined(await clock.drive(timeout(TIMEOUT, pending)));
 		expect(request.meta).toBe(true);
 		const track = request.accept({ timescale: Timescale.MILLI, maxAge: null });
@@ -571,5 +575,50 @@ test.each(VIA)("a lite-07 reader still gets exact sizes across lite-08 via a %s"
 		reader.close();
 	} finally {
 		await chained.close();
+	}
+});
+
+// An application reads metadata the same way whatever each hop negotiated: sizes always arrive, from
+// the payload across a lite-08 hop, and timing never crosses the viewer's hop as a payload.
+test.each([
+	[Version.DRAFT_07, Version.DRAFT_07],
+	[Version.DRAFT_08, Version.DRAFT_07],
+	[Version.DRAFT_07, Version.DRAFT_08],
+	[Version.DRAFT_08, Version.DRAFT_08],
+])("metadata reads alike over %p then %p", async (up, down) => {
+	using clock = manual();
+	const { heard } = tap();
+	const sized = await chain(up, down, "front");
+	try {
+		sized.write(0);
+		const reader = sized.remote.meta("video").subscribe();
+		expect(await headers(clock, reader)).toEqual([
+			0n,
+			[
+				[BIG, 0],
+				[0, 1],
+			],
+		]);
+		reader.close();
+	} finally {
+		await sized.close();
+	}
+	const timed = await chain(up, down, "front");
+	try {
+		timed.write(0);
+		heard.length = 0;
+		const reader = timed.remote.timestamps("video").subscribe();
+		const group = defined(await clock.drive(timeout(TIMEOUT, reader.recvGroup())));
+		await expect(group.nextHeader()).rejects.toMatchObject({ code: StreamCode.NotSupported });
+		for (const at of [0, 1]) {
+			const frame = defined(await clock.drive(timeout(TIMEOUT, group.nextFrame())));
+			expect(frame.timestamp.value).toBe(at);
+		}
+		expect(await clock.drive(timeout(TIMEOUT, group.nextFrame()))).toBeUndefined();
+		const viewer = heard.filter((subscribe) => subscribe.version === down);
+		expect(viewer.some((subscribe) => subscribe.meta)).toBe(true);
+		reader.close();
+	} finally {
+		await timed.close();
 	}
 });

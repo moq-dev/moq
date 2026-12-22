@@ -259,12 +259,8 @@ impl UdpSocketState {
 }
 
 #[cfg(not(any(apple, target_os = "openbsd", target_os = "netbsd")))]
-fn send(
-	#[allow(unused_variables, reason = "only used on Linux")] state: &UdpSocketState,
-	io: SockRef<'_>,
-	transmit: &Transmit<'_>,
-) -> io::Result<()> {
-	#[allow(unused_mut, reason = "only mutable on FreeBSD")]
+fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+	#[cfg_attr(not(target_os = "freebsd"), expect(unused_mut, reason = "only mutable on FreeBSD"))]
 	let mut encode_src_ip = true;
 	#[cfg(target_os = "freebsd")]
 	{
@@ -466,7 +462,11 @@ fn prepare_msg(
 	hdr: &mut libc::msghdr,
 	iov: &mut libc::iovec,
 	ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
-	#[allow(unused_variables, reason = "only used on BSD & Solaris")] encode_src_ip: bool,
+	#[cfg_attr(
+		not(any(bsd, solarish)),
+		expect(unused_variables, reason = "only used on BSD & Solaris")
+	)]
+	encode_src_ip: bool,
 	sendmsg_einval: bool,
 ) {
 	iov.iov_base = transmit.contents.as_ptr() as *const _ as *mut _;
@@ -643,9 +643,9 @@ impl ControlMetadata {
 			(libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
 				// Temporary hack around broken macos ABI. Remove once upstream fixes it.
 				// https://bugreport.apple.com/web/?problemID=48761855
-				#[allow(
-					clippy::unnecessary_cast,
-					reason = "`cmsg_len` is `size_t` on glibc but narrower on other libcs"
+				#[cfg_attr(
+					all(target_os = "linux", target_env = "gnu"),
+					expect(clippy::unnecessary_cast, reason = "glibc defines cmsg_len as size_t")
 				)]
 				let bits = if cfg!(apple) && cmsg.cmsg_len as usize == unsafe { libc::CMSG_LEN(size_of::<u8>() as _) } as usize {
 					unsafe { cmsg.decode::<u8>() }

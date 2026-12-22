@@ -1,6 +1,6 @@
 ---
 title: "@moq/room"
-description: Headless multi-participant rooms over MoQ
+description: Headless multi-participant conferencing rooms over MoQ
 ---
 
 # @moq/room
@@ -8,11 +8,7 @@ description: Headless multi-participant rooms over MoQ
 [![npm](https://img.shields.io/npm/v/@moq/room)](https://www.npmjs.com/package/@moq/room)
 [![API](https://img.shields.io/badge/API-reference-blue)](/lib/js/api/room)
 
-A room is a path prefix. There is no service and no storage: joining is minting
-a moq-auth token rooted at that prefix and dialing the relay. Participants are
-discovered from the announce stream. Identity is the path before `camera.hang` /
-`screen.hang`. Each participant publishes `{identity}/camera.hang` (camera + mic, hd/sd)
-and `{identity}/screen.hang` (screenshare).
+A room is just a relay path prefix with no central room service or database. Joining means connecting to that prefix (with a scoped token from `claims(room, identity)`), discovering participants from MoQ announcements, and publishing `{identity}/camera.hang` and `{identity}/screen.hang`.
 
 ```ts
 import { claims, Local, Room } from "@moq/room";
@@ -41,29 +37,9 @@ const room = new Room({
 });
 ```
 
-`Local` publishes through `Publish.Broadcast`, which
-[encodes while enabled](/lib/js/publish#encoding): while `camera.enabled` is on,
-the camera's hd and sd renditions encode even when nobody in the room watches,
-so a member who arrives late can fetch the last few seconds. While
-`microphone.enabled` is on, the microphone keeps raw audio and encodes it once
-someone listens. Turn either off to stop that capture. Turning the microphone
-off mutes it rather than removing it, so listeners stay subscribed and hear
-the next word at once.
+- **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Set `echoPath: ""` to keep each broadcast's feedback under its own path; with a shared prefix like `viewers`, a viewer reporting on both camera and screen disables single-reporter adaptation.
+- **Remote participants**: `room.out.remotes` maps each participant ID to a `Remote` exposing `out.camera` and `out.screen` members (`member.canvas.set(canvas)`, `member.muted.set(true)`, and `member.player` for stats).
+- **Chat**: `Chat` adds a text chat track with short retained history.
+- **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).
 
-On a public prefix, skip the token and dial that path directly. The conferencing
-demo at [`demo/web`](https://github.com/moq-dev/moq/tree/main/demo/web) (`meet.html`)
-does that under `anon/meet/{room}`.
-
-`room.out.remotes` maps each identity to a `Remote`, whose `out.camera` and
-`out.screen` are its live members. Each member exposes its `Watch.Player` as
-`member.player` and starts unmuted. Display video with
-`member.canvas.set(canvas)` and silence it with `member.muted.set(true)`;
-`member.player` reports the playing timestamps and receive stats. `Chat` adds a text chat track with a
-short retained history.
-
-Under a CSP that refuses `blob:`, host the worklets and worker as described
-for [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp),
-then call both `Watch.assets()` and `Publish.assets()`.
-
-See the package [README](https://github.com/moq-dev/moq/blob/main/js/room/README.md)
-for the full API.
+Working demo: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts). Full API: [`js/room/README.md`](https://github.com/moq-dev/moq/blob/main/js/room/README.md).

@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import fc from "fast-check";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
+import * as fc from "fast-check";
 import { Producer } from "./broadcast.ts";
 import { BroadcastCache } from "./consume.ts";
 import { defined } from "./defined.test-util.ts";
@@ -12,6 +13,7 @@ import { SessionBroadcast } from "./mock.ts";
 import * as Path from "./path.ts";
 
 test("cache identity follows the serving announcement, preserving held tracks", async () => {
+	onTestFinished(new Manual().install().close);
 	const cache = new BroadcastCache();
 	const pool = Path.from("pool");
 	const job = Path.from("pool/job");
@@ -291,7 +293,7 @@ test("a held minted epoch still loses validity after its replacement closes", as
 	held.close();
 });
 
-test("a cached path's pick, kept up to date by each announce and withdraw, matches one ranked afresh", () => {
+test("a cached path's pick, kept up to date by each announce and withdraw, matches one ranked afresh", async () => {
 	const path = Path.from("a/b/c");
 	const prefixes = ["a/b/c", "a/b", "a", "", "a/x"].map((prefix) => Path.from(prefix));
 	const identities = [undefined, Identity.parse("x"), Identity.parse("y")];
@@ -313,7 +315,7 @@ test("a cached path's pick, kept up to date by each announce and withdraw, match
 		late: fc.boolean(),
 		route,
 	});
-	fc.assert(
+	await fc.assert(
 		fc.property(fc.array(op, { minLength: 10, maxLength: 60 }), (ops) => {
 			const owners = [{}, {}, {}];
 			// One cache holds a consume of the path, so each change updates its ranking in place;

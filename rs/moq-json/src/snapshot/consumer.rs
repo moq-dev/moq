@@ -36,6 +36,15 @@ pub struct Config {
 	pub delay: std::time::Duration,
 }
 
+/// A live join window for a snapshot reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delay {
+	/// How far behind the live edge to join.
+	pub min: std::time::Duration,
+	/// How long superseded groups remain deliverable.
+	pub max: std::time::Duration,
+}
+
 /// Consumes a JSON value from a track, reconstructing it from snapshots and deltas.
 ///
 /// A [`Decoder`] that owns its track: it reads groups, routes each frame by its position, and
@@ -50,6 +59,7 @@ pub struct Config {
 /// applies each snapshot at its timestamp.
 pub struct Consumer<T> {
 	track: Track,
+	priority: i8,
 	name: String,
 	group: Option<moq_net::group::Consumer>,
 	decoder: Decoder<T>,
@@ -60,10 +70,9 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// Create a consumer reading from the given track.
 	///
 	/// Takes the track where the stream and window consumers take a subscriber: a superseded value
-	/// is worthless unless the reader holds it, so the consumer owns its subscription and fixes its
+	/// is worthless unless the reader holds it, so the consumer owns its subscription and starts its
 	/// budget at [`Config::delay`]. Subscribes right away at [`Config::priority`] and [`Config::delay`],
-	/// with default preferences otherwise; no handle to that subscription leaves the
-	/// consumer, so nothing can change its budget. A read waits until the subscription resolves,
+	/// with default preferences otherwise. The live budget can be retuned with [`Self::set_delay`]. A read waits until the subscription resolves,
 	/// and fails if it cannot. A [compressed](moq_net::track::Info::compression) track reads the
 	/// same: moq-net inflates it.
 	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
@@ -82,10 +91,24 @@ impl<T: DeserializeOwned> Consumer<T> {
 		Self {
 			name,
 			track,
+			priority: config.priority,
 			group: None,
 			decoder: Decoder::new(config),
 			frames_read: 0,
 		}
+	}
+
+	/// Update the live join window used to retain superseded snapshots.
+	pub fn set_delay(&mut self, delay: Delay) -> Result<()> {
+		self.track.update(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(delay.min),
+					max: Some(delay.max),
+				},
+			)
+			.with_priority(self.priority)]),
+		)
 	}
 
 	/// Wait for the consumer's own subscription to resolve, returning the track's info.
@@ -208,6 +231,13 @@ enum Track {
 }
 
 impl Track {
+	fn update(&mut self, subscription: moq_net::track::Subscription) -> Result<()> {
+		match self {
+			Self::Subscribing(track) => Ok(track.update(subscription)?),
+			Self::Ordered(track) => Ok(track.update(subscription)?),
+		}
+	}
+
 	/// Resolve the subscription once it is ready; an error stays for the next read to report.
 	fn resolve(&mut self, waiter: &kio::Waiter) {
 		if let Self::Subscribing(pending) = self
@@ -275,6 +305,58 @@ mod subscription {
 				min: Some(delay),
 				max: Some(delay),
 			})]
+		);
+	}
+
+	#[test]
+	fn a_reader_can_update_its_live_delay_window() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("data", moq_net::track::Info::default())
+			.unwrap();
+		let mut consumer = Consumer::<serde_json::Value>::new(
+			track.consume(),
+			Config {
+				priority: 5,
+				delay: std::time::Duration::from_millis(100),
+				..Default::default()
+			},
+		);
+		assert_eq!(
+			track.subscription().expect("the consumer subscribed").ranges,
+			[moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(std::time::Duration::from_millis(100)),
+				max: Some(std::time::Duration::from_millis(100)),
+			})
+			.with_priority(5)]
+		);
+		consumer
+			.set_delay(Delay {
+				min: std::time::Duration::from_millis(250),
+				max: std::time::Duration::from_millis(1000),
+			})
+			.unwrap();
+		assert_eq!(
+			track.subscription().expect("the consumer retuned").ranges,
+			[moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(std::time::Duration::from_millis(250)),
+				max: Some(std::time::Duration::from_millis(1000)),
+			})
+			.with_priority(5)]
+		);
+		consumer
+			.set_delay(Delay {
+				min: std::time::Duration::from_millis(25),
+				max: std::time::Duration::from_millis(75),
+			})
+			.unwrap();
+		assert_eq!(
+			track.subscription().expect("the consumer retuned").ranges,
+			[moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(std::time::Duration::from_millis(25)),
+				max: Some(std::time::Duration::from_millis(75)),
+			})
+			.with_priority(5)]
 		);
 	}
 

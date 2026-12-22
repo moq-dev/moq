@@ -490,6 +490,69 @@ async fn export_packs_aac_frames_up_to_their_buffer() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn zero_delay_96khz_aac_single_frame_groups_keep_every_frame() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let name = broadcast.unique_name(".aac");
+	let track = broadcast
+		.create_track(
+			name.as_str(),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	let mut cfg = AudioConfig::new(AAC { profile: 2 }, 96_000, 2);
+	cfg.description = Some(Bytes::from_static(&[0x10, 0x10]));
+	cfg.container = Container::Legacy;
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.insert(name.to_string(), cfg);
+		snapshot.ext.mpegts.mux_rate = Some(4_000_000);
+	}
+	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut exporter = Export::new(source, stream, Duration::ZERO);
+	assert!(poll_frames(&mut exporter).is_empty());
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for i in 0..200u64 {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_micros(i * 1024 * 1_000_000 / 96_000))).await;
+		producer
+			.write(Frame {
+				timestamp: Timestamp::from_scale(i * 1024, 96_000).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(vec![0x21; 540]),
+				keyframe: true,
+			})
+			.unwrap();
+		producer.cut(None).unwrap();
+		out.extend(poll_frames(&mut exporter));
+	}
+	let _finished = producer.finish().unwrap();
+	out.extend(drain_frames(&mut exporter).await);
+	let ts: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let stats = exporter.stats();
+	assert!(
+		!ts.is_empty(),
+		"stats={stats:?}, buffered={}, dropped={}",
+		exporter.buffered(),
+		exporter.dropped()
+	);
+	assert_eq!(stats.release.dropped, 0, "{stats:?}");
+	assert_eq!(access_units(&out), 200, "{stats:?}");
+	assert_eq!(assert_on_time(&out), 200, "{stats:?}");
+}
+
 /// The audio PES timestamps each slice of a stream starts, keyed off the PMT's PID
 /// assignments as they stand at that slice.
 fn audio_pts_by_slice(frames: &[Frame]) -> Vec<Vec<u64>> {
@@ -904,9 +967,8 @@ async fn export_import_h265_keeps_suffix_sei_on_its_picture() {
 }
 
 /// A real broadcast contribution feed (Ateme Kyrion, H.264 1080i with ~86 B-frames)
-/// must come out of the exporter with an authored decode timeline. The importer publishes
-/// the reorder depth as the catalog `jitter`, and the exporter authors a decode timeline from it,
-/// so the video PES carry a DTS that is both strictly increasing and never after the PTS in
+/// must come out of the exporter with an authored decode timeline. The exporter authors one from
+/// the reordering the SPS declares and the stream shows, so the video PES carry a DTS that is both strictly increasing and never after the PTS in
 /// decode order. Also assert the reorder was real (non-monotonic PTS in the source).
 #[tokio::test(start_paused = true)]
 async fn export_bframe_video_authors_dts() {
@@ -968,6 +1030,28 @@ async fn export_bframe_video_authors_dts() {
 	for (i, (&d, &p)) in effective.iter().zip(pts.iter()).enumerate() {
 		assert!(d <= p, "DTS {d} after PTS {p} at frame {i}");
 	}
+}
+
+/// A rendition whose catalog declares no reorder, presenting from PTS zero with an SPS declaring
+/// a reorder depth of one, decodes its leading frame a frame period before zero and every later
+/// one a frame period apart, each unit arriving before it decodes.
+#[tokio::test(start_paused = true)]
+async fn export_inferred_reorder_starts_before_zero() {
+	let (frames, _) = export_reordered_with_sdt(crate::codec::h264::fixtures::SPS_IPB).await;
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let timing = video_pes_timing(&bytes);
+	// The track never finishes, so the clock still holds the frames its last reorder span covers.
+	assert_eq!(timing.len(), 122);
+	// The first frame presents at the timeline's zero; read every DTS signed from it.
+	let zero = timing[0].0;
+	let decode: Vec<i64> = timing
+		.iter()
+		.map(|&(_, dts)| ((dts.wrapping_sub(zero) << 31) as i64) >> 31)
+		.collect();
+	let cadence: Vec<i64> = (-1..121).map(|frame| frame * 40 * 90).collect();
+	assert_eq!(decode, cadence);
+	// Every unit but the last, which no PCR follows.
+	assert_eq!(assert_on_time(&frames), timing.len() - 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1295,12 +1379,6 @@ async fn export_decodes_where_the_source_did() {
 /// decode order) for each entry, exported as a recording.
 /// The producers stay alive with the export, so it reads the retained tracks.
 pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
 	let mut config = VideoConfig::new(H264 {
 		profile: 0x64,
 		constraints: 0,
@@ -1308,6 +1386,17 @@ pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<c
 		in_band: true,
 	});
 	config.reorder = Some(reorder);
+	export_video(config, groups).await
+}
+
+/// [`export_declared`] for a rendition declaring `config`, whose SPS declares no VUI.
+async fn export_video(config: VideoConfig, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
 	catalog
 		.modify(None)
 		.unwrap()
@@ -1347,7 +1436,7 @@ pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<c
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
 /// first frames a frame period apart below its earliest presentation, wrapping the 33-bit DTS
 /// below the timeline's zero, and the rest at its presentation slots. The first group, presenting
-/// from zero, steps a tick apart, so the schedule, which starts at zero, keeps its spacing.
+/// from zero, steps that way too, its leading frames decoding before the timeline's zero.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let (mut export, _keep) = export_declared(2, &[&[0, 160, 80, 40, 120], &[400, 560, 480, 440, 520]]).await;
@@ -1361,8 +1450,8 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	assert_eq!(
 		video_pes_timing(&bytes),
 		[
-			(ms(0), wrap - 2),
-			(ms(160), wrap - 1),
+			(ms(0), wrap - ms(160)),
+			(ms(160), wrap - ms(80)),
 			(ms(80), 0),
 			(ms(40), ms(40)),
 			(ms(120), ms(80)),
@@ -1373,6 +1462,183 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 			(ms(520), ms(480)),
 		]
 	);
+}
+
+/// H.264 with B-frames whose SPS declares neither a reorder depth nor a picture rate, under a
+/// catalog declaring no `reorder`, `jitter` or `framerate`, still decodes every picture at or
+/// before it is presented: the clock holds as many pictures as the level reorders at its size,
+/// and decodes each that many of its picture period early. So exports agree on every DTS
+/// whichever group they start at.
+#[tokio::test(start_paused = true)]
+async fn export_undeclared_bframes_decode_before_they_present() {
+	// I P B B in decode order, 40 ms pictures, a second in. Level 3.1 holds five 720p frames.
+	let group = |start: u64| -> Vec<u64> {
+		[0, 3, 1, 2, 6, 4, 5, 9, 7, 8]
+			.iter()
+			.map(|f| 1_000 + 40 * (start + f))
+			.collect()
+	};
+	let groups: Vec<Vec<u64>> = (0..3).map(|g| group(10 * g)).collect();
+	let groups: Vec<&[u64]> = groups.iter().map(Vec::as_slice).collect();
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: true,
+	});
+	config.coded_width = Some(1280);
+	config.coded_height = Some(720);
+	let mut timings = Vec::new();
+	for from in [0, 1] {
+		let (mut export, _keep) = export_video(config.clone(), &groups[from..]).await;
+		let bytes: Vec<u8> = drain_frames(&mut export)
+			.await
+			.iter()
+			.flat_map(|frame| frame.payload.iter().copied())
+			.collect();
+		let timing = video_pes_timing(&bytes);
+		assert_eq!(timing.len(), 10 * groups[from..].len());
+		for pair in timing.windows(2) {
+			assert!(pair[0].1 < pair[1].1, "{timing:?}");
+		}
+		for &(pts, dts) in &timing {
+			assert!(dts <= pts, "{timing:?}");
+		}
+		// Each picture decodes at its presentation slot, five pictures early.
+		let mut slots: Vec<u64> = timing.iter().map(|&(pts, _)| pts).collect();
+		slots.sort();
+		let dts: Vec<u64> = timing.iter().map(|&(_, dts)| dts).collect();
+		let want: Vec<u64> = slots.iter().map(|slot| slot - 5 * 40 * 90).collect();
+		assert_eq!(dts, want, "starting at group {from}");
+		timings.push(timing);
+	}
+	assert_eq!(timings[0][10..], timings[1][..]);
+}
+
+/// Export, padded, a rendition declaring a reorder depth of two whose two [`PYRAMID`] groups of
+/// `frame` ms frames present from `start`, in ms, with [`Export::clock`] after each frame.
+async fn export_declared_pyramid(start: u64, frame: u64) -> (Vec<Frame>, Vec<Timestamp>) {
+	let duration = frame;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: true,
+	});
+	config.reorder = Some(2);
+	catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.insert("video".into(), config);
+	let mut producer = Producer::new(track, HangWire::legacy(Kind::Video));
+	for group in 0..2 {
+		for (at, &frame) in PYRAMID.iter().enumerate() {
+			producer
+				.write(Frame {
+					timestamp: Timestamp::from_millis(start + (group * GOP + frame) * duration).unwrap(),
+					decode: None,
+					duration: None,
+					keyframe: at == 0,
+					payload: match at {
+						0 => annexb(&[SPS, PPS, &[0x65; 3_000]]),
+						_ => annexb(&[&[0x41; 400]]),
+					},
+				})
+				.unwrap();
+		}
+	}
+	producer.finish_in_place().unwrap();
+	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
+		.await
+		.unwrap()
+		.with_replay()
+		.with_mux_rate(1_000_000)
+		.unwrap();
+	// As `drain_frames` does, reading the clock after each frame.
+	let mut frames = Vec::new();
+	let mut clocks = Vec::new();
+	loop {
+		if let Some(deadline) = export.next_due() {
+			kio::clock::sleep_until(deadline).await;
+		}
+		match kio::clock::timeout(Duration::from_millis(10), export.next()).await {
+			Ok(Ok(Some(next))) => {
+				frames.push(next);
+				clocks.push(export.clock().expect("the clock of a frame out"));
+			}
+			Ok(Ok(None)) => break,
+			Err(_) if export.next_due().is_none() => break,
+			Err(_) => {}
+			Ok(Err(err)) => panic!("exporter error: {err}"),
+		}
+	}
+	assert_eq!(export.dropped(), 0, "starting at {start} ms");
+	(frames, clocks)
+}
+
+/// Each video unit's DTS less its PTS, in ticks, through the 33-bit wrap.
+fn decode_offsets(frames: &[Frame]) -> Vec<i64> {
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	video_pes_timing(&bytes)
+		.into_iter()
+		.map(|(pts, dts)| ((dts.wrapping_sub(pts) << 31) as i64) >> 31)
+		.collect()
+}
+
+/// A declared group presenting from the timeline's zero decodes as it would presenting from
+/// later on: its leading frames step the frame period its first frames show, decoding before the
+/// zero, and padded, each unit finishes arriving before it decodes on the clock the PCRs recover,
+/// which starts below the zero with them.
+#[tokio::test(start_paused = true)]
+async fn declared_leading_frames_decode_before_the_timelines_zero() {
+	let (zero, clocks) = export_declared_pyramid(0, 40).await;
+	let (later, later_clocks) = export_declared_pyramid(10_000, 40).await;
+	// The output before the media's zero stamps there, while the clock it paces on keeps counting
+	// through it, one origin ahead of the media's timeline from the zero on.
+	let nanos = |timestamp: Timestamp| timestamp.as_nanos().unwrap();
+	let ahead = |(frame, clock): (&Frame, &Timestamp)| nanos(*clock) - nanos(frame.timestamp);
+	let origin = ahead((zero.last().unwrap(), clocks.last().unwrap()));
+	assert!(clocks.is_sorted() && later_clocks.is_sorted());
+	assert!(
+		nanos(clocks[0]) + Duration::from_secs(1).as_nanos() < origin,
+		"the output opens a second before zero"
+	);
+	for pair in zero.iter().zip(&clocks) {
+		match nanos(pair.0.timestamp) == 0 {
+			true => assert!(ahead(pair) <= origin),
+			false => assert_eq!(ahead(pair), origin),
+		}
+	}
+	assert!(later.iter().zip(&later_clocks).all(|pair| ahead(pair) == origin));
+	let offsets = decode_offsets(&zero);
+	assert_eq!(offsets.len(), 2 * GOP as usize);
+	assert_eq!(
+		offsets,
+		decode_offsets(&later),
+		"the start at zero decodes like any other"
+	);
+	// The first frames held present at 0, 160 and 80 ms, so the two leading ones step 80 ms.
+	assert_eq!(offsets[..3], [-160 * 90, -240 * 90, -80 * 90], "{offsets:?}");
+	assert!(assert_on_time(&zero) >= offsets.len());
+	assert!(assert_on_time(&later) >= offsets.len());
+}
+
+/// Leading frames decoding the longest reorder span before the timeline's zero still go out as far
+/// ahead as the delay lets them, rather than the schedule's own zero holding them late.
+#[tokio::test(start_paused = true)]
+async fn declared_leading_frames_at_the_longest_reorder_go_out_ahead() {
+	let (frames, _) = export_declared_pyramid(0, 500).await;
+	let offsets = decode_offsets(&frames);
+	assert_eq!(offsets[..3], [-2_000 * 90, -3_000 * 90, -1_000 * 90], "{offsets:?}");
+	assert!(assert_on_time(&frames) >= offsets.len());
 }
 
 /// A declared rendition the catalog renames onto the PID of one it dropped decodes its first group
@@ -1605,9 +1871,9 @@ async fn export_pcr_is_a_uniform_ramp() {
 	}
 }
 
-/// A timeline that starts in its first slot backs the PCR off through the 33-bit
-/// wrap instead of saturating at zero: the grid step stays uniform from the very
-/// first slot (saturation would emit 0 then 0 again).
+/// A timeline that starts before its zero backs the PCR off through the 33-bit wrap instead
+/// of saturating at zero: the grid step stays uniform from the very first slot (saturation
+/// would emit 0 then 0 again).
 #[tokio::test(start_paused = true)]
 async fn export_pcr_wraps_below_zero_at_start() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1632,8 +1898,8 @@ async fn export_pcr_wraps_below_zero_at_start() {
 			.insert(track.name().to_string(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-	// One group, so the exporter joining at the live edge reads it from the frame decoding in
-	// slot 0: audio goes out no earlier than its own slot.
+	// One group, so the exporter joining at the live edge reads it from the frame decoding at
+	// zero, whose last byte has to arrive a drain before then, in the slot before slot 0.
 	for i in 0..4u64 {
 		producer
 			.write(Frame {
@@ -1653,14 +1919,20 @@ async fn export_pcr_wraps_below_zero_at_start() {
 	// Every slot up to the last decode time, the clock laying them out at theirs.
 	let mut frames = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(DRAIN, exporter.next()).await {
-		frames.push(frame);
+		let clock = exporter.clock().unwrap().as_micros().unwrap() as i128;
+		frames.push((frame, clock));
 	}
+	// The clock runs its origin ahead of the stamps, which a frame past the media's zero shows.
+	let (last, clock) = frames.last().unwrap();
+	let stamp = last.timestamp.as_micros().unwrap() as i128;
+	assert!(stamp > 0, "the output reaches past the media's zero");
+	let origin = clock - stamp;
 
 	// A slot's clock packets lead the frame carrying that slot's bytes, and the
-	// frame is stamped at the slot boundary so the caller's pacer delivers the
-	// clock at the time it asserts.
+	// frame's clock is the slot boundary so the caller's pacer delivers the clock at the
+	// time it asserts; its stamp is that time, or the media's zero for a slot before it.
 	let mut pcrs: Vec<u64> = Vec::new();
-	for (i, frame) in frames.iter().enumerate() {
+	for (i, (frame, clock)) in frames.iter().enumerate() {
 		assert_packet_aligned(&frame.payload);
 		let mut head = None;
 		for packet in frame.payload.chunks(188) {
@@ -1684,18 +1956,25 @@ async fn export_pcr_wraps_below_zero_at_start() {
 		// The frame is paced at the slot its last leading clock asserts (plus the
 		// slot of slack), which is the newest slot that has begun by then.
 		let Some(base) = head else { continue };
-		let slot_ticks = frame.timestamp.as_micros().unwrap() / 25_000 * 25_000 * 90 / 1_000;
+		let media = clock - origin;
 		assert_eq!(
-			base,
-			(slot_ticks as u64).wrapping_sub(2250) & WIRE,
-			"pacing off value, at {i}"
+			frame.timestamp.as_micros().unwrap() as i128,
+			media.max(0),
+			"stamp at {i}"
 		);
+		let slot_ticks = media.div_euclid(25_000) * 25_000 * 90 / 1_000;
+		let asserted = (slot_ticks as u64).wrapping_sub(2250) & WIRE;
+		assert_eq!(base, asserted, "pacing off value, at {i}");
 	}
 
 	const WIRE: u64 = (1 << 33) - 1;
 	assert!(pcrs.len() >= 2, "expected at least two grid slots, got {pcrs:?}");
-	// Slot 0 minus one 2250-tick slot, mod 2^33.
-	assert_eq!(pcrs[0], WIRE - 2249, "slot 0 backs off through the wrap: {pcrs:?}");
+	// The slot before slot 0 minus one 2250-tick slot, mod 2^33.
+	assert_eq!(
+		pcrs[0],
+		WIRE - 4499,
+		"the slot before 0 backs off through the wrap: {pcrs:?}"
+	);
 	// Every step is exactly one 25 ms slot (2250 ticks) in the circular clock.
 	for (i, w) in pcrs.windows(2).enumerate() {
 		assert_eq!(w[1].wrapping_sub(w[0]) & WIRE, 2250, "step off the grid at {i}: {w:?}");
@@ -4100,8 +4379,8 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 	// follow it.
 	assert_eq!(
 		count(0x0000),
-		12,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares"
+		14,
+		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
 	);
 	// SDT every second from 0 to 12s, half its 2s limit.
 	assert_eq!(count(0x0011), 13, "SDT re-emitted at half its 2s interval");
@@ -4195,8 +4474,8 @@ async fn inline_si_form_is_re_emitted() {
 	};
 	assert_eq!(
 		count(0x0000),
-		12,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares"
+		14,
+		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
 	);
 	// SDT every second from 0 to 12s, byte-for-byte the inline section.
 	assert_eq!(count(0x0011), 13, "inline SDT re-emitted at half its 2s interval");
@@ -4517,11 +4796,11 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 /// intended PSI rate, and none of those steps is a rewind.
 #[tokio::test(start_paused = true)]
 async fn reordered_video_keeps_the_table_cadence() {
-	let (out, discontinuities) = export_reordered_with_sdt().await;
+	let (out, discontinuities) = export_reordered_with_sdt(SPS).await;
 	assert_eq!(discontinuities, 0, "a reorder is not a rewind");
 	assert_eq!(
 		count_pid(&out, 0x0000),
-		43,
+		56,
 		"PAT once per slot and period, not per reorder"
 	);
 	assert_eq!(count_pid(&out, 0x0011), 5, "SDT once per 1s slot, not per reorder");
@@ -4536,7 +4815,7 @@ async fn reordered_video_keeps_the_table_cadence() {
 /// presentation time but goes out at the frame's place in decode order.
 #[tokio::test(start_paused = true)]
 async fn table_repeats_keep_inside_their_limits_on_the_wire() {
-	let (out, _) = export_reordered_with_sdt().await;
+	let (out, _) = export_reordered_with_sdt(SPS).await;
 	let spread = export_spread_with_sdt().await;
 	for (name, out, sdt) in [("reordered", &out, 2_000), ("spread", &spread, SPREAD_SDT_LIMIT)] {
 		for (pid, limit) in [(0x0000, 500), (0x1000, 500), (0x0011, sdt)] {
@@ -4661,8 +4940,8 @@ fn longest_wire_gap(frames: &[Frame], pid: u16) -> Duration {
 }
 
 /// One keyframe, then frames at 40ms displayed and emitted in decode order as IPBB quads, with
-/// an SDT beside them: the output and its discontinuity count.
-async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
+/// an SDT beside them and `sps` in the avcC: the output and its discontinuity count.
+async fn export_reordered_with_sdt(sps: &'static [u8]) -> (Vec<Frame>, u64) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -4671,7 +4950,7 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 	)
 	.unwrap();
 
-	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap();
+	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap();
 	let track = broadcast
 		.create_track(
 			broadcast.unique_name(".avc1"),
@@ -6254,6 +6533,8 @@ struct Interleave {
 	audio_group: u64,
 	/// The paused clock's instant at media time zero, set by the first [`Self::at`].
 	start: Option<kio::clock::Instant>,
+	/// Added to every timestamp, in microseconds.
+	offset: u64,
 }
 
 impl Interleave {
@@ -6311,6 +6592,7 @@ impl Interleave {
 			audio_index: 0,
 			audio_group: AUDIO_GROUP,
 			start: None,
+			offset: 0,
 		}
 	}
 
@@ -6359,7 +6641,7 @@ impl Interleave {
 		let index = self.audio_index;
 		self.audio
 			.write(Frame {
-				timestamp: Timestamp::from_micros(index * AUDIO_US).unwrap(),
+				timestamp: Timestamp::from_micros(self.offset + index * AUDIO_US).unwrap(),
 				decode: None,
 				duration: None,
 				payload: Bytes::from_iter((0..180u16).map(|i| (i ^ index as u16) as u8)),
@@ -6553,6 +6835,694 @@ async fn zero_delay_keeps_arrival_order() {
 	);
 }
 
+/// A live join at zero or a short delay of 720p H.264 High at level 3.1 with B-frames, whose SPS and catalog
+/// declare no reordering or timing, beside AAC: the decode clock holds the first keyframe until
+/// the level's five pictures follow it, and the audio released meanwhile waits for it rather than
+/// being discarded as leading video it does not lead. Every AAC frame from the keyframe on goes
+/// out, and every picture still decodes at or before it is presented.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_waits_for_an_untimed_keyframe_held_for_reordering() {
+	for delay in [Duration::ZERO, Duration::from_millis(100)] {
+		untimed_keyframe_held_for_reordering(delay, Untimed::default()).await;
+	}
+}
+
+/// The same beside a Baseline rendition of the same pictures, which reorders nothing and so
+/// knows each DTS as it is read: its pictures wait for the held keyframe too, rather than
+/// carrying the clock past it and past the audio waiting on it.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_plain_video_waits_for_an_untimed_keyframe_held_for_reordering() {
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			plain: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// The same with a second untimed High rendition at 360p, whose level bound reorders sixteen
+/// pictures to the 720p rendition's five: the shallower clock waits for the deeper one's first
+/// picture rather than carrying the PCR past it and the Baseline keyframe.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_untimed_clocks_of_different_depths_wait_for_each_other() {
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			plain: true,
+			deep: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// The same with each GOP ended cleanly and the output read before the next keyframe arrives:
+/// the end settles the clock, and the audio read meanwhile still waits for the next keyframe's
+/// DTS rather than carrying the PCR past it.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_waits_across_a_clean_group_end_of_untimed_video() {
+	untimed_keyframe_held_for_reordering(
+		Duration::ZERO,
+		Untimed {
+			cut: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// The untimed 720p High video with a catalog `reorder` (zero, in presentation order, or two):
+/// each group decodes on the clock that declares, which knows every DTS once the group's first
+/// pictures past the depth are read. When the video then stalls, still live, the audio read beside
+/// it at zero delay goes out as it arrives rather than waiting behind the video for the hold's span.
+/// The rig writes audio up to a frame after its time, so at zero delay some of it goes out late
+/// whatever the hold does: only what is held is judged.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_beside_stalled_declared_video_is_not_held() {
+	for reorder in [0, 2] {
+		let mut rig = untimed_high().await;
+		rig._catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.values_mut()
+			.next()
+			.unwrap()
+			.reorder = Some(reorder);
+		let mut export = rig.export(Duration::ZERO).await;
+		let mut out = Vec::new();
+		const PICTURES: u64 = 6;
+		for tick in 0..PICTURES {
+			rig.at(tick * VIDEO_US).await;
+			let mut frame = untimed_frame(rig.offset, tick);
+			if reorder == 0 {
+				frame.timestamp = Timestamp::from_micros(rig.offset + (tick + 1) * VIDEO_US).unwrap();
+			}
+			rig.video.write(frame).unwrap();
+			out.extend(poll_frames(&mut export));
+			rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+		}
+		// A second of audio on time while the video sends nothing more.
+		let stall = PICTURES * VIDEO_US;
+		for at in (stall..=stall + 1_000_000).step_by(AUDIO_US as usize) {
+			rig.at(at).await;
+			rig.audio_until(at, &mut export, &mut out);
+		}
+		out.extend(poll_frames(&mut export));
+		// The pictures the stalled clock still holds, and the audio frame just read.
+		let held = export.buffered();
+		assert!(
+			held <= 4,
+			"reorder {reorder}: {held} frames held behind video whose DTS is declared"
+		);
+	}
+}
+
+/// The same beside a Baseline rendition, behind a 50 ms delay the untimed keyframe's hold outlasts:
+/// the export waits for the held keyframe before it starts its clock rather than starting it on the
+/// Baseline video and audio and then judging every untimed picture late.
+#[tokio::test(start_paused = true)]
+async fn a_short_delay_waits_for_an_untimed_keyframe_beside_baseline_video() {
+	untimed_keyframe_held_for_reordering(
+		Duration::from_millis(50),
+		Untimed {
+			plain: true,
+			..Default::default()
+		},
+	)
+	.await;
+}
+
+/// The same as a follow switches to it: the replacement acquires its clock on its own engine,
+/// which waits for the held keyframe too, rather than anchoring on the Baseline video and then
+/// judging every untimed picture late.
+#[tokio::test(start_paused = true)]
+async fn a_short_delay_follow_waits_for_an_untimed_keyframe_beside_baseline_video() {
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let (old, mut old_catalog) = publish_live::<()>(&origin, route());
+	let mut old_audio = aac_rendition(&mut old.broadcast().clone(), &mut old_catalog, "a.aac");
+	let mut export = open_export(
+		crate::source::resolved(&origin, "live").await,
+		Duration::from_millis(50),
+	)
+	.await
+	.unwrap();
+	let start = kio::clock::now();
+	let at = |ms: u64| kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms)));
+	let mut out = Vec::new();
+	for ms in (0..400).step_by(20) {
+		at(ms).await;
+		write_aac(&mut old_audio, ms);
+		out.extend(poll_frames(&mut export));
+	}
+
+	// The replacement: untimed 720p High, and a Baseline rendition of the same pictures.
+	let (new, mut new_catalog) = publish_live::<()>(&origin, route());
+	let mut high = h264_rendition(&mut new.broadcast().clone(), &mut new_catalog, "high.avc1");
+	let mut baseline = h264_rendition(&mut new.broadcast().clone(), &mut new_catalog, "base.avc1");
+	{
+		let mut snapshot = new_catalog.modify(None).unwrap();
+		let video = snapshot.video.renditions.get_mut("high.avc1").unwrap();
+		video.codec = H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		}
+		.into();
+		video.coded_width = Some(1280);
+		video.coded_height = Some(720);
+	}
+	let replacement = origin.consume().request("live", None).await.unwrap();
+	let stream = crate::catalog::Consumer::new(&replacement, Default::default())
+		.await
+		.unwrap();
+	let mut export = export.follow(replacement, stream).unwrap();
+	let resumed = 400;
+	let offset = (60_000 + resumed) * 1_000;
+	const PICTURES: u64 = 2 * GOP;
+	for tick in 0..PICTURES {
+		at(resumed + tick * VIDEO_US / 1_000).await;
+		high.write(untimed_frame(offset, tick)).unwrap();
+		let keyframe = tick.is_multiple_of(GOP);
+		let slice = if keyframe { [0x65u8; 400] } else { [0x41u8; 400] };
+		baseline
+			.write(Frame {
+				timestamp: Timestamp::from_micros(offset + (tick + 1) * VIDEO_US).unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[&slice]),
+				keyframe,
+			})
+			.unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = high.finish().unwrap();
+	let _finished = baseline.finish().unwrap();
+	new_catalog.finish().unwrap();
+	let (rest, end) = drain_to_end(&mut export).await;
+	out.extend(rest);
+	end.unwrap();
+
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let video = video_pes_timing(&bytes);
+	assert_eq!(
+		video.len() as u64,
+		2 * PICTURES,
+		"every picture of both renditions went out, {} dropped",
+		export.dropped()
+	);
+	assert!(video.iter().all(|&(pts, dts)| dts <= pts), "{video:?}");
+}
+
+/// The same with the media starting at zero, so the clock gives the opening pictures decode
+/// times before the timeline's start: they keep their picture spacing, and every one goes out.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_starting_at_zero_keeps_its_opening_pictures() {
+	for delay in [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(100)] {
+		untimed_keyframe_held_for_reordering(
+			delay,
+			Untimed {
+				plain: true,
+				zero: true,
+				..Default::default()
+			},
+		)
+		.await;
+	}
+}
+
+/// What [`untimed_keyframe_held_for_reordering`] writes beside the untimed 720p High video.
+#[derive(Default)]
+struct Untimed {
+	/// A Baseline rendition of the same pictures.
+	plain: bool,
+	/// A second untimed High rendition at 360p, which the level lets reorder deeper.
+	deep: bool,
+	/// End each GOP cleanly, reading the output before the next keyframe.
+	cut: bool,
+	/// Start the media at zero rather than a minute in, so the opening pictures decode before
+	/// the timeline's start.
+	zero: bool,
+}
+
+/// Video that stalls with its untimed keyframe still held for reordering, beside continuous audio
+/// and a sparse Baseline rendition with one picture queued early and the next seconds later: once
+/// the audio outlasts the hold's span, what is queued goes in decode order across the tracks, so
+/// the audio never carries the PCR past the Baseline picture still waiting. Padded to a multiplex
+/// rate too, where a zero delay sheds nothing that waits.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_stall_escape_keeps_decode_order_across_tracks() {
+	for rate in [None, Some(20_000_000)] {
+		zero_delay_stall_escape(rate).await;
+	}
+}
+
+async fn zero_delay_stall_escape(rate: Option<u64>) {
+	let mut rig = untimed_high().await;
+	let track = rig
+		._broadcast
+		.create_track(
+			rig._broadcast.unique_name(".avc1"),
+			hang::container::track_info(hang::catalog::PRIORITY.video),
+		)
+		.unwrap();
+	let mut cfg = VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0xc0,
+		level: 0x1f,
+		in_band: false,
+	});
+	cfg.container = Container::Legacy;
+	cfg.description =
+		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+	rig._catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.insert(track.name().to_string(), cfg);
+	let mut baseline = Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
+	let mut export = rig.export(Duration::ZERO).await;
+	if let Some(rate) = rate {
+		export = export.with_mux_rate(rate).unwrap();
+	}
+	let mut out = Vec::new();
+	let offset = rig.offset;
+	let picture = |tick: u64, keyframe: bool| Frame {
+		timestamp: Timestamp::from_micros(offset + (tick + 1) * VIDEO_US).unwrap(),
+		decode: None,
+		duration: None,
+		payload: length_prefixed(&[&[if keyframe { 0x65u8 } else { 0x41 }; 400]]),
+		keyframe,
+	};
+	// The keyframe and two pictures after it, short of the five that settle it.
+	for tick in 0..3 {
+		rig.at(tick * VIDEO_US).await;
+		untimed_picture(&mut rig, tick);
+		if tick == 0 {
+			baseline.write(picture(tick, true)).unwrap();
+		}
+		out.extend(poll_frames(&mut export));
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	// Three seconds of audio, past the hold's two, then the Baseline's next picture.
+	const TICKS: u64 = 75;
+	for tick in 3..TICKS {
+		rig.at(tick * VIDEO_US).await;
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	baseline.write(picture(TICKS, false)).unwrap();
+	for tick in TICKS..TICKS + 10 {
+		rig.at(tick * VIDEO_US).await;
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	assert!(
+		!video_pes_timing(&bytes).is_empty(),
+		"{rate:?}: the Baseline picture went out"
+	);
+	// What has not gone out still waits within the hold's span behind the stalled video.
+	assert_eq!(export.dropped(), 0, "{rate:?}: nothing waiting is shed");
+	assert_decodes_after_the_clock(&out);
+}
+
+/// Video that stalls with its untimed keyframe still held for reordering, beside audio that
+/// keeps every frame at one presentation time, so its span never releases the hold: the audio
+/// waits in the jitter buffer, charged against its track's byte budget, and is read no further
+/// once that is spent.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_audio_behind_stalled_untimed_video_keeps_its_byte_budget() {
+	let mut rig = untimed_high().await;
+	let mut export = rig.export(Duration::ZERO).await;
+	let mut out = Vec::new();
+	// The keyframe and two pictures after it, short of the five that settle it.
+	const PICTURES: u64 = 3;
+	for tick in 0..PICTURES {
+		rig.at(tick * VIDEO_US).await;
+		untimed_picture(&mut rig, tick);
+		out.extend(poll_frames(&mut export));
+	}
+	// Twice the budget, each frame near the largest ADTS frame, all presented with the keyframe.
+	const PAYLOAD: usize = 8_000;
+	let budget = crate::jitter::MAX_BYTES;
+	for index in 0..2 * budget / PAYLOAD {
+		rig.audio
+			.write(Frame {
+				timestamp: Timestamp::from_micros(rig.offset + VIDEO_US).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(vec![index as u8; PAYLOAD]),
+				keyframe: (index as u64).is_multiple_of(AUDIO_GROUP),
+			})
+			.unwrap();
+		if index % 64 == 0 {
+			out.extend(poll_frames(&mut export));
+		}
+	}
+	out.extend(poll_frames(&mut export));
+
+	let held = export.buffered() - PICTURES as usize;
+	// Each frame costs its payload and a little more, so the budget holds a few less than it
+	// fits payloads.
+	assert!(held * PAYLOAD <= budget + PAYLOAD, "{held} frames held past the budget");
+	assert!(
+		held * (PAYLOAD + 1_024) >= budget,
+		"{held} frames held, short of the budget"
+	);
+	assert_decodes_after_the_clock(&out);
+}
+
+/// The rig's video as 720p H.264 High at level 3.1 that declares no reordering or timing, a
+/// minute in, so the first pictures can decode the reordering ahead of their presentation.
+async fn untimed_high() -> Interleave {
+	let mut rig = Interleave::new().await;
+	rig.offset = 60_000_000;
+	let mut snapshot = rig._catalog.modify(None).unwrap();
+	let video = snapshot.video.renditions.values_mut().next().unwrap();
+	video.codec = H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1f,
+		in_band: false,
+	}
+	.into();
+	video.coded_width = Some(1280);
+	video.coded_height = Some(720);
+	drop(snapshot);
+	rig
+}
+
+/// I P B B ... in decode order, a GOP of 15, each presented a frame after it arrives.
+const UNTIMED_ORDER: [u64; 15] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11, 14, 13];
+
+/// Write the untimed High rendition's picture of `tick`, in decode order.
+fn untimed_picture(rig: &mut Interleave, tick: u64) {
+	let frame = untimed_frame(rig.offset, tick);
+	rig.video.write(frame).unwrap();
+}
+
+/// An untimed High picture of `tick`, in decode order, a minute in at `offset`.
+fn untimed_frame(offset: u64, tick: u64) -> Frame {
+	let (gop, index) = (tick / GOP, tick % GOP);
+	let keyframe = index == 0;
+	let slice = if keyframe {
+		vec![0x65u8; 3_000]
+	} else {
+		vec![0x41u8; 400]
+	};
+	Frame {
+		timestamp: Timestamp::from_micros(offset + (gop * GOP + UNTIMED_ORDER[index as usize] + 1) * VIDEO_US).unwrap(),
+		decode: None,
+		duration: None,
+		payload: length_prefixed(&[&slice]),
+		keyframe,
+	}
+}
+
+async fn untimed_keyframe_held_for_reordering(delay: Duration, untimed: Untimed) {
+	let Untimed { plain, deep, cut, zero } = untimed;
+	let mut rig = untimed_high().await;
+	if zero {
+		rig.offset = 0;
+	}
+	let mut deep = deep.then(|| {
+		let track = rig
+			._broadcast
+			.create_track(
+				rig._broadcast.unique_name(".avc1"),
+				hang::container::track_info(hang::catalog::PRIORITY.video),
+			)
+			.unwrap();
+		let mut snapshot = rig._catalog.modify(None).unwrap();
+		let mut cfg = snapshot.video.renditions.values().next().unwrap().clone();
+		cfg.coded_width = Some(640);
+		cfg.coded_height = Some(360);
+		snapshot.video.renditions.insert(track.name().to_string(), cfg);
+		drop(snapshot);
+		Producer::new(track, HangWire::legacy(crate::container::Kind::Video))
+	});
+	// A Baseline rendition beside it, presenting the same pictures in order.
+	let mut baseline = plain.then(|| {
+		let track = rig
+			._broadcast
+			.create_track(
+				rig._broadcast.unique_name(".avc1"),
+				hang::container::track_info(hang::catalog::PRIORITY.video),
+			)
+			.unwrap();
+		let mut cfg = VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: false,
+		});
+		cfg.container = Container::Legacy;
+		cfg.description =
+			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
+		rig._catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.insert(track.name().to_string(), cfg);
+		Producer::new(track, HangWire::legacy(crate::container::Kind::Video))
+	});
+	let mut export = rig.export(delay).await;
+	let mut out = Vec::new();
+	for tick in 0..TICKS / 2 {
+		rig.at(tick * VIDEO_US).await;
+		untimed_picture(&mut rig, tick);
+		if cut && tick % GOP == GOP - 1 {
+			rig.video.cut(None).unwrap();
+		}
+		if let Some(deep) = &mut deep {
+			deep.write(untimed_frame(rig.offset, tick)).unwrap();
+		}
+		if let Some(baseline) = &mut baseline {
+			let keyframe = tick.is_multiple_of(GOP);
+			let slice = if keyframe { [0x65u8; 400] } else { [0x41u8; 400] };
+			baseline
+				.write(Frame {
+					timestamp: Timestamp::from_micros(rig.offset + (tick + 1) * VIDEO_US).unwrap(),
+					decode: None,
+					duration: None,
+					payload: length_prefixed(&[&slice]),
+					keyframe,
+				})
+				.unwrap();
+		}
+		out.extend(poll_frames(&mut export));
+		rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+	}
+	rig.finish();
+	if let Some(baseline) = &mut baseline {
+		baseline.finish_in_place().unwrap();
+	}
+	if let Some(deep) = &mut deep {
+		deep.finish_in_place().unwrap();
+	}
+	out.extend(drain_frames(&mut export).await);
+
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let video = video_pes_timing(&bytes);
+	let renditions = 1 + u64::from(plain) + u64::from(deep.is_some());
+	assert_eq!(video.len() as u64, renditions * TICKS / 2, "{delay:?}");
+	// The renditions interleave, each in its own decode order.
+	if renditions == 1 {
+		for pair in video.windows(2) {
+			assert!(after(pair[1].1, pair[0].1), "{video:?}");
+		}
+	}
+	// A DTS before zero wraps.
+	assert!(video.iter().all(|&(pts, dts)| !after(dts, pts)), "{video:?}");
+	// The audio from the first keyframe's presentation on.
+	let kept = (0..rig.audio_index)
+		.filter(|index| index * AUDIO_US >= VIDEO_US)
+		.count();
+	assert_eq!(
+		access_units(&out) - video.len(),
+		kept,
+		"{delay:?}: {} dropped",
+		export.dropped()
+	);
+	// No unit goes out after the clock has passed its decode time: the audio read while the
+	// decode clock held the keyframe waits for it rather than carrying the clock past it.
+	assert_decodes_after_the_clock(&out);
+	if !delay.is_zero() {
+		assert_on_time(&out);
+	}
+}
+
+/// One untimed 720p High keyframe behind a 100 ms delay, then silence from a source that stays
+/// open, as a static screen share's encoder sends nothing: the decode clock holding it for the
+/// level's five pictures finds it overdue on its own timer, so it goes out rather than waiting
+/// for pictures that never come.
+#[tokio::test(start_paused = true)]
+async fn untimed_keyframe_held_for_reordering_goes_out_through_silence() {
+	let (mut export, mut video, _keep) = untimed_live(Duration::from_millis(100)).await;
+	video.write(untimed_frame(60_000_000, 0)).unwrap();
+	let mut bytes = Vec::new();
+	let pictures = until_pictures(&mut export, &mut bytes, 1, Duration::from_secs(10))
+		.await
+		.expect("the keyframe went out through the silence");
+	assert_eq!(pictures.len(), 1);
+}
+
+/// The untimed High video paced at 25 fps, its export woken through each gap between pictures,
+/// then silent: the keyframe, read alone before a second picture shows the picture period, waits
+/// as long as any reordering spans for the pictures after it rather than falling overdue at once,
+/// which would leave the B-frames after it decoding after they present. Once the video goes
+/// silent, the pictures its clock still holds go out on the clock's timer, none of them late.
+#[tokio::test(start_paused = true)]
+async fn paced_untimed_video_keeps_every_picture_through_silence() {
+	for delay in [Duration::ZERO, Duration::from_millis(100)] {
+		let (mut export, mut video, _keep) = untimed_live(delay).await;
+		let start = kio::clock::now();
+		let mut bytes = Vec::new();
+		const PICTURES: u64 = 2 * GOP;
+		for tick in 0..PICTURES {
+			video.write(untimed_frame(60_000_000, tick)).unwrap();
+			let next = start.saturating_add(Duration::from_micros((tick + 1) * VIDEO_US));
+			let _ =
+				kio::clock::timeout_at(next, until_pictures(&mut export, &mut bytes, usize::MAX, Duration::MAX)).await;
+		}
+		// Held at most as long as any reordering spans, past which the clock finds it overdue.
+		let silence = crate::container::decode::MAX_REORDER_SPAN + 2 * delay;
+		let _ = until_pictures(&mut export, &mut bytes, usize::MAX, silence).await;
+		assert_eq!(
+			export.buffered(),
+			0,
+			"{delay:?}: pictures still held through the silence"
+		);
+		let _finished = video.finish().unwrap();
+		for frame in drain_frames(&mut export).await {
+			bytes.extend_from_slice(&frame.payload);
+		}
+		let pictures = video_pes_timing(&bytes);
+		assert_eq!(
+			pictures.len() as u64,
+			PICTURES,
+			"{delay:?}: {} dropped",
+			export.dropped()
+		);
+		assert!(
+			pictures.iter().all(|&(pts, dts)| !after(dts, pts)),
+			"{delay:?}: {pictures:?}"
+		);
+	}
+}
+
+/// An export delay shorter than one picture period (10 ms at 25 fps) must not expire each opening
+/// untimed picture before the next can arrive: the decode clock waits long enough to learn their
+/// spacing so opening B-frames still decode at or before they present.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_at_short_delay_learns_picture_spacing() {
+	let delay = Duration::from_millis(10);
+	let (mut export, mut video, _keep) = untimed_live(delay).await;
+	let start = kio::clock::now();
+	let mut bytes = Vec::new();
+	for tick in 0..GOP {
+		video.write(untimed_frame(60_000_000, tick)).unwrap();
+		let next = start.saturating_add(Duration::from_micros((tick + 1) * VIDEO_US));
+		let _ = kio::clock::timeout_at(next, until_pictures(&mut export, &mut bytes, usize::MAX, Duration::MAX)).await;
+	}
+	let silence = crate::container::decode::MAX_REORDER_SPAN + 2 * delay;
+	let _ = until_pictures(&mut export, &mut bytes, usize::MAX, silence).await;
+	assert_eq!(export.buffered(), 0, "pictures still held through the silence");
+	let _finished = video.finish().unwrap();
+	for frame in drain_frames(&mut export).await {
+		bytes.extend_from_slice(&frame.payload);
+	}
+	let pictures = video_pes_timing(&bytes);
+	assert_eq!(pictures.len() as u64, GOP, "{} dropped", export.dropped());
+	assert!(pictures.iter().all(|&(pts, dts)| !after(dts, pts)), "{pictures:?}");
+}
+
+/// The untimed High video beside audio, its first keyframe alone or two GOPs of it at 25 fps,
+/// then silent while the audio runs on for longer than any reordering spans: the pictures its
+/// clock still holds go out on the clock's timer, as read when the pictures that would have
+/// settled them would have been, so the jitter clock judges none of them late and sees no lag,
+/// and the audio around them keeps every frame.
+#[tokio::test(start_paused = true)]
+async fn untimed_video_going_silent_beside_audio_drops_nothing() {
+	for pictures in [1, 2 * GOP] {
+		for delay in [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(500)] {
+			let mut rig = untimed_high().await;
+			let mut export = rig.export(delay).await;
+			let mut out = Vec::new();
+			for tick in 0..pictures {
+				rig.at(tick * VIDEO_US).await;
+				untimed_picture(&mut rig, tick);
+				out.extend(poll_frames(&mut export));
+				rig.audio_until(tick * VIDEO_US, &mut export, &mut out);
+			}
+			// Three seconds of audio, past the longest any decode clock holds a picture.
+			let (silent, until) = (pictures * VIDEO_US, pictures * VIDEO_US + 3_000_000);
+			for at in (silent..=until).step_by(AUDIO_US as usize) {
+				rig.at(at).await;
+				rig.audio_until(at, &mut export, &mut out);
+			}
+			let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+			let video = video_pes_timing(&bytes);
+			let case = format!("{pictures} pictures, {delay:?}");
+			assert_eq!(video.len() as u64, pictures, "{case}: {} dropped", export.dropped());
+			assert_eq!(export.dropped(), 0, "{case}");
+			assert!(video.iter().all(|&(pts, dts)| !after(dts, pts)), "{case}: {video:?}");
+		}
+	}
+}
+
+/// A live broadcast of the untimed 720p High video alone, exported behind `delay`: the export,
+/// the video's producer, and what keeps the broadcast open.
+async fn untimed_live(delay: Duration) -> (Export<crate::catalog::Consumer>, Producer<HangWire>, impl Sized) {
+	let origin = crate::source::produce_origin();
+	let route = moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let (live, mut catalog) = publish_live::<()>(&origin, route);
+	let video = h264_rendition(&mut live.broadcast().clone(), &mut catalog, "high.avc1");
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		let config = snapshot.video.renditions.get_mut("high.avc1").unwrap();
+		config.codec = H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+	}
+	let export = open_export(crate::source::resolved(&origin, "live").await, delay)
+		.await
+		.unwrap();
+	(export, video, (origin, live, catalog))
+}
+
+/// Read the export into `bytes` until they carry `count` video PES, for at most `limit`: their
+/// PTS and DTS, or `None` if the limit passed first.
+async fn until_pictures(
+	export: &mut Export<crate::catalog::Consumer>,
+	bytes: &mut Vec<u8>,
+	count: usize,
+	limit: Duration,
+) -> Option<Vec<(u64, u64)>> {
+	let read = async {
+		loop {
+			let pictures = video_pes_timing(bytes);
+			if pictures.len() >= count {
+				return pictures;
+			}
+			let frame = export.next().await.unwrap().expect("the export continues");
+			bytes.extend_from_slice(&frame.payload);
+		}
+	};
+	kio::clock::timeout(limit, read).await.ok()
+}
+
 /// Two exporters that see the same frames arrive with different skew, every frame inside
 /// its deadline in both, render the same bytes: one polls after every frame (video ahead
 /// of its audio), the other only once each tick's frames have all landed.
@@ -6702,6 +7672,7 @@ async fn a_start_group_cut_short_goes_out() {
 	let stats = export.stats().release;
 	assert_eq!(stats.dropped, 0, "nothing that went out lost a frame");
 	assert_eq!(stats.gaps, 1, "the cut is counted");
+	assert!(export.gapped(), "the release clock never heard of the cut");
 	assert_eq!(stats.trimmed, 0, "nothing of the cut-off start is trimmed");
 }
 
@@ -8147,7 +9118,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 }
 
 /// Every PCR in `ts`: its packet index and value in system clock ticks, unwrapped.
-fn pcr_positions(ts: &[u8]) -> Vec<(usize, u64)> {
+pub(super) fn pcr_positions(ts: &[u8]) -> Vec<(usize, u64)> {
 	const WRAP: u64 = (1 << 33) * 300;
 	let mut out: Vec<(usize, u64)> = Vec::new();
 	for (index, packet) in ts.chunks(188).enumerate() {
@@ -8716,7 +9687,7 @@ fn assert_decodes_after_the_clock(frames: &[Frame]) {
 			let pcr = pcr.as_u64() / 300;
 			if let Some(last) = last_pcr {
 				assert!(
-					pcr > last || af.discontinuity_indicator,
+					after(pcr, last) || af.discontinuity_indicator,
 					"the clock steps back from {last} to {pcr} without a discontinuity"
 				);
 			}
@@ -8727,9 +9698,20 @@ fn assert_decodes_after_the_clock(frames: &[Frame]) {
 		{
 			let pts = pes.header.pts.expect("PES carried no PTS").as_u64();
 			let decode = pes.header.dts.map(|t| t.as_u64()).unwrap_or(pts);
-			assert!(decode >= pcr, "unit decodes at {decode}, before the clock at {pcr}");
+			assert!(
+				decode == pcr || after(decode, pcr),
+				"unit decodes at {decode}, before the clock at {pcr}"
+			);
 		}
 	}
+}
+
+/// Whether 33-bit 90 kHz time `a` is past `b`, across a wrap: a clock that starts before zero
+/// wraps there.
+fn after(a: u64, b: u64) -> bool {
+	const WRAP: u64 = 1 << 33;
+	let ahead = a.wrapping_sub(b) % WRAP;
+	ahead != 0 && ahead < WRAP / 2
 }
 
 /// With no `jitter`, an SPS that declares its reorder depth at a fixed frame rate sizes the
@@ -11208,6 +12190,288 @@ async fn a_follower_carries_on_into_a_return_while_it_plays_out() {
 	assert_eq!((dropped, discontinuity), (0, 0), "none late, no break");
 }
 
+/// Every frame decodes no later than it presents, each after the last, and the sorted PTS in ms of
+/// those that went out, counted from `first`, the least presented.
+fn decoded_in_order(timing: &[(u64, u64)], first: u64) -> Vec<u64> {
+	for &(pts, dts) in timing {
+		assert!(dts <= pts, "DTS {dts} after PTS {pts}: {timing:?}");
+	}
+	for pair in timing.windows(2) {
+		assert!(pair[0].1 < pair[1].1, "DTS steps back: {timing:?}");
+	}
+	let least = timing.iter().map(|&(pts, _)| pts).min().unwrap_or_default();
+	let mut presented: Vec<u64> = timing.iter().map(|&(pts, _)| (pts - least) / 90 + first).collect();
+	presented.sort_unstable();
+	presented
+}
+
+/// The PTS of `groups` that are not `dropped`, sorted.
+fn kept(groups: &[u64], dropped: &[u64]) -> Vec<u64> {
+	let mut kept: Vec<u64> = groups.iter().copied().filter(|pts| !dropped.contains(pts)).collect();
+	kept.sort_unstable();
+	kept
+}
+
+/// B-frame video that declares no `reorder` decodes on a clock inferred from its timestamps. The
+/// same identity leaving right after a group's keyframe and first P-frame settles that clock before
+/// the group's B-frames are read, so they can't all decode before they present. The first that
+/// can't cuts the rest of the group, and the next group goes out whole.
+#[tokio::test(start_paused = true)]
+async fn a_return_mid_group_never_decodes_inferred_video_after_it_presents() {
+	// Three groups of an I, P, and three B-frames, 40 ms apart, in decode order.
+	let pts = [0, 160, 80, 40, 120, 200, 360, 280, 240, 320, 400, 560, 480, 440, 520];
+	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	for pts in [0, 40, 80, 120, 160, 200, 360, 400, 440, 480, 520, 560] {
+		assert!(presented.contains(&pts), "{pts} goes out: {presented:?}");
+	}
+}
+
+/// A first group that never reorders leaves the inferred clock with no reordering seen, and the
+/// first B-frame given a DTS past its PTS cuts the rest of the group; the next goes out whole.
+#[tokio::test(start_paused = true)]
+async fn a_return_mid_group_cuts_inferred_video_that_first_reorders_after_it() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	assert_eq!(presented, kept(&pts, &[240, 280, 360]));
+}
+
+/// The same with no catalog `jitter`, so only the timestamps bound the inferred clock's lookahead.
+#[tokio::test(start_paused = true)]
+async fn a_return_mid_group_cuts_inferred_video_with_no_jitter() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let presented = decoded_in_order(&return_after(&pts, &[7], None).await, 0);
+	for pts in [0, 40, 80, 120, 160, 200, 320, 400, 440, 480, 520, 560] {
+		assert!(presented.contains(&pts), "{pts} goes out: {presented:?}");
+	}
+}
+
+/// Leaving with no catalog `jitter` after the clock gave out a P-frame but held the B-frames
+/// before it settles them on the way out, past the P-frame's DTS: those are checked as a return's
+/// would be, so they cut the group there, and the next group recovers.
+#[tokio::test(start_paused = true)]
+async fn a_departure_flush_cuts_what_would_decode_after_it_presents() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let presented = decoded_in_order(&return_after(&pts, &[9], None).await, 0);
+	assert_eq!(presented, kept(&pts, &[240, 280, 360]));
+}
+
+/// The same with the publisher aborting the open group as it leaves: the cut that reports flushes
+/// the clock before the source is lost, so it is checked too.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_group_flush_cuts_what_would_decode_after_it_presents() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let presented = decoded_in_order(&return_with(&pts, &[9], None, true).await, 0);
+	for pts in [0, 40, 80, 120, 160, 200, 320, 400, 440, 480, 520, 560] {
+		assert!(presented.contains(&pts), "{pts} goes out: {presented:?}");
+	}
+}
+
+/// A PID filter that stops matching a video track mid-group unselects it, flushing its inferred
+/// clock, and one that matches again reads on in the group: the flush is checked as a
+/// departure's is, so the B-frames it settles past the P-frame cut the group, and the next one
+/// recovers.
+#[tokio::test(start_paused = true)]
+async fn an_unselected_track_reselected_mid_group_never_decodes_after_it_presents() {
+	let origin = crate::source::produce_origin();
+	let (route, mut catalog) = publish_live::<tscat::Ext>(&origin, Default::default());
+	let mut track = h264_rendition(&mut route.broadcast().clone(), &mut catalog, "v.avc1");
+	let select = |catalog: &mut crate::catalog::Producer<tscat::Ext>, pid: u16| {
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("v.avc1".into(), tscat::Track::new(pid));
+	};
+	select(&mut catalog, 0x100);
+	let source = crate::source::resolved(&origin, "live").await;
+	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
+	let mut export =
+		Export::new(source, stream, Duration::from_millis(500)).with_tracks([super::TrackFilter::Pid(0x100)]);
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let mut out = Vec::new();
+	for (index, &at) in pts.iter().enumerate() {
+		if index == 9 {
+			for pid in [0x101, 0x100] {
+				select(&mut catalog, pid);
+				kio::clock::sleep(Duration::from_millis(10)).await;
+				out.extend(poll_frames(&mut export));
+			}
+		}
+		let keyframe = index.is_multiple_of(5);
+		let slice = if keyframe { [0x65u8; 64] } else { [0x41u8; 64] };
+		track
+			.write(Frame {
+				timestamp: Timestamp::from_millis(60_000 + at).unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[&slice]),
+				keyframe,
+			})
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(40)).await;
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = track.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	drop(route);
+
+	let bytes: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let presented = decoded_in_order(&video_pes_timing(&bytes), 0);
+	for pts in [0, 40, 80, 120, 160, 200, 320, 400, 440, 480, 520, 560] {
+		assert!(presented.contains(&pts), "{pts} goes out: {presented:?}");
+	}
+}
+
+/// A reorder that shows only after the return, with every frame read above the last DTS given out:
+/// the clock gives PTS 320 the slot at 280, which leaves PTS 280 none at or below it, so 280 cuts
+/// the rest of the group.
+#[tokio::test(start_paused = true)]
+async fn a_return_mid_group_cuts_a_reorder_that_shows_later() {
+	let pts = [0, 40, 80, 120, 160, 200, 240, 320, 280, 440, 480, 520, 560, 600, 640];
+	let presented = decoded_in_order(&return_after(&pts, &[7], Some(Duration::from_millis(160))).await, 0);
+	assert_eq!(presented, kept(&pts, &[280, 440]));
+}
+
+/// A second return before the next keyframe keeps the cut: the group's tail read after it never
+/// goes out, and the next group does.
+#[tokio::test(start_paused = true)]
+async fn a_cut_holds_across_a_second_return() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
+	let presented = decoded_in_order(&return_after(&pts, &[7, 9], Some(Duration::from_millis(160))).await, 0);
+	assert_eq!(presented, kept(&pts, &[240, 280, 360]));
+}
+
+/// A cut of the interrupted group recovers at the next keyframe, so an open GOP after it drops the
+/// leading pictures that reference the frames the cut dropped.
+#[tokio::test(start_paused = true)]
+async fn a_cut_inferred_group_trims_the_next_open_gops_leading_pictures() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 480, 400, 440, 560, 520];
+	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	assert_eq!(presented, kept(&pts, &[240, 280, 360, 400, 440]));
+}
+
+/// The same with a field-coded keyframe: its second field presents after it but the leading
+/// pictures after that still reference what the cut dropped, so they go too, and the field stays.
+#[tokio::test(start_paused = true)]
+async fn a_cut_inferred_group_trims_leading_pictures_past_a_second_field() {
+	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 480, 500, 400, 420, 560];
+	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	assert_eq!(presented, kept(&pts, &[240, 280, 360, 400, 420]));
+}
+
+/// An export joining at an open GOP trims its leading pictures. A return after the GOP's first two
+/// frames trims the rest of them rather than cutting the group, so its playable frames go out.
+#[tokio::test(start_paused = true)]
+async fn a_return_into_a_joined_open_gop_trims_only_its_leading_pictures() {
+	let pts = [
+		480, 400, 440, 560, 520, 600, 640, 680, 720, 760, 800, 840, 880, 920, 960,
+	];
+	let presented = decoded_in_order(&return_after(&pts, &[2], Some(Duration::from_millis(160))).await, 480);
+	assert_eq!(presented, kept(&pts, &[400, 440]));
+}
+
+/// Video that never reorders can't present a later frame below a DTS its clock settled early, so
+/// a return mid-group reads on within the group rather than skipping the rest of it.
+#[tokio::test(start_paused = true)]
+async fn a_return_mid_group_keeps_inferred_video_that_never_reorders() {
+	let pts: Vec<u64> = (0..15).map(|index| index * 40).collect();
+	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	assert_eq!(presented, pts, "every frame goes out once");
+}
+
+/// Publish three groups of five H.264 frames at `pts` ms in decode order, with a 160 ms `jitter`
+/// and no `reorder`, the same identity leaving and returning after the second group's first two
+/// frames, and return each video PES's (PTS, DTS) the follower exported.
+async fn return_mid_group(pts: &[u64]) -> Vec<(u64, u64)> {
+	return_after(pts, &[7], Some(Duration::from_millis(160))).await
+}
+
+/// [`return_mid_group`], the route going after each of the first `leaves` frames, under `jitter`.
+async fn return_after(pts: &[u64], leaves: &[usize], jitter: Option<Duration>) -> Vec<(u64, u64)> {
+	return_with(pts, leaves, jitter, false).await
+}
+
+/// [`return_after`], the publisher first aborting the open group on the way out when `abort`.
+async fn return_with(pts: &[u64], leaves: &[usize], jitter: Option<Duration>, abort: bool) -> Vec<(u64, u64)> {
+	let origin = crate::source::produce_origin();
+	let route = moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let rendition = |route: &moq_net::origin::Route, catalog: &mut crate::catalog::Producer<()>| {
+		let track = h264_rendition(&mut route.broadcast().clone(), catalog, "v.avc1");
+		// No `reorder` depth: the export infers the decode clock.
+		catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.get_mut("v.avc1")
+			.unwrap()
+			.jitter = jitter;
+		track
+	};
+	let write = |track: &mut Producer<HangWire>, index: usize| {
+		let keyframe = index.is_multiple_of(5);
+		let slice = if keyframe { [0x65u8; 64] } else { [0x41u8; 64] };
+		track
+			.write(Frame {
+				timestamp: Timestamp::from_millis(60_000 + pts[index]).unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[&slice]),
+				keyframe,
+			})
+			.unwrap();
+	};
+	let (mut route_held, mut catalog) = publish_live::<()>(&origin, route.clone());
+	let mut track = rendition(&route_held, &mut catalog);
+	let source = crate::source::resolved(&origin, "live").await;
+	let export = open_export(source, Duration::from_millis(500)).await.unwrap();
+	let mut follower = super::Follower::new(export)
+		.unwrap()
+		.with_follow(Duration::from_secs(10));
+	let drain = tokio::spawn(async move {
+		let (frames, end) = drain_follower(&mut follower).await;
+		assert!(matches!(end, Some(Ok(()))), "the return's finish ends it: {end:?}");
+		frames
+	});
+	for (index, &at) in pts.iter().enumerate() {
+		if leaves.contains(&index) {
+			if abort {
+				// A frame given up partway gives up its group, which the export reads as a cut.
+				let frame = Frame {
+					timestamp: Timestamp::from_millis(60_000 + at).unwrap(),
+					decode: None,
+					duration: None,
+					payload: Bytes::new(),
+					keyframe: false,
+				};
+				track.open(frame, 64).unwrap().abort();
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+			drop(track);
+			drop(catalog);
+			drop(route_held);
+			kio::clock::sleep(Duration::from_millis(100)).await;
+			(route_held, catalog) = publish_live::<()>(&origin, route.clone());
+			track = rendition(&route_held, &mut catalog);
+			// Republished from the group's start, as a publisher's cache serves it again.
+			for again in index / 5 * 5..index {
+				write(&mut track, again);
+			}
+		}
+		write(&mut track, index);
+		kio::clock::sleep(Duration::from_millis(40)).await;
+	}
+	let _finished = track.finish().unwrap();
+	catalog.finish().unwrap();
+	let frames = drain.await.unwrap();
+	drop(route_held);
+
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	video_pes_timing(&bytes)
+}
+
 /// A broader prefix starting, restarting, and ending while the exact route still serves the
 /// path changes nothing: the request resolves through the exact route, so none of it is a
 /// replacement, and the export ends cleanly with its own broadcast.
@@ -11633,8 +12897,9 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		}
 		// Settle the final zero-delay slot while the publication stays live.
 		live.track.write(raw_frame(base + 1_040_000, b"tail", false)).unwrap();
-		// Keep the sink stalled until every backlog frame has reached its deadline.
-		tokio::time::advance(delay).await;
+		// Keep the sink stalled until every backlog frame has reached its deadline: the delay past
+		// its media time, which runs the warm frame's 40 ms ahead of its arrival.
+		tokio::time::advance(delay + Duration::from_millis(40)).await;
 		let mut frames = 0;
 		while frames < 50 {
 			let frame = kio::clock::timeout(DRAIN, export.next())
@@ -13253,11 +14518,17 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 			}
 		}
 	}
-	// With no delay to send it ahead, AAC still finds room in each slot it decodes in. Frames
-	// that arrive after their decode time drop, but none misses a deadline once scheduled.
+	// With too little delay to send it ahead, AAC still finds room in each slot it decodes in,
+	// sized from the frames read since the catalog declares no bitrate. Frames that arrive after
+	// their decode time drop, but none misses a deadline once scheduled.
 	let data = include_bytes!("test_data/ffmpeg_aac.ts");
-	let (ts, _dropped) = paced_export(data, Rate::Wait, Duration::ZERO).await;
-	assert!(Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET);
+	for delay in [Duration::ZERO, Duration::from_millis(25)] {
+		let (ts, _dropped) = paced_export(data, Rate::Wait, delay).await;
+		assert!(
+			Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET,
+			"{delay:?}"
+		);
+	}
 }
 
 /// The input and output PES cadences drift across each other. At short delays even
@@ -13924,4 +15195,151 @@ fn mpegts_catalog_matches_hang_validation() {
 		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog, &base).is_ok());
 		assert_eq!(valid, case["valid"], "{case}");
 	}
+}
+
+/// A zero-delay export joining a padded multiplex sizes the AAC floor from the frames it reads, as
+/// the catalog declares no bitrate. A loud frame read in the same batch as the silence ahead of it
+/// raises the rate from the next slot laid, so every slot carrying it already has room for it:
+/// the raise rides no tables, which an older copy still queued could undo.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_aac_floor_rises_before_a_loud_frame_read_beside_silence() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(160_000);
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = Export::new(source, stream, Duration::ZERO);
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	// A silent frame and a loud one arrive together, then loud frames on time.
+	for frame in 1..60u64 {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(frame * 21))).await;
+		for at in if frame == 1 { 0..=1 } else { frame..=frame } {
+			let len = if at == 0 { 6 } else { 800 };
+			audio
+				.write(Frame {
+					decode: None,
+					timestamp: Timestamp::from_millis(60_000 + at * 21).unwrap(),
+					duration: None,
+					payload: Bytes::from(vec![0x21; len]),
+					keyframe: at + 1 == frame || at == frame && frame > 1,
+				})
+				.unwrap();
+		}
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(access_units(&out), 60 - export.dropped() as usize);
+	assert_eq!(export.dropped(), 0);
+	assert_on_time(&out);
+
+	// Each slot's packets, from one PCR to the next, and whether a loud frame's PES rides it.
+	let bytes: Vec<_> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let pcrs: Vec<usize> = pcr_positions(&bytes).into_iter().map(|(index, _)| index).collect();
+	let mut loud = false;
+	let mut carrying = std::collections::HashSet::new();
+	for (index, packet) in bytes.as_chunks::<188>().0.iter().enumerate() {
+		let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
+		if pid == 0x1fff || packet[3] & 0x10 == 0 {
+			continue;
+		}
+		let payload = match packet[3] & 0x20 {
+			0 => &packet[4..],
+			_ => &packet[5 + usize::from(packet[4])..],
+		};
+		if packet[1] & 0x40 != 0 {
+			loud = false;
+			if payload.starts_with(&[0, 0, 1]) && payload.len() > 9 {
+				let es = &payload[9 + usize::from(payload[8])..];
+				if es.len() > 6 && es[0] == 0xff && es[1] & 0xf0 == 0xf0 {
+					let len = usize::from(es[3] & 3) << 11 | usize::from(es[4]) << 3 | usize::from(es[5] >> 5);
+					loud = len > 100;
+				}
+			}
+		}
+		if loud && let Some(slot) = pcrs.iter().rposition(|&pcr| pcr <= index) {
+			carrying.insert(slot);
+		}
+	}
+	let sizes: Vec<usize> = pcrs.windows(2).map(|pair| pair[1] - pair[0]).collect();
+	let raised = *sizes.last().unwrap();
+	assert!(raised > 4, "{sizes:?}");
+	for slot in carrying.into_iter().filter(|&slot| slot < sizes.len()) {
+		assert_eq!(sizes[slot], raised, "slot {slot} of {sizes:?}");
+	}
+}
+
+/// A zero-delay export of 96 kHz AAC on a padded 480 kb/s multiplex, whose catalog declares a
+/// bitrate well below its loud frames: a slot spans three frames, each its own PES with its own
+/// headers, and the floor sized from the frames read still carries every one on time.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_aac_floor_fits_96_khz_frames_past_the_declared_bitrate() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let track = broadcast
+		.create_track("a.aac", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut cfg = AudioConfig::new(AAC { profile: 2 }, 96_000, 2);
+	// AAC-LC at 96 kHz, stereo.
+	cfg.description = Some(Bytes::from_static(&[0x10, 0x10]));
+	cfg.container = Container::Legacy;
+	cfg.bitrate = Some(128_000);
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.insert("a.aac".to_string(), cfg);
+		snapshot.ext.mpegts.mux_rate = Some(480_000);
+	}
+	let mut audio = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = Export::new(source, stream, Duration::ZERO);
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	const FRAMES: u64 = 200;
+	let period = |frame: u64| frame * 1024 * 1_000_000 / 96_000;
+	// A silent frame and a loud one arrive together, then loud frames past the declared
+	// bitrate's average, on time.
+	for frame in 1..FRAMES {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_micros(period(frame)))).await;
+		for at in if frame == 1 { 0..=1 } else { frame..=frame } {
+			let len = if at == 0 { 6 } else { 540 };
+			audio
+				.write(Frame {
+					decode: None,
+					timestamp: Timestamp::from_micros(60_000_000 + period(at)).unwrap(),
+					duration: None,
+					payload: Bytes::from(vec![0x21; len]),
+					keyframe: at + 1 == frame || at == frame && frame > 1,
+				})
+				.unwrap();
+		}
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut export));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(export.dropped(), 0);
+	assert_eq!(access_units(&out), FRAMES as usize);
+	assert!(assert_on_time(&out) > 100, "too little output to judge");
 }

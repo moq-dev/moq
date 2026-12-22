@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
+import { hooks } from "./internal.ts";
 import type { Tracks } from "./listing.ts";
 import { Timestamp } from "./time.ts";
 import type { Info } from "./track.ts";
@@ -138,6 +140,7 @@ test("a datagram track served on request is never listed", async () => {
 });
 
 test("a track leaving the table is removed", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	defined(broadcast.createTrack("a"));
 	const b = defined(broadcast.createTrack("b"));
@@ -174,6 +177,7 @@ test("a lister finishes or removes a track", async () => {
 });
 
 test("a listing opened right after a release never reports the released track", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
 	defined(broadcast.createTrack("b"));
@@ -183,6 +187,7 @@ test("a listing opened right after a release never reports the released track", 
 });
 
 test("released tracks leave the listing in release order", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
 	const b = defined(broadcast.createTrack("b"));
@@ -197,6 +202,7 @@ test("released tracks leave the listing in release order", async () => {
 });
 
 test("a finished track leaves the listing once released, and still serves its cache", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
 	const tracks = list(broadcast);
@@ -214,6 +220,7 @@ test("a finished track leaves the listing once released, and still serves its ca
 });
 
 test("a track served on request is never listed", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const consumer = broadcast.consume();
 	const tracks = new Events(consumer.tracks());
@@ -296,6 +303,7 @@ test("the broadcast ending ends the listing", async () => {
 // A clean end reports each track that left before it, and how, but not one the reader never
 // saw; an error ends at once.
 test("a clean end follows the removals before it", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new BroadcastProducer();
 	const a = defined(broadcast.createTrack("a"));
 	defined(broadcast.createTrack("b"));
@@ -560,7 +568,7 @@ test("a stalled listing reports one loss before the reconciled names and sync", 
 	const lister = wireOf(broadcast).lister();
 	const tracks = broadcast.consume().tracks();
 	lister.synced();
-	expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
 	lister.unsync();
 	lister.synced();
 	lister.unsync();
@@ -569,14 +577,33 @@ test("a stalled listing reports one loss before the reconciled names and sync", 
 	lister.synced();
 	lister.remove("gone");
 	lister.add("live", { type: "track", info: INFO });
-	expect(await tracks.nextUpdate()).toEqual({ kind: "incomplete" });
-	expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "kept" });
-	expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
-	expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "live" });
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "incomplete" });
+	expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "kept" });
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
+	expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "live" });
 	lister.unsync();
 	const failure = new NotFound("broadcast");
 	lister.abort(failure);
-	await expect(tracks.nextUpdate()).rejects.toBe(failure);
+	await expect(hooks.nextTracksUpdate(tracks)).rejects.toBe(failure);
+	tracks.close();
+	broadcast.close();
+});
+
+test("an opted-in listing reports loss and recovery through one cursor", async () => {
+	const broadcast = new BroadcastProducer();
+	const lister = wireOf(broadcast).lister();
+	const tracks = broadcast.consume().tracksWith({ resync: true });
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	lister.unsync();
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "incomplete" });
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	// Recovery stays observable when the inventory itself is unchanged.
+	lister.unsync();
+	expect(await tracks.next()).toEqual({ kind: "incomplete" });
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "synced" });
 	tracks.close();
 	broadcast.close();
 });

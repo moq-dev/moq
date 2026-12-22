@@ -61,6 +61,7 @@ impl Ping {
 /// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
 pub(crate) struct WsTransport<T> {
 	ws: T,
+	pub(crate) pacer: Option<crate::Pacer>,
 	ping_config: Option<Ping>,
 	ping_changes: Option<kio::Watch<Option<Duration>>>,
 	/// Sends a Ping on each tick, once bound.
@@ -83,6 +84,7 @@ impl<T: WsStream> WsTransport<T> {
 	pub(crate) fn new(ws: T, address: moq_net::transport::Address) -> Self {
 		Self {
 			ws,
+			pacer: None,
 			ping_config: None,
 			ping_changes: None,
 			ping: None,
@@ -263,6 +265,10 @@ impl<T: WsStream> Transport for WsTransport<T> {
 		Pin::new(&mut self.ws)
 			.poll_close(&mut waiter.context())
 			.map_err(|_| Error::Closed)
+	}
+
+	fn pacer(&self) -> Option<crate::Pacer> {
+		self.pacer.clone()
 	}
 
 	fn socket_stats(&self) -> Option<crate::SharedSocketStats> {

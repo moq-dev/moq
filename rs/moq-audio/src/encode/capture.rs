@@ -26,7 +26,8 @@ use crate::{Error, Frame, Level};
 /// stay over 100 ms behind for a second, such as after a suspended host, re-anchor the timeline so
 /// the gap lands in the PTS; over 100 ms ahead, input is dropped until they catch up.
 ///
-/// [`Publication::set_muted`] stops publishing without ending the track.
+/// [`Publication::set_muted`] stops publishing without ending the track, and
+/// [`Publication::finish`] ends it cleanly.
 ///
 /// `#[non_exhaustive]`: construct via [`Capture::new`] and set
 /// fields, so new publication settings can be added without changing
@@ -36,13 +37,14 @@ use crate::{Error, Frame, Level};
 pub struct Capture {
 	/// An independent reader from the shared capture producer.
 	pub capture: capture::Consumer,
-	/// The track's stable codec and encode settings. [`publish_capture`] sets its
-	/// [`clock`](Options::clock) to [`Clock::Host`] whatever it holds.
+	/// The track's stable codec and encode settings. [`publish_capture`] uses
+	/// [`Clock::Host`] when [`Options::clock`] is `None` and rejects
+	/// [`Clock::Samples`] explicitly.
 	pub encode: Options,
 	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
 	/// meanwhile.
 	///
-	/// Off by default: the track encodes for the whole publish. On, capture stays open (unlike
+	/// On by default; `false` encodes continuously for the whole publish. On, capture stays open (unlike
 	/// `moq_video`'s `on_demand`, which closes the camera between viewers), and a
 	/// subscriber encodes the retained past before continuing live, so it reaches the same history
 	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
@@ -56,7 +58,7 @@ impl Capture {
 		Self {
 			capture,
 			encode: Options::default(),
-			on_demand: false,
+			on_demand: true,
 		}
 	}
 }
@@ -74,7 +76,8 @@ pub enum Status {
 	/// The source failed, or the driver ended with a conversion, encoding, or
 	/// publishing error. Either drops the track unfinished, discarding any retained history.
 	Failed(Error),
-	/// The MoQ track ended, so the driver has stopped.
+	/// The MoQ track ended, by [`Publication::finish`] or because it closed, so the driver has
+	/// stopped.
 	Ended,
 	/// The [`Driver`] or its [`run`](Driver::run) future was dropped before it
 	/// finished, dropping the track unfinished.
@@ -112,6 +115,40 @@ impl State {
 	}
 }
 
+/// What a capture [`Publication`] has read and encoded, cumulative for its life.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Capture buffers read, including ones a mute kept unpublished.
+	pub buffers: u64,
+	/// Codec packets written to the track.
+	pub frames: u64,
+	/// Payload bytes of those packets.
+	pub bytes: u64,
+	/// Interleaved input samples lost before encoding: ones the capture dropped before this
+	/// publication read them, such as while it fell behind, and ones a gap or clock jump made the
+	/// encode discard, such as the partial frame it cut off. Audio a mute or on-demand expiry skips
+	/// is not lost.
+	pub dropped_samples: u64,
+	/// The newest packet written, once one was.
+	pub last_write: Option<PacketWrite>,
+}
+
+/// A packet a capture publication wrote: its media timestamp and the wall time it was written.
+///
+/// The sender's side of [`decode::Stats::arrival`](crate::decode::Stats::arrival): pairing the
+/// two for one timestamp estimates delivery time, given synchronized wall clocks, and mapping
+/// `wall` onto the broadcast clock estimates how old the audio was when written, which includes
+/// the age of retained audio replayed to a late subscriber.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PacketWrite {
+	/// The media timestamp the packet was stamped with, on the broadcast clock.
+	pub timestamp: moq_net::Timestamp,
+	/// The wall time the packet was written to the track.
+	pub wall: kio::clock::Wall,
+}
+
 #[derive(Clone, Debug)]
 struct Published {
 	state: State,
@@ -127,11 +164,21 @@ pub fn publish_capture<E: CatalogExt>(
 	catalog: moq_mux::catalog::Producer<E>,
 	mut options: Capture,
 ) -> Result<(Publication, Driver), Error> {
-	// The device counts samples on its own clock; follow the host's, as the video does.
-	options.encode.clock = Clock::Host;
+	// A capture must follow the host clock so it stays aligned with video.
+	match options.encode.clock {
+		Some(Clock::Samples) => {
+			return Err(Error::Unsupported(
+				"publish_capture requires Clock::Host, but options.encode.clock explicitly requested Clock::Samples"
+					.into(),
+			));
+		}
+		None | Some(Clock::Host) => options.encode.clock = Some(Clock::Host),
+	}
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
-	let producer = Producer::new(&broadcast, catalog, input, &options.encode)?;
+	let mut producer = Producer::new(&broadcast, catalog, input, &options.encode)?;
+	let stats = kio::Producer::new(Stats::default());
+	producer.record(stats.clone());
 	let track_name: Arc<str> = producer.track_name().into();
 	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
 	let state = kio::Producer::new(Published {
@@ -143,11 +190,12 @@ pub fn publish_capture<E: CatalogExt>(
 		revision: 0,
 	});
 	let level = kio::Producer::new(Level::default());
-	let muted = kio::Producer::new(Mute::default());
+	let control = kio::Producer::new(Control::default());
 	let publication = Publication {
 		state: state.consume(),
 		level: level.consume(),
-		muted: muted.clone(),
+		stats: stats.consume(),
+		control: control.clone(),
 		observed: 0,
 		track_name,
 	};
@@ -160,22 +208,24 @@ pub fn publish_capture<E: CatalogExt>(
 		clock,
 		state,
 		level,
-		muting: Muting {
-			requested: muted.consume(),
-			applied: Mute::default(),
+		stats,
+		control: Controls {
+			requested: control.consume(),
+			applied: Control::default(),
 		},
 	};
 	Ok((publication, driver))
 }
 
-/// A handle that observes and mutes a capture publication.
+/// A handle that observes, mutes, and finishes a capture publication.
 ///
-/// Clones observe and mute the same MoQ track. Dropping it changes nothing: the
+/// Clones observe and control the same MoQ track. Dropping it changes nothing: the
 /// [`Driver`] owns the publication, and a mute stays as the last handle set it.
 pub struct Publication {
 	state: kio::Consumer<Published>,
 	level: kio::Consumer<Level>,
-	muted: kio::Producer<Mute>,
+	stats: kio::Consumer<Stats>,
+	control: kio::Producer<Control>,
 	observed: u64,
 	track_name: Arc<str>,
 }
@@ -185,7 +235,8 @@ impl Clone for Publication {
 		Self {
 			state: self.state.clone(),
 			level: self.level.clone(),
-			muted: self.muted.clone(),
+			stats: self.stats.clone(),
+			control: self.control.clone(),
 			observed: self.state.read().revision,
 			track_name: self.track_name.clone(),
 		}
@@ -246,7 +297,7 @@ impl Publication {
 	/// The capture keeps reading and [`level`](Self::level) keeps measuring. A mute set before
 	/// the [`Driver`] runs publishes nothing until unmuted.
 	pub fn set_muted(&self, muted: bool) {
-		if let Ok(mut current) = self.muted.write()
+		if let Ok(mut current) = self.control.write()
 			&& current.muted != muted
 		{
 			current.muted = muted;
@@ -259,7 +310,26 @@ impl Publication {
 
 	/// Whether the publication is muted, as [`set_muted`](Self::set_muted) last set it.
 	pub fn muted(&self) -> bool {
-		self.muted.read().muted
+		self.control.read().muted
+	}
+
+	/// End the track cleanly, so subscribers read its end rather than an error.
+	///
+	/// The [`Driver`] stops reading capture buffers, publishes what it still holds, including any
+	/// retained history, finishes the track, and [`run`](Driver::run) returns `Ok(())` with the
+	/// status [`Ended`](Status::Ended). The shared capture and its other consumers keep running.
+	/// Repeating it, from any clone or after the driver exited, changes nothing.
+	pub fn finish(&self) {
+		if let Ok(mut current) = self.control.write()
+			&& !current.finished
+		{
+			current.finished = true;
+		}
+	}
+
+	/// What the publication has read and encoded so far.
+	pub fn stats(&self) -> Stats {
+		self.stats.read().clone()
 	}
 
 	/// Wait for a lifecycle change, or return `None` after the driver exits.
@@ -289,7 +359,7 @@ impl Publication {
 }
 
 /// Publishing a consumer can be spawned independently of the device's platform affinity.
-#[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
+#[expect(dead_code, reason = "a compile-time `Send` assertion, never called")]
 fn assert_driver_send(driver: Driver) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&driver.run());
@@ -308,7 +378,8 @@ pub struct Driver {
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
-	muting: Muting,
+	stats: kio::Producer<Stats>,
+	control: Controls,
 }
 
 impl fmt::Debug for Driver {
@@ -330,14 +401,15 @@ impl Drop for Driver {
 
 /// Why [`Driver::drive`] stopped without an encoding or publishing error.
 enum End {
-	/// The track closed.
+	/// The track closed, or [`Publication::finish`] asked to end it.
 	Closed,
 	/// The source failed.
 	Failed(Error),
 }
 
 impl Driver {
-	/// Encode until the track closes or the source fails, then end the track.
+	/// Encode until the track closes, [`Publication::finish`] is called, or the source fails, then
+	/// end the track.
 	///
 	/// A source failure drops the track unfinished, discarding any retained history, and returns
 	/// the failure.
@@ -394,7 +466,8 @@ impl Driver {
 			level: &self.level,
 		};
 		let reader = &mut self.capture;
-		let muting = &mut self.muting;
+		let control = &mut self.control;
+		let stats = &self.stats;
 		let mut lost_remainder = 0;
 		// Whether a mute ended the audio since the last buffer published, so a loss reported now
 		// falls inside the end it declared rather than in published audio.
@@ -404,31 +477,46 @@ impl Driver {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
-				// Ahead of the read, so a buffer waiting when the mute lands is not published.
-				ended = muting.changed() => if ended {
-					producer.discontinuity()?;
-					paused = true;
+				// Ahead of the read, so a buffer waiting when the mute or finish lands is not
+				// published.
+				ended = control.changed() => {
+					if control.finished() {
+						return Ok(End::Closed);
+					}
+					if ended {
+						producer.discontinuity()?;
+						paused = true;
+					}
 				},
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
 						Err(error) => return Ok(End::Failed(error)),
 					};
-					// A mute that landed while this buffer was read ends the audio before it.
-					if muting.check() {
+					// A mute or finish that landed while this buffer was read applies before it.
+					let ended = control.check();
+					if control.finished() {
+						return Ok(End::Closed);
+					}
+					if ended {
 						producer.discontinuity()?;
 						paused = true;
 					}
+					let dropped = if samples.gap { reader.dropped_samples() } else { 0 };
+					if let Ok(mut stats) = stats.write() {
+						stats.buffers += 1;
+						stats.dropped_samples += dropped;
+					}
 					// Unmuting needs nothing more: the anchor the mute dropped is taken from the
 					// first buffer published after it.
-					let muted = muting.skips(samples.captured);
+					let muted = control.skips(samples.captured);
 					paused |= muted;
 					// While muted nothing is published to lose, and the mute already dropped the anchor.
 					if samples.gap && !muted {
 						if !paused {
-							producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+							producer.report_capture_loss(dropped, &mut lost_remainder);
 						}
-						producer.reanchor();
+						producer.reanchor_lost();
 					}
 					if samples.data.is_empty() { continue; }
 					retention.level(Level::measure(&samples.data));
@@ -477,9 +565,9 @@ fn publish_level(level: &kio::Producer<Level>, now: Level) {
 	}
 }
 
-/// The mute a [`Publication`] requests.
+/// The mute and finish a [`Publication`] requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Mute {
+struct Control {
 	muted: bool,
 	/// How many mutes were requested, so the [`Driver`] still ends the audio for a mute it
 	/// never saw applied, one undone before it looked.
@@ -487,24 +575,31 @@ struct Mute {
 	/// When the last unmute was requested. A buffer captured before it may hold muted audio,
 	/// even one the capture queued or delivered after it.
 	unmuted: Option<Instant>,
+	/// Whether [`Publication::finish`] asked to end the track. Never undone.
+	finished: bool,
 }
 
-/// The [`Driver`]'s side of the mute: the requested one, and the one it applied last.
-struct Muting {
-	requested: kio::Consumer<Mute>,
-	applied: Mute,
+/// The [`Driver`]'s side of the control: the requested one, and the one it applied last.
+struct Controls {
+	requested: kio::Consumer<Control>,
+	applied: Control,
 }
 
-impl Muting {
+impl Controls {
 	/// Applies `requested`, returning whether a mute landed since the last one applied while
 	/// the audio was still going, which ends it.
-	fn apply(&mut self, requested: Mute) -> bool {
+	fn apply(&mut self, requested: Control) -> bool {
 		let ended = !self.applied.muted && requested.mutes != self.applied.mutes;
 		self.applied = requested;
 		ended
 	}
 
-	/// Applies the requested mute without waiting, returning whether it ends the audio.
+	/// Whether the applied control asks to finish the track.
+	fn finished(&self) -> bool {
+		self.applied.finished
+	}
+
+	/// Applies the requested control without waiting, returning whether a mute ends the audio.
 	fn check(&mut self) -> bool {
 		let requested = *self.requested.read();
 		self.apply(requested)
@@ -518,8 +613,8 @@ impl Muting {
 		self.applied.muted || self.applied.unmuted.is_some_and(|unmuted| captured < unmuted)
 	}
 
-	/// Waits until the requested mute differs from the applied one, applies it, and resolves
-	/// to whether it ends the audio. Once every [`Publication`] is gone nothing can change it,
+	/// Waits until the requested control differs from the applied one, applies it, and resolves
+	/// to whether a mute ends the audio. Once every [`Publication`] is gone nothing can change it,
 	/// so this stays pending.
 	#[kio::wrapper]
 	fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<bool> {
@@ -638,7 +733,12 @@ mod tests {
 	}
 
 	fn fixture_codec(on_demand: bool, codec: Codec) -> Fixture {
-		let (capture, samples) = capture::test_source();
+		fixture_rate(on_demand, codec, 48_000)
+	}
+
+	/// A stereo capture at `sample_rate`.
+	fn fixture_rate(on_demand: bool, codec: Codec, sample_rate: u32) -> Fixture {
+		let (capture, samples) = capture::test_source_with(sample_rate, 2);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let epoch = Instant::now().saturating_sub(Duration::from_secs(1));
@@ -797,8 +897,7 @@ mod tests {
 				// On demand, audio retains its PCM until wanted.
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
-				assert!(!options.on_demand, "continuous by default");
-				options.on_demand = true;
+				assert!(options.on_demand, "on demand by default");
 				let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
@@ -1133,6 +1232,272 @@ mod tests {
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());
 		assert!(publication.is_finished());
+	}
+
+	/// Wait until the driver has read `buffers` capture buffers.
+	async fn read_buffers(publication: &Publication, buffers: u64) {
+		while publication.stats().buffers < buffers {
+			assert!(!publication.is_finished(), "the driver exited first");
+			tokio::task::yield_now().await;
+		}
+	}
+
+	/// Read the track to its end, returning how many packets and payload bytes it carried.
+	async fn drain(track: &mut Track<Wire>) -> (u64, u64) {
+		let (mut frames, mut bytes) = (0, 0);
+		while let Some(read) = track.read().await.expect("the track ends cleanly") {
+			if let Read::Frame { frame, .. } = read {
+				frames += 1;
+				bytes += frame.payload.len() as u64;
+			}
+		}
+		(frames, bytes)
+	}
+
+	/// Finishing mid-stream ends the track cleanly with everything encoded, counts exactly what it
+	/// published, and leaves the shared capture feeding its other consumers. Finishing again, from
+	/// a clone or after the driver exited, changes nothing.
+	#[tokio::test(start_paused = true)]
+	async fn finish_ends_the_track_cleanly_and_leaves_the_capture_running() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				push(&samples, &mut observer, epoch, ms(120), 0.5).await;
+				read_buffers(&publication, 2).await;
+				let clone = publication.clone();
+				clone.finish();
+				clone.finish();
+
+				assert!(encode_task.await.unwrap().is_ok());
+				status(&mut publication, |status| matches!(status, Status::Ended)).await;
+				let (frames, bytes) = drain(&mut track).await;
+				assert!(frames > 0, "the buffers were published");
+				let stats = publication.stats();
+				assert_eq!((stats.buffers, stats.frames, stats.bytes), (2, frames, bytes));
+				assert_eq!(stats.dropped_samples, 0);
+				assert!(stats.last_write.is_some());
+
+				// The capture keeps feeding its other consumers.
+				push(&samples, &mut observer, epoch, ms(140), 0.75).await;
+				assert!(!capture_task.is_finished());
+
+				publication.finish();
+				assert!(matches!(publication.state().status(), Status::Ended));
+				assert_eq!(publication.stats(), stats);
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A finish before the driver reads anything ends the track empty and cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn finish_before_the_first_buffer_ends_the_track_empty() {
+		let Fixture {
+			mut publication,
+			driver,
+			broadcast,
+			..
+		} = fixture(false);
+		let mut track = subscribe(&broadcast, MAX).await;
+		publication.finish();
+		assert!(driver.run().await.is_ok());
+		status(&mut publication, |status| matches!(status, Status::Ended)).await;
+		assert_eq!(drain(&mut track).await, (0, 0));
+		assert_eq!(publication.stats(), Stats::default());
+		assert!(publication.is_finished());
+	}
+
+	/// A finish while nobody subscribes to an on-demand capture still encodes the retained
+	/// history before ending the track.
+	#[tokio::test(start_paused = true)]
+	async fn finish_publishes_the_retained_history() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast: _broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(true);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+				push(&samples, &mut observer, epoch, Duration::from_millis(100), 0.25).await;
+				read_buffers(&publication, 1).await;
+				assert_eq!(publication.stats().frames, 0, "retained, not encoded");
+
+				publication.finish();
+				assert!(encode_task.await.unwrap().is_ok());
+				status(&mut publication, |status| matches!(status, Status::Ended)).await;
+				let stats = publication.stats();
+				assert!(stats.frames > 0, "the retained buffer was encoded on finish");
+				assert!(stats.last_write.is_some(), "replayed packets are recorded too");
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// Stats count every buffer read and every loss, whether the capture reported it or a gap
+	/// discarded the partial frame. Packets are counted as they are written, a partial buffer
+	/// leaves them and the latency alone, a mute's flush counts its tail at once, and nothing
+	/// advances them while muted.
+	#[tokio::test(start_paused = true)]
+	async fn stats_count_buffers_losses_and_only_written_packets() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+				let half = |at: Duration, gap: bool| {
+					let mut block = Samples::plain(vec![0.5; 960], gap, 0);
+					block.captured = epoch.saturating_add(at);
+					block
+				};
+				assert_eq!(publication.stats(), Stats::default());
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				let packet = next_frame(&mut track).await.1;
+				read_buffers(&publication, 1).await;
+				let live = publication.stats();
+				assert_eq!((live.frames, live.bytes), (1, packet.payload.len() as u64));
+				let written = live.last_write.clone().unwrap();
+				assert_eq!(
+					(written.timestamp, written.wall),
+					(packet.timestamp, kio::clock::wall())
+				);
+
+				// Half a codec frame encodes nothing, so neither the counts nor the last write move.
+				tokio::time::advance(ms(5)).await;
+				samples.try_push(Ok(half(ms(120), false))).unwrap();
+				observer.read().await.unwrap();
+				read_buffers(&publication, 2).await;
+				let partial = publication.stats();
+				assert_eq!(
+					(
+						partial.frames,
+						partial.bytes,
+						&partial.last_write,
+						partial.dropped_samples
+					),
+					(live.frames, live.bytes, &live.last_write, 0)
+				);
+
+				// A gap the capture reports no count for still loses the partial frame it cuts off.
+				samples.try_push(Ok(half(ms(300), true))).unwrap();
+				observer.read().await.unwrap();
+				read_buffers(&publication, 3).await;
+				let gapped = publication.stats();
+				assert_eq!(gapped.dropped_samples, 960);
+				assert_eq!(gapped.frames, live.frames);
+
+				// A mute flushes the partial frame held since, counted before any further buffer.
+				publication.set_muted(true);
+				while publication.stats().frames == gapped.frames {
+					assert!(!publication.is_finished(), "the driver exited first");
+					tokio::task::yield_now().await;
+				}
+				let flushed = publication.stats();
+				assert_ne!(
+					flushed.last_write, partial.last_write,
+					"the flushed tail is the last write"
+				);
+				assert_eq!(
+					(flushed.buffers, flushed.dropped_samples),
+					(3, 960),
+					"the flush lost nothing"
+				);
+
+				push(&samples, &mut observer, epoch, ms(320), 0.5).await;
+				read_buffers(&publication, 4).await;
+				let muted = publication.stats();
+				assert_eq!((muted.frames, muted.bytes), (flushed.frames, flushed.bytes));
+
+				// A known capture loss counts in full.
+				unmute(&publication, epoch, ms(2_000)).await;
+				let mut block = Samples::plain(vec![0.75; 1920], true, 96_000);
+				block.captured = epoch.saturating_add(ms(2_000));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				next_frame(&mut track).await;
+				read_buffers(&publication, 5).await;
+				let resumed = publication.stats();
+				assert_eq!(resumed.dropped_samples, muted.dropped_samples + 96_000);
+				assert!(resumed.frames > muted.frames && resumed.bytes > muted.bytes);
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A gap after less than a codec frame of resampled input loses all of it, including what the
+	/// resampler's filter still held.
+	#[tokio::test(start_paused = true)]
+	async fn a_gap_counts_resampled_input_the_filter_held() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast: _broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture_rate(false, Codec::Pcm, 44_100);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				for (at, gap) in [(100, false), (300, true)] {
+					let mut block = Samples::plain(vec![0.5; 882], gap, 0);
+					block.captured = epoch.saturating_add(Duration::from_millis(at));
+					samples.try_push(Ok(block)).unwrap();
+					observer.read().await.unwrap();
+				}
+				read_buffers(&publication, 2).await;
+				let stats = publication.stats();
+				assert_eq!((stats.frames, stats.dropped_samples), (0, 882), "{stats:?}");
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
 	}
 
 	/// A mute ends the published audio without ending the track: the subscriber stays, reads an
@@ -1547,6 +1912,7 @@ mod tests {
 				let clock = catalog.clock();
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
+				options.on_demand = false;
 				let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());

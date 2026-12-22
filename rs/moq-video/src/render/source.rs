@@ -73,10 +73,6 @@ impl Cache {
 				};
 				metal.import(device, buffer)
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "the other surfaces exist only on some platforms and features"
-			)]
 			other => {
 				let _ = device;
 				Err(Error::Unsupported(format!(
@@ -156,10 +152,6 @@ pub(crate) fn imports(surface: &Surface) -> bool {
 		Surface::DmaBuf(buffer) => super::dmabuf::imports(buffer.format()),
 		#[cfg(apple)]
 		Surface::PixelBuffer(buffer) => super::metal::imports(buffer),
-		#[allow(
-			unreachable_patterns,
-			reason = "the other surfaces exist only on some platforms and features"
-		)]
 		_ => false,
 	}
 }
@@ -175,10 +167,6 @@ fn kind(surface: &Surface) -> &'static str {
 		Surface::Vulkan(_) => "external Vulkan",
 		#[cfg(all(target_os = "android", feature = "mediacodec"))]
 		Surface::HardwareBuffer(_) => "Android hardware buffer",
-		#[allow(
-			unreachable_patterns,
-			reason = "the other surfaces exist only on some platforms and features"
-		)]
 		_ => "these",
 	}
 }

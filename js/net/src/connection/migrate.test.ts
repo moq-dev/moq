@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { RefusedRedirect } from "../error.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair } from "../mock.ts";
@@ -17,6 +18,8 @@ afterEach(() => {
 	resetShared();
 	globalThis.WebTransport = original;
 });
+
+const manual = useManualClock();
 
 async function settle() {
 	await yieldNow();
@@ -77,8 +80,7 @@ const url = new URL("https://relay.example/room");
 const handover = Duration.millis(200);
 
 test("an empty GOAWAY migrates the follower to the replacement session", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials, origin } = fleet();
 	const broadcastRoute = origin.route(Path.from("cam"));
 	const broadcast = broadcastRoute.broadcast;
@@ -124,13 +126,11 @@ test("an empty GOAWAY migrates the follower to the replacement session", async (
 		reload.close();
 		consume.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
 test("a replacement that closes mid-handover hands back to the draining session", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -164,13 +164,11 @@ test("a replacement that closes mid-handover hands back to the draining session"
 		expect(reload.established.peek()).not.toBe(first);
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("a GOAWAY without a timeout hands over at the configured cap", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -193,15 +191,13 @@ test("a GOAWAY without a timeout hands over at the configured cap", async () => 
 		expect(clock.now().since(sent).ge(handover)).toBe(true);
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("a refused redirect ends the connection instead of reconnecting", async () => {
 	const refused = ["https://other.example/", "not a url", "http://relay.example/", "https://127.0.0.1/"];
 	for (const uri of refused) {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const { dials } = fleet();
 		const reload = new Reload({ url, websocket: { enabled: false }, backoff: { initial: Duration.millis(1) } });
 
@@ -221,7 +217,6 @@ test("a refused redirect ends the connection instead of reconnecting", async () 
 			expect(dials.length, uri).toBe(1);
 		} finally {
 			reload.close();
-			installed.close();
 		}
 	}
 });
@@ -251,8 +246,7 @@ test("a certificate pin refuses a redirect to another host even under follow", a
 const moved = new URL("https://relay.example:5443/room");
 
 test("a redirect moves the pool key while the handle keeps its origin", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 
 	const handle = new Connection({ url });
@@ -282,7 +276,6 @@ test("a redirect moves the pool key while the handle keeps its origin", async ()
 		fresh.close();
 	} finally {
 		handle.close();
-		installed.close();
 	}
 });
 
@@ -290,8 +283,7 @@ test("a redirect moves the pool key while the handle keeps its origin", async ()
 // a redirect named dies, one failed dial to it drops the redirect and the redial returns to the
 // configured URL, which still answers.
 test("a redirected connection falls back to the configured URL once its target dies", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const accepting = globalThis.WebTransport;
 	const attempts: string[] = [];
@@ -342,13 +334,11 @@ test("a redirected connection falls back to the configured URL once its target d
 		globalThis.WebTransport = accepting;
 		globalThis.WebSocket = socket;
 		handle.close();
-		installed.close();
 	}
 });
 
 test("a redirect onto an already pooled key leaves both entries to their handles", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 
 	const redirected = new Connection({ url });
@@ -386,13 +376,11 @@ test("a redirect onto an already pooled key leaves both entries to their handles
 	} finally {
 		redirected.close();
 		resident.close();
-		installed.close();
 	}
 });
 
 test("the connection's tokens ride every session across a GOAWAY", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	// Bounded by task turns rather than wall time, advancing the clock a millisecond per turn
 	// so the reconnect's delay passes long before the draining session's handover.
 	const until = async (done: () => boolean) => {
@@ -465,7 +453,6 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 		expect(await token.closed).toBeInstanceOf(Error);
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
@@ -517,8 +504,7 @@ test.each([
 	[" even with fresh query credentials on every redirect", "query"],
 	[" even with fresh userinfo on every redirect", "userinfo"],
 ] as const)("two peers redirecting to each other escalate the backoff instead of cycling%s", async (_, rotate) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -548,13 +534,11 @@ test.each([
 		expect(reload.error.peek()).toBeUndefined();
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("redirect endpoint keys omit userinfo without changing the dial URL", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const from = new URL("https://first:secret@relay.example/room?jwt=a#x");
 	const to = new URL("https://second:other@relay.example:5443/room?jwt=b#y");
@@ -578,13 +562,11 @@ test("redirect endpoint keys omit userinfo without changing the dial URL", async
 	} finally {
 		reload.close();
 		moves.mockRestore();
-		installed.close();
 	}
 });
 
 test("a redirect loop stops at the retry window", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -609,13 +591,11 @@ test("a redirect loop stops at the retry window", async () => {
 		expect(reload.error.peek()?.message).toContain("redirect loop");
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("a loop no faster than the capped delay migrates without backing off", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -632,13 +612,11 @@ test("a loop no faster than the capped delay migrates without backing off", asyn
 		}
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("a one-way rolling restart migrates without backing off", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -656,13 +634,11 @@ test("a one-way rolling restart migrates without backing off", async () => {
 		expect(await elapse(clock, () => dials.length === 2)).toBe(0);
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("repeated GOAWAYs back to the same place are restarts, not a loop", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -682,13 +658,11 @@ test("repeated GOAWAYs back to the same place are restarts, not a loop", async (
 		}
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });
 
 test("a peer restarting through immediate GOAWAYs escalates the backoff but never spends the window", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	// Full delay every time, so the waits are exact.
 	const random = spyOn(Math, "random").mockReturnValue(1);
 	const { dials } = fleet();
@@ -717,7 +691,6 @@ test("a peer restarting through immediate GOAWAYs escalates the backoff but neve
 	} finally {
 		reload.close();
 		random.mockRestore();
-		installed.close();
 	}
 });
 
@@ -726,8 +699,7 @@ test("coming back online cuts a restarting peer's backoff short", async () => {
 	const previousDocument = globalThis.document;
 	const win = new EventTarget();
 	Object.assign(globalThis, { window: win, document: Object.assign(new EventTarget(), { hidden: false }) });
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	// Full delay, so a backoff that is not cut short is plainly visible.
 	const random = spyOn(Math, "random").mockReturnValue(1);
 	const { dials } = fleet();
@@ -750,14 +722,12 @@ test("coming back online cuts a restarting peer's backoff short", async () => {
 	} finally {
 		reload.close();
 		random.mockRestore();
-		installed.close();
 		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
 
 test("a first session drained before it is healthy keeps retrying once its relay exits", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
@@ -784,6 +754,5 @@ test("a first session drained before it is healthy keeps retrying once its relay
 		expect(clock.now().since(started).asMillis()).toBeLessThan(1000);
 	} finally {
 		reload.close();
-		installed.close();
 	}
 });

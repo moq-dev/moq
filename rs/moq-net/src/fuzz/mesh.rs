@@ -87,7 +87,6 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
-		_ => claim.retire(false),
 	}
 }
 
@@ -431,7 +430,6 @@ impl RouteMesh {
 					release(held.claim, gone);
 				}
 			}
-			_ => {}
 		}
 	}
 }

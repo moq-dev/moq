@@ -1,0 +1,172 @@
+[
+	{
+		"name": "a live read joins at the latest still",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": null,
+		"read": [7000],
+		"ends": false
+	},
+	{
+		"name": "a live read of a finished track ends after its last still",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": true,
+		"range": null,
+		"read": [7000],
+		"ends": true
+	},
+	{
+		"name": "a live read of a track with no still yet waits",
+		"timescale": 1000,
+		"history": true,
+		"stills": [],
+		"finished": false,
+		"range": null,
+		"read": [],
+		"ends": false
+	},
+	{
+		"name": "a finished track with no still ends at once",
+		"timescale": 1000,
+		"history": true,
+		"stills": [],
+		"finished": true,
+		"range": null,
+		"read": [],
+		"ends": true
+	},
+	{
+		"name": "a range starts at the still showing then and ends with the one showing then",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 2000,
+			"end": 6000
+		},
+		"read": [1000, 3000, 5000],
+		"ends": true
+	},
+	{
+		"name": "a range ending exactly at a still includes it",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 3000,
+			"end": 5000
+		},
+		"read": [3000, 5000],
+		"ends": true
+	},
+	{
+		"name": "a range within one still reads it alone",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 3500,
+			"end": 3600
+		},
+		"read": [3000],
+		"ends": true
+	},
+	{
+		"name": "a range before the first still takes no later one",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 0,
+			"end": 500
+		},
+		"read": [],
+		"ends": true
+	},
+	{
+		"name": "a range past the last still reads it, as the one still showing",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": true,
+		"range": {
+			"start": 9000,
+			"end": 9500
+		},
+		"read": [7000],
+		"ends": true
+	},
+	{
+		"name": "an open range reads on live",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 5500,
+			"end": null
+		},
+		"read": [5000, 7000],
+		"ends": false
+	},
+	{
+		"name": "an open range of a finished track ends with it",
+		"timescale": 1000,
+		"history": true,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": true,
+		"range": {
+			"start": 5500,
+			"end": null
+		},
+		"read": [5000, 7000],
+		"ends": true
+	},
+	{
+		"name": "a range converts to the track's timescale, rounded down",
+		"timescale": 90,
+		"history": true,
+		"stills": [90, 180, 270],
+		"finished": false,
+		"range": {
+			"start": 1999,
+			"end": 2999
+		},
+		"read": [90, 180],
+		"ends": true
+	},
+	{
+		"name": "a range holds only what the publisher kept",
+		"timescale": 1000,
+		"history": false,
+		"stills": [1000, 3000, 5000, 7000],
+		"finished": false,
+		"range": {
+			"start": 0,
+			"end": 6000
+		},
+		"read": [],
+		"ends": true
+	},
+	{
+		"name": "a track without a timescale cannot be read by time",
+		"timescale": null,
+		"history": true,
+		"stills": [0, 1],
+		"finished": false,
+		"range": {
+			"start": 0,
+			"end": 1000
+		},
+		"read": null,
+		"ends": true
+	}
+]

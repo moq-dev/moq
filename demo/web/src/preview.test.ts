@@ -1,13 +1,19 @@
 import { expect, test } from "bun:test";
 import { type Activation, engaged, preview, type Tile, unmuted } from "./preview.ts";
 
-const idle: Tile = { visible: true, thumbnail: true, engaged: false };
+const idle: Tile = { visible: true, thumbnail: true, engaged: false, active: false };
 
-test("an offscreen tile holds nothing, even engaged or without a still", () => {
+test("an offscreen tile holds nothing unless active, even engaged or without a still", () => {
 	for (const thumbnail of [true, false, undefined]) {
 		for (const engaged of [true, false]) {
-			expect(preview({ visible: false, thumbnail, engaged })).toEqual({
+			expect(preview({ visible: false, thumbnail, engaged, active: false })).toEqual({
 				connect: false,
+				play: false,
+				read: false,
+			});
+			// The active tile keeps its sound and stats, but no picture.
+			expect(preview({ visible: false, thumbnail, engaged, active: true })).toEqual({
+				connect: true,
 				play: false,
 				read: false,
 			});

@@ -29,6 +29,6 @@ details. If a reference is unavailable, state what you could not verify.
 
 - Two layers: `moq-lite` (`moq-net` / `@moq/net`) is the generic pub/sub the relays implement; `hang` (`hang` / `@moq/hang`) is the media catalog and container on top. Use the highest layer that fits: web components, then `@moq/*` / `moq-*` packages, then the wire protocol.
 - Every client connects to a relay URL. The path scopes authorization, and broadcast names append to it.
-- Media broadcast names end in `.hang`.
+- Plaintext media broadcast names end in `.hang`; end-to-end encrypted ones carry no marker.
 - Browsers need WebTransport and, outside localhost, a real TLS certificate.
 - Source, examples, and issues: https://github.com/moq-dev/moq

@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError, toTransport } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
@@ -29,6 +29,8 @@ import {
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import { ALPN_05, hasLengthFirst, hasRanges, hasSkip, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 // The subscription's max delay, which is also how long it waits for a group that never arrives.
 const GRACE = Duration.millis(100);
@@ -218,8 +220,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 	const graced = hasSkip(version) ? test.skip : test;
 	graced("readers hold at a missing group until the grace settles the subscription", async () => {
 		// The test advances this clock explicitly, without a wall-clock timer.
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 
 		let subscriber: Subscriber | undefined;
 		try {
@@ -259,7 +260,6 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			expect(await reader.closed).toBeNull();
 			ordered.close();
 		} finally {
-			installed.close();
 			subscriber?.close();
 		}
 	});

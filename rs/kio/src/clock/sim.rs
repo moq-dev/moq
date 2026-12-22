@@ -13,6 +13,7 @@
 //! A task poll that makes more than 4096 ready kio polls panics with the caller's
 //! source location, so a loop that forgets to yield fails instead of starving its siblings.
 //! Each `crate::Tasks` child poll counts on its own, like a spawned task.
+//! A task polled 32768 times while the clock stands still panics too, as a livelock.
 //!
 //! Caller-driven state machines take time from their caller:
 //! [`drive`](crate::clock::drive) polls one with the simulated instant, and [`attach`]
@@ -460,6 +461,10 @@ impl Drop for Enter {
 	}
 }
 
+/// Polls one task may take at one simulated instant before the run panics as a livelock: a task
+/// that keeps waking itself, or two that wake each other, would otherwise hang the run.
+const INSTANT_LIMIT: u32 = 1 << 15;
+
 /// Run `future` to completion, along with everything it spawns, in simulated time.
 ///
 /// Spawned tasks still pending when `future` finishes are dropped.
@@ -468,9 +473,10 @@ impl Drop for Enter {
 ///
 /// When called inside another `run`, and when every task is parked with no timer
 /// armed and none awaits [`idle`], which is a deadlock. Also when one root poll
-/// exceeds the ready kio poll limit, a detached task panics, `KIO_SIM_SEED` is
-/// not a `u64`, or `KIO_SIM_SCHEDULE` or `KIO_SIM_PROBE` is malformed, and on a lost
-/// wakeup while probing or a failed [`sim_always!`](crate::sim_always) even if caught.
+/// exceeds the ready kio poll limit, a task keeps running while the clock stands
+/// still, a detached task panics, `KIO_SIM_SEED` is not a `u64`, or
+/// `KIO_SIM_SCHEDULE` or `KIO_SIM_PROBE` is malformed, and on a lost wakeup while
+/// probing or a failed [`sim_always!`](crate::sim_always) even if caught.
 #[track_caller]
 pub fn run<F: IntoFuture>(future: F) -> F::Output {
 	let seed = seed_from_env();
@@ -556,6 +562,14 @@ impl Drop for Root<'_> {
 }
 
 impl Root<'_> {
+	/// Task `id`, by where it came from.
+	fn describe(&self, spawned: &BTreeMap<usize, Spawned>, id: usize) -> String {
+		match id {
+			ROOT => format!("the root future run at {}", self.location),
+			id => format!("the task spawned at {}", spawned[&id].location),
+		}
+	}
+
 	/// Poll task `id`, returning whether it finished and whether it woke itself.
 	fn poll(&mut self, spawned: &mut BTreeMap<usize, Spawned>, id: usize) -> (bool, bool) {
 		if id == ROOT {
@@ -588,6 +602,8 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 	// Tasks that called `yield_now` in their last poll, which wait behind every task ready ahead of them.
 	let mut yielded = BTreeSet::new();
 	let fifo = runtime.schedule.borrow().is_fifo();
+	// Each task's polls since the clock last moved.
+	let mut polls = (runtime.now(), BTreeMap::<usize, u32>::new());
 	if let Some(priority) = runtime.schedule.borrow_mut().priority() {
 		runtime.priorities.borrow_mut().insert(ROOT, priority);
 	}
@@ -632,6 +648,17 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 		};
 		if let Some(id) = picked {
 			runtime.ready.trace(format_args!("poll {id}"));
+			let now = runtime.now();
+			if polls.0 != now {
+				polls = (now, BTreeMap::new());
+			}
+			let count = polls.1.entry(id).or_default();
+			*count += 1;
+			assert!(
+				*count <= INSTANT_LIMIT,
+				"livelock: {} was polled {INSTANT_LIMIT} times without time passing",
+				root.describe(&spawned, id),
+			);
 			YIELDED.set(false);
 			let (done, woke) = root.poll(&mut spawned, id);
 			let yields = woke && YIELDED.take();
@@ -722,10 +749,7 @@ fn probe(runtime: &Runtime, root: &mut Root<'_>, spawned: &mut BTreeMap<usize, S
 		if !done && events() == before && BLAMED.get().is_none() {
 			continue;
 		}
-		let task = match id {
-			ROOT => format!("the root future run at {}", root.location),
-			id => format!("the task spawned at {}", spawned[&id].location),
-		};
+		let task = root.describe(spawned, id);
 		let child = BLAMED
 			.get()
 			.map(|(at, slot)| format!(", in its kio::Tasks child in slot {slot} pushed at {at},"))
@@ -1179,6 +1203,28 @@ mod tests {
 		run(async {
 			drop(spawn(async { spin() }));
 			yield_now().await;
+		});
+	}
+
+	#[test]
+	#[should_panic(expected = "livelock: the task spawned at")]
+	fn a_task_waking_itself_forever_fails() {
+		run(async {
+			drop(spawn(std::future::poll_fn(|cx| {
+				cx.waker().wake_by_ref();
+				Poll::<()>::Pending
+			})));
+			crate::clock::sleep(Duration::from_secs(1)).await;
+		});
+	}
+
+	/// A long run polls a task far past the limit, a little at each instant.
+	#[test]
+	fn polls_as_time_passes_are_no_livelock() {
+		run(async {
+			for _ in 0..=INSTANT_LIMIT {
+				crate::clock::sleep(Duration::from_nanos(1)).await;
+			}
 		});
 	}
 
@@ -2145,6 +2191,25 @@ mod tests {
 			assert_eq!(err, "done");
 			assert_eq!(polls, [at(0), at(1), at(4)], "the dropped timer still fired at 2");
 			writer.await.unwrap();
+		});
+	}
+
+	/// A deadline another task moves later wakes nobody, as [`Deadlines`] leaves a postponed
+	/// alarm: the machine's earlier timer still fires and it re-polls then. Probed at the
+	/// stall, `drive` keeps that earlier timer rather than re-arm it later, which the probe
+	/// would count as progress a missed wake held back.
+	#[test]
+	fn the_probe_ignores_a_drive_deadline_moved_later() {
+		run_with(0, probing(), async {
+			let deadline = Rc::new(Cell::new(at(1)));
+			let postpone = deadline.clone();
+			drop(spawn(async move { postpone.set(at(3)) }));
+			let err = crate::clock::drive(|now, _waiter| match now >= at(3) {
+				true => Err(now),
+				false => Ok(Some(deadline.get())),
+			})
+			.await;
+			assert_eq!(err, at(3));
 		});
 	}
 

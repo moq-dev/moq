@@ -51,6 +51,10 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
+[positional-arguments]
+kuic-landing *args:
+    python3 bench/kuic_landing.py "$@"
+
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
 bench-local *args:
@@ -75,6 +79,7 @@ bench-shard $SHARDS="0 1 4 16" $CONNECTIONS="16 64 256":
 # stacks (cpu), hardware instructions and fixed-period stacks (instructions), or
 # jemalloc heap and churn (heap), over one transport (quic, ws, wss, tcp, or tls).
 # Example: `just bench-profile "cpu heap" fanout-heavy 4`, or `just bench-profile cpu chat 4 tokio-workers "" ws`.
+# The `idle` workload reports relay memory per idle connection: `just bench-profile heap idle 4`.
 bench-profile $MODES $WORKLOAD="fanout" $WORKERS="1 4 16" $RUNTIME="tokio-workers" $BASE="" $TRANSPORT="quic":
     BENCH_PROFILE_MODES="$MODES" BENCH_PROFILE_WORKLOAD="$WORKLOAD" BENCH_PROFILE_WORKERS="$WORKERS" BENCH_PROFILE_RUNTIME="$RUNTIME" BENCH_BASE="$BASE" BENCH_PROFILE_TRANSPORT="$TRANSPORT" bench/run.sh --profile
 
@@ -93,7 +98,8 @@ bench-browser *args:
 # Install repo-wide tooling. Per-language deps install on first check.
 install:
     uv run --no-project python sh/js/install.py update
-    cargo install --locked cargo-shear cargo-sort cargo-semver-checks release-plz
+    cargo install --locked cargo-semver-checks release-plz
+    cargo install --locked vango --git https://github.com/kixel-ai/rust2 --rev "$(uv run --no-project python -c 'import json; print(json.load(open("flake.lock"))["nodes"]["rust2"]["locked"]["rev"])')"
 
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE
@@ -123,7 +129,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi|floors]...`.
+# `floors` treats a raised minimum Python, Rust, or JS engine as a break.
 # `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
@@ -136,6 +143,7 @@ ci-select $BASE="":
 # Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
+    bun js/common/no-double-cast.ts
     sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
@@ -157,6 +165,12 @@ oss-scanner *args:
 [positional-arguments]
 version *args:
     python3 sh/version.py "$@"
+
+# Print the crate bumps release-plz proposes for a commit, run in a throwaway clone:
+# `just release-audit [REV] [-- RELEASE_PLZ_OPTIONS]`.
+[positional-arguments]
+release-audit *args:
+    python3 sh/release-audit.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
@@ -214,8 +228,8 @@ relay action="default" *args:
 
 [no-cd]
 [positional-arguments]
-voice action="default" *args:
-    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo voice-"$action" "$@"
+relay-free *args:
+    just --justfile {{ quote(justfile()) }} demo relay-free "$@"
 
 [no-cd]
 [positional-arguments]

@@ -699,6 +699,7 @@ impl Connect {
 					} = negotiation;
 					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("handshake polled after it resolved"),
 			}
 		}

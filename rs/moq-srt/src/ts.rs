@@ -48,9 +48,19 @@ pub struct Publisher {
 }
 
 /// The whole multiplex or a semantic program selection.
-pub(crate) enum Selection {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImportMode {
+	/// Demux the feed semantically, optionally selecting a program.
 	Semantic(Option<Program>),
+	/// Carry the complete multiplex verbatim.
 	Passthrough,
+}
+
+impl Default for ImportMode {
+	fn default() -> Self {
+		Self::Semantic(None)
+	}
 }
 
 struct Multiplex {
@@ -85,7 +95,9 @@ enum Importer {
 }
 
 /// What a finished [`Publisher`] holds to keep serving its broadcasts.
-enum Ended {
+pub(crate) struct Ended(#[expect(dead_code, reason = "held so finished tracks stay servable")] EndedKind);
+
+enum EndedKind {
 	Passthrough {
 		_finished: Box<ts::passthrough::Finished>,
 		_mux: Box<Multiplex>,
@@ -109,11 +121,11 @@ impl Publisher {
 		origin: &origin::Producer,
 		path: &str,
 		config: moq_mux::catalog::Config,
-		selection: Selection,
+		selection: ImportMode,
 	) -> Result<Self> {
 		let name = moq_net::Path::new(path).map_err(moq_net::Error::from)?;
 		let importer = match selection {
-			Selection::Passthrough => {
+			ImportMode::Passthrough => {
 				let route = origin.route(name.as_str(), origin::RouteOptions::hidden())?;
 				let config = config.with_catalog(hang::Catalog::<ts::Ext>::default());
 				let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
@@ -130,11 +142,11 @@ impl Publisher {
 				)
 			}
 			// `ts::Programs` mints an identity per program.
-			Selection::Semantic(Some(Program::All)) => {
+			ImportMode::Semantic(Some(Program::All)) => {
 				tracing::info!(%path, "publishing ingest broadcasts");
 				Importer::All(Box::new(ts::Programs::new(origin.clone(), name, config)))
 			}
-			Selection::Semantic(program) => {
+			ImportMode::Semantic(program) => {
 				// Each identity is its own publisher, so an encoder reconnecting under the same
 				// stream id, or a source whose clock stepped, replaces the stale broadcast instead
 				// of resuming into it.
@@ -199,43 +211,67 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalogs included, keeping each
 	/// finished broadcast up for `linger`.
-	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<impl Sized + Send>> {
+	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, false)
+	}
+
+	/// Finish already-decoded media on cooperative stop without flushing cut trailing PES or
+	/// failing if no track was declared yet.
+	pub fn finish_partial(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, true)
+	}
+
+	fn complete(self, linger: Duration, partial: bool) -> Result<moq_mux::Linger<Ended>> {
 		let Self {
 			importer, log, span, ..
 		} = self;
 		let (ended, broadcasts, stats) = match importer {
 			Importer::Passthrough(import, mut mux) => {
-				let finished = import.finish()?;
-				if !mux.announce()? {
+				let finished = if partial {
+					import.finish_partial()?
+				} else {
+					import.finish()?
+				};
+				if !partial && !mux.announce()? {
 					return Err(moq_mux::Error::from(ts::Error::Empty("the first passthrough group")).into());
 				}
 				mux.catalog.finish()?;
 				let broadcasts = vec![mux.route.broadcast().clone()];
-				let ended = Ended::Passthrough {
+				let ended = Ended(EndedKind::Passthrough {
 					_finished: Box::new(finished),
 					_mux: mux,
-				};
+				});
 				return Ok(moq_mux::Linger::new(broadcasts, ended, linger));
 			}
 			Importer::One(republish) => {
-				let finished = republish.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					republish.finish_partial()
+				} else {
+					republish.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let broadcasts = vec![finished.broadcast().clone()];
 				let stats = finished.stats();
 				(
-					Ended::One {
+					Ended(EndedKind::One {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)
 			}
 			Importer::All(programs) => {
-				let finished = programs.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					programs.finish_partial()
+				} else {
+					programs.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let (broadcasts, stats) = (finished.broadcasts(), finished.stats());
 				(
-					Ended::All {
+					Ended(EndedKind::All {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)
@@ -312,12 +348,17 @@ impl Subscriber {
 		}))
 	}
 
-	/// Pull the next paced run (TS bytes + media timestamp), or `None` once the
-	/// broadcast ends with nothing to follow. Dropping the future before it resolves loses
+	/// Pull the next paced run, or `None` once the broadcast ends with nothing to follow. Its
+	/// timestamp is the time it paces on: a remuxed run's program clock
+	/// ([`ts::Export::clock`]), which keeps counting through the runs before the media's zero,
+	/// and a passthrough run's media timestamp. Dropping the future before it resolves loses
 	/// nothing.
 	pub async fn next(&mut self) -> Result<Option<Frame>> {
 		Ok(match self {
-			Self::Semantic(follower) => follower.next().await?,
+			Self::Semantic(follower) => follower.next().await?.map(|mut frame| {
+				frame.timestamp = follower.export().clock().unwrap_or(frame.timestamp);
+				frame
+			}),
 			Self::Passthrough(follower) => follower.next().await?,
 		})
 	}

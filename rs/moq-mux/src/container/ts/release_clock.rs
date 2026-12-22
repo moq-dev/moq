@@ -46,6 +46,8 @@ pub(super) struct Timed {
 	pub read: Instant,
 	pub restart: u64,
 	pub after_loss: bool,
+	/// What the upstream delivery said of the object this run opens, if it opens one.
+	pub delivered: crate::jitter::Delivered,
 	pub provisional: bool,
 	/// The PID of the PCR that opens the run, or before any, the one the tables name.
 	pub pcr_pid: Option<u16>,
@@ -58,11 +60,20 @@ struct Input {
 	from: usize,
 	cursor: usize,
 	after_loss: bool,
+	delivered: crate::jitter::Delivered,
 }
 
 impl Clock {
 	pub(super) fn is_empty(&self) -> bool {
 		self.input.is_empty() && self.pending.is_empty() && self.ready.is_empty()
+	}
+
+	/// Every run on hand, in order, with the time of those the clock has placed.
+	pub(super) fn held(&self) -> impl Iterator<Item = (Option<moq_net::Timestamp>, &[u8])> {
+		let ready = (self.ready.iter()).map(|run| (Some(run.frame.timestamp), &run.frame.payload[..]));
+		let pending = (self.pending.iter()).map(|(_, run)| (None, &run.frame.payload[..]));
+		let input = (self.input.iter()).map(|input| (None, &input.frame.payload[input.from..]));
+		ready.chain(pending).chain(input)
 	}
 
 	pub(super) fn declare(&mut self, pid: Option<u16>, program: Option<u16>) -> crate::Result<()> {
@@ -84,7 +95,13 @@ impl Clock {
 		self.declared.or(self.pmt_pcr_pid)
 	}
 
-	pub(super) fn push(&mut self, frame: Frame, arrived: Instant, after_loss: bool) -> crate::Result<()> {
+	pub(super) fn push(
+		&mut self,
+		frame: Frame,
+		arrived: Instant,
+		after_loss: bool,
+		delivered: crate::jitter::Delivered,
+	) -> crate::Result<()> {
 		let packets = frame.payload.as_chunks::<{ TsPacket::SIZE }>().0;
 		if packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));
@@ -110,6 +127,7 @@ impl Clock {
 			from: 0,
 			cursor: 0,
 			after_loss: after_loss || probe_loss,
+			delivered,
 		});
 		Ok(())
 	}
@@ -259,6 +277,8 @@ impl Clock {
 				read: input.read,
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
+				// The object's first run carries it; the runs after it are the same delivery.
+				delivered: std::mem::take(&mut input.delivered),
 				provisional: false,
 				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
 			},
@@ -357,7 +377,7 @@ impl Clock {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(pat) = self.pat.push(packet, &mut 0) {
+			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, &mut 0) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});

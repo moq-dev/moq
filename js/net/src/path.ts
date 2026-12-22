@@ -43,7 +43,10 @@
 import { parts as split } from "./prefix.ts";
 
 /** A broadcast path: non-empty segments separated by `/`, or the empty root. */
-export type Valid = string & { __brand: "Name" };
+export type Valid = string & {
+	/** Brands the string, so unvalidated text is not accepted as a path. */
+	__brand: "Name";
+};
 
 /**
  * A relative reference from one broadcast to another, as a hang catalog carries it.
@@ -52,7 +55,10 @@ export type Valid = string & { __brand: "Name" };
  * {@link Valid} path. It never crosses the wire on its own. Build one with
  * {@link normalizeRelative} or {@link relative}.
  */
-export type Relative = string & { __brand: "Relative" };
+export type Relative = string & {
+	/** Brands the string, so unvalidated text is not accepted as a relative path. */
+	__brand: "Relative";
+};
 
 /**
  * Maximum number of segments in a path.
@@ -308,24 +314,25 @@ export function empty(): Valid {
 
 /**
  * Parse a relative path reference and drop its redundant `.` segments. It is spelled like
- * a path, so this throws on a leading, trailing, or doubled `/` or a lone `\` rather than
- * collapsing it, and an escaped `/` never splits a segment. A reference made only of `.` segments normalizes to `.` because it names
- * the base's parent, while empty names the base. `..` is preserved and only interpreted
- * by {@link resolve}.
+ * a path and bounded to 4096 UTF-8 bytes before normalization, so this throws on a leading,
+ * trailing, or doubled `/`, a lone `\`, a lone surrogate, or a raw string longer than 4096
+ * bytes, and an escaped `/` never splits a segment. A reference made only of `.` segments
+ * normalizes to `.` because it names the base's parent, while empty names the base. `..` is
+ * preserved and only interpreted by {@link resolve}.
  *
  * Mirrors the Rust `path::Relative::new`, so JS and Rust agree byte-for-byte on the stored
  * form. Two callers comparing normalized strings can detect equivalent references while
  * preserving the distinction between `""` and `"."`.
  */
 export function normalizeRelative(rel: string): Relative {
-	// Unbounded: `..` steps between two valid paths can pass the limits, and only the path a
-	// reference resolves to is held to them.
-	const error = spelling(rel);
+	// Unbounded in depth: `..` steps between two valid paths can pass `MAX_PARTS`, and only the
+	// path a reference resolves to is held to it. Raw length still stays within `MAX_BYTES`.
+	const error = longer(rel) ?? spelling(rel);
 	if (error) throw new Error(error);
 	const raw = split(rel);
 	if (!raw.includes(".")) return rel as Relative;
 
-	// Dropping whole segments leaves a valid path.
+	// Dropping whole segments leaves a valid path no longer than the input.
 	const normalized = raw.filter((s) => s !== ".").join("/");
 	return (normalized === "" ? "." : normalized) as Relative;
 }
@@ -412,8 +419,9 @@ export function tryResolve(base: Valid, rel: Relative): Valid | undefined {
  * The empty reference names the base itself, so that is what a self-reference returns.
  *
  * Returns `undefined` for a target no reference can name: a path segment may literally be
- * `.` or `..`, which resolution reads as navigation instead of as a name. Only the segments
- * past the shared prefix matter, since the rest are never emitted.
+ * `.` or `..`, which resolution reads as navigation instead of as a name, or the relative
+ * reference itself would exceed 4096 UTF-8 bytes. Only the segments past the shared prefix
+ * matter, since the rest are never emitted.
  *
  * Mirrors the Rust `Path::relative`, used to author the cross-broadcast track
  * references a hang catalog carries. Note the argument order: the target comes first,
@@ -453,7 +461,9 @@ export function relative(target: Valid, base: Valid): Relative | undefined {
 		.concat(down);
 
 	// An empty reference resolves to the base itself, so name the parent explicitly.
-	return (rel.length === 0 ? "." : rel.join("/")) as Relative;
+	if (rel.length === 0) return "." as Relative;
+	const joined = rel.join("/");
+	return longer(joined) === undefined ? (joined as Relative) : undefined;
 }
 
 /** Grant prefixes and a segment's escaping. */

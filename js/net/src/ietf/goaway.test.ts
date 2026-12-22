@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { SessionCode, StreamCode, StreamError } from "../error.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, settlesWithin } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
@@ -11,6 +12,8 @@ import { PublishNamespace } from "./publish_namespace.ts";
 import { RequestOk } from "./request.ts";
 import { SubscribeNamespace, SubscribeNamespaceEntry } from "./subscribe_namespace.ts";
 import { ALPN, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 // GOAWAY rides the setup stream, with the peer's deadline, and on draft-18 a Request ID. The
 // session keeps serving afterwards so its groups in flight finish while the caller migrates.
@@ -97,7 +100,7 @@ for (const [version, alpn] of [
 			version,
 			client: true,
 		});
-		const announced = connection.routes();
+		const announced = connection.wireRoutes();
 		try {
 			const request = await Stream.accept(pair.server, version);
 			if (!request) throw new Error("no namespace subscription");

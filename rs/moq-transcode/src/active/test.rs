@@ -8,7 +8,10 @@ fn resolved(name: &str, height: u32) -> Resolved {
 		short_side: height,
 		size: moq_video::Size::new(height * 16 / 9, height),
 		bitrate: moq_net::bandwidth::Rate::from_bps(100_000),
+		codec: moq_video::encode::Codec::H264,
 		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
+		cadence: crate::catalog::Cadence::All,
+		fallback: false,
 	}
 }
 
@@ -304,4 +307,21 @@ async fn a_pruned_rendition_that_encodes_comes_back_under_its_handle() {
 	assert_eq!(reported.frames(), 3);
 	drop(guard);
 	assert!(!cursor.next().await.unwrap().encoding);
+}
+
+#[test]
+fn decoded_counters_are_shared_monotonic() {
+	let active = Producer::default();
+	let consumer = active.consume();
+	let first = consumer.decoded();
+	let second = first.clone();
+
+	assert_eq!(first.frames(), 0);
+	assert_eq!(first.pixels(), 0);
+	first.record(moq_video::Size::new(320, 240));
+	assert_eq!(second.frames(), 1);
+	assert_eq!(second.pixels(), 320 * 240);
+	first.record(moq_video::Size::new(640, 360));
+	assert_eq!(second.frames(), 2);
+	assert_eq!(second.pixels(), 320 * 240 + 640 * 360);
 }

@@ -282,24 +282,40 @@ pub struct Session {
 	direct: Arc<Direct>,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct DirectKey {
+	path: crate::Path,
+	pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
+	pool: usize,
+}
+
 /// A direct unannounced broadcast requested on a [`Session`] without discovery.
 pub(crate) struct DirectRequest {
+	pub pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
 	pub path: crate::Path,
 	pub source: crate::model::broadcast::SourceGuard,
 	pub handlers: crate::model::broadcast::SourceHandlers,
+}
+
+#[derive(Clone)]
+pub(crate) enum DirectSetup {
+	Lite(crate::lite::PeerSetup),
+	Ietf(crate::ietf::peer::PeerSetup),
 }
 
 /// Session-side handle for creating direct unannounced broadcast sources served by the
 /// protocol driver without attaching an [`origin`](crate::origin).
 #[derive(Clone)]
 pub(crate) struct Direct {
+	pub setup: Option<DirectSetup>,
+	pub local_publish: Option<crate::origin::OriginId>,
 	pub queue: kio::Queue<DirectRequest>,
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
 	pub meta: Option<crate::meta::Format>,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
-	pub live: kio::Lock<crate::model::WeakCache<crate::Path, crate::model::broadcast::WeakConsumer>>,
+	pub live: kio::Lock<crate::model::WeakCache<DirectKey, crate::model::broadcast::WeakConsumer>>,
 	/// No origin driver collects `params.pool`, since the caller attached no subscribe
 	/// origin, so the session driver does, or a read parked on a stalled group's
 	/// wall-clock deadline never wakes.
@@ -424,12 +440,12 @@ impl Session {
 		self.link.observe(changes);
 	}
 
-	/// Absolute paths with accepted egress subscriptions on this connection.
+	/// Distinct paths and serving incarnations of accepted egress subscriptions.
 	#[cfg(feature = "_relay")]
-	pub fn subscriptions(&self) -> Vec<crate::Path> {
+	pub fn streams(&self) -> Vec<(crate::Path, Option<crate::origin::Incarnation>)> {
 		self.observation
 			.as_ref()
-			.map(|observation| observation.subscriptions())
+			.map(|observation| observation.streams())
 			.unwrap_or_default()
 	}
 
@@ -625,7 +641,19 @@ impl Session {
 		self.work.poll_idle(waiter)
 	}
 
-	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
+	/// Ready with whether the session is [idle](Self::poll_idle) once that differs from `idle`.
+	///
+	/// For a sender that counts a session only while it carries something, such as a
+	/// listener following the estimates of the sessions that read its tracks.
+	// TODO(#12781): delete once a dynamic `Allocator::lowest` lets a listener drop it.
+	#[cfg(feature = "_relay")]
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
+		self.work.poll_idle_changed(waiter, idle)
+	}
+
+	/// Whether the peer still hears us and is heard, as far as the transport can tell, or
+	/// `None` on a transport that can't probe it, such as
 	/// browser WebTransport or qmux draft-00; see [`Liveness`].
 	pub fn liveness(&self) -> Option<Liveness> {
 		self.liveness.as_ref().map(|liveness| *liveness.read())
@@ -657,20 +685,68 @@ impl Session {
 	/// older. On moq-lite-07, the peer needs publish rights for the path. The default
 	/// grant covers the subscribe origin's scope, or all paths without a subscribe origin.
 	///
+	/// The read goes directly to the session under its auth grant. The exact paths of a
+	/// subscribe origin narrowed with
+	/// [`Producer::scope_exact`](crate::origin::Producer::scope_exact) do not limit it.
+	///
 	/// Use a path that stays bound to the same publisher identity for the duration of the
 	/// read. Direct requests name only the path, including when filling a gap in the cache.
 	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
 	/// its tracks share one subscription each. The broadcast ends with the session.
 	///
 	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
-	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
+	/// [`path::Error::Navigation`](crate::path::Error::Navigation),
+	/// [`path::Error::ControlChar`](crate::path::Error::ControlChar), or
 	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
 	/// session's close error if the session has already ended.
 	pub fn consume_broadcast(
 		&self,
 		path: impl TryInto<crate::Path, Error: Into<Error>>,
 	) -> Result<crate::broadcast::Consumer, Error> {
-		let path = crate::path::convert(path)?;
+		self.direct_source(crate::path::convert(path)?, None, self.direct.params.pool.clone())
+	}
+
+	pub(crate) fn publishes_locally(&self, id: crate::origin::OriginId) -> bool {
+		self.direct.local_publish == Some(id)
+	}
+
+	pub(crate) fn excludes_peer(&self, peer: crate::NodeId) -> bool {
+		let waiter = kio::Waiter::noop();
+		let declared = match &self.direct.setup {
+			Some(DirectSetup::Lite(setup)) => setup.poll_hop(&waiter),
+			Some(DirectSetup::Ietf(setup)) => setup.poll_get(&waiter).map(|peer| peer.cluster.identity()),
+			None => Poll::Ready(None),
+		};
+		// A second connection to the same peer can have a different assigned id.
+		// A queued request cannot recheck the exclusion when SETUP arrives.
+		self.peer_node == peer || declared.is_pending() || declared == Poll::Ready(Some(peer.into()))
+	}
+
+	pub(crate) fn direct_closed(&self) -> bool {
+		self.direct.queue.is_closed() || self.poll_closed(&kio::Waiter::noop()).is_ready()
+	}
+
+	pub(crate) fn routed(
+		&self,
+		path: crate::Path,
+		identity: crate::Identity,
+		node: Option<crate::route::NodeName>,
+		pool: crate::cache::Pool,
+	) -> Result<crate::broadcast::Consumer, Error> {
+		let pin = match self.version().0 {
+			crate::Draft::Lite(version) if version.has_identity() => Some((identity, node)),
+			_ if node.is_some() => return Err(Error::Stream(crate::StreamError::Unroutable)),
+			_ => None,
+		};
+		self.direct_source(path, pin, pool)
+	}
+
+	fn direct_source(
+		&self,
+		path: crate::Path,
+		pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
+		pool: crate::cache::Pool,
+	) -> Result<crate::broadcast::Consumer, Error> {
 		crate::origin::validate_direct_path(&path)?;
 		// An ended session hands out nothing, not even a shared broadcast still closing.
 		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
@@ -680,15 +756,27 @@ impl Session {
 		// and consume another broadcast.
 		let _hold = kio::hold();
 		let mut live = self.direct.live.lock();
-		if let Some(weak) = live.get(&path) {
+		let key = DirectKey {
+			path: path.clone(),
+			pin: pin.clone(),
+			pool: pool.key(),
+		};
+		if let Some(weak) = live.get(&key) {
 			return Ok(weak.consume());
 		}
-		let source =
-			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
+		let source = crate::model::broadcast::SourceGuard::new(
+			crate::origin::DirectParams {
+				pool,
+				..self.direct.params.clone()
+			}
+			.create_source(&path),
+			self.direct.kinds,
+		);
 		source.serve_format(self.direct.meta);
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
 		let req = DirectRequest {
+			pin,
 			path: path.clone(),
 			source,
 			handlers,
@@ -700,7 +788,7 @@ impl Session {
 				Poll::Pending => Error::Session(SessionError::Cancel),
 			});
 		}
-		live.insert(path, consumer.weak());
+		live.insert(key, consumer.weak());
 		Ok(consumer)
 	}
 
@@ -846,11 +934,14 @@ impl Session {
 			estimate,
 			probe,
 			sampled: None,
+			resample: None,
 			mode: SamplerMode::Idle,
 			drain: Drain::Idle,
 			unconfirmed: None,
 			auth: auth.clone(),
 			liveness: liveness.clone(),
+			#[cfg(test)]
+			forgets: Default::default(),
 		};
 
 		let session = Self {
@@ -880,6 +971,7 @@ impl Session {
 			crate::driver::State {
 				protocol,
 				supervisor: Some(supervisor),
+				supervising: None,
 				result: None,
 			},
 			session.direct.collect.then(|| session.direct.params.pool.clone()),
@@ -922,6 +1014,8 @@ pub(crate) struct Supervisor {
 	probe: Option<Probing>,
 	/// When the last sample was taken.
 	sampled: Option<crate::clock::Instant>,
+	/// When a poll next owes a sample, while anyone wants one: see [`Self::due`].
+	resample: Option<crate::clock::Instant>,
 	mode: SamplerMode,
 	drain: Drain,
 	/// Set once this side closed the transport: past it, the session ends without the
@@ -935,6 +1029,9 @@ pub(crate) struct Supervisor {
 	/// Where the transport's report of the peer's liveness is published, on a transport that probes it.
 	/// Dropped with the supervisor, which ends every wait on it.
 	liveness: Option<kio::Producer<Liveness>>,
+	/// Which halves of [`Self::due`], in order, a mutant leaves out.
+	#[cfg(test)]
+	forgets: (bool, bool),
 }
 
 /// A transport's sender and the two targets it probes up to, whichever is larger.
@@ -1021,12 +1118,27 @@ impl Supervisor {
 	}
 	const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+	/// Whether something gave this work without waking the waiter it parked on, so the driver
+	/// must poll it anyway. Everything else [`Self::poll`] reads wakes that waiter.
+	pub(crate) fn due(&self) -> bool {
+		// A close sent from inside the protocol, such as a violation on one stream, starts
+		// the grace the transport has to confirm it.
+		let closing = self.unconfirmed.is_none() && self.session.closing().is_sent();
+		// An estimate consumer samples when the driver runs, never on a timer of its own, and
+		// the stats readers' timer wakes the task directly.
+		let sample = self.resample.is_some_and(|at| self.runtime.now() >= at);
+		#[cfg(test)]
+		let (closing, sample) = (closing && !self.forgets.0, sample && !self.forgets.1);
+		closing || sample
+	}
+
+	/// Run for `task`, which skips this until `waiter` is woken or it is [`due`](Self::due).
+	pub(crate) fn poll(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) -> Poll<()> {
 		if let Poll::Ready(err) = self.poll_ended(waiter) {
 			self.end(err);
 			return Poll::Ready(());
 		}
-		self.poll_running(waiter);
+		self.poll_running(task, waiter);
 		// A close executed this turn starts its grace, which has to register its wakeup.
 		if let Poll::Ready(err) = self.poll_ended(waiter) {
 			self.end(err);
@@ -1112,7 +1224,7 @@ impl Supervisor {
 
 	/// Run everything a live session does: its GOAWAY deadline, the handles' close
 	/// requests, and the samplers.
-	fn poll_running(&mut self, waiter: &kio::Waiter) {
+	fn poll_running(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
 		if let Some(goaway) = &mut self.goaway
 			&& let Poll::Ready(timeout) = goaway.poll(waiter)
 		{
@@ -1169,7 +1281,7 @@ impl Supervisor {
 			}
 		}
 
-		self.poll_sampler(waiter);
+		self.poll_sampler(task, waiter);
 
 		if let Some(probe) = &mut self.probe {
 			probe.poll(waiter);
@@ -1279,17 +1391,25 @@ impl Supervisor {
 		}
 	}
 
-	fn poll_sampler(&mut self, waiter: &kio::Waiter) {
-		self.poll_demanded(waiter);
+	fn poll_sampler(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
+		self.poll_demanded(task, waiter);
+		let estimated = self.poll_estimated(waiter);
+		self.resample = match &self.mode {
+			SamplerMode::Idle if !estimated => None,
+			_ => self.sampled.and_then(|at| at.checked_add(Self::POLL_INTERVAL)),
+		};
+	}
 
+	/// Sample for an estimate consumer if one is due, returning whether there is one.
+	fn poll_estimated(&mut self, waiter: &kio::Waiter) -> bool {
 		// An estimate consumer (a PROBE stream) samples only when the driver runs
 		// anyway, never on a timer of its own: a session nothing wakes is sending
 		// nothing, so its estimate has nothing new to say. The driver polls this
 		// before the protocol, so the estimate a consumer reads is at most one
 		// interval old.
-		let Some(estimate) = &self.estimate else { return };
-		if estimate.poll_wanted_changed(waiter, false).is_pending() {
-			return;
+		let Some(estimate) = &self.estimate else { return false };
+		if !matches!(estimate.poll_wanted_changed(waiter, false), Poll::Ready(Ok(_))) {
+			return false;
 		}
 		let now = self.runtime.now();
 		if self
@@ -1308,10 +1428,11 @@ impl Supervisor {
 				self.send_bandwidth = None;
 			}
 		}
+		true
 	}
 
 	/// Sample on an interval while a bandwidth consumer or a stats reader wants it.
-	fn poll_demanded(&mut self, waiter: &kio::Waiter) {
+	fn poll_demanded(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
 		loop {
 			match &mut self.mode {
 				SamplerMode::Idle => {
@@ -1340,7 +1461,9 @@ impl Supervisor {
 					self.sample_demanded();
 				}
 				SamplerMode::Polling { deadline } => {
-					if deadline.poll(waiter).is_pending() {
+					// On the task: a wake of `waiter` from the clock this same poll advanced
+					// would have the task poll again for nothing.
+					if deadline.poll(task).is_pending() {
 						return;
 					}
 					// The interval elapsed: pause unless someone still cares.
@@ -1457,12 +1580,19 @@ impl Work {
 	}
 
 	fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.poll_idle_changed(waiter, false).map(|_| ())
+	}
+
+	fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		self.0
-			.poll(
-				waiter,
-				|count| if **count == 0 { Poll::Ready(()) } else { Poll::Pending },
-			)
-			.map(|_| ())
+			.poll(waiter, |count| {
+				if (**count == 0) != idle {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			})
+			.map(|count| *count == 0)
 	}
 }
 
@@ -1487,7 +1617,7 @@ impl Drop for Working {
 /// limits.announces = 1_000;
 /// limits.tracks = 10_000;
 /// limits.announce_bytes = 256 << 10;
-/// limits.live_edges = Some(256 << 20);
+/// limits.live_edges = Some(64 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1514,7 +1644,8 @@ pub struct Limits {
 	/// session sheds its own live edges in delivery's priority order, the lowest-priority
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
-	/// written keeps its newest frame. `None` leaves them unbounded.
+	/// written keeps its newest frame. Defaults to 256 MiB; `None` leaves them unbounded, as
+	/// a relay does for its trusted peers.
 	///
 	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
 	/// too, and a session past this first gives up its floors' protection, evicting nothing,
@@ -1523,14 +1654,15 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-	/// Generous enough for a relay mesh carrying a large origin; lower it for untrusted peers.
+	/// Generous enough for a relay mesh carrying a large origin, apart from `live_edges`, which
+	/// a relay lifts for its trusted peers; lower them for untrusted peers.
 	fn default() -> Self {
 		Self {
 			announces: 100_000,
 			tracks: 100_000,
 			// An average path of about 160 bytes at the full count.
 			announce_bytes: 16 << 20,
-			live_edges: None,
+			live_edges: Some(256 << 20),
 		}
 	}
 }

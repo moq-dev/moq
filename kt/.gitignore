@@ -8,5 +8,8 @@ local.properties
 moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/
 moq-ffi/src/jvmMain/resources/
 moq-ffi/src/androidMain/jniLibs/
-moq-ffi/src/androidMain/resources/
+moq-ffi/src/main/resources/
 moq/src/jvmAndAndroidTest/kotlin/dev/moq/docs/Samples.kt
+
+# Staged by sh/kt/android-test.sh.
+android-test/src/main/jniLibs/

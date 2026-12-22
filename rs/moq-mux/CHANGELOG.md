@@ -14,7 +14,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container::mp4::Reader` indexes a regular or fragmented MP4 through a `Read + Seek`: each audio and video `Track` lists its catalog entry (`Config`), timescale, and `Sample`s with their file offset, size, presentation and decode times, duration, and keyframe flag, after the track's edit list, and `Reader::read` fetches one sample. An edit's end keeps the B-frames that present before it, with the pictures past the end they decode against. A caller can seek, loop, and pace a file from it. Each sample must lie within one `mdat`, and the sample tables must agree on the sample count and name the track's one sample description (an index of 0 is taken as it, as the fMP4 import takes it). Sample counts are checked against the file's length, so the index grows linearly with the file, a `moov` may hold 128 MiB, and repeated `udta` and `meta` boxes that mp4-atom refuses are skipped. A track that is neither audio nor video, in a codec moq-mux doesn't carry, whose sample entry the catalog can't describe (several sample descriptions, a cubemap projection), or whose media lies in another file is left out and listed by `Reader::skipped` as a `Skipped` with its handler, codec, and error.
 - `container::mp4::Import` and `import::ContainerFormat::Mp4` (`"mp4"`) publish an MP4 fed in chunks, as the fMP4 import does a fragmented one, with the tracks, samples, and times `Reader` indexes: a regular file with its `moov` first or last, and a fragmented one, whether its `moov` lists samples too (ffmpeg's `frag_keyframe` without `empty_moov`) or none, and whether its fragments count their data offsets from the `moof` or from the file's start. A track `Reader` skips is skipped, and the file is refused only when every track is. The import walks the `moov`'s sample tables as it publishes rather than indexing them, so a long constant-bitrate file, whose one-size table lists far more samples than its `moov` has bytes, streams as `Reader` indexes it. The clock anchors when the first sample is ready to publish, not when the `moov` arrives. Audio groups open at the first video track's keyframes, wherever the file stores them, and each second without a keyframe to follow. New `isobmff::Error` variants `MoovTooLarge`, `BoxPastEnd`, `InvalidSampleTable`, `TooManyFileSamples`, `SampleOutsideMedia`, and `ExternalData` report what the reader and the import refuse or skip. The import alone holds up to 64 MiB of media ahead of a `moov` that comes last, and refuses more with `MediaBeforeMoov`, and refuses fragmented audio that resumes behind the video keyframes it keeps with `AudioBehindKeyframes`. Dropping it before `finish` leaves its tracks unfinished, as the other importers do.
 - `catalog::Producer::sent` returns one media track's counters, as `stats` reports them, without building the map of every track.
+- `json::Subscribing` builds a `json::Consumer` without the `async` feature: `Subscribing::from_track` and `Subscribing::from_entry` are the poll counterparts of `Consumer::from_track` and `Entry::subscribe`, resolving through `poll_ok` or as a `kio::Task`. An unsupported mode or escaping `broadcast` reference is refused at construction.
 - `container::isobmff::{Error, Result}` name the error fragmented MP4, CMAF, and regular MP4 share. `container::fmp4::{Error, Result}` re-export them, so existing code is unchanged.
+
+### Changed
+
+- MKV import accepts a video `Block` followed by other `BlockGroup` fields, as `ffmpeg -c copy` writes variable-frame-rate video. It holds the block, at most 32 MiB, until its group ends, and refuses a larger one with the new `mkv::Error::HeldBlockTooLarge`. `mkv::Error::TrailingReference` is no longer returned and is deprecated.
+- The MSF catalog lists a rendition whose `broadcast` is a shorter suffix of the catalog's path, such as `composition` from `composition/composition`, instead of leaving it out. Readers before `moq-mux` 0.22.5 and `@moq/watch` 0.22.1 play such a track from the catalog's own broadcast, so upgrade players first.
+- A legacy, LOC, or raw AC-3 or E-AC-3 track's frames state their duration from each syncframe header, as FLV import already did, so a decoder that releases two periods together no longer stretches the second one's timing.
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.3...moq-mux-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.2...moq-mux-v0.22.3) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.1...moq-mux-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, kio, moq-json
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.0...moq-mux-v0.22.1) - 2026-12-07
+
+### Fixed
+
+- *(mux)* seed the fuzz module from fixtures inside the crate
 
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.25...moq-mux-v0.22.0) - 2026-12-06
 

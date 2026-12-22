@@ -1,5 +1,6 @@
-# Clippy reads the nearest clippy.toml above each crate, so this bans direct clock
-# reads and timers across the workspace; a crate with its own file replaces it whole.
+# The workspace's one Clippy policy, banning direct clock reads and timers. Clippy reads
+# only the nearest clippy.toml above each crate, so a crate with its own file would drop
+# all of this: put an `expect` on the exception instead.
 # Everything else reads the ambient clock: tests run on its simulator or paused tokio,
 # and real-I/O tests bound their waits with it. Only clock backends, explicit
 # measurements, and std clocks handed to third-party APIs touch the host clock,
@@ -20,6 +21,10 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()", allow-invalid = true },
     { path = "tokio::time::interval_at", reason = "use the ambient clock: kio::clock::interval_at()", allow-invalid = true },
     { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99, use try_update instead" },
+    { path = "serde_json::Map::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::Map::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
 ]
 
 disallowed-types = [
@@ -30,9 +35,10 @@ disallowed-types = [
     { path = "tokio::time::Interval", reason = "use kio::clock::Interval", allow-invalid = true },
 ]
 
-# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s, `Mutex`'s, and a channel's.
 await-holding-invalid-types = [
     { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::MutexGuard", reason = "release kio's mutex before awaiting" },
     { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
     { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
 ]

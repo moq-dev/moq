@@ -53,26 +53,28 @@ impl Identity {
 	}
 }
 
-/// A fresh identity a wire session mints for a route whose wire delivered none.
+/// Constructors for wire protocols, which carry whether a session minted an identity.
 ///
-/// Only protocol sessions should call this; applications name identities via
-/// [`Identity::random`] or parsing.
-pub fn minted() -> Identity {
-	Identity {
-		text: random().into(),
-		minted: true,
-	}
-}
+/// Applications name identities via [`Identity::random`] or parsing instead.
+#[cfg(any(test, feature = "_wire"))]
+pub mod wire {
+	use super::{Identity, InvalidIdentity, random};
 
-/// An identity decoded off a wire, preserving whether a session minted it.
-///
-/// Only wire decoders should call this; applications parse named identities via
-/// [`FromStr`].
-pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
-	Ok(Identity {
-		minted,
-		..text.parse()?
-	})
+	/// A fresh identity a wire session mints for a route whose wire delivered none.
+	pub fn minted() -> Identity {
+		Identity {
+			text: random().into(),
+			minted: true,
+		}
+	}
+
+	/// An identity decoded off a wire, preserving whether a session minted it.
+	pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
+		Ok(Identity {
+			minted,
+			..text.parse()?
+		})
+	}
 }
 
 /// 128 random bits as hex, from the ambient generator so a simulated run replays them.

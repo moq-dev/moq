@@ -1,10 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { ProtocolViolation, SessionCode } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin } from "../mock.ts";
+import { ALPN_07 } from "../lite/version.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { encodeVarint, Stream } from "../stream.ts";
@@ -14,6 +16,8 @@ import { wireOf } from "../wire.ts";
 import { Connection } from "./connection.ts";
 import { encodeDatagram, ObjectDatagram } from "./datagram.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const ALL: IetfVersion[] = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23];
 
@@ -244,6 +248,64 @@ test("a relay answers a mixed name from its stream track over IETF", async () =>
 			expect(await settlesWithin(reader.recv(), clock, Duration.millis(500))).toBe(false);
 		} finally {
 			subscriber.close();
+			reader.close();
+			for (const peer of viewers) await peer.close();
+			requests.close();
+			await routing;
+			for (const peer of peers) await peer.close();
+			relay.close();
+			source.close();
+		}
+	}
+});
+
+// A relay asks its lite-07 upstream for a datagram-only name's datagram track once the stream
+// track is not found there, so an IETF subscriber reaches it with nobody else reading it, and a
+// stream subscription of the name is answered from it too.
+test("a relay serves a lite-07 datagram-only track over IETF", async () => {
+	for (const alpn of [ALPN.DRAFT_18, ALPN.DRAFT_22, ALPN.DRAFT_23]) {
+		using _clock = manual();
+		const source = new Origin();
+		const relay = new Origin();
+		const path = Path.from("relayed");
+		const publication = source.route(path, { hidden: true });
+		const datagrams = defined(
+			publication.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI, priority: 3 }),
+		);
+		publication.announce();
+		const upstream = createMockTransportPair(ALPN_07);
+		const url = new URL("https://localhost/relayed");
+		const peers = await Promise.all([
+			connect({ url, transport: upstream.client }),
+			accept({ url, transport: upstream.server, publish: source.consume() }),
+		]);
+		const original = wireOf(peers[0]).consume(path);
+		const requests = relay.claim(path);
+		const cursor = requests.requested();
+		const routing = (async () => {
+			for await (const request of cursor) request.serve(original);
+		})();
+		const downstream = createMockTransportPair(alpn);
+		const viewers = await Promise.all([
+			connect({ url, transport: downstream.client }),
+			accept({ url, transport: downstream.server, publish: relay.consume() }),
+		]);
+		const remote = wireOf(viewers[0]).consume(path);
+		const reader = remote.datagrams("audio");
+		reader.setPriority(2);
+		try {
+			const status = await remote.track("audio").info();
+			expect(status.timescale).toBe(Timescale.MILLI);
+			const info = await reader.info();
+			expect(info.timescale).toBe(Timescale.MILLI);
+			while (datagrams.priority.peek() !== 2) await datagrams.priority.changed();
+			datagrams.write({ timestamp: Timestamp.fromMillis(4), payload: Uint8Array.of(7) });
+			const received = await reader.recv();
+			expect(received?.timestamp?.asMillis()).toBe(4);
+			expect(received?.payload).toEqual(Uint8Array.of(7));
+			reader.close();
+			while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
+		} finally {
 			reader.close();
 			for (const peer of viewers) await peer.close();
 			requests.close();

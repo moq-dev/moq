@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::connection::{route::One, sent_packets::MAX_ACK_ONLY};
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use rand::{SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,12 +34,7 @@ impl Machine for History {
 
 		let addr = SocketAddr::from(([127, 0, 0, 1], 443));
 		let data = PathData::new(addr, true, Some(1400), 0, now, 0, &transport::Config::default());
-		let mut path = Path::<One>::new(
-			data,
-			NumberSpaces::with_handshake(now),
-			PacketNumberFilter::new(&mut rng),
-			(),
-		);
+		let mut path = Path::<One>::new(data, Spaces::with_handshake(now), PacketNumberFilter::new(&mut rng), ());
 		let mut last = None;
 		for &e in &self.0 {
 			let space = &mut path.spaces[SpaceId::Data];
@@ -74,6 +69,7 @@ impl Machine for History {
 					path.prev = Some(Box::new((
 						ConnectionId::new(&[1]),
 						std::mem::replace(&mut path.data, new),
+						None,
 					)));
 				}
 				Event::RemoveFirst | Event::RemoveLast => {
@@ -134,9 +130,9 @@ impl Explore for History {
 #[test]
 fn migration_conserves_flight() {
 	use Event::*;
-	kla::checker(History::default()).check().unwrap();
+	klaw::checker(History::default()).check().unwrap();
 	assert!(
-		kla::checker(History::default())
+		klaw::checker(History::default())
 			.find(|s, _| s.0 == [Data, Migrate, Padding, RemoveFirst, Discard])
 			.unwrap()
 			.is_some()

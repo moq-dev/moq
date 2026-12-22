@@ -5,7 +5,7 @@ const STEREO: usize = 2;
 /// A read whose device callback is `out` alone.
 fn pull(cons: &mut Consumer, out: &mut [f32], now: Instant) -> Read {
 	let frames = out.len() / STEREO;
-	cons.read_at(out, now, frames)
+	cons.read_at(out, now, frames, frames)
 }
 
 fn queue(input_rate: u32, output_rate: u32, capacity: Duration) -> (Producer, Consumer) {
@@ -159,7 +159,7 @@ fn a_chunk_longer_than_the_capacity_is_heard() {
 		},
 	);
 	cons.start();
-	// The cubic filter lags its input by a few frames, which at 1 Hz is
+	// The sub-audio interpolation filter lags its input by a few frames, which at 1 Hz is
 	// seconds, so only the last second is past it.
 	let mut out = vec![0.0; 48_000 * STEREO];
 	for second in 0..6 {
@@ -190,7 +190,7 @@ fn neither_end_queues_for_an_absent_other() {
 	);
 	assert_eq!(prod.push(&[0.5; 2 * STEREO]), Push::NotReady);
 	let mut out = [1.0; 4 * STEREO];
-	assert_eq!(cons.read(&mut out), Read::Ok);
+	assert_eq!(cons.read(&mut out), Read::NotReady);
 	assert_eq!(out, [0.0; 4 * STEREO], "primed with silence");
 
 	let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_millis(100));
@@ -749,16 +749,19 @@ fn a_refill_waits_for_the_whole_callback() {
 	let callback = 4096;
 	assert_eq!(prod.push(&pcm), Push::Ok);
 	let now = host();
-	while !matches!(cons.read_at(&mut out, now, callback), Read::Underflow { .. }) {}
+	while !matches!(cons.read_at(&mut out, now, callback, callback), Read::Underflow { .. }) {}
 	// 60 ms covers one window and a slice, but not the 85 ms callback.
 	for _ in 0..3 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
-	assert_eq!(cons.read_at(&mut out, now, callback), Read::Underflow { frames: 0 });
+	assert_eq!(
+		cons.read_at(&mut out, now, callback, callback),
+		Read::Underflow { frames: 0 }
+	);
 	for _ in 0..2 {
 		assert_eq!(prod.push(&pcm), Push::Ok);
 	}
-	assert_eq!(cons.read_at(&mut out, now, callback), Read::Ok);
+	assert_eq!(cons.read_at(&mut out, now, callback, callback), Read::Ok);
 }
 
 /// Nothing trailing the clock was heard before the first audio plays on
@@ -1240,7 +1243,7 @@ fn a_delay_below_the_cushion_settles_rather_than_cycling() {
 				prod.due_frame(end + 2_400, 9_600);
 				sent = end;
 			}
-			let read = cons.read_at_frame(&mut out, now + 1_008, read);
+			let read = cons.read_at_frame(&mut out, now + 1_008, read, read);
 			if now >= rate as usize {
 				assert_eq!(read, Read::Ok, "{packet}: frame {now}");
 			}
@@ -1256,4 +1259,138 @@ fn a_delay_below_the_cushion_settles_rather_than_cycling() {
 		let lag = cons.lag(0).0 as f64 * 1000.0 / rate as f64;
 		assert!((0.0..=40.0).contains(&lag), "{packet}: {lag} ms behind");
 	}
+}
+
+#[test]
+fn a_clock_reanchored_after_a_long_mute_still_plays() {
+	let (mut prod, mut cons, pcm) = tone(192_000, Duration::ZERO);
+	let now = prod.base + Duration::from_secs(30_000);
+	prod.push(&pcm);
+	prod.due(now + Duration::from_millis(20), Duration::ZERO);
+	let mut out = vec![0.0; pcm.len()];
+	assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
+	assert_eq!(out, pcm);
+}
+
+#[test]
+fn pending_conversion_is_part_of_the_audible_queue() {
+	let (mut prod, _) = queue(96_000, 48_000, Duration::from_secs(1));
+	prod.push(&[1.0; 192 * STEREO]);
+	assert_eq!(prod.heard_in(prod.base), Duration::from_millis(52));
+}
+
+#[test]
+fn downsampling_rejects_a_tone_above_nyquist() {
+	let (mut prod, mut cons) = queue(96_000, 48_000, Duration::from_secs(1));
+	let input: Vec<_> = (0..9600)
+		.flat_map(|i| [(std::f32::consts::TAU * i as f32 / 3.0).sin(); STEREO])
+		.collect();
+	prod.push(&input);
+	let mut out = vec![0.0; 6000 * STEREO];
+	assert_eq!(cons.read(&mut out), Read::Ok);
+	assert!(out[3000 * STEREO..].iter().all(|s| s.abs() < 0.01));
+}
+
+#[test]
+fn a_late_resume_skips_only_the_cushion_after_the_tail() {
+	let (mut prod, mut cons, _) = tone(48_000, Duration::from_millis(50));
+	prod.push(&[0.25; 960 * STEREO]);
+	prod.silence();
+	prod.resume();
+	prod.push(&[0.5; 960 * STEREO]);
+	// The next utterance should already have begun. Keep the 20 ms
+	// tail but skip all 30 ms of its remaining comfort cushion.
+	prod.due_frame(LATENCY + 960, 0);
+	let mut out = vec![0.; (LATENCY + 1920) * STEREO];
+	cons.read_at_frame(&mut out, 0, LATENCY + 1920, LATENCY + 1920);
+	assert_eq!(&out[LATENCY * STEREO..(LATENCY + 960) * STEREO], &[0.25; 960 * STEREO]);
+	assert_eq!(&out[(LATENCY + 960) * STEREO..], &[0.5; 960 * STEREO]);
+	assert_eq!(cons.comfort(), 0);
+}
+
+#[test]
+fn a_device_rebuild_keeps_the_background_and_excludes_holes() {
+	let (mut prod, mut cons, _) = tone(48_000, Duration::from_millis(50));
+	prod.tag_device(&mut cons);
+	prod.push(&[0.0002; 960 * STEREO]);
+	prod.push_pcm(&[0.; 1920 * STEREO], true);
+	prod.silence();
+	let mut out = vec![0.; (LATENCY + 3840) * STEREO];
+	cons.read(&mut out);
+	assert!(noise(&out[(LATENCY + 2880) * STEREO..]));
+	let (mut new, mut reader, _) = tone(44_100, Duration::from_millis(50));
+	new.carry(&prod, &mut reader);
+	reader.read(&mut out);
+	assert!(noise(&out));
+}
+
+#[test]
+#[ignore = "uses the audio-quality detector via Bun, run by just test audio-properties"]
+fn audio_properties_native_clicks() {
+	use std::io::Write;
+	use std::process::{Command, Stdio};
+	let mut child = Command::new("bun")
+		.current_dir(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+		.args(["../../test/audio-properties.ts", "clicks"])
+		.stdin(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let (mut prod, mut cons, _) = tone(48_000, Duration::from_millis(50));
+	prod.tag_device(&mut cons);
+	cons.smooth();
+	let mut samples = Vec::new();
+	let mut now = 0;
+	let mut render = |frames: usize| {
+		let mut out = vec![0.; frames * STEREO];
+		cons.read_at_frame(&mut out, now, frames, frames);
+		now += frames;
+		samples.extend(out.into_iter().step_by(STEREO));
+	};
+	let wave: Vec<_> = (0..1920)
+		.flat_map(|n| [0.4 * (n as f32 * std::f32::consts::TAU * 200. / 48000.).sin(); STEREO])
+		.collect();
+	prod.push(&wave);
+	prod.due_frame(LATENCY + 1920, 0);
+	render(LATENCY + 2400);
+	prod.push(&[-0.4; 2880 * STEREO]);
+	prod.push_pcm(&[0.; 960 * STEREO], true);
+	prod.push(&[0.3; 960 * STEREO]);
+	prod.silence();
+	prod.due_frame(4800 + 4800, 0);
+	render(5760);
+	prod.resume();
+	prod.push(&[-0.3; 4800 * STEREO]);
+	prod.due_frame(10560 + LATENCY + 4800, 0);
+	render(LATENCY + 960);
+	// Lead the clock by a window, wait, then snap across a polarity change.
+	prod.due_frame(10560 + LATENCY + 4800 + 2400, 0);
+	render(2880);
+	prod.push(&[0.3; 4800 * STEREO]);
+	prod.due_frame(16800 + 4800, 0);
+	render(960);
+	let mut tail = vec![0.; fade::length(48_000) * STEREO];
+	cons.fade.as_ref().unwrap().remove(&mut tail, 1.);
+	samples.extend(tail.into_iter().step_by(STEREO));
+	samples.extend([0.; 480]);
+	assert!(
+		samples.iter().any(|&x| x > 0.39)
+			&& samples.contains(&-0.4)
+			&& samples.contains(&0.3)
+			&& samples.contains(&-0.3)
+	);
+	// A late resume goes directly from the old tail into a new utterance.
+	let (mut prod, mut cons, _) = tone(48_000, Duration::from_millis(50));
+	cons.smooth();
+	prod.push(&[0.25; 960 * STEREO]);
+	prod.silence();
+	prod.resume();
+	prod.push(&[-0.25; 960 * STEREO]);
+	prod.due_frame(LATENCY + 960, 0);
+	let mut out = vec![0.; (LATENCY + 2400) * STEREO];
+	cons.read_at_frame(&mut out, 0, LATENCY + 2400, LATENCY + 2400);
+	assert!(out.contains(&-0.25));
+	samples.extend(out.into_iter().step_by(STEREO));
+	let bytes: Vec<_> = samples.into_iter().flat_map(f32::to_ne_bytes).collect();
+	child.stdin.take().unwrap().write_all(&bytes).unwrap();
+	assert!(child.wait().unwrap().success());
 }

@@ -269,10 +269,7 @@ static moq_token_watch *check_tokens(moq_session *session)
 	ok(moq_tokens_watch(tokens, "extra", &extra), "watch extra");
 	moq_token_watch *late = NULL;
 	ok(moq_tokens_watch(tokens, "extra", &late), "watch late");
-	result initial = {0};
-	moq_task *task = moq_token_watch_next(extra, on_token_status, &initial);
-	moq_token_status *status = await(&initial, "initial status");
-	moq_task_free(task);
+	moq_token_status *status = moq_token_watch_status(extra);
 	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_PENDING && !status->grant);
 	moq_token_status_free(status);
 
@@ -280,7 +277,7 @@ static moq_token_watch *check_tokens(moq_session *session)
 	moq_string_list both = {items, 2};
 	ok(moq_tokens_set(tokens, &both), "set tokens");
 	result changed = {0};
-	task = moq_token_watch_next(extra, on_token_status, &changed);
+	moq_task *task = moq_token_watch_changed(extra, on_token_status, &changed);
 	status = await(&changed, "extra verdict");
 	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_REFUSED && !status->grant);
 	CHECK(status->verdict.refused.error.tag == MOQ_ERROR_UNSUPPORTED);
@@ -288,7 +285,7 @@ static moq_token_watch *check_tokens(moq_session *session)
 	moq_task_free(task);
 
 	result delayed = {0};
-	task = moq_token_watch_next(late, on_token_status, &delayed);
+	task = moq_token_watch_changed(late, on_token_status, &delayed);
 	status = await(&delayed, "late verdict");
 	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_REFUSED && !status->grant);
 	moq_token_status_free(status);
@@ -296,7 +293,7 @@ static moq_token_watch *check_tokens(moq_session *session)
 
 	moq_token_watch_cancel(setup);
 	result cancelled = {0};
-	task = moq_token_watch_next(setup, on_token_status, &cancelled);
+	task = moq_token_watch_changed(setup, on_token_status, &cancelled);
 	CHECK(pump(&cancelled.done, 5000));
 	CHECK(cancelled.error && cancelled.error->tag == MOQ_ERROR_CANCELLED);
 	moq_error_free(cancelled.error);
@@ -643,7 +640,7 @@ int main(int argc, char **argv)
 
 	ok(moq_broadcast_producer_close(broadcast), "broadcast close");
 	result shutdown = {0};
-	task = moq_token_watch_next(late_watch, on_token_status, &shutdown);
+	task = moq_token_watch_changed(late_watch, on_token_status, &shutdown);
 	moq_session_cancel(session, 0);
 	CHECK(pump(&shutdown.done, 5000));
 	CHECK(shutdown.error && shutdown.error->tag == MOQ_ERROR_CLOSED);

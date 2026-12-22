@@ -30,7 +30,7 @@ the report-only weekly step exist. What remains:
   `"auto"` delay the shared target is the deepest track's, so late video
   raises audio latency too, which is expected, not a failure. Since
   2026-11-13 audio trails the clock by at most its 200 ms `stretch`
-  threshold and snaps onto it past that (`doc/concept/audio-jitter.md`), so
+  threshold and snaps onto it past that (`doc/concept/audio-jitter/SPEC.md`), so
   these rows budget the audio it skips rather than forbid it.
 - A ceiling that only a player or relay fix would make useful (the downgrade
   and upgrade times [moq-dev/moq#11008](https://github.com/moq-dev/moq/pull/11008)
@@ -55,9 +55,8 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: seven scheduled runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check `gh run list --workflow weekly.yml --branch main --event schedule` and count retained pre-split runs from `nightly.yml` too).
+- moq-dev/moq: seven scheduled runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check `gh run list --workflow weekly.yml --branch main --event schedule` and count retained pre-split runs from `nightly.yml` too). Leave out runs from between [#12313](https://github.com/moq-dev/moq/pull/12313) and the fix for [#12820](https://github.com/moq-dev/moq/issues/12820): they report `0` switches and no downgrade or upgrade time.
 
 ## Related
 
 - [Probe up to a target bitrate](/quest/parked/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures
-- [ViSQOL grading](/quest/0.22.x/audio-playout-quality/visqol.md) - adds a quality score to the same harness

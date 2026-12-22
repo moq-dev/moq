@@ -239,7 +239,9 @@ mod threaded {
 		while let Some(req) = requests.blocking_recv() {
 			match req {
 				Request::Encode { frame, resp } => {
-					let encoded = encoder.encode(&frame).and_then(|()| collect(&mut encoder, &queue));
+					// Waiting for input can release earlier frames even if this frame times out.
+					let result = encoder.encode(&frame);
+					let encoded = result.and(collect(&mut encoder, &queue));
 					let _ = resp.send(encoded);
 				}
 				Request::Cut { resp } => {

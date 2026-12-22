@@ -12,11 +12,12 @@
  * start); every other tile is muted. No tile is active until the viewer picks one.
  *
  * Preview policy: a broadcast advertising a `thumbnail` still shows it while
- * idle, read once each time the tile comes on screen, and plays video only while
+ * idle, refreshed each time the tile comes on screen, and plays video only while
  * the tile is hovered, keyboard-focused or, on touch, tapped (muted unless it is
  * the active tile, whose sound plays either way). Letting go releases
  * the video and restores a fresh still. Offscreen tiles drop their connection,
- * so they hold no subscription at all. See preview.ts.
+ * so they hold no subscription at all, except the active tile, which keeps its
+ * sound and stats. See preview.ts.
  *
  * The per-stream metadata rides on a separate `meta.json` track within the active
  * broadcast (advertised in the catalog's `metadata` list); we subscribe to it off
@@ -214,23 +215,25 @@ function createTile(name: string): WatchTile {
 	});
 
 	const read = new Signals.Signal(false);
-	const thumbnail = new Thumbnail.Source({ broadcast: watch.broadcast, enabled: read, box });
+	const thumbnail = new Thumbnail.Source({ broadcast: watch.broadcast, target: box });
 	effects.cleanup(() => thumbnail.close());
+	const reader = new Thumbnail.Reader({ source: thumbnail, enabled: read });
+	effects.cleanup(() => reader.close());
 
 	effects.run((effect) => {
 		const known = effect.get(watch.broadcast.out.catalog) !== undefined;
 		const view = preview({
 			visible: effect.get(visible),
-			thumbnail: known ? effect.get(thumbnail.out.selected) !== undefined : undefined,
+			thumbnail: known ? effect.get(thumbnail.out.track) !== undefined : undefined,
 			// The active tile keeps its sound while it shows the still; only a preview plays video.
 			engaged: engaged(name, {
 				hovered: effect.get(hovered),
 				focused: effect.get(focused),
 				active: effect.get(active),
 			}),
+			active: effect.get(active)?.name === name,
 		});
-		// Offscreen, the tile drops its connection and with it every subscription, audio included,
-		// while its mute and activation stay as the viewer left them.
+		// Offscreen, a tile drops its connection and with it every subscription.
 		watch.connection.enabled.set(view.connect);
 		read.set(view.read);
 		// "never" releases the video subscription.
@@ -243,14 +246,14 @@ function createTile(name: string): WatchTile {
 
 	// Size the still before it loads, so the tile doesn't jump when it arrives.
 	effects.run((effect) => {
-		const config = effect.get(thumbnail.out.selected)?.[1];
+		const config = effect.get(thumbnail.out.config);
 		if (!config) return;
 		still.width = config.width;
 		still.height = config.height;
 	});
 
 	effects.run((effect) => {
-		const image = effect.get(thumbnail.out.image);
+		const image = effect.get(reader.out.image);
 		if (!image) {
 			still.removeAttribute("src");
 			return;
@@ -363,10 +366,14 @@ tilesEffect.run((effect) => {
 	for (const name of list) {
 		if (!tiles.has(name)) tiles.set(name, createTile(name));
 	}
-	// Keep DOM order matching the sorted list (append moves existing nodes).
+	// Keep DOM order matching the sorted list. Tiles already in place stay put, since moving a node
+	// drops the keyboard focus inside it, which would end its preview.
+	let next = playersContainer.firstElementChild;
 	for (const name of list) {
 		const t = tiles.get(name);
-		if (t) playersContainer.append(t.el);
+		if (!t) continue;
+		if (t.el === next) next = next.nextElementSibling;
+		else playersContainer.insertBefore(t.el, next);
 	}
 
 	$("players-empty").hidden = list.length > 0;

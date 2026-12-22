@@ -1,16 +1,17 @@
 // A publisher accounts for every group start, and a reader learns the same groups and gaps
 // whether it reads the publisher directly, through a cold relay copy, or through a copy a
 // latest-group reader warmed first. Mirrors the Rust
-// `rs/moq-net/tests/integration/publisher_accounting.rs`, case for case.
+// `rs/moq-net/tests/integration/publisher_accounting.rs`, case for case, except that the JS cache
+// evicts only by idle time: its expiry cases stand in for the Rust byte-budget ones.
 //
 // Each case runs a publisher script and reads the track from the oldest key with an ordered and
 // an arrival reader, at zero, one, and two relay hops, warmed or not, and every read must match
 // the case's expected items.
 import { expect, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
@@ -23,6 +24,8 @@ import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Finished, Item, Producer, Requests, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const TIMEOUT = Duration.millis(10_000);
 // Long enough for every reader to park on whatever it still waits for, past a relay's arrival
@@ -43,16 +46,22 @@ type Step =
 	// Close the `Requests` handle `create` holds, the last one in cases with no handler.
 	| "release"
 	| "finish"
+	// Close the finished producer, so the track closes cleanly.
+	| "close"
 	// Keep a `Requests` handle that names every fill's groups dropped.
 	| "drop"
 	// Keep a `Requests` handle that refuses every fill for now, recording nothing.
 	| "refuse"
 	// Keep a `Requests` handle that lets every fill go unanswered.
-	| "ignore";
+	| "ignore"
+	// Wait out the pool's idle window and the sweep trailing it, so the cache keeps only the live edge.
+	| "expire"
+	// Have a reader ask for `[start, end)` alone and learn that it is not found.
+	| { ask: [number, number] };
 
 type Case = {
 	name: string;
-	// The publisher's pool idle window, so a short one evicts once the clock passes it.
+	// The publisher's pool idle window, so a short one evicts once an `expire` step passes it.
 	expiry?: Duration;
 	// The time both readers start from, or the oldest key.
 	time?: number;
@@ -65,8 +74,6 @@ type Case = {
 	ordered: string[];
 	// A live join with its own budget instead of reading every group, widened before `after`.
 	join?: Join;
-	// Where JS reads differently from Rust, what it reads instead: asserted, so a fix shows up here.
-	known?: Known[];
 };
 
 // A live join from the oldest group whose readers widen its budget once `early` is read.
@@ -82,22 +89,39 @@ function joining(max: Duration): Subscription {
 	return everyRange({ ranges: [{ start: { live: { min: null, max } } }] }, { order: "ascending" });
 }
 
-// A known divergence from Rust at `links` hops, whether warmed or not.
-type Known = { links: number; early: string[]; ordered: string[] };
-
 class Publisher {
 	producer?: Producer;
 	finished?: Finished;
 	writer?: Requests;
 	handlers: Requests[] = [];
 
-	constructor(producer: Producer) {
+	#clock: ReturnType<typeof manual>;
+	#expiry: Duration;
+
+	constructor(producer: Producer, clock: ReturnType<typeof manual>, expiry: Duration) {
 		this.producer = producer;
+		this.#clock = clock;
+		this.#expiry = expiry;
 	}
 
-	run(steps: Step[]): void {
+	async #ask(start: number, end: number): Promise<void> {
+		const range = { start: BigInt(start), end: BigInt(end - 1) };
+		const reader = defined(this.producer)
+			.subscribe(everyRange(withMax({ ranges: [range], delay: { max: HOUR } }), { order: "ascending" }))
+			.ordered();
+		try {
+			const item = await this.#clock.drive(timeout(TIMEOUT, reader.nextItem()));
+			expect(item ? describe(item) : "end").toBe(`gap ${start}..${end} not found`);
+		} finally {
+			reader.close();
+		}
+	}
+
+	async run(steps: Step[]): Promise<void> {
 		for (const step of steps) {
-			if (typeof step === "object" && "create" in step) {
+			if (step === "expire") await this.#clock.advance(this.#expiry.mul(2).add(Duration.millis(2_000)));
+			else if (typeof step === "object" && "ask" in step) await this.#ask(...step.ask);
+			else if (typeof step === "object" && "create" in step) {
 				this.writer ??= (this.producer ?? defined(this.finished)).requests();
 				this.writer.createGroup(frame(step.create)).finish();
 			} else if (typeof step === "object" && "dropGroups" in step) {
@@ -112,6 +136,8 @@ class Publisher {
 			} else if (step === "finish") {
 				this.finished = defined(this.producer).finish();
 				this.producer = undefined;
+			} else if (step === "close") {
+				defined(this.finished).close();
 			} else {
 				const requests = defined(this.producer).requests();
 				this.handlers.push(requests);
@@ -208,18 +234,16 @@ function relay(serve: () => BroadcastConsumer, cleanup: (() => void)[]): OriginP
 
 // The ordered reads before and after `after`, and the arrival reader's groups.
 async function read(c: Case, links: number, warm: boolean): Promise<[string[], string[], string[]]> {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const cleanup: (() => void)[] = [];
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
 	hooks.poolTrack(producer, new cache.Pool({ expiry: c.expiry ?? cache.DEFAULT_EXPIRY }));
-	const source = new Publisher(producer);
+	const expiry = c.expiry ?? cache.DEFAULT_EXPIRY;
+	const source = new Publisher(producer, clock, expiry);
 	try {
-		source.run(c.before);
-		// Past the idle window and the sweep trailing it, so the cache keeps only the live edge.
-		if (c.expiry) await clock.advance(c.expiry.mul(2).add(Duration.millis(2_000)));
+		await source.run(c.before);
 
 		let broadcast: BroadcastConsumer;
 		if (links === 0) {
@@ -281,7 +305,7 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 			for (const reader of [ordered, arrival]) reader.update(joining(c.join.widened));
 			await clock.advance(SETTLE);
 		}
-		source.run(c.after);
+		await source.run(c.after);
 		try {
 			await clock.drive(timeout(TIMEOUT, Promise.all([orderedTask, arrivalTask])));
 		} catch (err) {
@@ -295,7 +319,6 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		for (const close of cleanup.reverse()) close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 }
 
@@ -307,10 +330,8 @@ async function check(c: Case): Promise<void> {
 	for (const links of [0, 1, 2]) {
 		for (const warm of [false, true]) {
 			const [early, ordered, arrived] = await read(c, links, warm);
-			const known = c.known?.find((known) => known.links === links);
-			const want = known ?? c;
 			const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
-			if (!same(early, want.early) || !same(ordered, want.ordered) || !same(arrived, wantArrived)) {
+			if (!same(early, c.early) || !same(ordered, c.ordered) || !same(arrived, wantArrived)) {
 				wrong.push(
 					`${links} links, warm ${warm}: early ${JSON.stringify(early)}, ordered ${JSON.stringify(ordered)}, arrived ${JSON.stringify(arrived)}`,
 				);
@@ -318,6 +339,29 @@ async function check(c: Case): Promise<void> {
 		}
 	}
 	expect(wrong, `${c.name}: want early ${JSON.stringify(c.early)}, ordered ${JSON.stringify(c.ordered)}`).toEqual([]);
+}
+
+function fillDrops(drops: number, joined: boolean): Case {
+	const starts = Array.from({ length: drops }, (_, n) => 3 * (n + 1));
+	const gaps = joined
+		? [`gap 3..${3 * drops + 1} not found`]
+		: starts.map((start) => `gap ${start}..${start + 1} not found`);
+	// The append takes the live edge from the created group, which is idle long enough to expire.
+	const early = [...gaps, "gap 1000..1001 not found", "group 2000"];
+	return {
+		name: `${drops} separate fill drops`,
+		expiry: Duration.millis(60_000),
+		before: [
+			{ create: 1000 },
+			"drop",
+			...starts.map((start): Step => ({ ask: [start, start + 1] })),
+			"expire",
+			{ append: 2000 },
+		],
+		after: ["finish"],
+		early,
+		ordered: [...early, "end"],
+	};
 }
 
 const cases: Case[] = [
@@ -383,6 +427,12 @@ const cases: Case[] = [
 		early: ["gap 2..4 not found", "group 6"],
 		ordered: ["gap 2..4 not found", "group 6", "end"],
 	},
+	// Separate fill drops the pool forgot stay not found once an append passes them, while the keys
+	// between them, which no reader asked for, are skipped. A track keeps 64 such drops: one more
+	// joins them all into a single span, whose keys are all not found.
+	fillDrops(2, false),
+	fillDrops(64, false),
+	fillDrops(65, true),
 	// A fill handler dropping every key is what a reader learns of each missed key.
 	{
 		name: "dropping handler",
@@ -422,15 +472,63 @@ const cases: Case[] = [
 	{
 		name: "evicted",
 		expiry: Duration.millis(1_000),
-		before: [{ append: 0 }, { append: 1 }, { append: 2 }, { append: 3 }, { append: 4 }],
+		before: [{ append: 0 }, { append: 1 }, { append: 2 }, { append: 3 }, { append: 4 }, "expire"],
 		after: ["finish"],
 		early: ["gap 0..4 not found", "group 4"],
 		ordered: ["gap 0..4 not found", "group 4", "end"],
-		known: [
-			// A read of the publisher, through the front or `producer.subscribe` alike, reports no gap
-			// for the groups the cache let go of before it subscribed.
-			{ links: 0, early: ["group 4"], ordered: ["group 4", "end"] },
-		],
+	},
+	// Only group 1 expired, with no fill handler to bring it back: a gap on every path. The skips
+	// before and after it survive.
+	{
+		name: "expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 1 }, { append: 3 }, "expire"],
+		after: ["finish"],
+		early: ["gap 1..2 not found", "group 3"],
+		ordered: ["gap 1..2 not found", "group 3", "end"],
+	},
+	// Groups created through a released `Requests` handle that the pool expired are gaps too: the
+	// publisher produced them, so no reader waits on them.
+	{
+		name: "created then expired",
+		expiry: Duration.millis(1_000),
+		before: [{ create: 0 }, { create: 1 }, "release", "expire"],
+		after: ["finish"],
+		early: ["gap 0..1 not found", "group 1"],
+		ordered: ["gap 0..1 not found", "group 1", "end"],
+	},
+	// A track that finished after the pool expired its older groups, before any reader looked: the
+	// finish settles the history, which the readers still learn is gone, past the skip the expiry
+	// keeps. Closed here too, which the Rust case cannot do: a Rust track whose last handle dropped
+	// takes no new subscriber.
+	{
+		name: "finished after expiry",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1000 }, "expire", "finish", "close"],
+		after: [],
+		early: ["gap 0..1 not found", "group 1000", "end"],
+		ordered: ["gap 0..1 not found", "group 1000", "end"],
+	},
+	// A bounded read of a track that finished and closed after the pool expired the group it names:
+	// the readers still learn it is gone before the end. Rust finishes without closing, as above.
+	{
+		name: "bounded read finished after expiry",
+		expiry: Duration.millis(1_000),
+		until: 0,
+		before: [{ append: 0 }, { append: 1 }, "expire", "finish", "close"],
+		after: [],
+		early: ["gap 0..1 not found", "end"],
+		ordered: ["gap 0..1 not found", "end"],
+	},
+	// Groups created apart through a released `Requests` handle, the lower one expired: the skip the
+	// release declared between them outlives it, so only the expired group is gone.
+	{
+		name: "sparse created then expired",
+		expiry: Duration.millis(1_000),
+		before: [{ create: 0 }, { create: 2 }, "release", "expire"],
+		after: ["finish"],
+		early: ["gap 0..1 not found", "group 2"],
+		ordered: ["gap 0..1 not found", "group 2", "end"],
 	},
 	// Groups created in order on an open track, keyed by time, leave the keys between them owed while
 	// the `Requests` handle lives; closing it skips them.
@@ -449,31 +547,16 @@ const cases: Case[] = [
 		early: ["group 0", "group 1000", "group 2000"],
 		ordered: ["group 0", "group 1000", "group 2000", "end"],
 	},
-	// A time start before every group still held. The idle window leaves only group 4000,
-	// where the Rust case keeps two. The relay must name misses from the requested time.
+	// A time start in groups the publisher's pool expired, all but the live edge. The time falls in
+	// a skip the expiry keeps, so only the expired group at 3000 is missing.
 	{
-		name: "time in evicted",
+		name: "time in expired",
 		expiry: Duration.millis(1_000),
 		time: 2500,
-		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }, { append: 3000 }, { append: 4000 }],
+		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }, { append: 3000 }, { append: 4000 }, "expire"],
 		after: ["finish"],
-		early: ["gap 2500..3001 not found", "group 4000"],
-		ordered: ["gap 2500..3001 not found", "group 4000", "end"],
-		known: [
-			// A direct read still omits the gap. Cold and warm relays report it from the
-			// requested time before finish, but the idle sweep also reclaimed the skips.
-			{ links: 0, early: ["group 4000"], ordered: ["group 4000", "end"] },
-			{
-				links: 1,
-				early: ["gap 2500..4000 not found", "group 4000"],
-				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
-			},
-			{
-				links: 2,
-				early: ["gap 2500..4000 not found", "group 4000"],
-				ordered: ["gap 2500..4000 not found", "group 4000", "end"],
-			},
-		],
+		early: ["gap 3000..3001 not found", "group 4000"],
+		ordered: ["gap 3000..3001 not found", "group 4000", "end"],
 	},
 	// A time start inside a recorded drop names only the portion from the time on.
 	{
@@ -527,6 +610,32 @@ const cases: Case[] = [
 			arrived: ["group 0", "group 1000", "group 2000", "group 3000", "group 4000", "end"],
 		},
 	},
+	{
+		name: "stale expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1000 }, "expire"],
+		after: ["finish"],
+		early: ["group 1000"],
+		ordered: ["group 1000", "end"],
+		join: {
+			max: Duration.millis(500),
+			widened: Duration.millis(500),
+			arrived: ["group 1000", "end"],
+		},
+	},
+	{
+		name: "fresh expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1000 }, "expire"],
+		after: ["finish"],
+		early: ["group 1000"],
+		ordered: ["group 1000", "end"],
+		join: {
+			max: HOUR,
+			widened: HOUR,
+			arrived: ["group 1000", "end"],
+		},
+	},
 	// A time start before every group starts at the first group.
 	{
 		name: "time before every group",
@@ -543,6 +652,25 @@ for (const c of cases) {
 		await check(c);
 	});
 }
+
+// A track that finished and closed before the pool expired its only group: a late read through any
+// path still learns the group is gone before the end. Cold only: no group is left to warm a copy
+// with. No Rust counterpart: an open Rust track keeps its newest group, and a closed one takes no
+// new subscriber.
+test.each([0, 1, 2])(
+	"publisher accounting: a closed track's last expired group is not found (%i links)",
+	async (links) => {
+		const c: Case = {
+			name: "last group expired after close",
+			expiry: Duration.millis(1_000),
+			before: [{ append: 0 }, "finish", "close", "expire"],
+			after: [],
+			early: ["gap 0..1 not found", "end"],
+			ordered: ["gap 0..1 not found", "end"],
+		};
+		expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end"]]);
+	},
+);
 
 // No group can warm the copy. The drop must reach every cold reader before the finish.
 test.each([0, 1, 2])("publisher accounting: drops alone place an open subscription (%i links)", async (links) => {
@@ -593,4 +721,82 @@ test("publisher accounting: a released open drop leaves the keys below it owed",
 		ordered: ["group 0", "end"],
 	};
 	expect(await read(c, 0, false)).toEqual([c.early, c.ordered, ["end", "group 0"]]);
+});
+
+// A gap forgotten when the last `Requests` handle closes stays not found after a later append.
+test.each([0, 1, 2])("publisher accounting: forgotten gap stays not found after append (%i links)", async (links) => {
+	const c: Case = {
+		name: "forgotten gap after append",
+		before: [{ create: 0 }, { create: 2 }, "release", "expire"],
+		after: [{ append: 3 }, "finish"],
+		early: ["gap 0..1 not found", "group 2"],
+		ordered: ["gap 0..1 not found", "group 2", "group 3", "end"],
+	};
+	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end", "group 2", "group 3"]]);
+});
+
+// A long-lived publisher whose newest group was created rather than appended, dropping one
+// scattered fill miss per reader and letting the pool expire each drop: the forgotten drops stay in
+// its bounded fill-drop records, so its settled state does not grow with the misses.
+test("publisher accounting: scattered fill drops a pool forgets keep bounded state", async () => {
+	const clock = manual();
+	const origin = new OriginProducer();
+	const route = origin.route(path);
+	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
+	const expiry = Duration.millis(1_000);
+	hooks.poolTrack(producer, new cache.Pool({ expiry }));
+	const source = new Publisher(producer, clock, expiry);
+	try {
+		await source.run([{ create: 100_000 }, "drop"]);
+		for (let n = 0; n < 80; n++) {
+			await source.run([{ ask: [2 * n, 2 * n + 1] }, "expire"]);
+		}
+		expect(hooks.producedRuns(producer)).toBeLessThanOrEqual(2);
+		expect(hooks.fillDropRuns(producer)).toBeLessThanOrEqual(64);
+	} finally {
+		source.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+// A publisher whose newest group was created rather than appended drops a reader's fill miss, then
+// releases every `Requests` handle and lets the pool expire the drop: no handler is left to create
+// the key, so a fresh bounded read of it still learns it is gone before ending.
+test("publisher accounting: a released fill drop the pool forgot is still not found", async () => {
+	const clock = manual();
+	const origin = new OriginProducer();
+	const route = origin.route(path);
+	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
+	const expiry = Duration.millis(1_000);
+	hooks.poolTrack(producer, new cache.Pool({ expiry }));
+	const source = new Publisher(producer, clock, expiry);
+	const readKey0 = async (): Promise<string[]> => {
+		const reader = producer
+			.subscribe(
+				everyRange(withMax({ ranges: [{ start: 0n, end: 0n }], delay: { max: HOUR } }), { order: "ascending" }),
+			)
+			.ordered();
+		const items: string[] = [];
+		try {
+			for (;;) {
+				const item = await clock.drive(timeout(TIMEOUT, reader.nextItem()));
+				items.push(item ? describe(item) : "end");
+				if (!item) return items;
+			}
+		} finally {
+			reader.close();
+		}
+	};
+	try {
+		await source.run([{ create: 1 }, "drop"]);
+		expect(await readKey0()).toEqual(["gap 0..1 not found", "end"]);
+		for (const handler of source.handlers.splice(0)) handler.close();
+		await source.run(["release", "expire"]);
+		expect(await readKey0()).toEqual(["gap 0..1 not found", "end"]);
+	} finally {
+		source.close();
+		route.broadcast.close();
+		origin.close();
+	}
 });

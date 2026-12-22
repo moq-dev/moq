@@ -1,7 +1,8 @@
 #![cfg(feature = "async")]
 
 //! Delivery stalls that neither transport failure nor reconnect recovers, and the
-//! route-health standby that recovers them, on the same-epoch diamond `P -> O -> M1/M2 -> E`.
+//! route-health standby that recovers them. The same-epoch diamond `P -> O -> M1/M2 -> E`
+//! expands to more candidates in the cost sweep and two interconnected edges in the shared outage.
 //!
 //! `E` reads through `M1`, and `M2` is an eligible same-epoch route priced to stand by. With
 //! standbys off (the default), these pin what `E` gets: a silent death loses what the idle
@@ -9,7 +10,7 @@
 //! ([`origin::Config::standby`]), `E` watches `M2` with a metadata subscription and moves the
 //! track there once a frame `M2` reported is still missing past the reader's budget.
 
-use super::route_change::{Delivery, link, payload, priced_link, read, settle, timed};
+use super::route_change::{Delivery, link, payload, priced_link, read, read_concurrently, settle, timed};
 use crate::WithMax as _;
 use crate::support::EveryRange;
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock};
@@ -214,6 +215,33 @@ async fn silent_kill_loses_what_detection_outlasts() {
 	}
 }
 
+/// A default reader skips superseded groups but still needs the current payload.
+#[kio::test]
+async fn a_default_reader_recovers_a_payload_stall_within_two_seconds() {
+	const SPAN: Duration = Duration::from_secs(6);
+	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
+		let Stalled { e, gap, .. } = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(stall, SPAN, track::Subscription::default(), true, After::Nothing),
+		)
+		.await
+		.expect("timed out");
+		assert!(!e.ended, "{stall:?}: E's subscription ended");
+		assert!(
+			gap <= Duration::from_secs(2) + HANDOVER,
+			"{stall:?}: E went {gap:?} without a frame"
+		);
+		for group in 4..2 + SPAN.as_secs() {
+			for frame in 0..FRAMES {
+				assert!(
+					e.arrivals.contains_key(&(group, frame)),
+					"{stall:?}: E lost frame {frame} of group {group}"
+				);
+			}
+		}
+	}
+}
+
 /// When `M1` closes its session to `E` cleanly, `E` moves to `M2` at once, standby or not: it
 /// loses nothing and reads on within one handover.
 #[kio::test]
@@ -285,9 +313,8 @@ async fn video(origin: &origin::Producer) -> track::Consumer {
 	remote.track("video").unwrap()
 }
 
-/// A live subscription to the track at `origin` under `budget`, once answered.
-async fn subscribe(origin: &origin::Producer, budget: Duration) -> track::Subscriber {
-	let prefs = track::Subscription::default().with_max(budget);
+/// A live subscription to the track at `origin` with the given preferences, once answered.
+async fn subscribe(origin: &origin::Producer, prefs: track::Subscription) -> track::Subscriber {
 	video(origin).await.subscribe(prefs).await.unwrap()
 }
 
@@ -393,8 +420,14 @@ const CLOSED_AFTER: u64 = 2;
 
 /// `E` reads through `M1` while `W` reads the same track through `M2`, and `M1` stalls
 /// per `stall` after group 1 while `P` keeps writing for `span`, then `after` it. `E` keeps a
-/// standby when `standby`, and reads under `budget`.
-async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: bool, after: After) -> Stalled {
+/// standby when `standby`, and reads with `prefs`.
+async fn payload_stall(
+	stall: Stall,
+	span: Duration,
+	prefs: track::Subscription,
+	standby: bool,
+	after: After,
+) -> Stalled {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
 		relay(1, false),
@@ -413,10 +446,10 @@ async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: 
 	let m1_e = link(version, &m1, &e).await;
 	let m2_w = link(version, &m2, &w).await;
 
-	let mut e_sub = subscribe(&e, budget).await;
-	let mut e_rx = read(subscribe(&e, budget).await);
-	let mut w_sub = subscribe(&w, budget).await;
-	let mut w_rx = read(subscribe(&w, budget).await);
+	let mut e_sub = subscribe(&e, prefs.clone()).await;
+	let mut e_rx = read_concurrently(subscribe(&e, prefs.clone()).await);
+	let mut w_sub = subscribe(&w, prefs.clone()).await;
+	let mut w_rx = read(subscribe(&w, prefs).await);
 	let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
 	settle().await;
 
@@ -504,7 +537,13 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
 		let Stalled { e, w, .. } = kio::clock::timeout(
 			TEST_TIMEOUT,
-			payload_stall(stall, SPAN, Duration::from_secs(2), false, After::Nothing),
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(Duration::from_secs(2)),
+				false,
+				After::Nothing,
+			),
 		)
 		.await
 		.expect("timed out");
@@ -536,18 +575,26 @@ async fn a_payload_stall_with_live_sessions_is_never_recovered() {
 /// With a standby on `M2`, each stall moves `E`'s track to `M2` once a frame `M2` reported is a
 /// budget late: `E` reads on within the budget plus one handover, its subscription never ends,
 /// it reads every group from the one the move lands in, and it reads no group past the budget.
-/// The two groups before it began a budget or less before the move. Whether `E` reads them
-/// depends on the stall: when `E` held their headers, it was already reading the first, which
-/// recovers from `M2`, and the second ages out of the copy `M2` replaced while `E` reads the
-/// newer groups first.
+/// The two groups before it began a budget or less before the move. `E` reads every group it is
+/// handed at once, so it reads the second whatever the stall, however the move's groups land,
+/// and the first when it held that group's header: already reading it, it recovers from `M2`.
 #[kio::test]
 async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 	const SPAN: Duration = Duration::from_secs(10);
 	const BUDGET: Duration = Duration::from_secs(2);
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
-		let stalled = kio::clock::timeout(TEST_TIMEOUT, payload_stall(stall, SPAN, BUDGET, true, After::Nothing))
-			.await
-			.expect("timed out");
+		let stalled = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(BUDGET),
+				true,
+				After::Nothing,
+			),
+		)
+		.await
+		.expect("timed out");
 		assert_eq!(stalled.late(BUDGET), [], "{stall:?}: E read frames past its budget");
 		let Stalled { e, w, gap, .. } = stalled;
 		assert!(!e.ended, "{stall:?}: E's subscription ended");
@@ -556,12 +603,7 @@ async fn a_standby_recovers_a_payload_stall_within_its_budget() {
 			gap <= BUDGET + HANDOVER,
 			"{stall:?}: E went {gap:?} without a frame, past its budget {BUDGET:?}"
 		);
-		let read = match stall {
-			Stall::Upstream | Stall::Downstream => 3..2 + SPAN.as_secs(),
-			Stall::Headers => 4..2 + SPAN.as_secs(),
-			Stall::Held => unreachable!(),
-		};
-		let read = read.chain(matches!(stall, Stall::Headers).then_some(2));
+		let read = (3..2 + SPAN.as_secs()).chain(matches!(stall, Stall::Headers).then_some(2));
 		for group in read {
 			for frame in 0..FRAMES {
 				assert!(
@@ -582,9 +624,18 @@ async fn a_clean_close_ends_a_payload_stall() {
 	const SPAN: Duration = Duration::from_secs(10);
 	const BUDGET: Duration = Duration::from_secs(2);
 	for stall in [Stall::Upstream, Stall::Downstream, Stall::Headers] {
-		let stalled = kio::clock::timeout(TEST_TIMEOUT, payload_stall(stall, SPAN, BUDGET, false, After::Close))
-			.await
-			.expect("timed out");
+		let stalled = kio::clock::timeout(
+			TEST_TIMEOUT,
+			payload_stall(
+				stall,
+				SPAN,
+				track::Subscription::default().with_max(BUDGET),
+				false,
+				After::Close,
+			),
+		)
+		.await
+		.expect("timed out");
 		assert_eq!(stalled.late(BUDGET), [], "{stall:?}: E read frames past its budget");
 		let Stalled { e, gap, .. } = stalled;
 		assert!(!e.ended, "{stall:?}: E's subscription ended");
@@ -614,7 +665,13 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 	const BUDGET: Duration = Duration::from_secs(2);
 	let Stalled { e, gap, .. } = kio::clock::timeout(
 		TEST_TIMEOUT,
-		payload_stall(Stall::Held, SPAN, BUDGET, true, After::Relapse),
+		payload_stall(
+			Stall::Held,
+			SPAN,
+			track::Subscription::default().with_max(BUDGET),
+			true,
+			After::Relapse,
+		),
 	)
 	.await
 	.expect("timed out");
@@ -624,11 +681,9 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 		"E went {gap:?} without a frame, past its budget {BUDGET:?}"
 	);
 	// The second stall starts after group 9: two before it, six through the first, two between.
-	// Every group from the first written after the move back is read whole. Group 11, still
-	// inside the budget, is lost too: the copy the track returns to was capped when it left, and
-	// resume does not backfill below a returning copy
-	// (https://github.com/moq-dev/moq/issues/10337).
-	for group in 12..10 + SPAN.as_secs() {
+	// Every group from the first written after the move back is read whole, including group 11
+	// which remains inside the reader's budget.
+	for group in 11..10 + SPAN.as_secs() {
 		for frame in 0..FRAMES {
 			assert!(
 				e.arrivals.contains_key(&(group, frame)),
@@ -728,7 +783,7 @@ async fn an_info_only_reader_opens_no_standby() {
 	let asked = diamond.m1_e.client_transport.bidi_types().len();
 	// What `E` asks `M1` goes unanswered for now.
 	diamond.m1_e.client_transport.hold_bidis();
-	let mut rx = read(subscribe(&d, Duration::from_secs(2)).await);
+	let mut rx = read(subscribe(&d, track::Subscription::default().with_max(Duration::from_secs(2))).await);
 	settle().await;
 	assert!(
 		e_d.client_transport.bidi_types().contains(&SUBSCRIBE),
@@ -761,8 +816,16 @@ async fn an_info_only_reader_opens_no_standby() {
 async fn a_standby_lasts_while_a_payload_subscription_does() {
 	let diamond = Diamond::new().await;
 	assert_eq!(diamond.on_m2(), 0);
-	let first = subscribe(&diamond.e, Duration::from_secs(2)).await;
-	let second = subscribe(&diamond.e, Duration::from_secs(2)).await;
+	let first = subscribe(
+		&diamond.e,
+		track::Subscription::default().with_max(Duration::from_secs(2)),
+	)
+	.await;
+	let second = subscribe(
+		&diamond.e,
+		track::Subscription::default().with_max(Duration::from_secs(2)),
+	)
+	.await;
 	settle().await;
 	assert_eq!(diamond.on_m2(), 1, "one standby for both readers");
 	drop(first);
@@ -804,4 +867,332 @@ async fn an_unanswered_first_query_moves_to_the_standby() {
 		waited >= BUDGET && waited <= BUDGET + HANDOVER + STEP,
 		"the first frame arrived {waited:?} after the subscription"
 	);
+}
+
+/// Measure the last hop separately on every candidate. Metadata counts as a SUBSCRIBE
+/// but never as a payload subscription in the session's per-track traffic.
+struct Hop {
+	pair: MockPair,
+	session: stats::Session,
+	work: crate::support::harness::DriverWork,
+}
+
+impl Hop {
+	async fn new(from: &origin::Producer, to: &origin::Producer, cost: u64) -> Self {
+		let registry = stats::Registry::new(stats::Config::new().with_tracks(true));
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+		options.server_publish = Some(from.consume());
+		options.client_subscribe = Some(to.clone());
+		options.cost = Some(cost);
+		let session = registry
+			.tier(stats::Tier::new(moq_net::Path::from_static("edge")))
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		options.server_stats = session.clone();
+		let work = crate::support::harness::DriverWork::default();
+		options.server_work = Some(work.clone());
+		let pair = connect_mock(options).await;
+		pair.client_transport.record_bidi_writes();
+		Self { pair, session, work }
+	}
+
+	fn serves(&self, name: &str) -> bool {
+		self.session
+			.track(&moq_net::Path::from_static("live"), name)
+			.is_some_and(|entry| entry.egress.subscriptions > 0)
+	}
+}
+
+const BUDGET: Duration = Duration::from_secs(2);
+
+async fn readers(
+	edge: &origin::Producer,
+	name: &str,
+	count: usize,
+	first: Option<&mpsc::UnboundedSender<moq_net::group::Consumer>>,
+) -> Vec<mpsc::UnboundedReceiver<Delivery>> {
+	let remote = edge
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let track = remote.track(name).unwrap();
+	let mut readers = Vec::new();
+	for _ in 0..count {
+		readers.push(super::route_change::read_groups(
+			track
+				.subscribe(track::Subscription::default().with_max(BUDGET))
+				.await
+				.unwrap(),
+			true,
+			first.cloned(),
+		));
+	}
+	readers
+}
+
+/// Fixed width so a frame can be identified unambiguously in the mock's group stream log.
+fn video_frame(tick: u64, index: usize) -> Vec<u8> {
+	format!("{tick:08}.{index:08}").into_bytes()
+}
+
+/// One frame per new group. The mock's unit of queuing and tail drop is a group stream,
+/// so a blocked one-group FIFO overflows on the second write. Existing streams keep flowing.
+fn publish(tracks: &[track::Producer], tick: u64, at: Timestamp) {
+	for (index, track) in tracks.iter().enumerate() {
+		let mut group = crate::support::LazyGroup::append(track);
+		group.write_frame(at, video_frame(tick, index)).unwrap();
+		group.finish().unwrap();
+	}
+}
+
+async fn publish_tick(tracks: &[track::Producer], tick: u64) {
+	publish(tracks, tick, Timestamp::from_millis(tick * 1000).unwrap());
+	kio::clock::sleep(Duration::from_secs(1)).await;
+}
+
+/// Measure the edge's cache charge, upstream server wakes and SUBSCRIBE request bytes
+/// (including the stream type) across one outage and recovery. Audio keeps its open stream.
+#[kio::test]
+async fn only_stalled_tracks_move_and_stay_on_the_working_route() {
+	for tracks in [1, 4] {
+		let mut baseline = None;
+		for candidates in [2, 4] {
+			for count in [1, 4] {
+				// One standby per demanded track, shared by every reader.
+				let traffic = outage(tracks, candidates, count).await;
+				assert_eq!(
+					traffic,
+					*baseline.get_or_insert(traffic),
+					"{tracks} tracks, {candidates} routes, {count} readers"
+				);
+			}
+		}
+	}
+}
+
+async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) {
+	const STALL: std::ops::Range<u64> = 1..5;
+	// Keep the four-second outage and the same deadlines. Publish the frame due
+	// at handover one frame interval early: racing it against the cap at the
+	// very same instant legitimately sends it down either one or both paths.
+	let at = |tick| {
+		let time = Duration::from_secs(tick);
+		if time == Duration::from_secs(STALL.start) + BUDGET {
+			time - STEP
+		} else {
+			time
+		}
+	};
+	let p = relay(1, false);
+	let e = relay(2, true);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let names: Vec<_> = (0..tracks).map(|i| format!("video{i}")).collect();
+	let videos: Vec<_> = names
+		.iter()
+		.map(|name| broadcast.broadcast().create_track(name.clone(), timed()).unwrap())
+		.collect();
+	let audio = broadcast.broadcast().create_track("audio", timed()).unwrap();
+	let mut sound = crate::support::LazyGroup::append(&audio);
+	broadcast.announce().unwrap();
+	let mut links = Vec::new();
+	let mut hops = Vec::new();
+	for i in 0..candidates {
+		let mid = relay(3 + i, false);
+		links.push(link("moq-lite-07".parse().unwrap(), &p, &mid).await);
+		hops.push(Hop::new(&mid, &e, 1 + i * 1000).await);
+	}
+	settle().await;
+	// Keep the first group leased through handover. Otherwise an immediate
+	// cancellation can overtake the cap, legitimately saving an update.
+	let (hold, mut held) = mpsc::unbounded();
+	let mut listeners = readers(&e, "audio", count, None).await;
+	let mut viewers = Vec::new();
+	for name in &names {
+		viewers.extend(readers(&e, name, count, Some(&hold)).await);
+	}
+	let active = &hops[0].pair.server_transport;
+	let mut dropped = 0;
+	let mut switches = 0;
+
+	let mut previous = vec![0; tracks];
+	for tick in 0..9 {
+		if tick == STALL.start {
+			// After failover a fresh third route can become the next standby.
+			assert!(
+				hops[2..]
+					.iter()
+					.all(|hop| hop.pair.client_transport.bidi_writes(SUBSCRIBE).is_empty())
+			);
+			active.hold_unis();
+		}
+		if tick == STALL.end {
+			active.release_unis();
+		}
+		let timestamp = Timestamp::from_millis(at(tick).as_millis() as u64).unwrap();
+		sound.write_frame(timestamp, payload(0, tick)).unwrap();
+		publish(&videos, tick, timestamp);
+		kio::clock::sleep(at(tick + 1) - at(tick)).await;
+		if tick == 3 {
+			for _ in &viewers {
+				drop(held.try_recv().unwrap());
+			}
+		}
+		if STALL.contains(&tick) {
+			dropped += active.trim_unis(tracks);
+		}
+		for listener in &mut listeners {
+			assert_eq!(listener.try_recv().unwrap().1.unwrap().1, payload(0, tick));
+		}
+		assert!(hops[0].serves("audio") && hops[1..].iter().all(|hop| !hop.serves("audio")));
+		for (i, name) in names.iter().enumerate() {
+			if tick == 4 {
+				hops[0].work.at_this_instant(|| !hops[0].serves(name)).await;
+			}
+			let serving: Vec<_> = hops
+				.iter()
+				.enumerate()
+				.filter(|(_, hop)| hop.serves(name))
+				.map(|(j, _)| j)
+				.collect();
+
+			if serving.len() == 1 && serving[0] != previous[i] {
+				switches += 1;
+				previous[i] = serving[0];
+			}
+			if tick == 0 {
+				assert_eq!(serving, [0]);
+			}
+			if tick >= 4 {
+				assert_eq!(
+					serving,
+					[1],
+					"tick={tick} count={count} tracks={tracks} candidates={candidates} {name}"
+				);
+			}
+		}
+		for (i, viewer) in viewers.iter_mut().enumerate() {
+			let mut seen = BTreeMap::new();
+			drain(viewer, &mut seen);
+			if tick == 0 || tick >= 4 {
+				assert!(seen.contains_key(&(tick, (i / count) as u64)));
+			}
+		}
+	}
+	sound.finish().unwrap();
+	assert!(dropped > 0);
+	assert_eq!(switches, tracks);
+	// Count media written on more than one last hop, including streams still queued
+	// when the track moved. A subscription snapshot misses that overlap.
+	let logs: Vec<_> = hops.iter().map(|hop| hop.pair.server_transport.uni_writes(0)).collect();
+	let mut overlap = 0;
+	for tick in 0..9 {
+		for index in 0..tracks {
+			let frame = video_frame(tick, index);
+			let copies = logs
+				.iter()
+				.filter(|streams| {
+					streams
+						.iter()
+						.any(|stream| stream.windows(frame.len()).any(|w| w == frame))
+				})
+				.count();
+			assert!(copies > 0);
+			if !STALL.contains(&tick) {
+				assert_eq!(copies, 1, "video{index} at tick {tick}");
+			}
+			overlap += copies - 1;
+		}
+	}
+	assert!(overlap <= tracks * STALL.count());
+	let wakes: usize = hops.iter().map(|hop| hop.work.polls()).sum();
+	let control: usize = hops
+		.iter()
+		.flat_map(|hop| hop.pair.client_transport.bidi_writes(SUBSCRIBE))
+		.map(|bytes| bytes.len() + 1)
+		.sum();
+	let cache = e.config().pool.used();
+	eprintln!(
+		"video={tracks} candidates={candidates} readers={count} extra_video_copies={overlap} subscribe_bytes={control} woken_polls={wakes} switches={switches} cache_bytes={cache}"
+	);
+	(overlap, control)
+}
+
+/// Both edges read through O and watch each other. The two apparent paths share P -> O.
+/// Silence alone must leave both readers where they are. Once an independent route via M
+/// reports frames, both edges must escape without subscribing to each other's payload.
+#[kio::test]
+async fn simultaneous_decisions_escape_a_shared_bottleneck_without_swapping() {
+	let version = "moq-lite-07".parse().unwrap();
+	let (p, o, m, a, b) = (
+		relay(1, false),
+		relay(2, false),
+		relay(3, false),
+		relay(4, true),
+		relay(5, true),
+	);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let tracks = [broadcast.broadcast().create_track("video", timed()).unwrap()];
+	broadcast.announce().unwrap();
+	let trunk = link(version, &p, &o).await;
+	let _independent = link(version, &p, &m).await;
+	let primary = [Hop::new(&o, &a, 1).await, Hop::new(&o, &b, 1).await];
+	let cross = [Hop::new(&a, &b, 100).await, Hop::new(&b, &a, 100).await];
+	settle().await;
+	let mut viewers = [
+		readers(&a, "video", 1, None).await.pop().unwrap(),
+		readers(&b, "video", 1, None).await.pop().unwrap(),
+	];
+	publish_tick(&tracks, 0).await;
+	for viewer in &mut viewers {
+		assert_eq!(viewer.try_recv().unwrap().1.unwrap().1, video_frame(0, 0));
+	}
+	for hop in &cross {
+		assert!(hop.pair.client_transport.bidi_types().contains(&SUBSCRIBE));
+	}
+	kio::clock::sleep(BUDGET * 3).await;
+	assert!(primary.iter().all(|hop| hop.serves("video")));
+	assert!(cross.iter().all(|hop| !hop.serves("video")));
+	// Reset the quiet backoff with progress on both routes before adding the third.
+	publish_tick(&tracks, 1).await;
+	let third = [Hop::new(&m, &a, 1000).await, Hop::new(&m, &b, 1000).await];
+	settle().await;
+	// The cheaper cross link must still be the standby to exercise quiet rotation.
+	assert!(
+		third
+			.iter()
+			.all(|hop| !hop.pair.client_transport.bidi_types().contains(&SUBSCRIBE))
+	);
+	trunk.server_transport.hold_unis();
+	let mut dropped = 0;
+	for tick in 2..12 {
+		publish_tick(&tracks, tick).await;
+		dropped += trunk.server_transport.trim_unis(2);
+		assert!(cross.iter().all(|hop| !hop.serves("video")));
+		// The two drivers can run on opposite sides of this poll at the very same instant.
+		if third.iter().any(|hop| hop.serves("video")) {
+			for hop in &third {
+				hop.work.at_this_instant(|| hop.serves("video")).await;
+			}
+		}
+		assert_eq!(third[0].serves("video"), third[1].serves("video"), "tick {tick}");
+	}
+	assert!(dropped > 0);
+	assert!(third.iter().all(|hop| hop.serves("video")));
+	// Even a swap shorter than the sampling interval would leave payload on the cross links.
+	for hop in &cross {
+		for stream in hop.pair.server_transport.uni_writes(0) {
+			for tick in 0..12 {
+				let frame = video_frame(tick, 0);
+				assert!(!stream.windows(frame.len()).any(|w| w == frame));
+			}
+		}
+	}
+	for viewer in &mut viewers {
+		let mut seen = BTreeMap::new();
+		drain(viewer, &mut seen);
+		assert!(seen.contains_key(&(1, 0)) && seen.contains_key(&(11, 0)), "{seen:?}");
+	}
 }

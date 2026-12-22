@@ -16,7 +16,7 @@
 //! - [`Clock::current`] captures the ambient clock, so stamps taken through it
 //!   keep one timeline whichever thread or runtime takes them.
 //!
-//! The `runtime` feature arms timers on tokio's clock. Without it, reads fall back
+//! On native targets, `runtime` arms timers on tokio's clock. On wasm or without it, reads fall back
 //! to std. Enter [`LiveDeadlines`] to drive host timers from your event loop instead.
 //! Without either backend, creating a host timer panics. With `KIO_DENY_HOST_TIMERS=1` in the
 //! environment, a host timer that waits exits the process, so a test that waits on
@@ -24,7 +24,7 @@
 //! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, [`LiveDeadlines`], or a
 //! [`Deadlines`] queue with neither its own wall time nor an installed clock). One that needs real time calls [`host_time`].
 //!
-//! The `manual` feature adds `Manual::install`, which makes a [`Manual`] clock
+//! On native targets the `manual` feature adds `Manual::install`, which makes a [`Manual`] clock
 //! the ambient clock of one tokio runtime. It moves only when told to, never on
 //! idle, so a test harness outside the runtime decides when native time passes.
 //!
@@ -41,7 +41,7 @@
 
 mod captured;
 mod deadline;
-#[cfg(feature = "manual")]
+#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 mod installed;
 mod instant;
 mod manual;
@@ -56,7 +56,7 @@ mod wall;
 
 pub use captured::Clock;
 pub use deadline::{Deadline, Deadlines, Entered, LiveDeadlines};
-#[cfg(feature = "manual")]
+#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 pub use installed::Installed;
 pub use instant::Instant;
 pub use manual::Manual;
@@ -79,7 +79,7 @@ pub fn now() -> Instant {
 	if let Some(now) = sim::now() {
 		return now;
 	}
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	if let Some(clock) = installed::current() {
 		return clock.now();
 	}
@@ -102,7 +102,7 @@ pub fn wall() -> Wall {
 	if let Some(wall) = sim::wall() {
 		return wall;
 	}
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	if let Some(clock) = installed::current() {
 		return clock.wall();
 	}
@@ -123,7 +123,7 @@ pub fn origin() -> (Instant, Wall) {
 	if let Some(anchor) = sim::anchor() {
 		return anchor;
 	}
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	if let Some(clock) = installed::current() {
 		return clock.anchor();
 	}

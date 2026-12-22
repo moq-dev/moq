@@ -513,7 +513,7 @@ impl<S: Stream> Request<S> {
 	/// does. `peer` is the remote address, used for logging and [`Request::peer`].
 	///
 	/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
-	/// `play`. The handshake must finish in five seconds; wrap the call in
+	/// `play`, or withdraws it in the same read. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
 		accept_until_request(stream, peer, advertised_connect_properties)
@@ -571,10 +571,55 @@ pub struct Publish<S = Conn> {
 	/// Session results produced alongside the publish command, processed once the
 	/// publish is accepted.
 	work: VecDeque<ServerSessionResult>,
+	/// What the client sent before its publish was accepted, up to [`READ_BUFFER`], handled
+	/// once it is.
+	early: Vec<u8>,
 	app: String,
 	stream_key: String,
 	tc_url: Option<String>,
 	peer: SocketAddr,
+}
+
+/// How a failure of one leg of a [`Publish::forward_with`] affects the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Isolation {
+	/// Either leg failing ends both, as [`Publish::forward`] does.
+	#[default]
+	Coupled,
+	/// The local broadcast failing leaves the remote running: a refused path, a timestamp
+	/// restart, or the broadcast closing. The remote failing still ends both.
+	ProtectRemote,
+}
+
+/// How each leg of a [`Publish::forward_with`] ended.
+///
+/// A leg ended by the other's failure, or by the client's connection failing, reports that
+/// same error.
+#[derive(Clone, Debug)]
+#[must_use = "either leg may have failed"]
+#[non_exhaustive]
+pub struct Forwarded {
+	/// The broadcast published into the origin: `Ok` once it finished cleanly.
+	pub local: Result<()>,
+	/// The publish at the remote server: `Ok` when it ran until the client left or the
+	/// [`Stop`](moq_mux::Stop) fired. Unpublishing there afterwards is best effort.
+	pub remote: Result<()>,
+}
+
+impl Forwarded {
+	/// Both legs ended by one failure.
+	fn failed(err: crate::Error) -> Self {
+		Self {
+			local: Err(err.clone()),
+			remote: Err(err),
+		}
+	}
+
+	/// The first failure of either leg.
+	fn joined(self) -> Result<()> {
+		self.local.and(self.remote)
+	}
 }
 
 impl<S: Stream> Publish<S> {
@@ -616,8 +661,13 @@ impl<S: Stream> Publish<S> {
 	/// after that. Dropping the future ends the linger early. A connection that drops without
 	/// unpublishing closes the broadcast at once.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
-		self.ingest(import, None::<std::future::Ready<Result<Forward<Conn>>>>)
-			.await
+		self.ingest(
+			import,
+			None::<std::future::Ready<Result<Forward<Conn>>>>,
+			Isolation::Coupled,
+		)
+		.await
+		.joined()
 	}
 
 	/// Accept the publish like [`accept`](Self::accept), and relay every message the
@@ -638,48 +688,84 @@ impl<S: Stream> Publish<S> {
 	/// as a timestamp restart) ends the remote's, and the client unpublishing or
 	/// disconnecting does the same to the remote. The client runs at the remote's pace, as it
 	/// would dialing the remote itself: a remote slower than the client backpressures it, and
-	/// one that takes no data for the media deadline ends both legs.
+	/// one that takes no data for the media deadline ends both legs. Use
+	/// [`forward_with`](Self::forward_with) to keep the remote running when the import fails.
 	pub async fn forward<R: Stream>(
 		self,
 		import: Import<'_>,
 		dial: impl Future<Output = Result<Forward<R>>>,
 	) -> Result<()> {
-		self.ingest(import, Some(dial)).await
+		self.forward_with(import, dial, Isolation::Coupled).await.joined()
 	}
 
-	/// Run `dial` to completion unless the client leaves first, an error. Returns what the
-	/// client sent meanwhile, for after its publish is accepted. Encoders wait for the reply
-	/// before sending media, so a client that fills a read buffer first is refused rather
-	/// than buffered or left unwatched.
-	async fn watch<T>(&mut self, dial: impl Future<Output = T>) -> Result<(T, Vec<u8>)> {
-		let mut early = vec![0u8; READ_BUFFER];
-		let mut len = 0;
-		let mut dial = std::pin::pin!(dial);
-		let out = loop {
-			// The client first, so one already gone never advances the dial.
-			tokio::select! {
-				biased;
-				res = self.stream.read(&mut early[len..]) => match res? {
-					0 => return Err(crate::Error::Session("client left before the remote accepted its publish".into())),
-					n => len += n,
-				},
-				out = &mut dial => break out,
+	/// Accept and relay the publish like [`forward`](Self::forward), with `isolation` deciding
+	/// whether one leg outlives the other's failure, and report how each leg ended.
+	///
+	/// Under [`Isolation::ProtectRemote`] a broadcast path the origin refuses no longer rejects
+	/// the client: `dial` runs anyway and the publish is only relayed. A local leg that fails
+	/// ends its broadcast at once and is not reopened. The ingest's [`Stop`](moq_mux::Stop)
+	/// ends both legs under either policy.
+	pub async fn forward_with<R: Stream>(
+		self,
+		import: Import<'_>,
+		dial: impl Future<Output = Result<Forward<R>>>,
+		isolation: Isolation,
+	) -> Forwarded {
+		self.ingest(import, Some(dial), isolation).await
+	}
+
+	/// Wait until the client leaves, returning why. Race it against work done before
+	/// answering the client, such as dialing the remotes to feed after [`open`](Self::open),
+	/// so a client that hangs up cancels that work.
+	///
+	/// Cancel-safe: whatever the client sends meanwhile is kept and handled once the publish is
+	/// accepted. Encoders wait for the reply before sending media, so this also resolves for a
+	/// client that fills the read buffer first, rather than buffering without bound or leaving
+	/// it unwatched; [`reject`](Self::reject) or drop it. A client that unpublishes without
+	/// closing its connection is noticed only after the publish is accepted.
+	pub async fn closed(&mut self) -> crate::Error {
+		loop {
+			let room = READ_BUFFER.saturating_sub(self.early.len());
+			if room == 0 {
+				return crate::Error::Session(format!(
+					"client sent {} bytes before its publish was accepted",
+					self.early.len()
+				));
 			}
-			if len == early.len() {
-				return Err(crate::Error::Session(format!(
-					"client sent {len} bytes before its publish was accepted"
-				)));
+			self.early.reserve(room);
+			match (&mut self.stream).take(room as u64).read_buf(&mut self.early).await {
+				Ok(0) => return crate::Error::Session("client left before its publish was accepted".into()),
+				Ok(_) => {}
+				Err(err) => return err.into(),
 			}
-		};
-		early.truncate(len);
-		Ok((out, early))
+		}
+	}
+
+	/// Accept the session, queueing the reply and then whatever [`closed`](Self::closed) read.
+	fn start(&mut self) -> Result<()> {
+		let results = self
+			.session
+			.accept()
+			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
+		self.work.extend(results);
+		let early = std::mem::take(&mut self.early);
+		if !early.is_empty() {
+			let results = self
+				.session
+				.handle_input(&early)
+				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
+			self.work.extend(results);
+		}
+		Ok(())
 	}
 
 	async fn ingest<R: Stream>(
 		mut self,
 		import: Import<'_>,
 		dial: Option<impl Future<Output = Result<Forward<R>>>>,
-	) -> Result<()> {
+		isolation: Isolation,
+	) -> Forwarded {
+		let peer = self.peer;
 		let Import {
 			publisher: origin,
 			broadcast: path,
@@ -693,99 +779,125 @@ impl<S: Stream> Publish<S> {
 			Some(_) => moq_net::origin::RouteOptions::hidden(),
 			None => moq_net::origin::RouteOptions::default(),
 		};
-		let mut publisher = match Publisher::new(origin, path.as_str(), ingest.catalog(), options) {
-			Ok(publisher) => publisher,
-			Err(err) => {
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (ingest.live_edges).map(|limit| origin.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(origin);
+		let publisher = Publisher::new(origin, path.as_str(), ingest.catalog(), options);
+		let mut local = match (publisher, isolation) {
+			(Ok(publisher), Isolation::Coupled) => Local::Coupled(publisher),
+			(Ok(publisher), Isolation::ProtectRemote) => Local::Isolated(publisher),
+			(Err(err), Isolation::ProtectRemote) => {
+				tracing::warn!(%peer, %path, %err, "rtmp broadcast unavailable, forwarding only");
+				Local::Failed(err)
+			}
+			(Err(err), Isolation::Coupled) => {
 				// Best effort, so a publisher that hung up does not hide why it was refused.
-				let peer = self.peer;
 				if let Err(reject) = self.reject("broadcast unavailable").await {
 					tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection");
 				}
-				return Err(err);
+				return Forwarded::failed(err);
 			}
 		};
 
-		let (mut forward, early) = match dial {
-			None => (None, Vec::new()),
-			Some(dial) => match self.watch(dial).await {
-				Ok((Ok(forward), early)) => {
-					// Returning drops the publisher, ending its tracks unfinished.
-					publisher.route.announce()?;
-					(Some(forward), early)
-				}
-				Ok((Err(err), _)) => {
-					drop(publisher);
-					let peer = self.peer;
+		let mut forward = None;
+		if let Some(dial) = dial {
+			let dialed = tokio::select! {
+				// The client first, so one already gone never advances the dial.
+				biased;
+				err = self.closed() => return local.failed(err),
+				dialed = dial => dialed,
+			};
+			match dialed {
+				Ok(dialed) => forward = Some(dialed),
+				Err(err) => {
+					// Ends the broadcast before the rejection, which can block.
+					let ended = local.failed(err);
 					let reason = "the remote refused the publish or was unreachable";
 					match kio::clock::timeout(HANDSHAKE_TIMEOUT, self.reject(reason)).await {
 						Ok(Ok(())) => {}
 						Ok(Err(reject)) => tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection"),
 						Err(_) => tracing::debug!(%peer, "timed out sending the RTMP publish rejection"),
 					}
-					return Err(err);
+					return ended;
 				}
-				Err(err) => return Err(err),
-			},
-		};
+			}
+			if let Err(err) = local.attempt(|publisher| publisher.route.announce(), crate::Error::from) {
+				return local.failed(err.into());
+			}
+		}
 
-		let results = self
-			.session
-			.accept()
-			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
-		self.work.extend(results);
+		if let Err(err) = self.start() {
+			return local.failed(err);
+		}
 
-		tracing::info!(peer = %self.peer, %path, identity = %publisher.route.identity(), forward = forward.is_some(), "rtmp publish accepted");
+		let identity = local
+			.publisher()
+			.map(|publisher| tracing::field::display(publisher.route.identity()));
+		tracing::info!(%peer, %path, identity, forward = forward.is_some(), "rtmp publish accepted");
 
 		let result = pump(
 			&mut self.stream,
 			&mut self.session,
 			&mut self.work,
-			&mut publisher,
+			&mut local,
 			forward.as_mut(),
-			&early,
-			self.peer,
+			peer,
+			&ingest.stop,
 		)
 		.await;
 
-		let peer = self.peer;
 		match result {
 			// A clean end: serve the finished broadcast for the linger, so a subscriber that
 			// arrives after the end still gets the tail. The encoder is done, so hang up first,
 			// and unpublish at the remote as the encoder did here.
 			Ok(End::Unpublished) => {
 				drop(self.stream);
-				let linger = match publisher.finish(ingest.linger) {
-					Ok(linger) => linger,
-					Err(err) => {
-						if let Some(forward) = forward {
-							unpublish(forward, peer).await;
-						}
-						return Err(err);
-					}
-				};
-				tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
 				// The local broadcast finishes first, so a slow remote cannot delay its end.
+				let finished = local
+					.into_publisher()
+					.and_then(|publisher| publisher.finish(ingest.linger));
 				let remote = async {
 					if let Some(forward) = forward {
-						unpublish(forward, peer).await;
+						unpublish(forward, peer, &ingest.stop).await;
 					}
 				};
-				tokio::join!(linger.wait(), remote);
+				let linger = async {
+					let linger = finished?;
+					tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
+					tokio::select! {
+						() = linger.wait() => {}
+						() = ingest.stop.stopped() => {}
+					}
+					Ok(())
+				};
+				let (local, ()) = tokio::join!(linger, remote);
+				Forwarded { local, remote: Ok(()) }
+			}
+			// Stopped locally: end the content where it got to, without the linger.
+			Ok(End::Stopped) => {
+				drop(self.stream);
+				tracing::info!(%peer, %path, "rtmp publish stopped");
+				Forwarded {
+					local: local.into_publisher().and_then(Publisher::close),
+					remote: Ok(()),
+				}
 			}
 			// The connection dropped without unpublishing: flush, then close at once. Dropping
 			// the forward drops the remote's connection the same way.
-			Ok(End::Disconnected) => publisher.close()?,
+			Ok(End::Disconnected) => Forwarded {
+				local: local.into_publisher().and_then(Publisher::close),
+				remote: Ok(()),
+			},
 			// The pump failed (e.g. the client went silent, or the remote ended the forward):
 			// drop the publisher's tracks unfinished, then end the remote's leg.
 			Err(err) => {
-				drop(publisher);
+				let ended = local.failed(crate::Error::session(err));
 				if let Some(forward) = forward {
 					forward.close().await;
 				}
-				return Err(crate::Error::session(err));
+				ended
 			}
 		}
-		Ok(())
 	}
 
 	/// Accept the publish and return a [`Published`] reader yielding every audio, video, and
@@ -795,13 +907,9 @@ impl<S: Stream> Publish<S> {
 	/// and failure policy: feed messages into any number of [`Importer`]s and [`Forward`]s
 	/// independently. The client is told its publish succeeded here, so open the sinks it
 	/// needs first ([`Import::open`] reserves the broadcast path) and [`reject`](Self::reject)
-	/// when one fails.
+	/// when one fails, racing [`closed`](Self::closed) to stop when the client hangs up.
 	pub async fn open(mut self) -> Result<Published<S>> {
-		let results = self
-			.session
-			.accept()
-			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
-		self.work.extend(results);
+		self.start()?;
 
 		// Flush the acceptance response (NetStream.Publish.Start) immediately while preserving
 		// any already-queued events in FIFO order for `Published::next`.
@@ -1355,8 +1463,11 @@ impl<'a> Import<'a> {
 	/// Reserve the broadcast path and open an [`Importer`] that accepts raw [`Message`]s from
 	/// a [`Published`] stream (or cached sequence headers during mid-stream attach).
 	pub fn open(self) -> Result<Importer> {
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (self.ingest.live_edges).map(|limit| self.publisher.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(self.publisher);
 		let publisher = Publisher::new(
-			self.publisher,
+			origin,
 			self.broadcast.as_str(),
 			self.ingest.catalog(),
 			moq_net::origin::RouteOptions::default(),
@@ -1379,7 +1490,8 @@ pub struct Importer {
 }
 
 impl Importer {
-	/// Demux one [`Message`] into the broadcast; AMF0 data messages are counted as dropped.
+	/// Demux one [`Message`] into the broadcast. An `onMetaData` message's frame rate and bitrates
+	/// fill the catalog fields the stream leaves unset; any other data message is counted as dropped.
 	pub fn push(&mut self, message: &Message) -> Result<()> {
 		match message.kind {
 			MessageKind::Audio => self
@@ -1390,8 +1502,15 @@ impl Importer {
 				.publisher
 				.push(flv::TAG_VIDEO, message.timestamp, &message.data)
 				.map_err(crate::Error::session)?,
-			// The FLV importer reads codec config from the sequence headers, so script data is dropped.
-			MessageKind::Data => self.publisher.metadata.record(),
+			MessageKind::Data => {
+				if !self
+					.publisher
+					.describe(message.timestamp, &message.data)
+					.map_err(crate::Error::session)?
+				{
+					self.publisher.metadata.record();
+				}
+			}
 		}
 		Ok(())
 	}
@@ -1594,7 +1713,7 @@ fn event_kind(event: &ServerSessionEvent) -> &'static str {
 }
 
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
-/// once the client issues `publish` or `play` (or `None` if it disconnects first).
+/// once the client issues `publish` or `play` (or `None` if it disconnects or withdraws it first).
 async fn accept_until_request<S: Stream>(
 	mut stream: S,
 	peer: SocketAddr,
@@ -1621,6 +1740,11 @@ async fn accept_until_request<S: Stream>(
 
 	let mut buffer = [0u8; READ_BUFFER];
 	loop {
+		// A publish or play withdrawn in the input that requested it completes the session,
+		// so it is never handed out.
+		if session.is_completed() {
+			return Ok(None);
+		}
 		while let Some(result) = work.pop_front() {
 			match result {
 				ServerSessionResult::OutboundResponse(packet) => {
@@ -1673,6 +1797,7 @@ async fn accept_until_request<S: Stream>(
 							stream,
 							session,
 							work,
+							early: Vec::new(),
 							app: trim_app(app_name),
 							stream_key,
 							tc_url,
@@ -1722,26 +1847,85 @@ enum End {
 	Unpublished,
 	/// The connection closed without unpublishing first.
 	Disconnected,
+	/// The ingest's [`Stop`](moq_mux::Stop) fired.
+	Stopped,
 }
 
-/// Pump RTMP media into the publisher, and every message to the forward if any, until
-/// the client disconnects or finishes.
+/// The leg of a publish that feeds the local broadcast.
+enum Local {
+	/// Its failure ends the whole publish.
+	Coupled(Publisher),
+	/// Its failure ends only this leg.
+	Isolated(Publisher),
+	/// An isolated leg that failed, while the publish goes on without it.
+	Failed(crate::Error),
+}
+
+impl Local {
+	/// The publisher, unless the leg failed.
+	fn publisher(&mut self) -> Option<&mut Publisher> {
+		match self {
+			Self::Coupled(publisher) | Self::Isolated(publisher) => Some(publisher),
+			Self::Failed(_) => None,
+		}
+	}
+
+	/// Run `op` on the publisher, if the leg is up. An isolated leg absorbs the failure and
+	/// ends its broadcast; a coupled one returns it.
+	fn attempt<E>(
+		&mut self,
+		op: impl FnOnce(&mut Publisher) -> std::result::Result<(), E>,
+		wrap: impl FnOnce(E) -> crate::Error,
+	) -> std::result::Result<(), E> {
+		let Some(Err(err)) = self.publisher().map(op) else {
+			return Ok(());
+		};
+		if matches!(self, Self::Coupled(_)) {
+			return Err(err);
+		}
+		let err = wrap(err);
+		tracing::warn!(%err, "local RTMP broadcast failed, forwarding only");
+		*self = Self::Failed(err);
+		Ok(())
+	}
+
+	/// Demux one media message into the broadcast.
+	fn push(&mut self, tag_type: u8, timestamp: u32, body: &[u8]) -> anyhow::Result<()> {
+		self.attempt(
+			|publisher| publisher.push(tag_type, timestamp, body),
+			crate::Error::session,
+		)
+	}
+
+	/// The publisher to end cleanly, or why the leg already failed.
+	fn into_publisher(self) -> Result<Publisher> {
+		match self {
+			Self::Coupled(publisher) | Self::Isolated(publisher) => Ok(publisher),
+			Self::Failed(err) => Err(err),
+		}
+	}
+
+	/// The whole publish failed with `err`: drop the broadcast's tracks unfinished, keeping
+	/// this leg's own failure if it came first.
+	fn failed(self, err: crate::Error) -> Forwarded {
+		Forwarded {
+			local: Err(self.into_publisher().err().unwrap_or_else(|| err.clone())),
+			remote: Err(err),
+		}
+	}
+}
+
+/// Pump RTMP media into the local leg, and every message to the forward if any, until
+/// the client disconnects or finishes, or `stop` fires.
 async fn pump<S: Stream, R: Stream>(
 	stream: &mut S,
 	session: &mut ServerSession,
 	work: &mut VecDeque<ServerSessionResult>,
-	publisher: &mut Publisher,
+	local: &mut Local,
 	mut forward: Option<&mut Forward<R>>,
-	early: &[u8],
 	peer: SocketAddr,
+	stop: &moq_mux::Stop,
 ) -> anyhow::Result<End> {
-	// What the client sent before its publish was accepted, handled as if read just now.
-	if !early.is_empty() {
-		let results = session
-			.handle_input(early)
-			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-		work.extend(results);
-	}
 	let mut buffer = [0u8; READ_BUFFER];
 	let mut media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
 	loop {
@@ -1752,39 +1936,51 @@ async fn pump<S: Stream, R: Stream>(
 			// past it by not reading.
 			let relayed = match result {
 				ServerSessionResult::OutboundResponse(packet) => {
-					kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes))
-						.await
-						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+					tokio::select! {
+						() = stop.stopped() => return Ok(End::Stopped),
+						result = kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes)) => {
+							result
+								.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+						}
+					}
 					replied = true;
 					None
 				}
 				ServerSessionResult::RaisedEvent(event) => match event {
-					// A timestamp restart ends this publisher; isolated malformed tags are skipped.
+					// A timestamp restart ends the local leg; isolated malformed tags are skipped.
 					ServerSessionEvent::AudioDataReceived { data, timestamp, .. } => {
 						media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
-						publisher.push(flv::TAG_AUDIO, timestamp.value, &data)?;
+						local.push(flv::TAG_AUDIO, timestamp.value, &data)?;
 						Some(Message::new(MessageKind::Audio, data, timestamp.value))
 					}
 					ServerSessionEvent::VideoDataReceived { data, timestamp, .. } => {
 						media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
-						publisher.push(flv::TAG_VIDEO, timestamp.value, &data)?;
+						local.push(flv::TAG_VIDEO, timestamp.value, &data)?;
 						Some(Message::new(MessageKind::Video, data, timestamp.value))
 					}
 					ServerSessionEvent::PublishStreamFinished { .. } => {
 						finished = true;
 						None
 					}
-					// onMetaData and other script data: the FLV importer reads codec config from
-					// the sequence headers, so script data isn't published, only forwarded.
+					// Only the rates in onMetaData are published; the FLV importer reads codec config
+					// from the sequence headers. All of it is forwarded.
 					ServerSessionEvent::DataReceived { data, timestamp, .. } => {
-						// Only dropped when there is no forward to relay it.
-						if forward.is_none() {
-							publisher.metadata.record();
-						}
+						local.attempt(
+							|publisher| {
+								// Only dropped when there is no forward to relay it.
+								if !publisher.describe(timestamp.value, &data)? && forward.is_none() {
+									publisher.metadata.record();
+								}
+								anyhow::Ok(())
+							},
+							crate::Error::session,
+						)?;
 						Some(Message::new(MessageKind::Data, data, timestamp.value))
 					}
 					ServerSessionEvent::UnhandleableAmf0Data { .. } => {
-						publisher.metadata.record();
+						if let Some(publisher) = local.publisher() {
+							publisher.metadata.record();
+						}
 						None
 					}
 					other => {
@@ -1798,22 +1994,34 @@ async fn pump<S: Stream, R: Stream>(
 				}
 			};
 			if let (Some(forward), Some(message)) = (forward.as_deref_mut(), relayed) {
-				kio::clock::timeout_at(media_deadline, forward.send(&message))
-					.await
-					.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+				tokio::select! {
+					() = stop.stopped() => return Ok(End::Stopped),
+					result = kio::clock::timeout_at(media_deadline, forward.send(&message)) => {
+						result
+							.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+					}
+				}
 			}
 		}
 		// A buffering transport such as TLS can hold a reply the client waits on until flushed.
 		if replied {
-			kio::clock::timeout_at(media_deadline, stream.flush())
-				.await
-				.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+			tokio::select! {
+				() = stop.stopped() => return Ok(End::Stopped),
+				result = kio::clock::timeout_at(media_deadline, stream.flush()) => {
+					result
+						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+				}
+			}
 		}
 		// One flush per batch, so a TLS forward coalesces the batch's messages.
 		if let Some(forward) = forward.as_deref_mut() {
-			kio::clock::timeout_at(media_deadline, forward.flush())
-				.await
-				.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+			tokio::select! {
+				() = stop.stopped() => return Ok(End::Stopped),
+				result = kio::clock::timeout_at(media_deadline, forward.flush()) => {
+					result
+						.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+				}
+			}
 		}
 		if finished {
 			tracing::debug!(%peer, "rtmp publish unpublished");
@@ -1823,6 +2031,7 @@ async fn pump<S: Stream, R: Stream>(
 		// Only the reads race, since they are cancel-safe; a write cut short would corrupt
 		// its peer's chunk stream.
 		let n = tokio::select! {
+			() = stop.stopped() => return Ok(End::Stopped),
 			res = stream.read(&mut buffer) => Some(res?),
 			res = remote_read(forward.as_deref_mut()) => {
 				res?;
@@ -1847,8 +2056,15 @@ async fn pump<S: Stream, R: Stream>(
 
 /// Unpublish at the remote after the client did, so its ingest ends cleanly too. Best
 /// effort: the client ended whatever the remote makes of it.
-async fn unpublish<R: Stream>(forward: Forward<R>, peer: SocketAddr) {
-	match kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.finish()).await {
+async fn unpublish<R: Stream>(forward: Forward<R>, peer: SocketAddr, stop: &moq_mux::Stop) {
+	match kio::clock::timeout(HANDSHAKE_TIMEOUT, async {
+		tokio::select! {
+			() = stop.stopped() => Ok(()),
+			result = forward.finish() => result,
+		}
+	})
+	.await
+	{
 		Ok(Ok(())) => {}
 		Ok(Err(err)) => tracing::debug!(%peer, %err, "failed to unpublish the RTMP forward"),
 		Err(_) => tracing::debug!(%peer, "timed out unpublishing the RTMP forward"),
@@ -2122,6 +2338,15 @@ impl Publisher {
 		flv::import(&mut self.importer, tag_type, timestamp, body)
 	}
 
+	/// Declare the rates an `onMetaData` message states, returning whether `data` was one with any.
+	fn describe(&mut self, timestamp: u32, data: &[u8]) -> anyhow::Result<bool> {
+		let Some(rates) = crate::metadata::parse(data) else {
+			return Ok(false);
+		};
+		self.push(flv::TAG_SCRIPT, timestamp, &rates.script())?;
+		Ok(true)
+	}
+
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
 	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
@@ -2157,6 +2382,7 @@ mod tests {
 	use super::*;
 
 	mod identity;
+	mod isolation;
 	mod publisher;
 	mod push;
 
@@ -2176,7 +2402,8 @@ mod tests {
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "idle", Default::default(), Default::default()).unwrap();
+		let mut publisher =
+			Local::Coupled(Publisher::new(&origin, "idle", Default::default(), Default::default()).unwrap());
 		let start = kio::clock::Instant::now();
 		assert!(
 			pump(
@@ -2185,14 +2412,45 @@ mod tests {
 				&mut work,
 				&mut publisher,
 				None::<&mut Forward<Conn>>,
-				&[],
-				"127.0.0.1:1935".parse().unwrap()
+				"127.0.0.1:1935".parse().unwrap(),
+				&moq_mux::Stop::default(),
 			)
 			.await
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
 		drop(publisher);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_interrupts_a_blocked_publish_control_write() {
+		let (stream, _peer) = tokio::io::duplex(1);
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (packet, _) = session.send_ping_request().unwrap();
+		let work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
+		let origin = moq_tokio::origin::spawn();
+		let publisher =
+			Local::Coupled(Publisher::new(&origin, "stop", Default::default(), Default::default()).unwrap());
+		let stop = moq_mux::Stop::default();
+		let signal = stop.clone();
+		let task = tokio::spawn(async move {
+			let mut stream = stream;
+			let mut publisher = publisher;
+			let mut work = work;
+			pump(
+				&mut stream,
+				&mut session,
+				&mut work,
+				&mut publisher,
+				None::<&mut Forward<Conn>>,
+				"127.0.0.1:1935".parse().unwrap(),
+				&stop,
+			)
+			.await
+		});
+		tokio::task::yield_now().await;
+		signal.stop();
+		assert_eq!(task.await.unwrap().unwrap(), End::Stopped);
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
@@ -2286,7 +2544,8 @@ mod tests {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "rewind", Default::default(), Default::default()).unwrap();
+		let mut publisher =
+			Local::Coupled(Publisher::new(&origin, "rewind", Default::default(), Default::default()).unwrap());
 		let mut work = VecDeque::new();
 		for (timestamp, data) in [
 			(0, &[0xaf, 0, 0x12, 0x10][..]),
@@ -2315,8 +2574,8 @@ mod tests {
 			&mut work,
 			&mut publisher,
 			None::<&mut Forward<Conn>>,
-			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			&moq_mux::Stop::default(),
 		)
 		.await;
 		drop(publisher);
@@ -2329,7 +2588,8 @@ mod tests {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "metadata", Default::default(), Default::default()).unwrap();
+		let mut publisher =
+			Local::Coupled(Publisher::new(&origin, "metadata", Default::default(), Default::default()).unwrap());
 		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
 			app_name: "live".into(),
 			stream_key: "metadata".into(),
@@ -2350,11 +2610,12 @@ mod tests {
 			&mut work,
 			&mut publisher,
 			None::<&mut Forward<Conn>>,
-			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			&moq_mux::Stop::default(),
 		)
 		.await
 		.unwrap();
+		let publisher = publisher.into_publisher().ok().unwrap();
 		assert_eq!(publisher.metadata.count, 2);
 		drop(publisher.finish(Duration::ZERO).unwrap());
 		logs_assert(|lines| {
@@ -2534,6 +2795,47 @@ mod tests {
 			.unwrap();
 	}
 
+	/// A publish withdrawn (`deleteStream`) in the same read as its request is no request.
+	#[tokio::test(start_paused = true)]
+	async fn a_publish_withdrawn_in_one_read_is_no_request() {
+		let (mut client, server) = tokio::io::duplex(64 * 1024);
+		let client = tokio::spawn(async move {
+			let remaining = client_handshake(&mut client).await;
+			let mut session = ClientSession::new(ClientSessionConfig::new());
+			let mut work: VecDeque<ClientSessionResult> = session.handle_input(&remaining).unwrap().into();
+			work.push_back(session.request_connection("live".to_string()).unwrap());
+			let mut buffer = [0u8; 4096];
+			loop {
+				let mut out = Vec::new();
+				while let Some(result) = work.pop_front() {
+					match result {
+						ClientSessionResult::OutboundResponse(packet) => out.extend_from_slice(&packet.bytes),
+						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
+							.push_back(
+								session
+									.request_publishing("cam0".to_string(), PublishMode::Live)
+									.unwrap(),
+							),
+						_ => {}
+					}
+				}
+				// Only once `publish` is queued can it be withdrawn, in the same write.
+				if let Ok(packet) = session.stop_publishing() {
+					out.extend_from_slice(&packet.bytes);
+				}
+				client.write_all(&out).await.unwrap();
+				match client.read(&mut buffer).await {
+					Ok(0) | Err(_) => return,
+					Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
+				}
+			}
+		});
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let request = Request::handshake(server, peer).await.unwrap();
+		assert!(request.is_none(), "a withdrawn publish was handed out");
+		client.await.unwrap();
+	}
+
 	/// Encoders carry tokens in `app`, `tcUrl`, and the stream key, so no
 	/// log event may repeat them, whether in the query, the path, or the userinfo.
 	#[tokio::test(start_paused = true)]
@@ -2636,6 +2938,67 @@ mod tests {
 			assert_eq!(start.elapsed(), linger);
 			assert!(broadcast.is_closed());
 		}
+	}
+
+	/// A fired stop ends a live publish cleanly without the linger: the media and catalog
+	/// finish where they got to, and the broadcast closes at once.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_the_publish_without_lingering() {
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = Duration::from_secs(3600);
+		let stop = ingest.stop.clone();
+		let accept = tokio::spawn(async move {
+			let peer = "127.0.0.1:1935".parse().unwrap();
+			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
+				panic!("expected a publish request");
+			};
+			let broadcast = moq_net::Path::from_static("live/cam0");
+			publish
+				.accept(Import {
+					publisher: &origin,
+					broadcast,
+					ingest,
+				})
+				.await
+		});
+		let publishing = tokio::spawn(publish_one_keyframe(client, Leave::Stay));
+
+		let broadcast = consumer
+			.follow("live/cam0", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let name = loop {
+			let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+			if let Some(name) = catalog.video.renditions.keys().next() {
+				break name.clone();
+			}
+		};
+		let mut media = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(media.recv_group().await.unwrap().is_some(), "the keyframe is published");
+
+		let start = kio::clock::now();
+		stop.stop();
+		accept.await.unwrap().unwrap();
+		assert_eq!(start.elapsed(), Duration::ZERO, "the stop waited through the linger");
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+		publishing.await.unwrap();
 	}
 
 	/// A hangup ends the catalog too, so a reader sees the publisher go rather than a

@@ -66,7 +66,9 @@ fn a_profile_run_reports_its_counters() {
 	let json: serde_json::Value = serde_json::from_slice(&written).unwrap();
 	assert_eq!(json["profile"], "mild");
 	assert_eq!(json["seed"], 7);
+	assert_eq!(json["rebinds"], 0);
 	assert_eq!(json["up"]["packets"], 50);
+	assert_eq!(json["up"]["bytes"], 200);
 	assert_eq!(json["up"]["delayed"], 50);
 	assert_eq!(json["up"]["lost"], 0);
 }

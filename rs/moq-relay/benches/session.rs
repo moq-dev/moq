@@ -116,7 +116,7 @@ impl Backend for Relay {
 		// The shared sweeps include more announcements than a default ordinary client.
 		options.client.announces = options.peer.announces;
 		let mut stats = stats::Config::default();
-		stats.enabled = true;
+		stats.mode = Some(stats::Mode::Full);
 		stats.node = Some(id.to_string());
 		let (cluster, driver) = cluster::Cluster::new(options.with_cache(cache).with_stats(stats)).unwrap();
 		let driver = tokio::spawn(driver.run());
@@ -203,6 +203,17 @@ impl Backend for Relay {
 }
 
 session::benches!(Relay);
+
+/// Viewers joining a track an audience already watches.
+#[bench(
+	args = session::audiences(),
+	setup = session::watching::<Relay>,
+	after = session::leave_watched::<Relay>,
+	items = session::Audience::joins
+)]
+fn relay_join_audience(fixture: &mut session::Running<session::Watched<Relay>>) {
+	session::join_watched(fixture);
+}
 
 fn main() {
 	swole::main();

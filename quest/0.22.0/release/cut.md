@@ -26,10 +26,12 @@ Each run:
   [Releases](/RELEASE.md#releases) on the candidate: the API diff with
   `--deny`, `just test wire-compat`, package dry-runs, draft checks,
   all-language interop, the smoke clients, and the kuic hardware comparison
-  when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Do not
-  run `just version`. Changed JS packages and binding wrappers take patch
-  bumps on `main` before the cut PR; release-plz proposes the Rust patches on
-  `release`.
+  when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Attach the
+  report-only relay instructions comparison against `origin/release`
+  (`just bench-profile instructions` for `chat` and `fanout` at 2 and 16
+  workers), which has no pass/fail threshold. Do not run `just version`.
+  Changed JS packages and binding wrappers take patch bumps on `main` before
+  the cut PR; release-plz proposes the Rust patches on `release`.
 - Open the cut PR from a branch pinned at the candidate `main` SHA, attach
   each result to that SHA in its body, and land it through the `release`
   merge queue.
@@ -40,7 +42,8 @@ Each run:
 
 Decided 2026-12-07 (maintainer,
 [moq-dev/moq#11073](https://github.com/moq-dev/moq/issues/11073)): ✅ run a
-`release-plz` dry run on the next additive cut first; if it proposes a minor
+`release-plz` dry run (`just release-audit <sha>`) on the next additive cut
+first; if it proposes a minor
 bump because of reverted `!` commits (`#10828`, `#10316`, `#10840`), keep
 those crates on patch versions and drop the reverted changelog entries in the
 cut PR, and document this step in `RELEASE.md` (rejected: changing
@@ -53,7 +56,7 @@ since that puts more work on the critical path).
 
 ## Required
 
-- [Python token watch dependency floor](/quest/0.22.0/py-token-watch-ffi-floor.md) - prevent upgrades from retaining bindings that break `import moq`
+- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - unreleased PR `#12741` additions must be reverted from `main` before the next additive patch cut publishes them
 
 ## Closes
 

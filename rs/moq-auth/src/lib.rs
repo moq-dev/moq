@@ -18,7 +18,7 @@
 //! holds no wildcard: a [`Prefix`] refuses `foo/**`, `**`, and `*`. Until the next two
 //! version migrations, a token, key scope, or [`Grant`] is written with each prefix as
 //! the subtree pattern releases before 0.22 read, `foo/**` or `**`, and reads one back
-//! as its prefix; any other wildcard there is refused.
+//! as its prefix; any other wildcard there is refused. A grant's `dial` and `accept` stay bare.
 //! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`]. A
 //! [`Grant`]'s publish role is a [`Publish`], which may also withhold hidden paths.
 //!
@@ -27,6 +27,7 @@
 //! `lease::Consumer::reported`; `client` and `serve` enable it.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 
 mod access;
 mod algorithm;
@@ -65,7 +66,7 @@ pub use access::*;
 pub use algorithm::*;
 pub use claims::*;
 #[cfg(feature = "client")]
-pub use client::Client;
+pub use client::{Client, TraceContext};
 pub use error::*;
 pub use grant::*;
 pub use key::*;

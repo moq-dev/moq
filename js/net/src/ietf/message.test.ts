@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Reader, Writer } from "../stream.ts";
 import * as Message from "./message.ts";
 import { RequestError } from "./request.ts";
@@ -15,6 +16,7 @@ function recording(version: IetfVersion): { writer: Writer; chunks: Uint8Array[]
 }
 
 test("a control message goes out in one write, and one that fails to encode writes nothing", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const version of [Version.DRAFT_18]) {
 		const { writer, chunks } = recording(version);
 		const err = new RequestError({ errorCode: 2, reasonPhrase: "nope" });

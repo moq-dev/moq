@@ -60,8 +60,12 @@ const MAX_DATA_OFFSET: usize = 64 * 1024;
 ///
 /// Supports legacy H.264 + AAC and the enhanced-RTMP FourCC codecs (HEVC, AV1,
 /// VP9, Opus, AC-3, E-AC-3), the payloads produced by RTMP encoders and
-/// `ffmpeg -f flv`. Unsupported codecs fail the import; `onMetaData` script tags are logged
-/// and dropped.
+/// `ffmpeg -f flv`. Unsupported codecs fail the import.
+///
+/// An `onMetaData` script tag's `framerate`, `videodatarate`, and `audiodatarate` fill the catalog
+/// fields the stream leaves unset, for the default video and audio track configured after it, and
+/// `videodatarate` outranks the bitrate an SPS declares. The rest of it and every other script tag
+/// is logged and dropped.
 ///
 /// Legacy and single-track enhanced tags carry one video and one audio track;
 /// enhanced-RTMP multitrack tags carry several of each, addressed by track id,
@@ -87,6 +91,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// True once the 9-byte FLV file header and its `PreviousTagSize0` have been consumed.
 	header_seen: bool,
 	dropped_metadata: u64,
+	/// The last `onMetaData`, for the default tracks configured after it.
+	metadata: super::metadata::Metadata,
 
 	/// Demuxed video tracks keyed by RTMP track id (legacy / single-track tags use
 	/// [`DEFAULT_TRACK_ID`]).
@@ -233,6 +239,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			buffer: BytesMut::new(),
 			header_seen: false,
 			dropped_metadata: 0,
+			metadata: Default::default(),
 			video: BTreeMap::new(),
 			audio: BTreeMap::new(),
 			input: crate::container::Input::Open,
@@ -316,18 +323,23 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
 			// most-significant extension byte.
 			let timestamp = (read_u24(&self.buffer[4..7]) as u64) | ((self.buffer[7] as u64) << 24);
-			let body = Bytes::copy_from_slice(&self.buffer[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size]);
-			self.buffer.advance(total);
+			// Taken without a copy and dropped before the next read, which reuses its space: a
+			// frame copies out just its own payload.
+			let tag = self.buffer.split_to(total);
+			let body = &tag[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size];
 
 			match tag_type {
-				TAG_VIDEO => self.handle_video(&body, timestamp)?,
-				TAG_AUDIO => self.handle_audio(&body, timestamp)?,
-				TAG_SCRIPT => {
-					self.dropped_metadata += 1;
-					if self.dropped_metadata == 1 {
-						tracing::warn!(count = self.dropped_metadata, "discarding FLV script metadata");
+				TAG_VIDEO => self.handle_video(body, timestamp)?,
+				TAG_AUDIO => self.handle_audio(body, timestamp)?,
+				TAG_SCRIPT => match super::metadata::Metadata::parse(body) {
+					Some(metadata) => self.metadata = metadata,
+					None => {
+						self.dropped_metadata += 1;
+						if self.dropped_metadata == 1 {
+							tracing::warn!(count = self.dropped_metadata, "discarding FLV script metadata");
+						}
 					}
-				}
+				},
 				other => tracing::debug!(tag_type = other, "ignoring unknown FLV tag"),
 			}
 		}
@@ -367,6 +379,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			),
 			// AVCPacketType 2 is "end of sequence"; nothing to emit.
 			_ => Ok(()),
+		}
+	}
+
+	/// What `onMetaData` states about track `track_id`: it describes the default tracks only.
+	fn metadata(&self, track_id: u8) -> super::metadata::Metadata {
+		match track_id {
+			DEFAULT_TRACK_ID => self.metadata,
+			_ => Default::default(),
 		}
 	}
 
@@ -733,6 +753,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			b"hvc1" => drop(crate::codec::h265::config_from_hvcc(record)?),
 			_ => drop(crate::codec::h264::config_from_avcc(record)?),
 		}
+		let metadata = self.metadata(track_id);
 		let last = match (self.video.get_mut(&track_id), fourcc) {
 			(
 				Some(VideoStream::H264 {
@@ -742,6 +763,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}),
 				b"avc1",
 			) if last.as_ref() != record => {
+				import.hint_rates(metadata.framerate, metadata.video_bitrate);
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::avcc_length_size(record);
 				captions
@@ -757,6 +779,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}),
 				b"hvc1",
 			) if last.as_ref() != record => {
+				import.hint_rates(metadata.framerate, metadata.video_bitrate);
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::hvcc_length_size(record);
 				captions
@@ -803,8 +826,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Some(reserved) => reserved.clone(),
 			None => self.catalog.reserve(),
 		};
+		let metadata = self.metadata(track_id);
 		let hint = crate::catalog::VideoHint {
 			container: self.container.clone(),
+			framerate: metadata.framerate,
+			bitrate: metadata.video_bitrate,
 			..Default::default()
 		};
 		let record = Bytes::copy_from_slice(record);
@@ -851,9 +877,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
 		let wire = crate::catalog::hang::Wire::try_from(&config)?;
+		// `config` stays as the stream states it, so new metadata alone never rebuilds the track.
+		let metadata = self.metadata(track_id);
+		let mut declared = config.clone();
+		declared.framerate = declared.framerate.or(metadata.framerate);
+		declared.bitrate = declared.bitrate.or(metadata.video_bitrate);
 		let media = match &self.initial_reservation {
-			Some(reserved) => reserved.video(net_track, wire, config.clone())?,
-			None => self.catalog.video(net_track, wire, config.clone())?,
+			Some(reserved) => reserved.video(net_track, wire, declared)?,
+			None => self.catalog.video(net_track, wire, declared)?,
 		};
 		self.video.insert(
 			track_id,
@@ -884,9 +915,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// unsupported container, a colliding timeline track), and a rendition published for a track
 		// we then fail to produce would be advertised to consumers but never served.
 		let wire = crate::catalog::hang::Wire::try_from(&config)?;
+		let mut declared = config.clone();
+		declared.bitrate = declared.bitrate.or(self.metadata(track_id).audio_bitrate);
 		let media = match &self.initial_reservation {
-			Some(reserved) => reserved.audio(net_track, wire, config.clone())?,
-			None => self.catalog.audio(net_track, wire, config.clone())?,
+			Some(reserved) => reserved.audio(net_track, wire, declared)?,
+			None => self.catalog.audio(net_track, wire, declared)?,
 		};
 		self.audio.insert(
 			track_id,
@@ -1080,14 +1113,11 @@ fn take_fourcc(cursor: &mut &[u8]) -> Option<[u8; 4]> {
 
 /// How long the audio `data` plays, when its codec's header or packet clock says without decoding.
 fn stated_duration(config: &AudioConfig, data: &[u8]) -> Option<Timestamp> {
-	let header = match &config.codec {
-		AudioCodec::Mp3 => return crate::codec::mp3::duration(data),
-		AudioCodec::Ac3 => crate::codec::ac3::parse_header(data).ok()?,
-		AudioCodec::Ec3 => crate::codec::eac3::carried_header(data).ok()?,
-		AudioCodec::AAC(_) => return crate::codec::aac::frame_duration(config.description.as_deref()?),
-		_ => return crate::container::legacy::Audio::new(config)?.duration(data),
-	};
-	Timestamp::from_scale(header.samples, header.sample_rate.into()).ok()
+	match &config.codec {
+		AudioCodec::Mp3 => crate::codec::mp3::duration(data),
+		AudioCodec::AAC(_) => crate::codec::aac::frame_duration(config.description.as_deref()?),
+		_ => crate::container::legacy::Audio::new(config)?.duration(data),
+	}
 }
 
 /// Where audio from `timestamp` lasting `duration` ends, in microseconds, counting only whole

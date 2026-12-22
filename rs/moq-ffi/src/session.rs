@@ -757,10 +757,8 @@ impl MoqTokens {
 	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
 	/// token once its replacements are answered, even when one is refused.
 	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
-		{
-			self.inner.set(parse_tokens(tokens)?);
-			Ok(())
-		}
+		self.inner.set(parse_tokens(tokens)?);
+		Ok(())
 	}
 
 	/// Follow one token without presenting it. An unconfigured token stays pending unless
@@ -903,8 +901,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 					failure: failure(err),
 				},
 				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
-				// A phase this binding doesn't know yet reads as nothing serving.
-				_ => MoqConnectionPhase::Disconnected { failure: None },
+				_ => MoqConnectionPhase::Unknown,
 			},
 		}
 	}
@@ -1006,7 +1003,7 @@ enum Ending {
 pub struct MoqSession {
 	inner: Inner,
 	ending: std::sync::Mutex<Ending>,
-	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
+	/// Serializes `closed()` calls; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
 	publisher: Arc<MoqOriginProducer>,
@@ -1103,7 +1100,6 @@ impl MoqSession {
 	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
 	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
-		// We have a task to run all of the closed calls juuuuust so they use the same tokio runtime.
 		let terminal = self
 			.watch(self.closed.run(|inner| async move {
 				match &*inner {

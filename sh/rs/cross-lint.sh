@@ -14,7 +14,8 @@
 # natively, but never run clippy on them, so a lint in platform-gated test or
 # bench code goes unchecked.
 #
-# Usage: sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
+# Usage: sh/rs/cross-lint.sh --wasm PACKAGE...
+#        sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
 set -euo pipefail
@@ -47,8 +48,42 @@ done
 # sysroot never thrashes host build fingerprints.
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
 
+# mbx shares a proc macro's action across Cargo homes. Without path trimming,
+# rebuilding just that macro changes its rustc hash and leaves cached target
+# metadata referring to the old hash. See sh/rs/cross-cache.sh.
+# Name the Nix sysroot so mbx can normalize Cargo's rust-src remap too.
+export RUSTUP_HOME="$sysroot"
+export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_DEV_BUILD_OVERRIDE_TRIM_PATHS=all
+# Only Cargo needs unstable options. Keep rustc and build scripts on stable.
+export RUSTC_BOOTSTRAP=1
+clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked --target-dir "$target_dir")
+
+if [[ "${1:-}" == --wasm ]]; then
+    shift
+    # Select by path to disambiguate the older qmux used by interop tests.
+    for package in "$@"; do
+        modes=(minimal)
+        case "$package" in
+            moq-net) modes+=(async default-async) ;;
+            hang | moq-json | moq-stats) modes+=(async) ;;
+        esac
+        for mode in "${modes[@]}"; do
+            args=(--target wasm32-wasip1 --manifest-path "rs/$package/Cargo.toml")
+            if [[ "$mode" != default-async ]]; then args+=(--no-default-features); fi
+            if [[ "$mode" != minimal ]]; then args+=(--features async); fi
+            tree=$(cargo tree --locked "${args[@]}" -e normal --prefix none)
+            if grep -E '^(wasm-bindgen|js-sys|web-sys|tokio|tokio-tungstenite|tokio-rustls|rustls-platform-verifier|reqwest|socket2|mio) ' <<<"$tree"; then
+                echo "$package ($mode) pulls browser bindings or native I/O on wasm32-wasip1" >&2
+                exit 1
+            fi
+            "${clippy[@]}" "${args[@]}" --lib -- -D warnings
+        done
+    done
+    exit 0
+fi
+
 # Both targets in one build share its host build scripts and proc macros.
-cargo clippy --locked --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
+"${clippy[@]}" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
 
 # A selection without `--package` is the whole workspace.
 ios=true
@@ -63,5 +98,5 @@ for arg; do
     esac
 done
 if [[ "$ios" == true ]]; then
-    cargo clippy --locked --target-dir "$target_dir" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+    "${clippy[@]}" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
 fi

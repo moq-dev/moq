@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, Wall } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import type { Grant } from "./auth.ts";
 import { Cursor, GrantView, Tally } from "./auth_tally.ts";
 import { Prefix, Prefixes } from "./prefix.ts";
@@ -38,8 +38,8 @@ function same(a: Grant, b: Grant): boolean {
 	return a.publish.equals(b.publish) && a.subscribe.equals(b.subscribe) && expires;
 }
 
-test("a tally's union matches a rebuild, and it reports exactly the replacements that move it", () => {
-	fc.assert(
+test("a tally's union matches a rebuild, and it reports exactly the replacements that move it", async () => {
+	await fc.assert(
 		fc.property(fc.array(fc.tuple(fc.nat({ max: 2 }), grant), { maxLength: 40 }), (steps) => {
 			const tally = new Tally();
 			const slots: (Grant | undefined)[] = [undefined, undefined, undefined];
@@ -56,8 +56,8 @@ test("a tally's union matches a rebuild, and it reports exactly the replacements
 	);
 });
 
-test("a stalled cursor reports the exact losses and gains including across evictions", () => {
-	fc.assert(
+test("a stalled cursor reports the exact losses and gains including across evictions", async () => {
+	await fc.assert(
 		fc.property(
 			fc.array(fc.tuple(fc.nat({ max: 4 }), prefixes, fc.boolean()), { minLength: 1, maxLength: 48 }),
 			(steps) => {
@@ -84,7 +84,7 @@ test("a stalled cursor reports the exact losses and gains including across evict
 	);
 });
 
-test("a plain grant signal can change its prefixes in place", () => {
+test("a plain grant signal can change its prefixes in place", async () => {
 	const source = new Signal({ publish: new Prefixes(), subscribe: new Prefixes() });
 	const cursor = new Cursor();
 	cursor.read(source, "publish");

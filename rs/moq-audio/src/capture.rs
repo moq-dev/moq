@@ -40,7 +40,10 @@ mod channel;
 mod permission;
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "pipewire"), allow(dead_code, reason = "used by the PipeWire backend"))]
+#[cfg_attr(
+	not(feature = "pipewire"),
+	expect(dead_code, reason = "used by the PipeWire backend")
+)]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
@@ -139,12 +142,10 @@ pub struct Config {
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub aec: Option<crate::aec::Control>,
 
-	/// The filters this source runs before its samples fan out, so every
-	/// consumer reads the filtered sound. Empty by default; change it at any
-	/// time through [`filter::Chain::set`](crate::filter::Chain::set).
+	/// The filters this source runs before its samples fan out.
 	///
-	/// One running source per chain: another [`Producer::open`] with the same
-	/// chain fails with [`Error::Busy`] until this one is dropped.
+	/// Requires the `filter` feature.
+	#[cfg(feature = "filter")]
 	pub filters: crate::filter::Chain,
 }
 
@@ -502,6 +503,7 @@ pub struct Producer {
 	/// The captured channels each consumer receives, or `None` for all of them.
 	/// A microphone selects in its callback instead, ahead of echo cancellation.
 	select: Option<Select>,
+	#[cfg(feature = "filter")]
 	filters: crate::filter::Runner,
 }
 
@@ -509,31 +511,39 @@ impl Producer {
 	/// Open the selected device once and fix the layout for all consumers.
 	pub async fn open(config: Config) -> Result<Self, Error> {
 		let stream = open(&config).await?;
-		let inputs = match &stream {
-			Stream::Microphone(_) => None,
-			#[allow(unreachable_patterns, reason = "some targets capture only microphones")]
-			_ => config.inputs,
+		let inputs = if matches!(stream, Stream::Microphone(_)) {
+			None
+		} else {
+			config.inputs
 		};
-		Self::from_stream(stream, config.source, inputs, &config.filters)
+		Self::from_stream(
+			stream,
+			config.source,
+			inputs,
+			#[cfg(feature = "filter")]
+			&config.filters,
+		)
 	}
 
 	fn from_stream(
 		stream: Stream,
 		source: Source,
 		inputs: Option<Inputs>,
-		filters: &crate::filter::Chain,
+		#[cfg(feature = "filter")] filters: &crate::filter::Chain,
 	) -> Result<Self, Error> {
 		let layout = stream.layout();
 		let select = inputs.map(|inputs| Select::new(layout.channels, &inputs)).transpose()?;
 		let channels = select.as_ref().map_or(layout.channels, Select::channels);
 		let mut input = crate::encode::Input::new(layout.sample_rate, device_layout(channels)?);
 		input.format = crate::Format::F32;
+		#[cfg(feature = "filter")]
 		let filters = filters.attach(&input)?;
 		let shared = fanout::Producer::new(input, source, stream.device().cloned());
 		Ok(Self {
 			stream,
 			shared,
 			select,
+			#[cfg(feature = "filter")]
 			filters,
 		})
 	}
@@ -556,6 +566,7 @@ impl Producer {
 				Ok(Some(samples)) => {
 					gap |= samples.gap;
 					if samples.gap {
+						#[cfg(feature = "filter")]
 						self.filters.gap();
 					}
 					let dropped = match &self.select {
@@ -574,9 +585,15 @@ impl Producer {
 						}
 						None => samples.data.as_slice(),
 					};
-					let filtered = self.filters.process(data, samples.captured);
-					gap |= filtered.restarted;
-					if filtered.data.is_empty() {
+					#[cfg(feature = "filter")]
+					let (data, captured, restarted) = {
+						let filtered = self.filters.process(data, samples.captured);
+						(filtered.data, filtered.captured, filtered.restarted)
+					};
+					#[cfg(not(feature = "filter"))]
+					let (data, captured, restarted) = (data, samples.captured, false);
+					gap |= restarted;
+					if data.is_empty() {
 						// A filter's delay grew, or a gap's held audio was dropped, by the whole
 						// buffer; the gap waits for the next one.
 						continue;
@@ -584,8 +601,8 @@ impl Producer {
 					// Return the callback pool allocation before publishing. A retained reader
 					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
-						data: filtered.data.into(),
-						captured: filtered.captured,
+						data: data.into(),
+						captured,
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
@@ -601,7 +618,7 @@ impl Producer {
 }
 
 /// Native device futures must remain spawnable on every backend.
-#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+#[expect(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&Producer::open(config));
@@ -1355,6 +1372,7 @@ pub(crate) fn test_source_with(sample_rate: u32, channels: u32) -> (Producer, ki
 		},
 		Source::default(),
 		None,
+		#[cfg(feature = "filter")]
 		&crate::filter::Chain::default(),
 	)
 	.unwrap();
@@ -2044,6 +2062,7 @@ mod tests {
 			},
 			Source::default(),
 			Some(Inputs::stereo(2, 3)),
+			#[cfg(feature = "filter")]
 			&crate::filter::Chain::default(),
 		)
 		.unwrap();
@@ -2067,7 +2086,14 @@ mod tests {
 			layout,
 			samples: kio::Queue::new(),
 		};
-		Producer::from_stream(stream, Source::default(), inputs, &crate::filter::Chain::default()).unwrap()
+		Producer::from_stream(
+			stream,
+			Source::default(),
+			inputs,
+			#[cfg(feature = "filter")]
+			&crate::filter::Chain::default(),
+		)
+		.unwrap()
 	}
 
 	/// A stereo bus refuses four discrete inputs, but takes one of them.

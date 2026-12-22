@@ -21,12 +21,15 @@ mod claim_reach;
 mod claim_refused_exact_route;
 mod compress;
 mod control_stats;
+mod cross_identity;
 mod datagram;
 mod dial_split_horizon;
 mod direct_consume;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;
+mod every_message;
+mod exact;
 mod extensions;
 mod failed_group;
 mod failover_chain;
@@ -57,6 +60,7 @@ mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
 mod local_view;
+mod logs;
 mod max_age_cache;
 mod mesh_sweep;
 mod mesh_withdraw;
@@ -132,7 +136,7 @@ mod widened_max_age;
 mod zero_copy;
 
 /// A subscription under one staleness budget, as a subscription-wide max age once applied.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) trait WithMax {
 	/// A range from the oldest or the latest group takes every group still within `max`, or
 	/// every group for `None`; another live join keeps its lag and takes

@@ -11,8 +11,8 @@ dynamic = ["version"]
 description = "Raw UniFFI bindings for the Media over QUIC Rust crates. Most callers want the ergonomic `moq` wrapper instead."
 readme = "py/moq-ffi/README.md"
 license = "MIT OR Apache-2.0"
-# The wheel links Opus (kodecs-opus), whose BSD notice binary redistributions must carry.
-license-files = ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-OPUS"]
+# The release wheel job adds its target's generated notices to this list.
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 requires-python = ">=3.11"
 authors = [{ name = "Luke Curley", email = "kixelated@gmail.com" }]
 keywords = ["quic", "http3", "webtransport", "media", "live", "streaming"]
@@ -56,6 +56,14 @@ exclude = [
     { path = "**/target/**", format = "sdist" },
     # Media fixtures are only read by Rust tests, not source installs.
     { path = "**/test_data/**", format = "sdist" },
+    # Unit tests live in their own `#[cfg(test)]` files, which a build never opens. Cargo does
+    # need each crate's `tests/` and `benches/`, since manifests name targets in them.
+    { path = "rs/*/src/**/test.rs", format = "sdist" },
+    { path = "rs/*/src/**/tests.rs", format = "sdist" },
+    { path = "rs/*/src/**/*_test.rs", format = "sdist" },
+    { path = "rs/*/src/**/*_tests.rs", format = "sdist" },
+    { path = "rs/*/src/**/test/**", format = "sdist" },
+    { path = "rs/*/src/**/tests/**", format = "sdist" },
     # The Nix build plan (and its --check scratch) is for nix/crates.nix alone.
     { path = "rs/Cargo.nix", format = "sdist" },
     { path = "rs/.Cargo-check.*", format = "sdist" },

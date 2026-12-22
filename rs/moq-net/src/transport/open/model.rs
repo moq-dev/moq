@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{priority, track};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Config {
@@ -425,7 +425,7 @@ impl<const S: usize, const G: usize> Fair for World<S, G> {
 
 fn check<const S: usize, const G: usize>(config: Config, tlc: usize) {
 	// live performs the exhaustive safety BFS and checks fair cycles on the same graph.
-	let stats = kla::checker(World::<S, G>::new(config))
+	let stats = klaw::checker(World::<S, G>::new(config))
 		.exact()
 		.live(&[Property::settles("Quiet", |w: &World<S, G>| !w.enabled())])
 		.unwrap();
@@ -463,7 +463,7 @@ fn send_credit_mixed() {
 fn witnesses() {
 	type Credit = World<2, 3>;
 	let reaches =
-		|config, goal: fn(&Credit, bool) -> bool| kla::checker(Credit::new(config)).find(goal).unwrap().is_some();
+		|config, goal: fn(&Credit, bool) -> bool| klaw::checker(Credit::new(config)).find(goal).unwrap().is_some();
 	assert!(
 		reaches(Config::Priority, |w, _| w
 			.subs

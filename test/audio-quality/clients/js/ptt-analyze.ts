@@ -28,7 +28,8 @@ if (result.presses.length !== 44 || result.presses.some((press, i) => press.on !
 if (result.captureError || result.errors.length) throw new Error("invalid capture");
 const encoded = new Map(result.encoded.map((frame) => [frame.timestamp, frame]));
 const sent = new Map(result.sent.map((frame) => [frame.timestamp, frame]));
-const arrivals = new Map(result.arrivals.map((frame) => [Math.round(frame[1] * 1000), frame]));
+// Frames only: a declared end shares its timestamp with the next utterance's first frame.
+const arrivals = new Map(result.arrivals.filter((a) => !a[4]).map((frame) => [Math.round(frame[1] * 1000), frame]));
 // The playout target the ring held at `at`: it checks each write against the delay of that moment,
 // which "auto" moves with its estimate.
 const delayAt = (at: number) => result.delays.findLast((entry) => entry.at <= at)?.delay;

@@ -16,7 +16,7 @@ fn pick_local_matches_address_family() {
 
 /// An agent on a fresh socket, which tokio reports unwritable until the runtime
 /// polls it, so every send waits in the outbox until the test yields.
-fn unpolled(policy: moq_net::DialPolicy) -> Agent {
+fn unpolled(policy: kuic_sock::DialPolicy) -> Agent {
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	socket.set_nonblocking(true).unwrap();
 	let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
@@ -235,10 +235,11 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(to_family(v4, false), v4);
 }
 
-/// The mux fans out answers during a re-offer, even for the connected holder's
-/// consent checks. Only the agent that sent the check counts the reply.
+/// The mux fans out answers and DTLS during a re-offer, even for the connected holder's
+/// consent checks. Only the agent that sent the check counts the reply, and only the
+/// holder counts DTLS.
 #[tokio::test]
-async fn a_shared_answer_counts_once() {
+async fn a_shared_datagram_counts_once() {
 	use moq_net::stats;
 
 	let server = crate::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
@@ -249,7 +250,7 @@ async fn a_shared_answer_counts_once() {
 	let addr = peer.local_addr().unwrap();
 	let registry = stats::Registry::new(stats::Config::new());
 	let register = |label: &'static str| {
-		let (creds, inbound, registration) = mux.register();
+		let (creds, inbound, registration) = mux.register().unwrap();
 		let stats = registry
 			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
 			.session(stats::SessionInfo::new(moq_net::Path::empty()));
@@ -306,7 +307,7 @@ async fn a_shared_answer_counts_once() {
 		StunMessage::binding_request("peer:local", id, true, 0, 1, false),
 		"pass",
 	);
-	holder.socket.sender.udp.writable().await.unwrap();
+	holder.socket.sender.udp().writable().await.unwrap();
 	holder.send(&check, addr, None);
 	let mut buf = [0; 1024];
 	let len = peer.recv(&mut buf).await.unwrap();
@@ -318,11 +319,19 @@ async fn a_shared_answer_counts_once() {
 		assert_eq!(packet.data, answer);
 		agent.receive(packet);
 	}
+	// DTLS reaches the claimant too, but counts once.
+	let dtls = [22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	peer.send_to(&dtls, mux.local_addr()).await.unwrap();
+	for agent in [&mut holder, &mut claimant] {
+		let packet = agent.socket.packets.recv().await.unwrap();
+		assert_eq!(packet.data, dtls);
+		agent.receive(packet);
+	}
 	drop((holder, claimant));
 	let rows = registry.snapshot().sessions();
 	assert_eq!(
 		(rows[0].1.wire_tx, rows[0].1.wire_rx),
-		(len as u64, (keepalive.len() + answer.len()) as u64)
+		(len as u64, (keepalive.len() + answer.len() + dtls.len()) as u64)
 	);
 	assert_eq!((rows[1].1.wire_tx, rows[1].1.wire_rx), (0, 0));
 }
@@ -347,10 +356,10 @@ async fn dial_policy_guards_immediate_and_queued_sends() {
 	let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	peer.set_nonblocking(true).unwrap();
 	let dst = peer.local_addr().unwrap();
-	let mut agent = unpolled(moq_net::DialPolicy::public());
+	let mut agent = unpolled(kuic_sock::DialPolicy::public());
 	agent.send(&[1], dst, None);
 	assert!(agent.driver.outbox.is_empty());
-	agent.socket.sender.udp.writable().await.unwrap();
+	agent.socket.sender.udp().writable().await.unwrap();
 	agent.send(&[2], dst, None);
 	assert_eq!(
 		peer.recv_from(&mut [0]).unwrap_err().kind(),

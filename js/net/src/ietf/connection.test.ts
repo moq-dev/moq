@@ -1,5 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { exchangeSetup } from "../connection/handshake.ts";
 import { defined } from "../defined.test-util.ts";
 import { SessionCode } from "../error.ts";
@@ -23,6 +24,14 @@ import { SubscribeOk } from "./subscribe.ts";
 import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace, SubscribeNamespaceEntry } from "./subscribe_namespace.ts";
 import { TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const PADDING = 0x132b3e28n;
 

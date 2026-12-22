@@ -1,25 +1,27 @@
 use super::*;
 use crate::Timescale;
+use crate::clock::Instant;
 use crate::coding::{Decode, Encode};
 use crate::frame::Frame;
 use crate::lite::test_transport::SinkSession;
 use crate::model::ProduceTest;
 use futures::FutureExt;
 
+/// The rest of a stream in one read, then its FIN.
+struct Once(Option<bytes::Bytes>);
+
+impl crate::transport::poll::Chunks for Once {
+	type Error = Error;
+	fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
+		Poll::Ready(Ok(self.0.take()))
+	}
+	fn stop(&mut self, _: u32) {}
+}
+
 /// A metadata group dropped while its ingest waits to admit a header still finds the
 /// GROUP_END buffered behind it: no payload follows that header, so the drain skips none.
 #[test]
 fn a_paused_metadata_frame_drains_to_its_group_end() {
-	/// The rest of the stream in one read, then its FIN.
-	struct Once(Option<bytes::Bytes>);
-	impl crate::transport::poll::Chunks for Once {
-		type Error = Error;
-		fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
-			Poll::Ready(Ok(self.0.take()))
-		}
-		fn stop(&mut self, _: u32) {}
-	}
-
 	let version = Version::Lite07;
 	let info = crate::track::Info::default();
 	// Untimed headers each declaring 4 MiB, more than the whole stream holds, so skipping one
@@ -63,6 +65,56 @@ fn a_paused_metadata_frame_drains_to_its_group_end() {
 			.is_some(),
 		"the GROUP_END was lost"
 	);
+}
+
+/// A lite-08 metadata stream leads each record with its type, so it may end before any frame,
+/// and a leading varint past the known types is malformed rather than a length. The ingest and
+/// the drain of a dropped group agree on both.
+#[test]
+fn a_lite08_metadata_record_is_a_type() {
+	let version = Version::Lite08;
+	let info = crate::track::Info::timed();
+	// Each stream, and the end its GROUP_END names, or `None` when it is malformed.
+	for (stream, end) in [
+		(&[0, 5][..], Some(15)),
+		(&[1, 0, 5], Some(15)),
+		(&[1, 1, 3, 0, 5], Some(18)),
+		(&[2, 0, 5], None),
+		(&[1, 2, 3, 0, 5], None),
+	] {
+		let reader = || {
+			let bytes = bytes::Bytes::copy_from_slice(stream);
+			crate::coding::Reader::new(crate::transport::poll::Buffered::new(Once(Some(bytes))), version)
+		};
+		let ingest = || {
+			let framing = lite::Framing::new(&info, version);
+			FrameIngest::new(framing, false, 0, lite::Clock::new(version, 10, 0))
+		};
+		let track = crate::track::Producer::create(
+			Arc::new(crate::broadcast::Info::default()),
+			"test".into(),
+			info.clone(),
+			version.meta_format(),
+		);
+		let mut group = crate::recv::Group::new(track.create_empty(crate::group::Info { start: 10 }).unwrap());
+		let polled = ingest().poll(&mut reader(), &mut group, &kio::Waiter::noop());
+		match end {
+			Some(end) => assert!(
+				matches!(polled, Poll::Ready(Ok(Some(at))) if at == end),
+				"{stream:?}: {polled:?}"
+			),
+			None => assert!(
+				matches!(polled, Poll::Ready(Err(Error::MalformedTrack))),
+				"{stream:?}: {polled:?}"
+			),
+		}
+
+		// The drain reads only what is buffered, so buffer it first.
+		let mut reader = reader();
+		assert!(reader.poll_has_more(&kio::Waiter::noop()).is_ready());
+		let drained = ingest().try_drain_end(&mut reader, false, version.meta_format());
+		assert_eq!(drained, end, "{stream:?}");
+	}
 }
 
 /// A burst's answers naming the same largest position keep it ended if any says so, in
@@ -145,6 +197,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -664,6 +717,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			declared: None,
 			end: None,
 			wanted: None,
+			held: None,
 			fed_dirty: true,
 			unanswered: None,
 			_working: crate::session::Work::default().start(),
@@ -1130,6 +1184,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1197,6 +1252,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1268,6 +1324,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1339,6 +1396,7 @@ async fn the_owed_floor_follows_the_demand() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1462,6 +1520,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -1535,6 +1594,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -2731,7 +2791,11 @@ async fn a_duplicate_group_stream_still_counts_toward_the_end() {
 
 	// SUBSCRIBE_END counted one stream: the tail settles without the clock moving.
 	let mut settle = Settle::new(&clock, tail.consume());
-	assert!(settle.poll(&kio::Waiter::noop(), |tail| tail.streams() >= 1).is_ready());
+	assert!(
+		settle
+			.poll(&kio::Waiter::noop(), |tail, _| tail.streams() >= 1)
+			.is_ready()
+	);
 }
 
 /// A duplicate of a whole copy the cache already holds accounts for the copy's span, which its
@@ -2909,7 +2973,7 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 		assert_eq!(tail.read().streams(), 1);
 		assert!(!tail.read().is_reading(), "first fails: {first_fails}");
 		let mut settle = Settle::new(&clock, tail.consume());
-		assert!(settle.poll(&waiter, |tail| tail.covers(3..4)).is_ready());
+		assert!(settle.poll(&waiter, |tail, _| tail.covers(3..4)).is_ready());
 
 		let mut original = reader.assert_group();
 		let frame = original.read_frame().await.unwrap().unwrap();
@@ -3551,6 +3615,7 @@ async fn serving_at(
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -3794,6 +3859,83 @@ async fn recovers_again(size: usize, room: impl Fn(&crate::cache::Pool), lands: 
 	again
 }
 
+/// A lite-06 recovery evicted as it lands fails this reader, but a later reader can
+/// recover the same group once the pool has room again.
+#[kio::test]
+async fn lite06_refuses_an_unholdable_recovery_until_demand_ends() {
+	let responses = encode_responses(
+		Version::Lite06,
+		[
+			lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			}),
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6 }),
+		],
+	);
+	let Recovering {
+		serve,
+		copy,
+		mut fills,
+		held: (mut reader, session, requests),
+	} = recovering(
+		crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![responses.clone(), responses]),
+		Missing {
+			read: 2..3,
+			..Missing::evicted()
+		},
+	);
+	let waiter = kio::Waiter::noop();
+	let land = || {
+		let reading = {
+			let subscribes = serve.subscriber.subscribes.lock();
+			let (_, entry) = subscribes.iter().next().unwrap();
+			Reading::open(&entry.tail, Some(2), serve.subscriber.runtime.now())
+		};
+		let mut group = copy.create_empty(group::Info { start: 2 }).unwrap();
+		group
+			.write_frame(Frame::new(
+				crate::Timestamp::from_millis(2000).unwrap(),
+				b"x".as_slice(),
+			))
+			.unwrap();
+		group.finish().unwrap();
+		drop(reading);
+	};
+	let pool = &copy.broadcast().pool;
+	pool.resize(0);
+	land();
+	copy.evict(2);
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	assert_eq!(session.log.bi_opens(), 1);
+	assert!(copy.consume().peek_group(2).is_none(), "recovery evicted");
+	assert!(!fills.recovering(), "recovery completed");
+	assert!(matches!(
+		reader.poll_next_group(&waiter),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::Evicted)))
+	));
+	drop(reader);
+
+	pool.resize(None);
+	let mut later = copy
+		.subscribe(track::Subscription::default().with_range(2..3))
+		.ordered();
+	assert!(later.poll_next_group(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the later read requests group 2");
+	};
+	fills.push(fill);
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	assert_eq!(session.log.bi_opens(), 2);
+	land();
+	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+	let Poll::Ready(Ok(Some(group))) = later.poll_next_group(&waiter) else {
+		panic!("the later read recovered group 2");
+	};
+	assert_eq!(group.start, 2);
+}
+
 /// A group recovered once already is refused rather than recovered again while no hold
 /// fits, as in a pool its live edges fill: the pool would evict the copy landing unheld,
 /// and each recovery after it would go the same way.
@@ -3999,7 +4141,7 @@ fn recovering_on(
 	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 		panic!("the read is a miss");
 	};
-	let mut fills = fills::RangeFills::new(version);
+	let mut fills = fills::RangeFills::new(version, &serve.subscriber.runtime);
 	fills.push(fill);
 	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 	// A scripted refusal may already have completed in the first poll.
@@ -4274,7 +4416,7 @@ async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
 		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("the read is a miss");
 		};
-		let mut fills = fills::RangeFills::new(version);
+		let mut fills = fills::RangeFills::new(version, &serve.subscriber.runtime);
 		fills.push(fill);
 		// The recovery opens, reads both responses, and the next poll answers the fill.
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
@@ -4321,7 +4463,7 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 			"video",
 			track::Info::default(),
 		);
-		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, std::time::Duration::MAX);
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
 			panic!("the publisher finished the recovery");
@@ -4330,6 +4472,104 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 			let expected = if key == 3 { StreamError::Old } else { fallback.clone() };
 			assert!(matches!(refused.get(&key).unwrap().error(), Error::Stream(err) if err == expected));
 		}
+	}
+}
+
+/// The first reader asks for the prefix and the second extends it into an adjacent fill.
+/// A single recovery must serve both, even when only one has a finite budget.
+#[kio::test]
+async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
+	let version = Version::Lite07;
+	let waiter = kio::Waiter::noop();
+	let wide = Duration::from_secs(6);
+	let narrow = Some(Duration::from_secs(2));
+	for (max, shared) in [(narrow, false), (Some(wide), true), (narrow, true), (None, true)] {
+		let session = crate::lite::test_transport::ScriptedSession::new(encode_responses(
+			version,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: None,
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::Old(lite::SubscribeOld {
+					groups: if shared { 0..1 } else { 0..4 },
+					max_age: Duration::from_secs(2),
+				}),
+			],
+		));
+		session.close(crate::lite::test_transport::Close::Fin);
+		let serve = serve_over(session.clone(), version);
+		let copy = track::Producer::new(Default::default(), "video", track::Info::default().with_max_age(None));
+		let requests = copy.requests();
+		for key in 0..5 {
+			copy.create_empty(group::Info { start: key }).unwrap().finish().unwrap();
+		}
+		for key in 0..4 {
+			copy.evict_expired_group(key);
+		}
+		let mut fills = fills::RangeFills::per_run();
+		let mut readers = Vec::new();
+		for (last, budget) in [(1, max), (3, narrow)].into_iter().skip(usize::from(!shared)) {
+			let mut reader = copy
+				.subscribe(
+					track::Subscription::default()
+						.with_ranges([track::Range::ALL.with_end(last)])
+						.with_max(budget),
+				)
+				.ordered();
+			assert!(reader.poll_next_group(&waiter).is_pending());
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("expected a fill")
+			};
+			fills.push(fill);
+			readers.push(reader);
+		}
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		let (subscribe, _) = sent_subscribe(&sent(&session.log, 0), version);
+		let at = Position::group(0);
+		let start = if max.is_some() {
+			lite::Anchor::Joined { at, max }
+		} else {
+			lite::Anchor::Absolute(at)
+		};
+		assert_eq!(subscribe.ranges[0].start, Some(start));
+		assert_eq!(
+			subscribe.ranges[0].end,
+			Some(lite::Anchor::Absolute(Position::group(4)))
+		);
+		// OLD for key 0 and START alone for key 1 cannot settle the shorter reader.
+		if !shared {
+			// The sole reader covers the verdict's entire range at the same budget.
+			let _ = readers[0].poll_next_group(&waiter);
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			assert!(sent(&session.log, 1).is_empty());
+		} else if max.is_some() {
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			let (retry, _) = sent_subscribe(&sent(&session.log, 1), version);
+			assert_eq!(retry.ranges[0].start, Some(lite::Anchor::Absolute(at)));
+			assert_eq!(retry.ranges[0].end, subscribe.ranges[0].end);
+		}
+	}
+}
+
+#[kio::test]
+async fn a_legacy_recovery_uses_an_absolute_start_for_a_finite_max_age() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
+		let serve = serve_over(session.clone(), version);
+		let copy = track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::default().with_timescale(crate::Timescale::MILLI),
+		);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, Duration::from_secs(1));
+		assert!(recovery.poll(&kio::Waiter::noop()).is_pending());
+		let (subscribe, _) = sent_subscribe(&sent(&session.log, 0), version);
+		assert_eq!(
+			subscribe.ranges[0].start,
+			Some(lite::Anchor::Absolute(Position::group(2)))
+		);
 	}
 }
 
@@ -4369,7 +4609,7 @@ async fn viewer_lag_excludes_recovery_and_fill_ranges_on_a_live_copy() {
 	write(&mut live, 1);
 	// A separate recovery can overlap demand and still supplies only history.
 	copy.set_fed(track::Fed::All);
-	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0);
+	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0, std::time::Duration::MAX);
 	write(serve.subscriber.subscribes.lock().values_mut().next().unwrap(), 2);
 	let mut report = crate::stats::Report::default();
 	registry.report(&mut report, kio::clock::now());
@@ -4396,7 +4636,7 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 		"video",
 		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
 	);
-	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, std::time::Duration::MAX);
 	let waiter = kio::Waiter::noop();
 	assert!(
 		recovery.poll(&waiter).is_pending(),
@@ -4415,7 +4655,10 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 			tail.account(6 + i * 2..7 + i * 2, now);
 		}
 	}
-	assert!(tail.read().lost(std::slice::from_ref(&(2..6))), "group 2 was forgotten");
+	assert!(
+		tail.read().lost(std::slice::from_ref(&(2..6)), Instant::ZERO),
+		"group 2 was forgotten"
+	);
 
 	// The FIN is read with 3..6 still on the wire.
 	assert!(recovery.poll(&waiter).is_pending(), "3..6 may still land");
@@ -4433,6 +4676,67 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 		.collect();
 	assert_eq!(refused.len(), 1, "{refused:?}");
 	assert_eq!(refused[0].0, 2..3);
+	assert!(
+		matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
+		"{refused:?}"
+	);
+}
+
+/// A lite-07 recovery whose group stream was evicted before its GROUP_END refuses, once the
+/// rest lands, only the start the span's lost proof named, with a retryable UNROUTABLE, rather
+/// than waiting for good for a SKIP the publisher may never send again.
+#[kio::test]
+async fn a_recovery_refuses_the_start_an_evicted_span_named() {
+	let version = Version::Lite07;
+	let responses = encode_responses(
+		version,
+		[lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: Some(2),
+			largest: lite::Edge::Unknown,
+		})],
+	);
+	let serve = serve_over(crate::lite::test_transport::ScriptedSession::eof(responses), version);
+	let copy = crate::track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info::default()),
+		"video",
+		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+	);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, std::time::Duration::MAX);
+	let waiter = kio::Waiter::noop();
+	assert!(
+		recovery.poll(&waiter).is_pending(),
+		"the subscription is being established"
+	);
+	let tail = {
+		let subscribes = serve.subscriber.subscribes.lock();
+		let (_, entry) = subscribes.iter().next().expect("the recovery subscribed");
+		entry.tail.clone()
+	};
+	// Group 2's header lands, then its stream is evicted before its GROUP_END.
+	if let Ok(mut tail) = tail.write() {
+		let now = serve.subscriber.runtime.now();
+		tail.account(2..3, now);
+		tail.forget_span(2, now);
+	}
+	assert!(recovery.poll(&waiter).is_pending(), "4..6 may still land");
+	if let Ok(mut tail) = tail.write() {
+		tail.account(4..6, serve.subscriber.runtime.now());
+	}
+	assert!(
+		recovery.poll(&waiter).is_pending(),
+		"the eviction grace has not passed yet"
+	);
+	kio::clock::sleep(crate::tail::GRACE).await;
+	let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
+		panic!("everything above the lost proof is accounted for");
+	};
+	let refused: Vec<_> = refused
+		.iter()
+		.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+		.collect();
+	assert_eq!(refused.len(), 1, "{refused:?}");
+	assert_eq!(refused[0].0, 3..4);
 	assert!(
 		matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
 		"{refused:?}"
@@ -5888,7 +6192,13 @@ async fn an_in_flight_track_info_keeps_its_identity() {
 			let result = fetch.poll_fetch(&run.serve, true, &waiter);
 			if replace {
 				assert!(
-					matches!(result, Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))),
+					matches!(
+						result,
+						Poll::Ready(Err(crate::track::Refusal::Failed {
+							err: Error::Stream(crate::StreamError::Unroutable),
+							..
+						}))
+					),
 					"{version}"
 				);
 			} else {
@@ -6046,7 +6356,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6095,6 +6405,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		declared: None,
 		end: None,
 		wanted: None,
+		held: None,
 		fed_dirty: true,
 		unanswered: None,
 		_working: crate::session::Work::default().start(),
@@ -6164,7 +6475,7 @@ async fn a_group_that_beats_its_track_info_waits_for_it() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6227,7 +6538,7 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6251,6 +6562,83 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	assert_eq!(read, [3, 2, 1]);
 }
 
+/// Lite-07: a group stream the transport evicts once its header is read, ready or parked on
+/// the accept, discards the GROUP_END naming the starts in its span, and the publisher may never
+/// name them again: the subscription's tail stops vouching for the first of them, so a reader
+/// owed it gives the subscription up rather than waiting for good. Its group is evicted, not
+/// failed, so a reader asks for it again.
+#[kio::test]
+async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
+	let version = Version::Lite07;
+	let group = |key: u64| {
+		let mut bytes = Vec::new();
+		let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
+		lite::DataType::Group.encode(&mut w, version).unwrap();
+		lite::Group {
+			subscribe: 0,
+			key,
+			frame_start: 0,
+		}
+		.encode(&mut w, version)
+		.unwrap();
+		bytes
+	};
+	for parked in [true, false] {
+		let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![group(5)]);
+		session.close(crate::lite::test_transport::Close::Evicted);
+		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default()
+				.with_timescale(Timescale::MILLI)
+				.with_max_age(None),
+		);
+		let tail = kio::Producer::new(Tail::proven());
+		let mut entry = TrackEntry::new(None, tail.clone());
+		let accepted = Accepted {
+			recovery: None,
+			producer: track.clone(),
+			framing: lite::Framing::new(track.info(), version),
+		};
+		let mut accepted = Some(accepted);
+		if !parked {
+			entry.accept(accepted.take().unwrap(), version, subscriber.runtime.now());
+		}
+		subscriber.subscribes.lock().insert(0, entry);
+		let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
+		assert!(accept.poll(&kio::Waiter::noop()).is_pending());
+		kio::clock::sleep(crate::tail::GRACE).await;
+
+		let tail_read = tail.read();
+		assert!(
+			tail_read.covers(5..6),
+			"parked={parked}: the header accounted for its key"
+		);
+		drop(tail_read);
+		let tail_read = tail.read();
+		assert!(
+			tail_read.lost(std::slice::from_ref(&(6..7)), subscriber.runtime.now()),
+			"parked={parked}: the span's next start lost its proof"
+		);
+		assert!(
+			tail_read.lost(std::slice::from_ref(&(7..8)), subscriber.runtime.now()),
+			"parked={parked}: the evicted span reaches the next accounted run"
+		);
+		drop(tail_read);
+		if let Some(accepted) = accepted {
+			let mut subs = subscriber.subscribes.lock();
+			subs.get_mut(&0)
+				.unwrap()
+				.accept(accepted, version, subscriber.runtime.now());
+		}
+		assert!(
+			track.consume().peek_group(5).is_none(),
+			"parked={parked}: the evicted group holds nothing"
+		);
+	}
+}
+
 /// A parked stream that fails before taking its group withdraws it: the accept opens none
 /// for it, or the group it opened ends with the stream's error, and the rest still open.
 #[kio::test]
@@ -6266,7 +6654,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let (_early_wait, early) = entry.park(&header(1), now);
 	let (_late_wait, late) = entry.park(&header(2), now);
 	let (_kept_wait, kept) = entry.park(&header(3), now);
-	entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel));
+	entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel), false);
 
 	let track = crate::track::Producer::new(
 		Arc::new(crate::broadcast::Info::default()),
@@ -6281,7 +6669,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6295,7 +6683,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	opened.sort_unstable();
 	assert_eq!(opened, [late, kept], "nothing opened for the withdrawn header");
 
-	entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted));
+	entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted), true);
 	let opened = match entry.parked.as_ref().unwrap().write() {
 		Ok(state) => state.opened.keys().copied().collect::<Vec<_>>(),
 		Err(_) => panic!("the entry holds the parked streams"),
@@ -8234,6 +8622,29 @@ async fn refresh_joins_coalesce_upstream() {
 		wanted
 	};
 
+	// The publisher answers each live join still waiting at `group`, which a join's refresh
+	// waits on before it goes out.
+	let answer = |serving: &mut ServeLoop, group| {
+		let Sub::Active(active) = &serving.sub else {
+			unreachable!("the reader opens the upstream");
+		};
+		let waiting: Vec<u64> = (active.live.iter())
+			.map(|(id, _)| id)
+			.filter(|id| !active.starts.contains_key(id))
+			.collect();
+		for id in waiting {
+			let position = track::Position { group, frame: 2 };
+			let start = lite::SubscribeStart {
+				id,
+				start: Some(group),
+				largest: lite::Edge::Largest(lite::Largest { position, ended: false }),
+			};
+			let moved = serving.record_start(&h.serve, &start).unwrap();
+			serving.apply_starts(&h.serve, start.largest, moved).unwrap();
+		}
+		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
+	};
+
 	// The deltas outweigh the first frame, so every join asks for group 1. Each joins
 	// after another track's answer, so the joins differ in the tick they wait past.
 	arrive(&serving, 0);
@@ -8243,17 +8654,22 @@ async fn refresh_joins_coalesce_upstream() {
 		joins.push(track.subscribe(None).await.unwrap());
 		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	}
+	assert!(wanted(&h).is_empty(), "the joins wait on their answer");
+	answer(&mut serving, 0);
 	assert_eq!(wanted(&h), [1], "joins coalesce into one request");
 
 	arrive(&serving, 1);
 	joins.push(track.subscribe(None).await.unwrap());
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2], "the requested group re-arms the next request");
+	// The join's range goes out first, restating the request already sent.
+	assert_eq!(wanted(&h), [1, 1], "a join's refresh waits on its answer");
+	answer(&mut serving, 1);
+	assert_eq!(wanted(&h), [1, 1, 2], "the requested group re-arms the next request");
 
 	// A parameter change restates the pending wanted group rather than clearing it.
 	let _urgent = track.subscribe(Subscription::default().prioritized(9)).await.unwrap();
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
+	assert_eq!(wanted(&h), [1, 1, 2, 2], "every update restates the wanted group");
 }
 
 /// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can
@@ -8291,6 +8707,56 @@ async fn a_refresh_before_the_upstream_edge_stays_unsent() {
 		refreshing.poll(&kio::Waiter::noop()).is_pending(),
 		"the refresh resolves only once sent"
 	);
+}
+
+/// One reader caps its old copy before the other. The still-live range covers it
+/// until both have moved, so only the final cap should reach the wire.
+#[kio::test]
+async fn a_handover_sends_one_cap_even_when_readers_move_separately() {
+	let mut h = Harness::new(Version::Lite07);
+	let mut sub = Sub::None;
+	let mut demand = Subscription::default().with_max(Duration::from_secs(2));
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(demand.clone()), true)
+		.await
+		.unwrap();
+	let established = h.wire().len();
+	let Sub::Active(active) = &mut sub else {
+		panic!("missing subscription")
+	};
+	active.starts.insert(0, Some(5));
+	let capped = demand.ranges[0].with_end(5);
+	demand.ranges.push(capped);
+	demand.placed.insert(1, 5);
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(demand), true)
+		.await
+		.unwrap();
+	assert_eq!(h.wire().len(), established);
+
+	let final_cap = Subscription {
+		ranges: vec![capped],
+		placed: [(0, 5)].into(),
+		cap: Some(Position::new(5, 1)),
+		..Default::default()
+	};
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(final_cap.clone()), true)
+		.await
+		.unwrap();
+	let bytes = h.wire();
+	let mut wire = &bytes[established..];
+	let update =
+		crate::coding::decode_buf(&mut wire, Version::Lite07, |r, v| lite::SubscribeUpdate::decode(r, v)).unwrap();
+	assert_eq!(
+		update.ranges,
+		lite::RangeEdit::Edit {
+			remove: vec![0],
+			add: wire_ranges(&final_cap, true).unwrap(),
+			retune: vec![],
+		}
+	);
+	assert!(wire.is_empty());
 }
 
 /// The copy records the narrowest live join's max age its SUBSCRIBE and each update asked,
@@ -9383,7 +9849,7 @@ fn prefix_on(
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
 	let _ = subscriber
 		.announce_streams
-		.try_push(route_stream::Reader::new(recv, version));
+		.try_push(Box::new(route_stream::Reader::new(recv, version)));
 	let mut routes = route_stream::RouteStream::new(subscriber.clone(), route_stream::Publish::idle());
 	routes.update(std::iter::once(crate::discovery::Change::Open(Path::empty(), snapshot)));
 	(Announcing::Routes(Box::new((routes, subscriber))), consumer)
@@ -9409,7 +9875,7 @@ async fn a_lite07_peer_keeps_one_announce_stream() {
 	};
 	let subscriber = &running.1;
 	let second = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(second, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(second, VERSION)));
 	let result = routes.poll(&waiter);
 	assert!(
 		matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
@@ -9525,11 +9991,11 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 	});
 	subscriber.peer_setup.set(lite::Setup::default()).unwrap();
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(recv, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(recv, VERSION)));
 	let mut routes = route_stream::RouteStream::new(
 		subscriber.clone(),
 		route_stream::Publish {
-			origin: publish.consume(),
+			origin: Arc::new(publish.consume()),
 			auth: auth.clone(),
 			withdrawal: Default::default(),
 			start: route_stream::Start::Now,
@@ -10248,3 +10714,9 @@ async fn control_reply_ends() {
 		assert_eq!(log.closes().first().map(|c| c.0), expected, "subscribe {close:?}");
 	}
 }
+
+mod accounting;
+mod announce_model;
+mod judging_model;
+mod relay_model;
+mod tail_model;

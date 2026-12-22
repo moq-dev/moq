@@ -24,17 +24,17 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
   group N and rendition switches land cleanly.
 
 The codec work is [`moq-video`](../moq-video): hardware where available (NVDEC +
-NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 as
-the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
-are eligible when a matching decoder is available. NVDEC can decode and scale in
-hardware and pass CUDA frames directly to NVENC. macOS also resizes on the GPU. Windows
+NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 or
+kodecs-h264 as the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
+are eligible when a matching decoder is available. NVDEC decodes to CUDA frames
+and NVENC scales them on the device. macOS also resizes on the GPU. Windows
 uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
 
 The features mirror `moq-video`: `nvidia` is on by default and the `openh264`
-software fallback is opt-in, so a GPU-less host needs `--features openh264` to
-encode at all. A software-only build can use
+software fallback is opt-in. A GPU-less host otherwise encodes with the slower
+pure-Rust `kodecs-h264`, so add `--features openh264` there. A software-only build can use
 `--no-default-features --features openh264`.
 
 ## Library
@@ -58,7 +58,9 @@ moq_transcode::run(source, route.broadcast().clone(), config).await?;
 Rung sizes measure the coded frame's short side: a 1080x1920 source produces
 720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
 upscale. A same-size rung must undercut a known source bitrate or convert
-interlaced video to progressive video.
+interlaced video to progressive video, unless it is a codec fallback (below).
+An unknown source bitrate drops no rung below the source picture, and a source
+catalog that declares no frame rate encodes its uncapped rungs at 30 fps.
 
 `Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
@@ -67,6 +69,12 @@ scaling. Other decoders that return fields use a CPU filter that keeps the top
 field and interpolates missing rows before sharing the frame. OpenH264 and VA-API cannot
 open sources advertised as interlaced. Use `always` for combed video marked
 progressive or `off` to leave the decoded rows untouched.
+
+An idle rung holds no codec by default. A GPU driver opens NVDEC decoders and NVENC
+encoders one at a time across every process, so rungs gaining demand together wait for
+each other's. Two options trade GPU memory for that wait: `Config::encoder.warm` keeps
+an encoder open per published rung, which a `Config::sessions` budget rules out, and
+`Config::decoder.pool` reuses NVDEC decoders between the transcoders sharing the pool.
 
 `Config::ladder` is a `Ladder`, built from rungs in any order:
 
@@ -78,14 +86,78 @@ config.ladder = moq_transcode::Ladder::new([
 ```
 
 It ranks them by bitrate, lowest first, so every rung above the lowest has a next lower
-rendition. A ladder with no such ranking is an error rather than a guess: two
-rungs sharing a bitrate have no lower one, and a rung that costs more without
+rendition in its codec. A ladder with no such ranking is an error rather than a guess: two
+rungs in one codec sharing a bitrate have no lower one, and a rung that costs more without
 having a larger short side means bitrate and resolution disagree about which rendition is
 below which. Filtering against the source drops rungs but never reorders them.
 
-Use `config.ladder.resolve(&catalog.video)` to preview a fresh transcode without
-subscribing or opening codecs. The plan names the source rendition and lists
-each rung's bitrate and even coded dimensions. Use `rung.size.pixels()` for
+A rung can set `codec` (H.264 by default, H.265, or AV1) and `max_framerate`:
+
+```rust
+let mut compat = moq_transcode::Rung::new(1080, moq_net::bandwidth::Rate::from_bps(8_000_000));
+compat.codec = Some(moq_video::encode::Codec::H264);
+let mut low = moq_transcode::Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000));
+low.max_framerate = Some(moq_video::FrameRate::new(30, 1)?);
+config.ladder = moq_transcode::Ladder::new([compat, low])?;
+config.codec_fallback = true;
+```
+
+An AV1 rung needs a VA-API GPU that encodes AV1. Since AV1 cannot crop, the rung is
+scaled to the nearest size below that the GPU codes: 852x480 becomes 848x480 on AMD
+RDNA4 and 832x480 on RDNA3. The catalog carries the coded size. A host whose encoder
+refuses a rung leaves that rung out and serves the rest.
+
+Set `Config::codec_fallback` to make every rung in a codec other than the source's a fallback
+for players that can't decode the source. Fallbacks skip the bitrate rules, so an H.264
+rung can sit at an HEVC source's size and cost more, and they share one
+`preference` tier below the source. With the default disabled, codec selection does not alter
+filtering. A source
+faster than `max_framerate` is divided by the smallest whole number that fits
+(60 to 30, 50 to 25 fps): the rung keeps one in that many source frames at its
+source timestamp, live and fetched alike. Each group opens on its keyframe, then
+keeps every n-th frame in step with the source frame grid, placed by its distance
+from the first frame the rung encoded, the keyframe standing in for the next grid
+frame when it falls between two. So the rate holds across groups of any length
+that span at least that many frames. A source whose longest group
+(`sync.interval`, across every track) is shorter leaves the rung out, retiring it at once if it was
+serving, and every `active` handle for it, a renamed one included, then reports
+no frame rate. Shorter video groups under a longer interval, such as one audio
+sets, still run above the cap. Frames are counted, not timed, so a source delivering below its
+advertised rate is divided again.
+
+A capped rung is left out of the catalog while the source advertises no frame rate (or zero),
+and retires at once if the source's rate changes out from under it. Over MPEG-TS, H.264 and
+H.265 advertise one only with their fixed-rate flag set, and interlaced H.264 never does. RTMP
+can also advertise one in its metadata.
+
+Rungs are named past the IDs the derivative passes the source through under: a source
+rendition called `video/720p` puts the 720p rung at `video/720p.2`.
+
+`Config::audio` lists audio targets, none by default. Each language and label in the source
+gets the targets it lacks:
+
+```rust
+let mut opus = moq_transcode::AudioRung::new(moq_audio::encode::Codec::Opus);
+opus.bitrate = Some(moq_net::bandwidth::Rate::from_bps(96_000));
+config.audio = vec![opus, moq_transcode::AudioRung::new(moq_audio::encode::Codec::Aac)];
+```
+
+AAC, Opus, AC-3 and E-AC-3 sources decode on every platform through [`moq-audio`](../moq-audio),
+without FFmpeg. Targets keep mono and downmix anything wider to stereo, unless `layout` says
+otherwise. With `Config::source` set, a source already in the target's codec serves it, provided
+it meets the requested layout and bitrate. An empty ladder (`Ladder::new([])`) opens no
+video codec.
+
+Preview a fresh transcode without subscribing or opening codecs.
+
+```rust
+let mut options = moq_transcode::ResolveOptions::default();
+options.codec_fallback = config.codec_fallback;
+let plan = config.ladder.resolve(&catalog.video, &options);
+```
+
+The plan names the source rendition and lists each rung's bitrate and even
+coded dimensions. Use `rung.size.pixels()` for
 the pixel count per frame. Actual outputs depend on the codecs available on
 the host.
 

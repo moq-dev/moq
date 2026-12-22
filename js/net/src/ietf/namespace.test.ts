@@ -1,9 +1,19 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
 import { decode, decodeTrack, encode, encodeTrack, fromTuple, reserved } from "./namespace.ts";
 import { Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 test("reserved namespaces preserve tuple fields and draft boundaries", () => {
 	for (const [fields, expected] of [

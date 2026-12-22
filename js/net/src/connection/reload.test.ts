@@ -10,11 +10,14 @@ import { ConnectTimeout, SessionCode, SessionError, StreamCode, toTransport } fr
 import { WireRoute } from "../hop.ts";
 // Loaded up front: a session imports it on first use, which takes host turns a Manual clock cannot wait out.
 import "../ietf/connection.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { ALPN as IetfALPN } from "../ietf/version.ts";
 import { hooks } from "../internal.ts";
+import { AnnounceStream } from "../lite/announce_stream.ts";
+import { announceWriter } from "../lite/announce_writer.test-util.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, frameText, type MockTransport, manual, textFrame, waitFor } from "../mock.ts";
+import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame, waitFor } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
@@ -25,6 +28,8 @@ import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
 import type { Session } from "./session.ts";
+
+const manual = useManualClock();
 
 afterEach(() => mock.restore());
 
@@ -225,7 +230,7 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 });
 
 // The paths `routes` has announced and not retracted since, read as they arrive.
-function present(routes: Announce.Routes): Getter<ReadonlySet<Path.Valid>> {
+function present(routes: Announce.WireRoutes): Getter<ReadonlySet<Path.Valid>> {
 	const paths = new Signal<ReadonlySet<Path.Valid>>(new Set());
 	void (async () => {
 		for await (const event of routes) {
@@ -280,7 +285,7 @@ test("a connection that gave up holds discovery open but another session can sti
 	});
 	const props = { url, consume: origin, websocket: { enabled: false } };
 	const healthy = new Reload(props);
-	const watching = origin.routes();
+	const watching = origin.wireRoutes();
 	present(watching);
 	try {
 		await clock.drive(waitFor(watching.synced, Boolean));
@@ -399,49 +404,6 @@ test("an ended auth handle gives up instead of retrying", async () => {
 		await until(() => reload.error.peek() !== undefined);
 		expect(reload.error.peek()).toBe(aborted);
 		expect(servers.length).toBe(1);
-	} finally {
-		reload.close();
-	}
-});
-
-test("a page hide after give-up does not retry the failed URL", async () => {
-	const { win } = stubPage();
-
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-	const stub = function StubWebTransport() {
-		attempts++;
-		// Refused before any session, so the URL's first attempt fails and the loop gives up.
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	};
-	stubTransport(stub);
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(1), multiplier: 1, max: Duration.millis(1), timeout: null },
-	});
-
-	try {
-		await waitUntil(() => reload.error.peek() !== undefined);
-		const givenUp = attempts;
-		const err = reload.error.peek();
-
-		// Suspension shares sequence reset with give-up; resume must not look like a new
-		// sequence or it would clear `error` and redial a URL that already gave up.
-		win.dispatchEvent(new Event("pagehide"));
-		await settle();
-		win.dispatchEvent(new Event("pageshow"));
-		for (let i = 0; i < 20; i++) await settle();
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-
-		reload.url.set(new URL("https://example.com/changed"));
-		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
 	}
@@ -746,13 +708,17 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	// Each connect attempt gets a fresh server session that publishes "remote" and records
 	// what the client announced to it.
 	const servers = new Signal<
-		readonly { session: { abort: () => void }; watching: Announce.Routes; saw: Getter<ReadonlySet<Path.Valid>> }[]
+		readonly {
+			session: { abort: () => void };
+			watching: Announce.WireRoutes;
+			saw: Getter<ReadonlySet<Path.Valid>>;
+		}[]
 	>([]);
 	const stub = function StubWebTransport() {
 		const pair = createMockTransportPair(Lite.ALPN_05);
 		const saw = new OriginProducer();
 		// The server watches everything, so it asks the client for announcements.
-		const watching = saw.routes();
+		const watching = saw.wireRoutes();
 		const serverOrigin = new OriginProducer();
 		void accept(pair.server, url, { publish: serverOrigin.consume(), consume: saw }).then((session) => {
 			publish(serverOrigin, Path.from("remote"));
@@ -772,7 +738,7 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	});
 	const reader = subscribeOrigin.consume();
 	// A watch held across the reconnect: each session re-opens its announce request.
-	const watching = reader.routes();
+	const watching = reader.wireRoutes();
 	const remote = present(watching);
 
 	try {
@@ -1211,7 +1177,7 @@ test("announced refuses a starred prefix up front, before any session exists", (
 	const connection = new Connection({ enabled: false });
 	try {
 		expect(() => connection.announced(Path.from("room/*"))).toThrow();
-		expect(() => connection.routes(Path.from(Array(33).fill("a").join("/")))).toThrow();
+		expect(() => connection.wireRoutes(Path.from(Array(33).fill("a").join("/")))).toThrow();
 		expect(() => connection.announced(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 	} finally {
 		connection.close();
@@ -1277,7 +1243,7 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		};
 		const reload = viaOrigin ? new Reload({ ...props, consume: clientOrigin }) : undefined;
 		const connection = viaOrigin ? undefined : new Connection({ ...props, share: false });
-		const watching = connection ? connection.routes() : clientOrigin.routes();
+		const watching = connection ? connection.wireRoutes() : clientOrigin.wireRoutes();
 		const seen = new Set<string>();
 		void (async () => {
 			for await (const event of watching) {
@@ -1308,6 +1274,373 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		}
 	}
 });
+
+/**
+ * A server closing a lite-07 session resets its Announce Stream before its close arrives, so the
+ * peer's routes end while the session still serves: the consume origin's listings hold unsynced
+ * from that departure until the next session's initial set lands.
+ */
+test("a leaving relay's routes go offline unsynced until the next session syncs", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const sessions: { abort(): void; announce: ReturnType<typeof announceWriter> }[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const announce = announceWriter(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() }).then((session) =>
+			sessions.push(Object.assign(session, { announce })),
+		);
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	try {
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const ended = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+
+		defined(sessions.at(-1)).announce.reset();
+		expect(await clock.drive(ended)).toMatchObject({ prefix: Path.from("a"), kind: "offline" });
+		expect(watching.synced.peek()).toBe(false);
+
+		defined(sessions.at(-1)).abort();
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const parked = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		expect(sessions).toHaveLength(2);
+		watching.close();
+		expect(await parked).toBeUndefined();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const session of sessions) session.abort();
+	}
+});
+
+/**
+ * A lite-07 relay may finish its Announce Stream and keep the session up: the loop closes that
+ * session and reconnects, and the consume origin's listings stay unsynced until a replacement serves.
+ */
+test("a relay that finishes announcing but stays connected is replaced", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const servers: MockTransport[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	try {
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const ended = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const first = defined(servers.at(-1));
+
+		await clock.drive(AnnounceStream.of(first, Lite.Version.DRAFT_07).finish());
+		expect(await clock.drive(ended)).toMatchObject({ prefix: Path.from("a"), kind: "offline" });
+		expect(watching.synced.peek()).toBe(false);
+		const missing = origin.request(Path.from("missing"));
+
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const parked = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		expect(servers).toHaveLength(2);
+		expect(await clock.drive(missing.closed)).toBeInstanceOf(Error);
+		missing.close();
+		watching.close();
+		expect(await parked).toBeUndefined();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+/**
+ * A relay that restarts may send a GOAWAY naming its replacement and finish its Announce Stream
+ * together. When both land in the same turn, the redirect still decides where the next dial goes.
+ */
+test("a GOAWAY redirect wins over a finished Announce Stream in the same turn", async () => {
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://relay.example/");
+	const elsewhere = new URL("https://relay.example:4444/");
+	// A relay opens its Announce Stream once it has something to announce.
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const servers: MockTransport[] = [];
+	const dialed: string[] = [];
+	stubTransport(function Relay(to: string | URL) {
+		dialed.push(String(to));
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, new URL(to), { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const session = defined(reload.established.peek());
+		// The GOAWAY decodes in the same turn the client reads the FIN, after the loop heard it.
+		const goaway = session.draining as unknown as { set(drain: { uri: string }): void };
+		wireOf(session).onPeerLeaving(() => goaway.set({ uri: elsewhere.href }));
+		await clock.drive(AnnounceStream.of(defined(servers.at(-1)), Lite.Version.DRAFT_07).finish());
+		await elapse(clock, () => dialed.length === 2 && reload.established.peek() !== session);
+		expect(dialed.map((to) => new URL(to).port)).toEqual(["", elsewhere.port]);
+		expect(reload.redirect.peek()?.href).toBe(elsewhere.href);
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+/**
+ * A publisher closing gracefully finishes its Announce Stream before it waits on the tracks it
+ * still serves, so the FIN can overtake a direct subscription's last group: the loop reconnects,
+ * and the old session still delivers that group and the track's end.
+ */
+test("a direct subscription still drains after its relay finishes announcing", async () => {
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://relay.example/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const producer = defined(live.createTrack("video", { timescale: Timescale.MILLI }));
+	const servers: MockTransport[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const session = defined(reload.established.peek());
+		const remote = session.consumeBroadcast(Path.from("a"));
+		const track = remote.track("video").subscribe().ordered();
+		const frame = (text: string, ms: number) => ({
+			payload: new TextEncoder().encode(text),
+			timestamp: Timestamp.fromMillis(ms),
+		});
+		const opening = hooks.appendNext(producer);
+		opening.writeFrame(frame("first", 0));
+		opening.finish();
+		expect(await clock.drive(track.nextGroup().then((group) => group?.readFrame().then(frameText)))).toBe("first");
+
+		await clock.drive(AnnounceStream.of(defined(servers[0]), Lite.Version.DRAFT_07).finish());
+		await elapse(clock, () => servers.length === 2 && reload.established.peek() !== undefined);
+		expect(reload.established.peek()).not.toBe(session);
+
+		const closing = hooks.appendNext(producer);
+		closing.writeFrame(frame("last", 1));
+		closing.finish();
+		producer.finish();
+		expect(await clock.drive(track.nextGroup().then((group) => group?.readFrame().then(frameText)))).toBe("last");
+		expect(await clock.drive(track.nextGroup())).toBeUndefined();
+		track.close();
+		remote.close();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		producer.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+// Every session's relay finishes its Announce Stream once the client synced its listing. Each end
+// closes and retries through the backoff, so the retry window counting from the first dial still
+// bounds the run: no end restarts it.
+for (const [name, timeout, dials] of [
+	["a zero window gives up at the first end", Duration.ZERO, 1],
+	// Dials at 0, 10, 20, 30, and 40; the wait after the last reaches the deadline at 45.
+	["a bounded window is spent, not restarted", Duration.millis(45), 5],
+] as const) {
+	test(`retry window: a relay that keeps finishing announcing: ${name}`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const serverOrigin = new OriginProducer();
+		const live = publish(serverOrigin, Path.from("a"));
+		const servers: MockTransport[] = [];
+		let closed = 0;
+		stubTransport(function Relay() {
+			const pair = createMockTransportPair(Lite.ALPN_07);
+			servers.push(pair.server);
+			void pair.client.closed.then(() => closed++);
+			void accept(pair.server, url, { publish: serverOrigin.consume() });
+			return pair.client;
+		});
+		const origin = new OriginProducer();
+		const reload = new Reload({
+			url,
+			consume: origin,
+			websocket: { enabled: false },
+			backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout },
+		});
+		const watching = origin.wireRoutes();
+		present(watching);
+		const start = clock.now();
+		try {
+			// Bounded, so a loop that restarts the window on every end fails rather than hangs.
+			for (let ended = 0; reload.error.peek() === undefined; ended++) {
+				expect(ended).toBeLessThan(20);
+				await clock.drive(waitFor(watching.synced, Boolean));
+				await clock.drive(AnnounceStream.of(defined(servers[ended]), Lite.Version.DRAFT_07).finish());
+				await elapse(clock, () => reload.error.peek() !== undefined || servers.length > ended + 1);
+			}
+			expect(reload.error.peek()).toBeDefined();
+			expect(servers).toHaveLength(dials);
+			expect(clock.now().since(start).asMillis()).toBe(timeout.asMillis());
+			expect(reload.status.peek()).toBe("disconnected");
+			// Giving up on the URL still lets each session deliver what it owes, up to its handover cap.
+			await settle();
+			expect(closed).toBe(0);
+		} finally {
+			watching.close();
+			reload.close();
+			origin.close();
+			live.close();
+			serverOrigin.close();
+			for (const server of servers) server.close();
+		}
+	});
+}
+
+// A session lingering after its relay finished announcing delivers only for the configured URL.
+// Leaving that URL aborts each one before its handover cap, so a broadcast started after reaches
+// only the replacement, never the relay the loop left.
+for (const [name, leave] of [
+	["a new URL", (reload: Reload) => reload.url.set(new URL("https://other.example/"))],
+	["removing the URL", (reload: Reload) => reload.url.set(undefined)],
+	["disabling the connection", (reload: Reload) => reload.enabled.set(false)],
+] as const) {
+	test(`${name} aborts the sessions lingering after their relay finished announcing`, async () => {
+		using clock = manual();
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/");
+		const handover = Duration.millis(1000);
+		const serverOrigin = new OriginProducer();
+		const live = publish(serverOrigin, Path.from("a"));
+		type Relay = { host: string; server: MockTransport; heard: Path.Valid[]; closed: Promise<unknown> };
+		const relays: Relay[] = [];
+		const sessions: Session[] = [];
+		stubTransport(function Relay(to: string | URL) {
+			const pair = createMockTransportPair(Lite.ALPN_07);
+			const relay: Relay = { host: new URL(to).host, server: pair.server, heard: [], closed: pair.client.closed };
+			relays.push(relay);
+			// Each relay watches the room before anything ends. The listing fails with its session,
+			// which is how most of them end here.
+			void accept(pair.server, new URL(to), { publish: serverOrigin.consume() })
+				.then(async (session) => {
+					sessions.push(session);
+					for await (const event of session.announced(Path.from("room"))) {
+						if (event.kind === "present") relay.heard.push(event.prefix);
+					}
+				})
+				.catch(() => {});
+			return pair.client;
+		});
+		const origin = new OriginProducer();
+		const local = new OriginProducer();
+		const reload = new Reload({
+			url,
+			consume: origin,
+			publish: local.consume(),
+			websocket: { enabled: false },
+			backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+			goaway: { handover },
+		});
+		const watching = origin.wireRoutes();
+		present(watching);
+		let fresh: BroadcastProducer | undefined;
+		try {
+			// Two sessions in turn finish announcing and linger, leaving the loop backing off.
+			for (const lingering of [1, 2]) {
+				await elapse(clock, () => relays.length === lingering && watching.synced.peek());
+				const session = defined(reload.established.peek());
+				await clock.drive(AnnounceStream.of(defined(relays.at(-1)).server, Lite.Version.DRAFT_07).finish());
+				for (let i = 0; i < 10 && reload.established.peek() === session; i++) await settle();
+				expect(reload.established.peek()).toBeUndefined();
+			}
+			const old = [...relays];
+			for (const relay of old) expect(await settlesWithin(relay.closed, clock)).toBe(false);
+
+			// Each closes at the instant the loop leaves, not at its own cap, which for the first
+			// session already runs out less than `handover` after the leave.
+			leave(reload);
+			for (const relay of old) expect(await settlesWithin(relay.closed, clock)).toBe(true);
+
+			fresh = publish(local, Path.from("room/fresh"));
+			if (name === "a new URL") {
+				await elapse(clock, () => relays.at(-1)?.heard.includes(Path.from("room/fresh")) ?? false);
+				expect(relays.map((relay) => relay.host)).toEqual(["relay.example", "relay.example", "other.example"]);
+			} else {
+				await clock.advance(handover);
+				expect(relays).toHaveLength(2);
+			}
+			for (const relay of old) expect(relay.heard).not.toContain(Path.from("room/fresh"));
+		} finally {
+			watching.close();
+			reload.close();
+			fresh?.close();
+			origin.close();
+			local.close();
+			live.close();
+			serverOrigin.close();
+			for (const session of sessions) session.abort();
+		}
+	});
+}
 
 /** Replacing a synced upstream with one already synced still owes the old routes' ends. */
 test("a pump owes the retractions of the upstream it replaces", async () => {
@@ -1480,6 +1813,126 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 		unsubscribe();
 		reload.close();
 		plan.restore();
+	}
+});
+
+const refusalBackoff = {
+	initial: Duration.millis(500),
+	multiplier: 1,
+	healthy: Duration.millis(1000),
+	timeout: Duration.millis(5000),
+};
+
+for (const transport of ["webtransport", "websocket"] as const) {
+	test(`retry window: slow refusals over ${transport} spend the original window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: WebTransport[] = [];
+		function dial(server: WebTransport) {
+			servers.push(server);
+			// Only the first session gets a SETUP accepting its credential.
+			if (servers.length === 1) void server.ready.then(() => accept(server, url));
+		}
+		stubTransport(function StubWebTransport() {
+			if (transport === "websocket") throw new Error("UDP blocked");
+			const pair = createMockTransportPair(Lite.ALPN_06);
+			dial(pair.server);
+			return pair.client;
+		});
+		const globals = globalThis as { WebSocketStream?: unknown };
+		const original = globals.WebSocketStream;
+		globals.WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+			dial(Qmux.accept(socket, { protocol }) as unknown as WebTransport);
+		});
+		const reload = new Reload({ url, versions: [Lite.ALPN_06], backoff: refusalBackoff });
+		try {
+			await elapse(clock, () => reload.established.peek() !== undefined);
+			expect(reload.established.peek()?.transport).toBe(transport);
+			await clock.advance(Duration.millis(1000));
+			defined(servers[0]).close();
+			await settle();
+			// Dial at 0.5 and 3 s, refuse at 2.5 and 5 s.
+			for (const index of [1, 2]) {
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 1);
+				await clock.advance(Duration.millis(2000));
+				expect(reload.established.peek()).toBeUndefined();
+				defined(servers[index]).close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+				await settle();
+			}
+			expect(reload.error.peek()).toBeDefined();
+			await clock.advance(Duration.millis(500));
+			expect(servers).toHaveLength(3);
+		} finally {
+			reload.close();
+			globals.WebSocketStream = original;
+		}
+	});
+}
+
+for (const version of [Lite.ALPN_06, Lite.ALPN_04] as const) {
+	test(`retry window: a healthy ${version} replacement starts a fresh window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: MockTransport[] = [];
+		stubTransport(function StubWebTransport() {
+			const pair = createMockTransportPair(version);
+			servers.push(pair.server);
+			void accept(pair.server, url);
+			return pair.client;
+		});
+		const reload = new Reload({ url, versions: [version], websocket: { enabled: false }, backoff: refusalBackoff });
+		try {
+			for (const index of [0, 1]) {
+				await settle();
+				// The replacement outlives the deadline started by the first drop.
+				await clock.advance(Duration.millis(index === 0 ? 1000 : 5000));
+				expect(reload.status.peek()).toBe("connected");
+				defined(servers[index]).close();
+				await settle();
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 2);
+			}
+		} finally {
+			reload.close();
+		}
+	});
+}
+
+test("retry window: a GOAWAY before SETUP establishes the URL and migrates immediately", async () => {
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+	const servers: MockTransport[] = [];
+	stubTransport(function StubWebTransport() {
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(pair.server);
+		return pair.client;
+	});
+	const reload = new Reload({
+		url: new URL("https://relay.example/room"),
+		websocket: { enabled: false },
+		backoff: refusalBackoff,
+	});
+	try {
+		await settle();
+		await clock.advance(Duration.millis(5000));
+		const stream = await Stream.open(defined(servers[0]), { version: Lite.Version.DRAFT_06 });
+		await stream.writer.u53(Lite.StreamId.Goaway);
+		await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_06);
+		await settle();
+		expect(servers).toHaveLength(2);
+		// The replacement fails after the old deadline. Only the drain earned a retry.
+		defined(servers[1]).close();
+		await settle();
+		await clock.advance(Duration.millis(500));
+		expect(servers).toHaveLength(3);
+	} finally {
+		reload.close();
 	}
 });
 
@@ -2065,51 +2518,6 @@ test("resume when already visible reconnects immediately", async () => {
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
-	}
-});
-
-test("give-up survives freeze, resume, visibilitychange, and online", async () => {
-	const { win, doc } = stubPage();
-	using clock = manual();
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-
-	stubTransport(function StubWebTransport() {
-		attempts++;
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	});
-	spyOn(console, "warn").mockImplementation(() => {});
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout: null },
-	});
-	try {
-		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
-		const givenUp = attempts;
-
-		doc.hidden = true;
-		doc.dispatchEvent(new Event("freeze"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		doc.hidden = false;
-		doc.dispatchEvent(new Event("visibilitychange"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		win.dispatchEvent(new Event("online"));
-		await clock.advance(Duration.millis(100));
-
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-	} finally {
-		reload.close();
 	}
 });
 

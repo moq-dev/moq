@@ -144,6 +144,19 @@ impl<T> Producer<T> {
 		}
 	}
 
+	/// Acquire mutable access whether or not the channel closed. A closed channel stays closed.
+	///
+	/// On an open channel it acts as [`Self::write`]: a modification wakes consumers as usual.
+	/// It is for a writer that still owns part of the value its consumers saw end, such as
+	/// history filled in below a feed that ended: a closed channel's value is final except for
+	/// writes made here. Closing ended every value wait, and a poll of a closed channel returns
+	/// rather than parks, so no write here to a closed channel wakes a consumer: one waiting on
+	/// such a write parks on something else, such as a channel of its own.
+	#[cfg_attr(debug_assertions, track_caller)]
+	pub fn write_any(&self) -> Mut<'_, T> {
+		Mut::new(self.state.read())
+	}
+
 	/// Poll a read-only predicate; on [`Poll::Ready`] hand back a [`Mut`] with the
 	/// lock still held, so the caller can inspect and mutate atomically.
 	///

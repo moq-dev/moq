@@ -4,7 +4,7 @@ use std::{
 	env,
 	io::{self, Write},
 	mem,
-	net::{Ipv6Addr, SocketAddr, UdpSocket},
+	net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
 	rc::Rc,
 	str,
 	sync::{Arc, LazyLock, Mutex},
@@ -446,6 +446,8 @@ impl Default for Pair {
 pub(super) struct TestEndpoint {
 	pub(super) endpoint: Endpoint,
 	pub(super) addr: SocketAddr,
+	/// Destination IP reported by the simulated socket for received datagrams
+	pub(super) local_ip: Option<IpAddr>,
 	socket: Option<UdpSocket>,
 	/// Each connection's next timer, as of its last poll
 	pub(super) timeouts: BTreeMap<ConnectionHandle, Instant>,
@@ -500,6 +502,7 @@ impl TestEndpoint {
 		Self {
 			endpoint,
 			addr,
+			local_ip: None,
 			socket: None,
 			timeouts: BTreeMap::new(),
 			outbound: VecDeque::new(),
@@ -581,7 +584,7 @@ impl TestEndpoint {
 				recv_time,
 				Received {
 					remote,
-					local_ip: None,
+					local_ip: self.local_ip,
 					ecn,
 					data: packet,
 					arrival: Some(recv_time),

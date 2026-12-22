@@ -48,7 +48,7 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = false;
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
 	config.handoff.socket = Some(dir.join("handoff.sock"));
 	config.quic = quic();
@@ -97,7 +97,7 @@ async fn established(client: moq_tokio::Client, url: &str) -> moq_tokio::Connect
 	client
 		.connect(url.parse::<url::Url>().unwrap())
 		.await
-		.expect("connect failed")
+		.unwrap_or_else(|err| panic!("connect failed to {url}: {err:?}"))
 }
 
 /// A session that leaves on the relay's GOAWAY.

@@ -4,6 +4,14 @@
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// Linger and a session budget use incompatible lifecycle policies.
+	#[error("config.linger and config.sessions cannot both be set")]
+	LingerWithSessions,
+
+	/// Warm encoders hold sessions a budget keeps for viewers.
+	#[error("config.encoder.warm and config.sessions cannot both be set")]
+	WarmWithSessions,
+
 	/// The source ended before offering usable media.
 	#[error("no transcodable rendition in the source catalog")]
 	NoSource,

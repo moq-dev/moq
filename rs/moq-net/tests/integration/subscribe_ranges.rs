@@ -352,7 +352,14 @@ async fn initial_mixed_ranges_keep_the_absolute_history() {
 				let fixture = range_fixture_version(version, relay).await;
 				let mut _finished = None;
 				if finished {
-					let mut warm = subscribe(&fixture.remote, live().with_max(None)).await;
+					// Warmed at the live edge only: an unbounded `with_max` would read from the oldest.
+					let live_only = Subscription::default()
+						.with_ranges([Range::from(Start::Live {
+							min: Some(Duration::ZERO),
+							max: None,
+						})])
+						.with_max(None);
+					let mut warm = subscribe(&fixture.remote, live_only).await;
 					assert_eq!(next(&mut warm).await, Some(5));
 					_finished = Some(fixture.track.clone().finish().unwrap());
 					assert_eq!(next(&mut warm).await, None);

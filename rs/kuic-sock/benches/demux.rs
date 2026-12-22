@@ -1,11 +1,12 @@
 //! Routing on a shared port: what every QUIC datagram pays to be told it is QUIC.
 //!
 //! Swept over the pins held (WebRTC sessions) and the shards routing at once,
-//! since every shard of a worker group reads the same pin table.
+//! since every shard of a worker group reads the same pin table. Also times an SRT
+//! listener's pins all released at once when its sockets close.
 //!
 //! Run with `cargo bench -p kuic-sock --bench demux`.
 
-#![allow(
+#![expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,
 	reason = "a benchmark times itself on the host clock"
@@ -86,6 +87,31 @@ fn demux_route(table: &Table, iterations: Iterations) -> Duration {
 		}
 	});
 	start.elapsed()
+}
+
+/// SRT sessions pinned when their listener's sockets close.
+fn sessions() -> Vec<usize> {
+	vec![1, 1024]
+}
+
+fn holding(pins: usize) -> usize {
+	pins
+}
+
+/// Times retiring an SRT owner holding `pins` pins, which republishes the table once.
+#[bench(args = sessions(), setup = holding, items = |pins: usize| pins)]
+fn demux_retire(pins: &usize, iterations: Iterations) -> Duration {
+	let flows = Flows::default();
+	let mut elapsed = Duration::ZERO;
+	for _ in iterations {
+		let owner = flows.srt_owner();
+		let held: Vec<Pin> = (0..*pins).map(|i| owner.pin(remote(i))).collect();
+		let start = Instant::now();
+		owner.retire();
+		elapsed += start.elapsed();
+		drop(black_box(held));
+	}
+	elapsed
 }
 
 fn main() {

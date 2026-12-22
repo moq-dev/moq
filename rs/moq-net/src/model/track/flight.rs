@@ -265,16 +265,17 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 	// the clean end, when the end settled). Clearing here would abort finished groups a
 	// slower reader has not pulled yet. The pool's idle expiry bounds how long they stay.
 	let released = state.outcome.is_released();
+	let edge = state.settled_edge();
 	let (resume, open) = state.tear_down(err.clone());
 	let end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
 		_ => None,
 	};
 	state.outcome = Outcome::Aborted {
-		err,
+		refusal: Refusal::Failed { err, retry },
 		end,
 		resume,
-		retry,
+		edge,
 	};
 	if !released {
 		state.close_cache();
@@ -422,8 +423,9 @@ pub(super) enum Admit {
 	/// Leave it and create nothing: the first writer wins.
 	Claim,
 	/// A received copy from this frame: refused once the holder settled, else held on it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	Received(u64),
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	/// `fill` is the budget of the fill it answers, `None` for the live feed's.
+	Received { start: u64, fill: Option<Duration> },
 }
 
 /// Where a received copy of a group goes.
@@ -432,20 +434,19 @@ pub(crate) enum Received {
 	Group(group::Producer),
 	/// Another copy of the key that is still arriving: whether this one is needed
 	/// depends on how that one settles.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Held(Hold),
 }
 
 /// A received copy waiting on another copy of its key still arriving. While it waits,
 /// a reader of that copy that fails waits for this one to take the group instead of failing.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Hold {
 	pub(super) arriving: group::Handle,
 	pub(super) track: kio::Weak<TrackState>,
 	pub(super) key: u64,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Hold {
 	/// The copy still arriving.
 	pub(crate) fn arriving(&self) -> &group::Handle {

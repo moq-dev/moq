@@ -26,14 +26,12 @@ on:
       - "sh/swift/verify.sh"
       - ".github/workflows/release-swift-lib.yml"
       - "sh/gh/release.sh"
-  workflow_call:
   workflow_dispatch:
-  # Publishes only a protected release tag at the run's commit; see
-  # "Require a release tag at the run's commit".
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: ["Release FFI"]
-    types:
-      - completed
+  workflow_call:
+    inputs:
+      ffi-published:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,62 +39,13 @@ permissions:
 # Separate dry-runs from publishes so a dry-run can't queue ahead of (and
 # delay) a release.
 concurrency:
-  group: release-swift-lib-${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && 'publish' || github.ref }}
+  group: release-swift-lib-${{ github.event_name == 'push' && 'release' || github.ref }}
   queue: max
 
 jobs:
-  ffi-release:
-    name: Check FFI publisher
-    runs-on: ubuntu-latest
-    # workflow_run is privileged. Preserve the owner, same-repo, push and tag
-    # gates before reading the trusted upstream checkout or allowing wrapper
-    # publication.
-    if: >-
-      github.repository_owner == 'moq-dev' &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        startsWith(github.event.workflow_run.head_branch, 'moq-ffi-v')))
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      ready: ${{ steps.publisher.outputs.ready }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      # head_branch names a branch as readily as a tag, and anyone who can push
-      # may name a branch and a workflow after a release. Only a tag the
-      # `release tags` ruleset protects, at the run's commit, is a release.
-      - name: Require a release tag at the run's commit
-        if: github.event_name == 'workflow_run'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [[ "$commit" != "$SHA" ]]; then
-            echo "::error::$TAG is not a release tag at $SHA"
-            exit 1
-          fi
-      - uses: ./.github/actions/just
-      - name: Check independent publisher
-        id: publisher
-        env:
-          GH_TOKEN: ${{ github.token }}
-          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
-          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
-          UPSTREAM_RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
-        run: just gh ffi completed swift
-
   build:
     name: Build wrapper package
-    needs: [ffi-release]
-    if: needs.ffi-release.outputs.ready == 'true'
+    if: github.repository_owner == 'moq-dev'
     runs-on: macos-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -104,12 +53,12 @@ jobs:
       ffi_unreleased: ${{ steps.ffi-diff.outputs.unreleased }}
       # Nightly and other dry-runs only build. On `release` we publish when the
       # version is not already tagged on the mirror.
-      publish: ${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
+      publish: ${{ ((inputs.ffi-published && startsWith(github.ref, 'refs/tags/moq-ffi-v')) || (github.event_name == 'push' && github.ref == 'refs/heads/release')) && steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists == 'true' && steps.gate.outputs.exists == 'false' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -117,12 +66,10 @@ jobs:
 
       - name: Read versions
         id: version
-        env:
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           VERSION=$(tr -d '[:space:]' < swift/VERSION)
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            FFI_VERSION="${HEAD_BRANCH#moq-ffi-v}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            FFI_VERSION="${GITHUB_REF_NAME#moq-ffi-v}"
           else
             FFI_VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           fi
@@ -130,11 +77,11 @@ jobs:
           echo "ffi_version=$FFI_VERSION" >> "$GITHUB_OUTPUT"
           echo "wrapper $VERSION, moq-ffi pin $FFI_VERSION"
 
-      # workflow_run verifies the Swift FFI publisher, so its tag is published.
+      # tag release verifies the Swift FFI publisher, so its tag is published.
       # Dry-runs show whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
-        if: github.event_name != 'workflow_run'
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -146,7 +93,7 @@ jobs:
         run: just gh release git-tag-exists moq-dev/moq-swift-ffi "$FFI_VERSION"
 
       - name: Unpublished FFI notice
-        if: steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_run')
+        if: steps.ffi-diff.outputs.unreleased != 'true' && steps.ffi-gate.outputs.exists != 'true' && (github.event_name == 'push' || inputs.ffi-published)
         env:
           FFI_VERSION: ${{ steps.version.outputs.ffi_version }}
         run: echo "::warning::moq-swift-ffi ${FFI_VERSION} is not published; deferring to the FFI release chain."
@@ -177,21 +124,20 @@ jobs:
     # failed) when the pinned moq-ffi version isn't mirrored yet, so the first
     # bootstrap doesn't deadlock on a not-yet-published FFI package.
     name: Verify staged package resolves
-    # Directly on ffi-release: its gate is what makes the head_sha checkout trusted.
-    needs: [ffi-release, build]
+    needs: [build]
     runs-on: macos-latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
 
       - name: Check FFI mirror tag
         id: ffi
-        if: needs.build.outputs.publish == 'true' || (github.event_name != 'push' && github.event_name != 'workflow_run' && needs.build.outputs.ffi_unreleased != 'true')
+        if: needs.build.outputs.publish == 'true' || (github.event_name != 'push' && needs.build.outputs.ffi_unreleased != 'true')
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         # Treat a missing mirror repo / unreachable remote as "not published"
@@ -218,31 +164,36 @@ jobs:
         run: echo "::notice::moq-ffi has unreleased changes; skipping the published-package cross-resolve and deferring wrapper publication to the FFI release chain."
 
       - name: Unpublished FFI notice
-        if: (needs.build.outputs.publish == 'true' || (github.event_name != 'push' && github.event_name != 'workflow_run')) && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
+        if: (needs.build.outputs.publish == 'true' || github.event_name != 'push') && needs.build.outputs.ffi_unreleased != 'true' && steps.ffi.outputs.exists != 'true'
         env:
           FFI_VERSION: ${{ needs.build.outputs.ffi_version }}
         run: echo "::notice::moq-swift-ffi ${FFI_VERSION} not published yet; skipping cross-package resolve."
 
   publish:
     name: Publish to Swift Package mirror
-    # Directly on ffi-release: its gate is what makes the head_sha checkout trusted.
-    needs: [ffi-release, build, verify]
+    needs: [build, verify]
     runs-on: ubuntu-latest
     if: ${{ needs.build.outputs.publish == 'true' }}
+    # Serializes Release FFI's calls with `release` pushes whether or not a
+    # called workflow's own top-level group applies; distinct from the
+    # workflow-level group so a run never waits on itself.
+    concurrency:
+      group: release-swift-lib-publish
+      queue: max
     # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to: `release`, and `main` for workflow_run.
+    # refs can deploy to: `release` and `moq-ffi-v*`.
     environment: bot
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
 
       - name: Generate moq-bot token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -271,7 +222,7 @@ jobs:
     name: Publish dry-run
     needs: [build]
     runs-on: ubuntu-latest
-    if: github.event_name != 'push' && github.event_name != 'workflow_run'
+    if: github.event_name != 'push'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6

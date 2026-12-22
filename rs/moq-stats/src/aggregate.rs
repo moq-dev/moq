@@ -332,7 +332,6 @@ impl Mergeable for Traffic {
 			|| self.dropped.bytes < prev.dropped.bytes
 			|| self.dropped.frames < prev.dropped.frames
 			|| self.dropped.groups < prev.dropped.groups
-			|| self.dropped.datagrams < prev.dropped.datagrams
 			|| self
 				.lag
 				.buckets()
@@ -396,6 +395,7 @@ impl Mergeable for Presence {
 			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
+			|| self.tracks_peak < prev.tracks_peak
 			|| self.routes.regressed(&prev.routes)
 	}
 }
@@ -1575,7 +1575,7 @@ mod tests {
 
 	/// Kept-alive handles from [`feed`]: dropping them closes the subscription and
 	/// announce, bumping the `_closed` counters.
-	#[allow(dead_code, reason = "held for their drop, never read")]
+	#[expect(dead_code, reason = "held for their drop, never read")]
 	struct Feed {
 		announced: origin::Routes,
 		source: origin::Route,
@@ -1668,7 +1668,6 @@ mod tests {
 	/// carries one identity per node name, so a new one at the same path is that
 	/// node returning.
 	/// Dropping it unannounces the node.
-	#[allow(dead_code, reason = "held for their drop, never read")]
 	struct NodeBroadcast {
 		source: origin::Route,
 		/// The bucket track and its writer, dropped to fail the node's reader.

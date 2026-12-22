@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { ALPN } from "./ietf/version.ts";
 import { ALPN_06 } from "./lite/version.ts";
-import { createMockTransportPair, manual } from "./mock.ts";
+import { createMockTransportPair } from "./mock.ts";
 import { Producer as Origin } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Timestamp } from "./time.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 for (const alpn of [ALPN_06, ALPN.DRAFT_22]) {
 	test(`${alpn}: datagrams expire while another subscription holds the shared writer`, async () => {

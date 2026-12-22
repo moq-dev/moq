@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Decoder, type Event } from "./decoder.ts";
 import { type Config, Encoder, type Pending } from "./encoder.ts";
 
@@ -170,8 +170,8 @@ test("window codec property regressions", () => {
 	}
 });
 
-test("window codec property matches every reader's logical window", () => {
-	const result = fc.check(
+test("window codec property matches every reader's logical window", async () => {
+	await fc.assert(
 		fc.property(
 			fc.record({
 				ops: fc.boolean(),
@@ -183,11 +183,4 @@ test("window codec property matches every reader's logical window", () => {
 		),
 		{ seed: setting("MOQ_JSON_SEED", 0x6d6f71, 0), numRuns: setting("MOQ_JSON_CASES", 256, 1) },
 	);
-	if (result.failed) {
-		if (result.counterexample) {
-			const [config, steps, join] = result.counterexample;
-			console.error(JSON.stringify({ name: "window regression", config, steps, join }));
-		}
-		throw new Error(fc.defaultReportMessage(result), { cause: result.errorInstance });
-	}
 });

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.
+- `server::Request::qmux_pacer` returns live send and receive limits for QMux sessions.
+- `server::Request::with_allocator` hands an accepted session the allocator its publishers reserve on.
 - Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.
 - A QUIC session offers moq-net a probe target according to the controller running it when the session starts, not the one its handshake started with.
 
@@ -21,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
 
 - `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
+- `Error::ConnectTimeoutFailures`, a connect timeout naming each address or transport that had already failed (`failover::Failure`), such as a rejected certificate on IPv4 while IPv6 never answers. It retries like `Error::ConnectTimeout`, which now means nothing had failed yet.
 
 ### Changed
 
+- WebSocket dials race the host's addresses and report each one that failed, as QUIC and TCP dials do. `connect.race` and `connect.resolution_delay` now apply to them.
 - Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.
 - `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.
 - `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
@@ -37,11 +42,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
 - `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
 
+### Fixed
+
+- `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, kuic, qmux
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.1...moq-tokio-v0.22.2) - 2026-12-11
+
+### Fixed
+
+- *(net,tokio)* sample an idle session only while its send estimate is read ([#10122](https://github.com/moq-dev/moq/pull/10122))
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.0...moq-tokio-v0.22.1) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.38...moq-tokio-v0.22.0) - 2026-12-06
 
 ### Added
 
 - `server::Request::with_quic_limits` sets the QUIC limits `ok` applies before answering SETUP. A server QUIC connection holds only `moq_net::transport::SETUP_RECEIVE_WINDOW` until `ok` opens `[quic] receive_window`, so a client cannot bank credit before it is admitted.
+
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23

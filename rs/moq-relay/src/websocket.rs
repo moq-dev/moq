@@ -1,5 +1,3 @@
-mod pace;
-
 use bytes::Bytes;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -138,16 +136,9 @@ async fn serve_upgraded(
 		Ok(parts) => {
 			#[cfg(test)]
 			RECLAIMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			serve_socket(
-				parts.io.into_inner().into_inner(),
-				Some(Stream::tcp),
-				parts.read_buf,
-				options,
-				state,
-			)
-			.await
+			serve_socket(parts.io.into_inner().into_inner(), parts.read_buf, options, state).await
 		}
-		Err(upgraded) => serve_socket(TokioIo::new(upgraded), None, Bytes::new(), options, state).await,
+		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, state).await,
 	}
 }
 
@@ -166,13 +157,8 @@ where
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
 /// came from a peer that broke the handshake, and the connection is dropped.
-async fn serve_socket<S>(
-	io: S,
-	tcp: Option<fn(&S) -> &tokio::net::TcpStream>,
-	read: Bytes,
-	options: moq_tokio::websocket::Options,
-	state: Arc<WebState>,
-) where
+async fn serve_socket<S>(io: S, read: Bytes, options: moq_tokio::websocket::Options, state: Arc<WebState>)
+where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	if !read.is_empty() {
@@ -182,9 +168,7 @@ async fn serve_socket<S>(
 		);
 		return;
 	}
-	let (io, pacer) = pace::Paced::new(io, tcp);
-	// Keep the two pacing timers out of the nested handshake futures on debug stacks.
-	let Some(request) = state.shutdown.until_deadline(accept(Box::new(io), options)).await else {
+	let Some(request) = state.shutdown.until_deadline(accept(io, options)).await else {
 		return;
 	};
 	let request = match request {
@@ -195,7 +179,7 @@ async fn serve_socket<S>(
 		}
 	};
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
-	crate::connection::Connection::websocket(request, state.cluster.clone(), state.auth.clone(), pacer)
+	crate::connection::Connection::new(request, state.cluster.clone(), state.auth.clone())
 		.with_id(state.cluster.next_connection_id())
 		.with_shutdown(state.shutdown.clone())
 		.with_sessions(state.sessions.clone())

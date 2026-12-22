@@ -10,7 +10,7 @@ use kio::clock::Instant;
 use swole::bench;
 
 #[path = "../src/container/decode.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]
@@ -86,7 +86,16 @@ fn decode_clock_drain((case, payload): &(Held, Bytes)) {
 		clock.push(payload.clone(), pts(case.shape, index), Instant::ZERO, 0);
 	}
 	let mut drained = 0;
-	while clock.pop(decode::MAX_REORDER, 0, decode::Settle::All).is_some() {
+	while clock
+		.pop(
+			decode::Bound::Ticks {
+				floor: 0,
+				lookahead: decode::MAX_REORDER,
+			},
+			decode::Settle::All,
+		)
+		.is_some()
+	{
 		drained += 1;
 	}
 	assert_eq!(drained, case.held);
@@ -103,7 +112,10 @@ fn runs() -> Vec<Run> {
 /// exporter does: flat or backward PTS holds what the overdue rule lets through.
 #[bench(args = runs(), items = |run: Run| run.frames)]
 fn decode_clock_read(run: Run) {
-	let lookahead = 120 * 90;
+	let lookahead = decode::Bound::Ticks {
+		floor: 0,
+		lookahead: 120 * 90,
+	};
 	let delay = Duration::from_millis(500);
 	let mut clock = decode::DecodeClock::default();
 	let (mut held, mut most) = (0, 0);
@@ -113,7 +125,7 @@ fn decode_clock_read(run: Run) {
 		held += 1;
 		loop {
 			let settle = clock.settle(lookahead, latest, delay, usize::MAX);
-			if clock.pop(lookahead, 0, settle).is_none() {
+			if clock.pop(lookahead, settle).is_none() {
 				break;
 			}
 			held -= 1;

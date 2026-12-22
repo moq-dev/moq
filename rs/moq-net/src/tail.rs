@@ -36,6 +36,8 @@ pub(crate) struct Tail {
 	first: Option<u64>,
 	// Streams whose header arrived and that are still being read.
 	active: u64,
+	// Group keys whose span proof was lost to receive eviction.
+	evicted: BTreeMap<u64, Instant>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
@@ -58,6 +60,7 @@ impl Tail {
 			streams: 0,
 			first: None,
 			active: 0,
+			evicted: BTreeMap::new(),
 			writers: BTreeMap::new(),
 			ended: false,
 		}
@@ -77,32 +80,116 @@ impl Tail {
 	/// what its ledger [forgot](Ledger::forgotten), so it cannot tell a group still owed from one
 	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
 	/// waited for, since the wire can yet account for it.
-	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
-		self.ledger.forgotten().is_some_and(|below| {
-			owed.iter()
-				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+	pub fn lost(&self, owed: &[Range<u64>], now: Instant) -> bool {
+		owed.iter().filter(|owed| !owed.is_empty()).any(|owed| {
+			self.expired_evicted_gaps(now)
+				.any(|(start, end)| start < owed.end && end.is_none_or(|end| owed.start < end))
+				|| self
+					.ledger
+					.forgotten()
+					.is_some_and(|below| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
 		})
 	}
 
 	/// Whether nothing still on the wire can change what `groups` gets: every group at or above what
 	/// the ledger [forgot](Ledger::forgotten) is accounted for. Below that, [`Self::lost`] says
 	/// whether proof was lost.
-	pub fn answered(&self, groups: Range<u64>) -> bool {
+	pub fn answered(&self, groups: Range<u64>, now: Instant) -> bool {
 		let below = self.ledger.forgotten().unwrap_or(0);
-		self.covers(groups.start.max(below)..groups.end)
+		let mut start = groups.start.max(below);
+		for (gap_start, gap_end) in self.expired_evicted_gaps(now) {
+			if gap_end.is_some_and(|end| end <= start) || gap_start >= groups.end {
+				continue;
+			}
+			if !self.covers(start..gap_start.min(groups.end)) {
+				return false;
+			}
+			match gap_end {
+				Some(end) => start = start.max(end),
+				None => return true,
+			}
+		}
+		self.covers(start..groups.end)
 	}
 
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
 	/// below what it forgot, which it may have been told of. A fill for any of it needs a fresh
 	/// subscription, since this one never reopens a group it delivered or dropped.
-	pub fn spent(&self, groups: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+	pub fn spent(&self, groups: Range<u64>, now: Instant) -> impl Iterator<Item = Range<u64>> + '_ {
 		let below = self.ledger.forgotten().unwrap_or(0);
 		let forgotten = groups.start..groups.end.min(below);
 		let rest = groups.start.max(below)..groups.end;
+		let marked = self.expired_evicted_gaps(now).filter_map(move |(gap_start, gap_end)| {
+			let start = gap_start.max(rest.start);
+			let end = gap_end.map_or(groups.end, |end| end.min(groups.end));
+			(start < end).then_some(start..end)
+		});
 		(!forgotten.is_empty())
 			.then_some(forgotten)
 			.into_iter()
+			.chain(marked)
 			.chain(self.accounted(rest))
+	}
+
+	/// Lite-07: a stream whose header named the group at `key` was evicted before its span was
+	/// accounted for, discarding the GROUP_END that proved it. The publisher may have seen the
+	/// stream's FIN acknowledged, so it never names those starts again: the tail stops vouching
+	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
+	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
+	pub fn forget_span(&mut self, key: u64, now: Instant) {
+		if self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2)) {
+			self.evicted.entry(key).or_insert(now);
+			while self.evicted.len() > crate::ledger::MAX_RUNS {
+				if let Some((key, _)) = self.evicted.pop_first() {
+					let start = key.saturating_add(1);
+					if let Some(end) = self
+						.ledger
+						.next_run_start(start)
+						.or_else(|| self.evicted.keys().next().copied())
+					{
+						self.ledger.forget_below(end);
+					}
+				}
+			}
+		}
+	}
+
+	fn evicted_gap(&self, key: u64) -> Option<(u64, Option<u64>)> {
+		let start = key.checked_add(1)?;
+		let end = self.ledger.next_run_start(start);
+		end.is_none_or(|end| start < end).then_some((start, end))
+	}
+
+	fn expired_evicted_gaps(&self, now: Instant) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
+		self.evicted
+			.iter()
+			.filter(move |&(&_, &since)| now.duration_since(since) >= GRACE)
+			.filter_map(move |(&key, _)| self.evicted_gap(key))
+	}
+
+	/// The next instant past `now` at which an eviction mark becomes usable as a proof gap.
+	pub fn next_eviction_expiry(&self, now: Instant) -> Option<Instant> {
+		self.evicted
+			.values()
+			.filter_map(|at| at.checked_add(GRACE))
+			.filter(|&at| at > now)
+			.min()
+	}
+
+	/// The next eviction expiry past `now` that overlaps `groups`.
+	pub fn eviction_expiry(&self, groups: Range<u64>, now: Instant) -> Option<Instant> {
+		if groups.is_empty() {
+			return None;
+		}
+		self.evicted
+			.iter()
+			.filter_map(|(&key, &since)| {
+				let (start, end) = self.evicted_gap(key)?;
+				let overlap = start < groups.end && end.is_none_or(|end| groups.start < end);
+				overlap.then(|| since.checked_add(GRACE)).flatten()
+			})
+			.filter(|&at| at > now)
+			.min()
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -153,6 +240,8 @@ impl Tail {
 			return;
 		}
 		self.ledger.account(groups, now);
+		self.evicted
+			.retain(|&key, _| !self.ledger.covers(key.saturating_add(1)..key.saturating_add(2)));
 		self.expire(now);
 	}
 
@@ -301,6 +390,7 @@ pub(crate) struct Settle {
 	runtime: crate::clock::Deadlines,
 	tail: kio::Consumer<Tail>,
 	grace: Deadline,
+	eviction: Deadline,
 }
 
 impl Settle {
@@ -311,6 +401,7 @@ impl Settle {
 			runtime: runtime.clone(),
 			tail,
 			grace: Deadline::after(runtime, grace),
+			eviction: Deadline::new(runtime),
 		}
 	}
 
@@ -330,12 +421,26 @@ impl Settle {
 	///
 	/// `complete` runs whenever no stream is being read, the grace notwithstanding, so a
 	/// caller recording what it found sees a stream that finished after the grace.
-	pub fn poll(&mut self, waiter: &kio::Waiter, mut complete: impl FnMut(&Tail) -> bool) -> Poll<()> {
+	pub fn poll(&mut self, waiter: &kio::Waiter, mut complete: impl FnMut(&Tail, Instant) -> bool) -> Poll<()> {
 		let expired = self.grace.poll(waiter).is_ready();
 		self.tail
-			.poll(waiter, |tail| match tail.active == 0 && (complete(tail) || expired) {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
+			.poll(waiter, |tail| {
+				if tail.active != 0 {
+					self.eviction.set(None);
+					return Poll::Pending;
+				}
+				loop {
+					let now = self.runtime.now();
+					if complete(tail, now) || expired {
+						self.eviction.set(None);
+						return Poll::Ready(());
+					}
+					let next = tail.next_eviction_expiry(now);
+					self.eviction.set(next);
+					if next.is_none() || self.eviction.poll(waiter).is_pending() {
+						return Poll::Pending;
+					}
+				}
 			})
 			.map(|_| ())
 	}

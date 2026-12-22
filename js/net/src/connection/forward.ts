@@ -28,7 +28,7 @@ type Key = Identity.Valid | undefined;
 
 /** One announce request open on the session, and the routes it currently reports. */
 interface Interest {
-	readonly announced: Announce.Routes;
+	readonly announced: Announce.WireRoutes;
 	readonly reported: Map<Path.Valid, Set<Key>>;
 	/** The pending close, set while nothing at or beneath the prefix is watched. */
 	linger?: () => void;
@@ -53,7 +53,7 @@ interface Reported {
  * requests with blind subscriptions.
  *
  * Discovery is lazy. One announce request opens per prefix in the origin's covering set of
- * watches (`announced(scope)` and every `request(path)`) that no open request
+ * watches (`announced(scope)`, `routes(scope)`, and every `request(path)`) that no open request
  * already covers, and closes {@link LINGER} after nothing at or beneath its prefix is watched.
  * A narrower watch rides an open broader request, and a narrower request already open stays
  * open until the broader one covering it goes, so neither takes the other's routes over
@@ -97,7 +97,7 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 
 	void serveRequests(conn, origin);
 
-	const report = (interest: Interest, event: Announce.RouteEvent) => {
+	const report = (interest: Interest, event: Announce.WireRouteEvent) => {
 		const { prefix, route } = event;
 		const key = route.claimed ? route.identity : undefined;
 		if (event.kind === "end" || event.kind === "offline") {
@@ -206,7 +206,7 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 
 		// Hidden and covering routes are mirrored too; each local reader opts in on its own.
 		const interest: Interest = {
-			announced: conn.routes(prefix, { hidden: true, covering: true, claims: true }),
+			announced: conn.wireRoutes(prefix, { hidden: true, covering: true, claims: true }),
 			reported: new Map(),
 			held: new Map(),
 		};
@@ -227,9 +227,14 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			let failure: unknown;
 			try {
 				for (;;) {
-					const event = await interest.announced.next();
+					let event = await interest.announced.next();
 					if (!event) break;
-					if (originWire.accepts(event.prefix)) report(interest, event);
+					// Report what already arrived in the same turn, so a change spanning several
+					// routes, such as the session starting or stopping to drain, lands in the origin
+					// as one: no follower sees a winner that holds only midway.
+					for (; event; event = interest.announced.poll()) {
+						if (originWire.accepts(event.prefix)) report(interest, event);
+					}
 				}
 			} catch (err) {
 				// The session died mid-stream, or the peer refused or reset the request.

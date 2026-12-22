@@ -22,7 +22,7 @@ use bytes::Bytes;
 use kuic::{send, stream::Dir};
 use swole::bench;
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "a harness shared by several benches, each using only part of it"
 )]
@@ -30,7 +30,7 @@ mod common;
 
 use common::{Pair, Setup, StreamsNow, WriteNow, payload};
 
-#[allow(dead_code, reason = "the scheduler benchmark exercises only its queued send paths")]
+#[expect(dead_code, reason = "the scheduler benchmark exercises only its queued send paths")]
 #[path = "../src/connection/streams/schedule.rs"]
 mod scheduler;
 

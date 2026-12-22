@@ -486,7 +486,7 @@ pub(crate) struct SockShared {
 	/// The worker, as the I/O built on this socket carries it.
 	owner: Owner,
 	/// This socket's slot in a steered reuseport group, if it is in one.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	shard: Option<kuic_sock::shard::Shard>,
 	/// The worker's counters, held directly rather than reached through
 	/// `owner`, so counting a datagram is not a `Weak::upgrade`.
@@ -850,13 +850,13 @@ impl Socket {
 	}
 
 	/// The worker driving this socket, which everything built on it runs on.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn owner(&self) -> Owner {
 		self.shared.owner.clone()
 	}
 
 	/// This socket's slot in a steered reuseport group, if it is in one.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn shard(&self) -> Option<kuic_sock::shard::Shard> {
 		self.shared.shard
 	}
@@ -896,7 +896,7 @@ impl Socket {
 	/// Report sends that find no route through
 	/// [`take_unreachable`](Self::take_unreachable) instead of failing every
 	/// later send, for a consumer that routes them to the right connection.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn route_unreachable(&self) {
 		self.shared.rx.borrow_mut().unreachable.get_or_insert_default();
 	}
@@ -905,7 +905,7 @@ impl Socket {
 	///
 	/// Reported through the receive waiters, so whoever parks in
 	/// [`poll_recv`](Self::poll_recv) is woken to collect it.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn take_unreachable(&self) -> Option<(SocketAddr, io::Error)> {
 		let (to, code) = self.shared.rx.borrow_mut().unreachable.as_mut()?.pop()?;
 		Some((to, io::Error::from_raw_os_error(code)))
@@ -1287,11 +1287,10 @@ fn send_one(
 ) -> io::Result<()> {
 	let SendOne {
 		to,
-		ecn,
-		src_ip,
 		segment,
 		resent,
 		payload,
+		..
 	} = *one;
 	// SAFETY: `index` is within the headers `TxBuf::send` reserved, and every
 	// operation gets its own.
@@ -1307,6 +1306,46 @@ fn send_one(
 	hdr.hdr.msg_iov = &raw mut hdr.iov;
 	hdr.hdr.msg_iovlen = 1;
 
+	encode_control(hdr, one);
+	let hdr_ptr = &raw const hdr.hdr;
+
+	// Count the send before the slab owns it, so the `SendOp` below is the only
+	// thing that can release the slot. Completions only run from the worker's
+	// pump, so the count cannot reach zero while this call is still staging.
+	staging.sock.stage_tx(staging.id);
+	let key = shared.insert(Op::Send(SendOp {
+		sock: staging.sock.clone(),
+		id: staging.id,
+		expect: len,
+		to,
+		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
+		resent,
+		payload,
+	}));
+	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
+		.build()
+		.user_data(key);
+	if let Err(err) = shared.push(&entry) {
+		// Dropping the send can wake a new submitter inline.
+		let op = shared.ops.borrow_mut().remove(key as usize);
+		drop(op);
+		return Err(err);
+	}
+	staging.sock.metrics.tx_sends.add(1);
+	Ok(())
+}
+
+#[cfg(kani)]
+mod proof;
+
+fn encode_control(hdr: &mut SendHdr, one: &SendOne) {
+	let SendOne {
+		to,
+		ecn,
+		src_ip,
+		segment,
+		..
+	} = *one;
 	// SAFETY: the control buffer is zeroed, aligned, and `CONTROL_LEN` holds
 	// every message at once (a u16 fits where `CONTROL_LEN` budgets an int);
 	// `msg_controllen` is set to the total first so `CMSG_NXTHDR` walks it.
@@ -1383,32 +1422,6 @@ fn send_one(
 			None => {}
 		}
 	}
-	let hdr_ptr = &raw const hdr.hdr;
-
-	// Count the send before the slab owns it, so the `SendOp` below is the only
-	// thing that can release the slot. Completions only run from the worker's
-	// pump, so the count cannot reach zero while this call is still staging.
-	staging.sock.stage_tx(staging.id);
-	let key = shared.insert(Op::Send(SendOp {
-		sock: staging.sock.clone(),
-		id: staging.id,
-		expect: len,
-		to,
-		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
-		resent,
-		payload,
-	}));
-	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
-		.build()
-		.user_data(key);
-	if let Err(err) = shared.push(&entry) {
-		// Dropping the send can wake a new submitter inline.
-		let op = shared.ops.borrow_mut().remove(key as usize);
-		drop(op);
-		return Err(err);
-	}
-	staging.sock.metrics.tx_sends.add(1);
-	Ok(())
 }
 
 /// Arm (or re-arm) the socket's receive. Failure is recorded on the socket.

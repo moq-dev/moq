@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::task::Poll;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use moq_net::{Timestamp, frame::Frame};
 use serde_json::{Value, json};
 
@@ -190,7 +190,7 @@ impl Explore for Snapshot {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive history replay")]
 fn recovery() {
-	let search = || kla::checker(Snapshot::default());
+	let search = || klaw::checker(Snapshot::default());
 	search().check().unwrap();
 	for (path, last) in [
 		([Roll, Bad, Delta, Latest, Roll, Next], 4),

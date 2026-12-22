@@ -16,6 +16,7 @@ import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
+import type { Timestamp } from "./time.ts";
 import type { Info, Order } from "./track.ts";
 import { checkEnd, checkKey, max, min } from "./util/key.ts";
 
@@ -33,8 +34,11 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/** Record `[start, end)` as never to be delivered: the source does not have them. */
-	drop(start: bigint, end: bigint): void;
+	/**
+	 * Record `[start, end)` as never to be delivered: the source does not have them. `answer` is the
+	 * whole fill it answers, whose other verdicts trimming spares until its readers take them.
+	 */
+	drop(start: bigint, end: bigint, answer: Run): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -47,14 +51,16 @@ export interface FillTrack {
 	 * in place of its cached copy. `info` commits the track's {@link Info} first if it has none.
 	 */
 	flight(key: bigint, frame: number, info: Info | undefined): GroupProducer;
-	/** Whether the track closed, so nothing more can be served. */
+	/** Whether the track closed with no history left to serve, so nothing more can be served. */
 	closed(): boolean;
-	/** Settles once the track closes. */
+	/** Settles once {@link closed} holds. */
 	readonly released: GetPromise<unknown>;
 	/** Create a group at any key, as {@link Requests.createGroup} does. */
 	createGroup(frame: Frame): GroupProducer;
 	/** Create a metadata group at any key. */
 	createHeader(info: FrameInfo): GroupProducer;
+	/** Open a metadata group without sizes at any key. */
+	createMetadata(start: Timestamp): GroupProducer;
 	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
 	createFrame(info: FrameInfo): FrameProducer;
 	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
@@ -66,6 +72,8 @@ export interface FillTrack {
 	 * publisher never produced, except `taken`, which a fill already handed out still answers.
 	 */
 	skipUnclaimed(taken: readonly Run[]): void;
+	/** The last handler closed: a released track's history, if it served any, ends. */
+	idle(): void;
 }
 
 /**
@@ -80,6 +88,8 @@ export interface Asker {
 	priority(): number;
 	/** Which end it reads first. */
 	order(): Order;
+	/** The widest live max age covering this fill, or `undefined` for history. */
+	maxAge?(): number | undefined;
 	/** Stop waiting for `[start, end)`, which a fill refused with `error`, without asking again. */
 	refuse(start: bigint, end: bigint, error: Error): void;
 }
@@ -227,6 +237,11 @@ export class FillState {
 	/** Whether a handler is open to serve a miss now. */
 	get serving(): boolean {
 		return this.#handlers > 0 && !this.#track.closed();
+	}
+
+	/** Whether a handler is open, whether or not the track still takes fills. */
+	get handled(): boolean {
+		return this.#handlers > 0;
 	}
 
 	/** Whether a fill is out that a reader could join, handler or not. */
@@ -387,6 +402,15 @@ export class FillState {
 		}
 	}
 
+	// Keep the earlier answers to the same fill when its remaining keys are skipped.
+	answerSpan(start: bigint, end: bigint): Run {
+		for (const { pending } of this.#overlapping(start, end)) {
+			start = min(start, pending.start);
+			end = max(end, pending.end);
+		}
+		return { start, end };
+	}
+
 	/** Group `key` landed in the cache, through a fill or live: it is answered. */
 	arrived(key: bigint): void {
 		const [live] = this.#overlapping(key, key + 1n);
@@ -411,6 +435,18 @@ export class FillState {
 			owing.add(live.pending);
 		}
 		for (const pending of owing) this.#resolve(pending, start, end);
+	}
+
+	/**
+	 * A release cut the track at `edge`, so no group at or past it can ever be created: no fill
+	 * owes one, and its handler no longer wants one, as the Rust `fill::Inner::wanted` stops at the
+	 * track's limit. What lies below stays owed.
+	 */
+	cut(edge: bigint): void {
+		for (const pending of [...this.#pending]) {
+			if (pending.floor >= edge) this.#finish(pending);
+			else if (!pending.exclusive) this.#resolve(pending, edge, pending.end);
+		}
 	}
 
 	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
@@ -468,6 +504,7 @@ export class FillState {
 			if (pending.exclusive) this.#finish(pending);
 			else this.#settle(pending);
 		}
+		this.#track.idle();
 	}
 
 	/**
@@ -524,7 +561,7 @@ export class FillState {
 			if (owed.length > 0) pending.flown ??= { kind: "dropped" };
 		} else {
 			if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-			for (const run of owed) this.#track.drop(run.start, run.end);
+			for (const run of owed) this.#track.drop(run.start, run.end, pending);
 		}
 		this.#finish(pending);
 	}
@@ -603,7 +640,7 @@ export class FillState {
 				}
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end);
+					state.#track.drop(run.start, run.end, pending);
 				}
 				state.#resolve(pending, start, end);
 			},
@@ -744,7 +781,9 @@ export class Requests {
 	 * Wait until readers miss a run of groups, returning the {@link FillGroups} to serve, including
 	 * the group containing a reader's time start that no cached group places (see
 	 * {@link FillGroups.floor}). Resolves `undefined` once the track closes with nothing queued, or
-	 * this handle closes, even while it waits.
+	 * this handle closes, even while it waits. A track its broadcast keeps for its history once
+	 * released counts as closed only once the last handle or the broadcast closes, so a handler
+	 * keeps serving the groups below where it was cut until then.
 	 */
 	async requestedFill(): Promise<FillGroups | undefined> {
 		const pending = await this.#state.next(this.#closed);
@@ -769,6 +808,8 @@ export class Requests {
 	 * A key another group holds is replaced: the new group takes the slot, and readers already
 	 * draining the old one keep it. The same broadcast, track, and group key always name the same
 	 * content, and nothing checks it, as with {@link Producer.appendGroup}.
+	 *
+	 * It throws once the track is released, even while this handle still answers fills of its history.
 	 */
 	createGroup(frame: Frame): GroupProducer {
 		this.#open();
@@ -779,6 +820,12 @@ export class Requests {
 	createHeader(info: FrameInfo): GroupProducer {
 		this.#open();
 		return fillOps.track(this.#state).createHeader(info);
+	}
+
+	/** Open a metadata group without skipping earlier history, following the rules of `Track.Producer.appendMetadata`. */
+	createMetadata(start: Timestamp): GroupProducer {
+		this.#open();
+		return fillOps.track(this.#state).createMetadata(start);
 	}
 
 	/**
@@ -811,10 +858,13 @@ export class Requests {
 	}
 
 	/**
-	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
-	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
-	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
-	 * Rust `Requests::skip_groups`.
+	 * Declare that the track will never hold `[start, end)`, at any key. A fresh skip is protected
+	 * through the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once
+	 * both indexes forget it, creating a group there may succeed again. A group that finished here
+	 * keeps what it is, since it was produced after all; one still arriving, or aborted, ends for
+	 * good, as `GroupProducer.skip` ends one. Keep a sufficiently long history handler authoritative
+	 * for retired read verdicts and preserve skipped keys across replay. Mirrors the Rust
+	 * `Requests::skip_groups`.
 	 */
 	skipGroups(start: bigint, end: bigint): void {
 		checkKey(start);
@@ -832,7 +882,8 @@ export class Requests {
 	 * Stop serving. The last handle closing skips every key below the newest group the track's own
 	 * publisher never produced, since no handle is left to create it, except those a fill already
 	 * handed out still answers; then it names every miss still queued dropped, so its readers stop
-	 * waiting. A fill already handed out keeps its own handle. Idempotent.
+	 * waiting. A fill already handed out keeps its own handle, except on a released track, whose
+	 * history ends with the last handle, every fill handed out with it. Idempotent.
 	 */
 	close(): void {
 		if (this.#closed.peek()) return;
@@ -841,6 +892,7 @@ export class Requests {
 		this.#state.removeHandler();
 	}
 
+	/** Close the handler, as {@link close} does, at the end of a `using` block. */
 	[Symbol.dispose](): void {
 		this.close();
 	}
@@ -922,6 +974,18 @@ export class FillGroups {
 	get order(): Order {
 		for (const asker of this.#pending.askers) if (asker.order() === "descending") return "descending";
 		return this.#pending.askers.size > 0 ? "ascending" : "descending";
+	}
+
+	/** The widest live max age among readers waiting on this fill, or `undefined` for history.
+	 * @internal */
+	get maxAge(): number | undefined {
+		let widest: number | undefined;
+		for (const asker of this.#pending.askers) {
+			const maxAge = asker.maxAge?.();
+			if (maxAge === undefined) return undefined;
+			widest = Math.max(widest ?? 0, maxAge);
+		}
+		return widest;
 	}
 
 	/** Whether a reader still waits for group `key` from this fill. Once false, it stays false. */

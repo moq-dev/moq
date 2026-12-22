@@ -1,14 +1,25 @@
-import { expect, test } from "bun:test";
-import { Duration, now } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Origin, Path, StreamCode, Time, Track } from "@moq/net";
+import * as Net from "@moq/net";
+import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Effects and signal writes coalesce onto microtasks, so a chain of registration -> config -> catalog
 // needs a few flushes to settle.
@@ -106,8 +117,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	const fixture = Stats.SnapshotSchema.parse(
 		await Bun.file(new URL("../../../rs/hang/fixtures/stats-snapshot.json", import.meta.url)).json(),
 	);
-	const clock = new Manual();
-	const installed = clock.install();
 	const origin = new Origin.Producer();
 	const broadcast = new Broadcast({ origin, name: Path.from("stats-names.hang"), stats: true });
 	try {
@@ -135,7 +144,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	} finally {
 		broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -254,6 +262,43 @@ test("rendition.close() unregisters the name and drops it from the catalog", asy
 	// The name is free to register again.
 	expect(() => broadcast.video("video/hd")).not.toThrow();
 
+	broadcast.close();
+});
+
+test("out.renditions lists each registered rendition with its config and stats", async () => {
+	const broadcast = new Broadcast({ enabled: true });
+	const renditions = broadcast.out.renditions;
+	if (!renditions) throw new Error("expected out.renditions");
+	const seen: string[][] = [];
+	const effect = new Effect();
+	effect.run((inner) => {
+		seen.push([...inner.get(renditions).keys()]);
+	});
+
+	const hd = broadcast.video("video/hd");
+	const audio = broadcast.audio("audio");
+	await settle();
+	expect(seen.at(-1)).toEqual(["video/hd", "audio"]);
+
+	const info = renditions.peek().get("video/hd");
+	expect(info?.kind).toBe("video");
+	if (info?.kind !== "video") throw new Error("expected video");
+	expect(info.config.peek()).toBeUndefined();
+	hd.config.set(videoConfig);
+	hd.stats.set({ frames: 3, bytes: 300 });
+	// The view reads what the producer writes.
+	expect(info.config.peek()?.codec).toBe(videoConfig.codec);
+	expect(info.stats.peek()).toEqual({ frames: 3, bytes: 300 });
+
+	hd.close();
+	await settle();
+	expect(seen.at(-1)).toEqual(["audio"]);
+
+	audio.close();
+	await settle();
+	expect(seen.at(-1)).toEqual([]);
+
+	effect.close();
 	broadcast.close();
 });
 
@@ -478,6 +523,33 @@ test("a rendition keeps its track across rendition changes", async () => {
 	broadcast.close();
 });
 
+// A publisher that stops ends its content: closing the broadcast finishes the catalog and every
+// rendition track before taking the broadcast offline, so a reader such as a recorder drains to
+// their end rather than reading an abort.
+test("closing the broadcast finishes its catalog and renditions", async () => {
+	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("test.hang") });
+	const video = broadcast.video("video");
+	video.config.set(videoConfig);
+	await settle();
+
+	const net = broadcast.out.active.peek();
+	if (!net) throw new Error("expected a network producer once connected");
+	const catalog = net.track(Broadcast.CATALOG_TRACK).subscribe();
+	const media = net.track("video").subscribe();
+	await settle();
+	const track = video.track.peek();
+	if (!track) throw new Error("expected the demanded track");
+	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
+	await settle();
+
+	broadcast.close();
+	expect((await catalog.finished()).group).toBeGreaterThan(0n);
+	expect(await media.finished()).toEqual({ group: 1n, frame: 0 });
+
+	catalog.close();
+	media.close();
+});
+
 test("a rendition name may change kind on a new network broadcast", async () => {
 	const name = new Signal(Path.from("one.hang"));
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name });
@@ -596,9 +668,6 @@ test("the catalog track stays fresh as long as the media", async () => {
 });
 
 test("keeps the current catalog snapshot for a reconnecting viewer", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-
 	try {
 		const broadcast = new Broadcast({
 			enabled: true,
@@ -624,7 +693,6 @@ test("keeps the current catalog snapshot for a reconnecting viewer", async () =>
 
 		broadcast.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -946,8 +1014,6 @@ test("identity changes before the first announce take a fresh track name", async
 });
 
 test("stats names a track in the catalog and reports each listed rendition while subscribed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const stats = new Signal(false);
 	const probe = new Signal({ rtt: Duration.millis(12.7) });
 	const broadcast = new Broadcast({
@@ -999,13 +1065,10 @@ test("stats names a track in the catalog and reports each listed rendition while
 		expect((await readCatalog(broadcast))?.stats).toBeUndefined();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 
 test("an unsubscribed stats track writes nothing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		enabled: true,
 		origin: new Origin.Producer(),
@@ -1029,7 +1092,6 @@ test("an unsubscribed stats track writes nothing", async () => {
 		subscriber.close();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -1056,6 +1118,23 @@ test("echoPath solicits feedback in the catalog unless it walks above the root",
 		expect((await readCatalog(broadcast))?.echo).toBeUndefined();
 	} finally {
 		broadcast.close();
+	}
+});
+
+test("without echoPath, Broadcast preserves the uplink allocator", async () => {
+	const uplink = new Net.Bandwidth.Allocator();
+	const broadcast = new Broadcast({
+		enabled: true,
+		origin: new Origin.Producer(),
+		name: Path.from("passthrough.hang"),
+		bandwidth: uplink,
+	});
+	try {
+		await settle();
+		expect(broadcast.out.bandwidth?.peek()).toBe(uplink);
+	} finally {
+		broadcast.close();
+		uplink.close();
 	}
 });
 
@@ -1233,7 +1312,7 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
@@ -1255,7 +1334,7 @@ test("closing a rendition's track unfinished fails its slot", async () => {
 	await settle();
 	video.track.peek()?.close();
 	await settle();
-	expect(video.slot.peek()?.error.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(video.slot.peek()?.error.peek()).toBeInstanceOf(NetError.Dropped);
 
 	broadcast.close();
 });

@@ -4,11 +4,11 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
-//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
-//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
-//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
-//! AAC encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC-LC up to
+//! 7.1 and HE-AAC signaled in the config decode on every platform, in software
+//! where the OS has no decoder. On Apple platforms AudioToolbox also decodes MP3
+//! and FLAC. AAC encodes through a platform encoder, or in software on hosts
+//! without one, such as Linux.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
@@ -24,9 +24,9 @@
 //!   - `encode::publish_capture` publishes an already-open capture consumer,
 //!     returning a `Publication` that reports its state and level, and the
 //!     `Driver` that encodes. Its rendition is registered before processing
-//!     samples. It encodes continuously; with `encode::Capture::on_demand`,
-//!     capture keeps running while raw audio waits for a subscriber, which
-//!     then encodes that history and continues live.
+//!     samples. By default (`encode::Capture::on_demand`), capture keeps
+//!     running while raw audio waits for a subscriber, which then encodes that
+//!     history and continues live; turn it off to encode continuously.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
 //!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC
@@ -39,9 +39,9 @@
 //! - [`playout`] places a decoded track on a shared presentation clock, as a
 //!   native player plays it beside video, writing to a [`bus`] or any
 //!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
-//! - [`filter`] runs a per-source chain of noise suppression, gate,
-//!   compressor, limiter, ducking, and out-of-process CLAP and VST3 plugins on a
-//!   capture before it fans out, configured live through `capture::Config::filters`.
+//! - `filter` runs a per-source chain of noise suppression, gate,
+//!   compressor, limiter, and ducking on a capture before it fans out. Enable the
+//!   `filter` feature to use it with `capture::Config::filters`.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -97,12 +97,7 @@ pub mod bus;
 pub mod capture;
 pub mod decode;
 pub mod encode;
-// Only a capture source runs a chain; without `capture` the types still build
-// so a configuration can be written once for every build.
-#[cfg_attr(
-	not(any(test, feature = "capture")),
-	allow(dead_code, reason = "only capture runs a filter chain")
-)]
+#[cfg(feature = "filter")]
 pub mod filter;
 
 #[cfg(feature = "playback")]

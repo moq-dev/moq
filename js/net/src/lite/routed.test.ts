@@ -1,15 +1,17 @@
 import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
-import { Once } from "@moq/signals";
-import fc from "fast-check";
+import { Once, Signal } from "@moq/signals";
+import * as fc from "fast-check";
 import * as announce from "../announced.ts";
 import type { Goaway } from "../connection/goaway.ts";
+import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
 import { ProtocolViolation } from "../error.ts";
 import { Cost } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { coveringPrefixes } from "../internal.ts";
 import * as Path from "../path.ts";
+import { fakeTransport } from "../transport.test-util.ts";
 import { Slots } from "../util/limits.ts";
 import { type Claim, ownClaim } from "./announce.ts";
 import { type Request, Routed } from "./routed.ts";
@@ -38,7 +40,8 @@ type Op =
 	| { kind: "start"; path: number; identity: number; claim: Claim }
 	| { kind: "change"; pick: number; claim: Claim }
 	| { kind: "end"; pick: number; lost: boolean }
-	| { kind: "goaway" };
+	| { kind: "goaway" }
+	| { kind: "liveness"; stale: boolean };
 
 const op: fc.Arbitrary<Op> = fc.oneof(
 	{
@@ -48,13 +51,14 @@ const op: fc.Arbitrary<Op> = fc.oneof(
 	{ arbitrary: fc.record({ kind: fc.constant("change" as const), pick: fc.nat(), claim }), weight: 3 },
 	{ arbitrary: fc.record({ kind: fc.constant("end" as const), pick: fc.nat(), lost: fc.boolean() }), weight: 2 },
 	{ arbitrary: fc.record({ kind: fc.constant("goaway" as const) }), weight: 1 },
+	{ arbitrary: fc.record({ kind: fc.constant("liveness" as const), stale: fc.boolean() }), weight: 2 },
 );
 
 // A reader's view: what it holds of each path, by identity with `claims`, folded from its events,
 // and the key of each event it was told.
 function attach(routed: Routed, request: Request) {
 	const producer = new announce.Producer();
-	const view = new Map<string, announce.RouteEvent["route"]>();
+	const view = new Map<string, announce.WireRouteEvent["route"]>();
 	const told: string[] = [];
 	const append = producer.append.bind(producer);
 	producer.append = (event) => {
@@ -76,19 +80,19 @@ function attach(routed: Routed, request: Request) {
 
 function session() {
 	const goaway = new Once<Goaway>();
+	const liveness = new Signal<Liveness>("live");
 	const routed = new Routed({
-		quic: { close: () => {} } as unknown as WebTransport,
+		quic: fakeTransport({ close: () => {} }),
 		version: Version.DRAFT_07,
 		consumes: new BroadcastCache(),
 		slots: new Slots(1000, { reason: "announces" }),
 		bytes: new Slots(1_000_000, { reason: "bytes" }),
-		drained: (route) => (goaway.peek() ? { ...route, draining: true } : route),
 		cost: async () => Cost.zero + 1n,
 		priority: 127,
-		goaway,
+		draining: draining(goaway, liveness),
 		send: async () => {},
 	});
-	return { routed, goaway };
+	return { routed, goaway, liveness };
 }
 
 test.each(["pending", "outside", "duplicate"])("rejects a %s claim", async (kind) => {
@@ -191,7 +195,7 @@ test("a re-price queued before GOAWAY listeners run cannot move the winner twice
 test("readers told claim by claim hold what a reader attached afterwards is told", async () => {
 	await fc.assert(
 		fc.asyncProperty(fc.array(op, { minLength: 10, maxLength: 60 }), async (ops) => {
-			const { routed, goaway } = session();
+			const { routed, goaway, liveness } = session();
 			const early = requests.map((request) => attach(routed, request));
 			await yieldNow();
 			await routed.receive({ status: "ok" });
@@ -243,10 +247,11 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 							live.delete(id);
 						}
 						break;
-					case "goaway": {
-						if (goaway.peek() !== undefined) break;
+					case "goaway":
+					case "liveness": {
 						const told = early.map((reader) => reader.told.length);
-						goaway.set({} as Goaway);
+						if (op.kind === "liveness") liveness.set(op.stale ? "stale" : "live");
+						else if (goaway.peek() === undefined) goaway.set({} as Goaway);
 						await yieldNow();
 						// Every claim drains as one change: no reader is told of a path, or of an identity
 						// there, twice, as it would be were one claim to rank ahead while another has yet to drain.
@@ -256,6 +261,18 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 						}
 						break;
 					}
+				}
+			}
+			// Every route drains while the session does: a GOAWAY lasts, and staleness until heard.
+			// Otherwise only a claim its peer said drains does.
+			const draining = goaway.peek() !== undefined || liveness.peek() === "stale";
+			for (const { view } of early) {
+				for (const route of view.values()) {
+					const upstream = [...live.values()].some(
+						(held) => held.identity === route.identity && held.claim.draining,
+					);
+					if (draining) expect(route.draining).toBe(true);
+					else if (route.draining) expect(upstream).toBe(true);
 				}
 			}
 			// Let the early readers go, so each scope's ranking is rebuilt from the claims alone.

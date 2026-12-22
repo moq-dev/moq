@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
+import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
@@ -15,6 +16,8 @@ import { PublishDone, PublishDoneStatus } from "./publish.ts";
 import { RequestError } from "./request.ts";
 import { Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const D18 = Version.DRAFT_18;
 const D22 = Version.DRAFT_22;

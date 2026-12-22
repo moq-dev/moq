@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { accept } from "../connection/accept.ts";
@@ -33,7 +33,7 @@ for (const downstream of [ALPN_06, ALPN_07]) {
 					accept({ url, transport: pair.server, publish: publish.consume() }),
 				])),
 			);
-			const announcements = consume.routes();
+			const announcements = consume.wireRoutes();
 			try {
 				while ((await announcements.next())?.kind !== "start") {}
 			} finally {
@@ -99,6 +99,7 @@ function stored(payload: Uint8Array, block: number): Uint8Array {
 // takes: lite-07 forwards the slice as received, and lite-06 gets it inflated. The slice is built
 // from stored blocks, as zlib emits for noise, since deflating 32 MiB here would take seconds.
 test("a compressed frame at the cap whose slice passes it crosses lite-06 and lite-07", async () => {
+	onTestFinished(new Manual().install().close);
 	const MAX = 32 * 1024 * 1024;
 	const plain = new Uint8Array(MAX);
 	plain.set(Uint8Array.from({ length: 251 }, (_, index) => index));

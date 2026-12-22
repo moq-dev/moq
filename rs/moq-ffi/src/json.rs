@@ -242,6 +242,12 @@ impl MoqJsonSnapshotProducer {
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
+	}
+
 	/// Finish the track, closing any open group.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
@@ -279,7 +285,7 @@ pub struct MoqJsonSnapshotConsumer {
 }
 
 /// A snapshot track's reader, once its subscription answers.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per consumer, opening only until its first read answers"
 )]
@@ -483,6 +489,12 @@ impl MoqJsonStreamProducer {
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
+	}
+
 	/// Finish the track, closing the group.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
@@ -676,6 +688,12 @@ impl MoqJsonWindowProducer {
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let guard = self.inner.lock().unwrap();
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
 	/// Finish the track, closing any open group.

@@ -1,5 +1,6 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
@@ -295,6 +296,7 @@ describe("sanitizeCue", () => {
 
 describe("Renderer", () => {
 	test("holds the selected rendition's catalog delay in the shared clock while it can render", async () => {
+		onTestFinished(new Manual().install().close);
 		const config = new Signal<Catalog.TextConfig | undefined>({ format: "vtt", delay: 300 } as Catalog.TextConfig);
 		const source = {
 			in: { broadcast: new Signal(undefined) },

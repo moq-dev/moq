@@ -2,7 +2,7 @@ name: release-binary
 
 # Builds, packages, and (on a tag) attests and releases one workspace binary.
 # moq-cli.yml and moq-relay.yml call it; they keep the tag trigger and the
-# workflow name that alert.yml and release-brew.yml match on, and grant the
+# workflow name that alert.yml matches on, and grant the
 # attest job's `id-token` and `attestations` permissions.
 
 on:
@@ -109,12 +109,13 @@ jobs:
         env:
           VERSION: ${{ steps.parse.outputs.version }}
           TARGET: ${{ matrix.target }}
+          FEATURES: ${{ inputs.linux-features }}
         run: |
           just rs package-binary \
             --crate "$CRATE" \
             --bin "$BIN" \
             --binary "target/${TARGET}/release/${BIN}" \
-            --bare \
+            --features "$FEATURES" \
             --version "$VERSION" \
             --target "$TARGET" \
             --output dist
@@ -127,7 +128,11 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.deb }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
+          TARGET: ${{ matrix.target }}
         run: |
+          tar -xOzf "dist/${CRATE}-v${VERSION}-${TARGET}.tar.gz" \
+            "${CRATE}-v${VERSION}-${TARGET}/THIRD-PARTY-NOTICES" > "$NOTICES_PATH"
           just rs package-nfpm "packaging/$CRATE/nfpm.yaml" deb dist/
           if [[ -f "packaging/$CRATE/transition.yaml" ]]; then
             just rs package-nfpm "packaging/$CRATE/transition.yaml" deb dist/
@@ -140,6 +145,7 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ steps.arch.outputs.rpm }}
           BINARY_PATH: target/${{ matrix.target }}/release/${{ inputs.bin }}
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
         run: just rs package-nfpm "packaging/$CRATE/nfpm.yaml" rpm dist/
 
       - name: Upload artifacts
@@ -214,6 +220,8 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: ./.github/actions/cargo-about
 
       - name: Parse version
         id: parse

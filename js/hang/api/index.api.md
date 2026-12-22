@@ -11,6 +11,7 @@ import { Group } from "@moq/net";
 import { Identity } from "@moq/net";
 import { Instant } from "@moq/clock";
 import { Path } from "@moq/net";
+import { Time } from "@moq/net";
 import { Track } from "@moq/net";
 import { U53 } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
@@ -36,6 +37,7 @@ export namespace Echo {
 		wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Wall, number>>;
 	}, $strip>;
 	export type Rendition = infer<typeof Echo.RenditionSchema>;
+	export type RenditionInput = input<typeof Echo.RenditionSchema>;
 	export const RenditionSchema: ZodMiniObject<{
 		arrival: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
 			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>;
@@ -91,9 +93,11 @@ export namespace Echo {
 
 export namespace Health {
 	export interface Connection {
+		bitrate?: number;
 		evidence: Health.Evidence[];
 		lostBytes?: number;
 		lostPackets?: number;
+		span?: Duration;
 		stale?: true;
 		verdict: Health.Verdict;
 	}
@@ -231,9 +235,13 @@ export namespace Stats {
 
 export namespace Thumbnail {
 	export class Consumer {
-		constructor(track: Track.Consumer);
+		constructor(track: Track.Consumer, range?: Thumbnail.Range);
 		close(): void;
-		latest(): Promise<Group.Frame | undefined>;
+		next(): Promise<Group.Frame | undefined>;
 	}
+	export type Range = {
+		end?: Time.Timestamp;
+		start: Time.Timestamp;
+	};
 }
 ```

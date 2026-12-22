@@ -83,3 +83,58 @@ pub(crate) fn stand_in(
 	let timestamp = moq_net::Timestamp::new(start, timescale).unwrap();
 	writer.create_group(Frame::new(timestamp, Bytes::new())).unwrap()
 }
+
+/// A feed of a 320x240 avc3 source track named `video`, decoded in software, leaving each picture
+/// through `latest`.
+pub(crate) fn video_feed(
+	source: &moq_net::broadcast::Producer,
+	latest: Option<crate::decoded::Writer>,
+) -> crate::feed::Feed {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	config.coded_width = Some(320);
+	config.coded_height = Some(240);
+	let decoder = crate::Config {
+		decoder: crate::Decoder {
+			backend: moq_video::decode::Backend::Software,
+			..Default::default()
+		},
+		..Default::default()
+	}
+	.decoder();
+	let options = crate::feed::VideoOptions {
+		decoder,
+		latest,
+		decoded: crate::active::Decoded::default(),
+	};
+	crate::feed::Feed::new(source.consume(), "video".into(), config, options)
+}
+
+/// Drive a by-key fill through its first encoded frame, leaving the caller in control of time.
+pub(crate) async fn open_fetch<'a, M: crate::rung::Media>(
+	rung: &'a crate::rung::Rung<M>,
+	track: &moq_net::track::Producer,
+	fills: &moq_net::track::Requests,
+	limit: &'a tokio::sync::Semaphore,
+) -> (
+	impl Future<Output = Result<(), crate::Error>> + Unpin + 'a,
+	moq_net::group::Consumer,
+) {
+	let mut request = track.consume().fetch_group(0, None);
+	assert!(kio::Task::poll(&mut *request, &kio::Waiter::noop()).is_pending());
+	let fill = fills.requested_fill().await.unwrap().unwrap();
+	let mut serving = Box::pin(async move { crate::rung::fetch(rung, &fill, 0, limit).await });
+	let reader = tokio::select! {
+		result = &mut serving => panic!("fetch ended early: {result:?}"),
+		reader = async {
+			let mut reader = request.await.unwrap();
+			assert!(reader.read_frame().await.unwrap().is_some());
+			reader
+		} => reader,
+	};
+	(serving, reader)
+}

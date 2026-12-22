@@ -13,6 +13,7 @@
 import {
 	BUCKET_MS,
 	type Drift,
+	type Encoded,
 	type Environment,
 	type Gap,
 	MAX_RENDER_DRIFT,
@@ -28,7 +29,7 @@ import {
 	type Summary,
 	type Void,
 } from "./schema.ts";
-import { video } from "./video.ts";
+import { rated, video } from "./video.ts";
 
 /** Everything a row left behind. */
 export type Input = {
@@ -40,6 +41,8 @@ export type Input = {
 	shaper: Shaper | null;
 	/** The shaped downlink rate over the run, on the `viewer` clock, or empty when no rate was shaped. */
 	schedule: RateStep[];
+	/** What an A/V row's publisher encoded, for the bitrates its catalog leaves out. */
+	encoded?: Encoded;
 	/** Discarded after first audio: every profile spends its first seconds converging on purpose. */
 	warmupMs: Ms;
 };
@@ -229,6 +232,8 @@ export function analyze(input: Input): Summary {
 	const playerSkips = rise((s) => s.playerSkips);
 	const trimmed = rise((s) => s.trimmed);
 	const accelerated = rise((s) => s.accelerated);
+	const clicks = rise((s) => s.clicks);
+	const buzz = rise((s) => s.buzz);
 
 	// ── the playhead ────────────────────────────────────────────────────────
 	// The media clock's rate against the viewer's, a property of the source rather than the player.
@@ -287,18 +292,32 @@ export function analyze(input: Input): Summary {
 			detail: `the rate changed ${round(t0 - early.at)} ms before the graded window began`,
 		});
 	}
+	const ladder = rated(environment?.video ?? [], input.encoded);
+	const audioBitrate = environment?.bitrate ?? input.encoded?.audio;
 	const pictures = video({
 		frames: samples.flatMap((s) => s.frames ?? []),
-		ladder: environment?.video ?? [],
+		ladder,
 		schedule: input.schedule,
-		audioBitrate: environment?.bitrate ?? 0,
+		audioBitrate,
 		from: t0,
 		to: t1,
 	});
 	// An A/V row graded on audio alone would pass as a baseline for video it never showed.
-	if (input.schedule.length > 0 && first && pictures.video_freezes_total === null) {
+	const av = input.encoded !== undefined || input.schedule.length > 0 || ladder.length > 0;
+	if (av && first && pictures.video_freezes_total === null) {
 		voids.push({ assertion: "video", detail: "the player put up no picture in the graded window" });
 	}
+	// Without every rate, no switch can be told from another, nor what fits the link.
+	if (av && environment) {
+		const unrated = ladder.filter((r) => r.bitrate === undefined).map((r) => r.name);
+		if (audioBitrate === undefined) unrated.push("audio");
+		if (ladder.length === 0) {
+			voids.push({ assertion: "ladder", detail: "the catalog advertised no video" });
+		} else if (unrated.length > 0) {
+			voids.push({ assertion: "ladder", detail: `no bitrate is known for ${unrated.join(", ")}` });
+		}
+	}
+	const videoLate = rise((s) => s.videoLate);
 
 	const metrics: Record<string, number | null> = Object.fromEntries(METRIC_KEYS.map((k) => [k, null]));
 	const perMin = (total: number) => round(total / minutes);
@@ -320,6 +339,9 @@ export function analyze(input: Input): Summary {
 		trimmed_ms_per_min: trimmed === null ? null : perMin(trimmed),
 		accelerated_ms_total: round(accelerated),
 		accelerated_ms_per_min: accelerated === null ? null : perMin(accelerated),
+		clicks_total: clicks,
+		clicks_per_min: clicks === null ? null : perMin(clicks),
+		buzz_ms_total: round(buzz),
 		stalled_share: round(stalledShare, 3),
 		silence_share: round(silence, 3),
 		av_lag_ms_p50: round(percentile(behind, 50)),
@@ -334,6 +356,13 @@ export function analyze(input: Input): Summary {
 		video_freezes_per_min: pictures.video_freezes_total === null ? null : perMin(pictures.video_freezes_total),
 		video_freeze_ms_total: round(pictures.video_freeze_ms_total),
 		video_freeze_ms_max: round(pictures.video_freeze_ms_max),
+		video_cadence_ms_p95: round(percentile(pictures.video_cadence_ms, 95)),
+		video_cadence_ms_max: round(percentile(pictures.video_cadence_ms, 100)),
+		video_bursts_total: pictures.video_bursts_total,
+		video_bursts_per_min: pictures.video_bursts_total === null ? null : perMin(pictures.video_bursts_total),
+		video_late_total: videoLate,
+		video_late_per_min: videoLate === null ? null : perMin(videoLate),
+		video_skew_ms_p5: round(percentile(pictures.video_skew_ms, 5)),
 		video_skew_ms_p50: round(percentile(pictures.video_skew_ms, 50)),
 		video_skew_ms_p95: round(percentile(pictures.video_skew_ms, 95)),
 		video_recover_ms_max: round(pictures.video_recover_ms_max),

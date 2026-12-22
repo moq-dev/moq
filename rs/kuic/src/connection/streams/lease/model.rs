@@ -10,7 +10,7 @@ mod budget;
 use super::*;
 use crate::connection::waits::Counter;
 use crate::{Dir, Side, frame};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Scenario {
@@ -614,12 +614,12 @@ fn check<const N: usize>(c: Scenario) {
 	// before any byte arrives, independently on every stream.
 	let init = initial::<N>(c);
 	assert!(
-		kla::checker(init)
+		klaw::checker(init)
 			.find(|s, _| s.groups.iter().all(|g| g.task == Task::Out))
 			.unwrap()
 			.is_some()
 	);
-	let check = kla::checker(init);
+	let check = klaw::checker(init);
 	let stats = if c.reopen {
 		// A reader can alternate pass-over and renewed interest forever.
 		check.check()
@@ -661,7 +661,7 @@ fn mixed_guards() {
 		|s: &Credit<2>| s.groups.iter().any(|g| g.taken == 1 && g.held > 0),
 		|s: &Credit<2>| s.debt == Some(0) && s.limit > 2,
 	] {
-		assert!(kla::checker(init).find(|s, _| witness(s)).unwrap().is_some());
+		assert!(klaw::checker(init).find(|s, _| witness(s)).unwrap().is_some());
 	}
 }
 
@@ -670,7 +670,7 @@ fn mixed_guards() {
 fn owed() {
 	check::<2>(BASE);
 	assert!(
-		kla::checker(initial::<2>(BASE))
+		klaw::checker(initial::<2>(BASE))
 			.find(|s, _| s.groups.iter().any(|g| g.charge() > 0))
 			.unwrap()
 			.is_some()
@@ -683,7 +683,7 @@ fn reopen() {
 	let c = Scenario { reopen: true, ..BASE };
 	check::<2>(c);
 	// A grant made while nobody was owed the group can force a reopened reader to read on.
-	assert!(kla::checker(initial::<2>(c)).find(|s, _| s.refused).unwrap().is_some());
+	assert!(klaw::checker(initial::<2>(c)).find(|s, _| s.refused).unwrap().is_some());
 }
 
 #[test]
@@ -713,7 +713,7 @@ fn segments() {
 	};
 	check::<2>(c);
 	assert!(
-		kla::checker(initial::<2>(Scenario { reopen: true, ..c }))
+		klaw::checker(initial::<2>(Scenario { reopen: true, ..c }))
 			.find(|s, _| s
 				.groups
 				.iter()

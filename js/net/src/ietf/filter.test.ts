@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
@@ -56,6 +57,7 @@ async function subscribeBytes(filter: Filter.Filter, version: typeof OLD | typeo
 }
 
 test.each([OLD, FIELDS, NEW])("a filterless SUBSCRIBE omits LOCATION_FILTER on %s", async (version) => {
+	onTestFinished(new Manual().install().close);
 	const filterless = await subscribeBytes({ kind: "unfiltered" }, version);
 	const next = await subscribeBytes({ kind: "nextObject" }, version);
 	expect(next.length).toBeGreaterThan(filterless.length);
@@ -276,6 +278,7 @@ test("draft-22 carries the Location Filter Type", () => {
 // With no Length, the type alone says where the value ends, so the bytes after it are left
 // for the next parameter.
 test("draft-22 reads only the named fields", async () => {
+	onTestFinished(new Manual().install().close);
 	const r = new Reader(undefined, new Uint8Array([0x05, 0x01, 0x02]), NEW);
 	expect(await Filter.decodeParam(r, NEW)).toEqual({ kind: "nextObject" });
 	expect(await r.u62()).toBe(1n);
@@ -283,6 +286,7 @@ test("draft-22 reads only the named fields", async () => {
 });
 
 test("draft-22 rejects an unknown Location Filter Type", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const type of [0x06, 0x3f]) {
 		expect(() => Filter.decode(new Uint8Array([type, 0x00, 0x00]), NEW)).toThrow(ProtocolViolation);
 		const r = new Reader(undefined, new Uint8Array([type, 0x00, 0x00]), NEW);

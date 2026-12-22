@@ -48,7 +48,7 @@ enum Source {
 	/// Its own, fixed to a starting pair and moving with the instants the queue is handed.
 	Own((Instant, Wall)),
 	/// The clock installed where the queue was made, so its wall and instants come from one clock.
-	#[cfg(feature = "manual")]
+	#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 	Installed(crate::clock::Installed),
 	/// Whatever the thread would read without the queue.
 	Ambient,
@@ -153,7 +153,7 @@ impl Deadlines {
 	/// A queue at `now`, whose wall time while entered is that of the clock installed on the
 	/// runtime it is made in, if any, and otherwise the clock the thread would read.
 	pub fn new(now: Instant) -> Self {
-		#[cfg(feature = "manual")]
+		#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 		if let Some(installed) = crate::clock::installed::current() {
 			return Self::from_source(now, Source::Installed(installed));
 		}
@@ -323,7 +323,7 @@ pub(crate) fn origin() -> Option<(Instant, Wall)> {
 		match &entered.as_ref()?.0.source {
 			Source::Live(_) => Some(super::runtime::host_anchor()),
 			Source::Own(anchor) => Some(*anchor),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => Some(clock.anchor()),
 			Source::Ambient => None,
 		}
@@ -331,7 +331,7 @@ pub(crate) fn origin() -> Option<(Instant, Wall)> {
 }
 
 /// The installed clock behind the queue entered on this thread, if any.
-#[cfg(feature = "manual")]
+#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 pub(crate) fn installed() -> Option<crate::clock::Installed> {
 	ENTERED.with(|entered| match &entered.borrow().as_ref()?.0.source {
 		Source::Installed(clock) => Some(clock.clone()),
@@ -345,7 +345,7 @@ impl Deadlines {
 		match &self.0.source {
 			Source::Live(_) => Some(super::runtime::host_wall()),
 			Source::Own((at, wall)) => Some(wall.saturating_add(self.now().saturating_duration_since(*at))),
-			#[cfg(feature = "manual")]
+			#[cfg(all(feature = "manual", not(target_family = "wasm")))]
 			Source::Installed(clock) => Some(clock.wall()),
 			Source::Ambient => None,
 		}

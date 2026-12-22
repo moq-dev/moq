@@ -14,7 +14,7 @@ use moq_net::clock::Instant;
 
 // Exercise the actual history implementation without opening hardware or
 // exporting a synthetic device API solely for the benchmark.
-#[allow(
+#[expect(
 	dead_code,
 	reason = "compile the private capture history to benchmark it without device I/O"
 )]

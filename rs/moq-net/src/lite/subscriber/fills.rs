@@ -86,9 +86,8 @@ impl FillAsk {
 /// start past the range) refuses a fill. A range start speaks only for its range: once the
 /// range retires, a later one asking for the same groups may start lower. A group it drops as stale is officially dropped,
 /// and one it already accounted for (delivered before and since evicted here) it never
-/// sends again, so a [`Recovery`] asks for either on its own subscription with no max delay,
-/// once. Nothing newer judges it stale there, so once every hop forgot a run, a narrow reader
-/// takes its stale groups.
+/// sends again, so a [`Recovery`] asks for either on its own subscription. A finite recovery uses
+/// the widest budget of the fills it covers, with an unlimited request for unresolved keys.
 ///
 /// A group stays asked until its stream finishes, since narrowing the subscription under a
 /// stream still arriving would reset it.
@@ -117,19 +116,23 @@ pub(super) struct RangeFills {
 	skipped: RangeMap<u64, Range<u64>>,
 	/// Groups dropped as stale, which a [`Recovery`] has yet to ask for.
 	recover: RangeSet<u64>,
+	/// Joined prefixes to check against fresh demand after readers see the verdict.
+	recheck: RangeSet<u64>,
 	/// Groups a [`Recovery`] asks for now, which the subscription leaves out meanwhile.
 	recovering: RangeSet<u64>,
 	/// Groups already recovered once, which a second stale drop refuses.
 	recovered: RangeSet<u64>,
 	/// The subscriptions recovering them.
 	recoveries: Vec<Recovery>,
+	eviction: Option<Box<crate::clock::Deadline>>,
 }
 
 impl RangeFills {
 	/// The fills of a copy whose upstream speaks `version`.
-	pub fn new(version: lite::Version) -> Self {
+	pub fn new(version: lite::Version, runtime: &crate::clock::Deadlines) -> Self {
 		Self {
 			per_run: !version.has_ranges(),
+			eviction: Some(Box::new(crate::clock::Deadline::new(runtime))),
 			..Default::default()
 		}
 	}
@@ -226,7 +229,7 @@ impl RangeFills {
 	/// What the recoveries still out cover: each its groups less what it refused and handed
 	/// over.
 	fn cover(&mut self) {
-		let mut still = RangeSet::new();
+		let mut still = self.recheck.clone();
 		for recovery in &self.recoveries {
 			for gap in recovery.released.gaps(&recovery.groups) {
 				still.insert(gap);
@@ -239,11 +242,22 @@ impl RangeFills {
 	/// owing its groups now, and [`Self::forget_answered`] ends it with them, so a later request
 	/// for the same groups asks again rather than reading it back.
 	/// The groups taken leave the recovery's coverage in `released`.
-	fn take_refused(&mut self, fresh: &mut RangeMap<u64, Refusal>, released: &mut RangeSet<u64>) {
+	fn take_refused(
+		&mut self,
+		fresh: &mut RangeMap<u64, Refusal>,
+		released: &mut RangeSet<u64>,
+		mut retry: Option<&mut RangeSet<u64>>,
+	) {
 		for (groups, refusal) in std::mem::take(fresh) {
-			released.insert(groups.clone());
 			self.recovering.remove(groups.clone());
-			self.refused.insert(groups, refusal);
+			if let Some(retry) = retry.as_mut()
+				&& matches!(refusal, Refusal::Stale)
+			{
+				retry.extend(released.gaps(&groups));
+			} else {
+				self.refused.insert(groups.clone(), refusal);
+			}
+			released.insert(groups);
 		}
 	}
 
@@ -314,6 +328,20 @@ impl RangeFills {
 		Some((groups.clone(), Refusal::Passing(StreamError::NotFound)))
 	}
 
+	/// Refuse only this demand. The track may forget a debt eviction before the
+	/// fill answers it, so also use the evidence kept by the fill itself.
+	fn refuse_unholdable(&mut self, serving: &track::Producer, groups: Range<u64>, unfit: &RangeSet<u64>) {
+		let mut unholdable = serving.unholdable(groups.clone());
+		unholdable.extend(
+			unfit
+				.overlapping(&groups)
+				.map(|run| run.start.max(groups.start)..run.end.min(groups.end)),
+		);
+		for run in unholdable {
+			self.refused.insert(run, Refusal::Passing(StreamError::Evicted));
+		}
+	}
+
 	/// Settle each held fill against what the subscription refused, open a [`Recovery`] for
 	/// each run it will not deliver, and recompute what to ask. `accounted` is the tail of
 	/// the subscription the fills ride, if one is open, and `read` whether anyone still reads
@@ -328,6 +356,10 @@ impl RangeFills {
 		waiter: &kio::Waiter,
 	) -> Result<bool, Error> {
 		if self.held.is_empty() && self.recover.is_empty() && self.recoveries.is_empty() && self.ask.is_empty() {
+			self.recheck.clear();
+			if let Some(eviction) = &mut self.eviction {
+				eviction.set(None);
+			}
 			self.refused.clear();
 			self.recovering.clear();
 			self.recovered.clear();
@@ -349,6 +381,14 @@ impl RangeFills {
 				self.refused.insert(gap, Refusal::Skipped);
 			}
 		}
+		let mut asked = RangeSet::new();
+		let mut unfit = RangeSet::new();
+		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
+			if let Some(run) = fill.next_run() {
+				asked.insert(run);
+			}
+			unfit.extend(fill.unfit());
+		}
 		// The groups the subscription already spent (accounted for, or forgot whether it did),
 		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
@@ -357,92 +397,117 @@ impl RangeFills {
 		// recovered group again as it lands, so one recovered already is refused rather than
 		// recovered again without end. A fill whose answer no reader picked up yet asks for
 		// nothing more.
-		if let Some(accounted) = accounted {
-			let tail = accounted.read();
-			let mut asked = RangeSet::new();
-			// A recovery a fill held that a debt evicted before the fill answered it, too big
-			// to hold again: as `unholdable` says of the groups whose eviction the track still
-			// records, kept with the fill so neither a grace nor a debt forgets it.
-			let mut unfit = RangeSet::new();
-			for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
-				if let Some(run) = fill.next_run() {
-					asked.insert(run);
-				}
-				unfit.extend(fill.unfit());
-			}
-			for run in asked.iter() {
-				for gone in tail.spent(run.clone()) {
-					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
-						for owed in self.unrefused(gap) {
-							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
-								let once = once.start.max(owed.start)..once.end.min(owed.end);
-								let mut unholdable = serving.unholdable(once.clone());
-								unholdable.extend(
-									unfit
-										.overlapping(&once)
-										.map(|run| run.start.max(once.start)..run.end.min(once.end)),
-								);
-								for unholdable in unholdable.iter() {
-									self.refused
-										.insert(unholdable.clone(), Refusal::Passing(StreamError::NotFound));
+		if let Some(accounted) = accounted
+			&& !asked.is_empty()
+		{
+			let _ = accounted.poll_ref(waiter, |tail| {
+				let now = loop {
+					let now = serve.subscriber.runtime.now();
+					let Some(eviction) = &mut self.eviction else {
+						break now;
+					};
+					let next = asked
+						.iter()
+						.filter_map(|run| tail.eviction_expiry(run.clone(), now))
+						.min();
+					eviction.set(next);
+					if next.is_none() || eviction.poll(waiter).is_pending() {
+						break now;
+					}
+				};
+				for run in asked.iter() {
+					for gone in tail.spent(run.clone(), now) {
+						for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
+							for owed in self.unrefused(gap) {
+								for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
+									let once = once.start.max(owed.start)..once.end.min(owed.end);
+									self.refuse_unholdable(serving, once, &unfit);
 								}
-							}
-							for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
-								self.recover.insert(fresh);
+								for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
+									self.recover.insert(fresh);
+								}
 							}
 						}
 					}
 				}
-			}
+				Poll::<()>::Pending
+			});
+		} else if let Some(eviction) = &mut self.eviction {
+			eviction.set(None);
 		}
-		// Each stale run goes out on its own subscription with no max delay, once, with the
-		// priority of the fills held now: the last ask may predate them.
+		// The last ask may predate the fills held now.
 		let priority = self
 			.held
 			.iter()
 			.map(|fill| fill.priority())
 			.fold(self.ask.priority, i8::max);
 		for run in std::mem::take(&mut self.recover).iter() {
+			// Only fills covering this run contribute to its budget. History needs all of it.
+			let max_age = self
+				.held
+				.iter()
+				.filter(|fill| fill.start().group < run.end && run.start < fill.end())
+				.map(|fill| fill.max_age().unwrap_or(std::time::Duration::MAX))
+				.max()
+				.unwrap_or(std::time::Duration::MAX);
 			self.recovered.insert(run.clone());
 			self.recovering.insert(run.clone());
 			self.recoveries
-				.push(Recovery::new(serve, serving, run.clone(), priority));
+				.push(Recovery::new(serve, serving, run.clone(), priority, max_age));
 		}
-		// What a finished recovery did not deliver stands refused.
+		// Recompute demand on the poll after OLD. Readers that adopted the
+		// track verdict have withdrawn their keys by the time they poll again.
+		for run in std::mem::take(&mut self.recheck).iter() {
+			for held in asked.overlapping(run) {
+				let groups = held.start.max(run.start)..held.end.min(run.end);
+				self.recoveries.push(Recovery::new(
+					serve,
+					serving,
+					groups,
+					priority,
+					std::time::Duration::MAX,
+				));
+			}
+		}
+		// OLD is already recorded on the track with its budget and end. Only the
+		// reader can decide whether that settles it. A Joined START can also omit
+		// a prefix without a verdict. Retry outstanding keys once without expiry.
 		let mut done = Vec::new();
-		let mut violation = None;
-		self.recoveries.retain_mut(|recovery| match recovery.poll(waiter) {
-			Poll::Ready(Ok(refused)) => {
-				done.push(refused);
-				false
-			}
-			Poll::Ready(Err(err)) => {
-				violation.get_or_insert(err);
-				true
-			}
-			Poll::Pending => true,
-		});
-		if let Some(err) = violation {
-			return Err(err);
-		}
-		for refused in done {
-			for (groups, refusal) in refused.iter() {
-				self.refused.insert(groups.clone(), refusal.clone());
-			}
-		}
-		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams.
+		let mut retry = RangeSet::new();
 		let mut recoveries = std::mem::take(&mut self.recoveries);
 		for recovery in &mut recoveries {
-			self.take_refused(&mut recovery.fresh, &mut recovery.released);
+			if let Poll::Ready(refused) = recovery.poll(waiter) {
+				recovery.fresh = refused?;
+				done.push(recovery.groups.clone());
+			}
+			self.take_refused(
+				&mut recovery.fresh,
+				&mut recovery.released,
+				recovery.joined.then_some(&mut retry),
+			);
 		}
+		recoveries.retain(|recovery| !matches!(recovery.state, RecoveryState::Done));
 		self.recoveries = recoveries;
+		if !retry.is_empty() {
+			self.recheck = retry;
+			waiter.waker().wake_by_ref();
+		}
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
 		// groups intact.
 		self.cover();
-		// A run's own subscription answers only below its start, so what lies past it is asked
-		// again rather than counted recovered.
 		if self.per_run {
+			// A legacy recovery caps at the first group it gets. Only its final
+			// range has been tried, and explicit upstream verdicts still stand.
+			for groups in done {
+				for gap in self.recovering.gaps(&groups).collect::<Vec<_>>() {
+					for owed in self.unrefused(gap) {
+						for run in asked.overlapping(&owed) {
+							let still = run.start.max(owed.start)..run.end.min(owed.end);
+							self.refuse_unholdable(serving, still, &unfit);
+						}
+					}
+				}
+			}
 			self.recovered = self.recovering.clone();
 		}
 
@@ -646,7 +711,7 @@ impl Refusal {
 	}
 }
 
-/// A subscription asking again, with no max delay, for groups another one dropped as stale,
+/// A subscription asking again, for groups another one dropped as stale,
 /// which a fill still owes, or, on a finished copy, for a time start it can't place. It lives
 /// until each group arrives and its stream is read, or the publisher gives it up, then FINs
 /// and waits for the publisher's FIN in reply.
@@ -661,6 +726,8 @@ pub(super) struct Recovery {
 	capped: bool,
 	/// Lite-07: sent immediate FIN after SUBSCRIBE (one-shot, 1 RTT total).
 	one_shot: bool,
+	/// A finite Joined range can omit groups still fresh for another reader.
+	joined: bool,
 	/// TEMPORARY MIGRATION, delete at the next version cut with [`Stall`]: armed once the cap
 	/// left keys below the first group unaccounted for.
 	stall: Option<Stall>,
@@ -693,7 +760,13 @@ enum RecoveryState {
 }
 
 impl Recovery {
-	pub(super) fn new(serve: &TrackServe, serving: &track::Producer, groups: Range<u64>, priority: i8) -> Self {
+	pub(super) fn new(
+		serve: &TrackServe,
+		serving: &track::Producer,
+		groups: Range<u64>,
+		priority: i8,
+		max_age: std::time::Duration,
+	) -> Self {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
 		// knows which group it still holds past the run.
@@ -712,7 +785,16 @@ impl Recovery {
 			.ordered(Order::Ascending);
 		let ranges = vec![
 			lite::Range {
-				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				start: Some(match serve.subscriber.version.has_ranges() {
+					false => lite::Anchor::Absolute(Position::group(groups.start)),
+					true if max_age == std::time::Duration::MAX => {
+						lite::Anchor::Absolute(Position::group(groups.start))
+					}
+					true => lite::Anchor::Joined {
+						at: Position::group(groups.start),
+						max: Some(max_age),
+					},
+				}),
 				end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
 				..lite::Range::OPEN
 			}
@@ -721,7 +803,12 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, !one_start)
+		// Only lite-07 carries it.
+		let budget = match serve.subscriber.version.has_ranges() {
+			true => max_age,
+			false => std::time::Duration::MAX,
+		};
+		Self::open(serve, serving, groups, subscription, ranges, !one_start, budget)
 	}
 
 	/// Lite-07: a one-shot time-containment probe `[Time(time), Time(time)]` on a finished copy.
@@ -746,7 +833,8 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, true)
+		let budget = std::time::Duration::MAX;
+		Self::open(serve, serving, groups, subscription, ranges, true, budget)
 	}
 
 	fn open(
@@ -756,15 +844,18 @@ impl Recovery {
 		subscription: Subscription,
 		ranges: Vec<lite::Range>,
 		capped: bool,
+		budget: std::time::Duration,
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
-			recovery: true,
+			recovery: Some(budget),
 			producer: serving.clone(),
 			framing: lite::Framing::new(serving.info(), serve.subscriber.version),
 		};
 		tracing::debug!(track = %serve.name, ?groups, one_shot, "recovering groups");
-		// No max age: the groups it recovers are the ones a max age dropped.
+		let joined = ranges
+			.iter()
+			.any(|range| matches!(range.start, Some(lite::Anchor::Joined { .. })));
 		let request = super::Request {
 			subscription,
 			ranges,
@@ -779,6 +870,7 @@ impl Recovery {
 			groups,
 			capped,
 			one_shot,
+			joined,
 			stall: None,
 			state: RecoveryState::Establish(Box::new(establish)),
 			refused: Default::default(),
@@ -878,8 +970,12 @@ impl Recovery {
 					// is refused for the fill to ask again.
 					if let Some(settle) = draining {
 						let groups = self.groups.clone();
-						ready!(settle.poll(waiter, |tail| tail.answered(groups.clone())));
-						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
+						let mut lost = false;
+						ready!(settle.poll(waiter, |tail, now| {
+							lost = tail.lost(std::slice::from_ref(&groups), now);
+							tail.answered(groups.clone(), now)
+						}));
+						let err = match lost {
 							true => StreamError::Unroutable,
 							false => StreamError::NotFound,
 						};
@@ -1048,7 +1144,14 @@ impl Recovery {
 									tail.account(prefix.clone(), now);
 								}
 								for gap in self.refused.gaps(&prefix) {
-									self.fresh.insert(gap, Refusal::Passing(StreamError::NotFound));
+									self.fresh.insert(
+										gap,
+										if self.joined {
+											Refusal::Stale
+										} else {
+											Refusal::Passing(StreamError::NotFound)
+										},
+									);
 								}
 							}
 							let settled = {

@@ -10,6 +10,7 @@ use serde_with::{DeserializeAs, SerializeAs, TimestampSeconds};
 pub struct UnixSeconds;
 
 impl SerializeAs<Wall> for UnixSeconds {
+	#[expect(clippy::disallowed_types, reason = "serde_with encodes std times")]
 	fn serialize_as<S: Serializer>(value: &Wall, serializer: S) -> Result<S::Ok, S::Error> {
 		TimestampSeconds::<i64>::serialize_as(&std::time::SystemTime::from(*value), serializer)
 	}
@@ -50,6 +51,10 @@ mod tests {
 		for nanos in [1, 499_999_999, 500_000_000, 999_999_999] {
 			let wall = Wall::UNIX_EPOCH + Duration::new(1_700_000_000, nanos);
 			let actual = serde_json::to_string(&Value { wall: Some(wall) }).unwrap();
+			#[expect(
+				clippy::disallowed_types,
+				reason = "the test compares against serde_with on std times"
+			)]
 			let expected = serde_with::As::<TimestampSeconds<i64>>::serialize(
 				&std::time::SystemTime::from(wall),
 				serde_json::value::Serializer,

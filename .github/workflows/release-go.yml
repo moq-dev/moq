@@ -12,7 +12,7 @@ name: Release Go
 #                           pinned to the current crate version, which is
 #                           already published in steady state. If it's missing (a
 #                           release is mid-flight) or rs/moq-ffi changed since
-#                           its tag, the job skips: the workflow_run below
+#                           its tag, the job skips: the tag release below
 #                           republishes once the ffi lands.
 #   * Release FFI done:      its Go publisher published moq.dev/moq-ffi.
 #                           Re-cut the wrapper so `moq.dev/moq@latest` floats to
@@ -27,12 +27,11 @@ on:
   push:
     branches:
       - release
-  # Publishes only a protected release tag at the run's commit; see
-  # "Require a release tag at the run's commit".
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: ["Release FFI"]
-    types:
-      - completed
+  workflow_call:
+    inputs:
+      ffi-published:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,66 +43,18 @@ concurrency:
   queue: max
 
 jobs:
-  ffi-release:
-    name: Check FFI publisher
+  build:
+    name: Build wrapper module
+    if: github.repository_owner == 'moq-dev'
     runs-on: ubuntu-latest
-    # workflow_run is privileged. Preserve the owner, same-repo, push and tag
-    # gates before reading the trusted upstream checkout or allowing wrapper
-    # publication.
-    if: >-
-      github.repository_owner == 'moq-dev' &&
-      (github.event_name == 'push' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        startsWith(github.event.workflow_run.head_branch, 'moq-ffi-v')))
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      ready: ${{ steps.publisher.outputs.ready }}
+      skip: ${{ steps.gate.outputs.skip }}
+      publish: ${{ ((inputs.ffi-published && startsWith(github.ref, 'refs/tags/moq-ffi-v')) || (github.event_name == 'push' && github.ref == 'refs/heads/release')) && steps.gate.outputs.skip != 'true' }}
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          persist-credentials: false
-      # head_branch names a branch as readily as a tag, and anyone who can push
-      # may name a branch and a workflow after a release. Only a tag the
-      # `release tags` ruleset protects, at the run's commit, is a release.
-      - name: Require a release tag at the run's commit
-        if: github.event_name == 'workflow_run'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [[ "$commit" != "$SHA" ]]; then
-            echo "::error::$TAG is not a release tag at $SHA"
-            exit 1
-          fi
-      - uses: ./.github/actions/just
-      - name: Check independent publisher
-        id: publisher
-        env:
-          GH_TOKEN: ${{ github.token }}
-          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
-          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
-          UPSTREAM_RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
-        run: just gh ffi completed go
-
-  build:
-    name: Build wrapper module
-    needs: [ffi-release]
-    if: needs.ffi-release.outputs.ready == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.gate.outputs.skip }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           # Tags, for the unreleased ffi check.
           fetch-depth: 0
           persist-credentials: false
@@ -128,16 +79,13 @@ jobs:
           echo "wrapper line: $LINE"
 
       # The ffi version the wrapper should require: the version of the ffi that
-      # just published (workflow_run), or the current crate version (release push).
+      # just published (tag release), or the current crate version (release push).
       - name: Resolve ffi version
         id: ffi
-        env:
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            # Upstream tag ref, e.g. moq-ffi-v0.3.1.
-            VERSION="${HEAD_BRANCH#moq-ffi-v}"
-            echo "Triggered by FFI publisher: ffi v$VERSION"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#moq-ffi-v}"
+            echo "Triggered by FFI tag: ffi v$VERSION"
           else
             VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
             echo "Using ffi version from Cargo.toml: $VERSION"
@@ -148,19 +96,19 @@ jobs:
       # may call API added to rs/moq-ffi since that version was tagged.
       - name: Check for unreleased ffi changes (push only)
         id: ffi-diff
-        if: github.event_name == 'push'
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
 
       # Skip on unreleased ffi changes, and when the pinned ffi version is
       # unpublished (release-plz merged but the Go FFI publisher hasn't finished yet):
-      # the workflow_run trigger republishes once the ffi lands. One existence
-      # check, no polling. workflow_run runs are chained after that publish, so
+      # the tag release trigger republishes once the ffi lands. One existence
+      # check, no polling. tag release runs are chained after that publish, so
       # the version is guaranteed present and this gate doesn't run for them.
       - name: Gate on published ffi (push only)
         id: gate
-        if: github.event_name == 'push'
+        if: ${{ !inputs.ffi-published }}
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
           FFI_UNRELEASED: ${{ steps.ffi-diff.outputs.unreleased }}
@@ -208,24 +156,29 @@ jobs:
 
   publish:
     name: Publish to Go module mirror
-    # Directly on ffi-release: its gate is what makes the head_sha checkout trusted.
-    needs: [ffi-release, build]
-    if: needs.build.outputs.skip != 'true'
+    needs: [build]
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    # Serializes Release FFI's calls with `release` pushes whether or not a
+    # called workflow's own top-level group applies; distinct from `release-go`
+    # so a run never waits on itself.
+    concurrency:
+      group: release-go-publish
+      queue: max
     # The moq-bot key lives in the `bot` Environment, which only protected
-    # refs can deploy to: `release`, and `main` for workflow_run.
+    # refs can deploy to: `release` and `moq-ffi-v*`.
     environment: bot
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/just
 
       - name: Generate moq-bot token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}

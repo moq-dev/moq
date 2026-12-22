@@ -27,11 +27,12 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Importing and exporting media formats | [`rs/moq-mux`](https://github.com/moq-dev/moq/tree/main/rs/moq-mux) | [Muxing](/lib/rs/moq-mux) |
 | Browser capture, playback, and controls | [`js/publish`](https://github.com/moq-dev/moq/tree/main/js/publish), [`js/watch`](https://github.com/moq-dev/moq/tree/main/js/watch), [`js/video`](https://github.com/moq-dev/moq/tree/main/js/video), [`js/ui`](https://github.com/moq-dev/moq/tree/main/js/ui), [`js/browser`](https://github.com/moq-dev/moq/tree/main/js/browser) | [TypeScript](/lib/js/) |
 | Browser reactive state and cleanup | [`js/signals`](https://github.com/moq-dev/moq/tree/main/js/signals) | [Signals](/lib/js/signals) |
-| Native capture, codecs, and rendering | [`rs/moq-audio`](https://github.com/moq-dev/moq/tree/main/rs/moq-audio), [`rs/moq-video`](https://github.com/moq-dev/moq/tree/main/rs/moq-video), [`rs/moq-transcode`](https://github.com/moq-dev/moq/tree/main/rs/moq-transcode) | [Audio](/lib/rs/moq-audio), [video](/lib/rs/moq-video) |
+| Native capture, codecs, rendering, and playback | [`rs/moq-audio`](https://github.com/moq-dev/moq/tree/main/rs/moq-audio), [`rs/moq-video`](https://github.com/moq-dev/moq/tree/main/rs/moq-video), [`rs/moq-transcode`](https://github.com/moq-dev/moq/tree/main/rs/moq-transcode), [`rs/moq-watch`](https://github.com/moq-dev/moq/tree/main/rs/moq-watch) | [Audio](/lib/rs/moq-audio), [video](/lib/rs/moq-video) |
 | CLI commands and protocol gateways | [`rs/moq-cli`](https://github.com/moq-dev/moq/tree/main/rs/moq-cli), then the corresponding `rs/moq-{rtmp,srt,webrtc,rtsp,hls}` crate | [Applications](/bin/) |
 | Language bindings | [`rs/moq-ffi`](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi), [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq), then `py/`, `swift/`, `kt/`, `go/`, or `cpp/moq/` | [Binding layers](/lib/layers) |
 | Rooms, chat, and application data | [`js/room`](https://github.com/moq-dev/moq/tree/main/js/room), `rs/moq-json`, `js/json` | [Rooms](/lib/js/room), [JSON tracks](/lib/js/json) |
 | End-to-end encryption (experimental) | [`rs/moq-e2ee`](https://github.com/moq-dev/moq/tree/main/rs/moq-e2ee), [`js/e2ee`](https://github.com/moq-dev/moq/tree/main/js/e2ee) | [Media encryption](/concept/hang#encryption), [E2EE draft](/draft/moq-e2ee) |
+| Paths, transport traits, and relay route selection (sans-IO) | [`rs/kixel-net`](https://github.com/moq-dev/moq/tree/main/rs/kixel-net) | [Route proof](https://github.com/moq-dev/moq/tree/main/rs/kixel-net/verify) |
 | Async primitives and deterministic time | [`rs/kio`](https://github.com/moq-dev/moq/tree/main/rs/kio), [`js/clock`](https://github.com/moq-dev/moq/tree/main/js/clock) | [Rust conventions](/lib/rs/#conventions), [clock](/lib/js/clock) |
 
 ## Find the surrounding work
@@ -41,6 +42,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | A runnable consumer | [Examples](/setup/examples), [`demo/`](https://github.com/moq-dev/moq/tree/main/demo) |
 | Protocol and format definitions | [`drafts/`](https://github.com/moq-dev/moq/tree/main/drafts), rendered as [Internet-Drafts](/draft/) |
 | Cross-language and browser tests | [`test/README.md`](https://github.com/moq-dev/moq/blob/main/test/README.md) and [`test/justfile`](https://github.com/moq-dev/moq/blob/main/test/justfile) |
+| Android device and emulator tests | [`rs/moq-android-test`](https://github.com/moq-dev/moq/tree/main/rs/moq-android-test) and [`kt/android-test`](https://github.com/moq-dev/moq/tree/main/kt/android-test), run by `just rs android-test` and `just kt android-test` ([`kt/README.md`](https://github.com/moq-dev/moq/blob/main/kt/README.md#local-development)) |
 | Performance measurements | [`bench/README.md`](https://github.com/moq-dev/moq/blob/main/bench/README.md), `rs/*/benches/`, `js/*/bench/` |
 | Build and check selection | [`justfile`](https://github.com/moq-dev/moq/blob/main/justfile), language justfiles, [`sh/dispatch.sh`](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh), [`quest.toml`](https://github.com/moq-dev/moq/blob/main/quest.toml) |
 | CI and packaging | [`.github/workflows/`](https://github.com/moq-dev/moq/tree/main/.github/workflows), [`infra/`](https://github.com/moq-dev/moq/tree/main/infra), [`sh/`](https://github.com/moq-dev/moq/tree/main/sh) |

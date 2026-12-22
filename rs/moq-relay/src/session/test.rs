@@ -157,3 +157,67 @@ async fn a_push_wakes_the_registration_once() {
 		.expect("the registration woke");
 	assert!(reg.nudged().now_or_never().is_none(), "a single push wakes once");
 }
+
+#[tokio::test]
+async fn scoped_activity_matches_filtered_inventory() {
+	use futures::FutureExt;
+	use moq_auth::{Grant, Prefixes, lease};
+	use moq_net::{Path, origin, transport::memory};
+
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let registry = Registry::new();
+	let (origin, driver) = origin::Producer::new(Default::default());
+	let mut handle = activity::Handle::new(&registry, &driver.inspection());
+	let mut live = Vec::new();
+	for root in ["", "a", "a/b", "a/b", "a/b/c", "a/b!", "a/bc", "z"] {
+		let registration = registry.register(request("same", "/alias", "127.0.0.1:1"));
+		let grant = Grant::new(Prefixes::all(), Prefixes::all());
+		let lease = crate::auth::Lease::new(root, lease::Consumer::fixed(grant)).unwrap();
+		let mut config = memory::Config::default();
+		config.protocol = Some(moq_net::ALPNS[0].to_string());
+		let (client, server) = memory::pair(config);
+		let now = moq_net::clock::Instant::now();
+		let dial = moq_net::Client::new();
+		let accept = moq_net::Server::new();
+		// Lite can return the client before the server finishes SETUP.
+		let dialing = async {
+			let (client, driver) = dial.connect(now, client).await.unwrap();
+			tokio::spawn(moq_net::clock::run(driver));
+			client
+		};
+		let (client, server) = tokio::join!(dialing, accept.accept(now, server));
+		let (session, driver) = server.unwrap();
+		let session = Arc::new(session);
+		registration.established(&session, &lease);
+		let route = origin.route(root, Default::default()).unwrap();
+		live.push((registration, route, session, driver, client));
+	}
+	let check = |handle: &mut activity::Handle| {
+		let full = handle.snapshot();
+		for path in ["", "a", "a/b", "a/b/c", "a/b/missing", "other"] {
+			let prefix = Path::new(path).unwrap();
+			let overlaps = |p: &Path| p.has_prefix(&prefix) || prefix.has_prefix(p);
+			let mut scoped = handle.snapshot_prefix(&prefix);
+			let mut connections: Vec<_> = full.connections.iter().filter(|c| overlaps(&c.root)).cloned().collect();
+			let routes: Vec<_> = full.routes.iter().filter(|r| overlaps(&r.prefix)).cloned().collect();
+			scoped.connections.sort_by_key(|c| c.id);
+			connections.sort_by_key(|c| c.id);
+			assert_eq!(scoped.connections, connections, "{path}");
+			assert_eq!(scoped.routes, routes, "{path}");
+		}
+	};
+	assert_eq!(handle.snapshot().connections.len(), live.len());
+	check(&mut handle);
+	assert!(handle.changed().now_or_never().is_none());
+	live[2].1.withdraw();
+	live[2].0.closed();
+	drop(live.pop());
+	assert!(handle.changed().await);
+	check(&mut handle);
+	assert_eq!(handle.snapshot().connections.len(), live.len() - 1);
+	handle.snapshot_prefix(&Path::from_static("a/b"));
+	drop(live.pop());
+	assert!(handle.changed().await);
+	assert!(handle.changed().now_or_never().is_none());
+	check(&mut handle);
+}

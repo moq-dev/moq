@@ -10,7 +10,10 @@
 import { hex, Minted } from "./mint.ts";
 
 /** A named identity: its text, as a publisher or catalog names it. */
-export type Named = string & { readonly _brand: "identity" };
+export type Named = string & {
+	/** Brands the string, so plain text is not accepted as an identity. */
+	readonly _brand: "identity";
+};
 
 /** An identity a session {@link isMinted minted}; see {@link Valid}. */
 export type { Minted };

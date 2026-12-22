@@ -34,7 +34,11 @@ pub mod catalog;
 /// The container is the contents of each media track.
 pub mod container;
 
-/// Reading a broadcast's latest thumbnail still on demand.
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
+
+/// Reading a broadcast's thumbnail stills, live or from its history.
 pub mod thumbnail;
 
 pub use catalog::Catalog;

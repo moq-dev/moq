@@ -82,8 +82,12 @@ export function qualityTab(parent: Effect, watch: MoqWatch): HTMLElement {
 			return sb - sa;
 		});
 
+		const sizes = entries.map(([, config]) => resolution(config));
 		for (const [name, config] of entries) {
-			const title = resolution(config) ?? name;
+			const size = resolution(config);
+			// Only the name is sure to differ between renditions of one size.
+			const shared = sizes.filter((other) => other === size).length > 1;
+			const title = size ? (shared ? `${size} · ${name}` : size) : name;
 			container.appendChild(
 				qualityRow(effect, title, detail(config), manual === name, active === name, () => {
 					watch.controls.video.target.update((prev) => ({ ...prev, name }));

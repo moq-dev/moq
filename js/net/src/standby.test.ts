@@ -1,16 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, Instant, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { hooks, NO_MAX_DELAY } from "./internal.ts";
+import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { budget, DEFAULT_BUDGET, live, Standby, type Verdict } from "./standby.ts";
-import { Timestamp } from "./time.ts";
+import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { wireOf } from "./wire.ts";
 
@@ -25,18 +25,21 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function manual(): Manual {
-	const clock = new Manual();
-	const installed = clock.install();
-	cleanups.push(() => installed.close());
-	return clock;
-}
+const manual = useManualClock();
 
-/** Run `standby` against `copy`, reading its verdict so far. */
-function judge(standby: Standby, copy: () => track.Producer | undefined): () => Verdict | undefined | "pending" {
+/** Run `standby` against `copy`, reporting quiet no sooner than `settle`, reading its verdict so far. */
+function judge(
+	standby: Standby,
+	copy: () => track.Producer | undefined,
+	settle?: Instant,
+): () => Verdict | undefined | "pending" {
 	let verdict: Verdict | undefined | "pending" = "pending";
 	void standby
-		.verdict(copy, () => BUDGET)
+		.verdict(
+			copy,
+			() => BUDGET,
+			() => settle,
+		)
 		.then((v) => {
 			verdict = v;
 		});
@@ -54,14 +57,19 @@ class Copy {
 		cleanups.push(() => this.broadcast.close());
 	}
 
-	/** Write the next frame of the group starting at `start`. */
-	write(start: bigint): void {
+	/** Open the group starting at `start`, if it is not yet, leaving it only a header. */
+	open(start: bigint): GroupProducer {
 		let group = this.#groups.get(start);
 		if (!group) {
 			group = hooks.createEmpty(this.track, start);
 			this.#groups.set(start, group);
 		}
-		group.writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
+		return group;
+	}
+
+	/** Write the next frame of the group starting at `start`. */
+	write(start: bigint): void {
+		this.open(start).writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
 	}
 
 	finish(start: bigint): void {
@@ -75,7 +83,7 @@ function fixture(patience: number) {
 	const clock = manual();
 	const alternate = new Copy();
 	const copy = new Copy();
-	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, patience);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => copy.track);
@@ -116,6 +124,102 @@ test("a copy keeping up never lags", async () => {
 	}
 });
 
+test("an older group's frame ends the stall while the newest group is only a header", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	copy.open(1n);
+	copy.open(2n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame given up after it was delivered ends the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	copy.open(2n);
+	hooks.dropTrackGroups(copy.track, 1n, 2n, staleHole(0));
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame delivered before its report ends the carried stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	copy.write(1n);
+	copy.open(2n);
+	expect(await at(1_500)).toBe("pending");
+	alternate.write(1n);
+	alternate.write(2n);
+	expect(await at(3_499)).toBe("pending");
+	expect(await at(3_500)).toBe("lagged");
+});
+
+test("a delivery past an owed group ends the stall carried from a dropped one", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(500)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	alternate.write(1n);
+	alternate.write(2n);
+	copy.open(1n);
+	copy.open(2n);
+	copy.open(3n);
+	expect(await at(1_000)).toBe("pending");
+	copy.write(2n);
+	expect(await at(2_499)).toBe("pending");
+	expect(await at(2_500)).toBe("lagged");
+});
+
+test("a brief gap between a stale drop and the next report keeps the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(1_040)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(1_999)).toBe("pending");
+	expect(await at(2_000)).toBe("lagged");
+});
+
+test.each(["given up", "ended empty"])("a debt-free budget runs from when the owed group was %s", async (how) => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	if (how === "ended empty") {
+		copy.open(0n);
+		copy.open(1n);
+	}
+	expect(await at(500)).toBe("pending");
+	if (how === "ended empty") copy.finish(0n);
+	else hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(3_000)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(4_999)).toBe("pending");
+	expect(await at(5_000)).toBe("lagged");
+});
+
+test("single-frame groups reported after their header never lag", async () => {
+	const { alternate, copy, at } = fixture(4);
+	for (let group = 0n; group < 250n; group++) {
+		const start = Number(group) * 20;
+		copy.open(group);
+		expect(await at(start + 1)).toBe("pending");
+		alternate.write(group);
+		alternate.finish(group);
+		expect(await at(start + 3)).toBe("pending");
+		copy.write(group);
+		copy.finish(group);
+		expect(await at(start + 20)).toBe("pending");
+	}
+});
+
 test("a group the copy finished owes nothing", async () => {
 	const { alternate, copy, at } = fixture(4);
 	alternate.write(0n);
@@ -146,14 +250,48 @@ test("a standby without a feed reports quiet however the copy progresses", async
 	expect(verdict()).toBe("quiet");
 });
 
+test("a standby a sweep waits on reports quiet no sooner than its setup allows", async () => {
+	const clock = manual();
+	const copy = new Copy();
+	const verdict = judge(
+		new Standby(undefined, BUDGET, 0),
+		() => copy.track,
+		Instant.ZERO.saturatingAdd(Duration.secs(3)),
+	);
+	await clock.advance(Duration.millis(2_999));
+	expect(verdict()).toBe("pending");
+	await clock.advance(Duration.millis(1));
+	expect(verdict()).toBe("quiet");
+});
+
 test("before the track has a copy, every report is owed", async () => {
 	const clock = manual();
 	const alternate = new Copy();
-	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, 4);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => undefined);
 	alternate.write(0n);
+	await clock.advance(Duration.millis(1_999));
+	expect(verdict()).toBe("pending");
+	await clock.advance(Duration.millis(1));
+	expect(verdict()).toBe("lagged");
+});
+
+// A timing publisher may finish a group without listing a frame, yet the group has a first one.
+test("a group finished without frames owes its first", async () => {
+	const clock = manual();
+	const broadcast = new BroadcastProducer();
+	cleanups.push(() => broadcast.close());
+	broadcast.serveTimestamps();
+	const requests = broadcast.requests();
+	cleanups.push(() => requests.close());
+	const feed = broadcast.consume().timestamps("video").subscribe(live(BUDGET));
+	const writer = defined(await requests.requestedTrack()).accept({ timescale: Timescale.MILLI });
+	const standby = new Standby(feed, BUDGET, 4);
+	cleanups.push(() => standby.close());
+	const verdict = judge(standby, () => undefined);
+	writer.appendMetadata(Timestamp.fromMillis(0)).finishAt(10n);
 	await clock.advance(Duration.millis(1_999));
 	expect(verdict()).toBe("pending");
 	await clock.advance(Duration.millis(1));
@@ -187,7 +325,10 @@ function serve(origin: Producer, source: BroadcastProducer, cost: bigint): () =>
 }
 
 /** Two routes of one identity, the cheaper serving, each with its copy of the track. */
-async function routes(standby: boolean) {
+async function routes(
+	standby: boolean,
+	prefs: track.Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] },
+) {
 	const clock = manual();
 	const origin = new Producer({ standby });
 	cleanups.push(() => origin.close());
@@ -199,7 +340,7 @@ async function routes(standby: boolean) {
 	cleanups.push(() => request.close());
 	await clock.advance(Duration.ZERO);
 	const active = defined(request.active.peek());
-	const sub = active.track("video").subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] });
+	const sub = active.track("video").subscribe(prefs);
 	cleanups.push(() => sub.close());
 	await clock.advance(Duration.ZERO);
 	/** Every frame readable now, as `group.frame` payloads. */
@@ -235,6 +376,30 @@ test("a stalled route yields the track to its standby once a reported frame is o
 	expect(await read()).toEqual(["1:1"]);
 	pricey.write(2n);
 	expect(await read()).toEqual(["2:2"]);
+});
+
+test("a default reader moves after two seconds even as stalled groups go stale", async () => {
+	const { clock, cheap, pricey, read } = await routes(true, {});
+	cheap.write(0n);
+	pricey.write(0n);
+	cheap.finish(0n);
+	pricey.finish(0n);
+	expect(await read()).toEqual(["0:0"]);
+
+	pricey.write(1n);
+	await clock.advance(Duration.secs(1));
+	hooks.dropTrackGroups(cheap.track, 1n, 2n, staleHole(0));
+	// The last metadata report arrives after the faster route dropped the group.
+	pricey.write(1n);
+	await clock.advance(Duration.millis(40));
+	pricey.finish(1n);
+	pricey.write(2n);
+	await clock.advance(Duration.millis(959));
+	expect(await read()).toEqual([]);
+	await clock.advance(Duration.millis(1));
+	expect(await read()).toEqual(["2:2"]);
+	pricey.write(3n);
+	expect(await read()).toEqual(["3:3"]);
 });
 
 test("a route that keeps up keeps the track", async () => {
@@ -328,3 +493,55 @@ test("a stalled route still yields to its standby once the publisher's epoch mov
 	await clock.advance(Duration.millis(2_100));
 	expect(await read()).toEqual(["2:2"]);
 });
+
+// A standby asks a claim filed at nested exact paths through one filing; the claim's other filing
+// shares its server, so a route coming and going there leaves the standby's request standing.
+test.each(["", "room"])(
+	"a standby's request through an exact claim on %p outlives a route coming and going at its other filing",
+	async (at) => {
+		const clock = manual();
+		const origin = new Producer({ standby: true });
+		cleanups.push(() => origin.close());
+		const nested = Path.from("room/a/b");
+		const primary = new Copy();
+		const handle = wireOf(origin).receive(nested, WireRoute.normalize({ identity: IDENTITY, cost: 1n }));
+		cleanups.push(() => handle.close());
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(primary.broadcast.consume());
+		})();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), nested])
+			.claim(Path.from(at), { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
+		cleanups.push(() => claim.close());
+		const asked: { unwanted: boolean }[] = [];
+		void (async () => {
+			// Held unanswered, so the request stays pending on the claim.
+			for await (const request of claim.requested()) {
+				const seen = { unwanted: false };
+				asked.push(seen);
+				void request.unwanted().then(() => {
+					seen.unwanted = true;
+				});
+			}
+		})();
+		const request = origin.consume().request(nested);
+		cleanups.push(() => request.close());
+		await clock.advance(Duration.ZERO);
+		const sub = defined(request.active.peek())
+			.track("video")
+			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] });
+		cleanups.push(() => sub.close());
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length }).toEqual({ at, asked: 1 });
+
+		// Another identity's route at the claim's filing at `room` comes and goes.
+		const other = wireOf(origin).receive(
+			Path.from("room"),
+			WireRoute.normalize({ identity: Identity.random(), cost: 9n }),
+		);
+		await clock.advance(Duration.millis(10));
+		other.close();
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length, unwanted: asked[0]?.unwanted }).toEqual({ at, asked: 1, unwanted: false });
+	},
+);

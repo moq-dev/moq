@@ -431,6 +431,10 @@ struct State<S = moq_net::Session, E = Error, I = crate::client::DialInfo> {
 	last_connected: Option<kio::clock::Instant>,
 	/// Sessions replaced or disconnected, even between two polls of the monitor.
 	ended: u64,
+	/// Sessions that ended with nothing serving in their place: `ended` less the handovers.
+	disconnects: u64,
+	/// When the last of those ended.
+	last_disconnected: Option<kio::clock::Instant>,
 }
 
 impl<S, E, I> Default for State<S, E, I> {
@@ -442,6 +446,8 @@ impl<S, E, I> Default for State<S, E, I> {
 			connects: 0,
 			last_connected: None,
 			ended: 0,
+			disconnects: 0,
+			last_disconnected: None,
 		}
 	}
 }
@@ -618,6 +624,8 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 		match &mut self.lifecycle {
 			Lifecycle::Live(live) => {
 				self.ended += 1;
+				self.disconnects += 1;
+				self.last_disconnected = Some(kio::clock::now());
 				self.lifecycle = Lifecycle::Offline {
 					failure: failure.or_else(|| live.migrating.take()?.failure),
 					predecessor: live.predecessor.take(),
@@ -650,7 +658,11 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 	fn end(&mut self, err: Option<E>) -> bool {
 		match self.lifecycle {
 			Lifecycle::Closed(_) => return false,
-			Lifecycle::Live(_) => self.ended += 1,
+			Lifecycle::Live(_) => {
+				self.ended += 1;
+				self.disconnects += 1;
+				self.last_disconnected = Some(kio::clock::now());
+			}
 			Lifecycle::Connecting { .. } | Lifecycle::Offline { .. } => {}
 		}
 		self.lifecycle_revision += 1;
@@ -887,6 +899,11 @@ pub struct Observation {
 	pub connects: u64,
 	/// When a session last connected, retained while offline.
 	pub last_connected: Option<kio::clock::Instant>,
+	/// How many sessions ended with nothing serving, so a drop and reconnect between two reads
+	/// still shows. A GOAWAY handover is not one.
+	pub disconnects: u64,
+	/// When the last of those ended, retained after a reconnect.
+	pub last_disconnected: Option<kio::clock::Instant>,
 	/// The current lifecycle phase and its data, distinct from cumulative statistics presence.
 	pub phase: Phase,
 }
@@ -901,6 +918,8 @@ impl Observation {
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
+			disconnects: 0,
+			last_disconnected: None,
 			phase: Phase::Connected { transport, version },
 		}
 	}
@@ -913,7 +932,17 @@ impl Observation {
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
+			disconnects: 1,
+			last_disconnected: Some(kio::clock::now()),
 			phase: Phase::Disconnected { failure: None },
+		}
+	}
+
+	/// Stopped for good once a first session ended, for tests standing in for a dial.
+	pub fn closed() -> Self {
+		Self {
+			phase: Phase::Closed { failure: None },
+			..Self::disconnected()
 		}
 	}
 }
@@ -960,6 +989,8 @@ impl State {
 			lifecycle_revision: self.lifecycle_revision,
 			connects: self.connects,
 			last_connected: self.last_connected,
+			disconnects: self.disconnects,
+			last_disconnected: self.last_disconnected,
 			phase,
 		}
 	}
@@ -1209,6 +1240,11 @@ impl Connecting {
 	/// See [`Connection::recv_bandwidth`].
 	pub fn recv_bandwidth(&self) -> BandwidthConsumer {
 		self.connection.recv_bandwidth()
+	}
+
+	/// A passive handle that mints receive-estimate consumers without keeping one alive.
+	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
+		self.connection.recv_bandwidth_weak()
 	}
 
 	/// See [`Connection::viewers`].
@@ -1618,7 +1654,12 @@ impl Connection {
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
 	) -> crate::Result<()> {
-		let mut policy = policy?;
+		// What failed in the dial in flight, for the error if it runs out its deadline.
+		let record = crate::failover::Record::default();
+		let mut policy = policy?.with_expired({
+			let record = record.clone();
+			move |failure| Error::expired(failure, record.take())
+		});
 		// The dial in flight, and the address it was asked for. It owns its client, so a
 		// fresh port can replace the loop's between walks.
 		let mut dial: Option<(url::Url, std::pin::Pin<Box<Handshake>>)> = None;
@@ -1683,6 +1724,8 @@ impl Connection {
 							Ok(handshake) => {
 								if policy.probed(kio::clock::now(), Ok(())) {
 									tracing::info!(peer = %Endpoint(&url), "QUIC reachable again; leaving the WebSocket fallback");
+									// The last dial's failures are not this handshake's.
+									record.take();
 									dial = Some((url, handshake));
 								}
 							}
@@ -1736,7 +1779,9 @@ impl Connection {
 				Action::Dial(attempt) => {
 					let url = attempt.target().url().clone();
 					let client = client.clone();
-					dial = Some((url, Box::pin(async move { client.dial(attempt).await })));
+					record.take();
+					let record = record.clone();
+					dial = Some((url, Box::pin(async move { client.dial(attempt, &record).await })));
 				}
 				Action::Established(session) => {
 					if let Some(info) = pending.take() {
@@ -1927,6 +1972,11 @@ impl Connection {
 	/// [`send_bandwidth`](Self::send_bandwidth); `None` while disconnected or unavailable.
 	pub fn recv_bandwidth(&self) -> BandwidthConsumer {
 		self.recv_bandwidth.consume()
+	}
+
+	/// A passive handle that mints receive-estimate consumers without keeping one alive.
+	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
+		self.recv_bandwidth.clone()
 	}
 
 	/// Divides [`recv_bandwidth`](Self::recv_bandwidth) among the broadcasts watched over
@@ -2458,6 +2508,25 @@ mod tests {
 	}
 
 	#[test]
+	fn disconnects_count_drops_but_not_handovers() {
+		let mut state = State::<u8, (), ()>::default();
+		let now = kio::clock::now();
+		state.connected(1, (), None, now);
+		// A GOAWAY handover: the replacement serves in the same write.
+		state.connected(2, (), None, now);
+		assert_eq!((state.disconnects, state.last_disconnected), (0, None));
+		// Dropped and back before any reader polls.
+		state.offline(None);
+		let dropped = state.last_disconnected;
+		assert!(dropped.is_some());
+		state.connected(3, (), None, now);
+		assert_eq!((state.connects, state.ended, state.disconnects), (3, 2, 1));
+		assert_eq!(state.last_disconnected, dropped, "a reconnect keeps when the drop was");
+		state.end(None);
+		assert_eq!(state.disconnects, 2);
+	}
+
+	#[test]
 	fn observation_keeps_independent_revisions_and_never_misses_registration() {
 		use std::sync::{
 			Arc,
@@ -2951,7 +3020,7 @@ mod tests {
 				token = Some(added.await.unwrap().expect("granted"));
 			}
 			let mut grant = token.as_ref().unwrap().grant();
-			while grant.peek() != Some(moq_net::auth::Grant::all()) {
+			while grant.peek() != Some(moq_net::auth::Grant::moq()) {
 				kio::clock::timeout(WAIT, grant.changed()).await.unwrap().unwrap();
 			}
 			outlast_fast().await;
@@ -3842,7 +3911,7 @@ mod tests {
 		let mut client = config.init(Default::default()).unwrap();
 		let dial = serve.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let transport = dial(false);
 				Box::pin(async move {
 					let session = connect_session(&moq, transport.await).await?;
@@ -4023,7 +4092,7 @@ mod tests {
 		let mut client = config.init(Default::default()).unwrap();
 		let stall = stalled.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let skips = skips.clone();
 				let withhold = addr.url() == &stall;
 				Box::pin(async move {
@@ -4082,7 +4151,7 @@ mod tests {
 			.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()]);
 		let server_dial = server_origin.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |_addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let server_origin = server_dial.clone();
 				Box::pin(async move {
 					let versions = moq_net::Versions::from(version);
@@ -4171,7 +4240,7 @@ mod tests {
 		let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let counted = attempts.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |_addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let attempt = counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				Box::pin(async move {
 					if attempt == 0 {

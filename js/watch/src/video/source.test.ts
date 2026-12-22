@@ -1,13 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
+import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Source, type Target } from "./source.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
@@ -27,24 +38,33 @@ function mockBroadcast(renditions: Record<string, Catalog.VideoConfig>): Broadca
 	return {
 		in: {
 			connection: new Signal(undefined),
+			name: new Signal(Path.from("live")),
 		},
 		out: {
 			catalog: new Signal({ video: { renditions } }),
+			active: new Signal<Moq.Broadcast.Consumer | undefined>(undefined),
 		},
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast;
 }
 
 function mutableBroadcast(renditions: Record<string, Catalog.VideoConfig>): {
 	broadcast: Broadcast;
 	catalog: Signal<Catalog.Root>;
+	active: Signal<Moq.Broadcast.Consumer | undefined>;
 } {
 	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
+	const active = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
 	return {
 		broadcast: {
-			in: { connection: new Signal(undefined) },
-			out: { catalog },
+			in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
+			out: { catalog, active },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 		catalog,
+		active,
 	};
 }
 
@@ -305,8 +325,8 @@ describe("Source disabled rendition selection", () => {
 		source.close();
 	});
 
-	it("repeats the support probe when a decoder field changes", async () =>
-		withoutWarnings(async () => {
+	it("repeats the support probe when a decoder field changes", async () => {
+		return withoutWarnings(async () => {
 			const state = mutableBroadcast({ high: config("avc1.640028") });
 			let probes = 0;
 			answer = (probed) => {
@@ -325,7 +345,8 @@ describe("Source disabled rendition selection", () => {
 			expect(probes).toBe(2);
 			expect(source.out.available.peek()).toEqual({});
 			source.close();
-		}));
+		});
+	});
 });
 
 describe("Source rendition rank", () => {
@@ -551,8 +572,10 @@ describe("rotated renditions", () => {
 			[180, "360p"],
 		] as const) {
 			const broadcast = {
-				in: { connection: new Signal(undefined) },
+				in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
 				out: { catalog: new Signal({ video: { renditions, rotation } }) },
+				origin: new Signal(undefined),
+				snapshot: new Signal(undefined),
 			} as unknown as Broadcast;
 			const source = new Source({ broadcast, target: { width: 720, height: 1280 } });
 			await waitFor(source.out.track, (value) => value === track);
@@ -611,18 +634,74 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
-	it("is a rate that selects that rendition", async () => {
-		const rate = new Signal<number | undefined>(undefined);
-		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+	it("is a rate that selects that rendition, and holds it down to its bitrate", async () => {
+		const renditions = ladder();
+		const bitrate = renditions["1080p"].bitrate ?? 0;
+		const rate = new Signal<number | undefined>(bitrate);
+		const source = new Source({ broadcast: mockBroadcast(renditions), rate });
 		try {
 			await waitFor(source.out.ceiling, (value) => value !== undefined);
 			const ceiling = source.out.ceiling.peek() ?? 0;
+
+			// Before 1080p is playing, even ceiling - 1 does not switch up to it.
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// Reaching the ceiling selects 1080p.
 			rate.set(ceiling);
 			await waitFor(source.out.track, (value) => value === "1080p");
 			expect(source.out.track.peek()).toBe("1080p");
+
+			// Once playing, 1080p holds across the deadband [bitrate, ceiling] down to its bitrate.
 			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("1080p");
+
+			rate.set(bitrate);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// Dropping below its bitrate switches down, and staying below the ceiling does not flap back.
+			rate.set(bitrate - 1);
 			await waitFor(source.out.track, (value) => value === "720p");
 			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps an explicit target bitrate cap strict without rate hysteresis", async () => {
+		const renditions = ladder();
+		const target = new Signal<Target | undefined>(undefined);
+		const rate = new Signal<number | undefined>(5_000_000);
+		const source = new Source({ broadcast: mockBroadcast(renditions), target, rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// Even with a full receive rate and 1080p playing, an explicit cap below 1080p's bitrate switches down immediately.
+			target.set({ bitrate: (renditions["1080p"].bitrate ?? 0) - 1 });
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+
+			// Explicit cap matches rendition bitrate strictly with no MARGIN discount.
+			target.set({ bitrate: renditions["720p"].bitrate });
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			target.set({ bitrate: (renditions["720p"].bitrate ?? 0) - 1 });
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
 		} finally {
 			source.close();
 		}
@@ -648,21 +727,264 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
-	it("skips renditions without a catalog bitrate, and is unset when none has one", async () => {
+	it("prices a rendition without a catalog bitrate by its size, and is unset when none is priced", async () => {
+		const fourK = config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 });
+		const priced = Catalog.Video.expectedBitrate(fourK) ?? 0;
 		const { broadcast, catalog } = mutableBroadcast({
 			"360p": config("avc1.640028", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
-			"4k": config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 }),
+			"4k": fourK,
 		});
 		const source = new Source({ broadcast });
 		try {
-			await waitFor(source.out.ceiling, (value) => value === 1_000_000);
-			expect(source.out.ceiling.peek()).toBe(1_000_000);
+			const ceiling = Math.ceil(priced / 0.8);
+			await waitFor(source.out.ceiling, (value) => value === ceiling);
+			expect(source.out.ceiling.peek()).toBe(ceiling);
 
-			catalog.set({
-				video: { renditions: { "4k": config("avc1.640028", { codedWidth: 3840, codedHeight: 2160 }) } },
-			});
+			catalog.set({ video: { renditions: { unsized: config("avc1.640028") } } });
 			await waitFor(source.out.ceiling, (value) => value === undefined);
 			expect(source.out.ceiling.peek()).toBeUndefined();
+		} finally {
+			source.close();
+		}
+	});
+
+	it("selects a transcoder's unlabelled source over its rungs once the rate reaches its size's cost", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		// 1080p30 H.264 typically costs about 6 Mb/s.
+		const priced = Catalog.Video.expectedBitrate(source1080) ?? 0;
+		expect(priced).toBeGreaterThan(5_900_000);
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				source: source1080,
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
+			}),
+			rate,
+		});
+		try {
+			// The viewer's ceiling funds the source, not just the largest rung.
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			const ceiling = source.out.ceiling.peek() ?? 0;
+			expect(ceiling).toBe(Math.ceil(priced / 0.8));
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+
+			// Short of the source's cost, though past the 720p rung's: the rung, not the source.
+			rate.set(4_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(1_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("never prices an unlabelled source below the rate it was measured to need", async () => {
+		const rate = new Signal<number | undefined>(10_000_000);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				source: config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 }),
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+			}),
+			rate,
+		});
+		try {
+			// Priced at its size's typical cost, about 6 Mb/s, the source fits a 10 Mb/s link.
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+
+			// It sends 15 Mb/s, which the link can't carry: the rung, and a ceiling that affords the source.
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
+
+			// A link that carries what it measured selects it again.
+			rate.set(20_000_000);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps a declared bitrate, and ignores rates measured on another broadcast", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		const sized = Math.ceil((Catalog.Video.expectedBitrate(source1080) ?? 0) / 0.8);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360, bitrate: 800_000 }),
+				source: source1080,
+			}),
+			rate: 3_500_000,
+		});
+		try {
+			await waitFor(source.out.track, (value) => value === "720p");
+			await waitFor(source.out.ceiling, (value) => value === sized);
+			// A declared bitrate is the encoder's ceiling, which a measurement never raises.
+			source.observe({ path: Path.from("live"), id: "720p" }, {}, 5_000_000);
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 7_000_000);
+			await waitFor(source.out.ceiling, (value) => value === Math.ceil(7_000_000 / 0.8));
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// The same name on another broadcast is other media.
+			source.observe({ path: Path.from("other"), id: "source" }, {}, 50_000_000);
+			await yieldNow();
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(7_000_000 / 0.8));
+		} finally {
+			source.close();
+		}
+	});
+
+	it("forgets a measurement once its rendition reads other media", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		const rung = config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 });
+		const { broadcast, catalog } = mutableBroadcast({ source: source1080, "720p": rung });
+		const source = new Source({ broadcast, rate: 10_000_000 });
+		try {
+			await waitFor(source.out.track, (value) => value === "source");
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			// A new label names the same media, still too costly for the link.
+			catalog.set({ video: { renditions: { source: { ...source1080, label: "Source" }, "720p": rung } } });
+			await waitFor(source.out.available, (value) => value.source?.label === "Source");
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
+
+			// Another track under the same ID is priced at its size again, which fits.
+			catalog.set({ video: { renditions: { source: { ...source1080, track: "new" }, "720p": rung } } });
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("forgets a measurement once its broadcast closes", async () => {
+		const source1080 = config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 });
+		const rung = config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 });
+		const { broadcast, catalog, active } = mutableBroadcast({ source: source1080, "720p": rung });
+		const closed = new Signal<null | undefined>(undefined);
+		const first = { closed } as unknown as Moq.Broadcast.Consumer;
+		active.set(first);
+		const source = new Source({ broadcast, rate: 10_000_000 });
+		try {
+			await waitFor(source.out.track, (value) => value === "source");
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000, first);
+			await waitFor(source.out.track, (value) => value === "720p");
+
+			// A label edit while the broadcast stays open keeps the measurement.
+			catalog.set({ video: { renditions: { source: { ...source1080, label: "Source" }, "720p": rung } } });
+			await waitFor(source.out.available, (value) => value.source?.label === "Source");
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// Closing the broadcast (publisher restart) drops the stale rate and rejects late reports from it.
+			closed.set(null);
+			await waitFor(source.out.track, (value) => value === "source");
+			expect(source.out.track.peek()).toBe("source");
+
+			const replacement = {
+				closed: new Signal<null | undefined>(undefined),
+			} as unknown as Moq.Broadcast.Consumer;
+			active.set(replacement);
+			source.observe({ path: Path.from("live"), id: "source" }, {}, 15_000_000, first);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("source");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("never trades a larger picture for a smaller one that costs more as the rate rises", async () => {
+		// An unlabelled 1080p AV1 source prices below the 720p H.264 rung beside it.
+		const av1 = config("av01.0.08M.08", { codedWidth: 1920, codedHeight: 1080 });
+		const h264 = config("avc1.64001f", { codedWidth: 1280, codedHeight: 720 });
+		const sourcePrice = Catalog.Video.expectedBitrate(av1) ?? 0;
+		const rungPrice = Catalog.Video.expectedBitrate(h264) ?? 0;
+		expect(sourcePrice).toBeLessThan(rungPrice);
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({ broadcast: mockBroadcast({ source: av1, "720p": h264 }), rate });
+		try {
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(sourcePrice / 0.8));
+			for (const price of [sourcePrice, rungPrice, 10 * rungPrice]) {
+				rate.set(Math.ceil(price / 0.8));
+				await waitFor(source.out.track, (value) => value === "source");
+				expect(source.out.track.peek()).toBe("source");
+			}
+		} finally {
+			source.close();
+		}
+	});
+
+	it("never picks a smaller picture as the rate rises under a height cap", async () => {
+		// The AV1 source is the cheapest, but the 720p cap excludes it, so it can't push the pick to 540p.
+		const renditions = {
+			source: config("av01.0.08M.08", { codedWidth: 1920, codedHeight: 1080 }),
+			"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720, bitrate: 3_980_000 }),
+			"540p": config("avc1.64001f", { codedWidth: 960, codedHeight: 540, bitrate: 3_700_000 }),
+		};
+		const target = new Signal<Target | undefined>({ height: 720 });
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({ broadcast: mockBroadcast(renditions), target, rate });
+		try {
+			await waitFor(source.out.ceiling, (value) => value !== undefined);
+			expect(source.out.ceiling.peek()).toBe(Math.ceil(3_980_000 / 0.8));
+			let area = 0;
+			for (const grant of [3_000_000, 4_500_000, 4_700_000, 5_000_000, 20_000_000]) {
+				rate.set(grant);
+				await yieldNow();
+				const picked = source.out.track.peek() ?? "";
+				expect(picked).not.toBe("source");
+				const config = renditions[picked as keyof typeof renditions];
+				const picture = (config.codedWidth ?? 0) * (config.codedHeight ?? 0);
+				expect(picture).toBeGreaterThanOrEqual(area);
+				area = picture;
+			}
+			expect(source.out.track.peek()).toBe("720p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("steps down a ladder that declares no bitrate at all by its sizes", async () => {
+		const rate = new Signal<number | undefined>(undefined);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				"1080p": config("avc1.640028", { codedWidth: 1920, codedHeight: 1080 }),
+				"720p": config("avc1.64001f", { codedWidth: 1280, codedHeight: 720 }),
+				"360p": config("avc1.64001e", { codedWidth: 640, codedHeight: 360 }),
+			}),
+			rate,
+		});
+		try {
+			rate.set(10_000_000);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// 1.6 Mb/s after the margin: only 360p (about 1.4 Mb/s) fits.
+			rate.set(2_000_000);
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
+
+			rate.set(6_000_000);
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
 		} finally {
 			source.close();
 		}
@@ -694,8 +1016,6 @@ describe("Source viewer ceiling", () => {
 });
 
 it("keeps the rate-selected track as slower probes raise its ceiling", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const low = Promise.withResolvers<boolean>();
 	const high = Promise.withResolvers<boolean>();
 	const probes: string[] = [];
@@ -731,7 +1051,6 @@ it("keeps the rate-selected track as slower probes raise its ceiling", async () 
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });
 
@@ -754,8 +1073,6 @@ it("releases shared startup once only disabled probes remain, without declaring 
 });
 
 it("starts a fallback even if the initial preference hangs", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const preferred = Promise.withResolvers<boolean>();
 	const calls: string[] = [];
 	answer = ({ codec }) => {
@@ -786,13 +1103,10 @@ it("starts a fallback even if the initial preference hangs", async () => {
 		expect(calls).toEqual(["avc1.640028", "vp8"]);
 	} finally {
 		source.close();
-		installed.close();
 	}
 });
 
 it.each([true, false])("starts directly on the best supported 1080p track (AV1 supported: %s)", async (av1) => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const preferred = Promise.withResolvers<boolean>();
 	const second = Promise.withResolvers<boolean>();
 	answer = ({ codec }) => {
@@ -822,15 +1136,12 @@ it.each([true, false])("starts directly on the best supported 1080p track (AV1 s
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });
 
 it.each([true, false])(
 	"ranks slow answers for 200 ms after the first playable result (best within grace: %s)",
 	async (early) => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const low = Promise.withResolvers<boolean>();
 		const mid = Promise.withResolvers<boolean>();
 		const high = Promise.withResolvers<boolean>();
@@ -864,14 +1175,13 @@ it.each([true, false])(
 		} finally {
 			unsubscribe();
 			source.close();
-			installed.close();
 		}
 	},
 );
 
-it("rechecks conflicting limits against the supported subset before publishing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+// The height cap keeps only `large` and `small`, so the 1080p rendition the budget alone would afford
+// can't change the pick: selection publishes the cheapest kept rendition without waiting for its probe.
+it("never waits on a rendition the picture cap excludes", async () => {
 	const over = Promise.withResolvers<boolean>();
 	const large = Promise.withResolvers<boolean>();
 	answer = ({ codec }) => (codec === "vp8" ? over.promise : codec === "avc1.640028" ? large.promise : true);
@@ -887,12 +1197,11 @@ it("rechecks conflicting limits against the supported subset before publishing",
 		await clock.advance(Duration.ZERO);
 		large.resolve(true);
 		await clock.advance(Duration.millis(50));
-		expect(source.out.track.peek()).toBeUndefined();
-		over.resolve(false);
+		expect(source.out.track.peek()).toBe("small");
+		over.resolve(true);
 		await clock.advance(Duration.ZERO);
 		expect(source.out.track.peek()).toBe("small");
 	} finally {
 		source.close();
-		installed.close();
 	}
 });

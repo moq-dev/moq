@@ -104,10 +104,35 @@ impl Media {
 	}
 }
 
+/// The SDP a DESCRIBE answers with for `media`, in order, as tracks `0..`.
+pub(crate) fn describe(media: &[Media]) -> Vec<u8> {
+	let tracks: String = media
+		.iter()
+		.enumerate()
+		.map(|(track, media)| media.sdp(track))
+		.collect();
+	format!("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\na=control:*\r\n{tracks}").into_bytes()
+}
+
+/// The header lines a SETUP response carries after its `CSeq`, one per `\n`, with `{interleaved}`
+/// replaced by the channels the request asked for.
+pub(crate) const SETUP: &[u8] =
+	b"Transport: RTP/AVP/TCP;unicast;interleaved={interleaved}\nSession: 12345678;timeout=60";
+
+/// The header lines a PLAY response carries after its `CSeq`, one per `\n`, with `{rtp-info}`
+/// replaced by each set-up track's URL, first sequence number, and RTP time.
+pub(crate) const PLAY: &[u8] = b"Session: 12345678\nRTP-Info: {rtp-info}";
+
 /// A listener serving one scripted presentation on an ephemeral loopback port.
 pub struct Server {
 	pub(crate) listener: TcpListener,
 	pub(crate) media: Vec<Media>,
+	/// The DESCRIBE body, `describe` of `media` unless a fuzz input scripts a camera's own.
+	pub(crate) describe: Vec<u8>,
+	/// The SETUP response's headers, as `SETUP` lays them out.
+	pub(crate) setup: Vec<u8>,
+	/// The PLAY response's headers, as `PLAY` lays them out.
+	pub(crate) play: Vec<u8>,
 	url: url::Url,
 	/// The `Authorization` header every request must carry, if any.
 	auth: Option<String>,
@@ -123,6 +148,9 @@ impl Server {
 		let url = format!("rtsp://{addr}/stream").parse().expect("url");
 		Self {
 			listener,
+			describe: describe(&media),
+			setup: SETUP.to_vec(),
+			play: PLAY.to_vec(),
 			media,
 			url,
 			auth: None,
@@ -166,48 +194,45 @@ impl Server {
 
 		loop {
 			let request = read_request(&mut read).await?;
-			let mut headers = vec![format!("CSeq: {}", request.header("cseq").unwrap_or("0"))];
+			let mut head = header(
+				&[],
+				format!("CSeq: {}", request.header("cseq").unwrap_or("0")).as_bytes(),
+			);
 			if self.forbidden {
-				respond(&write, "403 Forbidden", &headers, "").await;
+				respond(&write, "403 Forbidden", &head, b"").await;
 				continue;
 			}
 			if let Some(auth) = &self.auth
 				&& request.header("authorization") != Some(auth.as_str())
 			{
-				headers.push("WWW-Authenticate: Basic realm=\"fake\"".into());
-				respond(&write, "401 Unauthorized", &headers, "").await;
+				head = header(&head, b"WWW-Authenticate: Basic realm=\"fake\"");
+				respond(&write, "401 Unauthorized", &head, b"").await;
 				continue;
 			}
-			let mut body = String::new();
+			let mut body: &[u8] = b"";
 			match request.method.as_str() {
-				"OPTIONS" => headers.push("Public: DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER".into()),
+				"OPTIONS" => head = header(&head, b"Public: DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"),
 				"DESCRIBE" => {
-					body = format!(
-						"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fake\r\nt=0 0\r\na=control:*\r\n{}",
-						self.media
-							.iter()
-							.enumerate()
-							.map(|(track, media)| media.sdp(track))
-							.collect::<String>()
-					);
-					headers.push(format!("Content-Base: {}/", self.url));
-					headers.push("Content-Type: application/sdp".into());
+					body = &self.describe;
+					head = header(&head, format!("Content-Base: {}/", self.url).as_bytes());
+					head = header(&head, b"Content-Type: application/sdp");
 				}
 				"SETUP" => {
-					let track: usize = request
+					// Whatever a hostile SDP made the client ask for is answered: only a track
+					// and channel the server can name get media.
+					let interleaved = request
+						.header("transport")
+						.and_then(|transport| transport.split(';').find_map(|part| part.strip_prefix("interleaved=")))
+						.unwrap_or_default();
+					let track = request
 						.uri
 						.rsplit_once("trackID=")
-						.and_then(|(_, track)| track.parse().ok())
-						.expect("SETUP names a track");
-					let transport = request.header("transport").expect("SETUP carries a transport");
-					let interleaved = transport
-						.split(';')
-						.find_map(|part| part.strip_prefix("interleaved="))
-						.expect("TCP interleaved transport");
-					let channel: u8 = interleaved.split('-').next().unwrap().parse().unwrap();
-					channels[track] = Some(channel);
-					headers.push(format!("Transport: RTP/AVP/TCP;unicast;interleaved={interleaved}"));
-					headers.push("Session: 12345678;timeout=60".into());
+						.and_then(|(_, track)| track.parse::<usize>().ok());
+					let channel = interleaved.split('-').next().and_then(|channel| channel.parse().ok());
+					if let (Some(slot), Some(channel)) = (track.and_then(|track| channels.get_mut(track)), channel) {
+						*slot = Some(channel);
+					}
+					head = lines(&head, &self.setup, b"{interleaved}", interleaved.as_bytes());
 				}
 				"PLAY" => {
 					let info: Vec<String> = channels
@@ -216,12 +241,12 @@ impl Server {
 						.filter(|(_, channel)| channel.is_some())
 						.map(|(track, _)| format!("url={}/trackID={track};seq=0;rtptime={rtptime}", self.url))
 						.collect();
-					headers.push("Session: 12345678".into());
-					headers.push(format!("RTP-Info: {}", info.join(",")));
+					head = lines(&head, &self.play, b"{rtp-info}", info.join(",").as_bytes());
 				}
-				method => panic!("unexpected {method} before PLAY"),
+				// Such as the TEARDOWN of a client that gave up before PLAY.
+				_ => return None,
 			}
-			respond(&write, "200 OK", &headers, &body).await;
+			respond(&write, "200 OK", &head, body).await;
 			if request.method == "PLAY" {
 				break;
 			}
@@ -233,8 +258,11 @@ impl Server {
 		let (torn_down, teardown) = tokio::sync::oneshot::channel();
 		tokio::spawn(async move {
 			while let Some(request) = read_request(&mut read).await {
-				let cseq = format!("CSeq: {}", request.header("cseq").unwrap_or("0"));
-				respond(&responder, "200 OK", &[cseq, "Session: 12345678".into()], "").await;
+				let head = header(
+					&[],
+					format!("CSeq: {}", request.header("cseq").unwrap_or("0")).as_bytes(),
+				);
+				respond(&responder, "200 OK", &header(&head, b"Session: 12345678"), b"").await;
 				#[cfg(test)]
 				if request.method == "TEARDOWN" {
 					// Observe the client closing the TCP connection after the reply.
@@ -283,7 +311,14 @@ impl Session {
 		self.rtp(track, rtptime, true, &payload).await;
 	}
 
-	async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
+	/// Whether the client set `track` up, which a session sends on only then.
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn set_up(&self, track: usize) -> bool {
+		self.channels[track].is_some()
+	}
+
+	/// Send one RTP packet on `track`, the last of its access unit if `marker`.
+	pub(crate) async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
 		let channel = self.channels[track].expect("track was set up");
 		let pt = self.media[track].payload_type(track);
 		let mut packet = vec![0x80, pt | if marker { 0x80 } else { 0 }];
@@ -385,16 +420,47 @@ async fn read_request(read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> O
 	Some(request)
 }
 
-async fn respond(write: &Mutex<OwnedWriteHalf>, status: &str, headers: &[String], body: &str) {
-	let mut response = format!("RTSP/1.0 {status}\r\n");
-	for header in headers {
-		response.push_str(header);
-		response.push_str("\r\n");
+/// `head` with `line` appended as one more header.
+fn header(head: &[u8], line: &[u8]) -> Vec<u8> {
+	[head, line, b"\r\n"].concat()
+}
+
+/// `head` with a header per non-empty line of `template`, each `key` in it replaced by `value`.
+///
+/// An empty `value` leaves out the lines naming `key`, as a PLAY with no track set up has no
+/// `RTP-Info`, whose value cannot be empty.
+fn lines(head: &[u8], template: &[u8], key: &[u8], value: &[u8]) -> Vec<u8> {
+	let mut head = head.to_vec();
+	for line in template.split(|&byte| byte == b'\n') {
+		let line = line.strip_suffix(b"\r").unwrap_or(line);
+		let named = line.windows(key.len()).any(|window| window == key);
+		if line.is_empty() || (named && value.is_empty()) {
+			continue;
+		}
+		let mut rest = line;
+		while let Some(at) = rest.windows(key.len()).position(|window| window == key) {
+			head.extend_from_slice(&rest[..at]);
+			head.extend_from_slice(value);
+			rest = &rest[at + key.len()..];
+		}
+		head = header(&head, rest);
 	}
-	if !body.is_empty() {
-		response.push_str(&format!("Content-Length: {}\r\n", body.len()));
-	}
-	response.push_str("\r\n");
-	response.push_str(body);
-	let _ = write.lock().await.write_all(response.as_bytes()).await;
+	head
+}
+
+/// Answer with `status`, the header lines in `head`, and `body`.
+async fn respond(write: &Mutex<OwnedWriteHalf>, status: &str, head: &[u8], body: &[u8]) {
+	let length = match body.is_empty() {
+		true => String::new(),
+		false => format!("Content-Length: {}\r\n", body.len()),
+	};
+	let response = [
+		format!("RTSP/1.0 {status}\r\n").as_bytes(),
+		head,
+		length.as_bytes(),
+		b"\r\n",
+		body,
+	]
+	.concat();
+	let _ = write.lock().await.write_all(&response).await;
 }

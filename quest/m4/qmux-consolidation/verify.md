@@ -2,7 +2,7 @@
 
 ## Goal
 
-Pure `kla` state-machine checks (running directly on the Rust implementation in `cargo nextest`, including fairness-based liveness) prove the unified connection liveness/keep-alive/close-drain machine, driver wakeup/flush ordering (`Phase`, `RecvWake`, and flush-confirmed `transmitted()`), and ordered `RESET_STREAM_AT` + `STOP_SENDING` races, and a deterministic Rust-to-JS conformance vector suite replays identical wire and state-machine edge cases against both `kuic::connection::mux::Connection` and `js/qmux` in CI.
+Pure `klaw` state-machine checks (running directly on the Rust implementation in `cargo nextest`, including fairness-based liveness) prove the unified connection liveness/keep-alive/close-drain machine, driver wakeup/flush ordering (`Phase`, `RecvWake`, and flush-confirmed `transmitted()`), and ordered `RESET_STREAM_AT` + `STOP_SENDING` races, and a deterministic Rust-to-JS conformance vector suite replays identical wire and state-machine edge cases against both `kuic::connection::mux::Connection` and `js/qmux` in CI.
 
 Boundaries and non-goals: no WASM compilation of `js/qmux`; no new standalone TLA+ models; conformance stays deterministic and fast enough for the PR merge gate without sleeping or live sockets.
 
@@ -12,11 +12,11 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit): ✅ Confirm fu
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ switch QMux verification from standalone TLA+ specs under `rs/moq-net/verify/` to pure `kio::model` state machines with SCC liveness checking, matching the repo-wide retirement of Rust TLA+ models (rejected: adding new TLA+ specs).
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, keep-alive and close-drain termination with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `klaw` once [moq's model checks run on klaw](https://github.com/moq-dev/moq/pull/10047) lands, keep-alive and close-drain termination with `klaw::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Guidance:
 
-- Run exhaustive `kla` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`kla` as a dev-dependency, matching [send credit](https://github.com/moq-dev/moq/pull/11744)).
+- Run exhaustive `klaw` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`klaw` as a dev-dependency, matching [send credit](https://github.com/moq-dev/moq/pull/11744)).
 - Model and check:
   1. Connection liveness, the derived probe interval and stale threshold, one-way-sender probing, and close-drain termination (no premature idle kill of active senders, no missed dead-peer timeout, no deadlock during `Phase::Flushing` / `Phase::Closing`).
   2. Driver wakeup and flush ordering (`RecvWake`, `poll_flush`, flush-gated `transmitted()` / `reset_acked()`). These live in `rs/qmux/src/driver.rs`'s async poll code, which a model of `mux::Connection` never runs: pull the driver's step decisions into a pure transition function that both the driver and the model use, or add a deterministic test of the real poll path with a scripted transport that holds back `poll_flush` and wakes the receive and write sides separately, asserting `transmitted()` and `reset_acked()` fire only after a completed flush and no wakeup is lost (found re-reviewing [moq-dev/moq#9730](https://github.com/moq-dev/moq/pull/9730)).

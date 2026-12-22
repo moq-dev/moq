@@ -28,9 +28,16 @@
 #   ./run.sh --klv                 # add KLV, carried as whole PES, beside DVB AC-3, and grade them
 #   ./run.sh --mpeg2               # MPEG-2 video, carried as whole PES, graded by decoding it
 #   ./run.sh --revision            # revise the PMT mid-stream, adding then dropping a KLV stream
+#   ./run.sh --video hevc          # H.265 video in place of H.264
+#   ./run.sh --audio opus          # Opus (or eac3: E-AC-3) audio in place of AAC
+#   ./run.sh --wrap                # the 33-bit PCR, PTS and DTS wrap halfway through the clip
+#   ./run.sh --srt                 # in and out over real libsrt (FFmpeg), the ingest through moq-shaper
+#   ./run.sh --srt --squeeze       # the same, the ingest narrowed until SRT loses media, then restored
 #   ./run.sh --delay 2s            # pass the exporter's --delay
 #   ./run.sh --rate 7000000        # bufferbloat: 7 Mb/s to the subscriber behind a deep queue (moq-shaper)
 #   ./run.sh --passthrough         # carry the multiplex whole (`import/export ts --passthrough`)
+#   ./run.sh --rtt 100ms           # total userspace shaper RTT (default 50ms)
+#   ./run.sh --outage 9s           # cut the shaped path for 9s at the run midpoint
 #   ./run.sh --passthrough --mpts  # the same with two programs whose recovery points rarely line up
 #   ./run.sh --mpts --program 2 --join 5 # import each program as its own broadcast, export one 5 s in
 #   ./run.sh --passthrough --splice [forward] # an unflagged encoder switch, its clock 16,844.5 s back (or on)
@@ -69,7 +76,7 @@ source "$DIR/process.sh"
 # Captured before the parse below consumes it, so the rerun command carries the
 # source capture, mux rate, EIT fixture, and analyzer thresholds this run used,
 # whether they arrived as flags or as environment overrides.
-RERUN="$(harness_env TSC_DURATION TSC_BITRATE TSC_PORT TSC_PROFILE TSC_SEED MOQ_QUIC_CONGESTION_CONTROL)just test ts$(harness_argv "$@")"
+RERUN="$(harness_env TSC_DURATION TSC_BITRATE TSC_PORT TSC_PROFILE TSC_SEED TSC_RTT TSC_OUTAGE MOQ_QUIC_CONGESTION_CONTROL)just test ts$(harness_argv "$@")"
 
 # Seamless session replacement needs the publisher's identity on the wire. Keep this
 # opt-in local to the validation rig; replacement without one is tested as refusal.
@@ -84,27 +91,34 @@ BITRATE="${TSC_BITRATE:-10000000}"
 PORT="${TSC_PORT:-}"
 PROFILE="${TSC_PROFILE:-debug}"
 STRICT=""
-WITH_EIT=""     # add a synthetic EPG to the source and report which SI survived
-LIVE=""         # grade the exporter's stdout as it arrives, rather than a capture
-PAIR=""         # subscribe twice and grade the two captures against each other
-OPEN_GOP=""     # publish open GOP with leading pictures, and grade them through the round-trip
-HRD=""          # publish video that fills a broadcast-sized CPB, as a contribution encoder does
-HEADROOM=""     # the same plus four audio PIDs, in a multiplex faster than the video's Rx
-LEAK=""         # publish video with no HRD at its level's leak, as a full-rate feed does
-FULL=""         # the same with audio, in a multiplex the source fills with no nulls
-FRAGMENT_PES="" # use following null slots for fragmented PES headers
-CLOCKLESS=""    # generated programs clocked by audio or a dedicated PCR-only PID
-KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
-MPEG2=""        # publish MPEG-2 video, which the importer carries whole, and decode the capture
-REVISION=""     # revise the PMT twice mid-stream, and grade the export's revisions
-RATE=""         # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
-QUEUE=""        # how long a datagram may wait for RATE before the path tail-drops it
-PASSTHROUGH=""  # carry the multiplex whole and grade the capture packet by packet against the source
-MPTS=""         # publish two programs, which only --passthrough carries whole
-PROGRAM=""      # with --mpts: import each program as its own broadcast, and export this one late
-SPLICE=""       # back or forward: splice two encodes on unrelated clocks, as an encoder switch does
-RESTART=""      # seconds into the source to SIGKILL the import, restarted 0.5 s after it exits
-EXPORT=()       # extra `export ts` flags (--delay)
+WITH_EIT=""              # add a synthetic EPG to the source and report which SI survived
+LIVE=""                  # grade the exporter's stdout as it arrives, rather than a capture
+PAIR=""                  # subscribe twice and grade the two captures against each other
+OPEN_GOP=""              # publish open GOP with leading pictures, and grade them through the round-trip
+HRD=""                   # publish video that fills a broadcast-sized CPB, as a contribution encoder does
+HEADROOM=""              # the same plus four audio PIDs, in a multiplex faster than the video's Rx
+LEAK=""                  # publish video with no HRD at its level's leak, as a full-rate feed does
+FULL=""                  # the same with audio, in a multiplex the source fills with no nulls
+FRAGMENT_PES=""          # use following null slots for fragmented PES headers
+CLOCKLESS=""             # generated programs clocked by audio or a dedicated PCR-only PID
+KLV=""                   # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
+MPEG2=""                 # publish MPEG-2 video, which the importer carries whole, and decode the capture
+REVISION=""              # revise the PMT twice mid-stream, and grade the export's revisions
+VIDEO_CODEC=h264         # the generated clip's video: h264 or hevc
+AUDIO_CODEC=aac          # the generated clip's audio: aac, opus, or eac3
+WRAP=""                  # move the clip's clock so it wraps halfway through
+SRT=""                   # publish and capture over libsrt (FFmpeg's srt://) through moq-cli's SRT listeners
+SQUEEZE=""               # with --srt: narrow the ingest until SRT gives up on media, then grade the recovery
+RATE=""                  # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
+QUEUE=""                 # how long a datagram may wait for RATE before the path tail-drops it
+RTT="${TSC_RTT:-50ms}"   # total userspace shaper RTT
+OUTAGE="${TSC_OUTAGE:-}" # shaped-path outage duration, starting at the run midpoint
+PASSTHROUGH=""           # carry the multiplex whole and grade the capture packet by packet against the source
+MPTS=""                  # publish two programs, which only --passthrough carries whole
+PROGRAM=""               # with --mpts: import each program as its own broadcast, and export this one late
+SPLICE=""                # back or forward: splice two encodes on unrelated clocks, as an encoder switch does
+RESTART=""               # seconds into the source to SIGKILL the import, restarted 0.5 s after it exits
+EXPORT=()                # extra `export ts` flags (--delay)
 # How far into the run that export starts (5 s under --program): it joins mid-broadcast, on its
 # program's own groups.
 PROGRAM_JOIN=""
@@ -210,6 +224,26 @@ while [[ $# -gt 0 ]]; do
             REVISION=1
             shift
             ;;
+        --video)
+            VIDEO_CODEC="${2:?--video needs h264 or hevc}"
+            shift 2
+            ;;
+        --audio)
+            AUDIO_CODEC="${2:?--audio needs aac, opus, or eac3}"
+            shift 2
+            ;;
+        --wrap)
+            WRAP=1
+            shift
+            ;;
+        --srt)
+            SRT=1
+            shift
+            ;;
+        --squeeze)
+            SQUEEZE=1
+            shift
+            ;;
         --delay)
             EXPORT=(--delay "$2")
             shift 2
@@ -220,6 +254,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --queue)
             QUEUE="$2"
+            shift 2
+            ;;
+        --rtt)
+            RTT="$2"
+            shift 2
+            ;;
+        --outage)
+            OUTAGE="$2"
             shift 2
             ;;
         --passthrough)
@@ -256,6 +298,23 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$OUTAGE" ]] && ! [[ "$OUTAGE" =~ ^[0-9]+(\.[0-9]+)?s$ ]]; then
+    echo "error: --outage takes seconds (got '$OUTAGE')" >&2
+    exit 1
+fi
+if ! [[ "$RTT" =~ ^[1-9][0-9]*ms$ ]]; then
+    echo "error: --rtt takes whole milliseconds (got '$RTT')" >&2
+    exit 1
+fi
+RTT_MS=${RTT%ms}
+((RTT_MS >= 2)) || {
+    echo "error: --rtt must be at least 2ms" >&2
+    exit 1
+}
+IMPAIRED="$RATE$OUTAGE"
+UP_DELAY=$((RTT_MS / 2))ms
+DOWN_DELAY=$(((RTT_MS + 1) / 2))ms
 
 if [[ -n "$PAIR" ]]; then
     if [[ -n "$LIVE" ]]; then
@@ -305,17 +364,13 @@ if [[ -n "$FULL" && -n "$BITRATE_SET${TSC_BITRATE:-}" ]]; then
     exit 1
 fi
 [[ -n "$FULL" && -z "$DURATION_SET" && -z "${TSC_DURATION:-}" ]] && DURATION=30
-# Its video arrives up to about 0.65 s ahead of decoding with no room to catch up, so the
-# export needs a longer lead than the default delay gives, yet one a unit's window and
-# slot keep under the T-STD's 1 s.
-[[ -n "$FULL" && ${#EXPORT[@]} -eq 0 ]] && EXPORT=(--delay 900ms)
 if [[ -n "$OPEN_GOP" && -n "$ANALYZE_ONLY$LIVE$PAIR" ]]; then
     echo "error: --open-gop cannot be combined with --analyze-only, --live, or --pair" >&2
     exit 1
 fi
 # open-gop.py owes every leading picture, which a path that sheds groups cannot deliver.
-if [[ -n "$OPEN_GOP" && -n "$RATE" ]]; then
-    echo "error: --open-gop grades every leading picture and cannot be combined with --rate, which sheds groups" >&2
+if [[ -n "$OPEN_GOP" && -n "$IMPAIRED" ]]; then
+    echo "error: --open-gop grades every leading picture and cannot be combined with --rate or --outage, which sheds groups" >&2
     exit 1
 fi
 
@@ -328,7 +383,7 @@ if [[ -n "$KLV" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAG
     echo "error: --klv generates its own clip and grades the demultiplexed export's PES" >&2
     exit 1
 fi
-if [[ -n "$REVISION" && -n "$PORT" && -z "$RATE" ]]; then
+if [[ -n "$REVISION" && -n "$PORT" && -z "$IMPAIRED" ]]; then
     echo "error: --revision uses a paused clock without a relay; --port and TSC_PORT require a live path" >&2
     exit 1
 fi
@@ -342,22 +397,66 @@ if [[ -n "$MPEG2" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FR
     exit 1
 fi
 
+case "$VIDEO_CODEC:$AUDIO_CODEC" in h264:aac | hevc:aac | h264:opus | h264:eac3) ;; *)
+    echo "error: --video takes h264 or hevc and --audio aac, opus, or eac3, one of them changed at a time" >&2
+    exit 1
+    ;;
+esac
+# Each changes only the default generated clip, which the plain round-trip grades whole.
+if [[ "$VIDEO_CODEC:$AUDIO_CODEC" != h264:aac || -n "$WRAP" ]] &&
+    [[ -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$MPTS$KLV$MPEG2$CLOCKLESS$REVISION$SPLICE$RESTART" ]]; then
+    echo "error: --video, --audio and --wrap change the default generated clip and grade its round-trip" >&2
+    exit 1
+fi
+
+# The SRT legs replace the import's stdin and the export's stdout. Rate/outage
+# measurements use the QUIC subscriber shaper below, while SRT keeps its separate
+# ingress shaper so its latency and recovery remain independently measurable.
+if [[ -n "$SQUEEZE" && -z "$SRT" ]]; then
+    echo "error: --squeeze narrows the SRT ingest and needs --srt" >&2
+    exit 1
+fi
+# --squeeze halves the ingest for 1.5 s from the midpoint, and the capture must carry the source
+# intact from this many seconds of its clock on. Restored, the path has only 10 % headroom over the
+# media, so the sender drains its backlog for seconds, dropping what is already too late: losses ran
+# to 2.5 s past the restore locally, so the margin is 4.5 s. A generated clip keys every second
+# through DURATION - 1, so it must run past the cut.
+SQUEEZE_INTACT=$((DURATION / 2 + 6))
+if [[ -n "$SQUEEZE" && -z "$SOURCE" ]] && ((SQUEEZE_INTACT >= DURATION)); then
+    echo "error: --squeeze grades the capture from ${SQUEEZE_INTACT} s on, past a ${DURATION} s clip's last keyframe; use --duration 13 or more" >&2
+    exit 1
+fi
+if [[ -n "$SQUEEZE" && -n "$IMPAIRED" ]]; then
+    echo "error: --squeeze grades ingest recovery and needs an unimpaired subscriber" >&2
+    exit 1
+fi
+if [[ -n "$SRT" && ${#EXPORT[@]} -gt 0 ]]; then
+    echo "error: --srt uses its negotiated latency and cannot take --delay" >&2
+    exit 1
+fi
+if [[ -n "$SRT" && -n "$ANALYZE_ONLY$PAIR$LIVE$PROGRAM$RESTART$REVISION$SPLICE" ]]; then
+    echo "error: --srt carries the plain or passthrough round-trip over SRT, without --analyze-only, --pair, --live, --program, --restart, --revision or --splice" >&2
+    # The clean SRT capture's arrival timing holds the stream to one clock and unbroken continuity,
+    # which an encoder switch breaks by design.
+    exit 1
+fi
+
 if [[ -n "$CLOCKLESS" ]]; then
     case "$CLOCKLESS" in audio-scte35 | sections | pes) ;; *)
         echo "error: unsupported --clockless profile: $CLOCKLESS" >&2
         exit 1
         ;;
     esac
-    if [[ -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$MPEG2$RATE" ]]; then
+    if [[ -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$MPEG2$IMPAIRED" ]]; then
         echo "error: --clockless generates and grades an unimpaired program without video" >&2
         exit 1
     fi
 fi
 
-# `--rate` congests the subscriber's path, 25 ms each way through moq-shaper, so it needs no
+# `--rate` or `--outage` shapes the subscriber's path through moq-shaper, so it needs no
 # privileges and leaves the host's network alone.
-if [[ -n "$RATE" && -n "$ANALYZE_ONLY$PAIR" ]]; then
-    echo "error: --rate impairs the round-trip's one subscriber and cannot be combined with --analyze-only or --pair" >&2
+if [[ -n "$IMPAIRED" && -n "$ANALYZE_ONLY$PAIR" ]]; then
+    echo "error: --rate or --outage impairs the round-trip's one subscriber and cannot be combined with --analyze-only or --pair" >&2
     exit 1
 fi
 if [[ -n "$RATE" ]] && ! [[ "$RATE" =~ ^[1-9][0-9]*$ ]]; then
@@ -391,8 +490,8 @@ if [[ -n "$MPTS" && (-z "$PASSTHROUGH$PROGRAM" || -n "$SOURCE$HRD$HEADROOM$LEAK$
     exit 1
 fi
 # Its grader allows no loss from the join on, so nothing may shed: an unimpaired path only.
-if [[ -n "$PROGRAM" && (-z "$MPTS" || -n "$PASSTHROUGH$ANALYZE_ONLY$PAIR$LIVE$RATE") ]]; then
-    echo "error: --program exports one program of --mpts, and cannot be combined with --passthrough, --analyze-only, --pair, --live, or --rate" >&2
+if [[ -n "$PROGRAM" && (-z "$MPTS" || -n "$PASSTHROUGH$ANALYZE_ONLY$PAIR$LIVE$IMPAIRED") ]]; then
+    echo "error: --program exports one program of --mpts, and cannot be combined with --passthrough, --analyze-only, --pair, --live, --outage, or --rate" >&2
     exit 1
 fi
 if [[ -n "$PROGRAM_JOIN" && -z "$PROGRAM" ]]; then
@@ -411,13 +510,32 @@ fi
 # The killed import's gap is the measurement, so nothing else may cost packets: one program,
 # whose groups passthrough.py can place, on an unimpaired path.
 if [[ -n "$RESTART" ]]; then
-    if [[ -z "$PASSTHROUGH" || -n "$MPTS$RATE" ]]; then
-        echo "error: --restart grades one program's passthrough gap and needs --passthrough, without --mpts or --rate" >&2
+    if [[ -z "$PASSTHROUGH" || -n "$MPTS$IMPAIRED" ]]; then
+        echo "error: --restart grades one program's passthrough gap and needs --passthrough, without --mpts, --outage or --rate" >&2
         exit 1
     fi
     # The restarted import needs two groups of the source left to set its bound.
     if ! [[ "$RESTART" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v r="$RESTART" -v d="$DURATION" 'BEGIN { exit !(r > 0 && r + 5 <= d) }'; then
         echo "error: --restart takes seconds above 0 and at least 5 s before the end of the ${DURATION}s clip (got '$RESTART')" >&2
+        exit 1
+    fi
+fi
+# Default-delay congestion tests require shedding. A delay sweep can buffer
+# the whole deficit, and an outage can recover before the playback deadline.
+EXPECT_SHED=""
+if [[ -n "$RATE" && -z "$OUTAGE$SRT" && ${#EXPORT[@]} -eq 0 ]]; then
+    EXPECT_SHED=1
+fi
+# Its video arrives up to about 0.65 s ahead of decoding with no room to catch up, so the
+# export needs a longer lead than the default delay gives, yet one a unit's window and
+# slot keep under the T-STD's 1 s.
+[[ -n "$FULL" && -z "$SRT" && ${#EXPORT[@]} -eq 0 ]] && EXPORT=(--delay 900ms)
+if [[ -n "$OUTAGE" ]]; then
+    OUTAGE_AT=$((DURATION * 1000 / 2))
+    OUTAGE_MS=$(awk -v value="${OUTAGE%s}" 'BEGIN { printf "%.0f", value * 1000 }')
+    RESTORE_AT=$((OUTAGE_AT + OUTAGE_MS))
+    if ((OUTAGE_MS <= 0 || RESTORE_AT >= DURATION * 1000)); then
+        echo "error: --outage must last at least 1 ms and restore before the end of the clip" >&2
         exit 1
     fi
 fi
@@ -448,9 +566,9 @@ require_tools() {
     for t in tsp tsanalyze tstables python3; do
         have "$t" || missing+=("$t")
     done
-    # ffmpeg + cargo are only needed for the round-trip, not for --analyze-only.
+    # ffmpeg, cargo and GStreamer (gst.py) are only needed for the round-trip, not for --analyze-only.
     if [[ -z "$ANALYZE_ONLY" ]]; then
-        for t in cargo ffmpeg ffprobe curl timeout; do have "$t" || missing+=("$t"); done
+        for t in cargo ffmpeg ffprobe curl timeout gst-launch-1.0; do have "$t" || missing+=("$t"); done
     fi
     # The EIT fixture reads the service triplet out of the stream and may need to pad a
     # stuffing-free clip to make room for the table.
@@ -467,10 +585,12 @@ require_tools() {
 analyze() {
     # Single source of truth for the verdict: compliance.py runs the TSDuck
     # tools itself and prints the PASS/WARN/FAIL summary. A second argument is
-    # the source TS, which enables the duration-fidelity check (round-trip only).
+    # the source TS, which enables the duration-fidelity check (round-trip only). A --source
+    # capture may be seconds long, so that check owes only what followed the export's join,
+    # where its video measures one.
     local ref=() report=()
     [[ -n "${HARNESS_RUN:-}" ]] && report=(--report-json "$HARNESS_RUN/compliance.json")
-    [[ -n "${2:-}" ]] && ref=(--reference "$2")
+    [[ -n "${2:-}" ]] && ref=(--reference "$2" ${SOURCE:+--joined-late})
     python3 "$DIR/compliance.py" --ts "$1" ${ref[@]+"${ref[@]}"} ${report[@]+"${report[@]}"} $STRICT ${PASSTHRU[@]+"${PASSTHRU[@]}"}
 }
 
@@ -494,6 +614,24 @@ grade_decode() {
         echo "error: the decoded capture differs from the source; the exporter reported:" >&2
         grep -E 'TS export release clock|media skipped upstream|missed its deadline|group evicted' \
             "$HARNESS_RUN/sub.log" | sed 's/^/  sub: /' >&2 || true
+        exit 1
+    fi
+}
+
+# GStreamer's demuxer reads both files on its own: the capture must hold every unit of each stream
+# from its first, in sync, as FFmpeg's decode above found its pictures and samples.
+grade_gst() {
+    echo
+    # gst-launch links tsdemux's pads once, when the first program's are out, so a stream a PMT
+    # revision adds later has nowhere to go; revision.py grades that stream instead.
+    if [[ -n "$REVISION" ]]; then
+        echo "independent demux (GStreamer): not covered across a PMT revision"
+        return
+    fi
+    if ! python3 "$DIR/gst.py" "$SRC_TS" "$SUB_TS" --report-json "$HARNESS_RUN/gst.json"; then
+        echo >&2
+        echo "error: GStreamer's demuxer disagrees with the source (see round-trip logs below)" >&2
+        dump_logs
         exit 1
     fi
 }
@@ -539,13 +677,17 @@ grade_compliance() {
         dump_logs
         exit 1
     fi
+    grade_timing pcr-timing
+}
 
+# grade_timing <report>: SUB_TS's PCR timing, written to $HARNESS_RUN/<report>.json.
+grade_timing() {
     # compliance.py grades rate in aggregate and over fixed windows, neither of which says
     # whether the bytes between consecutive PCRs are the ones the mux rate implies, so the
     # capture goes through pcr-timing.py as well. Its hard checks gate here as they do under
     # --live, and so does pcr-schedule when the rate is known (SCHEDULE).
     echo
-    if ! python3 "$DIR/pcr-timing.py" "$SUB_TS" --report-json "$HARNESS_RUN/pcr-timing.json" ${SCHEDULE[@]+"${SCHEDULE[@]}"} $STRICT; then
+    if ! python3 "$DIR/pcr-timing.py" "$SUB_TS" --report-json "$HARNESS_RUN/$1.json" ${SCHEDULE[@]+"${SCHEDULE[@]}"} $STRICT; then
         echo >&2
         echo "error: PCR timing analysis failed (see round-trip logs below)" >&2
         dump_logs
@@ -558,9 +700,9 @@ grade_compliance() {
     if [[ ${#SCHEDULE[@]} -gt 0 ]]; then
         echo
         echo "### PCR accuracy (tsp -P pcrverify, +/-500 ns at ${EXPORT_RATE} b/s)"
-        if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --log "$HARNESS_RUN/pcrverify.log"; then
+        if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --log "$HARNESS_RUN/$1-pcrverify.log"; then
             echo >&2
-            echo "error: PCRs stray from their byte position (see $HARNESS_RUN/pcrverify.log)" >&2
+            echo "error: PCRs stray from their byte position (see $HARNESS_RUN/$1-pcrverify.log)" >&2
             dump_logs
             exit 1
         fi
@@ -746,14 +888,25 @@ else
     # recovery-point SEI. Fixed B placement in a 24-frame GOP puts three B pictures
     # right after each one in decode order, presented before it: leading pictures.
     [[ -n "$OPEN_GOP" ]] && X264="keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=3:b-adapt=0"
+    VIDEO=(-c:v libx264 -profile:v high -preset veryfast -pix_fmt yuv420p -x264-params "$X264" -b:v 8M)
+    # x265 opens its GOPs by default; the closed-GOP profile needs each keyframe an IDR.
+    [[ "$VIDEO_CODEC" == hevc ]] && VIDEO=(-c:v libx265 -preset veryfast -pix_fmt yuv420p
+        -x265-params "keyint=25:min-keyint=25:scenecut=0:open-gop=0:log-level=error" -b:v 8M)
+    AUDIO=(-c:a aac -b:a 128k)
+    # Opus rides private data under its registration descriptor, each PES framed by the TS
+    # control header; E-AC-3 rides ATSC's stream_type 0x87.
+    [[ "$AUDIO_CODEC" == opus ]] && AUDIO=(-c:a libopus -b:a 128k)
+    [[ "$AUDIO_CODEC" == eac3 ]] && AUDIO=(-c:a eac3 -b:a 192k)
     ffmpeg -y -hide_banner -loglevel error \
         -f lavfi -i "testsrc=size=1280x720:rate=25" \
         -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
-        -t "$DURATION" \
-        -c:v libx264 -profile:v high -preset veryfast -pix_fmt yuv420p \
-        -x264-params "$X264" -b:v 8M \
-        -c:a aac -b:a 128k \
+        -t "$DURATION" "${VIDEO[@]}" "${AUDIO[@]}" \
         -f mpegts -muxrate "$BITRATE" -pcr_period 20 -pes_payload_size 0 "$SRC_TS"
+fi
+# A broadcast's clock wraps every 26.5 h: halfway through, every PCR, PTS and DTS crosses zero.
+if [[ -n "$WRAP" ]]; then
+    mv "$SRC_TS" "$HARNESS_RUN/media.ts"
+    python3 "$DIR/wrap.py" "$HARNESS_RUN/media.ts" "$SRC_TS" --at "$((DURATION / 2))"
 fi
 # A KLV stream joins the program a third of the way in and leaves it two thirds in, each
 # change announced by a PMT revision, in the clip's null slots.
@@ -780,8 +933,11 @@ fi
 # The exporter pads to that plus one packet per 25 ms slot (60,160 b/s, its room for its
 # own clock), and passthrough carries the source's own rate, on a constant-rate schedule
 # from the first PCR: every interval is the bytes the rate implies, to one packet. A
-# --source capture's rate is not known here, so for that the grader estimates it, says
-# so, and only reports.
+# --source capture's rate is not known here, so for that, recovered interval included, the
+# grader estimates it, says so, and only reports. Neither does a whole --squeeze capture owe
+# one: the path dropped media, and the export, catching up on what the queue held, sends what
+# it has without the stuffing it fell behind on, so for a second or more its PCRs run ahead of
+# the rate. Its recovered interval is graded on the schedule, which is cleared after that.
 EXPORT_RATE=$((BITRATE + 60160))
 [[ -n "$PASSTHROUGH" ]] && EXPORT_RATE="$BITRATE"
 SCHEDULE=()
@@ -789,7 +945,7 @@ SCHEDULE=()
 
 # The PMT/content comparison needs clean delivery as the input clock advances.
 # An explicitly impaired path still measures what the live transport sheds.
-if [[ -n "$REVISION" && -z "$RATE" ]]; then
+if [[ -n "$REVISION" && -z "$IMPAIRED" ]]; then
     echo "### round-tripping PMT revisions on a paused clock"
     if ! (cd "$WORKSPACE" && cargo run --locked ${flag[@]+"${flag[@]}"} -p moq-cli --example ts-roundtrip -- \
         "$BITRATE" "${EXPORT[1]:-1s}" <"$SRC_TS" >"$SUB_TS" 2>"$HARNESS_RUN/sub.log"); then
@@ -800,6 +956,7 @@ if [[ -n "$REVISION" && -z "$RATE" ]]; then
         cp "$SUB_TS" "$CAPTURE_OUT"
     fi
     grade_decode
+    grade_gst
     report_si
     grade_revision
     grade_compliance
@@ -814,7 +971,7 @@ TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE/Carg
 }
 
 echo "### building moq-relay + moq-cli ($PROFILE)"
-[[ -n "$RATE" ]] && flag+=(-p moq-shaper)
+[[ -n "$IMPAIRED$SRT" ]] && flag+=(-p moq-shaper)
 (cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay -p moq-cli)
 RELAY="$TARGET_BASE/$PROFILE/moq-relay"
 MOQ="$TARGET_BASE/$PROFILE/moq"
@@ -846,27 +1003,32 @@ if ! harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"; then
 fi
 harness_endpoint relay "$URL"
 
-# Subscribers dial the relay directly, or the shaper in front of it under --rate.
+# Subscribers dial the relay directly, or the shaper in front of it under --rate or --outage.
 # The shaper carries only UDP, so the certificate's fingerprint comes from the relay itself.
+SEED="${TSC_SEED:-1}"
 SUB_CONNECT=(--connect "$URL")
-if [[ -n "$RATE" ]]; then
+if [[ -n "$IMPAIRED" ]]; then
     harness_port shaper
-    SHAPER_PORT="$HARNESS_PORT"
-    SEED="${TSC_SEED:-1}"
-    PATH_NAME="ts-rate-$RATE"
-    PATH_DESC="${RATE} b/s behind a ${QUEUE} queue, 25 ms each way"
+    SUB_PORT="$HARNESS_PORT"
+    PATH_DESC="${RATE:+$RATE b/s behind a $QUEUE queue, }${OUTAGE:+$OUTAGE outage, }${RTT} RTT"
     {
-        printf 'name = "%s"\nseed = %s\n\n[up]\ndelay = "25ms"\n\n[down]\ndelay = "25ms"\n' "$PATH_NAME" "$SEED"
+        printf 'name = "ts-subscriber"\nseed = %s\n\n[up]\ndelay = "%s"\n\n[down]\ndelay = "%s"\n' "$SEED" "$UP_DELAY" "$DOWN_DELAY"
         # One datagram of burst, so the bucket paces a flight instead of letting it through whole.
-        printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
+        if [[ -n "$RATE" ]]; then
+            printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
+        fi
+        if [[ -n "$OUTAGE" ]]; then
+            printf '\n[[down.steps]]\nat = "%sms"\nloss = 1\n' "$OUTAGE_AT"
+            printf '\n[[down.steps]]\nat = "%sms"\nloss = 0\n' "$RESTORE_AT"
+        fi
     } >"$HARNESS_RUN/shaper.toml"
-    echo "### starting moq-shaper on 127.0.0.1:${SHAPER_PORT}: ${PATH_DESC} to the subscriber, seed $SEED"
-    harness_spawn shaper "$HARNESS_RUN/shaper.log" "$SHAPER" --listen "127.0.0.1:$SHAPER_PORT" \
+    echo "### starting moq-shaper on 127.0.0.1:${SUB_PORT}: ${PATH_DESC} to the subscriber, seed $SEED"
+    harness_spawn shaper "$HARNESS_RUN/shaper.log" "$SHAPER" --listen "127.0.0.1:$SUB_PORT" \
         --target "127.0.0.1:$PORT" --profile "$HARNESS_RUN/shaper.toml" --report "$HARNESS_RUN/shaper.json"
-    SHAPER_PID="$HARNESS_PID"
+    SUB_SHAPER_PID="$HARNESS_PID"
     # It prints its seed and profile once bound; a subscriber dialing before that loses its handshake.
     until grep -q '^shaper:' "$HARNESS_RUN/shaper.log" 2>/dev/null; do
-        if harness_exited "$SHAPER_PID"; then
+        if harness_exited "$SUB_SHAPER_PID"; then
             echo "error: moq-shaper exited before binding" >&2
             sed 's/^/  shaper: /' "$HARNESS_RUN/shaper.log" >&2 || true
             exit 1
@@ -875,7 +1037,73 @@ if [[ -n "$RATE" ]]; then
     done
     # No WebSocket fallback: it would race the impaired QUIC path over TCP, which the shaper does not carry.
     FINGERPRINT=$(curl -fsS "$URL/certificate.sha256")
-    SUB_CONNECT=(--connect "https://127.0.0.1:${SHAPER_PORT}" --connect-tls-fingerprint "$FINGERPRINT" --connect-websocket-enabled=false)
+    SUB_CONNECT=(--connect "https://127.0.0.1:${SUB_PORT}" --connect-tls-fingerprint "$FINGERPRINT" --connect-websocket-enabled=false)
+fi
+
+# ── SRT legs ────────────────────────────────────────────────────────────────
+# Real libsrt on both sides of moq-srt: FFmpeg calls `import srt --listen` through moq-shaper, and
+# calls `export srt --listen` directly, each sending or receiving the TS bytes untouched, at a 1 s
+# latency. The ingest carries 1.1 times the mux rate behind a 250 ms queue, 25 ms each way by default: the
+# encoder's bursts queue against the 50 ms round trip, well inside the latency, so the round trip
+# is graded whole, and on its arrival timing. --squeeze halves the rate for 1.5 s halfway in behind
+# a 100 ms queue, more than SRT recovers inside its latency: the capture must lose media, then carry
+# the source intact from SQUEEZE_INTACT seconds of its clock on (set with the argument checks).
+SRT_LATENCY=1s
+# The export follows the finished broadcast this long before closing, so libsrt plays out what its
+# TSBPD buffer holds first: moq-srt's sender (kodecs-srt) closes once everything is acknowledged,
+# and libsrt drops what it still holds when the close arrives (moq-dev/kodecs#357).
+SRT_FOLLOW=3s
+if [[ -n "$SRT" ]]; then
+    harness_port srt-import
+    SRT_IMPORT_PORT="$HARNESS_PORT"
+    harness_port srt-export
+    SRT_EXPORT_PORT="$HARNESS_PORT"
+    harness_port ingest
+    INGEST_PORT="$HARNESS_PORT"
+    INGEST_RATE=$((BITRATE * 11 / 10))
+    INGEST_QUEUE=250ms
+    [[ -n "$SQUEEZE" ]] && INGEST_QUEUE=100ms
+    INGEST_DESC="${INGEST_RATE} b/s behind a ${INGEST_QUEUE} queue, ${RTT} RTT${SQUEEZE:+, halved for 1.5 s from $((DURATION / 2)) s}"
+    {
+        printf 'name = "ts-srt"\nseed = %s\n\n[up]\ndelay = "%s"\n' "$SEED" "$UP_DELAY"
+        printf '\n[up.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$INGEST_RATE" "$INGEST_QUEUE"
+        if [[ -n "$SQUEEZE" ]]; then
+            printf '\n[[up.steps]]\nat = "%sms"\nbits_per_second = %s\n' $((DURATION * 500)) $((INGEST_RATE / 2))
+            printf '\n[[up.steps]]\nat = "%sms"\nbits_per_second = %s\n' $((DURATION * 500 + 1500)) "$INGEST_RATE"
+        fi
+        printf '\n[down]\ndelay = "%s"\n' "$DOWN_DELAY"
+    } >"$HARNESS_RUN/ingest.toml"
+    echo "### starting moq-shaper on 127.0.0.1:${INGEST_PORT}: ${INGEST_DESC} into the SRT import, seed $SEED"
+    harness_spawn ingest "$HARNESS_RUN/ingest.log" "$SHAPER" --listen "127.0.0.1:$INGEST_PORT" \
+        --target "127.0.0.1:$SRT_IMPORT_PORT" --profile "$HARNESS_RUN/ingest.toml" --report "$HARNESS_RUN/ingest.json"
+    INGEST_PID="$HARNESS_PID"
+    SRT_IMPORT=(import srt --listen "127.0.0.1:$SRT_IMPORT_PORT" --latency "$SRT_LATENCY")
+    SRT_EXPORT=(export srt --listen "127.0.0.1:$SRT_EXPORT_PORT" --latency "$SRT_LATENCY" --follow "$SRT_FOLLOW")
+    if [[ -n "$PASSTHROUGH" ]]; then
+        SRT_IMPORT+=(--passthrough)
+        SRT_EXPORT+=(--passthrough)
+    fi
+    # The readiness wait below reads their INFO lines, which an inherited RUST_LOG=warn would hide.
+    SRT_LOG="${RUST_LOG:-info},moq::srt=info"
+    harness_spawn srt-import "$HARNESS_RUN/pub.log" env RUST_LOG="$SRT_LOG" \
+        "$MOQ" --connect "$URL" --connect-version "$VERSION" --broadcast "$BROADCAST" "${SRT_IMPORT[@]}"
+    SRT_IMPORT_PID="$HARNESS_PID"
+    harness_spawn srt-export "$HARNESS_RUN/sub.log" env RUST_LOG="$SRT_LOG" \
+        "$MOQ" "${SUB_CONNECT[@]}" --connect-version "$VERSION" --broadcast "$BROADCAST" "${SRT_EXPORT[@]}"
+    SRT_EXPORT_PID="$HARNESS_PID"
+    # Each logs once bound; an SRT call before that goes unanswered.
+    for leg in ingest:"$INGEST_PID":ingest.log:'^shaper:' import:"$SRT_IMPORT_PID":pub.log:'SRT listening' \
+        export:"$SRT_EXPORT_PID":sub.log:'SRT listening'; do
+        IFS=: read -r name pid log pattern <<<"$leg"
+        until sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/$log" 2>/dev/null | grep -q "$pattern"; do
+            if harness_exited "$pid"; then
+                echo "error: the SRT $name exited before binding" >&2
+                sed "s/^/  $name: /" "$HARNESS_RUN/$log" >&2 || true
+                exit 1
+            fi
+            sleep 0.05
+        done
+    done
 fi
 
 # Start the subscriber first so it is waiting on the announce before the
@@ -901,6 +1129,30 @@ grade_live() {
             --report-json "$HARNESS_RUN/pcr-timing.json" \
             ${SCHEDULE[@]+"${SCHEDULE[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"} >"$HARNESS_RUN/timing.out" 2>&1
     printf '%s\n' "${PIPESTATUS[0]} ${PIPESTATUS[1]}" >"$HARNESS_RUN/timing.rc"
+}
+
+# FFmpeg's libsrt calls the SRT export and passes what arrives on as it arrives, until the export
+# closes the connection after the broadcast's end. A clean path's capture is also stamped on
+# arrival by pcr-timing.py, as the --live arm's is: a stall the export later caught up on leaves
+# nothing in the file, but fails the release and drift checks.
+# shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+capture_srt() {
+    set +e
+    local url="srt://127.0.0.1:$SRT_EXPORT_PORT?mode=caller&streamid=live&latency=$((${SRT_LATENCY%s} * 1000000))"
+    if [[ -n "$SQUEEZE$IMPAIRED" ]]; then
+        timeout -k 3 $((DURATION + 20)) ffmpeg -nostdin -hide_banner -loglevel error -f data -i "$url" \
+            -map 0 -c copy -f data -y "$SUB_TS" 2>"$HARNESS_RUN/srt-receiver.log"
+        return
+    fi
+    timeout -k 3 $((DURATION + 20)) ffmpeg -nostdin -hide_banner -loglevel error -f data -i "$url" \
+        -map 0 -c copy -f data - 2>"$HARNESS_RUN/srt-receiver.log" |
+        tee "$SUB_TS" |
+        ts_drain python3 "$DIR/pcr-timing.py" --live --until-eof --seconds "$DURATION" --release-pct-max 1 \
+            --report-json "$HARNESS_RUN/pcr-timing.json" ${SCHEDULE[@]+"${SCHEDULE[@]}"} >"$HARNESS_RUN/timing.out" 2>&1
+    local status=("${PIPESTATUS[@]}")
+    printf '%s\n' "${status[2]}" >"$HARNESS_RUN/timing.rc"
+    ((status[1] == 0)) || return "${status[1]}"
+    return "${status[0]}"
 }
 
 # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
@@ -931,6 +1183,10 @@ capture_program() {
 if [[ -n "$LIVE" ]]; then
     echo "### grading subscriber output live (export ts | pcr-timing.py)"
     harness_spawn sub - grade_live
+    SUB_PID="$HARNESS_PID"
+elif [[ -n "$SRT" ]]; then
+    echo "### capturing the SRT export with libsrt (FFmpeg srt://)"
+    harness_spawn sub - capture_srt
     SUB_PID="$HARNESS_PID"
 elif [[ -z "$PROGRAM" ]]; then
     echo "### capturing subscriber output (export ts)"
@@ -963,6 +1219,17 @@ publish() {
         tsp -I file "$1" -P regulate --pcr-synchronous --wait-min 5 |
             "$2" --connect "$3" --connect-version "$5" --broadcast "$4" "${@:6}"
     ' _ "$SRC_TS" "$MOQ" "$URL" "$BROADCAST" "$VERSION" "${IMPORT[@]}"
+}
+# FFmpeg's libsrt sends the paced TS bytes untouched, seven packets a message, to the SRT import
+# through the shaper, and closes the connection at its end, which ends the broadcast.
+# shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+publish_srt() {
+    # shellcheck disable=SC2016  # $1..$3 are the child bash -c positionals, not ours.
+    timeout -k 3 $((DURATION + 20)) bash -o pipefail -c '
+        tsp -I file "$1" -P regulate --pcr-synchronous --wait-min 5 |
+            ffmpeg -nostdin -hide_banner -loglevel error -f data -raw_packet_size 1316 -i pipe:0 \
+                -map 0 -c copy -f data -flush_packets 1 "srt://127.0.0.1:$2?mode=caller&streamid=live&latency=$3"
+    ' _ "$SRC_TS" "$INGEST_PORT" $((${SRT_LATENCY%s} * 1000000))
 }
 # The source plays live into a UDP port whether or not an import reads it, so a killed
 # import loses what it held and what arrives while it is down, as a contribution feed would.
@@ -1005,6 +1272,8 @@ if [[ -n "$RESTART" ]]; then
     harness_port source
     SOURCE_PORT="$HARNESS_PORT"
     harness_spawn pub "$HARNESS_RUN/pub.log" publish_restart
+elif [[ -n "$SRT" ]]; then
+    harness_spawn pub "$HARNESS_RUN/srt-sender.log" publish_srt
 else
     harness_spawn pub "$HARNESS_RUN/pub.log" publish
 fi
@@ -1024,38 +1293,41 @@ fi
 # SIGTERM, not the harness's SIGKILL: the shaper writes its counters and fails if the
 # profile never acted, which would turn the impaired run into an unimpaired pass.
 # shellcheck disable=SC2329  # invoked once the subscriber is done, below
-stop_shaper() {
-    [[ -n "$RATE" ]] || return 0
-    kill -TERM -- -"$SHAPER_PID" 2>/dev/null || true
-    ts_wait "$SHAPER_PID" shaper || {
-        sed 's/^/  shaper: /' "$HARNESS_RUN/shaper.log" >&2 || true
+check_path() {
+    local pid="$1" name="$2" direction="$3" counter
+    shift 3
+    kill -TERM -- -"$pid" 2>/dev/null || true
+    ts_wait "$pid" "$name" || {
+        cat "$HARNESS_RUN/$name.log" >&2
         return 1
     }
-    # The shaper never requires a rate limit to act, so a congested run needs one that held
-    # datagrams back. A loss-based sender (MOQ_QUIC_CONGESTION_CONTROL=cubic) grows until it
-    # loses, and the queue's tail drop is the only loss here, so its run must overflow too.
-    local counter overflow=""
-    [[ "${MOQ_QUIC_CONGESTION_CONTROL:-}" == cubic ]] && overflow=overflowed
-    for counter in throttled $overflow; do
-        if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["down"][sys.argv[2]] == 0)' \
-            "$HARNESS_RUN/shaper.json" "$counter"; then
-            echo "error: moq-shaper ${counter} none of the relay's datagrams on a path of ${PATH_DESC}" >&2
+    tail -n 1 "$HARNESS_RUN/$name.log"
+    for counter in "$@"; do
+        if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))[sys.argv[2]][sys.argv[3]] == 0)' \
+            "$HARNESS_RUN/$name.json" "$direction" "$counter"; then
+            echo "error: $name $counter none of the $direction datagrams" >&2
             return 1
         fi
     done
-    # A path narrower than the media congests the session, not the queue: the delay-based
-    # default (BBRv3) keeps its inflight near two round trips' worth, so a deep queue rarely
-    # overflows and the backlog lands at the relay, which sheds stale groups. So a congested
-    # run is one whose export shed something; one that kept everything was never narrower.
-    if [[ -n "$RATE" ]] && ! sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/sub.log" | grep -E 'media skipped upstream|missed its deadline' >/dev/null; then
+}
+
+stop_shaper() {
+    [[ -n "$IMPAIRED$SRT" ]] || return 0
+    echo "### path (moq-shaper, seed $SEED)"
+    if [[ -n "$SRT" ]]; then
+        check_path "$INGEST_PID" ingest up throttled ${SQUEEZE:+overflowed} || return 1
+    fi
+    if [[ -n "$IMPAIRED" ]]; then
+        local overflow=""
+        [[ -n "$RATE" && "${MOQ_QUIC_CONGESTION_CONTROL:-}" == cubic ]] && overflow=overflowed
+        check_path "$SUB_SHAPER_PID" shaper down ${RATE:+throttled} ${OUTAGE:+lost} $overflow || return 1
+    fi
+    if [[ -n "$EXPECT_SHED" ]] && ! sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/sub.log" | grep -E 'media skipped upstream|missed its deadline' >/dev/null; then
         echo "error: the export shed nothing, so ${RATE} b/s never narrowed the path below the media; lower --rate" >&2
         return 1
     fi
     # What the path dropped beside what that cost the output: QUIC retransmits the former,
     # and the exporter counts the units that still missed their deadline or never came.
-    echo
-    echo "### path (moq-shaper, seed $SEED)"
-    tail -n 1 "$HARNESS_RUN/shaper.log" | sed 's/^shaper: /  /'
     sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/sub.log" | grep -E 'TS (export|passthrough) release clock' | tail -n 1 |
         grep -oE 'dropped=[0-9]*( trimmed=[0-9]* gaps=[0-9]*)?' | sed 's/^/  export: /' || true
 }
@@ -1163,6 +1435,28 @@ fi
 
 echo "### captured $(wc -c <"$SUB_TS" | tr -d ' ') bytes -> analyzing"
 
+# ── SRT: arrival timing, or the recovery from a squeeze ─────────────────────
+if [[ -n "$SRT" && -z "$SQUEEZE$IMPAIRED" ]]; then
+    echo
+    cat "$HARNESS_RUN/timing.out"
+    if [[ "$(cat "$HARNESS_RUN/timing.rc" 2>/dev/null)" != 0 ]]; then
+        echo >&2
+        echo "error: the SRT capture did not arrive on the export's schedule (see round-trip logs below)" >&2
+        dump_logs
+        exit 1
+    fi
+fi
+INTACT_TS="$HARNESS_RUN/intact.ts"
+grade_recovery() {
+    echo
+    if ! python3 "$DIR/recovery.py" "$SRC_TS" "$SUB_TS" --after "$SQUEEZE_INTACT" --out "$INTACT_TS" ${PASSTHROUGH:+--passthrough}; then
+        echo >&2
+        echo "error: the capture did not lose media and then recover (see round-trip logs below)" >&2
+        dump_logs
+        exit 1
+    fi
+}
+
 # ── passthrough: the source is the oracle ───────────────────────────────────
 # Every captured packet must be the source's at its exact position from the first one on, and
 # compliance.py must grade the capture as it grades that interval of the source, whatever the
@@ -1171,10 +1465,16 @@ echo "### captured $(wc -c <"$SUB_TS" | tr -d ' ') bytes -> analyzing"
 # than the multiplex (--rate) has to shed, so there gaps are reported rather than failed, but
 # the capture must still end on the source's last packet.
 if [[ -n "$PASSTHROUGH" ]]; then
+    # Under --squeeze only the interval after the recovery is owed, packet for packet.
+    GRADED_TS="$SUB_TS"
+    if [[ -n "$SQUEEZE" ]]; then
+        grade_recovery
+        GRADED_TS="$INTACT_TS"
+    fi
     echo
-    GRADE=(${RATE:+--loss-ok})
+    GRADE=(${IMPAIRED:+--loss-ok})
     [[ -n "$RESTART" ]] && GRADE=(--restart "$HARNESS_RUN/import-1.ts" "$HARNESS_RUN/import-2.ts")
-    if ! python3 "$DIR/passthrough.py" "$SRC_TS" "$SUB_TS" ${GRADE[@]+"${GRADE[@]}"} --report-json "$HARNESS_RUN/passthrough.json"; then
+    if ! python3 "$DIR/passthrough.py" "$SRC_TS" "$GRADED_TS" ${GRADE[@]+"${GRADE[@]}"} --report-json "$HARNESS_RUN/passthrough.json"; then
         echo >&2
         echo "error: the capture is not the source's packets in place; the exporter reported:" >&2
         sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/sub.log" |
@@ -1183,8 +1483,8 @@ if [[ -n "$PASSTHROUGH" ]]; then
         exit 1
     fi
     echo
-    if [[ -z "$SOURCE$OPEN_GOP$HRD$HEADROOM$LEAK$FULL$MPTS$RATE$SPLICE$RESTART" ]]; then
-        python3 "$DIR/decode.py" "$SRC_TS" "$SUB_TS" --output "$HARNESS_RUN/decode" || exit 1
+    if [[ -z "$SOURCE$OPEN_GOP$HRD$HEADROOM$LEAK$FULL$MPTS$IMPAIRED$SPLICE$RESTART" ]]; then
+        python3 "$DIR/decode.py" "$SRC_TS" "$GRADED_TS" --output "$HARNESS_RUN/decode" || exit 1
     else
         echo "decoded-content comparison: not covered for this profile"
     fi
@@ -1195,20 +1495,33 @@ fi
 # pair. Other arms retain their specific structural/model oracles until their
 # acquisition and decoder-priming contracts are covered by fixtures. A path
 # narrower than the media sheds groups, which only holes.py grades.
-if [[ -z "$SOURCE$OPEN_GOP$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2$CLOCKLESS$RATE" ]]; then
+# Under --squeeze the capture is graded from its recovery on, as a capture that joined there.
+if [[ -n "$SQUEEZE" ]]; then
+    grade_recovery
+    FULL_TS="$SUB_TS"
+    SUB_TS="$INTACT_TS"
     grade_decode
+    grade_gst
+    # The export has caught up by the cut, so the interval owes the schedule the loss excuses the
+    # whole capture from.
+    grade_timing intact-pcr-timing
+    SCHEDULE=()
+    SUB_TS="$FULL_TS"
+elif [[ -z "$SOURCE$OPEN_GOP$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2$CLOCKLESS$IMPAIRED" ]]; then
+    grade_decode
+    grade_gst
 else
     echo "decoded-content comparison: not covered for this profile"
 fi
 
 # The other generated clips keep one frame step per stream, so media missing from the capture
 # shows in its timestamps even where its content is not compared. The compliance checks below
-# grade only the access units that arrived. Under --rate the path is narrower than the media,
-# so the export has to shed: only whole groups, and never the last, which a stall or a
+# grade only the access units that arrived. An impaired path may shed whole groups,
+# but never the last, which a stall or a
 # latency that grew with the queue would cost.
-if [[ -n "$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2" || (-n "$RATE" && -z "$SOURCE") ]]; then
+if [[ -n "$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2" || (-n "$IMPAIRED" && -z "$SOURCE") ]]; then
     echo
-    if ! python3 "$DIR/holes.py" "$SUB_TS" "$SRC_TS" ${RATE:+--shed}; then
+    if ! python3 "$DIR/holes.py" "$SUB_TS" "$SRC_TS" ${IMPAIRED:+--shed}; then
         echo >&2
         echo "error: the capture is missing media; the exporter reported:" >&2
         sed 's/\x1b\[[0-9;]*m//g' "$HARNESS_RUN/sub.log" |

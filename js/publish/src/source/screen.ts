@@ -5,8 +5,10 @@ import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {
-	// Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
-	// so construct an enabled screen source during a user gesture or start it later with a live input.
+	/**
+	 * Whether to hold the capture open. Defaults to true. Each enable prompts the user to pick a surface,
+	 * so construct an enabled screen source during a user gesture or start it later with a live input.
+	 */
 	enabled: Getter<boolean>;
 };
 
@@ -20,9 +22,9 @@ export interface ScreenProps extends Inputs<ScreenInput> {
 
 /** Signals the screen capture derives. */
 export type ScreenOutput = {
-	// The share's phase.
+	/** The share's phase. */
 	state: Getter<State>;
-	// The captured surface while live, otherwise undefined.
+	/** The captured surface while live, otherwise undefined. */
 	source: Getter<Media | undefined>;
 };
 
@@ -33,7 +35,7 @@ export class Screen {
 
 	/** The video constraints the next picker uses. Browsers require video, so false makes the picker fail. */
 	readonly video: Signal<Video.Constraints | boolean | undefined>;
-	/** The audio constraints the next picker uses, or false (or undefined) to capture video only. */
+	/** The audio constraints the next picker uses, or false to capture video only. */
 	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
 	readonly #state = new Phase();
@@ -80,7 +82,7 @@ export class Screen {
 		const pending = (async () =>
 			navigator.mediaDevices.getDisplayMedia({
 				video: this.video.peek(),
-				audio: this.audio.peek(),
+				audio: this.audio.peek() ?? true,
 				// @ts-expect-error TypeScript's DOM lib lacks the Chrome-only `CaptureController`.
 				controller,
 				preferCurrentTab: false,

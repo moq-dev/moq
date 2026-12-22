@@ -9,7 +9,7 @@ const QUANTUM = 128;
  * The worklet's PCM ring. Latencies are in milliseconds and timestamps in microseconds, as the port
  * carries them.
  *
- * Playback follows the rule in doc/concept/audio-jitter.md: received PCM plays faster or slower onto
+ * Playback follows the rule in doc/concept/audio-jitter/SPEC.md: received PCM plays faster or slower onto
  * the shared clock at a rate proportional to the playhead's lag behind it, and slower while the audio
  * received ahead of the playhead is about to run out. Audio trailing the clock past the bound skips
  * onto it, and a playhead ahead of it past the bound pads silence until the clock reaches it. A zero
@@ -18,6 +18,13 @@ const QUANTUM = 128;
  */
 export class AudioRingBuffer {
 	#buffer: Float32Array[];
+	// One bit of provenance per slot, repaired along with PCM on late writes.
+	readonly #holes: Uint8Array;
+	#hole = false;
+	#cut?: number;
+	#splice = false;
+	/** Non-media spans in the last read. An empty span marks a discontinuous cut. */
+	readonly transitions: { from: number; to: number; noise: boolean }[] = [];
 	#writeIndex = 0;
 	#readIndex = 0;
 
@@ -97,6 +104,7 @@ export class AudioRingBuffer {
 		const capacity = ringCapacity(this.rate);
 		if (this.#latencySamples > capacity) throw new Error("latency exceeds capacity");
 
+		this.#holes = new Uint8Array(capacity);
 		this.#buffer = [];
 		for (let i = 0; i < this.channels; i++) {
 			this.#buffer[i] = new Float32Array(capacity);
@@ -197,6 +205,7 @@ export class AudioRingBuffer {
 
 	/** Where the shared clock stands at the first frame of the next read, in microseconds, if it has one. */
 	clock(timestamp: number | undefined): void {
+		if (timestamp === undefined) this.#padding = false;
 		this.#clock = timestamp === undefined ? undefined : Math.round((timestamp / 1_000_000) * this.rate);
 	}
 
@@ -225,7 +234,12 @@ export class AudioRingBuffer {
 		// Anchor both indices to the first sample so we play from its timestamp instead of
 		// gap-filling silence from index 0 to a large timestamp, which would both waste the
 		// ring on zeros and report a playhead a floor behind the first real sample.
-		if (!this.#anchored) {
+		if (
+			!this.#anchored ||
+			(!this.#next && this.length === 0 && start > this.#writeIndex && !this.#contiguous(start))
+		) {
+			this.#stretch.clear();
+			this.#splice = true;
 			this.#readIndex = start;
 			this.#writeIndex = start;
 			this.#anchored = true;
@@ -269,17 +283,16 @@ export class AudioRingBuffer {
 			this.#skip(end - this.capacity, start);
 		}
 
-		// Fill gaps with zeros if there's a discontinuity
-		if (start > this.#writeIndex) {
-			const gapSize = Math.min(start - this.#writeIndex, this.#buffer[0].length);
-			for (let channel = 0; channel < this.channels; channel++) {
-				const dst = this.#buffer[channel];
-				for (let i = 0; i < gapSize; i++) {
-					const writePos = (this.#writeIndex + i) % dst.length;
-					dst[writePos] = 0;
-				}
-			}
+		// Normalize before indexing since codec pre-roll can be negative.
+		const capacity = this.capacity;
+		const pos = ((start % capacity) + capacity) % capacity;
+		const gap = Math.min(start - this.#writeIndex, capacity);
+		for (let i = 1; i <= gap; i++) {
+			const at = (pos + capacity - i) % capacity;
+			this.#holes[at] = 1;
+			for (const dst of this.#buffer) dst[at] = 0;
 		}
+		for (let i = 0; i < samples; i++) this.#holes[(pos + i) % capacity] = 0;
 
 		// Write the actual samples
 		for (let channel = 0; channel < this.channels; channel++) {
@@ -290,7 +303,7 @@ export class AudioRingBuffer {
 			if (src.length !== samples) throw new Error("mismatching number of samples");
 
 			for (let i = 0; i < samples; i++) {
-				const writePos = (start + i) % dst.length;
+				const writePos = (pos + i) % capacity;
 				dst[writePos] = src[i];
 			}
 		}
@@ -332,6 +345,7 @@ export class AudioRingBuffer {
 		}
 		// What arrived past the cut, decoded or not, was the predecessor's, so the successor's arrivals
 		// count from there.
+		this.#cut = this.#writeIndex;
 		const received = Math.max(target, this.#writeIndex);
 		if (this.#received !== undefined && this.#received > received) this.#received = received;
 	}
@@ -383,6 +397,7 @@ export class AudioRingBuffer {
 		// What the stretch holds lies behind the new index, so it is dropped with the rest, as
 		// moq-audio's skip discards it first.
 		this.#stretch.clear();
+		this.#splice = true;
 		this.#readIndex = index;
 		this.#prune();
 	}
@@ -448,6 +463,8 @@ export class AudioRingBuffer {
 		this.#pauses = [];
 		this.#stretch.clear();
 		this.#held = false;
+		this.#hole = false;
+		this.#cut = undefined;
 		this.#received = undefined;
 		this.#clock = undefined;
 		this.#joined = false;
@@ -462,6 +479,7 @@ export class AudioRingBuffer {
 	read(output: Float32Array[]): number {
 		if (output.length !== this.channels) throw new Error("wrong number of channels");
 		for (const dst of output) if (dst.length !== output[0].length) throw new Error("mismatching number of samples");
+		this.transitions.length = 0;
 		this.#quiet = undefined;
 		this.#period = output[0].length;
 		if (this.#stalled) return 0;
@@ -503,6 +521,7 @@ export class AudioRingBuffer {
 			this.#skipping = false;
 		}
 
+		if (pad) this.transitions.push({ from: 0, to: pad, noise: false });
 		for (const dst of output) dst.fill(0, 0, pad);
 		const stretch = this.#stretch;
 		let samples = pad;
@@ -513,11 +532,16 @@ export class AudioRingBuffer {
 				const shift = stretch.next(decision);
 				this.#accelerated += Math.max(0, shift);
 			}
+			if (this.#splice) {
+				this.transitions.push({ from: samples, to: samples, noise: false });
+				this.#splice = false;
+			}
 			const from = samples;
 			samples += stretch.read(output, samples, output[0].length - samples);
 			if (samples === from) break;
 			// A quantum overlaps at most one declared silence unless an utterance is shorter than it,
 			// which no codec frame is; the span then covers both silences and the sliver between them.
+			if (this.#hole || this.#held) this.transitions.push({ from, to: samples, noise: this.#held });
 			if (this.#held) this.#quiet = [this.#quiet?.[0] ?? from, samples];
 		}
 		this.#silent = false;
@@ -550,7 +574,7 @@ export class AudioRingBuffer {
 	// Whether what the stretch plays may stretch: received audio, short of a declared end, on a clock,
 	// with the stretch on.
 	#stretching(): boolean {
-		return !this.#held && !this.#ending() && this.#bound > 0 && this.#clock !== undefined;
+		return !this.#hole && !this.#held && !this.#ending() && this.#bound > 0 && this.#clock !== undefined;
 	}
 
 	// What the hop starting `elapsed` frames into this read decides.
@@ -577,6 +601,7 @@ export class AudioRingBuffer {
 			const lag = this.#clock + elapsed - this.#readIndex;
 			if (lag > 0) {
 				this.#readIndex = Math.min(pause.end, this.#writeIndex, this.#readIndex + lag);
+				if (this.#readIndex === pause.end) this.#splice = true;
 				this.#prune();
 				pause = this.#pauses[0];
 				// The audio past the silence never followed what played before it.
@@ -584,6 +609,19 @@ export class AudioRingBuffer {
 			}
 		}
 
+		if (this.#readIndex >= this.#writeIndex) return;
+		const pos = ((this.#readIndex % this.capacity) + this.capacity) % this.capacity;
+		const hole = this.#holes[pos] !== 0;
+		const cut = this.#cut !== undefined && this.#readIndex >= this.#cut;
+		if (cut || hole !== this.#hole) {
+			if (!drained) return;
+			stretch.forget();
+			this.#hole = hole;
+			if (cut) {
+				this.#cut = undefined;
+				this.#splice = true;
+			}
+		}
 		const quiet = pause !== undefined && pause.start <= this.#readIndex;
 		if (quiet !== this.#held) {
 			if (!drained) return;
@@ -594,7 +632,15 @@ export class AudioRingBuffer {
 		let frames = Math.min(this.#writeIndex - this.#readIndex, want - stretch.queued, stretch.room());
 		if (pause) frames = Math.min(frames, (quiet ? pause.end : pause.start) - this.#readIndex);
 		if (frames <= 0) return;
-		stretch.push(this.#buffer, this.#readIndex, frames);
+		// Never stage a stretch window across a splice or invented silence.
+		if (this.#cut !== undefined) frames = Math.min(frames, this.#cut - this.#readIndex);
+		for (let i = 1; i < frames; i++) {
+			if (this.#holes[(pos + i) % this.capacity] !== this.#holes[pos]) {
+				frames = i;
+				break;
+			}
+		}
+		stretch.push(this.#buffer, pos, frames);
 		this.#readIndex += frames;
 	}
 }

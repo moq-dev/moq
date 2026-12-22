@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { TimeoutError, withTimeout } from "./timeout.ts";
 
 test("withTimeout: resolves before deadline", async () => {
+	onTestFinished(new Manual().install().close);
 	const result = await withTimeout(Promise.resolve(42), Duration.nanos(100), "should not fire");
 	expect(result).toBe(42);
 });
@@ -26,6 +27,7 @@ test("withTimeout: rejects with TimeoutError after deadline", async () => {
 });
 
 test("withTimeout: passes through promise rejection", async () => {
+	onTestFinished(new Manual().install().close);
 	const failure = Promise.reject(new Error("boom"));
 	await expect(withTimeout(failure, Duration.nanos(100), "should not fire")).rejects.toThrow("boom");
 });

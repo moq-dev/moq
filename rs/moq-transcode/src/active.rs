@@ -22,7 +22,9 @@
 //! on the live path. A group fetch encodes seconds of media in milliseconds, and
 //! a subscriber attached to a stalled source holds a pipeline open for minutes
 //! while producing nothing; counting frames is right in both. Media seconds, if
-//! that is the bill, are [`Rendition::frames`] over [`Rendition::framerate`].
+//! that is the bill, are estimated as [`Rendition::frames`] over
+//! [`Rendition::framerate`]: a capped rung's rate assumes the source's groups span
+//! its divisor, and reads `None` once the source declares they don't.
 //!
 //! A rendition counts as encoding from its first encoded frame, not from the
 //! moment a consumer asked, for the same reason.
@@ -40,8 +42,8 @@
 //! unpublished. One that did encode stays, since its counters are owed.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -81,13 +83,50 @@ pub struct Update {
 #[derive(Clone)]
 pub struct Rendition(Arc<Meter>);
 
+/// A handle to monotonic source decode counters.
+///
+/// Cheap to clone and independent of demand. The counters remain readable while
+/// the decoder is idle and after its source track ends.
+#[derive(Clone, Default)]
+pub struct Decoded(Arc<DecodedMeter>);
+
+impl Decoded {
+	/// How many source video pictures have been decoded.
+	pub fn frames(&self) -> u64 {
+		self.0.counts.lock().frames
+	}
+
+	/// How many source pixels have been decoded, summing each picture's size.
+	pub fn pixels(&self) -> u64 {
+		self.0.counts.lock().pixels
+	}
+
+	pub(crate) fn record(&self, size: moq_video::Size) {
+		let mut counts = self.0.counts.lock();
+		counts.frames += 1;
+		counts.pixels += size.pixels();
+	}
+}
+
+#[derive(Default)]
+struct DecodedMeter {
+	counts: kio::Lock<DecodedCounts>,
+}
+
+#[derive(Default)]
+struct DecodedCounts {
+	frames: u64,
+	pixels: u64,
+}
+
 impl Rendition {
-	fn new(rung: &Resolved) -> Self {
+	fn new(rung: &Resolved, interval: Arc<OnceLock<Duration>>) -> Self {
 		Self(Arc::new(Meter {
 			rung: rung.clone(),
 			counts: kio::Lock::new(Counts::default()),
 			applied: kio::Lock::new(None),
 			published: AtomicBool::new(true),
+			interval,
 		}))
 	}
 
@@ -96,7 +135,8 @@ impl Rendition {
 		&self.0.rung.name
 	}
 
-	/// The output resolution, derived from the source aspect ratio.
+	/// The output resolution, derived from the source aspect ratio. An AV1 encoder can settle a
+	/// few pixels below it; the catalog carries what it coded.
 	///
 	/// Fixed for the life of the rendition: a source that resizes the ladder
 	/// under it retires this rung and publishes the replacement under a new name
@@ -119,9 +159,17 @@ impl Rendition {
 		self.0.rung.bitrate
 	}
 
-	/// The output framerate, inherited from the source.
+	/// The output frame rate: the source's, divided down to the rung's
+	/// [maximum](crate::Rung::max_framerate).
+	///
+	/// `None` once the source declares groups too short for a capped rung to meet its cap,
+	/// which retires it: each group keeps its keyframe, so it encoded faster than the cap and
+	/// at no rate this knows. Its [frames](Self::frames) still count.
 	pub fn framerate(&self) -> Option<moq_video::FrameRate> {
-		self.0.rung.framerate
+		match crate::catalog::paces(&self.0.rung, self.0.interval.get().copied()) {
+			true => self.0.rung.framerate,
+			false => None,
+		}
 	}
 
 	/// How many frames this rendition has encoded, over every pipeline.
@@ -197,6 +245,8 @@ struct Meter {
 	/// every change as an edge; the atomic lets [`Rendition::published`] read it
 	/// without that lock.
 	published: AtomicBool,
+	/// The source's longest group, shared by every meter once the source declares it.
+	interval: Arc<OnceLock<Duration>>,
 }
 
 /// Output counters behind one lock independent of the cursor.
@@ -233,6 +283,9 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct Producer {
 	state: kio::Producer<State>,
+	decoded: Decoded,
+	/// The source's longest group, once declared. hang fixes it once set, so the first holds.
+	interval: Arc<OnceLock<Duration>>,
 }
 
 impl Producer {
@@ -241,8 +294,13 @@ impl Producer {
 	pub(crate) fn consume(&self) -> Consumer {
 		Consumer {
 			state: self.state.consume(),
+			decoded: self.decoded.clone(),
 			seen: Seen::default(),
 		}
+	}
+
+	pub(crate) fn decoded(&self) -> Decoded {
+		self.decoded.clone()
 	}
 
 	/// Publish the resolved ladder, and retire the `retired` renditions it no
@@ -268,20 +326,16 @@ impl Producer {
 	) {
 		let Ok(mut state) = self.state.write() else { return };
 		for name in retired {
-			// Through `get_mut`, so the write wakes the cursors even when the entry stays.
-			let Some(entry) = state.ladder.get_mut(name) else {
-				continue;
-			};
-			entry.rendition.0.published.store(false, Ordering::Release);
-			if entry.refs > 0 || entry.rendition.frames() > 0 {
-				continue;
-			}
-			state.ladder.remove(name);
-			state.pruned += 1;
+			state.retire(name);
 		}
 		for rung in rungs {
-			state.entry(rung);
+			state.entry(rung, &self.interval);
 		}
+	}
+
+	/// The source's longest group, which every meter judges its own capped rate against.
+	pub(crate) fn declare(&self, interval: Duration) {
+		let _ = self.interval.set(interval);
 	}
 
 	/// The handle for a rung, the same one the cursors were handed when it was
@@ -289,9 +343,9 @@ impl Producer {
 	/// counted on the handle a caller bills even after the entry is pruned.
 	pub(crate) fn rendition(&self, rung: &Resolved) -> Rendition {
 		match self.state.write() {
-			Ok(mut state) => state.entry(rung).rendition.clone(),
+			Ok(mut state) => state.entry(rung, &self.interval).rendition.clone(),
 			// Closed: an orphan meter, so the pipelines still count their own work.
-			Err(_) => Rendition::new(rung),
+			Err(_) => Rendition::new(rung, self.interval.clone()),
 		}
 	}
 
@@ -312,9 +366,23 @@ impl Producer {
 }
 
 impl State {
-	fn entry(&mut self, rung: &Resolved) -> &mut Entry {
+	/// Take `name` out of the published ladder, forgetting it unless it encoded or still is.
+	fn retire(&mut self, name: &str) {
+		// Through `get_mut`, so the write wakes the cursors even when the entry stays.
+		let Some(entry) = self.ladder.get_mut(name) else {
+			return;
+		};
+		entry.rendition.0.published.store(false, Ordering::Release);
+		if entry.refs > 0 || entry.rendition.frames() > 0 {
+			return;
+		}
+		self.ladder.remove(name);
+		self.pruned += 1;
+	}
+
+	fn entry(&mut self, rung: &Resolved, interval: &Arc<OnceLock<Duration>>) -> &mut Entry {
 		self.ladder.entry(rung.name.clone()).or_insert_with(|| Entry {
-			rendition: Rendition::new(rung),
+			rendition: Rendition::new(rung, interval.clone()),
 			refs: 0,
 		})
 	}
@@ -417,6 +485,7 @@ impl Drop for Guard {
 /// ```
 pub struct Consumer {
 	state: kio::Consumer<State>,
+	decoded: Decoded,
 	seen: Seen,
 }
 
@@ -439,6 +508,11 @@ struct Reported {
 }
 
 impl Consumer {
+	/// A handle to monotonic source decode counters.
+	pub fn decoded(&self) -> Decoded {
+		self.decoded.clone()
+	}
+
 	/// The next rendition to report, or `None` once the transcoder is gone.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<Update>> {

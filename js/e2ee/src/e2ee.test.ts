@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import {
 	Broadcast,
@@ -69,13 +70,16 @@ function subscribe(net: NetTrack.Producer): NetTrack.Subscriber {
 
 // A datagram track ages what it holds for 20 ms on the clock it captured when created: a frozen
 // one here, so sealing and opening never outlast that age on a slow host.
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 function netDatagrams(name: string, timed = true): NetDatagram.Producer {
-	const frozen = new Manual().install();
-	try {
-		return new NetDatagram.Producer(name, { timescale: timed ? Time.Timescale.MILLI : undefined });
-	} finally {
-		frozen.close();
-	}
+	return new NetDatagram.Producer(name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 }
 
 interface Pair {
@@ -478,7 +482,7 @@ test("a lone surrogate is refused rather than aliasing U+FFFD", async () => {
 	// Its UTF-8 would be U+FFFD's, so claiming it would share that track's key and nonces.
 	const aliased = netTrack(await generation.name("�"));
 	expect(await failure(generation.produce(aliased, "\ud800"))).toBe("identity");
-	expect(aliased.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(aliased.closed.peek()).toBeInstanceOf(NetError.Dropped);
 });
 
 test("recovering a name claims nothing", async () => {
@@ -727,8 +731,7 @@ test("releasing an unfinished producer cancels queued writes and held groups", a
 	const [result] = await pending;
 	expect(result.status).toBe("rejected");
 	const cancelled = p.net.closed.peek();
-	expect(cancelled).toBeInstanceOf(NetError.Stream);
-	expect(cancelled).toMatchObject({ code: StreamCode.Cancel });
+	expect(cancelled).toBeInstanceOf(NetError.Dropped);
 	expect(await tail).toBe(cancelled);
 	await expect(group.writeFrame({ timestamp: ms(3), payload: text("late") })).rejects.toBe(cancelled);
 });
@@ -826,11 +829,8 @@ test("aborting a group rejects its pending writes", async () => {
 	const next = await p.producer.appendGroup({ timestamp: ms(4), payload: text("next") });
 	next.finish();
 	const received = await recvGroup(p.consumer);
-	expect(received.start).toBe(1n);
-	expect(await readText(received)).toBe("zero");
-	// A reader sees the net group's retryable abort.
-	expect(await received.readFrame().catch((err) => err)).toMatchObject({ code: StreamCode.Cancel });
-	expect(await readText(await recvGroup(p.consumer))).toBe("next");
+	expect(received.start).toBe(4n);
+	expect(await readText(received)).toBe("next");
 });
 
 test("closing an unfinished track rejects pending writes on it and its groups", async () => {
@@ -841,7 +841,7 @@ test("closing an unfinished track rejects pending writes on it and its groups", 
 	const opening = p.producer.appendGroup({ timestamp: ms(3), payload: text("queued") });
 	p.producer.close();
 	const closed = p.net.closed.peek();
-	expect(closed).toMatchObject({ code: StreamCode.Cancel });
+	expect(closed).toBeInstanceOf(NetError.Dropped);
 	expect(await Promise.allSettled([frame, datagram, opening])).toEqual([
 		{ status: "rejected", reason: closed },
 		{ status: "rejected", reason: closed },
@@ -922,7 +922,7 @@ test("produce waits for an unaccepted track's timescale", async () => {
 	const closed = hooks.pendingTrack(await generation.name("video"));
 	const refused = generation.produce(closed, "video");
 	closed.close();
-	await expect(refused).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(refused).rejects.toBeInstanceOf(NetError.Dropped);
 });
 
 test("a timestamp out of range at the track's timescale spends nothing", async () => {

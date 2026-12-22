@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { Version } from "./lite/version.ts";
@@ -90,6 +91,7 @@ function ranking(options: Subscription = {}) {
 // the subscriber is still waiting on. Stranding them at the position they held when the track
 // ended would let an equal-priority live subscription preempt them until they complete.
 test("groups still draining are promoted after the subscription closes", () => {
+	onTestFinished(new Manual().install().close);
 	const { priority, open, streams, broadcast } = ranking(everyRange({}, { priority: 7 }));
 
 	const older = open();
@@ -113,6 +115,7 @@ test("groups still draining are promoted after the subscription closes", () => {
 // An ascending subscription drains its backlog oldest first, and changing the order re-ranks
 // the groups already on the wire rather than only the ones opened after.
 test("the subscription's order picks which group goes first", async () => {
+	onTestFinished(new Manual().install().close);
 	const { priority, subscriber, open, streams, broadcast } = ranking(
 		everyRange({}, { priority: 7, order: "ascending" }),
 	);
@@ -139,6 +142,7 @@ test("the subscription's order picks which group goes first", async () => {
 
 // A joining fill starts earlier in the same group, even when the live rest opened first.
 test.each(["ascending", "descending"] as const)("a fill outranks its group's live rest in %s order", (order) => {
+	onTestFinished(new Manual().install().close);
 	const { priority, open, streams, broadcast } = ranking(everyRange({}, { priority: 7, order }));
 	const rest = open();
 	const fill = open();
@@ -164,6 +168,7 @@ test.each(["ascending", "descending"] as const)("a fill outranks its group's liv
 // a stream about to open there, so identical starts share a position and the next one skips
 // past both. Covers duplicates, fills within one group, and removals in both orders.
 test.each(["ascending", "descending"] as const)("re-ranking matches rank for every stream in %s order", (order) => {
+	onTestFinished(new Manual().install().close);
 	const { priority, open, streams, broadcast } = ranking(everyRange({}, { priority: 7, order }));
 	const starts: [bigint, number][] = [
 		[5n, 0],

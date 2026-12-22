@@ -39,18 +39,3 @@ fn negative_framerate_leaves_both_catalogs_unchanged() {
 	assert_eq!(rate("zero"), None);
 	assert_eq!(rate("v"), Some(29.97));
 }
-
-#[test]
-fn zero_framerate_allows_measurement() {
-	let _clock = crate::clock::mock();
-	let (_broadcast, catalog, mut renditions) = estimating(&["v"]);
-	let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
-	config.framerate = Some(0.0);
-	let video = &mut renditions[0];
-	video.set(config).unwrap();
-	video
-		.estimate(crate::catalog::Estimate::default().with_framerate(25.0))
-		.unwrap();
-	assert_eq!(wire(&catalog).video.renditions["v"].framerate, Some(25.0));
-	assert_eq!(msf_wire(&catalog).tracks[0].framerate, None);
-}

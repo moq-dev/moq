@@ -16,6 +16,7 @@ fn produce_origin() -> moq_net::origin::Producer {
 }
 
 use super::*;
+use crate::fuzz::two_programs;
 
 /// Real 5s H.264 + AAC capture with SCTE-35 time_signal cues on a
 /// CUEI-registered section PID (0x21, stream_type 0x86), the same fixture
@@ -99,7 +100,7 @@ fn suppress(ts: &[u8], pid: u16, from: Duration, to: Duration) -> Vec<u8> {
 /// a time, each delivered when its pass's program clock says it is due. A pass starts as the
 /// one before ends, whatever its clock reads.
 async fn ingest(origin: &moq_net::origin::Producer, path: &str, passes: &[&[u8]]) {
-	let mut publisher = Publisher::new(origin, path, Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(origin, path, Default::default(), ImportMode::Semantic(None)).unwrap();
 	let (mut clock, mut start) = (Duration::ZERO, Duration::ZERO);
 	for ts in passes {
 		for payload in timed(ts).collect::<Vec<_>>().chunks(7) {
@@ -196,110 +197,6 @@ async fn a_clock_step_republishes_under_a_new_identity() {
 	}
 }
 
-/// One payload-only TS packet carrying a complete PSI section (PUSI + pointer_field
-/// 0), padded to 188 with stuffing.
-fn psi_packet(pid: u16, section: &[u8]) -> Vec<u8> {
-	let mut p = vec![0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x10, 0x00];
-	p.extend_from_slice(section);
-	p.resize(188, 0xff);
-	p
-}
-
-/// Append the CRC-32/MPEG-2 the PSI parser checks (poly 0x04c11db7, init all-ones,
-/// unreflected, no final xor) over everything written so far.
-fn seal(mut section: Vec<u8>) -> Vec<u8> {
-	let mut crc = 0xffff_ffffu32;
-	for byte in &section {
-		crc ^= u32::from(*byte) << 24;
-		for _ in 0..8 {
-			crc = if crc & 0x8000_0000 != 0 {
-				(crc << 1) ^ 0x04c1_1db7
-			} else {
-				crc << 1
-			};
-		}
-	}
-	section.extend_from_slice(&crc.to_be_bytes());
-	section
-}
-
-/// A PAT listing each `(program_number, pmt_pid)`.
-fn pat(programs: &[(u16, u16)]) -> Vec<u8> {
-	let len = 9 + 4 * programs.len();
-	let mut s = vec![0x00, 0xb0, len as u8, 0x00, 0x01, 0xc1, 0x00, 0x00];
-	for &(program, pmt_pid) in programs {
-		s.extend_from_slice(&program.to_be_bytes());
-		s.extend_from_slice(&[0xe0 | (pmt_pid >> 8) as u8, pmt_pid as u8]);
-	}
-	seal(s)
-}
-
-/// A PMT for `program` declaring a single elementary stream of `stream_type` on `es_pid`.
-fn pmt(program: u16, stream_type: u8, es_pid: u16) -> Vec<u8> {
-	let mut s = vec![0x02, 0xb0, 0x12];
-	s.extend_from_slice(&program.to_be_bytes());
-	s.extend_from_slice(&[0xc1, 0x00, 0x00]);
-	s.extend_from_slice(&[0xe0 | (es_pid >> 8) as u8, es_pid as u8]);
-	s.extend_from_slice(&[0xf0, 0x00]);
-	s.extend_from_slice(&[stream_type, 0xe0 | (es_pid >> 8) as u8, es_pid as u8, 0xf0, 0x00]);
-	seal(s)
-}
-
-/// One TS packet carrying a whole private PES with a PTS, stuffed in its adaptation field
-/// so the PES ends exactly at its declared length.
-fn pes_packet(pid: u16, pts: u64) -> Vec<u8> {
-	let mut pes = vec![0x00, 0x00, 0x01, 0xbd, 0x00, 10, 0x80, 0x80, 0x05];
-	pes.extend_from_slice(&[
-		0x21 | (((pts >> 30) & 0x07) << 1) as u8,
-		(pts >> 22) as u8,
-		0x01 | (((pts >> 15) & 0x7f) << 1) as u8,
-		(pts >> 7) as u8,
-		0x01 | ((pts & 0x7f) << 1) as u8,
-	]);
-	pes.extend_from_slice(&[0xde, 0xad]);
-	let stuffing = 188 - 4 - pes.len();
-	let mut p = vec![
-		0x47,
-		0x40 | (pid >> 8) as u8,
-		pid as u8,
-		0x30,
-		(stuffing - 1) as u8,
-		0x00,
-	];
-	p.resize(4 + stuffing, 0xff);
-	p.extend_from_slice(&pes);
-	p
-}
-
-/// A two-program multiplex, each program carrying one private PES stream (carried
-/// verbatim) and its first PES plus a PCR window on each program's clock:
-/// program 1's on PID 0x101, program 2's on 0x201.
-fn two_programs() -> Bytes {
-	let mut ts = psi_packet(0x0000, &pat(&[(1, 0x0100), (2, 0x0200)]));
-	ts.extend_from_slice(&psi_packet(0x0100, &pmt(1, 0x06, 0x0101)));
-	ts.extend_from_slice(&psi_packet(0x0200, &pmt(2, 0x06, 0x0201)));
-	ts.extend_from_slice(&pes_packet(0x0101, 90_000));
-	ts.extend_from_slice(&pes_packet(0x0201, 90_000));
-	// A clock for each program.
-	for index in 0..=8u64 {
-		let base = index * 22_500;
-		for pid in [0x0101u16, 0x0201] {
-			let mut packet = vec![0x47, (pid >> 8) as u8, pid as u8, 0x20, 183, 0x10];
-			packet.extend_from_slice(&[
-				(base >> 25) as u8,
-				(base >> 17) as u8,
-				(base >> 9) as u8,
-				(base >> 1) as u8,
-				((base & 1) as u8) << 7 | 0x7e,
-				0,
-			]);
-			packet.resize(188, 0xff);
-			ts.extend_from_slice(&packet);
-		}
-	}
-	ts.into()
-}
-
 /// The PAT program number and the stream PIDs the catalog at `path` records, once it is
 /// announced.
 async fn program(origin: &moq_net::origin::Producer, path: &str) -> (u16, Vec<u16>) {
@@ -323,7 +220,7 @@ async fn program(origin: &moq_net::origin::Producer, path: &str) -> (u16, Vec<u1
 #[tokio::test(start_paused = true)]
 async fn publisher_refuses_a_multiplex() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	let err = publisher.feed(two_programs(), None).unwrap_err();
 	let crate::Error::Mux(moq_mux::Error::Ts(ts::Error::MultiplePrograms { programs })) = &err else {
 		panic!("a multiplex refusal: {err}");
@@ -339,7 +236,8 @@ async fn publisher_refuses_a_multiplex() {
 async fn a_reconnect_replaces_the_stale_connection() {
 	let origin = produce_origin();
 	let consumer = origin.consume();
-	let mut stale_publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut stale_publisher =
+		Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	stale_publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 	let stale = consumer.request("ingest", None).await.unwrap();
 	let mut catalog = stale
@@ -349,7 +247,7 @@ async fn a_reconnect_replaces_the_stale_connection() {
 		.await
 		.unwrap();
 
-	let mut fresh = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut fresh = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	// Hidden until its catalog goes out, so a request still reaches the stale connection.
 	assert!(consumer.request("ingest", None).await.unwrap().is_clone(&stale));
 	fresh.feed(Bytes::from_static(BBB5S), None).unwrap();
@@ -375,7 +273,7 @@ async fn publisher_imports_one_program() {
 		&origin,
 		"ingest",
 		Default::default(),
-		Selection::Semantic(Some(Program::One(2))),
+		ImportMode::Semantic(Some(Program::One(2))),
 	)
 	.unwrap();
 	publisher.feed(two_programs(), None).unwrap();
@@ -390,7 +288,7 @@ async fn publisher_imports_every_program() {
 		&origin,
 		"ingest",
 		Default::default(),
-		Selection::Semantic(Some(Program::All)),
+		ImportMode::Semantic(Some(Program::All)),
 	)
 	.unwrap();
 	publisher.feed(two_programs(), None).unwrap();
@@ -412,7 +310,7 @@ async fn publisher_imports_every_program() {
 async fn a_finished_ingest_serves_its_catalog_for_the_linger() {
 	let origin = produce_origin();
 	let linger = Duration::from_secs(3);
-	let mut publisher = Publisher::new(&origin, "live/cam0", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "live/cam0", Default::default(), ImportMode::Semantic(None)).unwrap();
 	publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 
 	let consumer = origin.consume();
@@ -446,7 +344,7 @@ async fn publisher_declares_the_configured_max_age() {
 		&origin,
 		"live/cam0",
 		moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(3)),
-		Selection::Semantic(None),
+		ImportMode::Semantic(None),
 	)
 	.unwrap();
 
@@ -536,7 +434,7 @@ async fn publisher_reports_a_silent_pid() {
 #[tokio::test(start_paused = true)]
 async fn publisher_preserves_scte35_cues() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	// Announced once its catalog goes out.
 	publisher.feed(bytes::Bytes::from_static(BBB5S), None).unwrap();
 
@@ -657,7 +555,7 @@ async fn next_frame(reader: &mut moq_mux::container::Consumer<Wire>) -> Option<m
 #[tokio::test(start_paused = true)]
 async fn passthrough_keeps_both_programs_and_their_pids() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Passthrough).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Passthrough).unwrap();
 	let input = two_programs();
 	let mut group = input[5 * 188..7 * 188].to_vec();
 	group[5] |= 0x40;

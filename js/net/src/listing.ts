@@ -36,7 +36,19 @@ export type Kind = "track" | "datagrams";
  *
  * @public
  */
-export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; info: datagram.Info };
+export type Listed =
+	| {
+			/** A track of groups. */
+			type: "track";
+			/** The track's fixed properties. */
+			info: track.Info;
+	  }
+	| {
+			/** A datagram track. */
+			type: "datagrams";
+			/** The datagram track's fixed properties. */
+			info: datagram.Info;
+	  };
 
 /**
  * What a {@link Tracks} listing reports, in order.
@@ -44,7 +56,7 @@ export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; 
  * `added`: a track the broadcast lists, with its kind and fixed properties. `synced`: every
  * track listed once the listing was complete (at once for a local broadcast, on its moq-lite
  * upstream's SYNCED for a session's copy), and still listed, was reported. {@link Tracks.next}
- * sends it once. {@link Tracks.nextUpdate} sends it again after each `incomplete`.
+ * sends it once. Internal consumers can request updates after each `incomplete`.
  * A session over moq-transport fails the listing instead, since that upstream
  * never signals a complete list. `removed`: a track an earlier `added` reported is no longer listed,
  * unfinished: its producer aborted, or the answer that listed it withdrew it; a handler may still
@@ -54,13 +66,46 @@ export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; 
  * @public
  */
 export type TracksEvent =
-	| ({ kind: "added"; name: string } & Listed)
-	| { kind: "synced" }
-	| { kind: "removed"; name: string; type: Kind }
-	| { kind: "finished"; name: string; type: Kind };
+	| ({
+			/** A track is now listed. */
+			kind: "added";
+			/** The track's name, unique within its kind. */
+			name: string;
+	  } & Listed)
+	| {
+			/** Every track listed once the listing was complete has been reported. */
+			kind: "synced";
+	  }
+	| {
+			/** A track is no longer listed, unfinished. */
+			kind: "removed";
+			/** The track's name, as its `added` reported it. */
+			name: string;
+			/** The track's kind, as its `added` reported it. */
+			type: Kind;
+	  }
+	| {
+			/** A track is no longer listed because it finished. */
+			kind: "finished";
+			/** The track's name, as its `added` reported it. */
+			name: string;
+			/** The track's kind, as its `added` reported it. */
+			type: Kind;
+	  };
 
 /** A listing change, including loss of completeness until the next `synced`. */
-export type TracksUpdate = TracksEvent | { kind: "incomplete" };
+export type TracksUpdate =
+	| TracksEvent
+	| {
+			/** The listing is no longer known to be complete; a `synced` follows once it is again. */
+			kind: "incomplete";
+	  };
+
+/** Options for creating a track-listing cursor. */
+export type TracksOptions = {
+	/** Report completeness loss and recovery. */
+	resync: true;
+};
 
 /** A producer whose track the listing lists. */
 type Own = { type: "track"; producer: track.Producer } | { type: "datagrams"; producer: datagram.Producer };
@@ -439,6 +484,8 @@ export class Listing {
  * @internal
  */
 export let listTracks: (listing: Listing, owner?: object) => Tracks;
+/** @internal */
+export let listUpdates: (tracks: Tracks) => TracksUpdateCursor;
 
 /**
  * The tracks a broadcast lists, from its consumer's `tracks()`.
@@ -464,6 +511,7 @@ export class Tracks {
 
 	static {
 		listTracks = (listing, owner) => new Tracks(listing, owner);
+		hooks.nextTracksUpdate = (tracks) => tracks.#nextUpdate();
 	}
 
 	/**
@@ -485,7 +533,7 @@ export class Tracks {
 	 * when relying on a complete inventory. Keep the listed names on `incomplete` and apply
 	 * changes until the next `synced`. Only hops negotiating track resync can report upstream loss.
 	 */
-	async nextUpdate(): Promise<TracksUpdate | undefined> {
+	async #nextUpdate(): Promise<TracksUpdate | undefined> {
 		while (!this.#queue.ready()) await Signal.race(this.#queue.changed);
 		const event = this.#queue.next();
 		if (event?.kind === "synced") this.#syncedOnce = true;
@@ -508,6 +556,42 @@ export class Tracks {
 	/** Stop listing. Idempotent. */
 	close(): void {
 		this.#listing.release(this.#queue, this.#owner);
+	}
+}
+
+/** A track listing cursor that reports completeness loss and recovery. */
+export class TracksUpdateCursor {
+	readonly #tracks: Tracks;
+
+	private constructor(tracks: Tracks) {
+		this.#tracks = tracks;
+	}
+
+	static {
+		listUpdates = (tracks) => new TracksUpdateCursor(tracks);
+	}
+
+	/** Keep the listed names on `incomplete` and apply changes until the next `synced`. */
+	next(): Promise<TracksUpdate | undefined> {
+		return hooks.nextTracksUpdate(this.#tracks);
+	}
+
+	/** Iterate listing events until the broadcast ends. */
+	async *[Symbol.asyncIterator](): AsyncGenerator<TracksUpdate, void, undefined> {
+		try {
+			for (;;) {
+				const event = await this.next();
+				if (!event) return;
+				yield event;
+			}
+		} finally {
+			this.close();
+		}
+	}
+
+	/** Stop listing. */
+	close(): void {
+		this.#tracks.close();
 	}
 }
 

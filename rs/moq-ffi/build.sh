@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 # Build and package moq-ffi native libraries for release.
 # Usage: ./build.sh [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]]
@@ -16,7 +18,7 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 
 # Resolve cargo target directory (respects CARGO_TARGET_DIR, .cargo/config, etc.)
 TARGET_BASE_DIR=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
-    jq -er .target_directory)
+    jq --binary -er '.target_directory | gsub("\\\\"; "/")')
 
 # Defaults
 TARGET=""
@@ -106,7 +108,7 @@ can_run_on_host() {
 check_android_library() {
     local clang bin
     # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
-    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq --binary -er '.CLANG_PATH | gsub("\\\\"; "/")')
     bin=$(dirname "$clang")
     if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
         echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
@@ -154,6 +156,19 @@ build_target() {
         if [[ "$target" == "aarch64-unknown-linux-gnu" && "$target" != "$HOST_TARGET" ]]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
         fi
+        if [[ "$target" == "x86_64-pc-windows-gnu" && "$target" != "$HOST_TARGET" ]]; then
+            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                mingw_cc=x86_64-w64-mingw32-gcc
+            elif [[ "$HOST_TARGET" == *-windows-* ]] && command -v gcc >/dev/null 2>&1; then
+                mingw_cc=gcc
+            else
+                echo "Error: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
+                exit 1
+            fi
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$mingw_cc"
+            export CC_x86_64_pc_windows_gnu="$mingw_cc"
+            export CXX_x86_64_pc_windows_gnu="${mingw_cc/gcc/g++}"
+        fi
 
         # An explicit host --target changes dependency cache identities too.
         if [[ "$target" != "$HOST_TARGET" ]]; then
@@ -167,7 +182,7 @@ build_target() {
         *-windows-*) library=moq_ffi.dll ;;
         *) library=libmoq_ffi.so ;;
     esac
-    BUILT_LIBRARY=$(jq -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
+    BUILT_LIBRARY=$(jq --binary -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
         --arg host "$HOST_TARGET" --arg profile release --arg library "$library" \
         -f "$WORKSPACE_DIR/sh/rs/ffi-artifact.jq" <<<"$messages")
 }
@@ -255,7 +270,11 @@ rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR/lib"
 TARGET_DIR=$(dirname "$BUILT_LIBRARY")
 
-if [[ "$TARGET" == *"-windows-"* ]]; then
+if [[ "$TARGET" == "x86_64-pc-windows-gnu" ]]; then
+    # MinGW cgo links GNU archives. MSVC consumers use the separate target.
+    cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
+
+elif [[ "$TARGET" == *"-windows-"* ]]; then
     cp "$TARGET_DIR/moq_ffi.dll" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/moq_ffi.dll.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
     cp "$TARGET_DIR/moq_ffi.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
@@ -274,6 +293,11 @@ else
     cp "$TARGET_DIR/libmoq_ffi.so" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
 fi
+
+# The notices of what this target's library links travel with it, so each binding's
+# packager ships those of the libraries it bundles. `openh264` is `cargo build-ffi`'s.
+"$WORKSPACE_DIR/sh/notices.sh" generate --crate moq-ffi --features openh264 --target "$TARGET" \
+    --output "$PACKAGE_DIR/lib/THIRD-PARTY-NOTICES"
 
 echo ""
 echo "Staged: $PACKAGE_DIR"

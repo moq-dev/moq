@@ -43,7 +43,7 @@ runs:
     # public mbx cache; `local` would blank MBX_REMOTE_URL. Other self-hosted
     # OSes (such as Windows, which only sets MBX_CACHE_DIR) stay on `local`.
     - name: Set up mbx (self-hosted)
-      uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:
@@ -79,7 +79,7 @@ runs:
     # load that one instead of history and miss everything a different build
     # compiled.
     - name: Set up mbx (hosted)
-      uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # main
+      uses: kixel-ai/quest/.github/actions/setup-mbx@0bf007fd805c16c811694de36ae3fb0f7926f557 # main
       if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       with:
         auth: oidc
@@ -149,3 +149,17 @@ runs:
           exit 1
         fi
         echo "${shim%[/\\]*}" >> "$GITHUB_PATH"
+
+    - name: Stabilize native macOS proc macro paths
+      if: runner.os == 'macOS' && runner.arch == 'ARM64' && (runner.environment == 'self-hosted' || github.repository_owner == 'moq-dev')
+      shell: bash
+      run: | # zizmor: ignore[github-env] Runner paths and flags only, checked for line breaks below.
+        # Keep restored dependents compatible with a rebuilt proc macro, as in flake.nix.
+        mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+        CARGO_HOME=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+        remap="--remap-path-prefix=$CARGO_HOME=/cargo"
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }$remap"
+        # The flags include the physical home. Both writes must stay single-line.
+        [[ "$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS" != *[$'\r\n']* ]] || exit 1
+        echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS" >> "$GITHUB_ENV"

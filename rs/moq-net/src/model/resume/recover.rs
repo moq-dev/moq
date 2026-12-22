@@ -35,17 +35,15 @@ pub(in super::super) struct Recover {
 	pub(super) news: Option<u64>,
 	/// A recovery started and has not ended, so its events are logged once each.
 	pub(super) recovering: bool,
-	/// The group being read came from the reader's own fetch, which judged it under the reader's
-	/// own terms, or from looking past a copy's too-old verdict once already: its own too old
-	/// stands, which bounds the route to one request more per group.
-	pub(super) judged: bool,
+	/// The budget of the fill that delivers the copy being read, `None` for its route's live
+	/// feed; see [`group::Consumer::filled`]. Its too-old verdict stands for a reader no wider,
+	/// so for every reader once it asked under none. It says nothing of another copy's: not the
+	/// next route's, nor the live feed's own on the same route.
+	pub(super) filled: Option<Duration>,
 	/// Last reader priority, retained if the subscriber releases the group.
 	pub(super) priority: i8,
 	/// Charge at issue, even when a reset arrives before the first frame.
 	pub(super) attempts: Option<(u64, u8)>,
-	/// The recovery under way looks past a copy's too-old verdict, which the group it adopts
-	/// was then asked for.
-	pub(super) excusing: bool,
 	/// The index of the serving copy's live groups a pending recovery's expiry searches
 	/// within the reader's window, kept across polls so each costs the groups that arrived
 	/// since; see [`Self::window`].
@@ -77,10 +75,9 @@ impl Clone for Recover {
 			fetch: None,
 			news: self.news,
 			recovering: false,
-			judged: self.judged,
+			filled: self.filled,
 			priority: self.priority,
 			attempts: self.attempts,
-			excusing: false,
 			live: self.live.clone(),
 			stale_under: None,
 		}
@@ -184,15 +181,21 @@ impl Recover {
 			|| copy_failed(&self.copy)
 			|| delivery_loss(err)
 			|| (StreamError::from(err) == StreamError::Old
-				&& !self.judged
-				&& (self.reader.is_none() || self.outgrows_judging(&self.copy)))
+				&& match self.filled {
+					Some(Duration::MAX) => false,
+					Some(budget) => self.reader.is_none() || self.outgrows(budget),
+					None => self.reader.is_none() || self.excuses_old(&self.copy),
+				})
 	}
 
-	/// Whether a too-old verdict from `copy` is no verdict on the reader: the reader is wider than
-	/// the budget `copy`'s upstream may have judged it under, and the group being read is no
-	/// answer to the reader's own request already.
-	pub(super) fn excuses(&self, copy: &track::Consumer) -> bool {
-		!self.judged && self.outgrows_judging(copy)
+	/// Whether an OLD verdict of `copy`'s live feed is too narrow for this reader. An OLD drop
+	/// carries the budget that produced it. A reset has no carried budget and uses the copy's
+	/// narrowest judging instead.
+	fn excuses_old(&self, copy: &track::Consumer) -> bool {
+		match copy.stale_drop(self.key) {
+			Some(budget) => self.outgrows(budget),
+			None => self.outgrows_judging(copy),
+		}
 	}
 
 	/// Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a
@@ -203,6 +206,10 @@ impl Recover {
 		let Some(judged) = copy.judged_under() else {
 			return false;
 		};
+		self.outgrows(judged)
+	}
+
+	fn outgrows(&self, judged: Duration) -> bool {
 		let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) else {
 			return false;
 		};
@@ -222,6 +229,17 @@ impl Recover {
 		route.generation == self.generation && !matches!(route.phase, Phase::Failed(_))
 	}
 
+	/// Whether a reader's group read stalls on the serving copy of a track that ended cleanly,
+	/// which no standby moves it off: once the stall outlasts the reader's budget, the read
+	/// continues on another copy that gives it progress, rather than going stale.
+	pub(in super::super) fn stalls_ended(&self) -> bool {
+		let route = self.route.consumer().read();
+		self.reader.is_some()
+			&& matches!(route.phase.end(), Some(Ok(())))
+			&& route.generation == self.generation
+			&& !copy_failed(&self.copy)
+	}
+
 	/// Poll for the serving route's copy of the group, positioned at frame `index`, once the
 	/// copy being read looks past itself for `cause`.
 	///
@@ -234,8 +252,6 @@ impl Recover {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Replacement>> {
 		let failed = cause.error();
-		self.excusing =
-			failed.is_some_and(|err| StreamError::from(err) == StreamError::Old && self.excuses(&self.copy));
 		// The copy being read will deliver nothing more of the group.
 		let settled = !matches!(cause, Cause::Stalled);
 		// Subscribe the reader to a new route from its newest group, which is this one or
@@ -283,7 +299,8 @@ impl Recover {
 			}
 			// A failed or Position-cut group continues from any copy still holding frames past
 			// `index`, newest first: its name fixes its content. A stall only moves to the
-			// serving copy, so two stalled copies never trade the group back and forth.
+			// serving copy, so two stalled copies never trade the group back and forth. A read
+			// whose budget lapsed on an ended track looks past that in `group::Consumer::poll_resumed`.
 			if (failed.is_some() || matches!(cause, Cause::Cut))
 				&& let Some(replacement) = self.held(index, |_| true)
 			{
@@ -457,17 +474,18 @@ impl Recover {
 			// that failed dropped its open groups with, or a failure of the route it came
 			// through.
 			Poll::Ready(Err(err))
-				if self.reader.is_some() && !err.retryable() && !copy_failed(serving) && !delivery_loss(&err) =>
+				if self.reader.is_some()
+					&& !err.retryable()
+					&& !copy_failed(serving)
+					&& !delivery_loss(&err)
+					&& (StreamError::from(&err) != StreamError::Old
+						|| !(self.excuses_old(serving)
+							|| (same
+								&& (matches!(cause, Cause::LegacyDrop)
+									|| cause.error().is_some_and(delivery_loss))
+								&& serving.superseded(self.key)))) =>
 			{
-				if StreamError::from(&err) != StreamError::Old
-					|| !(self.excuses(serving)
-						|| (same
-							&& (matches!(cause, Cause::LegacyDrop) || cause.error().is_some_and(delivery_loss))
-							&& serving.superseded(self.key)))
-				{
-					return Poll::Ready(Err(err));
-				}
-				self.excusing = true;
+				return Poll::Ready(Err(err));
 			}
 			_ => {}
 		}
@@ -638,10 +656,14 @@ impl Recover {
 	pub(in super::super) fn successor(&mut self, group: &group::Consumer) {
 		if matches!(self.fetch, Some((generation, Fetch::Pending(_))) if generation == self.generation) {
 			self.fetch = None;
-			self.judged = true;
 		}
 		lend_head(&self.handoff, self.key, &self.copy, group);
 		self.handoff = group.handoff();
+	}
+
+	/// The read continues on a copy a fill delivers, or not; see [`Self::filled`].
+	pub(in super::super) fn reads(&mut self, filled: Option<Duration>) {
+		self.filled = filled;
 	}
 
 	/// Commit the replacement only once the caller has acquired its cursor or frame.
@@ -662,7 +684,7 @@ impl Recover {
 		if !replacement.fetched && self.news.is_some() {
 			self.news = Some(self.route.consumer().read().news);
 		}
-		self.judged = replacement.fetched || std::mem::take(&mut self.excusing);
+		self.filled = replacement.group.filled();
 		// The generation moved without `wants` seeing it ready, so it judges the new one.
 		self.route.reset();
 		self.copy = replacement.copy.clone();
@@ -737,6 +759,6 @@ pub(in super::super) struct Replacement {
 	pub(in super::super) group: group::Consumer,
 	pub(in super::super) copy: track::Consumer,
 	pub(super) generation: u64,
-	/// Whether the reader's own fetch delivered it.
+	/// Whether this replacement came from this recovery's own fill request.
 	pub(super) fetched: bool,
 }

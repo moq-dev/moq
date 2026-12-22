@@ -106,7 +106,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: "8.14.4"
 
@@ -202,7 +202,7 @@ jobs:
 
       - name: Build moq from the flake (nix channel)
         if: matrix.channel == 'nix'
-        # Pin both builds to the newest main commit whose Cache run succeeded, so
+        # Pin both builds to the newest main commit whose x86_64 Cache job succeeded, so
         # its runtime closures are already on nix.moq.dev: an unpinned ref can
         # resolve a commit whose upload is still running (or was cancelled), and
         # the relay and CLI could even resolve different commits.
@@ -216,7 +216,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           rev=$(just gh cache-rev)
-          echo "Building github:moq-dev/moq/$rev (newest main commit with a successful Cache run)"
+          echo "Building github:moq-dev/moq/$rev (newest main commit with a successful x86_64 Cache job)"
           relay=$(nix build --no-link --print-out-paths "github:moq-dev/moq/$rev#moq-relay")
           cli=$(nix build --no-link --print-out-paths "github:moq-dev/moq/$rev#moq")
           {
@@ -429,7 +429,7 @@ jobs:
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site
         id: pages
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-relays
           path: ${{ runner.temp }}/pages
@@ -468,7 +468,7 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-${{ github.run_id }}-${{ github.run_attempt }}
@@ -515,7 +515,7 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-${{ github.run_id }}-${{ github.run_attempt }}
@@ -626,7 +626,7 @@ jobs:
 
       - name: Upload site
         id: pages
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           name: pages-interop-runner
           path: ${{ runner.temp }}/pages

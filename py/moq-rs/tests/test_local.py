@@ -804,7 +804,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     pending = asyncio.create_task(consumer.fetch_group("events", 7, moq.FetchGroupOptions(priority=11)))
     fill = await asyncio.wait_for(dynamic.requested_fill(), timeout=5.0)
     assert fill is not None
-    assert (fill.start, fill.end) == (moq.Position(group=7, frame=0), 8)
+    assert (fill.start, fill.floor, fill.end) == (moq.Position(group=7, frame=0), 7, 8)
     assert fill.priority == 11
     assert fill.wanted() == 7
     assert fill.is_wanted(7)
@@ -2192,6 +2192,64 @@ def test_media_catalog_handle_closes_with_broadcast():
     broadcast.close()
     with pytest.raises(moq.Error.Closed):
         catalog.remove_section("app")
+
+
+async def test_closed_producers_and_encoders_refuse_calls():
+    broadcast = moq.BroadcastProducer()
+    now = moq.Timestamp(0, 1_000_000)
+
+    def track(name: str) -> moq.TrackProducer:
+        return broadcast.publish_track(name, moq.TrackInfo(timescale=1_000_000))
+
+    snapshot = moq.json.SnapshotProducer(broadcast, track("snapshot"))
+    stream = moq.json.StreamProducer(broadcast, track("stream"))
+    window = moq.json.WindowProducer(track("window"))
+    media = moq.media.TrackProducer.audio(
+        broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
+    )
+    raw = moq.media.TrackStreamProducer.video(
+        broadcast, moq.media.VideoInit(format=moq.media.VideoFormat.h264(), data=b"")
+    )
+    catalog = moq.media.CatalogProducer(broadcast)
+    pcm = moq.audio.EncoderInput(format=moq.audio.SampleFormat.f32(), sample_rate=48_000, channels=1)
+    opus = moq.audio.EncoderOutput(codec=moq.audio.Codec.opus())
+    audio = moq.audio.Producer(catalog, pcm, opus)
+    audio_encoder = await moq.audio.Encoder.open(opus)
+    pictures = moq.video.EncoderInput(
+        format=moq.video.PixelFormat.i420(),
+        width=64,
+        height=48,
+        framerate=moq.video.FrameRate(numerator=30, denominator=1),
+    )
+    h264 = moq.video.EncoderOutput(
+        codec=moq.video.Codec.h264(), backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE())
+    )
+    video = await moq.video.Producer.open(catalog, pictures, h264)
+    video_encoder = await moq.video.Encoder.open(pictures, h264)
+    timebase = moq.media.Timebase(broadcast)
+
+    for handle in (snapshot, stream, window, media, raw, audio, audio_encoder, video, video_encoder, timebase):
+        handle.close()
+        handle.close()
+
+    calls = [
+        lambda: snapshot.update(1, now),
+        lambda: stream.append(1, now),
+        lambda: window.push(1, now),
+        lambda: media.write_frame(b"a", now),
+        lambda: raw.write(b"a"),
+        audio.reanchor,
+        audio_encoder.receive,
+        video.demand,
+        video_encoder.receive,
+        lambda: moq.media.ContainerProducer(
+            broadcast, moq.media.ContainerInit(moq.media.ContainerFormat.fmp4(), b"", timebase=timebase)
+        ),
+    ]
+    for call in calls:
+        with pytest.raises(moq.Error.Closed):
+            call()
+    broadcast.close()
 
 
 def test_container_timebase_belongs_to_one_broadcast():

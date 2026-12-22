@@ -10,7 +10,8 @@
 //! managing a single connection and all the related state (such as streams).
 
 #![warn(missing_docs)]
-#![cfg_attr(test, allow(dead_code, reason = "test builds compile helpers only some tests call"))]
+#![cfg_attr(not(test), warn(clippy::panic))]
+#![cfg_attr(test, expect(dead_code, reason = "test builds compile helpers only some tests call"))]
 
 use std::{
 	net::{IpAddr, SocketAddr},
@@ -109,7 +110,10 @@ impl Version {
 
 	/// The version a wire number names, if this crate speaks it
 	pub(crate) fn from_wire(version: u32) -> Option<Self> {
-		Self::ALL.iter().copied().find(|v| v.wire() == version)
+		match version {
+			1 => Some(Self::V1),
+			_ => None,
+		}
 	}
 }
 

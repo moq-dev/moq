@@ -20,6 +20,8 @@
 
 # Per-checkout scratch output, such as benchmark logs and agent notes.
 /.tmp/
+# The wheel's notices, which release-py-ffi.yml generates per target.
+/THIRD-PARTY-NOTICES
 # The old name, so a worktree's leftover scratch is never committed by accident.
 /.scratch/
 # sh/rs/cargo-nix.sh --check's scratch plan, beside the real one.
@@ -52,6 +54,7 @@ node_modules
 # Except these test fixtures, which are committed.
 !rs/moq-mux/src/container/fmp4/test_data/*.mp4
 !rs/moq-mux/src/container/mp4/test_data/*.mp4
+!rs/moq-mux/src/container/rotation/test_data/*.mp4
 !rs/moq-audio/src/decode/test_data/*.mp4
 
 # Cloudflare Wrangler

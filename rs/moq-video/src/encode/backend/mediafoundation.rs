@@ -26,6 +26,7 @@
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::ptr;
 
 use bytes::Bytes;
@@ -36,7 +37,7 @@ use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
 	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
 	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
-	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
 	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
 	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
 	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
@@ -44,23 +45,23 @@ use windows::Win32::Media::MediaFoundation::{
 	MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
 	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
-	MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-	MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-	MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264,
-	MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-	MFVideoPrimaries_BT2020, MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
-	MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
-	MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-	eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
+	MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+	MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+	MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+	MFTEnum2, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+	MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020, MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M,
+	MFVideoTransFunc_709, MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601,
+	MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR,
+	eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
-use crate::mf::{ComGuard, Locked, create_attributes, memory_buffer, mf_err, pack_2x32};
+use crate::mf::{ComGuard, Locked, allocated_string, create_attributes, memory_buffer, mf_err, pack_2x32};
 use crate::{Color, Error, Frame};
 
 pub(crate) const NAME: &str = "mediafoundation";
@@ -83,9 +84,13 @@ const MIN_QP: u8 = 24;
 const BUFFER_FRAMES: u32 = 3;
 
 pub(crate) struct MediaFoundation {
-	transform: IMFTransform,
+	/// Declared before `_com`, which ends Media Foundation, so it shuts down first.
+	transform: Activated,
 	events: IMFMediaEventGenerator,
 	codec_api: ICodecAPI,
+	/// The MFT's friendly name, which says whose silicon encodes on a host
+	/// with more than one GPU.
+	mft: String,
 	codec: Codec,
 	width: u32,
 	height: u32,
@@ -160,9 +165,9 @@ impl MediaFoundation {
 				"no codec property governs the MFT's frame skipping",
 			));
 		}
-		let format = OutputFormat::for_codec(config.codec);
+		let format = OutputFormat::for_codec(config.codec)?;
 		let com = ComGuard::new()?;
-		let transform = enumerate_encoder(format.subtype, config.adapter_luid)?;
+		let (transform, mft) = enumerate_encoder(format.subtype, config.adapter_luid)?;
 
 		// Unlock the async interface before any other use (hardware MFTs are async).
 		let attrs = unsafe { transform.GetAttributes().map_err(|e| mf_err("MFT GetAttributes", e))? };
@@ -184,6 +189,7 @@ impl MediaFoundation {
 			transform,
 			events,
 			codec_api,
+			mft,
 			codec: config.codec,
 			width: config.width,
 			height: config.height,
@@ -212,6 +218,7 @@ impl MediaFoundation {
 
 		tracing::info!(
 			encoder = NAME,
+			mft = %encoder.mft,
 			codec = format.label,
 			width = config.width,
 			height = config.height,
@@ -425,7 +432,7 @@ impl MediaFoundation {
 	}
 
 	fn set_output_type(&self) -> Result<(), Error> {
-		let format = OutputFormat::for_codec(self.codec);
+		let format = OutputFormat::for_codec(self.codec)?;
 		let media = unsafe { MFCreateMediaType().map_err(|e| mf_err("create output type", e))? };
 		unsafe {
 			media
@@ -507,7 +514,7 @@ impl MediaFoundation {
 				buffer
 			},
 			Surface::I420(_) => self.upload_nv12(frame)?,
-			#[allow(
+			#[expect(
 				unreachable_patterns,
 				reason = "the other surfaces exist only on some platforms and features"
 			)]
@@ -697,7 +704,7 @@ impl MediaFoundation {
 		let payload = sample_to_bytes(&sample)?;
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
-		let keyframe = keyframe_annexb(self.codec, &payload);
+		let keyframe = keyframe_unit(self.codec, &payload);
 		Ok(Some(Encoded::new(self.take_timestamp(sample_time), payload, keyframe)))
 	}
 
@@ -880,7 +887,10 @@ impl Backend for MediaFoundation {
 	fn applied(&self) -> Applied {
 		// `set_codec` only logs a refused knob, so nothing confirms low-latency
 		// mode took. Frame drops stay allowed: open refuses `FrameDrops::Never`.
-		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
+		Applied::unconfirmed(format!(
+			"{}: AVLowLatencyMode requested, unconfirmed; {}",
+			self.mft, self.rate
+		))
 	}
 }
 
@@ -1072,8 +1082,32 @@ fn buffer_bytes(bitrate: u32, framerate: crate::FrameRate) -> u32 {
 	bytes.clamp(1, u64::from(u32::MAX)) as u32
 }
 
-/// Pick a hardware encoder MFT (NV12 in, `subtype` out) on the export adapter, if any.
-fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<IMFTransform, Error> {
+/// An MFT this process activated, which Media Foundation makes the caller shut
+/// down before releasing it: that stops an asynchronous MFT's event queue. Drop
+/// it before the [`ComGuard`] it was activated under, on the same thread.
+struct Activated(IMFTransform);
+
+impl Deref for Activated {
+	type Target = IMFTransform;
+
+	fn deref(&self) -> &IMFTransform {
+		&self.0
+	}
+}
+
+impl Drop for Activated {
+	fn drop(&mut self) {
+		// SAFETY: the MFT is live, and its `ComGuard` outlives this guard.
+		let shutdown = self.0.cast::<IMFShutdown>().and_then(|mft| unsafe { mft.Shutdown() });
+		if let Err(error) = shutdown {
+			tracing::warn!(%error, "failed to shut down the encoder MFT");
+		}
+	}
+}
+
+/// Pick a hardware encoder MFT (NV12 in, `subtype` out) on the export adapter, if
+/// any, returning it with its friendly name.
+fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<(Activated, String), Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,
 		guidSubtype: MFVideoFormat_NV12,
@@ -1118,9 +1152,17 @@ fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<IMFTran
 	let entries = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
 	let mut transform = None;
 	for activate in entries.iter_mut().filter_map(Option::take) {
-		if transform.as_ref().is_none_or(Result::is_err) {
+		if transform
+			.as_ref()
+			.is_none_or(|(result, _): &(Result<_, _>, _)| result.is_err())
+		{
+			// A name is only for logs, so an MFT without one still encodes.
 			// SAFETY: the activation object is live and COM is initialized at open.
-			transform = Some(unsafe { activate.ActivateObject::<IMFTransform>() });
+			let name = unsafe { allocated_string(&activate, &MFT_FRIENDLY_NAME_Attribute) }
+				.unwrap_or_else(|_| "unnamed MFT".into());
+			// SAFETY: as above. The guard takes the only reference to the new MFT.
+			let activated = unsafe { activate.ActivateObject::<IMFTransform>() }.map(Activated);
+			transform = Some((activated, name));
 		}
 	}
 	// SAFETY: all COM references have been released from this task-allocated array.
@@ -1128,9 +1170,10 @@ fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<IMFTran
 		windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const std::ffi::c_void));
 	}
 
-	transform
-		.ok_or_else(|| Error::codec(anyhow::anyhow!("no encoder activation object{}", adapter())))?
-		.map_err(|e| mf_err(&format!("activate encoder MFT{}", adapter()), e))
+	let (transform, name) =
+		transform.ok_or_else(|| Error::codec(anyhow::anyhow!("no encoder activation object{}", adapter())))?;
+	let transform = transform.map_err(|e| mf_err(&format!("activate encoder MFT {name:?}{}", adapter()), e))?;
+	Ok((transform, name))
 }
 
 /// The Media Foundation output type for a codec: the format subtype enumerated
@@ -1143,8 +1186,8 @@ struct OutputFormat {
 }
 
 impl OutputFormat {
-	fn for_codec(codec: Codec) -> Self {
-		match codec {
+	fn for_codec(codec: Codec) -> Result<Self, Error> {
+		Ok(match codec {
 			Codec::H264 => Self {
 				subtype: MFVideoFormat_H264,
 				profile: eAVEncH264VProfile_High.0 as u32,
@@ -1155,7 +1198,8 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
-		}
+			Codec::Av1 => return Err(super::refuse_codec(NAME, codec)),
+		})
 	}
 }
 

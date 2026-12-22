@@ -38,8 +38,9 @@ use moq_net::origin;
 use moq_net::transport::Wire;
 use tokio::sync::watch;
 
+use crate::rate::{self, Credit, Meter};
 use crate::srt::{Connection, Incoming, Listener};
-use crate::{Passphrase, Program, Refused, Result};
+use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,19 +80,32 @@ pub struct Config {
 	/// Requested SRT latency in both directions, 500 ms by default. The larger of this
 	/// and the peer's receive latency sets the export delay. Only remuxing needs at least a second.
 	pub latency: Duration,
+
+	/// The simulated host to bind on in place of real sockets, for benchmarks on
+	/// `kio::clock::sim`. `None` binds real sockets.
+	#[cfg(feature = "_sim")]
+	pub sim: Option<crate::sim::Host>,
 }
 
 impl Default for Config {
 	fn default() -> Self {
 		Self {
 			latency: DEFAULT_LATENCY,
+			#[cfg(feature = "_sim")]
+			sim: None,
 		}
 	}
 }
 
-/// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
-/// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
-const SRT_PAYLOAD: usize = 7 * 188;
+impl Config {
+	/// The latency, and the network to bind on.
+	pub(crate) fn into_parts(self) -> (Duration, crate::srt::Network) {
+		#[cfg(feature = "_sim")]
+		return (self.latency, crate::srt::Network::new(self.sim));
+		#[cfg(not(feature = "_sim"))]
+		(self.latency, crate::srt::Network::Host)
+	}
+}
 
 /// Stamps the muxer's paced runs for SRT's receiver clock.
 ///
@@ -102,7 +116,14 @@ const SRT_PAYLOAD: usize = 7 * 188;
 /// fixed-rate clock would eventually make a slow source's packets expire at the sender.
 /// Only the semantic muxer needs a pacer to preserve reordered media timestamps, and it
 /// tracks the [`Drift`] of a slow media clock for the same reason.
-enum Egress {
+struct Egress {
+	stamps: Stamps,
+	/// The most one SRT payload carries ([`Connection::max_payload`]).
+	max_payload: usize,
+}
+
+/// Where [`Egress`] takes each run's send time from.
+enum Stamps {
 	Passthrough,
 	Semantic {
 		pacer: moq_mux::Pacer,
@@ -134,17 +155,18 @@ struct Drift {
 }
 
 impl Egress {
-	fn new(passthrough: bool) -> Self {
-		if passthrough {
-			Self::Passthrough
+	fn new(passthrough: bool, max_payload: usize) -> Self {
+		let stamps = if passthrough {
+			Stamps::Passthrough
 		} else {
-			Self::Semantic {
+			Stamps::Semantic {
 				pacer: Default::default(),
 				floor: None,
 				discontinuity: 0,
 				drift: None,
 			}
-		}
+		};
+		Self { stamps, max_payload }
 	}
 
 	/// Stamp one muxer run and split it into SRT payloads.
@@ -153,9 +175,9 @@ impl Egress {
 	/// collapse a rewound timeline onto the first packet's instant or stamp resumed
 	/// packets so far in the past that SRT drops them.
 	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
-		let send_at = match self {
-			Self::Passthrough => now,
-			Self::Semantic {
+		let send_at = match &mut self.stamps {
+			Stamps::Passthrough => now,
+			Stamps::Semantic {
 				pacer,
 				floor,
 				discontinuity: previous,
@@ -173,11 +195,13 @@ impl Egress {
 			}
 		};
 		(0..frame.payload.len())
-			.step_by(SRT_PAYLOAD)
+			.step_by(self.max_payload)
 			.map(|from| {
 				(
 					send_at,
-					frame.payload.slice(from..(from + SRT_PAYLOAD).min(frame.payload.len())),
+					frame
+						.payload
+						.slice(from..(from + self.max_payload).min(frame.payload.len())),
 				)
 			})
 			.collect()
@@ -189,7 +213,7 @@ impl Egress {
 const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The options a [`Server`] listens and a [`Client`](crate::Client) calls with: `latency` both
-/// ways, and statistics often enough for [`track`].
+/// ways, and statistics often enough for [`settled`].
 pub(crate) fn options(latency: Duration) -> SocketOptions {
 	let mut options = SocketOptions::default();
 	options.sender.peer_latency = latency;
@@ -207,15 +231,6 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
 }
 
-/// Record `socket`'s cumulative wire bytes on `wire`, from each statistics report until its
-/// connection ends.
-///
-/// The task holds only the report stream, which ends with the connection, so it outlives
-/// neither the socket nor the wait for the last report.
-fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(record(reports(socket.statistics()), wire))
-}
-
 /// Each report a connection's statistics take, ending with the connection's final one.
 fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = SocketStatistics> + Unpin {
 	Box::pin(futures::stream::unfold(statistics, |mut statistics| async move {
@@ -226,13 +241,12 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 	}))
 }
 
-/// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
-/// connection's last report, so an embedder that drops its stats guard once this returns
-/// has every report counted.
-async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: impl Future<Output = T>) -> T {
-	let result = serve.await;
-	// The task only copies counters, so it ends with the connection and cannot fail.
-	let _ = tracking.await;
+/// Run `serve`, which owns the socket and drops it, beside recording the socket's cumulative
+/// wire bytes from its `statistics` on `wire`, and return once both end: the reports end with
+/// the connection, so an embedder that drops its stats guard once this returns has every
+/// report counted. Dropping it early stops recording too.
+async fn settled<T>(statistics: watch::Receiver<SocketStatistics>, wire: Wire, serve: impl Future<Output = T>) -> T {
+	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire)).await;
 	result
 }
 
@@ -257,12 +271,27 @@ impl Server {
 	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common), as
 	/// `config` says.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
-		let Config { latency } = config;
-		let listener = Listener::bind(addr, options(latency)).await?;
+		let (latency, network) = config.into_parts();
+		let listener = Listener::bind(&network, addr, options(latency)).await?;
 		Ok(Self { listener })
 	}
 
-	/// The address the listener is bound to, with any `:0` port resolved.
+	/// Serve SRT on its share of a UDP port demuxed beside QUIC, such as
+	/// `moq_relay::Relay::srt`'s, as `config` says, so callers dial the QUIC port.
+	///
+	/// Each caller's address is pinned to SRT once its handshake completes, and released when
+	/// its connection ends. [`accept`](Self::accept) returns `None` once the port's listening
+	/// sockets are released. Fails with [`Error::Io`](crate::Error::Io) outside a tokio runtime,
+	/// which runs the listener.
+	#[cfg(feature = "demux")]
+	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> Result<Self> {
+		let (latency, _) = config.into_parts();
+		let listener = Listener::feed(srt, options(latency))?;
+		Ok(Self { listener })
+	}
+
+	/// The address the listener is bound to, with any `:0` port resolved, or the demuxed port's
+	/// it was fed from.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.listener.local_addr()
 	}
@@ -271,8 +300,8 @@ impl Server {
 	///
 	/// Connections whose stream id can't be routed (no usable resource name) are
 	/// rejected internally and skipped, so every [`Request`] returned is
-	/// actionable. Returns `None` only if the listener stops accepting (it
-	/// currently never does).
+	/// actionable. Returns `None` only once the shared port of a `feed` listener is gone; a
+	/// bound one never stops accepting.
 	pub async fn accept(&mut self) -> Option<Request> {
 		self.incoming(None).await
 	}
@@ -344,18 +373,19 @@ struct Pending {
 }
 
 impl Pending {
-	/// Complete the handshake, encrypting with `passphrase` when there is one, for a connection
+	/// Complete the handshake with `encryption`, or in plaintext without one, for a connection
 	/// that carries media `direction` from here. kodecs-srt refuses a caller whose encryption does
-	/// not match with libsrt's reason, and this fails with [`Error::Refused`](crate::Error::Refused) naming it.
-	async fn accept(self, passphrase: Option<&Passphrase>, direction: MediaDirection) -> Result<Connection> {
-		let keys = passphrase.map(|passphrase| passphrase.key_settings(direction));
+	/// not match, or whose keys are too short, with libsrt's reason, and this fails with
+	/// [`Error::Refused`](crate::Error::Refused) naming it.
+	async fn accept(self, encryption: Option<&Encryption>, direction: MediaDirection) -> Result<Connection> {
+		let keys = encryption.map(|encryption| encryption.key_settings(direction));
 		let reason = match self.request.accept(keys).await? {
 			Ok(connection) => return Ok(connection),
 			Err(reason) => reason,
 		};
 		let refused = match reason {
 			RejectReason::Core(CoreRejectReason::BadSecret) => Refused::Passphrase,
-			RejectReason::Core(CoreRejectReason::Unsecure) if passphrase.is_some() => Refused::Unencrypted,
+			RejectReason::Core(CoreRejectReason::Unsecure) if encryption.is_some() => Refused::Unencrypted,
 			RejectReason::Core(CoreRejectReason::Unsecure) => Refused::Encrypted,
 			_ => Refused::Invalid,
 		};
@@ -443,21 +473,35 @@ impl Publish {
 	/// A completed handshake proves the caller's keys unwrap with `passphrase`, not that it
 	/// holds the passphrase now: a replayed key exchange completes it too, though without
 	/// the keys it carries the replayer can neither send nor read media.
+	#[deprecated(note = "use `handshake_encryption` instead, removed in 0.23")]
 	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Published> {
+		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
+		self.handshake_encryption(encryption.as_ref()).await
+	}
+
+	/// Complete the SRT handshake with the configured encryption.
+	///
+	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
+	/// match, or whose AES key is shorter than [`Encryption::key_size`].
+	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Published> {
 		let peer = self.0.peer;
-		let socket = self.0.accept(passphrase, MediaDirection::Receive).await?;
+		let socket = self.0.accept(encryption, MediaDirection::Receive).await?;
 		Ok(Published {
 			socket,
 			peer,
-			encrypted: passphrase.is_some(),
+			encrypted: encryption.is_some(),
 		})
 	}
 
 	/// Accept the publish: [`handshake`](Self::handshake) with the [`Import`]'s passphrase,
 	/// then [`serve`](Published::serve) it.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
+		let encryption = import.encryption()?;
 		import.selection()?;
-		self.handshake(import.passphrase.as_ref()).await?.serve(import).await
+		self.handshake_encryption(encryption.as_ref())
+			.await?
+			.serve_inner(import)
+			.await
 	}
 
 	/// Reject the publish with a verdict the client can distinguish on the wire.
@@ -478,11 +522,12 @@ pub struct Published {
 	encrypted: bool,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Published {
 	/// Announce the [`Import`]'s broadcast in its publisher and pump the connection's MPEG-TS
 	/// into it, published as its ingest says, until the client disconnects.
 	///
-	/// The import's passphrase is unused: the handshake already keyed the connection.
+	/// The import's encryption is checked against the completed handshake.
 	///
 	/// The publisher is whatever the caller wants the media published into (e.g. a
 	/// relay's shared origin, optionally scoped per the authenticated token). This
@@ -491,11 +536,23 @@ impl Published {
 	///
 	/// Once the stream ends, the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
-	/// future ends the linger early. A socket or demux error closes the broadcast at once.
+	/// future ends the linger early. The ingest's [stop](moq_mux::Ingest::stop) ends the stream
+	/// there and skips the linger. A socket or demux error, a client gone silent instead of
+	/// shutting down, or a publisher past its [`Import::rate`] cap plus burst
+	/// ([`Error::RateLimited`](crate::Error::RateLimited)), closes the connection and the
+	/// broadcast at once.
 	///
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn serve(self, import: Import<'_>) -> Result<()> {
+		if import.encryption.is_some() || import.passphrase.is_some() {
+			self.socket.abort();
+			return Err(crate::Error::EncryptionOnServe);
+		}
+		self.serve_inner(import).await
+	}
+
+	async fn serve_inner(self, import: Import<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -540,20 +597,34 @@ impl Play {
 	/// As [`Publish::handshake`]: resolves once the caller is connected, or fails with
 	/// [`Error::Refused`](crate::Error::Refused) when its encryption does not match. Then [`Played::serve`] the
 	/// session, or drop the handle to close it.
+	#[deprecated(note = "use `handshake_encryption` instead, removed in 0.23")]
 	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Played> {
+		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
+		self.handshake_encryption(encryption.as_ref()).await
+	}
+
+	/// Complete the SRT handshake with the configured encryption.
+	///
+	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
+	/// match, or whose AES key is shorter than [`Encryption::key_size`].
+	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Played> {
 		let peer = self.0.peer;
-		let socket = self.0.accept(passphrase, MediaDirection::Send).await?;
+		let socket = self.0.accept(encryption, MediaDirection::Send).await?;
 		Ok(Played {
 			socket,
 			peer,
-			encrypted: passphrase.is_some(),
+			encrypted: encryption.is_some(),
 		})
 	}
 
 	/// Accept the play: [`handshake`](Self::handshake) with the [`Export`]'s passphrase,
 	/// then [`serve`](Played::serve) it.
 	pub async fn accept(self, export: Export<'_>) -> Result<()> {
-		self.handshake(export.passphrase.as_ref()).await?.serve(export).await
+		let encryption = export.encryption()?;
+		self.handshake_encryption(encryption.as_ref())
+			.await?
+			.serve_inner(export)
+			.await
 	}
 
 	/// Reject the play with a verdict the client can distinguish on the wire.
@@ -573,16 +644,25 @@ pub struct Played {
 	encrypted: bool,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Played {
 	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
 	/// down to the caller until either side ends.
 	///
-	/// The export's passphrase is unused: the handshake already keyed the connection.
+	/// The export's encryption is checked against the completed handshake.
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
 	pub async fn serve(self, export: Export<'_>) -> Result<()> {
+		if export.encryption.is_some() || export.passphrase.is_some() {
+			self.socket.abort();
+			return Err(crate::Error::EncryptionOnServe);
+		}
+		self.serve_inner(export).await
+	}
+
+	async fn serve_inner(self, export: Export<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -606,9 +686,10 @@ pub struct Import<'a> {
 	/// Publish one program of a multi-program feed, or each as its own broadcast under
 	/// [`broadcast`](Self::broadcast). `None` (the default) fails an ingest whose PAT lists
 	/// more than one in semantic mode.
+	#[deprecated(note = "use `mode` instead, removed in 0.23")]
 	pub program: Option<Program>,
-	/// Publish the whole multiplex verbatim on one track. Incompatible with [`Self::program`].
-	pub passthrough: bool,
+	/// How the MPEG-TS feed is imported.
+	pub mode: ImportMode,
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
@@ -616,16 +697,43 @@ pub struct Import<'a> {
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
+	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
+	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
+	/// The encryption used by the connection. A listener refuses a caller whose AES key is
+	/// shorter than its [`Encryption::key_size`].
+	pub encryption: Option<Encryption>,
+	/// A live cap on the MPEG-TS the publisher sends, or `None` (the default) to never cap it.
+	///
+	/// SRT has no receiver backpressure, so the ingest closes the session with
+	/// [`Error::RateLimited`](crate::Error::RateLimited) once the MPEG-TS the socket yields runs
+	/// past the cap plus its burst. That counts whole TS packets, null padding included, so size
+	/// the cap to the publisher's multiplex rate; SRT, UDP, and IP headers stay outside it, as do
+	/// packets SRT drops before delivering them, so it caps what ingests, not the link. A burst
+	/// shorter than one full SRT data packet at the cap's rate stretches to fit one; a message
+	/// SRT reassembles from several packets still has to fit the burst. Clones share the
+	/// cap, with independent credit for each session.
+	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Import<'a> {
-	pub(crate) fn selection(&self) -> Result<crate::ts::Selection> {
-		match (self.passthrough, self.program) {
-			(false, program) => Ok(crate::ts::Selection::Semantic(program)),
-			(true, None) => Ok(crate::ts::Selection::Passthrough),
-			(true, Some(_)) => Err(crate::Error::ProgramWithPassthrough),
+	pub(crate) fn selection(&self) -> Result<ImportMode> {
+		if self.program.is_some() && self.mode != ImportMode::default() {
+			return Err(crate::Error::ProgramModeConflict);
+		}
+		Ok(match (self.mode, self.program) {
+			(mode, None) => mode,
+			(_, Some(program)) => ImportMode::Semantic(Some(program)),
+		})
+	}
+
+	pub(crate) fn encryption(&self) -> Result<Option<Encryption>> {
+		match (&self.encryption, &self.passphrase) {
+			(Some(_), Some(_)) => Err(crate::Error::EncryptionConflict),
+			(Some(encryption), None) => Ok(Some(encryption.clone())),
+			(None, Some(passphrase)) => Ok(Some(Encryption::new(passphrase.clone()))),
+			(None, None) => Ok(None),
 		}
 	}
 
@@ -637,9 +745,11 @@ impl<'a> Import<'a> {
 			broadcast: broadcast.into(),
 			ingest: moq_mux::Ingest::default(),
 			program: None,
-			passthrough: false,
+			mode: ImportMode::default(),
 			wire: Wire::new(),
 			passphrase: None,
+			encryption: None,
+			rate: None,
 		}
 	}
 }
@@ -669,10 +779,32 @@ pub struct Export<'a> {
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
+	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
+	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
+	/// The encryption used by the connection. A listener refuses a caller whose AES key is
+	/// shorter than its [`Encryption::key_size`].
+	pub encryption: Option<Encryption>,
+	/// A live cap on the media sent, retransmissions included, or `None` (the default) to never
+	/// cap it.
+	///
+	/// It counts elementary stream bytes, so leave headroom for MPEG-TS, SRT, and UDP overhead.
+	/// [`passthrough`](Self::passthrough) counts whole TS packets, whose muxing the publisher
+	/// chose, and a retransmission counts its whole payload.
+	///
+	/// A group that starts past the cap plus its burst is skipped. One that started goes out to
+	/// its end, paced to the cap, so a frame larger than the burst arrives late rather than cut.
+	/// Audio waits behind such a video group, up to a burst of it. A retransmission without spare
+	/// credit is not sent. A zero cap pauses the media. A burst shorter than one full SRT data
+	/// packet at the cap's rate stretches to fit one. Clones share the cap, with independent
+	/// credit for each session.
+	///
+	/// A skipped group still counts in the viewer's [`Traffic`](moq_net::stats::Traffic), which is
+	/// taken as the media is muxed. [`wire`](Self::wire) counts what was sent.
+	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Export<'a> {
 	/// Send `broadcast` from `subscriber`, ending the stream when its publisher does.
 	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {
@@ -684,6 +816,17 @@ impl<'a> Export<'a> {
 			passthrough: false,
 			wire: Wire::new(),
 			passphrase: None,
+			encryption: None,
+			rate: None,
+		}
+	}
+
+	pub(crate) fn encryption(&self) -> Result<Option<Encryption>> {
+		match (&self.encryption, &self.passphrase) {
+			(Some(_), Some(_)) => Err(crate::Error::EncryptionConflict),
+			(Some(encryption), None) => Ok(Some(encryption.clone())),
+			(None, Some(passphrase)) => Ok(Some(Encryption::new(passphrase.clone()))),
+			(None, None) => Ok(None),
 		}
 	}
 }
@@ -696,39 +839,96 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 	}
 }
 
-/// Pump SRT payloads into the origin and keep the finished broadcast for its linger.
+/// Pump SRT payloads into the origin and keep the finished broadcast for its linger, unless
+/// the ingest's [stop](moq_mux::Ingest::stop) fires.
+///
+/// A failed ingest, past its cap, with media that won't demux, or whose publisher went silent, aborts the connection rather
+/// than draining it, so a publisher that keeps sending can't hold the verdict back.
 pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
-	let path = import.broadcast.as_str();
-	let selection = import.selection()?;
-	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
-	let tracking = track(&socket, import.wire);
-	settled(tracking, async move {
-		while let Some((sent, bytes)) = socket.recv().await {
-			// Only semantic ingest anchors on the SRT send time. Passthrough follows PCR.
-			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
-			publisher.feed(bytes, sent)?;
-		}
-		drop(socket);
-		let linger = import.ingest.linger;
-		let publisher = publisher.finish(linger)?;
+	let path = import.broadcast.clone();
+	let linger = import.ingest.linger;
+	let stop = import.ingest.stop.clone();
+	settled(socket.statistics(), import.wire.clone(), async move {
+		let publisher = match ingest(&mut socket, import).await {
+			Ok(publisher) => publisher,
+			Err(err) => {
+				socket.abort();
+				return Err(err);
+			}
+		};
+		let publisher = if stop.is_stopped() {
+			socket.abort();
+			publisher.finish_partial(linger)?
+		} else {
+			drop(socket);
+			publisher.finish(linger)?
+		};
 		tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
-		publisher.wait().await;
+		tokio::select! {
+			() = publisher.wait() => {}
+			() = stop.stopped() => {}
+		}
 		Ok(())
 	})
 	.await
 }
 
+/// Demux what the publisher sends into `import` until it shuts the connection down or the ingest
+/// stops, failing past the cap, on media that won't demux, or once the publisher goes silent.
+async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
+	let selection = import.selection()?;
+	let path = import.broadcast.as_str();
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (import.ingest.live_edges).map(|limit| import.publisher.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(import.publisher);
+	let mut publisher = crate::ts::Publisher::new(origin, path, import.ingest.catalog(), selection)?;
+	let mut limit = import.rate;
+	let mut meter = Meter::new(limit.as_mut().and_then(|limit| limit.get()), Instant::now());
+	loop {
+		let next = tokio::select! {
+			biased;
+			cap = rate::changed(&mut limit) => {
+				meter.set(cap, Instant::now());
+				continue;
+			}
+			() = import.ingest.stop.stopped() => return Ok(publisher),
+			next = socket.recv() => next,
+		};
+		let Some((sent, bytes)) = next else {
+			// Only a peer's shutdown is the end of the media; silence or a failure drops the
+			// publisher, which aborts the broadcast.
+			socket.ended().await?;
+			return Ok(publisher);
+		};
+		meter
+			.charge(bytes.len() as u64, Instant::now())
+			.map_err(|cap| crate::Error::RateLimited { cap })?;
+		// Only semantic ingest anchors on the SRT send time. Passthrough follows PCR.
+		let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
+		publisher.feed(bytes, sent)?;
+	}
+}
+
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
 pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
 	let latency = socket.settings().send_tsbpd_latency;
-	let tracking = track(&socket, export.wire.clone());
+	let statistics = socket.statistics();
+	let max_payload = socket.max_payload();
+	let credit = socket.credit();
 	let (sender, closed) = socket.into_egress();
-	settled(tracking, forward(export, latency, sender, closed)).await
+	settled(
+		statistics,
+		export.wire.clone(),
+		forward(export, latency, max_payload, credit, sender, closed),
+	)
+	.await
 }
 
 async fn forward(
 	export: Export<'_>,
 	latency: Duration,
+	max_payload: usize,
+	credit: Credit,
 	sender: tokio::sync::mpsc::Sender<(Instant, bytes::Bytes)>,
 	closed: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -738,21 +938,45 @@ async fn forward(
 		stitch: export.stitch,
 		passthrough: export.passthrough,
 	};
+	if let Some(limit) = export.rate {
+		credit.cap(limit, Instant::now());
+	}
 	let send = async {
 		let Some(mut subscriber) =
 			crate::ts::Subscriber::new(export.subscriber, export.broadcast.as_str(), options).await?
 		else {
 			return Ok(());
 		};
-		let mut egress = Egress::new(export.passthrough);
-		while let Some(frame) = subscriber.next().await? {
-			for payload in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
+		let mut egress = Egress::new(export.passthrough, max_payload);
+		let mut paced = rate::Egress::new(credit, export.passthrough);
+		// The end of the media, reported once what waits for credit has gone out.
+		let mut ended = None;
+		loop {
+			while let Some(payload) = paced.ready() {
 				if sender.send(payload).await.is_err() {
 					return Ok(());
 				}
 			}
+			if paced.is_empty()
+				&& let Some(ended) = ended
+			{
+				return ended;
+			}
+			tokio::select! {
+				next = subscriber.next(), if ended.is_none() && !paced.is_full() => match next {
+					Ok(Some(frame)) => {
+						let now = Instant::now();
+						let mut starts = frame.keyframe;
+						for (at, payload) in egress.push(&frame, subscriber.discontinuity(), now) {
+							paced.push(at, payload, std::mem::take(&mut starts), now);
+						}
+					}
+					Ok(None) => ended = Some(Ok(())),
+					Err(err) => ended = Some(Err(err)),
+				},
+				() = paced.wait() => {}
+			}
 		}
-		Ok(())
 	};
 	tokio::select! {
 		biased;
@@ -794,7 +1018,7 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 
 /// A routed listener requires a resource and defaults to publish. Only a single-broadcast
 /// listener supplies a fallback path and direction.
-fn parse_stream_id(
+pub(crate) fn parse_stream_id(
 	stream_id: Option<&str>,
 	default: Option<(&str, ConnectionMode)>,
 ) -> Option<(String, ConnectionMode)> {
@@ -821,5 +1045,7 @@ fn parse_stream_id(
 	Some((name, mode))
 }
 
+#[cfg(test)]
+mod pull_test;
 #[cfg(test)]
 mod test;

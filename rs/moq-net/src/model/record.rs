@@ -27,7 +27,7 @@ pub(crate) struct Record {
 	/// The groups handed out, so none is handed out twice: not when its key is re-created,
 	/// nor when another route delivers it too.
 	pub(super) delivered: Delivered,
-	/// Cached groups skipped as stale, which a wider budget owes again.
+	/// Groups skipped as stale, which a wider budget owes again.
 	pub(super) skipped: Skipped,
 	/// Groups skipped as stale, which account for a bounded window as handed out would, until a
 	/// wider budget owes them again. Kept under an open window too, which a reader may narrow to
@@ -54,6 +54,9 @@ pub(crate) struct Record {
 	/// Run count at which a reporting reader next folds what can never change without a debt
 	/// (twice what the last such fold left, so a record that cannot fold pays O(1) amortized).
 	fold_at: u64,
+	/// Conservative hint that `reported` may hold a `Report::Stale` entry, letting hot reads
+	/// skip scanning `reported` when none exists.
+	stale_reports: bool,
 }
 
 /// A run a reader has yet to report, and whether it was copied from the track's runs, which a
@@ -75,14 +78,14 @@ impl Pending {
 /// How a reader reported a run, and what its wire was told. Every wire report is final once
 /// sent: served, skipped, or dropped (stale `OLD` included), so adjacent final runs coalesce in
 /// `reported`. An ordered reader's unreturned stale gap, and a lite-05/06 publisher's history
-/// drop still queued, stay [`Self::Withdrawable`], so an update can take them back first.
+/// drop still queued, stay [`Self::Stale`], so a wider budget can take them back when the record is pulled again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Report {
 	/// Served, skipped, dropped on the wire, or returned as a gap.
 	Final,
 	/// Not yet returned or sent: a key-order reader's buffered stale gap, which a wider budget
-	/// may withdraw, or a publisher's queued history drop, which an update judges again.
-	Withdrawable,
+	/// may withdraw, or a publisher's queued history drop, which a later pull judges again.
+	Stale(std::time::Duration),
 }
 
 impl Record {
@@ -95,17 +98,19 @@ impl Record {
 			return None;
 		}
 		let gap = self.reported.gaps(&range).next()?;
-		let report = match withdrawable && hole.stale_budget().is_some() {
-			true => Report::Withdrawable,
+		let report = match withdrawable {
+			true => hole.stale_budget().map_or(Report::Final, Report::Stale),
 			false => Report::Final,
 		};
+		if matches!(report, Report::Stale(_)) {
+			self.stale_reports = true;
+		}
 		self.reported.insert(gap.clone(), report);
 		Some(gap)
 	}
 
 	/// The lowest pending run's first part nothing reported already, now reported, with why;
 	/// the rest of that run waits its turn.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn next_pending(&mut self, withdrawable: bool) -> Option<(Range<u64>, Hole)> {
 		while let Some((range, pending)) = self
 			.pending
@@ -126,7 +131,7 @@ impl Record {
 }
 
 /// What a publisher told the wire about a reader's keys.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Record {
 	/// Whether the wire was told of `key`: served, or given up.
 	pub fn told(&self, key: u64) -> bool {
@@ -151,6 +156,9 @@ impl Record {
 	pub fn tell(&mut self, range: Range<u64>, report: Report) {
 		let range = range.start.max(self.floor)..range.end;
 		if !range.is_empty() {
+			if matches!(report, Report::Stale(_)) {
+				self.stale_reports = true;
+			}
 			self.reported.insert(range, report);
 		}
 	}
@@ -170,6 +178,64 @@ impl Record {
 		if !range.is_empty() {
 			self.reported.remove(range);
 		}
+	}
+
+	/// Whether this record may hold a stale pending or withdrawable reported run to rejudge.
+	pub(super) fn has_stale(&self, withdrawable: bool) -> bool {
+		!self.pending.is_empty() || (withdrawable && self.stale_reports)
+	}
+
+	/// Reopen stale pending runs (and, when `withdrawable`, stale reports) whose judged max age
+	/// is narrower than `budget`, evaluated piecewise over each range. Final reports, including
+	/// returned gaps, stay told and are excluded from the returned reopened set.
+	pub(super) fn rejudge(&mut self, budget: &super::subscription::Budget, withdrawable: bool) -> RangeSet<u64> {
+		let mut reopened = RangeSet::new();
+		if withdrawable && self.stale_reports {
+			let mut has_stale = false;
+			let mut reports = Vec::new();
+			for (range, report) in self.reported.iter() {
+				let Report::Stale(judged) = *report else {
+					continue;
+				};
+				for (part, within) in budget.runs(range.clone()) {
+					if within > judged {
+						reports.push(part);
+					} else {
+						has_stale = true;
+					}
+				}
+			}
+			self.stale_reports = has_stale;
+			for range in reports {
+				self.reported.remove(range.clone());
+				reopened.insert(range);
+			}
+		}
+		if !self.pending.is_empty() {
+			let pending: Vec<_> = self
+				.pending
+				.iter()
+				.filter_map(|(range, pending)| {
+					(!pending.received)
+						.then(|| pending.hole.stale_budget().map(|judged| (range.clone(), judged)))
+						.flatten()
+				})
+				.flat_map(|(range, judged)| {
+					budget
+						.runs(range)
+						.into_iter()
+						.filter(move |(_, within)| *within > judged)
+						.map(|(part, _)| part)
+				})
+				.collect();
+			for range in pending {
+				self.pending.remove(range.clone());
+				for untold in self.untold(range) {
+					reopened.insert(untold);
+				}
+			}
+		}
+		reopened
 	}
 }
 
@@ -453,13 +519,13 @@ impl Record {
 	}
 
 	/// The next key to inspect after `final_end` stopped at `end` from `start`: skips a whole
-	/// `Report::Withdrawable` run or `pending` run (stopping at any report within the pending run)
+	/// `Report::Stale(_)` run or `pending` run (stopping at any report within the pending run)
 	/// in one step so neither `walk` nor `fold` steps through a wide gap one key at a time.
 	fn next_after_stretch(&self, start: u64, end: u64) -> u64 {
 		if end > start {
 			return end;
 		}
-		if let Some((run, Report::Withdrawable)) = self.reported.get_key_value(&start) {
+		if let Some((run, Report::Stale(_))) = self.reported.get_key_value(&start) {
 			return run.end;
 		}
 		if let Some((run, _)) = self.pending.get_key_value(&start) {
@@ -574,7 +640,7 @@ impl Record {
 			let mut protected: Vec<Range<u64>> = self
 				.reported
 				.overlapping(&span)
-				.filter(|(_, report)| **report == Report::Withdrawable)
+				.filter(|(_, report)| matches!(report, Report::Stale(_)))
 				.map(|(run, _)| run.start.max(span.start)..run.end.min(span.end))
 				.chain(
 					self.pending
@@ -779,7 +845,7 @@ impl Record {
 					}
 					(span.end, 1 + extra)
 				}
-				Some((_, Report::Withdrawable)) => break,
+				Some((_, Report::Stale(_))) => break,
 				None if self.pending.contains_key(&end) => break,
 				None => {
 					let local = match fold {
@@ -906,3 +972,6 @@ fn count_runs(span: &Range<u64>, limit: usize, next: impl Fn(u64) -> Option<(u64
 
 #[cfg(test)]
 mod test;
+
+#[cfg(all(test, feature = "async"))]
+mod pressure_model;

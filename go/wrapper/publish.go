@@ -190,7 +190,7 @@ type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
 }
 
-// Demand returns a watch-only handle to the track's name and the group its subscribers want.
+// Demand returns a watch-only handle to the track's name, its subscribers, and their group requests.
 func (t *TrackProducer) Demand() (*TrackDemand, error) {
 	inner, err := t.inner.Demand()
 	if err != nil {
@@ -234,9 +234,9 @@ func (t *TrackProducer) Largest() (*Position, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a track nobody
 // wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
-// request and a request handler is live, which the next request for it then serves. The producer is
-// unusable afterwards.
-func (t *TrackProducer) Close() { t.inner.Destroy() }
+// request and a request handler is live, which the next request for it then serves. Later calls
+// fail with ErrClosed; closing again does nothing.
+func (t *TrackProducer) Close() { t.inner.Close() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.
@@ -320,8 +320,10 @@ func (g *GroupProducer) Abort() error {
 }
 
 // Skip gives up the group for good: it will never be produced. Its readers end with a
-// skip, and creating it again fails. A finished group was produced after all, so it fails
-// with Closed.
+// skip, and creating it again fails while fresh Max Age and the bounded retired skip history
+// retain the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+// sufficiently long history handler authoritative for retired read verdicts and preserve skipped
+// keys across replay. A finished group was produced after all, so it fails with Closed.
 func (g *GroupProducer) Skip() error {
 	return g.inner.Skip()
 }
@@ -331,10 +333,11 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill. It returns (nil, nil) when the track or its
-// broadcast closes, the track's error on abort, and ErrCancelled on explicit Cancel.
-// The handler doesn't keep the track open. A finished track stays available for late
-// readers until its broadcast closes.
+// RequestedFill waits for the next fill. It returns (nil, nil) when the broadcast closes, or
+// when a reader still on the track renews it, whose next producer's own handler serves it,
+// the track's error on abort, and ErrCancelled on explicit Cancel. The handler doesn't keep
+// the track live: once the track closes, finished or not, it goes on serving the groups
+// below where the track ended until then.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {
@@ -343,7 +346,8 @@ func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	return &Fill{inner: *inner}, nil
 }
 
-// All ranges over fills until the track ends, a call errors, or the loop breaks.
+// All ranges over fills until RequestedFill returns (nil, nil), a call errors, or the loop
+// breaks.
 func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
 }
@@ -362,9 +366,11 @@ func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
 }
 
 // SkipGroups declares that groups start up to the exclusive end, below the newest group
-// or not, will never be produced, so readers move past them. A skip is final: creating a
-// group there then fails, while a group already finished keeps what it is and one still
-// being written ends skipped.
+// or not, will never be produced, so readers move past them. A fresh skip is protected through
+// the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+// indexes forget it, creating a group there may succeed again. A group already finished keeps
+// what it is and one still being written ends skipped. Keep a sufficiently long history handler
+// authoritative for retired read verdicts and preserve skipped keys across replay.
 func (d *TrackRequests) SkipGroups(start, end uint64) error {
 	return d.inner.SkipGroups(start, end)
 }
@@ -400,6 +406,20 @@ type Fill struct {
 // Start is the first group to fill, and the frame within it to start from.
 func (f *Fill) Start() Position {
 	return f.inner.Start()
+}
+
+// Floor is the oldest group the first group may start at: Start's group, unless
+// that is a reader's time start no cached group places. Then the first group is
+// the one containing the time, the newest starting at or before it, from the
+// floor up. A handler with an index may Accept that group, or drop the start's
+// key when none from the floor does; one knowing groups only by key serves the
+// start as any other. A drop starts the reader at the group just below the
+// floor, at its end once that group ended whole at or before the time, or past
+// the time when the floor is 0. Readers still want the start's key, not the
+// group answering it, so watch IsWanted and Unwanted on the start's key while
+// serving that group.
+func (f *Fill) Floor() uint64 {
+	return f.inner.Floor()
 }
 
 // End is the exclusive end group.

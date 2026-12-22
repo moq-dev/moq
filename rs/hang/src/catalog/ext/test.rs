@@ -66,3 +66,23 @@ fn set_refuses_reserved_names() {
 	}
 	assert_eq!(extra.len(), 1);
 }
+
+/// Removing a section, or an older clock on decode, leaves the others where they were, so a
+/// republished catalog keeps its text.
+#[test]
+fn removing_keeps_the_order() {
+	let json = r#"{"zeta":1,"clock":{"wall":1},"alpha":2,"media":{},"mid":3,"beta":4}"#;
+	let mut extra: Extra = serde_json::from_str(json).unwrap();
+	let names = |extra: &Extra| extra.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+	let before = names(&extra);
+	assert_eq!(before.len(), 4);
+	let decoded: Extra = serde_json::from_str(r#"{"zeta":1,"alpha":2,"mid":3,"beta":4}"#).unwrap();
+	assert_eq!(before, names(&decoded), "dropping the older clock moved a section");
+
+	let first = extra.get(&before[0]).cloned();
+	assert!(first.is_some());
+	assert_eq!(extra.remove(&before[0]), first);
+	assert_eq!(names(&extra), before[1..]);
+	assert_eq!(extra.remove("absent"), None);
+	assert_eq!(names(&extra), before[1..]);
+}

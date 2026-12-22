@@ -1,4 +1,5 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
@@ -27,6 +28,7 @@ test("renditions are probed through the libav fallback without a native AudioDec
 });
 
 test("the decoder support probe is reused through mute and unmute", async () => {
+	onTestFinished(new Manual().install().close);
 	const config = Catalog.AudioConfigSchema.parse({
 		codec: "opus",
 		container: { kind: "legacy" },
@@ -37,7 +39,13 @@ test("the decoder support probe is reused through mute and unmute", async () => 
 	await accepted(config);
 	using queries = spyOn(AudioDecoder, "isConfigSupported");
 	const catalog = new Signal<Catalog.Root>({ audio: { renditions: { audio: config } } });
-	const source = new Source({ broadcast: { out: { catalog } } as unknown as Broadcast });
+	const source = new Source({
+		broadcast: {
+			out: { catalog },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
+		} as unknown as Broadcast,
+	});
 	try {
 		await source.out.available.changed();
 		for (const enabled of [false, true]) {

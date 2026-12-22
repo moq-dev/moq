@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 and libvpx, when their features are enabled).
+	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 
@@ -99,6 +99,10 @@ pub struct Config {
 	/// which a driver whose format enumeration is wrong can defeat. Name the
 	/// encoder's device so a frame passes to it without a copy.
 	pub device: crate::Device,
+	/// Idle hardware decoders to reuse instead of creating one, and to keep this decoder
+	/// for once it closes. `None` (the default) creates and destroys a decoder per stream.
+	/// Only NVDEC pools; other backends ignore it.
+	pub pool: Option<super::Pool>,
 }
 
 impl Config {
@@ -279,7 +283,7 @@ impl Decoder {
 			output: config.output,
 			got_keyframe: false,
 			sequence: Sequence {
-				color: declared(catalog),
+				color: Color::from_catalog(catalog),
 				interlaced: false,
 			},
 			deinterlace: config.deinterlace.for_stream(stream.interlaced),
@@ -460,51 +464,6 @@ impl Decoder {
 	}
 }
 
-/// The space the catalog declares for the stream, until a keyframe says.
-///
-/// H.264 and H.265 signal theirs in every keyframe, so this only lasts for
-/// AV1 and VP9 on a backend that reports none. Their codec strings default an
-/// omitted colour to BT.709 limited, so that pairing says nothing and the
-/// coded size's guess stands in; any other was written on purpose.
-fn declared(catalog: &VideoConfig) -> Option<Color> {
-	use crate::color::{CodePoints, Range};
-
-	let coded = catalog
-		.coded_width
-		.zip(catalog.coded_height)
-		.map(|(width, height)| Size::new(width, height));
-	let (primaries, transfer, matrix, full_range) = match &catalog.codec {
-		VideoCodec::VP9(vp9) => (
-			vp9.color_primaries,
-			vp9.transfer_characteristics,
-			vp9.matrix_coefficients,
-			vp9.full_range,
-		),
-		VideoCodec::AV1(av1) => (
-			av1.color_primaries,
-			av1.transfer_characteristics,
-			av1.matrix_coefficients,
-			av1.full_range,
-		),
-		_ => return coded.map(Color::infer),
-	};
-	if (primaries, transfer, matrix, full_range) == (1, 1, 1, false) {
-		return coded.map(Color::infer);
-	}
-	let codes = CodePoints {
-		primaries,
-		transfer,
-		matrix,
-	};
-	let range = match full_range {
-		true => Range::Full,
-		false => Range::Limited,
-	};
-	// An unspecified field among declared ones takes the guess for the coded
-	// size, or for SD when the catalog has none.
-	Color::from_code_points(Some(codes), range, coded.unwrap_or_default())
-}
-
 /// The conversion for an H.264 / H.265 track with no configuration record:
 /// its frames are Annex-B and carry their own parameter sets.
 ///
@@ -573,7 +532,7 @@ fn is_supported_vp9(vp9: &VP9) -> bool {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use moq_net::Timestamp;
@@ -683,6 +642,14 @@ mod tests {
 		.expect("openh264 encoder")
 	}
 
+	fn kodecs_h264_encoder(size: crate::Size) -> Encoder {
+		Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Named("kodecs-h264".into()),
+			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
+		})
+		.expect("kodecs-h264 encoder")
+	}
+
 	/// The size the gray test stream is encoded at.
 	fn gray_size() -> crate::Size {
 		crate::Size::new(320, 240)
@@ -694,6 +661,16 @@ mod tests {
 		let decoder =
 			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+	}
+
+	#[test]
+	fn kodecs_h264_round_trip() {
+		let decoder = backend::open(
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("kodecs-h264".into())),
+		)
+		.expect("kodecs-h264 decoder");
+		round_trip(kodecs_h264_encoder(gray_size()), decoder, "kodecs-h264");
 	}
 
 	/// A description-less avc1 track from WebCodecs carries Annex-B payloads with
@@ -1342,20 +1319,13 @@ mod tests {
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
 	}
 
-	/// With the OpenH264 fallback compiled in beside the platform's hardware
-	/// codec, automatic selection opens the hardware one to encode and to decode.
-	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
-	#[cfg_attr(
-		target_os = "android",
-		ignore = "needs an Android device or emulator: just rs android-test"
-	)]
+	/// With the OpenH264 fallback compiled in beside VideoToolbox, automatic
+	/// selection opens VideoToolbox to encode and to decode. rs/moq-android-test
+	/// checks the same of MediaCodec on a device.
+	#[cfg(all(feature = "openh264", apple))]
 	#[test]
 	fn auto_prefers_hardware_over_openh264() {
-		let hardware = if cfg!(target_os = "android") {
-			"mediacodec"
-		} else {
-			"videotoolbox"
-		};
+		let hardware = "videotoolbox";
 		// The fallback opens here, so passing it over below is selection's choice.
 		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
 

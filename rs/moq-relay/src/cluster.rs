@@ -1100,7 +1100,9 @@ pub struct Config {
 	/// are later than the route it reads by more than the readers' max age (2 s for readers
 	/// asking none). It recovers a peer that stops delivering without closing, which
 	/// otherwise waits out the idle timeout, or forever while the session stays up.
-	/// Boolean flag, off by default.
+	/// While such a track is read, another publisher at the path is also watched in turn, and
+	/// once the one it reads shows no new frame for that budget while the other advances,
+	/// followers here move to the other. Boolean flag, off by default.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",
@@ -1335,6 +1337,8 @@ struct LanAuth {
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Options {
+	/// Select a source when the origin has no route.
+	pub resolver: Option<origin::Resolver>,
 	/// Session limits for ordinary client sessions.
 	pub client: crate::limits::Client,
 	/// Session and QUIC limits for authenticated peers and outbound cluster links.
@@ -1342,7 +1346,11 @@ pub struct Options {
 	/// Cluster identity, peers, and discovery.
 	pub config: Config,
 
-	/// Shared group pool. `None` uses an unbounded pool with the standard idle window.
+	/// Shared group pool. `None` resolves [`crate::cache::Config::default`], as the relay
+	/// binary runs: a governor targeting 10% of memory free, the standard idle window, a
+	/// 1% budget for consumer pins, and 5 s of history kept behind the live edge of
+	/// every track a client or in-process publisher sends. [`crate::cache::Cache::unbounded`] opts out of all
+	/// of these but the idle window.
 	pub cache: Option<crate::cache::Cache>,
 
 	/// Stats publishing on the cluster's origin. Disabled by default.
@@ -1736,6 +1744,7 @@ impl Leg {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(id, &monitor.state());
+		dial.retired(id);
 	}
 }
 
@@ -1820,31 +1829,7 @@ pub struct Cluster {
 	pub(crate) shared: Arc<Shared>,
 }
 
-/// The serving session's view of one configured outbound cluster peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct OutboundLink {
-	/// Canonical peer identity without credentials, as listed on `/nodes`.
-	pub node: String,
-	/// Our handshake-path address as reported by this peer, if known. The peer may lie.
-	pub observed_address: Option<std::net::SocketAddr>,
-}
-
 impl Cluster {
-	/// Every peer we dial, regardless of its upstream routing policy, including offline peers.
-	///
-	/// During credential renewal only the serving leg reports an address. A replacement
-	/// takes over once it serves. Offline and non-QUIC links report no address.
-	pub fn outbound_links(&self) -> Vec<OutboundLink> {
-		self.shared.nodes.outbound_links()
-	}
-
-	/// Wait until the outbound peers or their observed addresses differ from a previous
-	/// [snapshot](Self::outbound_links). Intermediate changes may coalesce.
-	pub async fn outbound_links_changed(&self, previous: &[OutboundLink]) -> Vec<OutboundLink> {
-		self.shared.nodes.outbound_links_changed(previous).await
-	}
-
 	/// The shared state to configure, copied first so no clone changes.
 	pub(crate) fn shared_mut(&mut self) -> &mut Shared {
 		Arc::make_mut(&mut self.shared)
@@ -2047,13 +2032,13 @@ impl std::fmt::Debug for Admitted {
 #[non_exhaustive]
 pub struct PeerLink {
 	/// Every route this relay offers the peer, hidden ones included.
-	pub publisher: origin::Consumer,
+	publisher: origin::Consumer,
 	/// Where the peer's routes enter the cluster, marked as learned on a peer link.
-	pub subscriber: origin::Producer,
+	subscriber: origin::Producer,
 	/// The [`Options::peer`] session limits.
-	pub limits: moq_net::session::Limits,
+	limits: moq_net::session::Limits,
 	/// The link's presence in the cluster's stats tier.
-	pub stats: moq_net::stats::Session,
+	stats: moq_net::stats::Session,
 	/// The link's count in the relay's drain.
 	serving: crate::shutdown::Serving,
 }
@@ -2095,6 +2080,22 @@ impl Default for PeerLinkConfig {
 }
 
 impl PeerLink {
+	/// Borrow the routes this relay offers the peer.
+	pub fn publisher(&self) -> &origin::Consumer {
+		&self.publisher
+	}
+	/// Borrow the routes imported from the peer.
+	pub fn subscriber(&self) -> &origin::Producer {
+		&self.subscriber
+	}
+	/// Return the session limits for this link.
+	pub fn limits(&self) -> moq_net::session::Limits {
+		self.limits
+	}
+	/// Borrow the stats session for this link.
+	pub fn stats(&self) -> &moq_net::stats::Session {
+		&self.stats
+	}
 	/// Run this link until the [cluster drain](crate::Config::cluster_shutdown) or a terminal reconnect result.
 	///
 	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
@@ -2277,9 +2278,12 @@ impl Cluster {
 	///
 	/// Errors if the `peer.quic` receive window does not fit a QUIC varint,
 	/// `config.tier` is not a valid stats tier, a LAN option is set without
-	/// `--cluster-lan`, or the stats config is invalid.
+	/// `--cluster-lan`, the stats config is invalid, or, with no
+	/// [`Options::cache`], system memory cannot be read or watched for the default
+	/// cache governor.
 	pub fn new(options: Options) -> anyhow::Result<(Self, Driver)> {
 		let Options {
+			resolver,
 			config,
 			cache,
 			client,
@@ -2311,14 +2315,17 @@ impl Cluster {
 				.filter(|max| max.get() <= 32)
 				.context("--cluster-max-hops must be from 1 to 32")?;
 		}
-		if let Some(cache) = cache {
-			origin_config.pool = cache.pool;
-			if let Some(governor) = cache.governor {
-				work.push(Child::new("cache governor", governor));
-			}
+		let cache = match cache {
+			Some(cache) => cache,
+			None => crate::cache::Config::default().init()?,
+		};
+		origin_config.pool = cache.pool;
+		if let Some(governor) = cache.governor {
+			work.push(Child::new("cache governor", governor));
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
+		origin_config.resolver = resolver;
 		origin_config.standby = config.standby;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		let inspection = driver.inspection();
@@ -2469,8 +2476,8 @@ impl Cluster {
 	/// [`Admitted::serve`] enforces the current grant within those bounds, including
 	/// prefixes added by a lease re-check or, with [`auth::Auth::admit`], in-band AUTH.
 	///
-	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
-	/// `request` asks for nor, without one, either direction.
+	/// Fails with [`auth::Error::Forbidden`] when the grant does not allow the role
+	/// `request` asks for or, without one, either direction or a tunnel.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let shutdown = match lease.granted().link {
 			Some(_) => &self.shared.shutdown,
@@ -2493,7 +2500,8 @@ impl Cluster {
 			Some(moq_auth::Role::Subscriber) => subscriber.is_some(),
 			// A direction this relay does not know admits nothing.
 			Some(_) => false,
-			None => publisher.is_some() || subscriber.is_some(),
+			// Tunnel rights alone admit too, unless the origin refused the grant's mounts.
+			None => publisher.is_some() || subscriber.is_some() || (token.tunnels() && self.mounted(token).is_some()),
 		};
 		if !allowed {
 			let wanted = match request.role {
@@ -2516,6 +2524,7 @@ impl Cluster {
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
+			dial = ?token.dial, accept = ?token.accept,
 			"session accepted");
 		let publisher = match request.role {
 			Some(moq_auth::Role::Subscriber) => None,
@@ -3366,7 +3375,7 @@ impl Cluster {
 				Ok(()) => return Ok(()),
 				Err(err) => err,
 			};
-			tracing::warn!(%err, "cluster peer error; will retry");
+			tracing::warn!(%err, peer = %target.key, "cluster peer error; will retry");
 
 			let wait = redial.next(connected, &mut kio::clock::rng());
 			tokio::select! {
@@ -3874,7 +3883,11 @@ impl Driver {
 impl Cluster {
 	/// [`Self::new`] with its [`Driver`] spawned onto the ambient runtime, the way a
 	/// test edge runs it. A failed driver panics its task.
-	pub(crate) fn spawn(options: Options) -> anyhow::Result<Self> {
+	///
+	/// With no cache given, it uses [`crate::cache::Cache::unbounded`] rather than the
+	/// governed default, so a test's evictions never depend on the host's free memory.
+	pub(crate) fn spawn(mut options: Options) -> anyhow::Result<Self> {
+		options.cache.get_or_insert_with(crate::cache::Cache::unbounded);
 		let (cluster, driver) = Self::new(options)?;
 		tokio::spawn(crate::task::boxed(async move {
 			if let Err(err) = driver.run().await {
@@ -3926,7 +3939,7 @@ mod tests {
 	fn programmatic_peers_require_named_stats() {
 		for node in [None, Some(""), Some("west")] {
 			let mut options = Options::default();
-			options.stats.enabled = true;
+			options.stats.mode = Some(crate::stats::Mode::Full);
 			options.stats.node = node.map(str::to_owned);
 			let (cluster, _driver) = Cluster::new(options).unwrap();
 			let cluster = cluster.with_connect(Default::default(), Default::default());
@@ -4200,7 +4213,7 @@ mod tests {
 
 	fn with_stats() -> Options {
 		Options::default().with_stats(crate::stats::Config {
-			enabled: true,
+			mode: Some(crate::stats::Mode::Full),
 			..Default::default()
 		})
 	}
@@ -4215,7 +4228,7 @@ mod tests {
 	#[test]
 	fn invalid_stats_config_errors() {
 		let options = Options::default().with_stats(crate::stats::Config {
-			enabled: true,
+			mode: Some(crate::stats::Mode::Full),
 			interval: Some(Duration::ZERO.into()),
 			..Default::default()
 		});
@@ -4373,7 +4386,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn stats_publishing_lasts_with_the_cluster() {
 		let config = crate::stats::Config {
-			enabled: true,
+			mode: Some(crate::stats::Mode::Full),
 			node: Some("test".to_string()),
 			..Default::default()
 		};
@@ -4930,7 +4943,7 @@ mod tests {
 
 		#[derive(Debug, serde::Deserialize)]
 		struct Doc {
-			#[allow(dead_code, reason = "the test only checks that deserializing fails")]
+			#[expect(dead_code, reason = "the test only checks that deserializing fails")]
 			connect: Vec<Peer>,
 		}
 		let err = toml::from_str::<Doc>("connect = [{ url = \"https://peer.example/\", cost = \"cheap\" }]")
@@ -5153,6 +5166,31 @@ mod tests {
 		assert!(matches!(mesh.poll(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 	}
 
+	/// A cluster given no cache governs its pool toward a memory target, as the relay
+	/// binary does, so an embedder's publishers cannot grow it without bound; the
+	/// unbounded pool is an explicit opt-out.
+	#[tokio::test(start_paused = true)]
+	async fn default_cache_is_governed() {
+		/// The origin pool's byte target once the driver has run its first turns.
+		async fn capacity(options: Options) -> Option<u64> {
+			let (cluster, driver) = Cluster::new(options).expect("cluster");
+			tokio::spawn(driver.run());
+			for _ in 0..16 {
+				tokio::task::yield_now().await;
+			}
+			cluster.origin.config().pool.capacity()
+		}
+
+		assert!(
+			capacity(Options::default()).await.is_some(),
+			"the default pool is unbounded"
+		);
+		assert_eq!(
+			capacity(Options::default().with_cache(crate::cache::Cache::unbounded())).await,
+			None
+		);
+	}
+
 	/// Cache settings land on the one origin serving and stats share. A handle
 	/// cloned at construction stays on that origin.
 	#[tokio::test(start_paused = true)]
@@ -5167,7 +5205,7 @@ mod tests {
 
 		let cluster = Cluster::spawn(Options::new(Config::default()).with_cache(cache).with_stats(
 			crate::stats::Config {
-				enabled: true,
+				mode: Some(crate::stats::Mode::Full),
 				node: Some("test".to_string()),
 				..Default::default()
 			},
@@ -6204,7 +6242,9 @@ mod tests {
 			.expect("cert params")
 			.self_signed(&key)
 			.expect("self-signed cert");
-		let mut tls = rustls::ServerConfig::builder()
+		let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
 			.with_no_client_auth()
 			.with_single_cert(
 				vec![cert.der().clone()],
@@ -6573,7 +6613,7 @@ mod tests {
 		assert_eq!(other.limits.announces, 7, "the peer limits");
 
 		let prefixes = |link: PeerLink| {
-			let mut routes = link.publisher.routes();
+			let mut routes = link.publisher().routes();
 			let mut prefixes = std::iter::from_fn(|| try_next_announced(&mut routes))
 				.map(|announce| announce.prefix.to_string())
 				.collect::<Vec<_>>();

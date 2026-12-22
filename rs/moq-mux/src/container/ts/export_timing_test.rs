@@ -1317,17 +1317,18 @@ async fn a_source_past_the_limit_is_counted() {
 	assert!(stats.release.out_of_tolerance > 0, "not counted");
 }
 
-/// A source 22% slow, as an importer starved of CPU, fails the export within seconds. Past the
-/// limit, a source fails once it has used half the delay however far off it runs; the jitter
-/// buffer's own tests time that at 40 and 400 ppm. On the few floors there are by then, the
-/// video's wandering lead fits its envelope as well as the audio does, and the one measuring
-/// less drift names the rate, so only its order is checked.
+/// A source 22% slow, as an importer starved of CPU, fails the export within seconds: past 0.1 %
+/// off ours it is a feed, whose lag the clock re-acquires behind once, as a pause's, before it
+/// fails on falling the delay behind again. Within that, a source fails once it has used half
+/// the delay; the jitter buffer's own tests time that at 40 and 400 ppm. On the few floors there
+/// are by then, the video's wandering lead fits its envelope as well as the audio does, and the
+/// one measuring less drift names the rate, so only its order is checked.
 #[tokio::test(start_paused = true)]
-#[should_panic(expected = "the source's clock runs -2")]
+#[should_panic(expected = "the source's media runs -2")]
 async fn a_source_far_off_real_time_fails_within_seconds() {
 	let mut live = Live::new(1.0 / 1.22, 0).await;
 	let mut leg = live.join(Duration::ZERO).await;
-	live.run(10_000_000 / VIDEO_US, &mut [&mut leg], |_| false);
+	live.run(20_000_000 / VIDEO_US, &mut [&mut leg], |_| false);
 }
 
 // A padded output writes every slot of its grid, so a sink that stops reading, or reads slower
@@ -1416,6 +1417,43 @@ async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
 		assert!(
 			quiet_after - quiet_before >= Duration::from_secs(3),
 			"{rate} b/s: {quiet_before:?} to {quiet_after:?}"
+		);
+	}
+}
+
+/// Reads late by less than the budget during a source outage catch up on the nulls they owe, so
+/// every PCR through the recovery stays on its byte position (`PCR_accuracy_error`, 500 ns),
+/// which a skip breaks even where it is flagged.
+#[tokio::test(start_paused = true)]
+async fn late_reads_during_an_outage_keep_the_pcr_on_its_bytes() {
+	let mut live = Live::new(1.0, 0).await;
+	let mut leg = live.join(Duration::ZERO).await;
+	live.run(8 * GOP, &mut [&mut leg], |_| false);
+	let from = kio::clock::now();
+	live.fall_silent(3 * DELAY, &mut [&mut leg]);
+	for late in [2 * PCR_INTERVAL, 4 * PCR_INTERVAL, BUDGET - PCR_INTERVAL] {
+		leg.busy = Some(kio::clock::now().saturating_add(late));
+		live.fall_silent(2 * DELAY, &mut [&mut leg]);
+	}
+	let resume = kio::clock::now();
+	live.run(live.tick + 3 * GOP, &mut [&mut leg], |_| false);
+	assert!(
+		leg.units()
+			.iter()
+			.any(|unit| unit.sent > resume && unit.pid == VIDEO_PID),
+		"video resumed"
+	);
+
+	assert_eq!(flagged(&leg, from), 0);
+	let ts: Vec<u8> = leg.out.iter().flat_map(|(_, frame)| frame.payload.to_vec()).collect();
+	let pcrs = super::export_test::pcr_positions(&ts);
+	let (first, base) = pcrs[0];
+	for &(index, pcr) in &pcrs {
+		let at = (index - first) as u128 * 188 * 8 * 27_000_000 / u128::from(MUX_RATE);
+		let off = u128::from(pcr - base).abs_diff(at);
+		assert!(
+			off <= 13,
+			"the PCR at packet {index} is {off} ticks off its byte position"
 		);
 	}
 }

@@ -171,6 +171,13 @@ jobs:
         run: |
           just gh gstreamer cargo zigbuild --locked --release --target "$TARGET.2.34" -p moq-gst
 
+      # Binary redistributions must carry the notices of the third-party code the plugin links.
+      - name: Generate third-party notices
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: just rs notices generate --crate moq-gst --target "$TARGET" --output "$RUNNER_TEMP/THIRD-PARTY-NOTICES"
+
       - name: Package .deb
         shell: bash
         env:
@@ -178,8 +185,8 @@ jobs:
           ARCH: ${{ matrix.deb-arch }}
           PKG_NAME: gstreamer1.0-moq
           PLUGIN_PATH: target/${{ matrix.target }}/release/libgstmoq.so
-          LICENSE_OPUS: LICENSE-OPUS
           PLUGIN_DIR: /usr/lib/${{ matrix.deb-multiarch }}/gstreamer-1.0
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
         run: |
           mkdir -p dist
           just rs package-nfpm packaging/moq-gst/nfpm.yaml deb dist/
@@ -191,8 +198,8 @@ jobs:
           ARCH: ${{ matrix.rpm-arch }}
           PKG_NAME: gstreamer1-moq
           PLUGIN_PATH: target/${{ matrix.target }}/release/libgstmoq.so
-          LICENSE_OPUS: LICENSE-OPUS
           PLUGIN_DIR: /usr/lib64/gstreamer-1.0
+          NOTICES_PATH: ${{ runner.temp }}/THIRD-PARTY-NOTICES
         run: |
           mkdir -p dist
           just rs package-nfpm packaging/moq-gst/nfpm.yaml rpm dist/

@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation, SessionCode } from "../error.ts";
 import { Reader, Writer } from "../stream.ts";
 import * as Varint from "../varint.ts";
@@ -75,6 +76,7 @@ function sessionCode(fn: () => unknown): SessionCode | undefined {
 }
 
 test("USE_VALUE round trips on every draft", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const version of VERSIONS) {
 		const params = new SetupOptions();
 		tokenIntoSetup(params, TOKEN);
@@ -131,6 +133,7 @@ test("an undecodable structure is a formatting error", () => {
 
 /** One credential per connection: a second token is refused, not unioned or dropped. */
 test("two tokens are refused", async () => {
+	onTestFinished(new Manual().install().close);
 	const varint = Varint.encodeLeadingOnes;
 	for (const version of VERSIONS) {
 		const value = [...varint(0x3n), ...varint(TOKEN_OUT_OF_BAND)];

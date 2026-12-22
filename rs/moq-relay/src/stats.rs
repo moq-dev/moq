@@ -51,12 +51,17 @@ pub struct Config {
 	pub registry: moq_net::stats::Config,
 
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
-	/// Defaults to full when stats-enabled is true and off otherwise.
+	/// Defaults to full when stats-enabled is true, else aggregate when internal-listen
+	/// is set, so /metrics counts traffic, and off otherwise. Only mode=off opts out.
+	/// [`Relay::load`](crate::Relay::load) applies this default; an embedder pairing
+	/// [`Cluster::new`](crate::cluster::Cluster::new) with its own internal listener
+	/// sets the mode itself.
 	#[usage(long = "stats-mode", env = "MOQ_STATS_MODE", setting = "stats.mode", value_enum)]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<Mode>,
 
 	/// Enable full publishing. Conflicts with explicit off or aggregate mode.
+	#[deprecated(note = "use stats.mode = Mode::Full instead")]
 	#[usage(
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",
@@ -130,6 +135,10 @@ pub struct Config {
 	pub roots: bool,
 }
 
+#[expect(
+	deprecated,
+	reason = "the legacy stats.enabled field remains as a compatibility input"
+)]
 impl Default for Config {
 	fn default() -> Self {
 		Self {
@@ -146,9 +155,21 @@ impl Default for Config {
 	}
 }
 
+#[expect(
+	deprecated,
+	reason = "the legacy stats.enabled field remains as a compatibility input"
+)]
 impl Config {
 	fn mode(&self) -> Mode {
 		self.mode.unwrap_or(if self.enabled { Mode::Full } else { Mode::Off })
+	}
+
+	/// Collect aggregate totals when an internal listener will serve `/metrics` and
+	/// neither `mode` nor `enabled` chose otherwise, so its counters are not all zero.
+	pub(crate) fn default_mode(&mut self, internal: bool) {
+		if internal && self.mode.is_none() && !self.enabled {
+			self.mode = Some(Mode::Aggregate);
+		}
 	}
 
 	/// The publish interval; `None` keeps the producer's default.

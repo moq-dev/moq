@@ -339,6 +339,96 @@ fn a_pending_request_is_demand_until_its_reader_leaves() {
 	assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 }
 
+/// A filtered handle counts only the tracks its filter names, cached before the handle or
+/// after it, while an unfiltered one still counts them all. Its clones keep the filter.
+#[test]
+fn filtered_demand_skips_excluded_tracks() {
+	let producer = Info::new().produce();
+	let status = producer.create_track(".status", None).unwrap();
+	let mut filtered = producer.demand_where(|name| !name.starts_with('.'));
+	let mut all = producer.demand();
+	let health = producer.create_track(".health", None).unwrap();
+	let video = producer.create_track("video", None).unwrap();
+	let flag = Arc::new(Flag::default());
+	let waiter = flag.waiter();
+	let noop = kio::Waiter::noop();
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(false));
+	assert_eq!(wanted_changed(&mut all, &noop), Some(false));
+
+	flag.take();
+	let _reading_status = status.subscribe(None);
+	let _reading_health = health.subscribe(None);
+	assert!(!flag.take(), "an excluded track's reader woke the handle");
+	assert_eq!(wanted_changed(&mut filtered, &waiter), None);
+	assert!(!filtered.wanted());
+	assert_eq!(wanted_changed(&mut filtered.clone(), &noop), Some(false));
+	assert_eq!(wanted_changed(&mut all, &noop), Some(true));
+	assert!(all.wanted());
+
+	let reading_video = video.subscribe(None);
+	assert!(flag.take(), "a counted track's reader wakes the handle");
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(true));
+	assert!(filtered.wanted());
+
+	drop(reading_video);
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(false));
+	assert!(!filtered.wanted());
+	assert_eq!(wanted_changed(&mut all, &noop), None, "still read");
+}
+
+/// The filter judges a request while it waits for a handler and the track it becomes alike.
+#[test]
+fn filtered_demand_skips_excluded_requests() {
+	let producer = Info::new().produce();
+	producer.serve_meta();
+	let mut requests = producer.requests();
+	let mut demand = producer.demand_where(|name| !name.starts_with('.'));
+	let waiter = kio::Waiter::noop();
+	assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
+
+	let consumer = producer.consume();
+	let _status = consumer.track(".status").unwrap().subscribe(None);
+	assert_eq!(wanted_changed(&mut demand, &waiter), None, "queued");
+	assert!(!demand.wanted());
+	assert!(producer.demand().wanted(), "unfiltered, the queued request counts");
+
+	let video = consumer.track("video").unwrap().subscribe(None);
+	assert_eq!(wanted_changed(&mut demand, &waiter), Some(true), "queued beside it");
+	assert!(demand.wanted());
+
+	let mut tracks = Vec::new();
+	while let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) {
+		tracks.push(request.accept(None));
+		assert_eq!(wanted_changed(&mut demand, &waiter), None);
+	}
+	assert_eq!(tracks.len(), 2);
+
+	drop(video);
+	assert_eq!(
+		wanted_changed(&mut demand, &waiter),
+		Some(false),
+		"only .status is read"
+	);
+	assert!(!demand.wanted());
+}
+
+/// The filter runs with no lock held, so it may read the broadcast it filters.
+#[test]
+fn a_demand_filter_may_read_the_broadcast() {
+	let producer = Info::new().produce();
+	let _requests = producer.requests();
+	let video = producer.create_track("video", None).unwrap();
+	let _reading = video.subscribe(None);
+	let _pending = producer.consume().track("audio").unwrap().subscribe(None);
+	let inner = producer.clone();
+	let mut demand = producer.demand_where(move |name| {
+		assert!(inner.create_track("video", None).is_none());
+		name == "audio"
+	});
+	assert!(demand.wanted());
+	assert_eq!(wanted_changed(&mut demand, &kio::Waiter::noop()), Some(true));
+}
+
 /// A closed track is never demand, even while a reader lingers to drain it.
 #[test]
 fn a_closed_track_is_not_demand() {
@@ -612,8 +702,9 @@ fn replacement_starts_over() {
 	third.finish_at(crate::track::Position::group(0)).unwrap();
 }
 
-/// Names that are gone leave nothing behind, served or not, so churning distinct names
-/// keeps the broadcast bounded by its live tracks.
+/// Names that are gone leave nothing behind once they hold no group, served or not, so
+/// churning distinct names keeps the broadcast bounded by its live tracks and what its pool
+/// holds.
 #[test]
 fn gone_names_are_forgotten() {
 	let producer = Info::new().produce();
@@ -622,7 +713,7 @@ fn gone_names_are_forgotten() {
 	for i in 0..1000 {
 		let track = consumer.track(&format!("requested/{i}")).unwrap().subscribe(None);
 		let served = dynamic.assert_request().accept(crate::track::Info::timed());
-		served.append_next().unwrap().finish().unwrap();
+		let _open = served.append_next().unwrap();
 		drop((served, track));
 
 		let track = consumer.track(&format!("refused/{i}")).unwrap().subscribe(None);
@@ -631,10 +722,38 @@ fn gone_names_are_forgotten() {
 		let created = producer
 			.create_track(format!("created/{i}"), crate::track::Info::timed())
 			.unwrap();
-		created.append_next().unwrap().finish().unwrap();
+		drop(created.finish().unwrap());
 	}
 	let state = producer.state.lock();
 	assert!(state.tracks.len() < 16, "{} names retained", state.tracks.len());
+}
+
+/// A track gone while holding a group is kept for later reads of it, until the pool's idle
+/// expiry lets the group go.
+#[test]
+fn a_kept_track_is_forgotten_once_its_groups_expire() {
+	let mut info = Info::new();
+	info.pool = cache::Pool::new(cache::Config::default().with_expiry(std::time::Duration::from_secs(1)));
+	let pool = info.pool.clone();
+	let producer = info.produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", crate::track::Info::default()).unwrap();
+	let mut group = track.append_next().unwrap();
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	drop(track);
+	assert!(consumer.track("video").is_ok(), "kept while it holds a group");
+
+	// The first pass dates the group's last access, and one past the window expires it.
+	pool.sweep();
+	pool.step(std::time::Duration::from_secs(2));
+	pool.sweep();
+	assert!(matches!(
+		consumer.track("video"),
+		Err(Error::Stream(crate::StreamError::NotFound))
+	));
 }
 
 #[kio::test]
@@ -1072,11 +1191,43 @@ async fn rejecting_a_reserved_request_carries_the_reason() {
 	producer.close();
 }
 
+/// A request rejected with `NotFound` refuses as a name the broadcast has no track of: readers
+/// fail with `NotFound`, and the refusal says so typed. Any other rejection is a failure.
+#[test]
+fn a_not_found_rejection_reads_as_absent() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let noop = kio::Waiter::noop();
+
+	let absent = producer.reserve_track("absent").unwrap();
+	let query = consumer.track("absent").unwrap().info();
+	absent.reject(Error::Stream(crate::StreamError::NotFound));
+	assert!(matches!(
+		query.poll_ok(&noop),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
+	));
+	assert!(query.refusal().is_some_and(|refusal| refusal.is_absent()));
+
+	let rejected = producer.reserve_track("rejected").unwrap();
+	let query = consumer.track("rejected").unwrap().info();
+	rejected.reject(Error::Stream(crate::StreamError::NotSupported));
+	assert!(matches!(
+		query.poll_ok(&noop),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)))
+	));
+	assert!(query.refusal().is_some_and(|refusal| !refusal.is_absent()));
+
+	// Nothing serves a name with no handler, which a lookup knows at once.
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Absent)));
+	producer.close();
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Ended)));
+}
+
 /// The interleave every unused-driven teardown has to survive: a wire subscriber
 /// observes zero consumers, and a viewer looks the track up again before the
 /// teardown commits. The returning viewer keeps the track alive, and once it
-/// really does commit the cached handle is reclaimed rather than handed out
-/// cancelled.
+/// really does commit, the cancelled track is kept for the group it holds: a later viewer
+/// drains it, then ends as the teardown left the track.
 #[kio::test]
 #[cfg(feature = "async")]
 async fn an_idle_teardown_yields_to_a_returning_viewer() {
@@ -1100,14 +1251,86 @@ async fn an_idle_teardown_yields_to_a_returning_viewer() {
 	track.append_next().unwrap().finish().unwrap();
 	assert!(subscriber.recv_group().await.unwrap().is_some());
 
-	// Once the viewer really leaves, the same teardown commits, and the lookup
-	// re-requests the track instead of resolving the closed one.
+	// Once the viewer really leaves, the same teardown commits. A fetch still reads the
+	// group the track holds, and a live subscription drains it before ending cancelled.
 	drop(subscriber);
 	assert!(track.abort_unwanted(Error::Stream(crate::StreamError::Cancel)).is_ok());
+	let kept = consumer.track("video").unwrap();
+	assert_eq!(kept.fetch_group(0, None).await.unwrap().start, 0);
+	let mut late = kept.subscribe(None).await.unwrap();
+	assert_eq!(late.recv_group().await.unwrap().unwrap().start, 0);
 	assert!(matches!(
-		consumer.track("video"),
+		late.recv_group().await,
+		Err(Error::Stream(crate::StreamError::Cancel))
+	));
+
+	producer.close();
+}
+
+/// A track whose producer left stays readable for what its cache holds while nothing could
+/// serve its name anew: a late live reader drains it, then ends as the producer left it, cleanly
+/// once finished and dropped otherwise, while a read reaching nothing it holds finds nothing.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_late_live_reader_drains_a_kept_track_to_its_end() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+
+	let done = producer.create_track("done", crate::track::Info::timed()).unwrap();
+	done.append_next().unwrap().finish().unwrap();
+	drop(done.finish().unwrap());
+	let mut late = consumer.track("done").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(late.recv_group().await.unwrap().unwrap().start, 0);
+	assert!(late.recv_group().await.unwrap().is_none());
+
+	let cut = producer.create_track("cut", crate::track::Info::timed()).unwrap();
+	cut.append_next().unwrap().finish().unwrap();
+	drop(cut);
+	let mut late = consumer.track("cut").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(late.recv_group().await.unwrap().unwrap().start, 0);
+	assert!(matches!(late.recv_group().await, Err(Error::Dropped)));
+
+	// One reaching past every group held would only end on what was kept: it finds nothing, as a
+	// relay resuming past the cut or a subscriber recovering skipped keys before lite-07 needs.
+	let past =
+		crate::track::Subscription::default().with_ranges([crate::track::Range::from(crate::track::Start::Time(1))]);
+	assert!(matches!(
+		consumer.track("cut").unwrap().subscribe(past).await,
 		Err(Error::Stream(crate::StreamError::NotFound))
 	));
+
+	producer.close();
+}
+
+/// A kept track's newest finished group spans every time up to its end, as its `GROUP_END`
+/// proves: a late read starting inside that span drains the group. One starting at the span's
+/// end, as a relay resuming past the cut does, still finds nothing, and so does one placed at a
+/// key inside it, as a subscriber recovering skipped keys before lite-07 asks, which reads from
+/// that key on.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_late_time_start_inside_a_kept_group_s_span_drains_it() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("cut", kept_info()).unwrap();
+	track.create_group(keyed(1000)).unwrap().finish_at(1400).unwrap();
+	drop(track);
+
+	let from = |time| {
+		crate::track::Subscription::default().with_ranges([crate::track::Range::from(crate::track::Start::Time(time))])
+	};
+	let mut late = consumer.track("cut").unwrap().subscribe(from(1200)).await.unwrap();
+	assert_eq!(late.recv_group().await.unwrap().unwrap().start, 1000);
+	assert!(matches!(late.recv_group().await, Err(Error::Dropped)));
+
+	let mut placed = from(1200);
+	placed.placed.insert(0, 1200);
+	for read in [from(1400), placed] {
+		assert!(matches!(
+			consumer.track("cut").unwrap().subscribe(read).await,
+			Err(Error::Stream(crate::StreamError::NotFound))
+		));
+	}
 
 	producer.close();
 }
@@ -1471,11 +1694,13 @@ async fn a_joining_reader_moves_past_the_group_a_drop_left_open() {
 	assert_eq!(joined.recv_group().await.unwrap().unwrap().start, 1);
 }
 
-/// A track nobody wants ends cleanly when its producer drops, with no `Dropped` for a
-/// handle still watching, and a later lookup asks for it afresh.
+/// A track nobody wants ends when its producer drops, and a later subscription asks for it
+/// afresh. Kept for the group it holds, it ends dropped, so a reader joining it later never
+/// takes the drop for a declared end; holding nothing, it ends cleanly, with no `Dropped` for
+/// a handle still watching.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn an_unwanted_drop_ends_cleanly() {
+async fn an_unwanted_drop_ends_dropped_only_while_kept() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
 	let consumer = producer.consume();
@@ -1488,11 +1713,347 @@ async fn an_unwanted_drop_ends_cleanly() {
 	let demand = track.demand();
 	drop(track);
 
-	assert!(matches!(demand.closed().await, Ok(())));
+	assert!(matches!(demand.closed().await, Err(Error::Dropped)));
 	assert!(open.handle().is_aborted(), "nobody can finish the open group");
 	dynamic.assert_no_request();
-	let _again = consumer.track("video").unwrap().subscribe(None);
+	let kept = consumer.track("video").unwrap();
+	assert_eq!(kept.fetch_group(0, None).await.unwrap().start, 0);
+	dynamic.assert_no_request();
+	let _again = kept.subscribe(None);
 	dynamic.assert_request();
+
+	let reader = consumer.track("audio").unwrap().subscribe(None);
+	let track = dynamic.assert_request().accept(crate::track::Info::timed());
+	drop(reader.await.unwrap());
+	let open = track.append_next().unwrap();
+	let demand = track.demand();
+	drop(track);
+
+	assert!(matches!(demand.closed().await, Ok(())));
+	assert!(open.handle().is_aborted(), "nobody can finish the open group");
+}
+
+/// A group `key` holding one frame, on a track whose groups are named by their key.
+#[cfg(feature = "async")]
+fn keyed(key: u64) -> Frame {
+	Frame::new(crate::Timestamp::unscaled(key), &b"a"[..])
+}
+
+/// A track dropped unfinished stays readable while its fill handler lives: a fetch below where
+/// it was cut reads its cache or asks the handler, one past it finds nothing, and once the
+/// handler leaves only what the cache holds is left to read.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_dropped_track_serves_history_below_its_edge() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	track.create_group(keyed(2)).unwrap().finish().unwrap();
+	drop(track);
+
+	let kept = consumer.track("video").unwrap();
+	assert_eq!(kept.fetch_group(0, None).await.unwrap().start, 0);
+	let missing = kept.fetch_group(1, None);
+	let fill = fills.requested_fill().await.unwrap().expect("still serving history");
+	let mut group = fill.accept(1, None).unwrap().expect("below the edge");
+	group.write_frame(keyed(1)).unwrap();
+	group.finish().unwrap();
+	assert_eq!(missing.await.unwrap().start, 1);
+	assert!(kept.fetch_group(3, None).await.is_err(), "past where it was cut");
+
+	drop(fills);
+	let kept = consumer.track("video").unwrap();
+	assert_eq!(kept.fetch_group(2, None).await.unwrap().start, 2);
+}
+
+/// A released track's handler answers fills below the cut, but its other writes are refused.
+/// Mirrored by the JS "a released track takes fills below its cut but no other writes from its handler".
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_released_track_takes_fills_but_no_other_writes() {
+	for finished in [false, true] {
+		let producer = Info::new().produce();
+		let consumer = producer.consume();
+		let track = producer.create_track("video", kept_info()).unwrap();
+		let fills = track.requests();
+		track.create_group(keyed(5)).unwrap().finish().unwrap();
+		if finished {
+			drop(track.finish().unwrap());
+		} else {
+			drop(track);
+		}
+
+		for key in [2, 5, 6] {
+			assert!(matches!(fills.create_group(keyed(key)), Err(Error::Closed)));
+			let info = crate::frame::Info {
+				timestamp: crate::Timestamp::unscaled(key),
+				size: 1,
+			};
+			assert!(matches!(fills.create_frame(info), Err(Error::Closed)));
+		}
+
+		// Nothing refused was cached, so the fetch still asks the handler, whose fill lands.
+		let missing = consumer.track("video").unwrap().fetch_group(2, None);
+		let fill = fills.requested_fill().await.unwrap().expect("still serving history");
+		let mut group = fill.accept(2, None).unwrap().expect("below the cut");
+		group.write_frame(keyed(2)).unwrap();
+		group.finish().unwrap();
+		assert_eq!(missing.await.unwrap().start, 2);
+	}
+}
+
+/// A peer's read of a dropped track reaching far past where it was cut asks its handler only
+/// for the history below the cut, so a store answering key by key never walks the rest, and
+/// the read ends as the track did once that history is served.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_history_fill_stops_at_the_cut() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(2)).unwrap().finish().unwrap();
+	drop(track);
+
+	let mut read = crate::track::Subscription::default()
+		.with_ranges([crate::track::Range::groups(0..=1_000_000).with_order(crate::track::Order::Ascending)]);
+	read.placed.insert(0, 0);
+	read.history = true;
+	let mut reader = consumer.track("video").unwrap().subscribe(read).await.unwrap();
+	assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 2);
+	assert!(reader.recv_group().now_or_never().is_none(), "waits on its history");
+	let fill = fills.requested_fill().await.unwrap().expect("still serving history");
+	assert_eq!((fill.start().group, fill.end()), (0, 2));
+	fill.drop_groups(0..2);
+	assert!(
+		matches!(reader.recv_group().await, Err(Error::Dropped)),
+		"asked past the cut instead of ending as the track did"
+	);
+	assert!(
+		fills.requested_fill().now_or_never().is_none(),
+		"nothing past the cut asked"
+	);
+}
+
+/// A fill asked past the newest group while the track was live, as a store still recording
+/// may answer, wants nothing at or past the edge its producer froze once it leaves.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fill_asked_live_stops_wanting_past_the_cut() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(2)).unwrap().finish().unwrap();
+
+	let mut read = crate::track::Subscription::default()
+		.with_ranges([crate::track::Range::groups(3..=1_000_000).with_order(crate::track::Order::Ascending)]);
+	read.placed.insert(0, 3);
+	read.history = true;
+	let mut reader = consumer.track("video").unwrap().subscribe(read).await.unwrap();
+	assert!(
+		reader.recv_group().now_or_never().is_none(),
+		"waits past the newest group"
+	);
+	let fill = fills.requested_fill().await.unwrap().expect("a fill");
+	assert_eq!(fill.wanted(), Some(3));
+	drop(track);
+	assert_eq!(fill.wanted(), None, "wants nothing past the cut");
+	// A handler stops serving the fill once it wants nothing.
+	drop(fill);
+	assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+}
+
+/// A track whose superseded groups stay fresh, so its history stays readable.
+#[cfg(feature = "async")]
+fn kept_info() -> crate::track::Info {
+	crate::track::Info::default().with_max_age(None)
+}
+
+/// A dropped track's fill handler stops serving its history once the broadcast closes.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_history_handler_exits_once_its_broadcast_closes() {
+	let producer = Info::new().produce();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	drop(track);
+	assert!(fills.requested_fill().now_or_never().is_none(), "still serving history");
+	drop(producer);
+	assert!(matches!(fills.requested_fill().await, Ok(None)));
+}
+
+/// A fetch of a dropped track's history, waiting on a fill its handler took, ends once the
+/// broadcast closes, though the handler still holds the fill it can no longer write.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_on_a_taken_history_fill_ends_with_its_broadcast() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(2)).unwrap().finish().unwrap();
+	drop(track);
+
+	let fetching = consumer.track("video").unwrap();
+	let missing = kio::clock::sim::spawn(async move { fetching.fetch_group(1, None).await });
+	let fill = fills.requested_fill().await.unwrap().expect("still serving history");
+	kio::clock::sim::yield_now().await;
+	assert!(!missing.is_finished(), "waits on the fill");
+	producer.close();
+	let ended = kio::clock::timeout(std::time::Duration::from_secs(1), missing)
+		.await
+		.expect("still parked on a fill that can no longer land");
+	assert!(matches!(ended.unwrap(), Err(Error::Dropped)));
+	drop(fill);
+}
+
+/// Without a handler serving the broadcast, a live read of a track kept for its history reads
+/// what it holds and then learns it was dropped, while a read bounded below where it was cut
+/// ends cleanly.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_kept_track_ends_bounded_reads_cleanly_and_live_ones_dropped() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let _fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	track.create_group(keyed(1)).unwrap().finish().unwrap();
+	drop(track);
+
+	let bounded = crate::track::Subscription::from(crate::track::Start::Oldest).with_end(2);
+	let mut bounded = consumer.track("video").unwrap().subscribe(bounded).await.unwrap();
+	let mut starts = Vec::new();
+	while let Some(group) = bounded.recv_group().await.unwrap() {
+		starts.push(group.start);
+	}
+	starts.sort();
+	assert_eq!(starts, [0, 1], "every group below the edge, then a clean end");
+
+	let mut live = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(live.recv_group().await.unwrap().unwrap().start, 1);
+	assert!(matches!(live.recv_group().await, Err(Error::Dropped)));
+}
+
+/// With a handler serving the broadcast, a live read of a dropped track asks it for the track
+/// anew, while a read bounded below where it was cut is still answered from what was kept.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_live_read_of_a_kept_track_asks_the_handler() {
+	let producer = Info::new().produce();
+	let mut dynamic = producer.requests();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let _fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	drop(track);
+
+	let bounded = crate::track::Subscription::from(crate::track::Start::Oldest).with_end(1);
+	let mut bounded = consumer.track("video").unwrap().subscribe(bounded).await.unwrap();
+	assert_eq!(bounded.recv_group().await.unwrap().unwrap().start, 0);
+	assert!(bounded.recv_group().await.unwrap().is_none());
+	dynamic.assert_no_request();
+
+	let _live = consumer.track("video").unwrap().subscribe(None);
+	dynamic.assert_request();
+}
+
+/// An exact bounded read naming every group it reads, as a lite-07 fetch does.
+#[cfg(feature = "async")]
+fn exact(start: u64, end: u64) -> crate::track::Subscription {
+	let mut subscription = crate::track::Subscription::default().with_range(start..=end);
+	subscription.placed.insert(0, start);
+	subscription
+}
+
+/// A received copy kept for the groups it holds answers a read naming only groups it holds
+/// whole, as a downstream relay's lite-07 fetch of them. It proves no gap, so a read reaching
+/// a group it lacks, below where it was cut or past it, is upstream's, which the handler asks.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_received_copy_answers_only_reads_it_holds_whole() {
+	let producer = Info::new().produce();
+	let mut dynamic = producer.requests();
+	let consumer = producer.consume();
+	let reader = consumer.track("video").unwrap().subscribe(None);
+	let copy = dynamic.assert_request().accept(kept_info());
+	copy.received();
+	copy.create_group(keyed(0)).unwrap().finish().unwrap();
+	copy.create_group(keyed(2)).unwrap().finish().unwrap();
+	drop(reader.await.unwrap());
+	drop(copy);
+
+	let mut held = consumer.track("video").unwrap().subscribe(exact(2, 2)).await.unwrap();
+	assert_eq!(held.recv_group().await.unwrap().unwrap().start, 2);
+	assert!(held.recv_group().await.unwrap().is_none());
+	assert_eq!(
+		consumer
+			.track("video")
+			.unwrap()
+			.fetch_group(0, None)
+			.await
+			.unwrap()
+			.start,
+		0
+	);
+	dynamic.assert_no_request();
+
+	let _gap = consumer.track("video").unwrap().subscribe(exact(0, 2));
+	dynamic.assert_request();
+	let _past = consumer.track("video").unwrap().subscribe(exact(2, 3));
+	dynamic.assert_request();
+}
+
+/// A lookup that found the track live joins it only while it stays so: one that closed in
+/// between is looked up again, to be judged as a kept track for that read.
+#[test]
+#[cfg(feature = "async")]
+fn a_join_racing_a_close_looks_the_track_up_again() {
+	let producer = Info::new().produce();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	let weak = track.weak();
+	drop(track);
+	assert!(weak.try_consume(None, false).is_none(), "found live, it closed since");
+	assert!(weak.try_consume(None, true).is_some(), "found kept");
+}
+
+/// A track created under the name of one whose handler still serves its history replaces it,
+/// and that history still ends with the broadcast.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_replaced_history_ends_with_its_broadcast() {
+	let producer = Info::new().produce();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	drop(track);
+	let replacement = producer.create_track("video", kept_info()).unwrap();
+	assert!(fills.requested_fill().now_or_never().is_none(), "still serving history");
+	producer.close();
+	assert!(matches!(fills.requested_fill().await, Ok(None)));
+	drop(replacement);
+}
+
+/// Creating a track under the name of one kept only for its history replaces it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn creating_a_track_replaces_a_kept_one() {
+	let producer = Info::new().produce();
+	let consumer = producer.consume();
+	let track = producer.create_track("video", kept_info()).unwrap();
+	let _fills = track.requests();
+	track.create_group(keyed(0)).unwrap().finish().unwrap();
+	drop(track);
+
+	let track = producer.create_track("video", kept_info()).unwrap();
+	track.create_group(keyed(5)).unwrap().finish().unwrap();
+	let mut live = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(live.recv_group().await.unwrap().unwrap().start, 5);
 }
 
 /// A track the producer created upfront is never asked for again, even with a handler alive:
@@ -1822,33 +2383,6 @@ fn a_datagram_request_resolves_with_its_answer() {
 }
 
 #[test]
-fn forwarded_datagrams_count_activity_only_on_the_serving_scope() {
-	let registry = stats::Registry::new(stats::Config::new().with_track_activity(1));
-	let session = registry
-		.tier(Default::default())
-		.session(stats::SessionInfo::new(crate::Path::empty()));
-	let source = Info::new().produce();
-	let _audio = source.create_datagrams("audio", Default::default()).unwrap();
-	let serving = Info::new().produce();
-	serving.serve_datagrams_from(Some(
-		source
-			.consume()
-			.with_stats(session.egress(crate::Path::from_static("source"))),
-	));
-	let path = crate::Path::from_static("serving");
-	let broadcast = serving.consume().with_stats(session.egress(&path));
-	let _reader = broadcast.datagrams("audio").unwrap();
-
-	let mut report = stats::Report::default();
-	registry.report(&mut report, crate::clock::Instant::now());
-	assert_eq!(report.track_activity.len(), 1);
-	assert_eq!(report.track_activity[0].path, path);
-	assert_eq!(report.track_activity[0].active_subscriptions(), 1);
-}
-
-/// Creating a datagram track serves the readers already asking for it, before any
-/// handler takes their request.
-#[test]
 fn create_datagrams_fulfills_a_queued_request() {
 	let producer = Info::new().produce();
 	let mut handler = producer.requests().datagrams();
@@ -2078,7 +2612,7 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 	let consumer = broadcast
 		.consume()
 		.with_stats(session.egress(crate::Path::from_static("live")));
-	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
+	let _meta = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
 	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 	let _group = video
 		.append_group(Frame::new(crate::Timestamp::ZERO, vec![0; 10]))

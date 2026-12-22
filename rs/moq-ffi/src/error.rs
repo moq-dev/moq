@@ -499,7 +499,7 @@ impl From<moq_net::Error> for MoqError {
 			moq_net::Error::IdleTimeout => Self::Transport {
 				reason: "transport idle timeout".into(),
 			},
-			moq_net::Error::Stream(moq_net::StreamError::NotFound) => Self::NotFound,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip) => Self::NotFound,
 			moq_net::Error::Dropped => Self::Dropped,
 			// The session behind a track or group ended, here or at a peer: a clean session
 			// close, or a SESSION_CLOSED reset, which carries no reason to report.

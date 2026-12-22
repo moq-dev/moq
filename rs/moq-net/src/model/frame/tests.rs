@@ -118,7 +118,7 @@ fn simultaneous_deliveries_publish_one_segmented_payload() {
 	const ROUNDS: usize = 12;
 	let payload = pattern(0, SIZE);
 	for grow in [false, true] {
-		let a = FrameBuf::with_growth(SIZE, grow);
+		let a = FrameBuf::with_growth(SIZE, grow, false);
 		let b = a.fork();
 		let barrier = std::sync::Barrier::new(2);
 		std::thread::scope(|scope| {
@@ -187,7 +187,7 @@ fn a_creator_alone_publishes_and_releases_without_attaching() {
 	a.append(b"abcd").unwrap();
 	assert_eq!(a.shared_written(Ordering::Acquire), 4);
 	a.release(active.unwrap());
-	assert!(!a.content.attached.load(Ordering::Relaxed));
+	assert!(!a.content.handoff.attached());
 	drop(budget.reserve(8).expect("the creator's reservation returned"));
 
 	let (a, active) = FrameBuf::admitted(8, &budget);
@@ -269,11 +269,13 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	let active = a.admit(&Budget::new(0)).unwrap();
 	a.append(b"abcd").unwrap();
 	assert_eq!(pool.used(), baseline, "the content has not attached its account yet");
+	// The storage the first bytes allocated, besides the bytes themselves.
+	let storage = a.content.storage_heap() as u64;
 	a.bill_content(charge.extra());
 	a.bill_view(charge.extra());
 	assert_eq!(
 		pool.used(),
-		baseline + FrameBuf::CONTENT_HEAP as u64 + 4,
+		baseline + FrameBuf::CONTENT_HEAP as u64 + storage + 4,
 		"the creating delivery's progress is billed with its content"
 	);
 	let b = a.fork();
@@ -281,7 +283,7 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 	b.bill_view(charge.extra());
 	let reader = b.clone();
 	reader.bill_view(charge.extra());
-	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64;
+	let metadata = (FrameBuf::CONTENT_HEAP + FrameBuf::VIEW_HEAP) as u64 + storage;
 	assert_eq!(
 		pool.used(),
 		baseline + metadata + 4,
@@ -294,6 +296,8 @@ fn canonical_and_delivery_charges_follow_their_last_owners() {
 		"overlap contributes only two new bytes"
 	);
 	a.append(b"efgh").unwrap();
+	// Completing a chained frame seals its segment into a list.
+	let metadata = metadata + a.content.storage_heap() as u64 - storage;
 	assert_eq!(pool.used(), baseline + metadata + 8);
 	a.release(active);
 	drop(a);
@@ -411,8 +415,8 @@ fn growing_buffer_reads_across_threads() {
 fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 	let segment = match buf.content.storage.get() {
 		Some(FrameStorage::Fixed { segment, .. }) => segment.clone(),
-		Some(FrameStorage::Growing(open)) => open.lock().unwrap().segment.clone(),
-		Some(FrameStorage::Chain(segments)) => segments.lock().unwrap().open.as_ref().unwrap().segment.clone(),
+		Some(FrameStorage::Growing(open)) => open.lock().segment.clone(),
+		Some(FrameStorage::Chain(segments)) => segments.lock().open.as_ref().unwrap().segment.clone(),
 		_ => panic!("no segment is being written"),
 	};
 	Arc::downgrade(&segment)
@@ -426,7 +430,7 @@ fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 fn readers_share_one_owner_per_publication() {
 	for (size, grow) in [(16, false), (16, true), (SEGMENT + 16, false), (SEGMENT + 16, true)] {
 		let case = format!("size={size} grow={grow}");
-		let buf = FrameBuf::with_growth(size, grow);
+		let buf = FrameBuf::with_growth(size, grow, false);
 		buf.append(b"abcd").unwrap();
 		let segment = open_segment(&buf);
 		let first: Vec<Bytes> = (0..8).map(|_| buf.slice(0, 4)).collect();
@@ -463,7 +467,7 @@ fn chain_allocates_a_segment_at_a_time() {
 	let payload = pattern(0, SIZE);
 
 	for grow in [false, true] {
-		let buf = FrameBuf::with_growth(SIZE, grow);
+		let buf = FrameBuf::with_growth(SIZE, grow, false);
 		let mut read = 0;
 		for chunk in payload.chunks(CHUNK) {
 			buf.append(chunk).unwrap();

@@ -1,6 +1,6 @@
 import { Unsupported } from "../auth.ts";
 import { type AuthWire, decodePrefixes, encodePrefixes, type WireGrant, type WireReply } from "../auth_session.ts";
-import { ProtocolViolation, peerEnded, SessionCode, SessionError } from "../error.ts";
+import { ProtocolViolation, peerEnded, SessionCode, SessionError, StreamCode, StreamError } from "../error.ts";
 import type * as Path from "../path.ts";
 import { type Reader, Stream, type Writer } from "../stream.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
@@ -181,11 +181,27 @@ export class LiteAuthWire implements AuthWire {
 		this.#version = version;
 	}
 
-	async present(token: Uint8Array): Promise<Stream> {
-		const stream = await Stream.open(this.#quic, { version: this.#version });
-		await stream.writer.u53(StreamId.Auth);
-		await new AuthMessage(token).encode(stream.writer, this.#version);
-		return stream;
+	async present(token: Uint8Array, signal: AbortSignal): Promise<Stream | undefined> {
+		const stream = await Stream.tryOpen(this.#quic, { version: this.#version, signal });
+		if (!stream) return undefined;
+		// A withdrawal resets the stream: one that raced the admission before a byte went out,
+		// one while the token waits for send credit.
+		const abort = () => stream.abort(new StreamError(StreamCode.Cancel, { message: "cancel" }));
+		if (signal.aborted) {
+			abort();
+			return undefined;
+		}
+		signal.addEventListener("abort", abort, { once: true });
+		try {
+			await stream.writer.u53(StreamId.Auth);
+			await new AuthMessage(token).encode(stream.writer, this.#version);
+		} catch (err) {
+			if (signal.aborted) return undefined;
+			throw err;
+		} finally {
+			signal.removeEventListener("abort", abort);
+		}
+		return signal.aborted ? undefined : stream;
 	}
 
 	gone(err: unknown): boolean {

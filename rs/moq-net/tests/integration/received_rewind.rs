@@ -47,7 +47,7 @@ async fn relay(upstream: &str, downstream: &str) -> (Option<moq_net::Timescale>,
 	let broadcast = publisher
 		.route("bcast", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
-	let track = broadcast
+	let mut track = broadcast
 		.broadcast()
 		.create_track(
 			"data",
@@ -80,50 +80,59 @@ async fn relay(upstream: &str, downstream: &str) -> (Option<moq_net::Timescale>,
 	let subscription = Subscription::default()
 		.with_ranges([moq_net::track::Range::ALL])
 		.with_max(BUDGET);
-	let reader = kio::clock::sim::spawn(async move {
-		let mut sub = remote
-			.track("data")
-			.unwrap()
-			.subscribe(subscription)
-			.await
-			.expect("subscribe");
-		let timescale = sub.info().timescale;
-		let mut got = Vec::new();
-		loop {
-			let next = kio::clock::timeout(TIMEOUT, sub.recv_group())
-				.await
-				.expect("recv_group timed out");
-			let Some(mut group) = next.expect("recv_group") else {
-				break;
-			};
-			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
-				.await
-				.expect("read_frame timed out")
-				.map(|frame| frame.expect("a frame").timestamp);
-			got.push((group.start, read));
-		}
-		(timescale, got)
-	});
-
-	kio::clock::timeout(TIMEOUT, crate::support::wanted(track.demand()))
+	let mut sub = kio::clock::timeout(TIMEOUT, remote.track("data").unwrap().subscribe(subscription))
 		.await
-		.expect("no subscriber appeared")
-		.unwrap();
-	kio::clock::sleep(Duration::from_millis(10)).await;
+		.expect("subscribe timed out")
+		.expect("subscribe");
+	let timescale = sub.info().timescale;
+	let mut got = Vec::new();
+
+	// An IETF live join first attaches the route, then resolves its filter. Wait
+	// until it asks from zero on the empty track, before 1000 can become its floor.
+	kio::clock::timeout(TIMEOUT, async {
+		loop {
+			if let Some(demand) = track.subscription_changed().await.unwrap()
+				&& demand.ranges.iter().any(|range| {
+					matches!(
+						range.start,
+						moq_net::track::Start::Time(0) | moq_net::track::Start::Oldest
+					)
+				}) {
+				break;
+			}
+		}
+	})
+	.await
+	.expect("no subscription from zero");
 	// Held while a group may still be created below the newest one.
 	let writer = track.requests();
 	write_group(&writer, 1000);
-	kio::clock::sleep(Duration::from_millis(10)).await;
+	got.push(read(&mut sub).await.expect("first group"));
 	write_group(&writer, 0);
 	drop(writer);
+	// Lite-06 promises delivery only from its live start (1000). An end on the
+	// control stream can overtake a rewind below that floor and close the reader.
+	if downstream == "moq-lite-06" {
+		got.push(read(&mut sub).await.expect("legacy rewind"));
+	}
 	let track = track.finish().unwrap();
-
-	let got = kio::clock::timeout(TIMEOUT * 3, reader)
-		.await
-		.expect("reader hung")
-		.expect("reader panicked");
+	while let Some(group) = read(&mut sub).await {
+		got.push(group);
+	}
 	drop((track, pair, upstream, relay_origin, broadcast, publisher, subscriber));
-	got
+	(timescale, got)
+}
+
+async fn read(sub: &mut moq_net::track::Subscriber) -> Option<Read> {
+	let mut group = kio::clock::timeout(TIMEOUT, sub.recv_group())
+		.await
+		.expect("recv_group timed out")
+		.expect("recv_group")?;
+	let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+		.await
+		.expect("read_frame timed out")
+		.map(|frame| frame.expect("a frame").timestamp);
+	Some((group.start, read))
 }
 
 /// A timed track's timestamps cross a moq-transport hop between two origins with their

@@ -34,6 +34,7 @@ pub(crate) type Key = (Kind, String);
 /// `EXT-X-PROGRAM-DATE-TIME`. Kept by name, so a reconfigured rendition's replacement never
 /// lists a lower sequence than its predecessor.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
 struct Discontinuities {
 	/// Each live rendition's newest sequence.
 	renditions: BTreeMap<Key, u64>,
@@ -59,13 +60,20 @@ impl Discontinuities {
 			*sequence += 1;
 		}
 	}
+
+	/// Forget the renditions not in `live`, the keys some rendition still alive carries. A
+	/// replacement shares its predecessor's key, so its count survives.
+	fn retain(&mut self, live: &BTreeSet<Key>) {
+		self.renditions.retain(|key, _| live.contains(key));
+	}
 }
 
 /// A change to the rendition set, yielded by [`Consumer::next`].
 #[non_exhaustive]
 pub enum Event {
-	/// A rendition appeared, once the catalog declares its join interval (or was reconfigured: a
-	/// `Removed` for the old one precedes it).
+	/// A rendition appeared, once the catalog declares its join interval or
+	/// [`Config::fallback_interval`](super::Config::fallback_interval) supplies one (or was
+	/// reconfigured: a `Removed` for the old one precedes it).
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
 	Removed {
@@ -161,7 +169,7 @@ type Held = (Option<moq_net::path::Relative>, String);
 /// A publisher that measures its join interval does so from media, and an on-demand one produces
 /// media only for a subscriber: without this, an export that subscribes only once the interval
 /// is declared would never see one.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per track a catalog lists before its join interval, held in place until dropped"
 )]
@@ -218,17 +226,19 @@ impl kio::Task for Unmetered {
 #[derive(Clone)]
 pub(crate) struct Fanout {
 	pub(super) lazy: bool,
+	pub(super) named: bool,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
 }
 
 impl Producer {
-	pub fn new(window: Duration, spawner: Spawner) -> Self {
+	pub fn new(window: Duration, spawner: Spawner, named: bool) -> Self {
 		Self {
 			state: kio::Producer::new(State::default()),
 			fanout: Fanout {
 				lazy: false,
+				named,
 				feed: kio::Producer::new(Feed {
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
@@ -244,8 +254,8 @@ impl Producer {
 		}
 	}
 
-	pub fn lazy(window: Duration, spawner: Spawner) -> Self {
-		let mut producer = Self::new(window, spawner);
+	pub fn lazy(window: Duration, spawner: Spawner, named: bool) -> Self {
+		let mut producer = Self::new(window, spawner, named);
 		producer.fanout.lazy = true;
 		producer
 	}
@@ -255,7 +265,7 @@ impl Producer {
 	pub(super) fn spawned(window: Duration) -> Self {
 		let (spawner, driver) = Spawner::new();
 		tokio::spawn(driver.run());
-		Self::new(window, spawner)
+		Self::new(window, spawner, false)
 	}
 
 	/// How many renditions the fanout still reaches, dropped ones not yet pruned included.
@@ -361,17 +371,13 @@ impl Producer {
 	/// Whether the current catalog contains no servable renditions (serve path).
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
 
 	/// Whether the root still has tracks awaiting its interval or a rendition it can list.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn listable(&self) -> bool {
 		let current = self.state.read();
 		!current.waiting.is_empty()
@@ -629,7 +635,7 @@ impl Producer {
 	/// nothing to read from yet starts on the wake that indexes its media.
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	#[cfg_attr(test, kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -707,8 +713,7 @@ impl Producer {
 				rendition
 			})
 			.collect();
-		// Pruned here, so a catalog that keeps replacing renditions holds only the live ones. A
-		// replacement shares its predecessor's name, so its count survives.
+		// Pruned here, so a catalog that keeps replacing renditions holds only the live ones.
 		feed.targets.retain(|target| target.strong_count() > 0);
 		let live: BTreeSet<Key> = feed
 			.targets
@@ -716,7 +721,7 @@ impl Producer {
 			.filter_map(Weak::upgrade)
 			.map(|rendition| (rendition.kind, rendition.name.clone()))
 			.collect();
-		feed.discontinuities.renditions.retain(|key, _| live.contains(key));
+		feed.discontinuities.retain(&live);
 		let failed = feed.failed.is_some();
 		// Started once the feed's lock is released: a watcher holds its claim while it stamps
 		// the feed, so starting one under the feed's lock would take the two in both orders.
@@ -729,31 +734,6 @@ impl Producer {
 		added
 	}
 
-	/// Reconcile the rendition set with a complete catalog snapshot. Removed or reconfigured
-	/// renditions are closed (so cursors over them end) before replacements become visible.
-	///
-	/// A disabled rendition stays in the set, serving its window and media playlist, and is only
-	/// left out of the master playlist and the DASH manifest. Closing it would end its playlist
-	/// with `EXT-X-ENDLIST`, which reads as a finished broadcast, and a rendition that
-	/// re-enables keeps its media sequence and history.
-	///
-	/// "Reconfigured" means the media itself changed (see [`Rendition::matches_video`]). A
-	/// rendition whose entry only carries a revised estimate is kept as-is and just takes the
-	/// new advertised bitrate, since the publisher republishes the catalog every time its
-	/// measured bitrate, jitter, or framerate moves.
-	///
-	/// Renditions join the set only once the catalog declares `sync.interval`, which a
-	/// publisher measures over its first second or group when it knows no GOP: without that grid
-	/// nothing numbers their segments, so none is listed or reported as [`Event::Added`]. The
-	/// interval is fixed for a broadcast identity; should it change anyway, every rendition is
-	/// rebuilt on the new grid.
-	///
-	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
-	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
-	/// rendition whose `broadcast` reference escapes above the origin root names no broadcast at
-	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
-	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
-	/// the router agree on what is served.
 	/// Hold every video and audio track `catalog` lists subscribed in `waiting`, releasing those
 	/// it no longer lists.
 	fn wait(&self, source: &moq_mux::Source, catalog: &Catalog, waiting: &mut BTreeMap<Key, (Held, Owner)>) {
@@ -777,10 +757,21 @@ impl Producer {
 			let Ok(binding) = source.bind(broadcast.as_ref()) else {
 				continue;
 			};
+			let sibling = source.resolve_reference(broadcast.as_ref()) != source.resolve_reference(None);
+			let enforce_named = self.fanout.named && sibling;
 			let track_name = track.clone();
 			let owner = self.fanout.spawn(Hold::Opening(
 				binding
 					.open(move |broadcast| {
+						if enforce_named
+							&& !broadcast
+								.info()
+								.identity
+								.as_ref()
+								.is_some_and(|identity| !identity.is_minted())
+						{
+							return Err(moq_net::Error::Stream(moq_net::StreamError::NotFound).into());
+						}
 						let track = broadcast.meta(&track_name)?.unmetered();
 						let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
 						Ok(Unmetered { track, subscribing })
@@ -791,12 +782,38 @@ impl Producer {
 		}
 	}
 
-	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) {
+	/// Reconcile the rendition set with a complete catalog snapshot. Removed or reconfigured
+	/// renditions are closed (so cursors over them end) before replacements become visible.
+	///
+	/// A disabled rendition stays in the set, serving its window and media playlist, and is only
+	/// left out of the master playlist and the DASH manifest. Closing it would end its playlist
+	/// with `EXT-X-ENDLIST`, which reads as a finished broadcast, and a rendition that
+	/// re-enables keeps its media sequence and history.
+	///
+	/// "Reconfigured" means the media itself changed (see [`Rendition::matches_video`]). A
+	/// rendition whose entry only edits its bitrate, jitter, or framerate is kept as-is and just
+	/// takes the new advertised bitrate.
+	///
+	/// Renditions join the set only once the catalog's `sync.interval` is known: declared, which a
+	/// publisher measures over its first second or group when it knows no GOP, or filled in by the
+	/// root watcher from [`Config::fallback_interval`](super::Config::fallback_interval).
+	/// Without that grid nothing numbers their segments, so none is listed or reported as
+	/// [`Event::Added`]. The interval is fixed for a broadcast identity; should the one passed here
+	/// change anyway, every rendition is rebuilt on the new grid (a root watcher with a fallback
+	/// keeps passing the grid it pinned instead). Returns whether it numbered a new rendition.
+	///
+	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
+	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
+	/// rendition whose `broadcast` reference escapes above the origin root names no broadcast at
+	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
+	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
+	/// the router agree on what is served.
+	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
 		let clock = catalog.sync.clock;
 		let interval = catalog.sync.interval;
 
 		let Ok(mut current) = self.state.write() else {
-			return;
+			return false;
 		};
 		current.sync = Some(catalog.sync);
 
@@ -888,7 +905,9 @@ impl Producer {
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
-		for rendition in self.register(added) {
+		let added = self.register(added);
+		let numbered = !added.is_empty();
+		for rendition in added {
 			current
 				.renditions
 				.insert((rendition.kind, rendition.name.clone()), rendition);
@@ -915,6 +934,7 @@ impl Producer {
 		} else if !removed.is_empty() {
 			current.emptied = Some((removed, audio));
 		}
+		numbered
 	}
 }
 
@@ -997,6 +1017,9 @@ fn next_event(current: &BTreeMap<Key, Arc<Rendition>>, seen: &BTreeMap<Key, Arc<
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -1006,7 +1029,7 @@ mod tests {
 	#[test]
 	fn a_set_closed_before_its_catalog_answers_a_lookup() {
 		let (spawner, _driver) = Spawner::new();
-		let renditions = Producer::lazy(Duration::from_secs(16), spawner);
+		let renditions = Producer::lazy(Duration::from_secs(16), spawner, false);
 		renditions.close();
 		assert!(matches!(
 			renditions.poll_get(&kio::Waiter::noop(), Kind::Video, "v"),
@@ -1014,9 +1037,8 @@ mod tests {
 		));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn cursors_end_only_with_a_finished_catalog() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		assert!(cursor.poll_next(&kio::Waiter::noop()).is_pending());
@@ -1130,9 +1152,8 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failed_catalog_never_completes_a_cursor() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		producer.finish(Err(crate::Error::NoVariants));
@@ -1145,9 +1166,8 @@ mod tests {
 
 	// A cut ends the set before it cuts the windows. A catalog failure landing in that gap must
 	// not fail the windows the cut keeps, nor leave the set and its windows disagreeing.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failure_racing_a_cut_is_dropped() {
-		tokio::time::pause();
 		let producer = Producer::spawned(Duration::from_secs(30));
 		let mut cursor = producer.subscribe();
 		// The first half of `cut`: the set ends cleanly while its windows are not cut yet.

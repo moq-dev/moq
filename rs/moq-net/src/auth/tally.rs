@@ -1,6 +1,7 @@
 //! Count grants and maintain their maximal members, including those uncovered on removal.
 
-use std::collections::{BTreeMap, BTreeSet};
+use super::Map;
+use std::collections::BTreeSet;
 
 use super::Grant;
 use crate::{Prefix, Prefixes};
@@ -11,7 +12,7 @@ pub(super) struct Tally {
 	pub(super) revision: u64,
 	pub(super) publish: Counts,
 	pub(super) subscribe: Counts,
-	expires: BTreeMap<kio::clock::Wall, usize>,
+	expires: Map<kio::clock::Wall, usize>,
 }
 
 impl Tally {
@@ -28,7 +29,7 @@ impl Tally {
 		);
 		let earliest = self.expires.first_key_value().map(|(expires, _)| *expires);
 		if let Some(expires) = after.and_then(|grant| grant.expires) {
-			*self.expires.entry(expires).or_default() += 1;
+			self.expires.increment(expires);
 		}
 		if let Some(expires) = before.and_then(|grant| grant.expires)
 			&& let Some(count) = self.expires.get_mut(&expires)
@@ -56,13 +57,13 @@ impl Tally {
 
 	#[cfg(test)]
 	fn is_empty(&self) -> bool {
-		self.publish.counts.is_empty() && self.subscribe.counts.is_empty() && self.expires.is_empty()
+		self.publish.counts.len() == 0 && self.subscribe.counts.len() == 0 && self.expires.len() == 0
 	}
 }
 
 /// A reduced set in segment order. A covering member can only be the predecessor.
 #[derive(Clone, Default, Debug)]
-pub(crate) struct Members(BTreeSet<Prefix>);
+pub(crate) struct Members(Map<Prefix, ()>);
 
 impl From<Prefixes> for Members {
 	fn from(prefixes: Prefixes) -> Self {
@@ -72,18 +73,18 @@ impl From<Prefixes> for Members {
 
 impl Members {
 	pub(crate) fn prefixes(&self) -> Prefixes {
-		self.0.iter().cloned().collect()
+		self.0.keys().cloned().collect()
 	}
 
 	#[cfg(feature = "async")]
 	pub(crate) fn paths(&self) -> impl Iterator<Item = crate::Path> + '_ {
-		self.0.iter().filter_map(|p| crate::Path::new(p.as_str()).ok())
+		self.0.keys().filter_map(|p| crate::Path::new(p.as_str()).ok())
 	}
 
 	/// Initial intersection before a reader starts applying edits.
 	#[cfg(feature = "async")]
 	pub(crate) fn intersect(&self, other: &Self) -> Self {
-		Self(self.0.iter().flat_map(|prefix| other.clip(prefix)).cloned().collect())
+		Self(self.0.keys().flat_map(|prefix| other.clip(prefix)).cloned().collect())
 	}
 
 	#[cfg(feature = "async")]
@@ -96,16 +97,13 @@ impl Members {
 	}
 
 	fn covers(&self, prefix: &Prefix) -> bool {
-		self.0
-			.range(..=prefix)
-			.next_back()
-			.is_some_and(|p| p.matches(prefix.as_str()))
+		self.0.floor(prefix).is_some_and(|p| p.matches(prefix.as_str()))
 	}
 
 	pub(crate) fn matches(&self, path: &str) -> bool {
 		// A path may contain a literal wildcard, though no grant can. Check the heads
 		// before that segment too.
-		if self.0.first().is_some_and(Prefix::is_empty) {
+		if self.0.keys().next().is_some_and(Prefix::is_empty) {
 			return true;
 		}
 		let head = match path.split_once('*') {
@@ -125,7 +123,10 @@ impl Members {
 
 	#[cfg(feature = "async")]
 	pub(crate) fn beneath<'a>(&'a self, prefix: &'a Prefix) -> impl Iterator<Item = &'a Prefix> {
-		self.0.range(prefix..).take_while(|p| prefix.matches(p.as_str()))
+		self.0
+			.range_from(prefix)
+			.map(|(p, _)| p)
+			.take_while(|p| prefix.matches(p.as_str()))
 	}
 
 	#[cfg(feature = "async")]
@@ -133,8 +134,24 @@ impl Members {
 		for p in &delta.gone {
 			self.0.remove(p);
 		}
-		self.0.extend(delta.came.iter().cloned());
+		for p in &delta.came {
+			self.0.insert(p.clone(), ());
+		}
 	}
+}
+
+/// Walk two sorted sets together without buffering either side's edits.
+fn difference<'a>(
+	a: impl Iterator<Item = &'a Prefix>,
+	b: impl Iterator<Item = &'a Prefix>,
+) -> impl Iterator<Item = &'a Prefix> {
+	let mut b = b.peekable();
+	a.filter(move |p| {
+		while b.peek().is_some_and(|q| q < p) {
+			b.next();
+		}
+		b.peek() != Some(p)
+	})
 }
 
 /// The exact symmetric difference between two reduced sets.
@@ -164,8 +181,8 @@ impl Delta {
 	#[cfg(feature = "async")]
 	pub(crate) fn between(before: &Members, after: &Members) -> Self {
 		Self {
-			gone: before.0.difference(&after.0).cloned().collect(),
-			came: after.0.difference(&before.0).cloned().collect(),
+			gone: difference(before.0.keys(), after.0.keys()).cloned().collect(),
+			came: difference(after.0.keys(), before.0.keys()).cloned().collect(),
 		}
 	}
 
@@ -184,43 +201,53 @@ impl Delta {
 			}
 		}
 	}
+
+	/// Follow with `next`, a change from where this one leaves the set: opposite changes cancel,
+	/// so the result is the exact change across both.
+	#[cfg(feature = "async")]
+	pub(crate) fn then(&mut self, next: &Self) {
+		for p in &next.gone {
+			self.removed(p.clone());
+		}
+		for p in &next.came {
+			self.added(p.clone());
+		}
+	}
 }
 
 /// The latest change to each member, indexed both ways. A reader compares the
 /// touched keys with its own state, so arbitrarily many flips coalesce to one.
 #[derive(Default)]
 pub(super) struct Counts {
-	counts: BTreeMap<Prefix, usize>,
+	counts: Map<Prefix, usize>,
 	pub(super) members: Members,
 	pub(super) epoch: u64,
 	base_epoch: u64,
-	last: BTreeMap<Prefix, u64>,
-	changes: BTreeSet<(u64, Prefix)>,
+	last: Map<Prefix, u64>,
+	changes: Map<(u64, Prefix), ()>,
 }
 
 impl Counts {
 	fn replace(&mut self, before: &Prefixes, after: &Prefixes) -> bool {
-		let (gone, came) = super::differing(before, after);
+		let gone = difference(before.iter(), after.iter());
+		let came = difference(after.iter(), before.iter());
 		let mut delta = Delta::default();
 		// Add first, so a replacement child is already counted when its parent goes.
 		for prefix in came {
-			let count = self.counts.entry(prefix.clone()).or_default();
-			*count += 1;
-			if *count > 1 || self.members.covers(prefix) {
+			if self.counts.increment(prefix.clone()) > 1 || self.members.covers(prefix) {
 				continue;
 			}
 			while let Some(shadowed) = self
 				.members
 				.0
-				.range(prefix..)
-				.next()
+				.at_or_after(prefix)
 				.filter(|p| prefix.matches(p.as_str()))
 				.cloned()
 			{
 				self.members.0.remove(&shadowed);
 				delta.removed(shadowed);
 			}
-			self.members.0.insert(prefix.clone());
+			self.members.0.insert(prefix.clone(), ());
 			delta.added(prefix.clone());
 		}
 		for prefix in gone {
@@ -230,18 +257,18 @@ impl Counts {
 				continue;
 			}
 			self.counts.remove(prefix);
-			if !self.members.0.remove(prefix) {
+			if self.members.0.remove(prefix).is_none() {
 				continue;
 			}
 			delta.removed(prefix.clone());
 			// Skip whole shadowed subtrees. Appending the lowest code point to the
 			// final segment gives the first possible sibling after that subtree.
 			let mut from = prefix.clone();
-			while let Some((child, _)) = self.counts.range(&from..).next() {
+			while let Some(child) = self.counts.at_or_after(&from) {
 				if !prefix.matches(child.as_str()) {
 					break;
 				}
-				self.members.0.insert(child.clone());
+				self.members.0.insert(child.clone(), ());
 				delta.added(child.clone());
 				from = Prefix::try_from(format!("{child}\0")).expect("extending a valid segment");
 			}
@@ -254,11 +281,11 @@ impl Counts {
 			if let Some(old) = self.last.insert(p.clone(), self.epoch) {
 				self.changes.remove(&(old, p.clone()));
 			}
-			self.changes.insert((self.epoch, p));
+			self.changes.insert((self.epoch, p), ());
 		}
 		// At most one old key per current member in addition to the live keys.
 		while self.changes.len() > 2 * self.members.0.len() {
-			let (epoch, p) = self.changes.pop_first().expect("past capacity");
+			let ((epoch, p), ()) = self.changes.pop_first().expect("past capacity");
 			self.last.remove(&p);
 			self.base_epoch = epoch;
 		}
@@ -272,8 +299,8 @@ impl Counts {
 			return Delta::between(before, &self.members);
 		};
 		let mut delta = Delta::default();
-		for (_, p) in self.changes.iter().rev().take_while(|(at, _)| *at > epoch) {
-			match (before.0.contains(p), self.members.0.contains(p)) {
+		for (_, p) in self.changes.keys().rev().take_while(|(at, _)| *at > epoch) {
+			match (before.0.get(p).is_some(), self.members.0.get(p).is_some()) {
 				(true, false) => delta.removed(p.clone()),
 				(false, true) => delta.added(p.clone()),
 				_ => {}

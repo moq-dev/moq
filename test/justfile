@@ -20,6 +20,7 @@ harness_browser_tests := '''
     ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
+    ./decoder-recovery.browser.ts
     ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
@@ -32,6 +33,7 @@ harness_browser_tests := '''
     ./ui-dom.browser.ts
     ./tone.test.ts
     ./src/contract.test.ts
+    ./src/playout.test.ts
     ./src/resume.test.ts
 '''
 
@@ -51,6 +53,7 @@ harness:
     ./lib/harness.test.sh
     python3 lib/pulse.test.py
     python3 lib/growth.test.py
+    python3 steady/revise.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
     python3 ../rs/moq-gst/smoke.test.py
@@ -62,10 +65,19 @@ harness:
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
 
-# macOS platform audio encoders. Enable Safari remote automation before running locally.
+# macOS platform audio encoders and installed Firefox. Enable Safari remote automation before running locally.
 priming-macos:
     uv run --no-project python ../sh/js/install.py frozen
-    cd interop/clients/js && PRIMING_ENGINES=chrome,safari bun test ./priming.browser.ts
+    cd interop/clients/js && PRIMING_ENGINES=chrome,safari,moz-firefox bun test ./priming.browser.ts
+
+# Plays 48 kHz Opus and 44.1 kHz AAC on real browsers' own output and grades what was rendered: pitch, length, channels,
+# lip sync against the output latency, and the one gesture that unlocks it. Name engines to narrow it, such as
+# `just test playout-macos ios` for an attached iPhone (its UDID in IOS_UDID). See interop/README.md.
+
+# Grade audio playout in installed Chrome and Safari, or on an iPhone.
+playout-macos engines="chrome,safari":
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && PLAYOUT_ENGINES={{ quote(engines) }} bun test ./playout.browser.ts
 
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
@@ -120,6 +132,12 @@ smoke *args:
 portrait:
     ./portrait/run.sh
 
+# Transcode live broadcasts between real gateways and grade what comes out. With no rows, the
+# three that need no GPU. See transcode/README.md.
+[positional-arguments]
+transcode *rows:
+    ./transcode/run.sh "$@"
+
 # Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
 cc608:
     ./cc608/run.sh
@@ -172,6 +190,7 @@ native-play:
 # --enforce. Narrow it with `--profiles mild --codecs opus --runtimes chromium --duration 20`;
 # `--runtimes native` is the native player alone.
 # `--replays` grades only the recorded traces, in seconds, as `just ci` does on a diff touching the player.
+# `--listen --out DIR` records real speech and music through both players for a blinded A/B page.
 # See audio-quality/README.md.
 
 # Grade browser and native audio playout over an impaired path.
@@ -235,23 +254,18 @@ mesh-replay *args:
 # Check the subscriber's MPEG-TS output for IRD compliance.
 [positional-arguments]
 ts *args:
-    python3 ./ts/fragment_pes.test.py
-    python3 ./ts/drop_nulls.test.py
-    python3 ./ts/compliance.test.py
-    python3 ./ts/pcr-timing.test.py
-    python3 ./ts/open-gop.test.py
-    python3 ./ts/holes.test.py
-    python3 ./ts/passthrough.test.py
-    python3 ./ts/klv.test.py
-    python3 ./ts/revision.test.py
-    python3 ./ts/clockless.test.py
-    python3 ./ts/splice.test.py
     ./ts/run.sh "$@"
 
 # Carry a hardware encoder's capture, which the T-STD model passes, whole through the round-trip.
 [positional-arguments]
 ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
+
+# Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
+# TSDuck grade each round-trip.
+ts-captures:
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:
@@ -269,9 +283,24 @@ ts-eit *args:
 ts-tstd:
     bash ./ts/tstd-controls.sh
 
-# Prove FFmpeg decode/content and TSDuck structure/PCR assertions reject damaged TS.
+# Unit-test the graders and generators, and prove FFmpeg decode/content and TSDuck
+# structure/PCR assertions reject damaged TS.
 ts-controls:
+    python3 ./ts/fragment_pes.test.py
+    python3 ./ts/drop_nulls.test.py
+    python3 ./ts/compliance.test.py
+    python3 ./ts/pcr-timing.test.py
+    python3 ./ts/open-gop.test.py
+    python3 ./ts/holes.test.py
+    python3 ./ts/passthrough.test.py
+    python3 ./ts/klv.test.py
+    python3 ./ts/revision.test.py
+    python3 ./ts/clockless.test.py
+    python3 ./ts/splice.test.py
     python3 ./ts/decode.test.py
+    python3 ./ts/wrap.test.py
+    python3 ./ts/gst.test.py
+    python3 ./ts/recovery.test.py
     bash ./ts/controls.sh
 
 # A JS viewer watching a live track through a relay that drains (SIGTERM, after
@@ -288,11 +317,20 @@ soak backend="both":
 
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
-# warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
+# warm-up. Runs lite-07, then lite-06; `--version` picks one. `--semantic` demultiplexes instead,
+# its PMT and SDT revised every 10 s, on jemalloc then the system allocator. See steady/README.md.
 
 # Memory growth on one steady broadcast.
 steady *args:
     ./steady/run.sh {{ args }}
+
+# Bulk 1:1 tracks beside a 4K live fanout through an origin and an edge relay, with an ample
+# and then a tight edge cache pool, reporting live join and stall figures, bulk throughput, pool
+# usage, and the edge's flights. See mixed-cache/README.md.
+
+# Live and bulk traffic sharing a relay chain's cache pool.
+mixed-cache *args:
+    ./mixed-cache/run.sh {{ args }}
 
 # A browser tab reads 300 live tracks of mixed priority through a Rust relay over WebTransport,
 # past its ~100-stream cap: the top priority gets every group and nothing hangs. Runs lite-07 and
@@ -339,11 +377,15 @@ json-properties: audio-properties
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
 
+# Fuzz js/hang's binary parsers from a fresh replayable seed.
+hang-fuzz:
+    bash ../sh/local.sh bash hang-fuzz.sh
+
 # Model-check every TLA+ config under the given paths (default: all): open findings must still break.
 tla *paths:
     bash ../sh/tla.sh {{ paths }}
 
-# Type-check the route rule's convergence proof (rs/moq-net/verify/route-algebra) with its own pinned Agda.
+# Type-check the route rule's convergence proof (rs/kixel-net/verify/route-algebra) with its own pinned Agda.
 route-proof:
     nix build ..#route-proof --no-link --print-build-logs
 
@@ -359,6 +401,10 @@ route-bench:
 route-race:
     bash ../sh/local.sh bash route-race.sh
 
+# Run fault schedules against a simulated cluster from a fresh replayable seed.
+fault-schedules:
+    bash ../sh/local.sh bash fault-schedules.sh
+
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which
 # shares its package name with the 0.6 release its tests interoperate with.
@@ -368,9 +414,3 @@ qmux:
     cargo build --locked --quiet --manifest-path ../rs/qmux/Cargo.toml --example interop-server --example interop-client
     uv run --no-project python ../sh/js/install.py frozen
     cd .. && QMUX_INTEROP_BIN={{ quote(examples) }} bun test ./test/qmux/interop.test.ts
-
-# Play an unlisted local broadcast from an embedded relay in Chromium.
-unlisted:
-    cargo build --locked -p moq-relay --example unlisted
-    uv run --no-project python ../sh/js/install.py frozen
-    cd interop/clients/js && UNLISTED_RELAY={{ quote(examples / "unlisted") }} bun test ./unlisted.browser.ts
