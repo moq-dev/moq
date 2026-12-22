@@ -26,7 +26,7 @@ use std::{
 	ops::{Deref, DerefMut},
 	sync::{
 		Mutex, MutexGuard, PoisonError,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	task::Poll,
 };
@@ -48,6 +48,9 @@ pub(crate) struct Channel<T> {
 	/// The value list's [tag](WaiterList::tag), stored under the waiter lock whenever it
 	/// changes, so a poll can tell its waiter is still parked without that lock.
 	value_tag: AtomicU64,
+	/// Whether the value list may contain a live waiter. This avoids taking the waiter lock
+	/// for the common write with no value readers parked.
+	value_waiting: AtomicBool,
 	waiters: Mutex<Waiters>,
 	/// Part of the value lock's class for the debug lock-order checker.
 	site: order::Site,
@@ -82,6 +85,7 @@ handle_traits!(Channel {
 	value,
 	version,
 	value_tag,
+	value_waiting,
 	waiters,
 	site
 });
@@ -108,6 +112,7 @@ impl<T> Channel<T> {
 			value: Mutex::new(value),
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
+			value_waiting: AtomicBool::new(false),
 			waiters: Mutex::default(),
 			site: order::Site::caller(std::any::type_name::<T>()),
 		}
@@ -225,6 +230,7 @@ impl<T> Channel<T> {
 		let changed = {
 			let mut waiters = self.waiters();
 			waiter.register(&mut waiters.value);
+			self.value_waiting.store(true, Ordering::Release);
 			self.sync_tag(&waiters);
 			version::raced(self.version(), seen)
 		};
@@ -274,12 +280,16 @@ impl<T> Channel<T> {
 	/// Wake the value waiters after a publish, and every waiter when it closed the channel.
 	/// Call it once the value's lock is released.
 	pub fn wake(&self, closed: bool) {
+		if !closed && !self.value_waiting.load(Ordering::Acquire) {
+			return;
+		}
 		let mut lists = {
 			let mut waiters = self.waiters();
 			if !closed && waiters.value.is_empty() {
 				// A write nobody is parked on wakes nobody, so skip moving the list out.
 				// Drop any dead entries in place, or every later write would rescan them.
 				waiters.value.clear();
+				self.value_waiting.store(false, Ordering::Release);
 				self.sync_tag(&waiters);
 				return;
 			}
@@ -287,6 +297,7 @@ impl<T> Channel<T> {
 			// A plain modification touches only the value waiters. Closure also resolves
 			// the closed and consumer-count waiters.
 			let value = waiters.value.take();
+			self.value_waiting.store(false, Ordering::Release);
 			self.sync_tag(&waiters);
 			let rest = closed.then(|| [waiters.closed.take(), waiters.consumer.take()]);
 			(value, rest)
@@ -486,6 +497,7 @@ mod tests {
 	fn a_noop_waiter_parks_nowhere() {
 		let channel = Channel::new(0u32);
 		assert!(channel.poll(&Waiter::noop(), pending).is_pending());
+		assert!(!channel.value_waiting.load(Ordering::Relaxed));
 		let producer = crate::Producer::new(0u32);
 		let mut watch = crate::Watch::new(producer.consume());
 		assert!(watch.poll(&Waiter::noop(), pending).is_pending());
@@ -496,6 +508,21 @@ mod tests {
 			0,
 			"the watch's list was registered on"
 		);
+	}
+
+	/// A parked value waiter marks the fast-path bit, and a publish clears it after draining
+	/// the value list. Writes with no parked value waiter leave it clear.
+	#[test]
+	fn value_waiting_tracks_value_waiters() {
+		let channel = Channel::new(0u32);
+		write(&channel, 1);
+		assert!(!channel.value_waiting.load(Ordering::Relaxed));
+
+		let (_count, waiter) = counting();
+		assert!(channel.poll(&waiter, pending).is_pending());
+		assert!(channel.value_waiting.load(Ordering::Relaxed));
+		write(&channel, 2);
+		assert!(!channel.value_waiting.load(Ordering::Relaxed));
 	}
 
 	/// A publish that lands after the predicate judged the value, but before the waiter
