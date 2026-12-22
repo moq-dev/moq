@@ -10,7 +10,9 @@ use std::{
 };
 
 use super::super::subscription::{Joining, max_of, widest};
-use super::{AudienceState, Backend, JoinAsk, Position, Range, RoutedState, Start, Subscription, TrackState, clamp_combined};
+use super::{
+	AudienceState, Backend, JoinAsk, Position, Range, RoutedState, Start, Subscription, TrackState, clamp_combined,
+};
 use crate::model::subscription::Policy;
 
 mod ranges;
