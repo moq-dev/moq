@@ -22,7 +22,6 @@ site=$(realpath -m "$3")
 cd "$(git rev-parse --show-toplevel)"
 source sh/gh/pages-bucket.sh
 
-sh/gh/pages-migrate.sh
 rclone sync "$report" "$bucket/site/$directory"
 rclone copy "$bucket/site" "$site" --exclude "/$directory/**"
 rm -rf "${site:?}/$directory"
