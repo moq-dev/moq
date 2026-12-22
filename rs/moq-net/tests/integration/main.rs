@@ -61,6 +61,7 @@ mod late_tail_reader;
 mod lazy_discovery;
 mod local_view;
 mod logs;
+mod lost_proof;
 mod max_age_cache;
 mod mesh_sweep;
 mod mesh_withdraw;

@@ -3220,8 +3220,8 @@ export class Subscriber {
 			try {
 				await this.#settleTail(entry);
 			} catch (err: unknown) {
-				// The tail lost its proof: this route cannot prove the track's end, so the track ends
-				// with the error for another to resume, as the Rust subscriber gives it back.
+				// The tail lost its proof: this subscription cannot prove the track's end, so the copy ends
+				// with the error for a fresh one to resume, as the Rust subscriber gives it back.
 				const e = error(err);
 				hooks.abortTrack(entry.track, e);
 				stream.abort(e);
@@ -3262,12 +3262,14 @@ export class Subscriber {
 	// quiet for it: a browser can lose a stream's reset.
 	//
 	// A lite-07 tail that forgot runs it still owes can never settle, so it throws
-	// {@link StreamCode.Unroutable} instead.
+	// {@link StreamCode.Cancel} instead: only this subscription forgot, so the same route may still
+	// serve the rest on a fresh one. {@link StreamCode.Unroutable} would leave the readers waiting for
+	// a route change that a relay with one route never sees. Mirrors the Rust `lost_proof`.
 	async #settleTail(entry: SubscribeEntry): Promise<void> {
 		const { tail, track } = entry;
 		await tail.drain(() => this.#covered(entry) || this.#lost(entry), hooks.trackReleased(track));
 		if (this.#lost(entry)) {
-			throw new StreamError(StreamCode.Unroutable, { message: "subscription tail forgot runs it still owes" });
+			throw new StreamError(StreamCode.Cancel, { message: "subscription tail forgot runs it still owes" });
 		}
 	}
 

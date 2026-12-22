@@ -36,6 +36,7 @@ import { checkHeaderSize, type Frame, type Consumer as GroupConsumer, Producer a
 import type { IetfVersion } from "./ietf/version.ts";
 import {
 	type Ask,
+	after,
 	type Coverage,
 	cutRun,
 	type Dispositions,
@@ -1186,11 +1187,6 @@ async function resolveInfo(state: TrackState): Promise<Info> {
 	}
 }
 
-// Whether `a` is past `b`.
-function after(a: Position, b: Position): boolean {
-	return a.group > b.group || (a.group === b.group && a.frame > b.frame);
-}
-
 // A source group retained in the producer cache, with the mirror handed to each sink
 // so eviction can drop them together, and its last access, which the cache pool ages it by.
 // `arrived` is when the group joined this track, which its mirrors age a predecessor from.
@@ -1655,6 +1651,7 @@ function intersectDrops(drops: readonly DropRun[], start: bigint, end: bigint): 
 
 // Actual object metadata outlives cached payloads, unlike empty group heads in model largest.
 let objectLargest: (producer: Producer) => Position | undefined;
+let written: (producer: Producer) => Position | undefined;
 // The budget a copy's upstream may judge a group too old under; see `Producer.#judging`.
 let judgingOf: (producer: Producer) => number | undefined;
 // The fills serving the producer's misses; assigned in its static block.
@@ -1965,6 +1962,8 @@ export class Producer {
 	#demand: Demand;
 	// Only real objects or upstream metadata advance this, never the head of an empty group.
 	#objectLargest?: Position;
+	// How far the track was written; see `hooks.written`.
+	#written?: Position;
 
 	// The wire subscription feeding this copy, from `hooks.receiveTrack` until `hooks.cacheTrack`
 	// ends it: only a copy one feeds owes missing groups. Unset on a track's own publisher.
@@ -2814,6 +2813,7 @@ export class Producer {
 		};
 		hooks.reportedGroup = (producer, group) => producer.#advanceLargest({ group, frame: 0 });
 		objectLargest = (producer) => producer.#objectLargest;
+		written = (producer) => producer.#written;
 		fillsOf = (producer) => producer.#fills;
 		flightsOf = (producer, key, priority, shed) => ({
 			copies: () => producer.#copies(key),
@@ -4086,6 +4086,8 @@ export class Producer {
 		}
 		// Follow the group's frames as they land, past the head `#advance` already named.
 		const stop = hooks.groupProgress(group, (total) => {
+			const reached = { group: group.start, frame: total };
+			if (!this.#written || after(reached, this.#written)) this.#written = reached;
 			if (!entry.unverified && total === hooks.groupOffset(group) + 1 && this.#cached.get(key) === entry) {
 				const stamp = hooks.groupSpan(group).first;
 				// A live departure still bounds readers after the fetched copy goes.
@@ -8214,6 +8216,11 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.objectLargest();
 			const producer = subscriber.#state.producer;
 			return producer && objectLargest(producer);
+		};
+		hooks.written = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.written();
+			const producer = subscriber.#state.producer;
+			return producer && written(producer);
 		};
 		hooks.largestFinished = (subscriber, position) => {
 			if (subscriber.#resume) return subscriber.#resume.largestFinished(position);
