@@ -119,11 +119,6 @@ async fn check(reader: &mut track::Ordered, track: u64, index: u64) {
 	assert_eq!(group.end(), Some(start + 10));
 }
 
-// These archives record no `end`, so a track drops just past its newest group.
-async fn dropped(reader: &mut track::Ordered) {
-	assert!(matches!(reader.next_group().await, Err(moq_net::Error::Dropped)));
-}
-
 // Keep the serving future alive past the timed call so dropping its index and store is untimed.
 async fn serve<T>(run: &mut Run, read: impl Future<Output = T>) -> T {
 	tokio::select! {
@@ -172,7 +167,7 @@ fn replay((case, source, mut run): (Case, broadcast::Producer, Run)) -> Run {
 			}
 		}
 		for reader in &mut readers {
-			dropped(reader).await;
+			assert!(reader.next_group().await.unwrap().is_none());
 		}
 	}));
 	run
@@ -223,10 +218,7 @@ fn span((span, source, mut run): (Span, broadcast::Producer, Run)) -> Run {
 		for index in 0..span.groups() {
 			check(&mut reader, 0, index).await;
 		}
-		match span.bounded {
-			true => assert!(reader.next_group().await.unwrap().is_none()),
-			false => dropped(&mut reader).await,
-		}
+		assert!(reader.next_group().await.unwrap().is_none());
 	}));
 	run
 }
