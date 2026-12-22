@@ -6405,7 +6405,8 @@ impl TrackRun {
 
 	/// Forward a verdict the cursor reached on `range`, which its record already took in, so
 	/// nothing went out over it. A drop takes in the rest of a whole group's span it reaches
-	/// into. Returns whether any was buffered.
+	/// into, apart from what the record already holds, such as a gap held as a run of its own.
+	/// Returns whether any was buffered.
 	fn forward_range(
 		&mut self,
 		range: Range<u64>,
@@ -6415,12 +6416,15 @@ impl TrackRun {
 		if !self.answer.emits_range() || range.is_empty() {
 			return Ok(false);
 		}
-		let range = match hole == Hole::Skip {
-			true => range,
-			false => range.start..self.track.span_end(range.end),
+		let span = match hole == Hole::Skip {
+			true => range.end,
+			false => self.track.span_end(range.end),
 		};
-		self.track.record_mut().tell(range.clone(), Report::Final);
-		self.buffer_hole(range, hole, writer)?;
+		let rest = self.track.record().untold(range.end..span);
+		let end = rest.get(&range.end).map_or(range.end, |rest| rest.end);
+		self.track.record_mut().tell(range.start..end, Report::Final);
+		self.buffer_hole(range.start..end, hole.clone(), writer)?;
+		self.drop_range(end..span, &hole, writer)?;
 		Ok(true)
 	}
 
