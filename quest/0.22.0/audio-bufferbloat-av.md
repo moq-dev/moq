@@ -59,5 +59,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Drop Chrome's relay bandwidth estimate promptly under congestion](/quest/0.22.0/chrome-slow-quality-drop.md) - lowers the measured downgrade time in its own PR; these budgets don't wait for it
 - [Probe up to a target bitrate](/quest/parked/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures
