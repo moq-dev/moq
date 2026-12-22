@@ -20462,10 +20462,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "crossbeam-epoch";
-            packageId = "crossbeam-epoch";
-          }
-          {
             name = "futures";
             packageId = "futures";
           }

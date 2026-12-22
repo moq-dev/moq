@@ -4631,7 +4631,6 @@ version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
- "crossbeam-epoch",
  "flate2",
  "futures",
  "hashbrown 0.17.2",
