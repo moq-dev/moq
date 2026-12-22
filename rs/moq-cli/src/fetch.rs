@@ -1,6 +1,7 @@
 //! `moq fetch`: write one group of a track to stdout, the MoQ counterpart of the
 //! relay's HTTP `/fetch/<broadcast>/<track>?group=N`.
 
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +15,9 @@ use crate::args::MoqSide;
 /// How long discovery, lookup, and every frame read may take in total, matching
 /// the relay's HTTP `/fetch`.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to look for names to suggest, so a slow listing never holds up the diagnostic itself.
+const SUGGEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Read one group of a track and write it to stdout.
 #[derive(usage_rs::Args, Clone)]
@@ -29,6 +33,10 @@ pub struct Args {
 	/// Print one JSON object per frame instead of the concatenated payloads.
 	#[usage(long)]
 	pub json: bool,
+
+	/// Wait up to 30 seconds for the broadcast to be announced instead of failing at once.
+	#[usage(long)]
+	pub wait: bool,
 }
 
 /// One frame of `--json` output.
@@ -96,9 +104,19 @@ async fn fetch(
 		.with_context(|| format!("failed to scope to `{broadcast}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net.client(moq)?.with_subscriber(origin.clone()).with_reconnect(false);
+	let client = net.client(moq)?.with_reconnect(false);
+	let connection = client.clone().with_subscriber(origin.clone()).connect(url.clone());
 
-	let connection = client.connect(url);
+	// The session above hears only about `broadcast`, so names to suggest take another, which
+	// lists only what the relay lets this token see.
+	let suggest = async {
+		let path = moq_net::Path::new(&broadcast).ok()?;
+		let origin = moq_tokio::origin::spawn();
+		let connection = client.clone().with_subscriber(origin.clone()).connect(url).await.ok()?;
+		let nearby = crate::follow::unannounced(&origin.consume(), &path).await;
+		let _ = connection.close().await;
+		nearby
+	};
 	let result = fetch_from(
 		Request {
 			args,
@@ -109,6 +127,7 @@ async fn fetch(
 			let connection = connection.clone().await.context("failed to connect")?;
 			anyhow::Ok((origin, Some(connection)))
 		},
+		suggest,
 		out,
 	)
 	.await;
@@ -128,10 +147,12 @@ struct Request<'a> {
 	deadline: Instant,
 }
 
-/// Keep setup and all reads under the caller's one absolute deadline.
+/// Keep setup and all reads under the caller's one absolute deadline. `suggest` lists the
+/// announced names near the path, and runs only once the path turns out not to be.
 async fn fetch_from(
 	request: Request<'_>,
 	setup: impl std::future::Future<Output = anyhow::Result<(moq_net::origin::Producer, Option<moq_tokio::Connection>)>>,
+	suggest: impl std::future::Future<Output = Option<Vec<String>>>,
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let Request { args, path, deadline } = request;
@@ -154,10 +175,41 @@ async fn fetch_from(
 		let (mut group, _feed) = match direct {
 			Some(found) => found,
 			None => {
-				// Wait for a covering route: the publisher's announcement may still be in flight.
-				let broadcast = following
-					.available()
-					.await
+				// The peer's initial announcements decide whether a route covers the path.
+				let announced = kio::wait(|waiter| match following.poll_available(waiter) {
+					Poll::Ready(available) => Poll::Ready(Some(available)),
+					Poll::Pending => following.poll_synced(waiter).map(|()| None),
+				})
+				.await;
+				let available = match announced {
+					Some(available) => available,
+					None => {
+						let path = moq_net::Path::new(path)?;
+						let nearby = async {
+							// A hidden name is only ever asked for exactly.
+							match path.is_hidden() {
+								true => Vec::new(),
+								false => match kio::clock::timeout(SUGGEST_TIMEOUT, suggest).await {
+									Ok(nearby) => nearby.unwrap_or_default(),
+									Err(_) => Vec::new(),
+								},
+							}
+						};
+						if !args.wait {
+							let next = "pass --wait to wait for it";
+							anyhow::bail!(crate::follow::describe(&path, next, &nearby.await));
+						}
+						let warn = async {
+							tracing::warn!("{}", crate::follow::describe(&path, "waiting", &nearby.await));
+							std::future::pending().await
+						};
+						tokio::select! {
+							available = following.available() => available,
+							() = warn => unreachable!("waits forever"),
+						}
+					}
+				};
+				let broadcast = available
 					.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 					.context("went offline before serving")?;
 				let binding = moq_mux::Source::new(consumer, broadcast).bind(None)?;
@@ -269,15 +321,20 @@ mod tests {
 		}
 
 		async fn fetch(&self, args: &[&str], timeout: Duration) -> (anyhow::Result<()>, Vec<u8>) {
-			let (_, args) = parse(&[], "demo", args);
+			self.fetch_path("demo", args, timeout).await
+		}
+
+		async fn fetch_path(&self, path: &str, args: &[&str], timeout: Duration) -> (anyhow::Result<()>, Vec<u8>) {
+			let (_, args) = parse(&[], path, args);
 			let mut out = Vec::new();
 			let result = fetch_from(
 				Request {
 					args: &args,
-					path: "demo",
+					path,
 					deadline: Instant::now().saturating_add(timeout),
 				},
 				std::future::ready(Ok((self.origin.clone(), None))),
+				std::future::ready(Some(vec!["demo".to_string()])),
 				&mut out,
 			)
 			.await;
@@ -433,6 +490,160 @@ mod tests {
 		assert_eq!(out, b"secret");
 	}
 
+	/// A name nothing announces fails at once, naming the live one it was close to but never a
+	/// hidden one, and a mistyped hidden name suggests nothing.
+	#[tokio::test]
+	async fn an_unannounced_broadcast_fails_with_nearby_names() {
+		if !test_env::Env::without(ENV).isolate() {
+			return;
+		}
+		let fixture = NetworkFixture::new().await;
+		for (broadcast, expected) in [
+			(
+				"dema",
+				"`dema` is not announced; pass --wait to wait for it (nearby: `demo`)",
+			),
+			("hidden", "`hidden` is not announced; pass --wait to wait for it"),
+			(".hidde", "`.hidde` is not announced; pass --wait to wait for it"),
+		] {
+			// The 30 second deadline would report a timeout instead.
+			let (result, out) = fixture.fetch(broadcast, &["data"], TIMEOUT).await;
+			assert_eq!(result.expect_err("nothing serves it").to_string(), expected);
+			assert!(out.is_empty());
+		}
+	}
+
+	/// Suggestions stop at what the session may see: the relay keeps the rest to itself.
+	#[tokio::test]
+	async fn suggestions_stay_within_the_grant() {
+		if !test_env::Env::without(ENV).isolate() {
+			return;
+		}
+		moq_tokio::crypto::install_default();
+		let mut config = moq_relay::test_config();
+		config.auth.public = vec!["room".parse().unwrap()];
+		let fixture = moq_relay::TestRelay::start(config).await.expect("test relay");
+		let relay = fixture.relay;
+		let connect = [
+			"--connect".to_string(),
+			fixture.url.to_string(),
+			"--connect-tls-fingerprint".to_string(),
+			fixture.fingerprint,
+		];
+		let _routes = ["room/cam1", "roon/cam"].map(|path| {
+			let route = relay
+				.cluster()
+				.origin
+				.route(path, moq_net::origin::RouteOptions::default())
+				.unwrap();
+			route.announce().unwrap();
+			route
+		});
+		let ready = relay.ready();
+		tokio::spawn(relay.run());
+		ready.wait().await.expect("relay ready");
+
+		let (moq, args) = parse(&connect, "room/cam", &["data"]);
+		let deadline = Instant::now().saturating_add(TIMEOUT);
+		let err = super::fetch(&moq, &args, &net(), deadline, &mut Vec::new())
+			.await
+			.expect_err("nothing serves it");
+		assert_eq!(
+			err.to_string(),
+			"`room/cam` is not announced; pass --wait to wait for it (nearby: `room/cam1`)"
+		);
+	}
+
+	/// A broadcast a peer serves on demand, announcing nothing, is still fetched by name.
+	#[tokio::test]
+	async fn an_on_demand_broadcast_is_fetched() {
+		if !test_env::Env::without(ENV).isolate() {
+			return;
+		}
+		moq_tokio::crypto::install_default();
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast.create_track("data", timed()).unwrap();
+		let group = track
+			.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"quiet".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		let path = moq_net::Path::from_static("quiet");
+		let quiet = moq_net::origin::Unlisted::new(path.clone(), &broadcast);
+		let origin = moq_tokio::origin::spawn();
+		let served = origin
+			.consume()
+			.with_unlisted(move |request| match *request.path() == path {
+				true => request.serve_unlisted(quiet.clone()),
+				false => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+			});
+
+		let cli = Invocation::try_parse_from(["moq", "--listen-tcp-bind", "127.0.0.1:0", "import", "ts"]).unwrap();
+		let mut listener = cli.moq.server_config().init_streams().unwrap().listen().await.unwrap();
+		let connect = [
+			"--connect".to_string(),
+			format!("tcp://{}/", listener.tcp_local_addr().unwrap()),
+		];
+		tokio::spawn(async move {
+			let mut sessions = Vec::new();
+			while let Ok(request) = listener.accept().await {
+				sessions.push(request.with_publisher(served.clone()).ok().await);
+			}
+		});
+
+		for (broadcast, expected) in [
+			("quiet", Ok(b"quiet".to_vec())),
+			(
+				"quite",
+				Err("`quite` is not announced; pass --wait to wait for it".to_string()),
+			),
+		] {
+			let (moq, args) = parse(&connect, broadcast, &["data"]);
+			let mut out = Vec::new();
+			let deadline = Instant::now().saturating_add(TIMEOUT);
+			let result = super::fetch(&moq, &args, &net(), deadline, &mut out).await;
+			assert_eq!(result.map(|()| out).map_err(|err| err.to_string()), expected);
+		}
+	}
+
+	/// `--wait` waits out the gap before the publisher starts, up to the deadline.
+	#[tokio::test(start_paused = true)]
+	async fn wait_waits_for_the_announcement() {
+		if !test_env::Env::without(ENV).isolate() {
+			return;
+		}
+		let fixture = Fixture::new().await;
+		let started = Instant::now();
+		let (result, _) = fixture.fetch_path("late", &["data"], TIMEOUT).await;
+		let err = result.expect_err("nothing announces it").to_string();
+		assert_eq!(
+			err,
+			"`late` is not announced; pass --wait to wait for it (nearby: `demo`)"
+		);
+		assert_eq!(Instant::now(), started, "failed without waiting");
+
+		let (result, _) = fixture.fetch_path("late", &["data", "--wait"], TIMEOUT).await;
+		assert_eq!(result.expect_err("nothing announces it").to_string(), "fetch timed out");
+		assert_eq!(Instant::now() - started, TIMEOUT);
+
+		let publish = async {
+			kio::clock::sleep(TIMEOUT / 2).await;
+			let late = fixture
+				.origin
+				.route("late", moq_net::origin::RouteOptions::default())
+				.unwrap();
+			let track = late.broadcast().create_track("data", timed()).unwrap();
+			let group = track
+				.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"late".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			late.announce().unwrap();
+			(late, track)
+		};
+		let (_late, (result, out)) = tokio::join!(publish, fixture.fetch_path("late", &["data", "--wait"], TIMEOUT));
+		result.expect("fetch");
+		assert_eq!(out, b"late");
+	}
+
 	/// A missing sequence fails the lookup itself, before any output, as `/fetch`
 	/// answers 404 rather than starting a body.
 	#[tokio::test(start_paused = true)]
@@ -498,6 +709,7 @@ mod tests {
 				tokio::time::advance(TIMEOUT / 2).await;
 				Ok((fixture.origin.clone(), None))
 			},
+			std::future::ready(None),
 			&mut out,
 		)
 		.await;
@@ -521,6 +733,7 @@ mod tests {
 				deadline: started.saturating_add(TIMEOUT),
 			},
 			std::future::pending(),
+			std::future::ready(None),
 			&mut Vec::new(),
 		)
 		.await;

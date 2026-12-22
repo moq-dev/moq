@@ -2,6 +2,7 @@ use anyhow::Context;
 use moq_mux::container::{flv, fmp4, mp4, ts};
 
 mod file;
+mod sniff;
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -298,7 +299,7 @@ impl PublishDecoder {
 				let frames = split.decode(chunk, None)?;
 				import.decode(frames)?;
 			}
-			Self::Fmp4(d) => d.decode(chunk)?,
+			Self::Fmp4(d) => d.decode(chunk).map_err(suggest_mp4)?,
 			Self::Mp4(d) => d.decode(chunk)?,
 			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
 			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
@@ -394,6 +395,16 @@ impl FinishedDecoder {
 			| Self::TsPassthrough(_)
 			| Self::Flv(_) => &[],
 		}
+	}
+}
+
+/// Point media outside a fragment at the import that reads MP4 without fragments.
+fn suggest_mp4(err: moq_mux::Error) -> anyhow::Error {
+	let regular = matches!(err, moq_mux::Error::Cmaf(moq_mux::container::isobmff::Error::NoMoof));
+	let err = anyhow::Error::from(err);
+	match regular {
+		true => err.context("the input has media outside a fragment; use `import mp4` if it is not fragmented"),
+		false => err,
 	}
 }
 
@@ -1219,6 +1230,8 @@ struct Identity {
 /// The input read so far, and the import's counters logged as they move.
 struct Reader<R> {
 	started: bool,
+	/// Fails the import when its opening bytes are another format.
+	sniffer: sniff::Sniffer,
 	input: R,
 	buffer: bytes::BytesMut,
 	// Counters reported so far, so only the change is logged. A live feed is
@@ -1253,6 +1266,7 @@ async fn decode(
 		linger,
 		sections,
 	} = publication;
+	let sniffer = sniff::Sniffer::new(&decoder);
 	let mut identity = Identity {
 		decoder,
 		catalog,
@@ -1263,6 +1277,7 @@ async fn decode(
 	};
 	let mut reader = Reader {
 		started: false,
+		sniffer,
 		input,
 		// An empty BytesMut grows to only 64 bytes and clearing it keeps that capacity.
 		// Stdin dispatches every read to a blocking thread, so those tiny reads can
@@ -1316,9 +1331,11 @@ impl Identity {
 				reader.buffer.clear();
 				let n = tokio::io::AsyncReadExt::read_buf(&mut reader.input, &mut reader.buffer).await?;
 				if n == 0 {
+					reader.sniffer.finish()?;
 					return Ok(None); // EOF
 				}
 				reader.started = true;
+				reader.sniffer.push(&reader.buffer)?;
 				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}

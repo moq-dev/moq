@@ -2317,9 +2317,10 @@ run_fetch_subscriber() {
             grep -qx 'fetch clean group=1 frames=3 bytes=196608' "$LOGS/$name-sub.log"
         return
     fi
+    # The publisher may still be starting, so wait for it to announce.
     # At debug, a failed fetch says whether it went on the wire and how the relay answered it.
     RUST_LOG="info,${RUST_LOG:+$RUST_LOG,}moq_net=debug" timeout -k 3 "$TIMEOUT" "$MOQ" --connect "$(token_url --subscribe "$broadcast")" ${version:+--connect-version "$version"} \
-        --broadcast "$broadcast" fetch tail --group 1 --json >"$LOGS/$name.json" 2>"$LOGS/$name-sub.log" &&
+        --broadcast "$broadcast" fetch tail --group 1 --json --wait >"$LOGS/$name.json" 2>"$LOGS/$name-sub.log" &&
         python3 - "$LOGS/$name.json" <<'PYCODE'
 import base64, json, sys
 frames = [json.loads(line) for line in open(sys.argv[1])]

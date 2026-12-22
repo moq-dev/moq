@@ -385,6 +385,9 @@ pub struct Lease {
 	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
 	session: Option<moq_net::auth::Handle>,
+	/// What the embedder's endpoint serves, which no re-check reaches past; see
+	/// [`within`](Self::within).
+	bound: Option<moq_net::auth::Grant>,
 	/// When the grant runs out, enforced here whoever drives the lease: a fixed
 	/// grant has no driver, and an auth server's may be mid-outage. Fixed on the ambient
 	/// clock when the grant arrives, so re-polling [`ended`](Self::ended) never
@@ -462,6 +465,7 @@ impl Lease {
 			expires: grant.deadline(),
 			consumer,
 			session: None,
+			bound: None,
 			stats: Default::default(),
 			pacer,
 			caps,
@@ -478,6 +482,29 @@ impl Lease {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
 		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
+	}
+
+	/// Authorize the session behind `handle` for this grant within `bound`, now and on every
+	/// re-check, for an endpoint that serves less than the grant allows.
+	///
+	/// Without it, a session with no subscriber origin tells its peer it may publish anywhere.
+	/// Call it before answering SETUP, which may report the grant to the peer.
+	pub fn within(mut self, handle: &moq_net::auth::Handle, bound: moq_net::auth::Grant) -> Self {
+		self.bound = Some(bound);
+		self.authorize(handle, &self.token);
+		self
+	}
+
+	/// Authorize `handle` for what `token` allows within the endpoint's bound.
+	fn authorize(&self, handle: &moq_net::auth::Handle, token: &Granted) {
+		let mut grant = moq_net::auth::Grant::default();
+		grant.publish = token.publish.path.clone();
+		grant.subscribe = token.subscribe.path.clone();
+		if let Some(bound) = &self.bound {
+			grant.publish = grant.publish.intersect(&bound.publish);
+			grant.subscribe = grant.subscribe.intersect(&bound.subscribe);
+		}
+		handle.authorize(&grant);
 	}
 
 	/// Re-authorize `session` in place when a re-check changes what the grant allows,
@@ -626,10 +653,7 @@ impl Lease {
 										subscribe = %join(&fresh.subscribe.path),
 										"grant changed; re-authorizing the session",
 									);
-									let mut grant = moq_net::auth::Grant::default();
-									grant.publish = fresh.publish.path.clone();
-									grant.subscribe = fresh.subscribe.path.clone();
-									session.authorize(&grant);
+									self.authorize(session, &fresh);
 									self.token.publish.path = fresh.publish.path;
 									self.token.subscribe.path = fresh.subscribe.path;
 								}

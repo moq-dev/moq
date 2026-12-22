@@ -137,6 +137,7 @@ Follows live announcements over MoQ (updates in place on a TTY; emits `+ path` /
 ```bash
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang fetch catalog.json | jq
 moq ... fetch video/hd --group 42000 --json
+moq ... fetch catalog.json --wait               # wait for a broadcast that is not announced yet
 ```
 
 Writes one group (latest by default, or `--group <start>`) to stdout.

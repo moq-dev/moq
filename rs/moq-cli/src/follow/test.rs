@@ -106,6 +106,70 @@ async fn a_relayed_refusal_waits_for_the_publisher() {
 		.expect("the publisher serves its catalog");
 }
 
+/// A path is judged only once the first session is up: before that the origin has no sources, so
+/// it reads as synced with nothing announced.
+#[tokio::test(start_paused = true)]
+async fn a_dial_is_awaited_before_a_path_is_missing() {
+	let relay = moq_tokio::origin::spawn();
+	let _routes: Vec<_> = ["cam.hang", "other", ".cam"]
+		.map(|path| announced(&relay, path))
+		.into_iter()
+		.collect();
+	let (connected, connection) = tokio::sync::oneshot::channel::<()>();
+	let (local, _sessions) = relayed(&relay).await;
+	let consumer = local.consume();
+	let missing =
+		tokio::spawn(async move { super::missing(&consumer, &moq_net::Path::from_static("cam"), connection).await });
+	kio::clock::sleep(Duration::from_secs(60)).await;
+	assert!(!missing.is_finished(), "judged the path while still dialing");
+
+	connected.send(()).unwrap();
+	let nearby = kio::clock::timeout(Duration::from_secs(1), missing)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(nearby, Some(vec!["cam.hang".to_string()]));
+}
+
+/// A route at or above the path serves it, so it is not missing. One beneath it does not.
+#[tokio::test(start_paused = true)]
+async fn a_covering_route_is_not_missing() {
+	let relay = moq_tokio::origin::spawn();
+	let _routes = [announced(&relay, "room"), announced(&relay, ".stats/node")];
+	let (local, _sessions) = relayed(&relay).await;
+	for (path, covered) in [("room", true), ("room/cam", true), ("roomy", false)] {
+		let path = moq_net::Path::new(path).unwrap();
+		let nearby = super::unannounced(&local.consume(), &path).await;
+		assert_eq!(nearby.is_none(), covered, "{path}: {nearby:?}");
+	}
+}
+
+#[test]
+fn names_are_nearby_by_extension_directory_or_typo() {
+	for (wanted, name, near) in [
+		("cam", "cam.hang", true),
+		("cam", "demo/cam", true),
+		("cam", "cam/hd", true),
+		("demo/cam.hang", "cam.hang", true),
+		("cam.hang", "cam", true),
+		("bbb.hagn", "bbb.hang", true),
+		("cam", "camera", false),
+		("cam", "bbb", false),
+		("cam", "", false),
+		("", "cam", true),
+	] {
+		assert_eq!(super::distance(wanted, name).is_some(), near, "{wanted} vs {name}");
+	}
+	assert_eq!(super::distance("kitten1", "kittens"), Some(1));
+	assert_eq!(super::distance("kitten", "itten"), Some(1));
+}
+
+fn announced(origin: &moq_net::origin::Producer, path: &str) -> moq_net::origin::Route {
+	let route = origin.route(path, moq_net::origin::RouteOptions::default()).unwrap();
+	route.announce().unwrap();
+	route
+}
+
 /// A local origin fed by a moq-lite session from `relay`, as a CLI dialing a relay sees it, and
 /// the sessions that keep it fed.
 pub(crate) async fn relayed(

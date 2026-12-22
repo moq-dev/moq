@@ -31,6 +31,8 @@ curl http://localhost:4443/fetch/anon/demo/bbb.hang/catalog.json | jq
 
 Returns the newest group's concatenated frames, or a specific group with `--group <start>` (`?group=<start>`). Pass `--json` to `moq fetch` to inspect individual frame boundaries and base64 payloads.
 
+`moq fetch` fails at once when the broadcast is not announced, naming any similar live ones your token can see. Pass `--wait` to wait up to 30 seconds for it instead.
+
 ## Stats
 
 With [full stats mode](/bin/relay/config#stats) enabled (aggregate mode only exposes [`/metrics`](/bin/relay/http#get-metrics)), dial `.stats` with a token authorized for it:

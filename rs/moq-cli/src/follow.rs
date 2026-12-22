@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, task::Poll};
 
 use moq_mux::catalog::CatalogFormat;
 
@@ -92,6 +92,112 @@ pub async fn serving(
 	stop: impl Future<Output = ()>,
 ) -> anyhow::Result<Option<moq_mux::Source>> {
 	Ok(Follower::new(origin, path, stop)?.source(format).await)
+}
+
+/// Warn once if `path` is not announced when `connection` first establishes, then wait forever:
+/// run it beside whatever waits for the path, which otherwise shows nothing after `connected`.
+pub async fn diagnose(
+	origin: moq_net::origin::Consumer,
+	path: moq_net::Path,
+	connection: moq_tokio::Connecting,
+) -> anyhow::Result<()> {
+	if let Some(nearby) = missing(&origin, &path, connection).await {
+		tracing::warn!("{}", describe(&path, "waiting", &nearby));
+	}
+	std::future::pending().await
+}
+
+/// [`unannounced`] once `connection` establishes: an origin with no session yet has nothing to
+/// sync, so it would report every path missing. `None` if the dial fails, which its driver reports.
+async fn missing<T, E>(
+	origin: &moq_net::origin::Consumer,
+	path: &moq_net::Path,
+	connection: impl IntoFuture<Output = Result<T, E>>,
+) -> Option<Vec<String>> {
+	connection.await.ok()?;
+	unannounced(origin, path).await
+}
+
+/// How many announced names a diagnostic suggests.
+const NEARBY: usize = 3;
+
+/// Wait for every session on `origin` to deliver its initial announcements, returning `None` once
+/// a route covers `path`, or the closest names that are announced when none does.
+pub async fn unannounced(origin: &moq_net::origin::Consumer, path: &moq_net::Path) -> Option<Vec<String>> {
+	// A hidden route covering a hidden path still counts, though it is never suggested.
+	let mut announced = origin.clone().with_hidden(path.is_hidden()).announced();
+	let mut nearby: Vec<(usize, String)> = Vec::new();
+	kio::wait(|waiter| {
+		while let Poll::Ready(event) = announced.poll_next(waiter) {
+			match event {
+				Some(moq_net::announce::Event::Present(route)) => {
+					if path.has_prefix(&route.prefix) {
+						return Poll::Ready(None);
+					}
+					let name = route.prefix.as_str();
+					if route.prefix.is_hidden() || name.contains(char::is_control) {
+						continue;
+					}
+					if let Some(distance) = distance(path.as_str(), name) {
+						nearby.push((distance, name.to_owned()));
+						nearby.sort();
+						nearby.truncate(NEARBY);
+					}
+				}
+				Some(moq_net::announce::Event::Absent(route)) => {
+					nearby.retain(|(_, name)| name != route.prefix.as_str());
+				}
+				Some(_) => {}
+				None => return Poll::Ready(Some(())),
+			}
+		}
+		announced.poll_synced(waiter).map(Some)
+	})
+	.await?;
+	Some(nearby.into_iter().map(|(_, name)| name).collect())
+}
+
+/// "`cam` is not announced; waiting (nearby: `cam.hang`)". It may still exist, since an on-demand
+/// broadcast is never announced.
+pub fn describe(path: &moq_net::Path, next: &str, nearby: &[String]) -> String {
+	let mut text = format!("`{}` is not announced; {next}", crate::display_name(path.as_str()));
+	if !nearby.is_empty() {
+		let names: Vec<_> = nearby.iter().map(|name| format!("`{name}`")).collect();
+		text.push_str(&format!(" (nearby: {})", names.join(", ")));
+	}
+	text
+}
+
+/// How far the announced `name` is from the `wanted` one, or `None` when they are unrelated.
+/// Zero when one is the other missing its directory, extension, or trailing segments.
+fn distance(wanted: &str, name: &str) -> Option<usize> {
+	let extends = |long: &str, short: &str| {
+		short.is_empty()
+			|| long
+				.strip_prefix(short)
+				.is_some_and(|rest| rest.starts_with(['.', '/']))
+			|| long.strip_suffix(short).is_some_and(|rest| rest.ends_with('/'))
+	};
+	if extends(name, wanted) || (!name.is_empty() && extends(wanted, name)) {
+		return Some(0);
+	}
+	// A few typos, and fewer in a short name, where any other name is only a few edits away.
+	let limit = (wanted.chars().count() / 3).min(3);
+	if wanted.len().abs_diff(name.len()) > limit * char::MAX_LEN_UTF8 {
+		return None;
+	}
+	// Levenshtein distance, one row at a time.
+	let name: Vec<char> = name.chars().collect();
+	let mut row: Vec<usize> = (0..=name.len()).collect();
+	for (i, wanted) in wanted.chars().enumerate() {
+		let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+		for (j, name) in name.iter().enumerate() {
+			let substituted = diagonal + usize::from(wanted != *name);
+			diagonal = row[j + 1];
+			row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+		}
+	}
+	Some(row[name.len()]).filter(|distance| *distance <= limit)
 }
 
 #[cfg(test)]

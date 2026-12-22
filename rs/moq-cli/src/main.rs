@@ -229,14 +229,27 @@ impl Serving {
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
 		// Restrict the local origin before re-rooting it at the peer's grant.
+		let accepted = directions.consume.iter().chain(directions.feedback.iter()).cloned();
 		let subscribe = origin
-			.scope("", &directions.consume)
+			.scope("", &accepted.collect())
 			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
 			.ok();
 		if publish.is_none() && subscribe.is_none() {
 			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
+
+		// The origin handles bound the paths of each direction served. A direction that is not
+		// served, or that the peer's role leaves unused, allows nothing.
+		let role = request.role();
+		let mut bound = moq_net::auth::Grant::default();
+		if subscribe.is_some() && role != Some(moq_net::setup::Role::Subscriber) {
+			bound.publish = moq_net::Prefixes::all();
+		}
+		if publish.is_some() && role != Some(moq_net::setup::Role::Publisher) {
+			bound.subscribe = moq_net::Prefixes::all();
+		}
+		let lease = lease.within(&request.auth(), bound);
 
 		// Only a session this endpoint publishes to carries the encoders' media, so only its
 		// estimate bounds them and only it probes for their reservations.
@@ -487,6 +500,9 @@ async fn run() -> anyhow::Result<()> {
 struct Directions {
 	publish: bool,
 	consume: moq_net::Prefixes,
+	/// Where the published catalogs solicit viewer feedback. A listener accepts it there even
+	/// when no stage reads it, since a viewer publishing outside its grant closes its session.
+	feedback: moq_net::Prefixes,
 }
 
 fn feedback_prefix(name: &str, path: &moq_net::path::Relative) -> anyhow::Result<moq_net::Path> {
@@ -502,11 +518,13 @@ impl Directions {
 			match stage {
 				Command::Import(import) => {
 					directions.publish = true;
-					if import.source.is_capture()
-						&& let Some(path) = &import.echo_path
-					{
+					if let Some(path) = &import.echo_path {
 						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
-						directions.consume.insert(moq_net::Prefix::try_from(prefix.as_str())?);
+						let prefix = moq_net::Prefix::try_from(prefix.as_str())?;
+						if import.source.is_capture() {
+							directions.consume.insert(prefix.clone());
+						}
+						directions.feedback.insert(prefix);
 					}
 				}
 				Command::Export(export) => {
@@ -648,6 +666,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	let directions = Directions {
 		consume: moq_net::Prefixes::all(),
 		publish: args.echo.is_some(),
+		..Default::default()
 	};
 	let Attached {
 		origin,
@@ -656,6 +675,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		..
 	} = spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks).await?;
 	moq::notify_ready();
+	spawn_diagnose(&origin, &name, connection.as_ref(), &mut tasks)?;
 
 	let echo = args.echo.clone().map(|name| report::EchoTarget {
 		origin: origin.clone(),
@@ -808,6 +828,10 @@ fn spawn_stages(
 				if export.sink.is_stdout() {
 					claim("stdout", &mut stdout, &name)?;
 				}
+				// `export echo` lists a prefix rather than waiting for one broadcast.
+				if !matches!(export.sink, ExportSink::Echo) {
+					spawn_diagnose(origin, &name, connection, tasks)?;
+				}
 				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
 				spawn_export(origin, export, name, ssrc, connection, tasks, finishing)?;
 			}
@@ -815,6 +839,22 @@ fn spawn_stages(
 		}
 	}
 	Ok(locals)
+}
+
+/// Report the broadcast `name` missing once the `--connect` dial establishes; see
+/// [`follow::diagnose`]. With only a listener, no peer has been asked yet, so nothing is missing.
+fn spawn_diagnose(
+	origin: &moq_net::origin::Producer,
+	name: &str,
+	connection: Option<&moq_tokio::Connecting>,
+	tasks: &mut JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	if let Some(connection) = connection.cloned() {
+		let path = moq_net::Path::new(name)?;
+		let origin = origin.consume();
+		tasks.spawn(async move { follow::diagnose(origin, path, connection).await });
+	}
+	Ok(())
 }
 
 /// Leave the MoQ network, then stop the stages.
@@ -1580,6 +1620,7 @@ mod tests {
 		use super::*;
 		use futures::FutureExt;
 		use moq_net::frame::Frame;
+		use moq_net::setup::Role;
 		use std::time::Duration;
 
 		const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1596,6 +1637,15 @@ mod tests {
 
 		impl Listening {
 			async fn new(timeout: &str) -> Self {
+				let directions = Directions {
+					publish: true,
+					..Default::default()
+				};
+				Self::start(timeout, directions, Some(Role::Subscriber)).await
+			}
+
+			/// A listener serving `directions` to a client attaching the origins `role` names, or both.
+			async fn start(timeout: &str, directions: Directions, role: Option<Role>) -> Self {
 				moq_tokio::crypto::install_default();
 				let cli = Invocation::try_parse_from([
 					"moq",
@@ -1626,10 +1676,7 @@ mod tests {
 				let serving = Serving {
 					cluster,
 					auth,
-					directions: Directions {
-						publish: true,
-						consume: Default::default(),
-					},
+					directions,
 					shutdown: observer.clone(),
 					lan: false,
 					public_quic: false,
@@ -1642,11 +1689,13 @@ mod tests {
 				let mut client = moq_tokio::connect::Config::default();
 				// Only the listener's deadline may end the undecided admission.
 				client.timeout = Some(moq_tokio::cli::Bound::NONE);
-				let client = client
-					.init(Default::default())
-					.unwrap()
-					.with_subscriber(origin)
-					.with_reconnect(false);
+				let mut client = client.init(Default::default()).unwrap().with_reconnect(false);
+				if role != Some(Role::Publisher) {
+					client = client.with_subscriber(origin.clone());
+				}
+				if role != Some(Role::Subscriber) {
+					client = client.with_publisher(moq_tokio::origin::spawn());
+				}
 				let connection = client.connect(format!("tcp://{addr}/").parse::<url::Url>().unwrap());
 				Self {
 					tasks,
@@ -1657,6 +1706,81 @@ mod tests {
 					_broadcast: broadcast,
 					_track: track,
 				}
+			}
+		}
+
+		fn grant((publish, subscribe): (&[&str], &[&str])) -> moq_auth::Grant {
+			let prefixes = |paths: &[&str]| -> moq_net::Prefixes {
+				paths
+					.iter()
+					.map(|path| path.parse::<moq_net::Prefix>().unwrap())
+					.collect()
+			};
+			moq_auth::Grant::new(prefixes(publish), prefixes(subscribe))
+		}
+
+		/// The client is told what it can use: its token, less any direction the listener does not
+		/// serve or the client did not ask for, and the same after the token is re-checked.
+		#[tokio::test]
+		async fn a_client_hears_its_real_grant() {
+			let import = || Directions {
+				publish: true,
+				..Default::default()
+			};
+			let echo = || Directions {
+				feedback: ["viewers".parse::<moq_net::Prefix>().unwrap()].into_iter().collect(),
+				..import()
+			};
+			let export = || Directions {
+				consume: moq_net::Prefixes::all(),
+				..Default::default()
+			};
+			let both = || Directions {
+				publish: true,
+				..export()
+			};
+			// What may be published, then subscribed to.
+			type Scope = (&'static [&'static str], &'static [&'static str]);
+			type Case = (Directions, Option<Role>, [Scope; 2], [Scope; 2]);
+			const ALL: Scope = (&[""], &[""]);
+			const OTHER: Scope = (&["other"], &["other"]);
+			const NARROW: Scope = (&["other/a"], &["other/a"]);
+			let subscriber = Some(Role::Subscriber);
+			let publisher = Some(Role::Publisher);
+			// What the listener serves, the client's role, the token at admission and its re-check,
+			// and what the client hears of each.
+			let cases: [Case; 7] = [
+				(import(), None, [OTHER, NARROW], [(&[], OTHER.1), (&[], NARROW.1)]),
+				(import(), None, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
+				(both(), subscriber, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
+				(both(), publisher, [ALL, OTHER], [(ALL.0, &[]), (OTHER.0, &[])]),
+				(both(), None, [OTHER, NARROW], [OTHER, NARROW]),
+				(export(), None, [OTHER, NARROW], [(OTHER.0, &[]), (NARROW.0, &[])]),
+				(echo(), None, [ALL, OTHER], [(&["viewers"], ALL.1), (&[], OTHER.1)]),
+			];
+			for (index, (directions, role, [token, recheck], [heard, reheard])) in cases.into_iter().enumerate() {
+				let mut listening = Listening::start("10s", directions, role).await;
+				let admission = listening.admissions.next().await.unwrap();
+				let (lease, consumer) = moq_auth::lease::Producer::new(grant(token));
+				admission.grant(consumer);
+				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
+					.await
+					.unwrap()
+					.unwrap();
+				let mut watch = connection.auth().grant();
+				let first = match watch.read() {
+					Some(first) => Some(first),
+					None => kio::clock::timeout(TIMEOUT, watch.changed()).await.unwrap().unwrap(),
+				};
+				lease.update(grant(recheck));
+				let second = kio::clock::timeout(TIMEOUT, watch.changed()).await.unwrap().unwrap();
+				for (heard, expected) in [(first, heard), (second, reheard)] {
+					let heard = heard.expect("the session is live");
+					let expected = grant(expected);
+					assert_eq!(heard.publish, expected.publish.path, "case {index}");
+					assert_eq!(heard.subscribe, expected.subscribe.path, "case {index}");
+				}
+				listening.tasks.shutdown().await;
 			}
 		}
 
@@ -1892,6 +2016,7 @@ mod tests {
 		let directions = Directions {
 			publish: true,
 			consume: Default::default(),
+			..Default::default()
 		};
 		let Err(err) = spawn_moq(&invocation.moq, &net, cluster, directions, &mut tasks).await else {
 			panic!("the occupied port must fail startup");
@@ -1921,6 +2046,7 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
+				..Default::default()
 			},
 			None,
 		)
@@ -1961,6 +2087,7 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
+				..Default::default()
 			},
 			None,
 		)
@@ -2040,6 +2167,7 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
+				..Default::default()
 			},
 			&mut tasks,
 		)
