@@ -1247,6 +1247,11 @@ impl Misses {
 		let mut newest = state.data.newest_produced;
 		if state.is_complete() {
 			newest = newest.max(state.cache.largest().map(|position| position.group));
+			// Nor does a fetch that learned only the end say what is below it: a copy that never
+			// followed its upstream's feed asks for those too.
+			if state.data.upstream.anchors == super::Anchors::Wire {
+				newest = newest.max(state.final_key().and_then(|fin| fin.checked_sub(1)));
+			}
 		}
 		// A group its own publisher gave up above its newest bounds the history owed, as a
 		// produced one would.
