@@ -196,7 +196,7 @@
 //! session's own root, where a relay presents that root's stats.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	fmt,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -3065,6 +3065,15 @@ pub(crate) struct Delivery {
 	meter: Meter,
 	/// Each frame not yet wholly delivered, oldest first.
 	frames: Frames,
+	/// The timestamp of each frame the stream has yet to take whole, with where it ends.
+	coming: VecDeque<(u64, Timestamp)>,
+	/// The newest timestamp of the frames the stream took by each [stamp](Self::stamp), oldest
+	/// first.
+	stamps: VecDeque<(u64, Timestamp)>,
+	/// The newest timestamp of the frames the stream took whole.
+	taken: Option<Timestamp>,
+	/// The newest stamp delivered.
+	acked: Option<Timestamp>,
 	/// The last write boundary, which can split a frame or its header.
 	written: u64,
 	/// Frames beyond the final transmitted prefix, pruned by a reset.
@@ -3087,6 +3096,10 @@ impl Delivery {
 		Self {
 			meter,
 			frames: Default::default(),
+			coming: Default::default(),
+			stamps: Default::default(),
+			taken: None,
+			acked: None,
 			opens: true,
 			discarded: Content::default(),
 			written: 0,
@@ -3106,8 +3119,32 @@ impl Delivery {
 			start,
 			end: start + size,
 			opens: std::mem::take(&mut self.opens),
-			timestamp,
+			timed: timestamp.is_some(),
 		});
+		// Only a live subscription has a frontier to advance.
+		if self.meter.frontier.is_some()
+			&& let Some(time) = timestamp
+		{
+			self.coming.push_back((start + size, time));
+		}
+	}
+
+	/// Remember the newest timestamp the stream took by offset `written`, in place of any stamp
+	/// after offset `before`, so delivering through `written` advances the frontier to it.
+	pub(crate) fn stamp(&mut self, before: u64, written: u64) {
+		while let Some(&(end, time)) = self.coming.front()
+			&& end <= written
+		{
+			self.coming.pop_front();
+			if self.taken.is_none_or(|taken| time > taken) {
+				self.taken = Some(time);
+			}
+		}
+		shrink(&mut self.coming);
+		while self.stamps.pop_back_if(|stamp| stamp.0 > before).is_some() {}
+		if let Some(time) = self.taken {
+			self.stamps.push_back((written, time));
+		}
 	}
 
 	/// The records of waiting frames held, and the room for them.
@@ -3142,25 +3179,25 @@ impl Delivery {
 		}
 		self.transmit(through);
 		let (mut bytes, mut frames) = (0, 0);
-		let mut newest: Option<Timestamp> = None;
+		let mut timed = false;
 		while let Some(frame) = self.frames.front() {
 			bytes += frame.payload(self.through, through);
 			if frame.end > through {
 				break;
 			}
 			frames += 1;
-			if let Some(time) = frame.timestamp
-				&& newest.is_none_or(|prev| time > prev)
-			{
-				newest = Some(time);
-			}
+			timed |= frame.timed;
 			if frame.opens {
 				self.meter.group();
 			}
 			self.frames.pop_front();
 		}
 		self.frames.shrink();
-		if let (Some((frontier, group)), Some(time)) = (&self.meter.frontier, newest) {
+		while let Some((_, time)) = self.stamps.pop_front_if(|stamp| stamp.0 <= through) {
+			self.acked = Some(time);
+		}
+		shrink(&mut self.stamps);
+		if timed && let (Some((frontier, group)), Some(time)) = (&self.meter.frontier, self.acked) {
 			frontier.ack(*group, time);
 		}
 		self.through = through;
@@ -3220,7 +3257,7 @@ impl Delivery {
 fn discard(frame: &Frame, acked: u64, written: u64, dropped: &mut Content) {
 	// A partially delivered frame still counts once. Only its missing
 	// suffix contributes bytes. A status-only object carries no frame.
-	if frame.timestamp.is_some() && (frame.start < written || frame.end <= written) {
+	if frame.timed && (frame.start < written || frame.end <= written) {
 		dropped.bytes += frame.payload(acked, written);
 		dropped.frames += 1;
 	}

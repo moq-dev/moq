@@ -312,14 +312,13 @@ fn run(ops: &[Op], late: &[prop::sample::Index], observed: Observed) -> Result<(
 	let scope = session.egress(Path::from_static("live"));
 	let sub = scope.subscribe();
 	let totals = || {
-		let mut report = stats::Report::default();
-		registry.report(&mut report, kio::clock::now());
-		let traffic = report.traffic[0].publisher;
+		let snapshot = registry.snapshot();
+		let traffic = snapshot.traffic()[0].2;
 		Totals {
 			bytes: traffic.bytes,
 			frames: traffic.frames,
 			groups: traffic.groups,
-			transmitted: registry.snapshot().sessions()[0].1.transmitted_bytes.unwrap(),
+			transmitted: snapshot.sessions()[0].1.transmitted_bytes.unwrap(),
 			dropped_frames: traffic.dropped.frames,
 			dropped_bytes: traffic.dropped.bytes,
 		}

@@ -71,7 +71,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	}
 
 	/// Mint an offset to ask the transport about once a write ends a frame, so a reset still
-	/// bills each frame acknowledged before it.
+	/// bills the frames acknowledged before it.
 	fn ask(&mut self) {
 		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
 			billing.ask(stream, self.written, false);
@@ -431,7 +431,8 @@ enum Ack<O> {
 	/// An offset is minted once a write ends a frame, or at a park for the payload taken so far
 	/// when no offset is outstanding. The newest gives way to one minted within
 	/// [`SPAN`](crate::stats::SPAN) bytes of the offset before it, so they follow the bytes
-	/// waiting rather than the frames.
+	/// waiting rather than the frames. A reset bills the frames acknowledged between the two only
+	/// through a transport that [observes](crate::transport::poll::SendStream::observe_acks) it.
 	Asking(std::collections::VecDeque<(O, u64)>),
 	/// The transport will acknowledge no more, as after a reset, so nothing more bills.
 	Ended,
@@ -478,6 +479,7 @@ impl<O> Billing<O> {
 			{
 				asked.pop_back();
 			}
+			self.delivery.stamp(asked.back().map_or(0, |ask| ask.1), written);
 			asked.push_back((stream.offset(), written));
 		}
 		ask && asked.len() == 1

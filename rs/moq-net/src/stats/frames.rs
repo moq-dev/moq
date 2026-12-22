@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::{Timestamp, util::shrink};
+use crate::util::shrink;
 
 /// The most stream bytes one record of several frames covers, one bit each.
 ///
@@ -19,9 +19,8 @@ pub(super) struct Frame {
 	pub end: u64,
 	/// Whether it is the first of its group on this stream.
 	pub opens: bool,
-	/// Its timestamp, `None` without one. A frame sharing a record gives one its record had
-	/// reached by then, and the newest once it is the last left.
-	pub timestamp: Option<Timestamp>,
+	/// Whether it has a timestamp.
+	pub timed: bool,
 }
 
 impl Frame {
@@ -169,10 +168,6 @@ struct Run {
 	opens: u128,
 	/// The `ends` of the frames with a timestamp.
 	timed: u128,
-	/// The first frame's timestamp, or the first there was.
-	oldest: Option<Timestamp>,
-	/// The newest timestamp.
-	newest: Option<Timestamp>,
 }
 
 impl Run {
@@ -184,8 +179,6 @@ impl Run {
 			ends: 0,
 			opens: 0,
 			timed: 0,
-			oldest: None,
-			newest: None,
 		};
 		(run.push(first) && run.push(second)).then_some(run)
 	}
@@ -210,39 +203,18 @@ impl Run {
 		if frame.opens {
 			self.opens |= end;
 		}
-		if let Some(time) = frame.timestamp {
+		if frame.timed {
 			self.timed |= end;
-			self.oldest.get_or_insert(time);
-			if self.newest.is_none_or(|newest| time > newest) {
-				self.newest = Some(time);
-			}
 		}
 		true
 	}
 
 	fn pop_front(&mut self) -> Option<Frame> {
-		if self.is_empty() {
-			return None;
-		}
-		let frame = self.take(self.ends.trailing_zeros());
-		// The last frame with a timestamp accounts for every one before it.
-		Some(match self.timed {
-			0 => Frame {
-				timestamp: frame.timestamp.and(self.newest),
-				..frame
-			},
-			_ => frame,
-		})
+		(!self.is_empty()).then(|| self.take(self.ends.trailing_zeros()))
 	}
 
 	fn pop_back(&mut self) -> Option<Frame> {
-		let frame = self.take(self.ends.checked_ilog2()?);
-		// Which of the rest is the newest is no longer known, so tell what the first had.
-		if frame.timestamp.is_some() {
-			self.oldest = self.oldest.filter(|_| self.timed != 0);
-			self.newest = self.oldest;
-		}
-		Some(frame)
+		Some(self.take(self.ends.checked_ilog2()?))
 	}
 
 	/// Remove the frame ending at `bit`, the first or the last.
@@ -256,7 +228,7 @@ impl Run {
 			start: self.base + u64::from(bit + 1 - size),
 			end: self.base + u64::from(bit + 1),
 			opens: self.opens & end != 0,
-			timestamp: self.oldest.filter(|_| self.timed & end != 0),
+			timed: self.timed & end != 0,
 		};
 		for bits in [&mut self.payload, &mut self.ends, &mut self.opens, &mut self.timed] {
 			*bits &= !own;

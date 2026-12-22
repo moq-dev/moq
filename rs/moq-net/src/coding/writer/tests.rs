@@ -793,6 +793,61 @@ async fn viewer_lag_follows_frame_offsets_across_reports() {
 	}
 }
 
+/// Lag runs from the newest frame acknowledged, though frames after it share its record.
+#[kio::test]
+async fn viewer_lag_follows_the_newest_of_small_frames() {
+	use crate::{Path, Timestamp, frame::Frame, stats, track};
+
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()))
+		.with_peer_acks(true);
+	let track = track::Producer::new(Default::default(), "data", track::Info::timed());
+	let mut sub = track
+		.consume()
+		.with_stats(session.egress(Path::from_static("live")))
+		.subscribe(None)
+		.await
+		.unwrap();
+	let frame = |ms| Frame::new(Timestamp::from_millis(ms).unwrap(), vec![0; 4]);
+	let mut group = track.append_group(frame(0)).unwrap();
+	let mut read = sub.recv_group().await.unwrap().unwrap();
+	let stream = Acking::default();
+	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite07);
+	writer.bill(read.delegate());
+	let mut send = |writer: &mut Writer<Acking, _>| {
+		let Poll::Ready(Ok(Some(frame))) = read.poll_read_frame(&kio::Waiter::noop()) else {
+			panic!("frame ready")
+		};
+		writer.buffer_varint(4).unwrap();
+		writer.frame(4, Some(frame.timestamp));
+		writer.buffer_raw(&[0; 4]);
+		assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+		writer.poll_settle(&kio::Waiter::noop());
+	};
+
+	send(&mut writer);
+	for ms in [1000, 2000, 3000] {
+		group.write_frame(frame(ms)).unwrap();
+		send(&mut writer);
+	}
+	let through = writer.written();
+	// The first alone, so the one at three seconds is the oldest offset asked about.
+	stream.ack(5);
+	writer.poll_settle(&kio::Waiter::noop());
+	for ms in [3010, 3020] {
+		group.write_frame(frame(ms)).unwrap();
+		send(&mut writer);
+	}
+	stream.ack(through);
+	writer.poll_settle(&kio::Waiter::noop());
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	let lag = report.traffic[0].publisher.lag;
+	assert_eq!(lag.buckets()[0], 24, "20ms behind: {lag:?}");
+}
+
 #[test]
 fn viewer_lag_stop_after_fin_settles_partial_payload() {
 	let stream = Acking::default();
