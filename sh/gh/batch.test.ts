@@ -41,7 +41,10 @@ describe("nightly.yml and suites.toml", () => {
 		}
 		for (const pattern of patterns) {
 			expect(patternError(pattern)).toBeNull();
-			expect({ pattern, found: tracked.some((path) => matches(pattern, path)) }).toEqual({ pattern, found: true });
+			expect({ pattern, found: tracked.some((path) => matches(pattern, path)) }).toEqual({
+				pattern,
+				found: true,
+			});
 		}
 	});
 
@@ -58,7 +61,6 @@ describe("nightly.yml and suites.toml", () => {
 	test("GitHub accepts the calls: enough permissions, and at most 50 workflows", () => {
 		const level = { none: 0, read: 1, write: 2 } as Record<string, number>;
 		const called = new Set<string>();
-		// biome-ignore lint/suspicious/noExplicitAny: a parsed workflow has no schema here.
 		const check = (path: string, granted: Record<string, string>, trail: string) => {
 			called.add(path);
 			// biome-ignore lint/suspicious/noExplicitAny: as above.
@@ -111,7 +113,8 @@ class Main {
 		const id = this.runs.length + 1;
 		const api = (path: string) => {
 			const jobs = /^actions\/runs\/(\d+)\/attempts\/1\/jobs/.exec(path);
-			if (!jobs) return { workflow_runs: this.runs.map((run) => ({ ...run, run_attempt: 1, head_branch: "main" })) };
+			if (!jobs)
+				return { workflow_runs: this.runs.map((run) => ({ ...run, run_attempt: 1, head_branch: "main" })) };
 			const run = this.runs.find((each) => each.id === Number(jobs[1]));
 			return { jobs: run?.jobs.map((name) => ({ name, conclusion: "success" })) };
 		};

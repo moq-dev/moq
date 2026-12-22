@@ -34,17 +34,7 @@ rust = [
     "test/interop/",
     "test/*.ts",
 ]
-js = [
-    "js/",
-    "sh/js/",
-    "vectors/",
-    "patches/",
-    "package.json",
-    "bun.lock",
-    "biome.jsonc",
-    "rs/**/*.json",
-    "test/",
-]
+js = ["js/", "sh/js/", "vectors/", "patches/", "package.json", "bun.lock", "biome.jsonc", "rs/**/*.json", "test/"]
 # moq-ffi and what every binding generates from or ships.
 bindings = ["sdk/", "about.toml", "notices/", "sh/gh/ffi*", "sh/gh/release.sh"]
 

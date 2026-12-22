@@ -68,7 +68,7 @@ def main() -> None:
 
     missing, extra = sorted(built - declared), sorted(declared - built)
     for path in missing:
-        print(f'error: {SUITES.relative_to(ROOT)} misses "{path}/" for ts, which `just test ts` builds', file=sys.stderr)
+        print(f'error: {SUITES.relative_to(ROOT)} misses "{path}/", which `just test ts` builds', file=sys.stderr)
     for path in extra:
         print(
             f'error: {SUITES.relative_to(ROOT)} lists "{path}/" for ts, which `just test ts` does not build',

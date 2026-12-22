@@ -53,7 +53,8 @@ test("cron updaters only alert on scheduled failures", async () => {
 
 test("a scheduled Nightly updates its suites' incidents unless it was cancelled, and posts nothing itself", () => {
 	const suites = new Function("github", `return (${workflow.jobs.suites.if});`);
-	const update = (run: { name: string; event: string; conclusion: string }) => suites({ event: { workflow_run: run } });
+	const update = (run: { name: string; event: string; conclusion: string }) =>
+		suites({ event: { workflow_run: run } });
 	expect(watched).toContain("Nightly");
 	for (const conclusion of ["failure", "timed_out", "success", "cancelled", "startup_failure"]) {
 		expect(condition({ name: "Nightly", event: "schedule", conclusion })).toBe(false);

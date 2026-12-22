@@ -102,12 +102,28 @@ export function records(ranges: Record<string, Range>, results: Record<string, {
 	});
 }
 
+const required = (name: string): string => {
+	const value = process.env[name];
+	if (!value) throw new Error(`${name} is unset`);
+	return value;
+};
+
+/** Compute each key once. */
+const once = <T>(compute: (key: string) => T) => {
+	const known = new Map<string, T>();
+	return (key: string): T => {
+		const value = known.get(key) ?? compute(key);
+		known.set(key, value);
+		return value;
+	};
+};
+
 /** Append one single-line step output. */
-const output = (key: string, value: string) => appendFileSync(process.env.GITHUB_OUTPUT!, `${key}=${value}\n`);
+const output = (key: string, value: string) => appendFileSync(required("GITHUB_OUTPUT"), `${key}=${value}\n`);
 
 const summary = (text: string) => {
 	console.log(text);
-	appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `${text}\n`);
+	appendFileSync(required("GITHUB_STEP_SUMMARY"), `${text}\n`);
 };
 
 /** What landed on main in a range, oldest last: each landing's subject and the paths it changed. */
@@ -159,17 +175,17 @@ async function select(preview: boolean) {
 	env.SUITES = JSON.stringify(all);
 	const run = history.source();
 	const tested: Tested[] = history.select(await prefetch(api, run.workflow, get), run, history.ancestry());
-	const landed = new Map<string, ReturnType<typeof landings>>();
-	const reads = new Map(all.map((suite) => [suite, reader(config, workflow, suite, matches)]));
-	const diffs = new Map<string, string[]>();
-	const suites = choose(config, workflow, tested, env.WEEKLY === "true", ({ suite, base, head }) => {
-		if (!diffs.has(base))
-			diffs.set(
-				base,
-				git("-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", base, head).split("\n"),
-			);
-		return diffs.get(base)!.some(reads.get(suite)!);
+	const reads = once((suite) => reader(config, workflow, suite, matches));
+	const diff = once((range) =>
+		git("-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", ...range.split("..")).split("\n"),
+	);
+	const landed = once((range) => {
+		const [base, head] = range.split("..");
+		return landings(git, { base, head });
 	});
+	const suites = choose(config, workflow, tested, env.WEEKLY === "true", ({ suite, base, head }) =>
+		diff(`${base}..${head}`).some(reads(suite)),
+	);
 
 	const ranges: Record<string, Range> = {};
 	summary("| Suite | Range | Landings that touched it |\n| --- | --- | --- |");
@@ -181,10 +197,8 @@ async function select(preview: boolean) {
 			summary(`| ${suite} | \`${range}\` | no tested run |`);
 			continue;
 		}
-		if (!landed.has(base)) landed.set(base, landings(git, { base, head }));
-		const prs = landed
-			.get(base)!
-			.filter(({ paths }) => paths.some(reads.get(suite)!))
+		const prs = landed(`${base}..${head}`)
+			.filter(({ paths }) => paths.some(reads(suite)))
 			.map(({ subject }) => /#\d+(?=\)$)/.exec(subject)?.[0] ?? subject);
 		const link = `https://github.com/${env.GITHUB_REPOSITORY}/compare/${base}...${head}`;
 		summary(`| ${suite} | [\`${range}\`](${link}) | ${prs.join(" ") || "none"} |`);
@@ -251,7 +265,7 @@ const get = async (path: string) => {
 };
 
 function verdict() {
-	const names = records(JSON.parse(process.env.RANGES!), JSON.parse(process.env.NEEDS!), Date.now());
+	const names = records(JSON.parse(required("RANGES")), JSON.parse(required("NEEDS")), Date.now());
 	output("records", JSON.stringify(names));
 	for (const name of names) summary(`- \`${name}\``);
 	const unfinished = names.filter((name) => name.startsWith("unfinished "));

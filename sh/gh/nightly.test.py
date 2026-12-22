@@ -266,7 +266,9 @@ class NightlyTest(unittest.TestCase):
             subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
             title = {"displayTitle": "Nightly (weekly)"}
-            runs = json.dumps([{"databaseId": 2, "headSha": parent, **title}, {"databaseId": 1, "headSha": head, **title}])
+            runs = json.dumps(
+                [{"databaseId": 2, "headSha": parent, **title}, {"databaseId": 1, "headSha": head, **title}]
+            )
             result, _ = self.run_group(
                 "rust-uring", cwd=repo, BENCH_BASE="previous-nightly", GITHUB_RUN_ID="2", NIGHTLY_RUNS=runs
             )

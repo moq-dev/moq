@@ -17,7 +17,13 @@ const apply = (id: number, jobs: Job[], issues: Issue[] = []) =>
 	changes("moq-dev/moq", run(id), jobs, issues, new Set(["gate"]));
 
 test("a red suite opens an incident naming its range and its failing jobs", () => {
-	const jobs = [red("gate"), green("ts"), job("gate / Gate", "failure"), job("gate / Other"), job("ts / TS", "failure")];
+	const jobs = [
+		red("gate"),
+		green("ts"),
+		job("gate / Gate", "failure"),
+		job("gate / Other"),
+		job("ts / TS", "failure"),
+	];
 	const [change, ...rest] = apply(5, jobs);
 	expect(rest).toEqual([]);
 	if (change.action !== "open") throw new Error(change.action);
@@ -72,7 +78,7 @@ test("a run that failed before recording anything is an incident until one recor
 });
 
 test("only a whole record name counts", () => {
-	const names = [`x quest-v1 schedule gate ${base}..${head} red 1`, "${{ matrix.record }}", "gate / Gate"];
+	const names = [`x quest-v1 schedule gate ${base}..${head} red 1`, "$" + "{{ matrix.record }}", "gate / Gate"];
 	expect(readRecords(names.map((name) => job(name)))).toEqual([]);
 	expect(readRecords([job(`quest-v1 schedule gate root..${head} green 1`)])).toEqual([
 		{ suite: "gate", base: "root", head, verdict: "green" },

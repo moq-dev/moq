@@ -20,7 +20,8 @@ export type Change =
 const LABEL = "nightly-failure";
 /** The suite name standing for a run that failed before it recorded any. */
 const RUN = "batch";
-const marker = /^(?:quest-v1 schedule|(unfinished)) ([\w-]+) (root|[0-9a-f]{40})\.\.([0-9a-f]{40})(?: (green|red) \d+)?$/;
+const marker =
+	/^(?:quest-v1 schedule|(unfinished)) ([\w-]+) (root|[0-9a-f]{40})\.\.([0-9a-f]{40})(?: (green|red) \d+)?$/;
 
 export function readRecords(jobs: Job[]): Record[] {
 	return jobs.flatMap(({ name }) => {
@@ -87,10 +88,13 @@ async function main() {
 	const { GITHUB_REPOSITORY: repository, RUN_ID, RUN_ATTEMPT, RUN_URL } = process.env;
 	if (!repository || !RUN_ID || !RUN_ATTEMPT || !RUN_URL) throw new Error("Expected a run's RUN_* variables");
 	const gh = async <T>(path: string, args: string[] = [], body?: object): Promise<T> => {
-		const child = Bun.spawn(["gh", "api", `repos/${repository}/${path}`, ...args, ...(body ? ["--input", "-"] : [])], {
-			stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
-			stderr: "inherit",
-		});
+		const child = Bun.spawn(
+			["gh", "api", `repos/${repository}/${path}`, ...args, ...(body ? ["--input", "-"] : [])],
+			{
+				stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
+				stderr: "inherit",
+			},
+		);
 		const text = await new Response(child.stdout).text();
 		if ((await child.exited) !== 0) throw new Error(`gh api failed: ${path}`);
 		return JSON.parse(text);
