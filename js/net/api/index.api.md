@@ -346,6 +346,7 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
+	retry(): void;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Getter<Connection.Status>;

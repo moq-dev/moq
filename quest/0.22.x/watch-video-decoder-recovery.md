@@ -79,7 +79,7 @@ pinned quality).
     notice is shown so center overlays do not stack.
   - Coordinate the shared Retry notice/button pattern in
     `js/watch/src/ui/components/` and `js/watch/src/ui/styles/notice.css` with
-    [browser-first-dial-recovery](/quest/0.22.x/browser-first-dial-recovery.md):
+    [browser-first-dial-recovery](https://github.com/moq-dev/moq/pull/13063):
     whichever quest lands first adds the reusable notice/button pattern, and the
     second reuses it with its own click action.
 - **Docs & overlap**:
@@ -118,4 +118,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Recover a browser page after its first connection fails](/quest/0.22.x/browser-first-dial-recovery.md) - shares the Retry button notice pattern in `js/watch/src/ui/`
+- [Recover a browser page after its first connection fails](https://github.com/moq-dev/moq/pull/13063) - shares the Retry button notice pattern in `js/watch/src/ui/`

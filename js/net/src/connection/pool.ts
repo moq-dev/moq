@@ -130,14 +130,15 @@ export interface ConnectionProps {
  * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
  *
  * The loop reconnects for as long as a handle holds it, so an outage of any length recovers
- * on its own. An auth rejection before a URL's first session is admitted stops retrying those
- * credentials and retires the shared connection so the next handle dials fresh; a new URL on
- * this handle starts another key. A close after admission, `Expired` included, redials with
+ * on its own. A failure before a URL's first session is admitted, such as an auth rejection or an
+ * unreachable relay, stops the loop and retires the shared connection so the next handle dials
+ * fresh. {@link retry} dials again, as a browser page does once each time it comes back online or
+ * into view; a new URL on this handle starts another key. A close after admission, `Expired` included, redials with
  * backoff, so renewed `tokens` recover. {@link closed} settles only when this handle is released.
  *
  * A relay's GOAWAY migrates rather than drops: the replacement dials at once while the old
  * session finishes its groups, and the handle and its origin carry across. A redirect the
- * `goaway` policy refuses stops the loop like an auth rejection does.
+ * `goaway` policy refuses stops the loop for good.
  *
  * Options the pool cannot honor (transport options, backoff, timeout, goaway, tokens, a credential
  * in the URL, a pinned certificate, caller-owned origins) use a private loop. An explicit `share: true`
@@ -180,9 +181,10 @@ export class Connection {
 	/**
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
-	 * Set on an auth rejection before the URL's first session is admitted, when a private retry window expires, or when {@link versions} names
-	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, or a
-	 * new URL or version list starts another key, not on a page hide/show.
+	 * Set on a failure before the URL's first session is admitted, when a private retry window expires, or when {@link versions} names
+	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, a
+	 * new URL or version list starts another key, or {@link retry} dials again, which a browser page
+	 * coming back online or into view does once after a failed first connection.
 	 */
 	readonly error: Getter<Error | undefined>;
 
@@ -530,6 +532,18 @@ export class Connection {
 	}
 
 	/**
+	 * Dial now rather than staying stopped on {@link error} or waiting out the backoff, such as from
+	 * a Retry button. Every handle sharing the connection recovers with it.
+	 *
+	 * A no-op while connected or already dialing, so one handle never disturbs another. Also a no-op
+	 * once closed, while disabled or without a URL, and where a redial cannot help: an ended
+	 * {@link auth} handle, a refused GOAWAY redirect, or {@link versions} this build cannot offer.
+	 */
+	retry(): void {
+		this.#loop.peek()?.retry();
+	}
+
+	/**
 	 * Release this handle. The shared connection drains and closes once its last handle is
 	 * gone and the linger window passes; other handles on the URL are unaffected. Idempotent.
 	 */
@@ -594,6 +608,7 @@ function offered(versions: readonly string[] | undefined): string[] | undefined 
 		return checkVersions(versions);
 	} catch (err) {
 		// Every way the check fails is a list this build cannot offer.
+		console.warn("versions refused, not dialing:", err);
 		return error(err);
 	}
 }
@@ -659,12 +674,15 @@ function acquire(
 
 		const created: Entry = { key, origin, connection, refs: 0 };
 
-		// The loop only stops on a peer saying these credentials will never work, or on a
-		// GOAWAY redirect it refused. Drop the entry so a later handle dials fresh rather
-		// than joining a loop that has stopped; handles already on it keep it until they
-		// release.
+		// A stopped loop leaves the pool, so a later handle dials fresh rather than joining it; the
+		// handles already on it keep it. One that dials again returns, unless a newer entry took its
+		// key: then it serves only the handles it has until they release it.
 		connection.error.subscribe((err) => {
-			if (err !== undefined && pool.get(created.key) === created) pool.delete(created.key);
+			if (err !== undefined) {
+				if (pool.get(created.key) === created) pool.delete(created.key);
+			} else if (created.refs > 0 && !pool.has(created.key)) {
+				pool.set(created.key, created);
+			}
 		});
 
 		// The entry follows the URL its loop dials: an accepted redirect moves it to the

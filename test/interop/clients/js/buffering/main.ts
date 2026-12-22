@@ -13,14 +13,16 @@ import styles from "../../../../../js/watch/src/ui/styles/index.css?inline";
 const paused = new Signal(false);
 const video = new URL(location.href).searchParams.has("video");
 const hd = { codec: "avc1.42E01E" };
+const connection = {
+	url: new Signal(new URL(location.href)),
+	status: new Signal("connected"),
+	error: new Signal(undefined),
+};
 // Only the dependencies read by these three components are needed. Own the signals here so
 // the test can hold either stall indefinitely without audio devices, networking, or timers.
 const watch = {
-	connection: {
-		url: new Signal(new URL(location.href)),
-		status: new Signal("connected"),
-		error: new Signal(undefined),
-	},
+	connection,
+	out: { connection: new Signal(connection) },
 	controls: { paused, delay: new Signal(100) },
 	audio: {
 		in: { enabled: new Signal(true) },
