@@ -1484,7 +1484,8 @@ pub struct Importer {
 }
 
 impl Importer {
-	/// Demux one [`Message`] into the broadcast; AMF0 data messages are counted as dropped.
+	/// Demux one [`Message`] into the broadcast. An `onMetaData` message's frame rate and bitrates
+	/// fill the catalog fields the stream leaves unset; any other data message is counted as dropped.
 	pub fn push(&mut self, message: &Message) -> Result<()> {
 		match message.kind {
 			MessageKind::Audio => self
@@ -1495,8 +1496,15 @@ impl Importer {
 				.publisher
 				.push(flv::TAG_VIDEO, message.timestamp, &message.data)
 				.map_err(crate::Error::session)?,
-			// The FLV importer reads codec config from the sequence headers, so script data is dropped.
-			MessageKind::Data => self.publisher.metadata.record(),
+			MessageKind::Data => {
+				if !self
+					.publisher
+					.describe(message.timestamp, &message.data)
+					.map_err(crate::Error::session)?
+				{
+					self.publisher.metadata.record();
+				}
+			}
 		}
 		Ok(())
 	}
@@ -1948,15 +1956,19 @@ async fn pump<S: Stream, R: Stream>(
 						finished = true;
 						None
 					}
-					// onMetaData and other script data: the FLV importer reads codec config from
-					// the sequence headers, so script data isn't published, only forwarded.
+					// Only the rates in onMetaData are published; the FLV importer reads codec config
+					// from the sequence headers. All of it is forwarded.
 					ServerSessionEvent::DataReceived { data, timestamp, .. } => {
-						// Only dropped when there is no forward to relay it.
-						if forward.is_none()
-							&& let Some(publisher) = local.publisher()
-						{
-							publisher.metadata.record();
-						}
+						local.attempt(
+							|publisher| {
+								// Only dropped when there is no forward to relay it.
+								if !publisher.describe(timestamp.value, &data)? && forward.is_none() {
+									publisher.metadata.record();
+								}
+								anyhow::Ok(())
+							},
+							crate::Error::session,
+						)?;
 						Some(Message::new(MessageKind::Data, data, timestamp.value))
 					}
 					ServerSessionEvent::UnhandleableAmf0Data { .. } => {
@@ -2318,6 +2330,15 @@ impl Publisher {
 	/// Re-wrap one RTMP audio/video message body as an FLV tag and demux it.
 	fn push(&mut self, tag_type: u8, timestamp: u32, body: &[u8]) -> anyhow::Result<()> {
 		flv::import(&mut self.importer, tag_type, timestamp, body)
+	}
+
+	/// Declare the rates an `onMetaData` message states, returning whether `data` was one with any.
+	fn describe(&mut self, timestamp: u32, data: &[u8]) -> anyhow::Result<bool> {
+		let Some(rates) = crate::metadata::parse(data) else {
+			return Ok(false);
+		};
+		self.push(flv::TAG_SCRIPT, timestamp, &rates.script())?;
+		Ok(true)
 	}
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the

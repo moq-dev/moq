@@ -2,7 +2,7 @@ use moq_net::frame::Frame;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use base64::Engine;
 use hang::catalog::Reference;
@@ -75,18 +75,68 @@ impl<E: CatalogExt> State<E> {
 		}
 	}
 
-	/// Whether a buffering gate opens now: no reservation is outstanding and the catalog lists a
-	/// track. The track scan runs last, so releasing each of many reservations stays linear.
+	/// Whether a buffering gate opens now: no reservation is outstanding, no listed rendition is
+	/// still being measured, and the catalog lists a track. The track scan runs last, so releasing each
+	/// of many reservations stays linear.
 	fn gate_opens(&mut self) -> bool {
-		matches!(self.gate, Gate::Buffering { reservers: 0, .. }) && self.lists_track()
+		matches!(&self.gate, Gate::Buffering { reservers: 0, wait, .. } if wait.as_ref().is_none_or(|wait| wait.settled()))
+			&& self.lists_track()
+	}
+
+	/// The initial publish's wait for estimates, while it is still on.
+	fn wait(&mut self) -> Option<&mut super::wait::Wait> {
+		match &mut self.gate {
+			Gate::Buffering { wait, .. } => wait.as_deref_mut(),
+			Gate::Unreserved | Gate::Published => None,
+		}
+	}
+
+	/// Stop waiting for estimates, returning whether the initial publish still was.
+	fn end_wait(&mut self) -> bool {
+		match &mut self.gate {
+			Gate::Buffering { wait, .. } => wait.take().is_some(),
+			Gate::Unreserved | Gate::Published => false,
+		}
+	}
+
+	/// Emit the catalog stamped `at`, opening the gate if this is the initial publish.
+	///
+	/// A refused one reached no reader, so the gate, its wait, and the join interval stay as they were
+	/// for the publish that corrects it.
+	fn emit(&mut self, at: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		let before = match self.gate {
+			Gate::Buffering { batch, .. } => {
+				let before = (self.intervals.opening(), self.catalog.sync.interval);
+				self.settle(batch);
+				Some(before)
+			}
+			Gate::Unreserved | Gate::Published => None,
+		};
+		let emitted = self
+			.outputs
+			.open_mut()
+			.and_then(|tracks| tracks.emit(&self.catalog, &mut self.msf, &self.clock, at));
+		match emitted {
+			Ok(()) => {
+				self.gate = Gate::Published;
+				// A snapshot on the wire is a mapping a reader may have copied.
+				self.anchored = true;
+			}
+			Err(_) => {
+				if let Some((opening, interval)) = before {
+					self.intervals.reclose(opening);
+					self.catalog.sync.interval = interval;
+				}
+			}
+		}
+		emitted
 	}
 
 	/// The initial publish is going out as a buffering gate opens: the media tracks reserved by
 	/// then may be the publisher's whole set, so it carries their join interval once every one has
 	/// its interval (see [`Intervals::open`](super::interval::Intervals::open)). The publisher's own
 	/// `sync.interval` stands.
-	fn settle(&mut self) {
-		let batch = matches!(self.gate, Gate::Buffering { batch: true, .. });
+	fn settle(&mut self, batch: bool) {
 		if let Some(interval) = self.intervals.open(batch)
 			&& self.catalog.sync.interval.is_none()
 		{
@@ -247,6 +297,50 @@ fn take<E: CatalogExt>(state: &Mutex<State<E>>) -> MutexGuard<'_, State<E>> {
 	state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Publish the buffered snapshot once, if buffering has just finished with a change staged.
+fn flush<E: CatalogExt>(state: &Mutex<State<E>>) {
+	// Declared first so it drops last: the publish, or the failure dropping the tracks, wakes
+	// readers only once the lock is released, so one woken inline can reach the catalog.
+	let _hold = kio::hold();
+	let mut state = take(state);
+	// Nothing was staged (e.g. every stream was ignored): stay unpublished so a later change
+	// still triggers the first emit, rather than publishing an empty catalog now.
+	let Gate::Buffering { pending: true, at, .. } = state.gate else {
+		return;
+	};
+	if !state.gate_opens() {
+		return;
+	}
+	// A catalog closed before its initial publish has nothing left to publish to.
+	if state.outputs.open().is_err() {
+		return;
+	}
+	// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
+	if let Err(err) = state.emit(at) {
+		tracing::error!(%err, "failed to publish the catalog, dropping its tracks");
+		state.fail(err);
+	}
+}
+
+/// Publishes the initial catalog when its wait for estimates times out: a waker, since no task
+/// polls a catalog.
+struct Expire<E: CatalogExt>(Weak<Mutex<State<E>>>);
+
+impl<E: CatalogExt> std::task::Wake for Expire<E> {
+	fn wake(self: Arc<Self>) {
+		let Some(current) = self.0.upgrade() else { return };
+		{
+			let mut state = take(&current);
+			// Polled rather than assumed: a wake may be early, and this re-arms it.
+			if state.wait().is_none_or(|wait| wait.poll_expired().is_pending()) {
+				return;
+			}
+			state.end_wait();
+		}
+		flush(&current);
+	}
+}
+
 /// The key a rendition name is held under: its section (the config type) plus the name.
 fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
 	(std::any::TypeId::of::<C>(), name.to_string())
@@ -257,13 +351,14 @@ fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
 /// A live `Reserved` counts as one reserver; a [`Rendition`](super::Rendition) holds its own
 /// `Reserved` clone until it's fulfilled (or dropped), so an unresolved rendition keeps the gate
 /// shut too. See [`Reserved`](super::Reserved).
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 enum Gate {
 	/// Nothing ever reserved: an incremental producer publishes as it goes.
 	#[default]
 	Unreserved,
-	/// An importer's catalog, withholding its initial snapshot until no reservation is outstanding
-	/// and it [lists a track](State::lists_track), so input that declares none never announces.
+	/// An importer's catalog, or one [waiting for estimates](Config::with_estimate_wait),
+	/// withholding its initial snapshot until no reservation is outstanding and it
+	/// [lists a track](State::lists_track), so input that declares none never announces.
 	Buffering {
 		reservers: usize,
 		/// A catalog change was made while buffering and is awaiting the initial publish. Without
@@ -276,6 +371,9 @@ enum Gate {
 		/// the tracks present at the opening are the publisher's whole set (see
 		/// [`Intervals::open`](super::interval::Intervals::open)).
 		batch: bool,
+		/// The wait for measured estimates, `None` without one and once it is over (see
+		/// [`Config::with_estimate_wait`]).
+		wait: Option<Box<super::wait::Wait>>,
 	},
 	/// The initial snapshot went out: every change publishes.
 	Published,
@@ -522,6 +620,7 @@ pub struct Config<E: CatalogExt = ()> {
 	max_age: Option<std::time::Duration>,
 	bandwidth: moq_net::bandwidth::Allocator,
 	clock: Option<crate::Clock>,
+	estimate_wait: Option<std::time::Duration>,
 }
 
 impl Default for Config<()> {
@@ -533,6 +632,7 @@ impl Default for Config<()> {
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			clock: None,
+			estimate_wait: None,
 		}
 	}
 }
@@ -550,6 +650,7 @@ impl<E: CatalogExt> Config<E> {
 			max_age: self.max_age,
 			bandwidth: self.bandwidth,
 			clock: self.clock,
+			estimate_wait: self.estimate_wait,
 		}
 	}
 
@@ -598,6 +699,27 @@ impl<E: CatalogExt> Config<E> {
 	/// nothing a sender can follow.
 	pub fn with_bandwidth(mut self, bandwidth: moq_net::bandwidth::Allocator) -> Self {
 		self.bandwidth = bandwidth;
+		self
+	}
+
+	/// Withhold the initial catalog until each video and audio track without a declared `bitrate`
+	/// (or, for video, `framerate`) was measured, for at most `timeout`. Defaults to `None`: the
+	/// catalog goes out at once with what the source declares.
+	///
+	/// Each track is measured over its first second or group, whichever is longer. The measurement
+	/// fills the `bitrate`, `framerate`, and `delay` its config leaves unset and raises its `jitter`,
+	/// in the initial catalog only. This delays every viewer's start by as much, so use it
+	/// where a player needs those fields up front and the source can't state them.
+	///
+	/// A track that ends sooner stops the wait for it, as does finishing the catalog. `timeout`
+	/// counts from the first such track, on the clock or in the media of any one track, whichever
+	/// passes it first; the catalog then goes out with the tracks measured by then, once no
+	/// [`Reserved`](super::Reserved) holds it.
+	///
+	/// The timeout runs on the [ambient clock](kio::clock)'s timers, so with this set
+	/// [`Producer::new`] panics outside a runtime that has any.
+	pub fn with_estimate_wait(mut self, timeout: impl Into<Option<std::time::Duration>>) -> Self {
+		self.estimate_wait = timeout.into();
 		self
 	}
 }
@@ -651,14 +773,28 @@ impl<E: CatalogExt> Producer<E> {
 		let reader = hang_track.consume();
 		let failed = Arc::<std::sync::atomic::AtomicBool>::default();
 
-		Ok(Self {
-			report,
-			broadcast: broadcast.clone(),
-			current: Arc::new(Mutex::new(State {
+		let intervals = super::interval::Intervals::default();
+		let current = Arc::new_cyclic(|current| {
+			// A wait withholds the initial snapshot as a reservation does, with none outstanding.
+			let gate = match config.estimate_wait {
+				Some(timeout) => {
+					intervals.hold();
+					let expire = Arc::new(Expire(current.clone()));
+					Gate::Buffering {
+						reservers: 0,
+						pending: false,
+						at: None,
+						batch: false,
+						wait: Some(Box::new(super::wait::Wait::new(timeout, expire.into()))),
+					}
+				}
+				None => Gate::Unreserved,
+			};
+			Mutex::new(State {
 				catalog,
 				owned: BTreeMap::new(),
 				ext_tracks: None,
-				gate: Gate::default(),
+				gate,
 				outputs: Outputs::Open(Tracks {
 					hang,
 					hang_track,
@@ -669,11 +805,17 @@ impl<E: CatalogExt> Producer<E> {
 				failed: failed.clone(),
 				clock,
 				anchored,
-				intervals: Default::default(),
+				intervals,
 				joins: 0,
 				revisions: Default::default(),
 				msf: Msf::default(),
-			})),
+			})
+		});
+
+		Ok(Self {
+			report,
+			broadcast: broadcast.clone(),
+			current,
 			reader,
 			failed,
 			max_age: config.max_age,
@@ -722,29 +864,17 @@ impl<E: CatalogExt> Producer<E> {
 	) -> crate::Result<()> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
-		let state = &guard.state;
-		let before = (state.clock.clone(), state.anchored, state.gate);
-		let opening = state.intervals.opening();
 		guard.hold = Some(kio::hold());
-		guard
-			.publish()
-			.and_then(|()| {
-				// A reservation can defer emission and its validation. Refuse invalid
-				// renditions while the caller can still correct this edit.
-				if matches!(guard.state.gate, Gate::Buffering { .. }) {
-					guard.check_renditions()?;
-				}
-				Ok(())
-			})
-			.inspect_err(|_| {
-				guard.restore();
-				let state = &mut *guard.state;
-				if matches!(before.2, Gate::Buffering { .. }) && matches!(state.gate, Gate::Published) {
-					// The gate opened on a publish that failed, so its declaration never reached the wire.
-					state.intervals.reclose(opening);
-				}
-				(state.clock, state.anchored, state.gate) = before;
-			})
+		// The gate can defer emission and its validation. Refuse invalid renditions while the caller
+		// can still correct this edit.
+		let checked = match guard.state.gate {
+			Gate::Buffering { .. } => guard.check_renditions(),
+			Gate::Unreserved | Gate::Published => Ok(()),
+		};
+		checked
+			.map_err(Into::into)
+			.and_then(|()| guard.publish())
+			.inspect_err(|_| guard.restore())
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes stamped at `timestamp`.
@@ -1054,6 +1184,7 @@ impl<E: CatalogExt> Producer<E> {
 					pending: false,
 					at: None,
 					batch: false,
+					wait: None,
 				};
 				state.intervals.hold();
 			}
@@ -1085,34 +1216,14 @@ impl<E: CatalogExt> Producer<E> {
 		self.flush_if_ready();
 	}
 
+	/// Whether the initial snapshot is still withheld, so an edit reaches it rather than an update.
+	pub(crate) fn buffering(&self) -> bool {
+		matches!(take(&self.current).gate, Gate::Buffering { .. })
+	}
+
 	/// Publish the buffered snapshot once, if buffering has just finished with a change staged.
 	pub(super) fn flush_if_ready(&mut self) {
-		// Declared first so it drops last: the publish, or the failure dropping the tracks, wakes
-		// readers only once the lock is released, so one woken inline can reach the catalog.
-		let _hold = kio::hold();
-		let mut state = take(&self.current);
-		// Nothing was staged (e.g. every stream was ignored): stay unpublished so a later change
-		// still triggers the first emit, rather than publishing an empty catalog now.
-		let Gate::Buffering { pending: true, at, .. } = state.gate else {
-			return;
-		};
-		if !state.gate_opens() {
-			return;
-		}
-		state.settle();
-		state.gate = Gate::Published;
-		// A snapshot on the wire is a mapping a reader may have copied.
-		state.anchored = true;
-		// Emitted under the lock, as a guard's publish is, since the MSF state belongs to it.
-		let state = &mut *state;
-		// A catalog closed before its initial publish has nothing left to publish to.
-		let Ok(tracks) = state.outputs.open_mut() else {
-			return;
-		};
-		if let Err(err) = tracks.emit(&state.catalog, &mut state.msf, &state.clock, at) {
-			tracing::error!(%err, "failed to publish the catalog, dropping its tracks");
-			state.fail(err);
-		}
+		flush(&self.current);
 	}
 
 	/// Create the successor of track `name` under the next `<name>/<n>` this catalog has not
@@ -1347,6 +1458,11 @@ impl<E: CatalogExt> Producer<E> {
 	/// A failure is final: both catalog tracks are dropped, so their readers end, and every later
 	/// call reports it.
 	pub fn finish(&mut self) -> crate::Result<()> {
+		// No more media comes to measure, so what is listed goes out as it stands.
+		let waited = take(&self.current).end_wait();
+		if waited {
+			self.flush_if_ready();
+		}
 		let _hold = kio::hold();
 		let mut state = take(&self.current);
 		let tracks = state.outputs.open()?;
@@ -1454,6 +1570,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	fn restore(&mut self) {
 		if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
 			self.state.catalog = *before;
+			self.updated = false;
 		}
 	}
 
@@ -1548,28 +1665,22 @@ impl<E: CatalogExt> Guard<'_, E> {
 		// catalog names a track; the mutation stays in `current` and `pending` marks it for the
 		// flush once the gate opens.
 		let mut at = self.stamp.at();
+		let opens = self.state.gate_opens();
 		if let Gate::Buffering {
 			pending, at: staged, ..
 		} = &mut self.state.gate
 		{
-			*pending = true;
 			// An unstamped change keeps the staged stamp, landing no earlier than its neighbour, as
 			// an unstamped publish lands past a stamped one. That holds for the change opening the
 			// gate too.
-			*staged = at.or(*staged);
-			at = *staged;
-			if !self.state.gate_opens() {
+			at = at.or(*staged);
+			if !opens {
+				*pending = true;
+				*staged = at;
 				return Ok(());
 			}
-			self.state.settle();
 		}
-		self.state.gate = Gate::Published;
-		// A snapshot on the wire is a mapping a reader may have copied.
-		self.state.anchored = true;
-
-		let state = &mut *self.state;
-		let tracks = state.outputs.open_mut()?;
-		tracks.emit(&state.catalog, &mut state.msf, &state.clock, at)
+		self.state.emit(at)
 	}
 
 	/// Mark the rendition holding `name` in `C`'s section as listed, so it counts toward the
@@ -1577,6 +1688,41 @@ impl<E: CatalogExt> Guard<'_, E> {
 	pub(super) fn list<C: super::RenditionConfig<E>>(&mut self, name: &str) {
 		if let Some(listed) = self.state.owned.get_mut(&owner_key::<C>(name)) {
 			*listed = true;
+		}
+	}
+
+	/// Hold the initial publish for one more rendition's measurement, unless its
+	/// [wait](Config::with_estimate_wait) is over.
+	pub(super) fn wait(&mut self) {
+		if let Some(wait) = self.state.wait() {
+			wait.add();
+			if wait.poll_expired().is_ready() {
+				self.state.end_wait();
+			}
+		}
+	}
+
+	/// The initial publish's [wait](Config::with_estimate_wait), `None` without one or once it is over.
+	pub(super) fn waiting(&mut self) -> Option<&super::wait::Wait> {
+		self.state.wait().map(|wait| &*wait)
+	}
+
+	/// A rendition held through [`wait`](Self::wait) was measured, or is gone. Publishing this
+	/// guard opens the gate if it was the last.
+	pub(super) fn measured(&mut self) {
+		if let Some(wait) = self.state.wait() {
+			wait.remove();
+			// The gate is read by the publish, which only runs for an edit.
+			self.updated = true;
+		}
+	}
+
+	/// End the wait if it allows no more than the `media` one track has written, publishing with
+	/// this guard.
+	pub(super) fn outlast(&mut self, media: std::time::Duration) {
+		if self.state.wait().is_some_and(|wait| wait.outlasted(media)) {
+			self.state.end_wait();
+			self.updated = true;
 		}
 	}
 
@@ -2751,6 +2897,22 @@ mod test {
 			assert_eq!(catalog.snapshot(), before);
 			drop(reservation);
 		}
+	}
+
+	/// A refused edit stages nothing, so the corrected one may take the same timestamp.
+	#[test]
+	fn a_refused_buffered_edit_keeps_no_timestamp() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let _reservation = catalog.reserve();
+		let duplicate = |catalog: &mut Catalog| {
+			catalog.video.renditions.insert("main".to_string(), vp8());
+			catalog.audio.renditions.insert("main".to_string(), opus_config());
+		};
+		assert!(catalog.mutate(duplicate, ms(1_000)).is_err());
+		let corrected = |catalog: &mut Catalog| drop(catalog.video.renditions.insert("main".to_string(), vp8()));
+		catalog.mutate(corrected, ms(1_000)).unwrap();
 	}
 
 	#[test]

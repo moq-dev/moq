@@ -54,9 +54,11 @@ let web = relay.web().routes().route("/hello", get(|| async { "hello" }));
 relay.with_web(web).run().await?;
 ```
 
-- `Relay::load` binds all sockets; clone any handles (`origin`, `shutdown_trigger`, `admissions`, `webrtc`, `rtmp`) before calling `run()`.
+- `Relay::load` binds all sockets; clone any handles (`origin`, `shutdown_trigger`, `admissions`, `webrtc`, `srt`, `rtmp`) before calling `run()`.
 - Build custom routes on `relay.web().routes()` so built-in endpoints stay intact.
 - Serve WHIP and WHEP on the relay's own QUIC port by passing `relay.webrtc()` to `moq_webrtc::Server::feed`.
+- Serve SRT on the same port by passing `relay.srt()` to `moq_srt::Server::feed` (the `demux` feature of `moq-srt`).
+- WebRTC and SRT sessions on the QUIC port reconnect across a [handoff](/bin/relay/config#handoff), which carries over only QUIC ones.
 - Leave `[auth]` empty to decide admissions in process via `relay.admissions()` ([Authentication](/bin/relay/auth#in-process)).
 - See [docs.rs/moq-relay](https://docs.rs/moq-relay) and [`rs/moq-relay/examples/embed.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/examples/embed.rs) for custom transports, peer links, and signal handling.
 

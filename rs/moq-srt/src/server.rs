@@ -107,10 +107,6 @@ impl Config {
 	}
 }
 
-/// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
-/// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
-const SRT_PAYLOAD: usize = 7 * 188;
-
 /// Stamps the muxer's paced runs for SRT's receiver clock.
 ///
 /// Each run goes out immediately, including one that only carries a PCR. A slot
@@ -120,7 +116,14 @@ const SRT_PAYLOAD: usize = 7 * 188;
 /// fixed-rate clock would eventually make a slow source's packets expire at the sender.
 /// Only the semantic muxer needs a pacer to preserve reordered media timestamps, and it
 /// tracks the [`Drift`] of a slow media clock for the same reason.
-enum Egress {
+struct Egress {
+	stamps: Stamps,
+	/// The most one SRT payload carries ([`Connection::max_payload`]).
+	max_payload: usize,
+}
+
+/// Where [`Egress`] takes each run's send time from.
+enum Stamps {
 	Passthrough,
 	Semantic {
 		pacer: moq_mux::Pacer,
@@ -152,17 +155,18 @@ struct Drift {
 }
 
 impl Egress {
-	fn new(passthrough: bool) -> Self {
-		if passthrough {
-			Self::Passthrough
+	fn new(passthrough: bool, max_payload: usize) -> Self {
+		let stamps = if passthrough {
+			Stamps::Passthrough
 		} else {
-			Self::Semantic {
+			Stamps::Semantic {
 				pacer: Default::default(),
 				floor: None,
 				discontinuity: 0,
 				drift: None,
 			}
-		}
+		};
+		Self { stamps, max_payload }
 	}
 
 	/// Stamp one muxer run and split it into SRT payloads.
@@ -171,9 +175,9 @@ impl Egress {
 	/// collapse a rewound timeline onto the first packet's instant or stamp resumed
 	/// packets so far in the past that SRT drops them.
 	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
-		let send_at = match self {
-			Self::Passthrough => now,
-			Self::Semantic {
+		let send_at = match &mut self.stamps {
+			Stamps::Passthrough => now,
+			Stamps::Semantic {
 				pacer,
 				floor,
 				discontinuity: previous,
@@ -191,11 +195,13 @@ impl Egress {
 			}
 		};
 		(0..frame.payload.len())
-			.step_by(SRT_PAYLOAD)
+			.step_by(self.max_payload)
 			.map(|from| {
 				(
 					send_at,
-					frame.payload.slice(from..(from + SRT_PAYLOAD).min(frame.payload.len())),
+					frame
+						.payload
+						.slice(from..(from + self.max_payload).min(frame.payload.len())),
 				)
 			})
 			.collect()
@@ -270,7 +276,22 @@ impl Server {
 		Ok(Self { listener })
 	}
 
-	/// The address the listener is bound to, with any `:0` port resolved.
+	/// Serve SRT on its share of a UDP port demuxed beside QUIC, such as
+	/// `moq_relay::Relay::srt`'s, as `config` says, so callers dial the QUIC port.
+	///
+	/// Each caller's address is pinned to SRT once its handshake completes, and released when
+	/// its connection ends. [`accept`](Self::accept) returns `None` once the port's listening
+	/// sockets are released. Fails with [`Error::Io`](crate::Error::Io) outside a tokio runtime,
+	/// which runs the listener.
+	#[cfg(feature = "demux")]
+	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> Result<Self> {
+		let (latency, _) = config.into_parts();
+		let listener = Listener::feed(srt, options(latency))?;
+		Ok(Self { listener })
+	}
+
+	/// The address the listener is bound to, with any `:0` port resolved, or the demuxed port's
+	/// it was fed from.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.listener.local_addr()
 	}
@@ -279,8 +300,8 @@ impl Server {
 	///
 	/// Connections whose stream id can't be routed (no usable resource name) are
 	/// rejected internally and skipped, so every [`Request`] returned is
-	/// actionable. Returns `None` only if the listener stops accepting (it
-	/// currently never does).
+	/// actionable. Returns `None` only once the shared port of a `feed` listener is gone; a
+	/// bound one never stops accepting.
 	pub async fn accept(&mut self) -> Option<Request> {
 		self.incoming(None).await
 	}
@@ -516,9 +537,10 @@ impl Published {
 	/// Once the stream ends, the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
 	/// future ends the linger early. The ingest's [stop](moq_mux::Ingest::stop) ends the stream
-	/// there and skips the linger. A socket or demux error, or a publisher past its
-	/// [`Import::rate`] cap plus burst ([`Error::RateLimited`](crate::Error::RateLimited)),
-	/// closes the connection and the broadcast at once.
+	/// there and skips the linger. A socket or demux error, a client gone silent instead of
+	/// shutting down, or a publisher past its [`Import::rate`] cap plus burst
+	/// ([`Error::RateLimited`](crate::Error::RateLimited)), closes the connection and the
+	/// broadcast at once.
 	///
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
@@ -802,7 +824,7 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 /// Pump SRT payloads into the origin and keep the finished broadcast for its linger, unless
 /// the ingest's [stop](moq_mux::Ingest::stop) fires.
 ///
-/// A failed ingest, past its cap or with media that won't demux, aborts the connection rather
+/// A failed ingest, past its cap, with media that won't demux, or whose publisher went silent, aborts the connection rather
 /// than draining it, so a publisher that keeps sending can't hold the verdict back.
 pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
 	let path = import.broadcast.clone();
@@ -833,8 +855,8 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 	.await
 }
 
-/// Demux what the publisher sends into `import` until it ends the connection or the ingest
-/// stops, failing past the cap or on media that won't demux.
+/// Demux what the publisher sends into `import` until it shuts the connection down or the ingest
+/// stops, failing past the cap, on media that won't demux, or once the publisher goes silent.
 async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
 	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
@@ -852,6 +874,9 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 			next = socket.recv() => next,
 		};
 		let Some((sent, bytes)) = next else {
+			// Only a peer's shutdown is the end of the media; silence or a failure drops the
+			// publisher, which aborts the broadcast.
+			socket.ended().await?;
 			return Ok(publisher);
 		};
 		meter
@@ -867,11 +892,12 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
 	let latency = socket.settings().send_tsbpd_latency;
 	let statistics = socket.statistics();
+	let max_payload = socket.max_payload();
 	let (sender, closed) = socket.into_egress();
 	settled(
 		statistics,
 		export.wire.clone(),
-		forward(export, latency, sender, closed),
+		forward(export, latency, max_payload, sender, closed),
 	)
 	.await
 }
@@ -879,6 +905,7 @@ pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> R
 async fn forward(
 	export: Export<'_>,
 	latency: Duration,
+	max_payload: usize,
 	sender: tokio::sync::mpsc::Sender<(Instant, bytes::Bytes)>,
 	closed: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -894,7 +921,7 @@ async fn forward(
 		else {
 			return Ok(());
 		};
-		let mut egress = Egress::new(export.passthrough);
+		let mut egress = Egress::new(export.passthrough, max_payload);
 		while let Some(frame) = subscriber.next().await? {
 			for payload in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
 				if sender.send(payload).await.is_err() {

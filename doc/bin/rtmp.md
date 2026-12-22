@@ -21,4 +21,5 @@ moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp -
 
 - **Auth & multi-tenancy**: the CLI listener bridges a single `--broadcast` and is unauthenticated (firewall it). For stream-key auth and multi-tenant routing, embed the [`moq-rtmp`](https://docs.rs/moq-rtmp) Rust crate (which also supports RTMPS listening).
 - **Reconnects**: each push mints a fresh [publisher identity](/concept/moq-lite#publisher-identities), replacing a stale push immediately so viewers restart cleanly.
+- **Catalog hints**: an `onMetaData` sent before the first decoder configuration fills the framerate and bitrates the stream itself leaves out of the first catalog, and its `videodatarate` outranks the rate the video stream declares.
 - **Latency & selection**: `export rtmp` uses `--delay` (default `500ms`) for decode-order release (`0` sends immediately) and picks the best compatible enabled rendition (or all enabled renditions for Enhanced RTMP multitrack players).
