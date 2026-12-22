@@ -932,7 +932,6 @@ fn sparse_reopens_above_target() {
 		let outcome = run(&scenario);
 		outcome.report(&format!("watch seed {seed}"));
 		let before = outcome.at(wide).estimate;
-		eprintln!("WATCH seed {seed} rise {:?} redundant {}", outcome.rise(wide, scenario.target), outcome.redundant);
 		assert!(before < scenario.target, "seed {seed} never stepped down: {before}");
 		let rise = outcome.rise(wide, scenario.target);
 		assert!(
@@ -942,57 +941,89 @@ fn sparse_reopens_above_target() {
 	}
 }
 
+/// Media at five times a token bucket's rate goes light, leaving the bucket full, while the probe
+/// asks for far more than the link carries. Its estimate then stays within the ProbeBW_UP gain of
+/// the link's rate, whatever the burst allowance, the rate, or the round trip: a single round
+/// trip reads `rate + burst / RTT`, up to hundreds of times the link.
+///
+/// The rows are the ones of <https://github.com/moq-dev/moq/issues/13085>, then others up to the
+/// 32 KiB allowance BBR3 is proof against. The first is the control without an allowance.
 #[test]
-fn bucket_table() {
+fn token_bucket_bursts_never_raise_the_estimate() {
+	let _guard = subscribe();
 	let ms = Duration::from_millis;
 	for (rate, burst, delay, target) in [
-		(25_000, 0, 0, 500_000),
-		(25_000, 0, 10_000, 500_000),
-		(25_000, 1500, 0, 125_000),
-		(25_000, 1500, 0, 500_000),
-		(25_000, 1500, 10_000, 500_000),
-		(25_000, 1500, 40_000, 500_000),
-		(25_000, 16384, 0, 500_000),
-		(25_000, 16384, 10_000, 500_000),
-		(25_000, 16384, 40_000, 500_000),
-		(25_000, 1500, 0, 0),
-		(25_000, 1500, 10_000, 0),
-		(25_000, 16384, 10_000, 0),
-		(25_000, 6000, 100_000, 500_000),
-		(25_000, 16384, 200_000, 500_000),
-		(25_000, 32768, 20_000, 500_000),
-		(25_000, 65536, 20_000, 500_000),
-		(125_000, 16384, 40_000, 500_000),
-		(125_000, 32768, 40_000, 500_000),
-		(125_000, 65536, 40_000, 500_000),
-		(125_000, 16384, 200_000, 500_000),
-		(625_000, 32768, 0, 1_250_000),
-		(625_000, 32768, 20_000, 1_250_000),
-		(250_000, 16384, 2_000, 1_250_000),
-		(50_000, 16384, 0, 1_250_000),
-		(25_000, 24576, 10_000, 500_000),
-		(625_000, 131072, 20_000, 1_250_000),
+		(25_000, 1, ms(0), TARGET),
+		(25_000, 1, ms(10), TARGET),
+		(25_000, 1_500, ms(0), 125_000),
+		(25_000, 1_500, ms(0), TARGET),
+		(25_000, 1_500, ms(10), TARGET),
+		(25_000, 1_500, ms(40), TARGET),
+		(25_000, 16_384, ms(0), TARGET),
+		(25_000, 16_384, ms(10), TARGET),
+		(25_000, 16_384, ms(40), TARGET),
+		(25_000, 1_500, ms(10), 0),
+		// Not in the issue
+		(25_000, 6_000, ms(100), TARGET),
+		(25_000, 24_576, ms(10), TARGET),
+		(25_000, 32_768, ms(20), TARGET),
+		(50_000, 16_384, ms(0), 1_250_000),
+		(125_000, 16_384, ms(200), TARGET),
+		(125_000, 32_768, ms(40), TARGET),
+		(250_000, 16_384, ms(2), 1_250_000),
+		(625_000, 32_768, ms(0), 1_250_000),
 	] {
-		let mut worst = (0, 0, 0u64);
-		for seed in 1..=4 {
-			let outcome = run(&Scenario {
-				seed,
-				rates: vec![(Duration::ZERO, rate)],
-				queue: Some(ms(200)),
-				burst,
-				latency: Duration::from_micros(delay / 2 + 100),
-				target,
-				media: Media::Switch { at: ms(8000), from: rate * 5, to: rate * 8 / 25 },
-				keyframe: 0,
-				duration: ms(30_000),
-				..Scenario::default()
-			});
-			let max = |from: u64, to: u64| {
-				outcome.samples.iter().filter(|s| (ms(from)..ms(to)).contains(&s.at)).map(|s| s.estimate).max().unwrap() * 8 / 1000
-			};
-			worst = (worst.0.max(max(5000, 8000)), worst.1.max(max(9000, 30_000)), worst.2.max(outcome.redundant));
-		}
-		eprintln!("ROW rate {:>5}k burst {burst:>6} delay {:>3}ms target {:>5}k: busy {:>6}k light {:>6}k redundant {}", rate * 8 / 1000, delay / 1000, target * 8 / 1000, worst.0, worst.1, worst.2);
+		let (light, settled) = (ms(8_000), ms(9_000));
+		let outcome = run(&Scenario {
+			rates: vec![(Duration::ZERO, rate)],
+			queue: Some(ms(200)),
+			burst,
+			// The path's own 200us round trip bounds the 0 ms rows
+			latency: delay / 2 + Duration::from_micros(100),
+			target,
+			media: Media::Switch {
+				at: light,
+				from: rate * 5,
+				to: rate * 8 / 25,
+			},
+			keyframe: 0,
+			..Scenario::default()
+		});
+		let label = format!("{rate} B/s, burst {burst}, delay {delay:?}, target {target}");
+		outcome.report(&label);
+		let highest = outcome.samples.iter().filter(|sample| sample.at >= settled);
+		let highest = highest.map(|sample| sample.estimate).max().expect("sampled");
+		assert!(highest <= rate * 5 / 4, "{label}: estimate reached {highest} B/s");
+	}
+}
+
+/// The path behind a token bucket widens after the media went light, and the probe finds it as
+/// soon as it does behind a plain bottleneck, burst or not
+#[test]
+fn widening_found_behind_a_token_bucket() {
+	let _guard = subscribe();
+	let (light, wide) = (Duration::from_secs(8), Duration::from_secs(16));
+	for burst in [1, 1_500, 16_384] {
+		let outcome = run(&Scenario {
+			rates: vec![(Duration::ZERO, 25_000), (wide, 625_000)],
+			queue: Some(Duration::from_millis(200)),
+			burst,
+			latency: Duration::from_millis(10),
+			media: Media::Switch {
+				at: light,
+				from: 125_000,
+				to: 8_000,
+			},
+			keyframe: 0,
+			target: 125_000,
+			duration: wide + RISE,
+			..Scenario::default()
+		});
+		outcome.report(&format!("widening behind a burst of {burst}"));
+		let before = outcome.at(wide).estimate;
+		assert!(before <= 31_250, "burst {burst}: {before} B/s before the path widened");
+		let rise = outcome.rise(wide, 125_000);
+		assert!(rise.is_some(), "burst {burst}: never found the wider path");
 	}
 }
 

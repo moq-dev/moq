@@ -115,10 +115,20 @@ const STEP_DOWN_DRAIN_RATIO: f64 = 0.90;
 /// (re-arming the detector after standing down, or confirming a tentative cut).
 const STEP_DOWN_CLEAR_RTT_RATIO: f64 = 1.5;
 
-/// The burst allowance a raise must outrun: the most a shaper has to let through at line rate to
-/// carry a sender's largest burst, BBR's own send quantum ceiling.
-/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.3>
-const BURST_ALLOWANCE: u64 = HIGH_PACE_MAX_QUANTUM;
+/// The deepest burst allowance a raise of the reported estimate is proof against, in bytes: half
+/// the largest burst BBR itself sends, 64 KiB
+/// (<https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.3>). A probe has to
+/// deliver this much past the estimate before a raise, so a deeper one costs every probe more.
+const BURST_ALLOWANCE: u64 = HIGH_PACE_MAX_QUANTUM / 2;
+
+/// How far a sample must read above the reported estimate to claim more: a quarter of the gain
+/// ProbeBW_UP paces past it, so a full path's own jitter claims nothing.
+const CLAIM_GAIN: f64 = 1.0 + (PROBE_BW_UP_PACING_GAIN - 1.0) / 4.0;
+
+/// How far above the last rate a run proved a bound may follow a sample without another run: a
+/// packet in the 32 or so of a [`BURST_ALLOWANCE`], as finely as the run measured it. Outrunning
+/// a bound that is this close takes seconds, so an estimate would stall just short of the path.
+const SAMPLE_NOISE: f64 = 1.0 + 1.0 / 32.0;
 
 /// equivalent to BBR.Headroom: A constant specifying the multiplicative factor to apply to
 /// BBR.inflight_longterm when calculating a volume of free headroom to try to leave unused in the
@@ -569,23 +579,24 @@ pub(crate) struct Bbr3 {
     /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
     /// receive timestamps hand `bw_delay` to the delay bound.
     rtt_step_down: Option<RttStepDown>,
-    /// Weighs samples above the reported estimate once the transport fills a probe, `None` before.
-    surplus: Option<Surpluses>,
+    /// Holds the reported estimate to what the path sustained, `None` until Startup ends.
+    sustained: Option<Sustained>,
+    /// Whether the transport ever filled a probe.
+    probed: bool,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
 }
 
-/// What the path delivered beyond the reported estimate, which a raise must prove no burst
-/// allowance explains.
+/// What the path delivered beyond one bound on the reported estimate, which raising that bound
+/// must show no burst allowance explains.
 ///
 /// A token bucket of rate `r` and depth `b` delivers at most `b + r * t` over any time `t`. So
-/// over the run since `since`, delivering [`BURST_ALLOWANCE`] more than `estimate * t` proves
-/// `r > estimate` for every `b` up to that allowance, whatever the bucket's rate, the round trip,
-/// or how the sends were spaced. A single round trip's delivery rate proves nothing: it reads
-/// `r + b / rtt`.
+/// delivering [`BURST_ALLOWANCE`] more than `base * t` since the run began proves `r > base` for
+/// every `b` up to that allowance, whatever the rate, the round trip, or how the sends were
+/// spaced. One round trip's delivery rate proves nothing: it reads up to `r + b / rtt`.
 #[derive(Debug, Clone, Copy)]
 struct Surplus {
-    /// When the run began: the last ACK by which the estimate explained all it delivered.
+    /// When the run began: the last ACK by which the bound explained all it delivered.
     since: Instant,
     /// C.delivered when the run began.
     delivered: u64,
@@ -593,30 +604,9 @@ struct Surplus {
     base: f64,
     /// The ACK by which the run had proved itself, and C.delivered then. Once what followed
     /// proves itself too, the run drops what came before, so its mean stays recent.
-    mid: Option<(Instant, u64)>,
-    /// What this ACK's sample may raise the model to: the rate it measured, if the run proved
-    /// one, or zero.
-    proven: f64,
-    /// Whether the run outran its base so far.
-    open: bool,
-}
-
-/// A [`Surplus`] for each bound a probe may raise, each weighed against what that bound holds.
-#[derive(Debug, Clone, Copy)]
-struct Surpluses {
-    /// The reported estimate's ceiling: BBR.max_bw as far as a run proved it. BBR.max_bw itself
-    /// follows the draft, since it also paces what the application sends next.
-    ceiling: f64,
-    max_bw: Surplus,
-    aged_bw: Surplus,
-    bw_delay: Surplus,
-    /// The rate the latest sample claims above the estimate, or zero.
-    claimed: f64,
-    /// C.delivered as of the latest claim, which stands for the round after it.
-    claimed_at: u64,
-    /// C.delivered as of the first ACK since which every RTT showed a queue standing, if the
-    /// latest did.
-    queued: Option<u64>,
+    proved: Option<(Instant, u64)>,
+    /// The bound the last time that happened, or when the run began.
+    held: f64,
 }
 
 impl Surplus {
@@ -625,47 +615,89 @@ impl Surplus {
             since: now,
             delivered,
             base,
-            mid: None,
-            proven: 0.0,
-            open: false,
+            proved: None,
+            held: base,
         }
     }
 
-    /// The bytes delivered since `since` beyond what `base` explains, and their mean rate.
+    /// The bytes delivered from `since`, when C.delivered was `prior`, to `now` beyond what the
+    /// base explains, and the mean rate they arrived at.
     fn weigh(&self, since: Instant, prior: u64, now: Instant, delivered: u64) -> (f64, f64) {
         let elapsed = now.saturating_duration_since(since).as_secs_f64();
         let run = delivered.saturating_sub(prior) as f64;
-        (run - self.base * elapsed, run / elapsed.max(f64::MIN_POSITIVE))
+        (
+            run - self.base * elapsed,
+            run / elapsed.max(f64::MIN_POSITIVE),
+        )
     }
 
-    /// Weighs an ACK at `now` that brought C.delivered to `delivered` and sampled `rate`, against
-    /// the reported `estimate`.
-    fn on_ack(&mut self, now: Instant, delivered: u64, rate: f64, estimate: f64) {
-        let (mut surplus, mut mean) = self.weigh(self.since, self.delivered, now, delivered);
-        let outran = surplus >= burst_allowance();
-        if outran {
-            let (since, prior) = *self.mid.get_or_insert((now, delivered));
-            let (later, later_mean) = self.weigh(since, prior, now, delivered);
-            if later >= burst_allowance() {
+    /// Weighs an ACK at `now` that brought C.delivered to `delivered` and sampled `rate`,
+    /// returning what the bound, `held` now, may rise to: the rate sampled, up to the probing
+    /// gain over the run's mean, or zero before the run proves one.
+    fn on_ack(&mut self, now: Instant, delivered: u64, rate: f64, held: f64) -> f64 {
+        const ALLOWANCE: f64 = BURST_ALLOWANCE as f64;
+        let (surplus, mut mean) = self.weigh(self.since, self.delivered, now, delivered);
+        // Over once the base explains everything the path delivered.
+        let mut over = surplus <= 0.0;
+        let proved = surplus >= ALLOWANCE;
+        if proved {
+            let (since, prior) = *self.proved.get_or_insert((now, delivered));
+            let later = self.weigh(since, prior, now, delivered);
+            if later.0 >= ALLOWANCE {
+                // Over too once another proof raised the bound no further. Not as soon as the
+                // bound passes the mean, which lags a climb: the last step to the path's rate
+                // would then have to outrun a base just short of it.
+                over = held <= self.held;
+                self.held = held;
                 (self.since, self.delivered) = (since, prior);
-                self.mid = Some((now, delivered));
-                (surplus, mean) = (later, later_mean);
+                self.proved = Some((now, delivered));
+                mean = later.1;
             }
         }
-        // The run's mean holds a claim to what the whole run carried.
-        let ceiling = mean * PROBE_BW_UP_PACING_GAIN;
-        if surplus <= 0.0 || (outran && ceiling <= estimate && rate <= estimate) {
-            *self = Self::new(now, delivered, estimate);
-            return;
+        if over {
+            *self = Self::new(now, delivered, held);
+            return 0.0;
         }
-        self.proven = if outran { rate.min(ceiling) } else { 0.0 };
-        self.open = true;
+        if proved {
+            rate.min(mean * PROBE_BW_UP_PACING_GAIN)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether the run outran its base by the ACK that brought C.delivered to `delivered`.
+    fn is_open(&self, delivered: u64) -> bool {
+        delivered > self.delivered
     }
 }
 
-fn burst_allowance() -> f64 {
-    static B: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("BURST").map_or(BURST_ALLOWANCE as f64, |v| v.parse().unwrap()))
+/// Holds the reported estimate to rates the path sustained, each bound on it by its own
+/// [`Surplus`]. BBR.max_bw itself follows the draft: it paces what the application sends next.
+#[derive(Debug, Clone, Copy)]
+struct Sustained {
+    /// BBR.max_bw as far as the path sustained it.
+    max_bw: f64,
+    max_bw_run: Surplus,
+    /// The aged estimate as far as the path sustained it.
+    aged_bw: f64,
+    aged_bw_run: Surplus,
+    /// The rate the latest sample claims above the estimate, or zero. Only a probe claims.
+    claimed: f64,
+    /// C.delivered as of the latest claim, which stands for the round after it.
+    claimed_at: u64,
+}
+
+impl Sustained {
+    fn new(now: Instant, delivered: u64, max_bw: f64, aged_bw: f64) -> Self {
+        Self {
+            max_bw,
+            max_bw_run: Surplus::new(now, delivered, max_bw),
+            aged_bw,
+            aged_bw_run: Surplus::new(now, delivered, aged_bw),
+            claimed: 0.0,
+            claimed_at: 0,
+        }
+    }
 }
 
 /// The RTT-based lossless capacity-drop detector: its lifecycle and the round it is measuring.
@@ -873,7 +905,8 @@ impl Bbr3 {
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
             rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
-            surplus: None,
+            sustained: None,
+            probed: false,
             #[cfg(feature = "_ablation")]
             ablation: config.ablation.clone(),
         }
@@ -970,6 +1003,9 @@ impl Bbr3 {
     /// application sends next, and the most a flow delivered while its application held it back
     /// says nothing of the path: aged to that, a backlog, such as a relay's after a blackout,
     /// drains at the application's old rate until a probe finds the path again.
+    ///
+    /// Once Startup has measured the path, a sample raises the reported estimate only as far as
+    /// [`Sustained`] shows no token bucket's burst explains it.
     fn update_max_bw(&mut self, prior_delivered: u64, app_limited: bool, now: Instant) {
         self.update_round(prior_delivered);
         let Some(rate_sample) = self.rs else {
@@ -978,67 +1014,14 @@ impl Bbr3 {
         if rate_sample.delivery_rate <= 0.0 {
             return;
         }
-        let aged_bw = self.aged_bw();
-        if let Some(all) = &mut self.surplus {
-            let max_bw = all.ceiling;
-            let rate = rate_sample.delivery_rate;
-            let reported = max_bw.min(aged_bw).min(self.bw_delay);
-            let mut open = rate > reported * std::env::var("CLAIM").map_or(1.125, |v| v.parse().unwrap());
-            for (surplus, held) in [
-                (&mut all.max_bw, max_bw),
-                (&mut all.aged_bw, aged_bw),
-                (&mut all.bw_delay, self.bw_delay),
-            ] {
-                if held.is_finite() {
-                    surplus.on_ack(now, self.delivered, rate, held);
-                    open &= surplus.open || held >= rate;
-                }
-            }
-            all.claimed = if open { rate } else { 0.0 };
-            let fresh = open && rate_sample.prior_delivered >= all.claimed_at;
-            if open {
-                all.claimed_at = self.delivered;
-            }
-            // Rounds before the claim, which an earlier attempt in this ProbeBW_UP filled, are
-            // no plateau of this one.
-            if fresh && self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                self.full_bw = rate;
-                self.full_bw_count = 0;
-                self.full_bw_now = false;
-            }
-            if std::env::var_os("TR").is_some() {
-                let f = |x: &Surplus, h: f64| format!("{h:.0}[b{:.0} s{:.0} m{:.0} p{:.0}]", x.base, self.delivered as f64 - x.delivered as f64 - x.base * now.saturating_duration_since(x.since).as_secs_f64(), (self.delivered - x.delivered) as f64 / now.saturating_duration_since(x.since).as_secs_f64(), x.proven);
-                eprintln!("TR {:.3} {:?} rate={rate:.0} claimed={:.0} rtt={:?} min={:?} appl={} max={} aged={} delay={}", now.saturating_duration_since(Instant::ZERO).as_secs_f64() - 4294967297.0, self.state, all.claimed, rate_sample.rtt, self.min_rtt, rate_sample.is_app_limited, f(&all.max_bw, max_bw), f(&all.aged_bw, aged_bw), f(&all.bw_delay, self.bw_delay));
-            }
-            // A bucket holds a queue only once it is empty, so a sample taken wholly behind one
-            // reads the bucket's rate. It restores what aged out below BBR.max_bw, which a run
-            // proved, but proves nothing above it: other delays raise the RTT too.
-            let qr: f64 = std::env::var("QR").map_or(1.25, |v| v.parse().unwrap());
-            if self.min_rtt != Duration::from_secs(u64::MAX) && rate_sample.rtt.as_secs_f64() > self.min_rtt.as_secs_f64() * qr {
-                let since = *all.queued.get_or_insert(self.delivered);
-                if rate_sample.prior_delivered >= since {
-                    all.aged_bw.proven = all.aged_bw.proven.max(rate.min(max_bw));
-                }
-            } else {
-                all.queued = None;
-            }
-        }
         let rate = rate_sample.delivery_rate.round();
-        // A single packet measures the round trip rather than the path, so once the path has been
-        // measured it raises nothing.
-        if self.full_bw_reached
-            && rate_sample.is_app_limited
-            && rate_sample.delivered <= self.smss
-            && rate > self.max_bw.min(self.aged_bw())
-        {
-            return;
-        }
+        let aged_bw_proven = self.weigh_sample(now, rate_sample);
         if !rate_sample.is_app_limited || rate_sample.delivery_rate >= self.max_bw {
             self.max_bw_filter.update(rate);
             self.max_bw = self.max_bw_filter.max();
         }
-        if let Some(all) = &mut self.surplus {
-            all.ceiling = all.ceiling.max(all.max_bw.proven).min(self.max_bw);
+        if let Some(sustained) = &mut self.sustained {
+            sustained.max_bw = sustained.max_bw.min(self.max_bw);
         }
         let starved =
             app_limited && rate_sample.is_app_limited && rate_sample.delivered > self.smss;
@@ -1051,28 +1034,64 @@ impl Bbr3 {
             || !rate_sample.is_app_limited
             || rate_sample.delivery_rate >= self.aged_bw_filter.max()
         {
-            let rate = self.sustained(rate, self.aged_bw_filter.max(), |s| s.aged_bw);
-            self.aged_bw_filter.update(rate);
+            let held = self.aged_bw_filter.max();
+            let limit = self.sustained.map_or(f64::INFINITY, |sustained| {
+                sustained.aged_bw.min(held) * SAMPLE_NOISE
+            });
+            self.aged_bw_filter
+                .update(rate.min(held.max(limit).max(aged_bw_proven)));
+            if let Some(sustained) = &mut self.sustained
+                && (aged_bw_proven > held || self.aged_bw_filter.max() < sustained.aged_bw)
+            {
+                sustained.aged_bw = self.aged_bw_filter.max();
+            }
         }
     }
 
-    /// The part of a sampled `rate` that may raise a bound from `held`: all of it, or once the
-    /// transport fills probes, what [`Surplus`] proved.
-    fn sustained(&self, rate: f64, held: f64, of: fn(&Surpluses) -> Surplus) -> f64 {
-        match &self.surplus {
-            Some(all) => rate.min(held.max(of(all).proven)),
-            None => rate,
+    /// Weighs a rate sample against the bounds on the reported estimate, raising
+    /// [`Sustained::max_bw`] to what it proves and returning what it proves for the aged
+    /// estimate: any rate until [`Sustained`] holds the estimate, and zero for no proof.
+    fn weigh_sample(&mut self, now: Instant, sample: Sample) -> f64 {
+        let aged_bw = self.aged_bw();
+        if self.sustained.is_none() && self.full_bw_reached {
+            self.sustained = Some(Sustained::new(now, self.delivered, self.max_bw, aged_bw));
         }
+        let Some(sustained) = &mut self.sustained else {
+            return f64::INFINITY;
+        };
+        let (delivered, rate) = (self.delivered, sample.delivery_rate);
+        let max_bw = (sustained.max_bw * SAMPLE_NOISE).min(self.max_bw);
+        let max_bw_proven = sustained.max_bw_run.on_ack(now, delivered, rate, max_bw);
+        let aged_bw_proven = sustained.aged_bw_run.on_ack(now, delivered, rate, aged_bw);
+        sustained.max_bw = sustained.max_bw.max(max_bw_proven);
+
+        let reported = max_bw.min(aged_bw).min(self.bw_delay);
+        let claims = self.probed
+            && rate > reported * CLAIM_GAIN
+            && (max_bw >= rate || sustained.max_bw_run.is_open(delivered))
+            && (aged_bw >= rate || sustained.aged_bw_run.is_open(delivered));
+        sustained.claimed = 0.0;
+        if claims {
+            sustained.claimed = rate;
+            // Rounds before a new claim, which an earlier attempt in this ProbeBW_UP filled, are
+            // no plateau of this one.
+            if sample.prior_delivered >= sustained.claimed_at
+                && self.state == BbrState::ProbeBw(ProbeBwSubstate::Up)
+            {
+                self.full_bw = rate;
+                self.full_bw_count = 0;
+                self.full_bw_now = false;
+            }
+            sustained.claimed_at = delivered;
+        }
+        aged_bw_proven
     }
 
-    /// The rate a probe claims the path carries before the run has proved it, or zero. The probe
+    /// The rate a probe claims the path carries before a run has proved it, or zero. The probe
     /// climbs on it, so a wider path is outrun, and so proved, sooner.
     fn claimed_bw(&self) -> f64 {
-        match (&self.surplus, self.state) {
-            (
-                Some(surplus),
-                BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up),
-            ) => surplus.claimed,
+        match (&self.sustained, self.state) {
+            (Some(sustained), BbrState::ProbeBw(ProbeBwSubstate::Up)) => sustained.claimed,
             _ => 0.0,
         }
     }
@@ -1510,8 +1529,8 @@ impl Bbr3 {
             }
         } else if self.full_bw_now {
             let claiming = self.rs.is_some_and(|rs| {
-                self.surplus
-                    .is_some_and(|all| rs.prior_delivered < all.claimed_at)
+                self.sustained
+                    .is_some_and(|sustained| rs.prior_delivered < sustained.claimed_at)
             });
             if !claiming {
                 return true;
@@ -2283,9 +2302,8 @@ impl Bbr3 {
         );
         // Like max_bw, a higher delivery sample proves the path carried the rate even
         // when sparse frames leave every new probe flight marked application-limited.
-        let rate = self.sustained(rs.delivery_rate, self.bw_delay, |s| s.bw_delay);
-        if probing && rate > self.bw_delay {
-            self.bw_delay = rate;
+        if probing && rs.delivery_rate > self.bw_delay {
+            self.bw_delay = rs.delivery_rate;
             self.bound_bw_for_model();
         }
     }
@@ -2488,20 +2506,7 @@ impl Controller for Bbr3 {
     /// plateau. As in [`Controller::on_app_limited`], a full window marks nothing; ProbeRTT's
     /// skip is left to the transport's own report.
     fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {
-        if let Some(now) = delivery.delivered_time() {
-            let delivered = delivery.delivered();
-            let new = |held| Surplus::new(now, delivered, held);
-            let (max_bw, aged_bw, bw_delay) = (self.max_bw, self.aged_bw(), self.bw_delay);
-            self.surplus.get_or_insert_with(|| Surpluses {
-                ceiling: max_bw,
-                max_bw: new(max_bw),
-                aged_bw: new(aged_bw),
-                bw_delay: new(bw_delay),
-                claimed: 0.0,
-                claimed_at: 0,
-                queued: None,
-            });
-        }
+        self.probed = true;
         if self.state == BbrState::Startup && in_flight < self.cwnd {
             delivery.mark_app_limited(in_flight);
         }
@@ -2735,15 +2740,12 @@ impl Controller for Bbr3 {
         // `bw_shortterm` and the delay bound's `bw_delay` both mark the path slower than
         // `max_bw`, so a bandwidth follower, such as an encoder, should follow them. Both are
         // infinite while unset.
-        let ceiling = self.surplus.map_or(self.max_bw, |all| all.ceiling);
-        let estimate = [
-            ceiling.min(self.max_bw),
-            self.aged_bw(),
-            self.bw_shortterm,
-            self.bw_delay,
-        ]
-        .into_iter()
-        .fold(f64::INFINITY, f64::min);
+        let max_bw = self.sustained.map_or(self.max_bw, |sustained| {
+            (sustained.max_bw * SAMPLE_NOISE).min(self.max_bw)
+        });
+        let estimate = [max_bw, self.aged_bw(), self.bw_shortterm, self.bw_delay]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
         Metrics {
             congestion_window: self.window(),
             ssthresh: None,
@@ -2921,6 +2923,7 @@ impl Factory for Config {
 mod test {
     mod clock;
     mod recovery;
+    mod token_bucket;
 
     use super::*;
     use crate::Acked;

@@ -10,14 +10,21 @@
 //! needs no wire change, and repairs a loss of its original. It is never retransmitted, and a
 //! reset stream's data is never sent again, so a probe never sends past a group's expiry.
 //!
+//! A path whose round trip is shorter than the frame interval has acknowledged everything before
+//! the next frame. A probe that went silent there would never deliver faster than the estimate for
+//! long enough to raise it, so padded PINGs keep an attempt going until the next frame. They never
+//! start one: an idle sender stays idle.
+//!
 //! An attempt that ends short of the target found the path's ceiling, and another would only
 //! spend the same duplicates finding it again. So each miss in a row doubles how long the probe
 //! sits out before retrying the target. The controller can withhold headroom longer, as BBR3
 //! does after congestion. A miss shows within two rounds, as a round of duplicates that raised
 //! nothing, while the controller's probe lasts several rounds more before it sees the plateau
-//! itself, so an attempt stops there. Each raise restarts that count: an attempt that begins
-//! below the plateau, as once BBR3 has aged an application-limited estimate, climbs back to it
-//! and then stalls rather than filling the rest of the controller's probe.
+//! itself, so an attempt stops there. A round that delivered faster than the estimate is no such
+//! miss: BBR3 raises only once delivery outweighs a token bucket's burst, over several rounds on a
+//! short path. Each raise restarts that count: an attempt that begins below the plateau, as once
+//! BBR3 has aged an application-limited estimate, climbs back to it and then stalls rather than
+//! filling the rest of the controller's probe.
 
 use std::{ops::Bound, time::Duration};
 
@@ -54,6 +61,10 @@ pub(super) fn report_target(controller: &mut dyn congestion::Controller, bytes_p
 const BACKOFF: Duration = Duration::from_secs(3);
 /// The longest the sender backs off before asking the controller for headroom again
 const MAX_BACKOFF: Duration = Duration::from_secs(4);
+
+/// A round outran the estimate by delivering more than this fraction of it extra: 1/16, a quarter
+/// of BBR3's probing gain, so a full path's own jitter ends an attempt
+const OUTRAN: u64 = 16;
 
 /// The probe's state on a connection
 pub(super) struct BandwidthProbe {
@@ -209,14 +220,16 @@ impl BandwidthProbe {
 				if estimate > attempt.estimate {
 					*attempt = Attempt::new(estimate, rounds, now);
 				} else if rounds.acked.is_some_and(|acked| acked >= attempt.round) {
-					// BBR3 raises its estimate only once a run of delivery outweighs a burst
-					// allowance, so a round that outran the estimate is still making its case
+					// BBR3 raises its estimate only once delivery outweighs a burst allowance, so
+					// a round that outran the estimate is still making its case
 					let (since, delivered) = attempt.began;
 					let round = u128::from(rounds.delivered - delivered) * 1_000_000_000;
-					let explained = u128::from(attempt.estimate + attempt.estimate * std::env::var("JUDGE").map_or(125, |v| v.parse().unwrap()) / 1000) * (now - since).as_nanos();
+					let explained = u128::from(attempt.estimate + attempt.estimate / OUTRAN) * (now - since).as_nanos();
+					if round <= explained {
+						attempt.flat += 1;
+					}
 					attempt.round = rounds.next;
 					attempt.began = (now, rounds.delivered);
-					attempt.flat = if round > explained { if std::env::var_os("RESET").is_some() { 0 } else { attempt.flat } } else { attempt.flat + 1 };
 				}
 				if probing && attempt.flat < 2 {
 					return true;
@@ -329,9 +342,15 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source(path) && !(matches!(self.bandwidth_probe.phase, Phase::Probing(_)) && std::env::var_os("NOPAD").is_none()) {
+		let inflight = if self.find_bandwidth_probe_source(path) {
+			inflight
+		} else if matches!(self.bandwidth_probe.phase, Phase::Probing(_)) {
+			// Padding fills a BDP, the bound less BBR3's probing gain of 5/4: it keeps the path busy
+			// until the next frame without queuing ahead of it
+			inflight * 4 / 5
+		} else {
 			return Ready::Idle;
-		}
+		};
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
 		// flight of a few packets, as a small BDP has, most of a packet short of the bound, which
 		// is the whole of the gain past BBR.bw the probe has to measure. A probe packet is also
@@ -350,7 +369,7 @@ impl<R: Route> Conn<R> {
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = data.current_mtu();
 		if !paces_probe(&*data.congestion)
-			&& let Some(at) = self.bandwidth_probe.pacing.delay(pace(target), untracked + segment, mtu, now)
+			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
 		}
@@ -402,7 +421,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
 		let mtu = self.paths[R::data_path(self)].data.current_mtu();
 		let probe = &mut self.bandwidth_probe;
-		probe.pacing.delay(pace(probe.target), 0, mtu, now);
+		probe.pacing.delay(probe.target, 0, mtu, now);
 		probe.pacing.tokens()
 	}
 
@@ -414,15 +433,6 @@ impl<R: Route> Conn<R> {
 			.filter(|(_, packet)| packet.bandwidth_probe)
 			.flat_map(|(_, packet)| packet.stream_frames.iter().map(|frame| (packet.time_sent, frame.id)))
 	}
-}
-
-/// The rate a probe to `target` sends at, in bytes per second: past it by BBR3's probing gain
-///
-/// Sent at the target alone, delivery could never outrun an estimate just short of it, which is
-/// how a controller tells a rate the path sustains from a burst it lets through.
-fn pace(target: u64) -> u64 {
-	let k: u64 = std::env::var("PACE").map_or(25, |v| v.parse().unwrap());
-	target.saturating_add(target * k / 100)
 }
 
 /// A token bucket refilled at the probe's target
@@ -656,6 +666,26 @@ mod tests {
 		probe.handle_timeout(resume);
 		assert_eq!(probe.poll_timeout(), None, "still due once handled");
 		assert!(probe.judge(true, Some(PATH), round(2), resume));
+	}
+
+	/// A round that delivered faster than the estimate is no stall, however long BBR3 waits for
+	/// proof, and one no faster than the path's jitter is
+	#[test]
+	fn round_that_outran_the_estimate_is_not_a_stall() {
+		for (gain, stalls) in [(1.0, true), (1.05, true), (1.25, false)] {
+			let now = Instant::now();
+			let mut probe = probe(now);
+			attempt(&mut probe, 0, now, PATH);
+			let per_round = (PATH as f64 * RTT.as_secs_f64() * gain) as u64;
+			let kept = (1..=4u32).all(|n| {
+				let rounds = Rounds {
+					delivered: u64::from(n) * per_round,
+					..round(n.into())
+				};
+				probe.judge(true, Some(PATH), rounds, now.saturating_add(n * RTT))
+			});
+			assert_eq!(kept, !stalls, "at {gain} times the estimate");
+		}
 	}
 
 	/// A round that takes many round trips, as the controller's pacing or the peer's ACK delay

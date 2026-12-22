@@ -5725,7 +5725,7 @@ impl<R: Route> Conn<R> {
 			);
 			sent.non_retransmits |= datagrams > 0;
 			// Only a packet with nothing new to send probes, so its STREAM frames are all
-			// duplicates
+			// duplicates, or a padded PING once nothing is left in flight to resend
 			if bandwidth_probe {
 				debug_assert!(sent.stream_frames.is_empty());
 				sent.stream_frames = self.bandwidth_probe.write(
