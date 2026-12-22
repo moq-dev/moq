@@ -31,6 +31,10 @@ Retirement checklist (only after the `klaw` check and its mutants/witnesses pass
 
 Public API: none. Wire: none.
 
+## Required
+
+- [Fronts feed one logical track](/quest/0.22.0/one-track-failover/switch-fronts.md) - rewrites how `Recover` judges a cut group, which this drives directly
+
 ## Related
 
 - [Prove moq-net's one-track feed with klaw and retire ResumeReader.tla](/quest/0.22.0/formal-invariants/moq-net-one-track-feed.md) - sibling quest retiring `ResumeReader.tla` and the rest of `verify-resume`

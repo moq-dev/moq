@@ -14,3 +14,7 @@ From the spike, [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050):
 - The demand keeps history reads apart from live ones, so a bounded read of history still fetches instead of subscribing (`fetch_only`).
 
 Public API: none. Wire: none.
+
+## Required
+
+- [A track lends its groups to another track without a second read](/quest/0.22.0/one-track-failover/feed-cost.md) - shows the design is worth building

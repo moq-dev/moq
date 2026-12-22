@@ -8,7 +8,7 @@ Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalizati
 
 ## Plan
 
-Decided 2026-12-22 (spike [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050), `quest advise` while the maintainer was away): ✅ prove this over the [one-track feed](/quest/0.22.0/one-track-failover/README.md), once per-reader failover is gone. The scenarios and invariants below stand; `resume` in them means the front's feeder.
+Decided 2026-12-22 (spike [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050), `quest advise` while the maintainer was away): ✅ prove this over the [one-track feed](/quest/0.22.0/one-track-failover/README.md), once fronts use it. The scenarios and invariants below stand; `resume` in them means the front's feeder.
 
 Decided 2026-12-22 (maintainer, [moq-dev/moq#12660](https://github.com/moq-dev/moq/pull/12660#issuecomment-7933918780)): ✅ split the former `moq-net-resume-failover` quest into three smaller quests, one per TLA+ spec, retiring each spec only after its `klaw` replacement on the real Rust state covers the same cases (rejected: keeping all three specs in one `[L]` quest).
 
@@ -34,7 +34,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Delete per-reader failover](/quest/0.22.0/one-track-failover/delete-reader-failover.md) - leaves only the engine worth proving
+- [Fronts feed one logical track](/quest/0.22.0/one-track-failover/switch-fronts.md) - puts the engine to prove in production
 
 ## Related
 

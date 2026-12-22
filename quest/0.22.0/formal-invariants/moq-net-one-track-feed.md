@@ -38,7 +38,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Delete per-reader failover](/quest/0.22.0/one-track-failover/delete-reader-failover.md) - leaves only the engine worth proving
+- [Fronts feed one logical track](/quest/0.22.0/one-track-failover/switch-fronts.md) - puts the engine to prove in production
 
 ## Closes
 
