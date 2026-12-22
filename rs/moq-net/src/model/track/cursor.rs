@@ -1787,19 +1787,24 @@ impl Cursor {
 	/// Whether a bounded window has nothing left to deliver: every group in its ranges was
 	/// handed out, dropped, skipped as stale, or given up as unfillable (see [`Self::accounts`]).
 	pub(super) fn is_exhausted(&mut self, waiter: &kio::Waiter) -> bool {
+		match self.owes() {
+			Some(gaps) => self.accounts(&gaps, waiter),
+			None => false,
+		}
+	}
+
+	/// The groups of a bounded window not handed out yet, `None` for an open one.
+	fn owes(&self) -> Option<Vec<ops::Range<u64>>> {
 		let window = &self.filter.window;
-		let Some(end) = window.end() else {
-			return false;
-		};
-		let gaps: Vec<ops::Range<u64>> = window
+		let end = window.end().filter(|_| !window.is_pending())?;
+		let owed = window
 			.runs(window.floor().unwrap_or(0))
 			.take_while(|run| *run.start() < end)
 			.flat_map(|run| {
 				let run = *run.start()..run.end().checked_add(1).map_or(end, |next| next.min(end));
 				self.record.delivered.gaps(run)
-			})
-			.collect();
-		self.accounts(&gaps, waiter)
+			});
+		Some(owed.collect())
 	}
 
 	/// Whether this cursor accounts for every key of `gaps` it did not hand out itself: each
@@ -3388,7 +3393,8 @@ impl Cursor {
 	}
 
 	/// A settled track end still stands for readers that needed no failed backfill, as does a
-	/// cut-off one for a read it leaves whole (see [`TrackState::read_end`]).
+	/// cut-off one for a read it leaves whole (see [`TrackState::read_end`]), and for a bounded one
+	/// already handed every group, wherever the cut fell.
 	pub(super) fn end_read(&self) -> Result<Walked> {
 		if let Some(err) = self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
 			return Err(err.clone());
@@ -3397,8 +3403,10 @@ impl Cursor {
 			(Some(cap), Some(end)) => Some(cap.min(end)),
 			(cap, end) => cap.or(end),
 		};
-		self.state.read().read_end(cap)?;
-		Ok(Walked::Ended)
+		match self.state.read().read_end(cap) {
+			Err(_) if self.owes().is_some_and(|owed| owed.is_empty()) => Ok(Walked::Ended),
+			end => end.map(|()| Walked::Ended),
+		}
 	}
 
 	/// Whether a fill still owes this cursor a group, so the end of the feed is not its end.
