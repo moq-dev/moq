@@ -1324,13 +1324,21 @@ async fn a_reader_outside_the_set_sets_no_ceiling() {
 
 	// The member's own readers still decide, estimate or not, until it leaves.
 	let inside = watched_by(&producer, slow.audience);
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(250_000)), "shared with the other claim");
+	assert_eq!(
+		grant.changed().await.unwrap(),
+		Some(bps(250_000)),
+		"shared with the other claim"
+	);
 	slow.estimate.set(None).unwrap();
 	assert_eq!(grant.changed().await.unwrap(), None);
 	slow.estimate.set(Some(bps(500_000))).unwrap();
 	assert_eq!(grant.changed().await.unwrap(), Some(bps(250_000)));
 	drop((inside, member));
-	assert_eq!(grant.changed().await.unwrap(), Some(bps(4_000_000)), "nothing left to hold it");
+	assert_eq!(
+		grant.changed().await.unwrap(),
+		Some(bps(4_000_000)),
+		"nothing left to hold it"
+	);
 
 	// With no member at all, it still follows the ceiling and the reader.
 	reservation.update(bps(3_000_000));

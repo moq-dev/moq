@@ -1167,8 +1167,8 @@ pub(crate) use producer::Routed;
 use producer::{
 	Alive, Writer, clamp_combined, clamp_max_delay, poll_combined_changed, snapshot_subscription, watch_combined,
 };
-pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{AudienceState, DemandState, TrackWeak};
+pub use producer::{Demand, Finished, Producer, Requests};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};

@@ -15,7 +15,9 @@ use std::{
 	task::Poll,
 };
 
-use super::{Allocator, Claim, Combined, Consumer, Divider, Inner, Fold, Kind, Rate, Share, Source, next_id, poll_lowest};
+use super::{
+	Allocator, Claim, Combined, Consumer, Divider, Fold, Inner, Kind, Rate, Share, Source, next_id, poll_lowest,
+};
 use crate::track;
 
 /// Orders changes to what the sets nest and to their target overrides, so no two threads
