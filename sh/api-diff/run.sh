@@ -136,6 +136,9 @@ compare() {
 # dependencies: cargo-semver-checks would otherwise build each crate, baseline
 # and current, in a workspace of its own and compile the dependencies again.
 #
+# Both sides resolve third-party packages to the versions in Cargo.lock wherever the release
+# allows them, so a dependency's own release never reads as a change to a crate built on it.
+#
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
 # one is documented again alone on both sides without it: in the shared builds, a
@@ -151,11 +154,13 @@ rust() {
     : >"$out/rust/baseline/src/lib.rs"
     # Its own workspace, so the repository's does not claim it.
     printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n' >"$manifest"
+    # Cargo keeps a lockfile's versions where they satisfy the manifest and drops the rest.
+    cp Cargo.lock "$out/rust/baseline/Cargo.lock"
 
     # Each metadata query is captured before it is read, since a process
     # substitution's failure would not stop the run and would leave crates unchecked.
     local packages snapshot old new
-    local -A at_cut=()
+    local -A at_cut=() locked=()
     if [[ -n "$cut" ]]; then
         snapshot=$(git show "$cut:Cargo.lock" | python3 -c '
 import sys, tomllib
@@ -176,6 +181,11 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
     mkdir -p "$cache" "$target/api-diff-baseline/cached"
     find "$cache" -maxdepth 1 -type f -mtime +30 -delete
+
+    snapshot=$(python3 sh/api-diff/locked.py)
+    while read -r name key; do
+        locked[$name]=$key
+    done <<<"$snapshot"
 
     packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.publish != []) |
             "\(.name) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"' <<<"$workspace")
@@ -245,7 +255,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         i=${#crates[@]}
         if [[ -n "$version" ]]; then
             key=$(printf '%s\n' "$rustdoc_version" "$flags" "$script_hash" "$cut" "$name" "$version" \
-                "$features" "${isolated_released[$i]:-}" | git hash-object --stdin)
+                "$features" "${isolated_released[$i]:-}" "${locked[$name]}" | git hash-object --stdin)
             keys[i]=$cache/$key.json
             copy=$target/api-diff-baseline/cached/$name.json
             if cp "${keys[i]}" "$copy" 2>/dev/null; then
@@ -262,8 +272,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         ids+=("$id")
     done <<<"$packages"
 
-    # The baseline resolves its own lockfile, as a consumer of those releases
-    # would. A release without a library, or with another name for it, shows here.
+    # A release without a library, or with another name for it, shows here.
     if ((hits)); then
         echo "api-diff: reusing $hits cached Rust baseline(s)" >&2
     fi
@@ -316,8 +325,8 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         : >"$dir/src/lib.rs"
         printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n%s = { version = "=%s", features = %s }\n' \
             "${crates[$i]}" "${versions[$i]}" "${isolated_released[$i]}" >"$dir/Cargo.toml"
-        # Reuse the cut's resolved versions without unifying private features from dependents.
-        [[ -z "$cut" ]] || cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
+        # The same resolved versions, without unifying private features from dependents.
+        cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
         CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$dir/Cargo.toml" --no-deps \
             -p "${crates[$i]}@${versions[$i]}"
     done
