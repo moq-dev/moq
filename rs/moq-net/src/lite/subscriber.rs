@@ -3992,7 +3992,8 @@ struct SubStream {
 	/// the feed starts before its first group does.
 	parked: bool,
 	/// Where each live range's SUBSCRIBE_START says its delivery starts, by
-	/// Range ID, `None` for one with nothing to deliver.
+	/// Range ID, `None` for one with nothing to deliver. The last answered stays once retired,
+	/// since the ranges asked before it and still unanswered are held back.
 	starts: std::collections::BTreeMap<u64, Option<u64>>,
 	/// The tick the copy recorded each live join range's answer at, by Range ID (see
 	/// [`track::Producer::answer_join`]): one with none is still unanswered.
@@ -4240,11 +4241,11 @@ impl SubStream {
 		Some(owed)
 	}
 
-	/// Whether the publisher holds back where the live join `range` starts, having answered a
-	/// range asked after it: it waits on an open group below the join, or a group yet to come,
-	/// for as long as that takes, which no other read may wait out.
+	/// Whether the publisher holds back where the live join or time start of `range` falls,
+	/// having answered a range asked after it: it waits on an open group below, or a group yet to
+	/// come, for as long as that takes, which no other read may wait out.
 	fn withheld(&self, id: u64, range: &lite::Range) -> bool {
-		matches!(range.start, Some(lite::Anchor::Live { .. }))
+		matches!(range.start, Some(lite::Anchor::Live { .. } | lite::Anchor::Time(_)))
 			&& !self.starts.contains_key(&id)
 			&& self.starts.last_key_value().is_some_and(|(&answered, _)| answered > id)
 	}
@@ -4417,7 +4418,8 @@ impl SubStream {
 		}
 		let (edit, added) = self.live.edit_keyed(&keyed, |id| (kind_of(id), stale.contains(&id)))?;
 		let live = &self.live;
-		self.starts.retain(|id, _| live.get(*id).is_some());
+		let last = self.starts.last_key_value().map(|(&id, _)| id);
+		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_ticks.retain(|id, _| live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		if self.started.is_some() {
@@ -7284,12 +7286,12 @@ impl ServeLoop {
 				"unexpected SUBSCRIBE_START",
 			));
 		}
+		active.starts.insert(id, start.start);
+		active.fed_dirty = true;
 		// One retired since is owed nothing.
 		if range.is_none() {
 			return Ok(false);
 		}
-		active.starts.insert(id, start.start);
-		active.fed_dirty = true;
 		let now = serve.subscriber.runtime.now();
 		// A fill's range starting past where it asked skips groups it will not deliver.
 		if let Some(groups) = active.fill_range(id) {

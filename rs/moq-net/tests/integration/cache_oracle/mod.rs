@@ -147,6 +147,7 @@ fn a_fixed_bug_stays_fixed() {
 		"verdict_behind_open_group",
 		"withheld_join",
 		"withheld_join_largest",
+		"withheld_time",
 		"written_off_group_evicted",
 	];
 	for (name, case) in cases {
