@@ -326,7 +326,8 @@ impl Consumer {
 		&self.broadcast
 	}
 
-	/// Open a live subscription.
+	/// Open a live subscription, to a whole [`Subscription`], one [`Range`] or [`Start`], or
+	/// `None` for the default.
 	///
 	/// Registers the subscription on the track and returns a [`kio::Pending`] that resolves to the
 	/// [`Subscriber`] once the track info is available, or the track's abort error (or

@@ -12,8 +12,45 @@ Transport-agnostic live pub/sub implementing [moq-lite](/concept/moq-lite) and I
 
 ```bash
 cargo add moq-net --features async
-cargo add moq-tokio
+cargo add moq-tokio anyhow
+cargo add tokio --features macros,rt-multi-thread
 ```
+
+Publish a track and read it back through one in-process origin:
+
+```rust
+use anyhow::Context;
+use moq_net::{Timestamp, frame::Frame, origin::RouteOptions, track::Range};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let origin = moq_tokio::origin::spawn();
+
+    // Announce a broadcast. Dropping the route retracts it.
+    let route = origin.route("room/alice", RouteOptions::default())?;
+    let chat = route.broadcast().create_track("chat", None).context("track already exists")?;
+
+    // Subscribe to every group. Pass `None` instead for only the latest.
+    let broadcast = origin.consume().request("room/alice", None).await?;
+    let mut subscriber = broadcast.track("chat")?.subscribe(Range::ALL).await?;
+
+    // Write group 0, holding one frame and ending before group 1.
+    let group = chat.append_group(Frame::new(Timestamp::unscaled(0), "hello"))?;
+    group.finish_at(1)?;
+
+    // End the track, holding the result while readers may still ask for its groups.
+    let _finished = chat.finish()?;
+
+    while let Some(mut group) = subscriber.recv_group().await? {
+        while let Some(frame) = group.read_frame().await? {
+            println!("{}", String::from_utf8_lossy(&frame.payload));
+        }
+    }
+    Ok(())
+}
+```
+
+To publish or subscribe over the network, attach a session to the origin as in the [Rust quick start](/lib/rs/#quick-start).
 
 ## Key behaviors
 
