@@ -1,5 +1,5 @@
 {
-	"note": "Each row's floors and ceilings, per host, set by `--measure` from runs' summary.json files: each floor is the worst run less 0.5 VMAF points (mean) or 1.0 (minimum), rounded down to 0.1, and each ceiling is the worst run's pop ratio times 1.1 plus 0.1, rounded up to 0.1 (analyze.budget). OpenH264 and VMAF's integer features are deterministic, so the floors sit close to what was measured. The ubuntu-24.04-arm rows are provisional: measured on 2026-12-06 from two identical runs on an x86_64 Linux developer host (the release example, the dev shell's ffmpeg 9.0.2 and libvmaf 3.0.0), one of them pinned to four cores. Re-measure them from seven scheduled nightlies' video-quality-run artifacts (`gh run download <id> -n video-quality-run`, then `just test video-quality --measure <summary.json>... --host ubuntu-24.04-arm`). The +step rows are negative controls graded against their clean row's ceilings and carry no budget of their own.",
+	"note": "Each row's floors and ceilings, per host, set by `--measure` from runs' summary.json files: each floor is the worst run less 0.5 VMAF points (mean) or 1.0 (minimum), rounded down to 0.1, and each ceiling is the worst run's pop ratio times 1.1 plus 0.1, rounded up to 0.1 (analyze.budget). OpenH264 and VMAF's integer features are deterministic, so the floors sit close to what was measured. The ubuntu-24.04-arm rows were measured from the video-quality-run artifacts of seven scheduled runs on main, 2026-12-07 to 2026-12-13, whose summaries are byte-identical: 47910128023, 48138916837, 48414090850, 48674357925, 48902276209, 49036477014, and 49172158894. Against the provisional x86_64 measurement only the zoom rows moved, because FFmpeg generates that clip's source differently on x86_64 and aarch64; compare zoom only with runs on the same architecture. The +step rows are negative controls graded against their clean row's ceilings and carry no budget of their own.",
 	"hosts": {
 		"ubuntu-24.04-arm": {
 			"encode/openh264/constant": {
@@ -75,10 +75,10 @@
 			"encode/openh264/zoom": {
 				"floor": {
 					"vmaf_mean": 75.5,
-					"vmaf_min": 67.6
+					"vmaf_min": 68.3
 				},
 				"ceiling": {
-					"vmaf_pop": 14.0,
+					"vmaf_pop": 13.9,
 					"flicker_pop": 1.4
 				}
 			},
@@ -364,8 +364,8 @@
 			},
 			"transcode/openh264/zoom/240p": {
 				"floor": {
-					"vmaf_mean": 39.2,
-					"vmaf_min": 33.1
+					"vmaf_mean": 39.1,
+					"vmaf_min": 32.5
 				},
 				"ceiling": {
 					"vmaf_pop": 1.6,
@@ -375,7 +375,7 @@
 			"transcode/openh264/zoom/360p": {
 				"floor": {
 					"vmaf_mean": 55.3,
-					"vmaf_min": 49.2
+					"vmaf_min": 48.8
 				},
 				"ceiling": {
 					"vmaf_pop": 2.3,
@@ -385,7 +385,7 @@
 			"transcode/openh264/zoom/480p": {
 				"floor": {
 					"vmaf_mean": 65.5,
-					"vmaf_min": 59.8
+					"vmaf_min": 59.4
 				},
 				"ceiling": {
 					"vmaf_pop": 3.7,
@@ -394,11 +394,11 @@
 			},
 			"transcode/openh264/zoom/720p": {
 				"floor": {
-					"vmaf_mean": 77.6,
-					"vmaf_min": 70.7
+					"vmaf_mean": 77.7,
+					"vmaf_min": 70.3
 				},
 				"ceiling": {
-					"vmaf_pop": 12.6,
+					"vmaf_pop": 12.7,
 					"flicker_pop": 1.4
 				}
 			}
