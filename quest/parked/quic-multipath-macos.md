@@ -15,7 +15,7 @@ with two links waits on them (rejected: Linux and macOS together in the
 first work).
 
 The Darwin interface selection lands with
-[iOS](/quest/m4/quic-multipath-ios.md). What is left here is to enable it in
+[iOS](/quest/0.24/quic-multipath-ios.md). What is left here is to enable it in
 moq-tokio's config on macOS and test it on a host with two interfaces: the
 second path validates, and taking the sending interface down leaves the
 session open.
@@ -28,7 +28,7 @@ Public API: none; the Linux config starts working on macOS. Wire: none.
 
 ## Required
 
-- [An iOS client opens a path per interface](/quest/m4/quic-multipath-ios.md) - the Darwin interface selection this enables
+- [An iOS client opens a path per interface](/quest/0.24/quic-multipath-ios.md) - the Darwin interface selection this enables
 
 ## Related
 

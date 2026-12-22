@@ -40,4 +40,4 @@ Public API: none. Wire: none (standard RFC 9000 QUIC Retry).
 
 ## Related
 
-- [Offload server TLS handshakes off the moq-uring packet loop](/quest/m4/uring-async-handshake.md) - modifies `greet()` in `rs/moq-uring/src/quic/driver/endpoint.rs` and must preserve the split unvalidated/validated backlog accounting
+- [Offload server TLS handshakes off the moq-uring packet loop](/quest/0.24/uring-async-handshake.md) - modifies `greet()` in `rs/moq-uring/src/quic/driver/endpoint.rs` and must preserve the split unvalidated/validated backlog accounting

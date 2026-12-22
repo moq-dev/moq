@@ -45,5 +45,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Unsealed frames in flight should not exhaust the connection window](/quest/m4/unsealed-frame-credit.md) - tracks the 100-session `MANY` companion test in `quic_sim.rs`
-- [Sim MTU](/quest/m4/quic-sim-mtu.md) - tracks the 1200-byte simulated datagram MTU in `quic_sim.rs`
+- [Unsealed frames in flight should not exhaust the connection window](/quest/0.24/unsealed-frame-credit.md) - tracks the 100-session `MANY` companion test in `quic_sim.rs`
+- [Sim MTU](/quest/0.24/quic-sim-mtu.md) - tracks the 1200-byte simulated datagram MTU in `quic_sim.rs`

@@ -21,4 +21,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Realtime congestion control](/quest/0.24/quic-realtime.md) - BBR3 delay bound, GCC, SCReAMv2 bake-off
-- [Packet, ACK, and syscall count tracking](/quest/m4/quic-packet-count-metrics.md) - monitors syscalls and packet ratios
+- [Packet, ACK, and syscall count tracking](/quest/0.24/quic-packet-count-metrics.md) - monitors syscalls and packet ratios

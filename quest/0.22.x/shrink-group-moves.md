@@ -4,7 +4,7 @@
 
 Shrink the hot value types moved by value during group opening, serving, and polling (`GroupServe`, `GroupRecv`, `Subscriber::take`, `Cursor::poll_peek_recv` in `rs/moq-net/src/lite/publisher.rs`, `rs/moq-net/src/lite/subscriber.rs`, and `rs/moq-net/src/model/track/cursor.rs`) so `__memmove_avx_unaligned_erms` drops measurably from its #1 self-time spot (3.5–4.4% of total cycles in `main` `a3de133bf2` group-open LBR profiles) on `session_group_open` and 1-hop loopback probes without regressing heap allocations or 64-frame throughput.
 
-Non-goals: changing wire protocols or public APIs; replacing `GroupServe` on the relay live edge (owned by [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md)).
+Non-goals: changing wire protocols or public APIs; replacing `GroupServe` on the relay live edge (owned by [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md)).
 
 ## Plan
 
@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Replace kio::log with faster safe group frame storage](/quest/0.22.x/replace-kio-log/README.md) - complementary non-skip group-open overhead
-- [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/m4/relay-fast-path/unboxed-egress.md) - bypasses `GroupServe` on live relay egress
+- [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.24/relay-fast-path/unboxed-egress.md) - bypasses `GroupServe` on live relay egress
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - group-open CPU investigation

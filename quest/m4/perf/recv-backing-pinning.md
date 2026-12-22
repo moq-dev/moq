@@ -16,13 +16,13 @@ Two root causes currently invert `recv64k`'s retained heap relative to `backing.
 
 Steps:
 - Fix `rs/moq-net/benches/backing.rs` so first frames go through the real ingest path and update its doc comments to match measured behavior.
-- Measure before/after retained heap and throughput for copying small chunks across packet boundaries (and first-frame ingest) vs removing `COPY_WHOLE`, land the winning design, and verify `quest/m4/bench-retained-counters.md`'s validation assumption holds.
+- Measure before/after retained heap and throughput for copying small chunks across packet boundaries (and first-frame ingest) vs removing `COPY_WHOLE`, land the winning design, and verify `quest/0.24/bench-retained-counters.md`'s validation assumption holds.
 
 Public API: none. Wire: none.
 
 ## Related
 
-- [Restore retained-heap benches and record worker counters on swole](/quest/m4/bench-retained-counters.md) - relies on `backing` `retained_bytes` responding to `COPY_WHOLE`
+- [Restore retained-heap benches and record worker counters on swole](/quest/0.24/bench-retained-counters.md) - relies on `backing` `retained_bytes` responding to `COPY_WHOLE`
 
 ## Closes
 

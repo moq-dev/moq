@@ -43,7 +43,7 @@ Public API: additive `speed` input on `Player` (`@moq/watch`) and `speed` attrib
 
 ## Related
 
-- [DVR rewind](/quest/m4/archive-dvr.md) - archive-path switching and return-to-live splicing
+- [DVR rewind](/quest/0.22.x/archive-dvr.md) - archive-path switching and return-to-live splicing
 
 ## Closes
 

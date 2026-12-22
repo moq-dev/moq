@@ -139,7 +139,7 @@ rose at most 5.9%. Recheck only if they grow with a sweep:
   congestion control under bufferbloat is
   kuic CC sim, and `js/qmux`'s
   `TransformStream` and `Array.shift()` are
-  [JS qmux perf](/quest/m4/js-qmux-perf.md).
+  [JS qmux perf](/quest/0.24/js-qmux-perf.md).
 - Settled, do not recheck: per-keyframe copies in `find_sps` /
   `find_sequence_header` (one per GoP); `moq-archive` `Object::encode`'s two
   copies (recording bitrate); TS passthrough's queue size (O(1) since

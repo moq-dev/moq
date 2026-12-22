@@ -527,7 +527,7 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
   1,205,378 to 1,365,378 bytes, +13.3%), and every tick serializes and `lockstep`-diffs the whole
   snapshot, so a tick costs in proportion to its bytes. Leaving the field empty with the rest of
   #10013 in place counts 120.29M, so its locked readout costs nothing measurable. The
-  whole-snapshot rescan predates #10013 and is now [a follow-up](/quest/m4/stats-tick-rescan.md).
+  whole-snapshot rescan predates #10013 and is now [a follow-up](/quest/0.24/stats-tick-rescan.md).
 - Fixed in part: `annexb-export-bytes/1tracks-64frames/4096` and
   `annexb-export-queued-groups/64/1`, an export of 64 one-frame groups, went from 3.747M to 4.164M
   (+11.1%) in two steps, both costs per group a reader reads (a one-group export moved 0.7%):
@@ -544,7 +544,7 @@ both ends and bisected over the commits that touched moq-net, moq-stats, or moq-
     by maintainer decision: coalescing each reader's reported runs, which bounds its record on
     sparse keys. Every handed-out group is told to the copy's record too, and `rangemap` extends a
     coalesced run by removing and re-inserting it, so each report costs about four `BTreeMap`
-    descents instead of one insert. [A run map that extends in place](/quest/m4/record-run-map.md)
+    descents instead of one insert. [A run map that extends in place](/quest/0.24/record-run-map.md)
     is to recover it.
 
   [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (`71e0781c8f`), merged since, adds

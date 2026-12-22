@@ -20,4 +20,4 @@ This epic splits cleanly into model-level dynamic scoping, session/relay auth un
 - [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - exact-path scoping (`scope_exact` / `mount_exact`) that dynamic `origin::Scope` must compose with monotonically
 - [Rename AUTH_OK to AUTH_GRANT and allow unsolicited connection grants in moq-lite-08-wip](/quest/0.23/lite-answer-before-auth-verdict.md) - related `0.23` auth stream wire work
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - replaces hand-written `js/net` in `0.23`
-- [A regrant re-checks only the routes it can change](/quest/m4/regrant-route-recheck.md) - legacy lite-06 regrant path affected by session auth cleanup
+- [A regrant re-checks only the routes it can change](/quest/0.24/regrant-route-recheck.md) - legacy lite-06 regrant path affected by session auth cleanup

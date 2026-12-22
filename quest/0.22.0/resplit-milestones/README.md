@@ -1,4 +1,4 @@
-# Re-split legacy m3-m5 quests into version-named milestones
+# [L] Re-split legacy m3-m5 quests into version-named milestones
 
 ## Goal
 
@@ -49,7 +49,7 @@ Classify each quest by **release compatibility** first (per
      `session-outcome-records`, `session-handover`, `tracks-limit`,
      `one-port`, `uring-demux`, `rate-websocket`,
      `rtc-pacing`, `srt-rate-handle`,
-     `gpu-health`, LL-HLS, CMAF-to-fMP4 remux, ML-DSA JWT,
+     `gpu-health`, LL-HLS, CMAF-to-fMP4 remux,
      `quic-address-discovery`, `relay-one-socket`, Linux/ALSA capture,
      `capture-cursor`, `capture-portal-session`, `hang-thumbnail`,
      `quic-deadline`, unpublished `moq-e2ee` format).

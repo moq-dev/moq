@@ -11,7 +11,7 @@ Every item here is blocked on a physical machine rather than on code, which is
 why they stay parked together. Decided in the 2026-09-30 audit:
 the KDE DMA-BUF capture and PipeWire camera validations fold in here, and the
 V4L2 `VIDIOC_EXPBUF` source is dropped with the export itself (see
-[#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md)).
+[#2819](/quest/parked/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md)).
 
 Decided 2026-10-08: the VAAPI low-power entrypoint check is dropped. Neither
 Meteor Lake nor the Arrow Lake test host exposes `EncSliceLP`, so no machine
@@ -111,5 +111,5 @@ is not a bug any amount of review finds.
 ## Related
 
 - [Windows GPU tests](/quest/0.22.x/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
-- [#2819](/quest/m4/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
+- [#2819](/quest/parked/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
 - [Embedded video path](/quest/parked/video-embedded.md) - presenting on a Pi, which is a different gap

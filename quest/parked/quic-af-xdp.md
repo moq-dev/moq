@@ -2,7 +2,7 @@
 
 ## Goal
 
-Once the [relay data-plane fast path](/quest/m4/relay-fast-path/README.md) cuts userspace below ~8k to 10k instructions/frame so Linux UDP/IP kernel overhead dominates small-packet fanout, add an opt-in Linux `AF_XDP` zero-copy UMEM QUIC worker backend plus 4x/8x multi-buffer VAES/AVX-512 sealing across fanout waves, cutting total relay cost to ~2k to 3.5k instructions/frame (~55x to 100x below baseline) and 40 to 80+ Gbps/core on bare-metal edge hosts.
+Once the [relay data-plane fast path](/quest/0.24/relay-fast-path/README.md) cuts userspace below ~8k to 10k instructions/frame so Linux UDP/IP kernel overhead dominates small-packet fanout, add an opt-in Linux `AF_XDP` zero-copy UMEM QUIC worker backend plus 4x/8x multi-buffer VAES/AVX-512 sealing across fanout waves, cutting total relay cost to ~2k to 3.5k instructions/frame (~55x to 100x below baseline) and 40 to 80+ Gbps/core on bare-metal edge hosts.
 
 Non-goals: replacing `io_uring` or `tokio` as the default backend; DPDK; client-side `AF_XDP`; silently falling back to kernel sockets when `AF_XDP` is explicitly enabled and fails to attach.
 
@@ -15,7 +15,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 Approach:
 
-1. **Profile gate first**: After [relay-fast-path](/quest/m4/relay-fast-path/README.md) completes, measure kernel UDP/IP share (`just bench-profile instructions` + `cpu` on `chat` and `fanout-heavy` over a real NIC or veth). Proceed only if kernel packet I/O is a dominant remaining cost (>35% of CPU).
+1. **Profile gate first**: After [relay-fast-path](/quest/0.24/relay-fast-path/README.md) completes, measure kernel UDP/IP share (`just bench-profile instructions` + `cpu` on `chat` and `fanout-heavy` over a real NIC or veth). Proceed only if kernel packet I/O is a dominant remaining cost (>35% of CPU).
 2. **Build minimal `kuic-sock` AF_XDP UMEM primitive**: Build the minimal no-C-dep Rust XDP redirect program and UMEM ring wrapper in `kuic-sock` (`userspace-tcp` was deleted on 2026-12-07). Redirect only the configured UDP listener port, passing other traffic to the kernel. An XSK redirect can only target a socket bound to the ingress device and queue. Prove that packets reach the CID owner even when RSS sends a rebinding or an extra QUIC path to a different queue. Measure any worker handoff as part of the backend cost. See the [kernel XSKMAP docs](https://docs.kernel.org/networking/af_xdp.html#xskmap-bpf-map-type-xskmap).
 3. **Zero-copy UMEM QUIC TX/RX**: Encrypt 1-RTT packets directly into NIC TX ring UMEM frames using cached link, IP, and UDP headers sized for the transmit path's address family. Refresh the path's headers on neighbor or route changes, and decrypt RX UMEM frames in place. If QMux TCP and QUIC share an interface, prove that the two redirects coexist or fail startup without replacing the program already attached.
 4. **Multi-buffer batched AEAD**: Establish upstream `rind` support for 4x/8x parallel AES-GCM sealing before relying on it. The current `rind::aead::Key` seals one buffer per call. On supported CPUs, batch across a fanout wave and compare ciphertext and tags byte for byte against single-packet sealing (including multipath's per-path nonces if [QUIC multipath core](/quest/0.23/quic-multipath/README.md) has landed).
@@ -29,7 +29,7 @@ Public API: opt-in relay listener config for `AF_XDP` QUIC. Wire: none.
 
 ## Required
 
-- [Relay data-plane 10x to 100x fast path](/quest/m4/relay-fast-path/README.md) - must bring userspace below ~10k instructions/frame so kernel UDP/IP becomes the bottleneck
+- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - must bring userspace below ~10k instructions/frame so kernel UDP/IP becomes the bottleneck
 
 ## Related
 

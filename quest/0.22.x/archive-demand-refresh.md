@@ -36,4 +36,4 @@ Public API: none (`Config::refresh` and `moq-cli import archive --refresh` keep 
 
 ## Related
 
-- [Archive reads count their store round trips](/quest/m4/archive-store-bench.md) - measures LIST and GET round trips for `moq_archive::Consumer`
+- [Archive reads count their store round trips](/quest/0.24/archive-store-bench.md) - measures LIST and GET round trips for `moq_archive::Consumer`

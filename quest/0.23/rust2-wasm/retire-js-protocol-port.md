@@ -39,4 +39,4 @@ Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `
 ## Related
 
 - [Delete moq-e2ee, js/e2ee, and the E2EE draft](/quest/0.23/delete-e2ee.md) - may remove `moq-e2ee` and `js/e2ee` before this cutover runs
-- [Drop lite-01 through lite-04 in js/net](/quest/m4/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires
+- [Drop lite-01 through lite-04 in js/net](/quest/0.24/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires

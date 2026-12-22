@@ -639,7 +639,7 @@
                 sdk.androidsdk
                 pkgs.jdk17
                 # AGP 9 needs Gradle 9; the default shell's Gradle 8 can't
-                # configure the Android target (quest/m4/kt-gradle-9.md).
+                # configure the Android target (quest/0.24/kt-gradle-9.md).
                 pkgs.gradle_9
               ];
               env = {

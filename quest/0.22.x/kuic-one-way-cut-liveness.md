@@ -4,13 +4,13 @@
 
 A `kuic` QUIC connection that keeps receiving authenticated packets during a one-way cut transitions to `Stale` within `2 * probe_interval()` when its own ack-eliciting 1-RTT sends go unacknowledged, and within `3 * probe_interval()` when it is only replying with ACK-only packets (by bundling a 1-byte `PING` into outbound ACK-only replies after `probe_interval`, RFC 9000 §13.2.4, covering idle/standby links and audio/datagram/low-bitrate receive-only connections). It stays `Stale` across non-ACKing peer packets and duplicate ACKs, recovers to `Live` on genuine 1-RTT ACK progress, and avoids false `Stale` transitions or `Stale`/`Live` flapping under steady bufferbloat or brief loss bursts.
 
-Non-goals: public API or wire changes (keep `Limits::ping_interval` as the sole liveness knob), or QMux timer changes (deferred to [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md)).
+Non-goals: public API or wire changes (keep `Limits::ping_interval` as the sole liveness knob), or QMux timer changes (deferred to [qmux-consolidation/core](/quest/0.24/qmux-consolidation/core.md)).
 
 ## Plan
 
 Decided 2026-12-20 (maintainer, `/quest-import` of [#12790](https://github.com/moq-dev/moq/issues/12790)):
 
-- ✅ Plan a standalone `kuic` connection-liveness quest in `0.22.x` to unblock downstream [kixel-ai/kixel.ai#682](https://github.com/kixel-ai/kixel.ai/pull/682) (where the hearing end on a one-way LAN cut fails over in 11–13 s at idle timeout instead of the deaf end's ~2 s) (rejected: folding into [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md) and leaving `kixel.ai#682` blocked until `m4`; closing and accepting idle-timeout failover on one-way cuts).
+- ✅ Plan a standalone `kuic` connection-liveness quest in `0.22.x` to unblock downstream [kixel-ai/kixel.ai#682](https://github.com/kixel-ai/kixel.ai/pull/682) (where the hearing end on a one-way LAN cut fails over in 11–13 s at idle timeout instead of the deaf end's ~2 s) (rejected: folding into [qmux-consolidation/core](/quest/0.24/qmux-consolidation/core.md) and leaving `kixel.ai#682` blocked until `m4`; closing and accepting idle-timeout failover on one-way cuts).
 
 Decided 2026-12-21 (afk, `/quest-afk`):
 
@@ -20,7 +20,7 @@ Root cause: [moq-dev/moq#9698](https://github.com/moq-dev/moq/pull/9698) (unifie
 
 ### Liveness state machine (`rs/kuic/src/connection/keep_alive.rs`)
 
-- Replace `Conn`'s parallel `stale: bool` and `heard: Instant` with a single `keep_alive::Liveness` state machine (`REVIEW.md` -> State, also keeping the logic self-contained for [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md)):
+- Replace `Conn`'s parallel `stale: bool` and `heard: Instant` with a single `keep_alive::Liveness` state machine (`REVIEW.md` -> State, also keeping the logic self-contained for [qmux-consolidation/core](/quest/0.24/qmux-consolidation/core.md)):
   - Store `heard: Instant` and one lifecycle enum carrying `Outbound`:
     - `Outbound::Idle { acked: Instant }`: no ack-eliciting 1-RTT packet is currently in flight on the data path; `acked` is initialized at `State::Established` and advanced on genuine 1-RTT ACK progress with nothing left in flight.
     - `Outbound::InFlight { since: Instant }`: at least one ack-eliciting 1-RTT packet is in flight; `since` is when the current unacknowledged stretch began (or last saw ACK progress while still in flight).
@@ -79,5 +79,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Unify QMux and kuic sans-IO connection state machines](/quest/m4/qmux-consolidation/core.md) - later consolidation of QUIC and QMux keep-alive/stale timers that will absorb `keep_alive::Liveness`
+- [Unify QMux and kuic sans-IO connection state machines](/quest/0.24/qmux-consolidation/core.md) - later consolidation of QUIC and QMux keep-alive/stale timers that will absorb `keep_alive::Liveness`
 - [kixel-ai/kixel.ai#682](https://github.com/kixel-ai/kixel.ai/pull/682) - downstream LAN link-quality failover blocked on one-way-cut `Stale` detection (11–13 s vs ~2 s)

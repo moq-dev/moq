@@ -398,7 +398,7 @@ impl TryFrom<Grant> for crate::Grant {
 /// refused, and nothing else takes the alias: configs, flags, origin scopes, and AUTH_OK
 /// stay strict. `@moq/auth`'s `wire.ts` mirrors this.
 ///
-/// Deleted in two steps (`quest/m4/grant-alias-delete.md`): the first
+/// Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first
 /// version migration after 0.22 writes bare prefixes, and the one after it deletes the
 /// read, once tokens and key scopes minted with `/**` have expired or been re-minted.
 pub(crate) mod alias {
