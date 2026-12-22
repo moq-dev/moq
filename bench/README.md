@@ -1045,6 +1045,23 @@ and payload size; CMAF also varies track count, with rates in frames.
 Fixture generation, publisher setup and destruction stay outside timing.
 Weekly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
 
+## Media path copies
+
+`moq-mux`'s `media_paths` target shows how often each media path buffers a payload: LOC
+encode and decode, FLV, H.265 and AV1 import, MPEG-TS passthrough, and MKV export.
+
+```bash
+nix develop --command just bench -- -p moq-mux --bench media_paths
+nix develop --command nix run .#swole -- sim origin/main -- -p moq-mux --bench media_paths
+```
+
+Throughput counts payload bytes (the whole file for FLV audio and TS), so at 64 KiB frames,
+where fixed costs vanish, `alloc_bytes/byte` reads as how many times a path allocates for each
+payload. Copies into a buffer it reuses show only in instructions. `sim` on x86-64 Linux gives
+both exactly; `bench` counts no allocations on ARM Linux. Frames are captures from the
+repository's fixtures, plus the same frames or synthetic H.264 padded to 4 and 64 KiB, and every
+setup checks the path's whole output. Weekly times it in `rust-extra`.
+
 ## Auth verification
 
 `moq-auth`'s `verify` target measures what `moq auth serve` spends on one JWT:

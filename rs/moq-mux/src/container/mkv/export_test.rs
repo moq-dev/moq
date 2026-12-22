@@ -1240,6 +1240,37 @@ async fn a_rendition_moved_to_a_cmaf_track_fails() {
 	);
 }
 
+/// Blocks whose size takes one byte more to state than the one before parse back whole, alone and
+/// sharing a cluster.
+#[tokio::test(start_paused = true)]
+async fn blocks_around_each_size_width_parse_back() {
+	// A block adds four bytes to its payload, and a width's last value is reserved.
+	let sizes = [
+		1, 122, 123, 124, 16_378, 16_379, 16_380, 2_097_146, 2_097_147, 2_097_148,
+	];
+	for duration in [None, Some(std::time::Duration::ZERO)] {
+		let mut live = declared_avc();
+		let mut expected = Vec::new();
+		for (index, size) in sizes.into_iter().enumerate() {
+			let mut frame = raw_frame(index as u64 * 40_000, b"", index == 0);
+			frame.payload = vec![index as u8; size].into();
+			expected.push(frame.payload.to_vec());
+			live.track.write(frame).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		live.catalog.finish().unwrap();
+		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_fragment_duration(duration);
+		let mut mkv = Vec::new();
+		while let Some(chunk) = export.next().await.unwrap() {
+			mkv.extend_from_slice(&chunk);
+		}
+		let payloads: Vec<_> = blocks(mkv).into_iter().map(|(_, payload)| payload).collect();
+		assert!(payloads == expected, "duration={duration:?}");
+	}
+}
+
 /// SimpleBlock count of one cluster, parsed behind the file header.
 fn count_blocks(header: &[u8], cluster: &[u8]) -> usize {
 	let mut cursor = Cursor::new([header, cluster].concat());

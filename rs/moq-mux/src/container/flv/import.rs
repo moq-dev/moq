@@ -316,12 +316,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
 			// most-significant extension byte.
 			let timestamp = (read_u24(&self.buffer[4..7]) as u64) | ((self.buffer[7] as u64) << 24);
-			let body = Bytes::copy_from_slice(&self.buffer[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size]);
-			self.buffer.advance(total);
+			// Taken without a copy and dropped before the next read, which reuses its space: a
+			// frame copies out just its own payload.
+			let tag = self.buffer.split_to(total);
+			let body = &tag[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size];
 
 			match tag_type {
-				TAG_VIDEO => self.handle_video(&body, timestamp)?,
-				TAG_AUDIO => self.handle_audio(&body, timestamp)?,
+				TAG_VIDEO => self.handle_video(body, timestamp)?,
+				TAG_AUDIO => self.handle_audio(body, timestamp)?,
 				TAG_SCRIPT => {
 					self.dropped_metadata += 1;
 					if self.dropped_metadata == 1 {

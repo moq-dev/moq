@@ -499,6 +499,8 @@ class NightlyTest(unittest.TestCase):
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
         self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
+        _, calls = self.run_group("rust-extra")
+        self.assertIn("media_paths", self.swole_cargo(calls)[0])
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [
