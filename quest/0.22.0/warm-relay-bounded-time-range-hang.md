@@ -57,4 +57,4 @@ Public API: none. Wire: none.
 - [moq-dev/moq#13065](https://github.com/moq-dev/moq/pull/13065) - draft one-logical-track-per-front spike; coordinate without waiting on it
 - [moq-dev/moq#13078](https://github.com/moq-dev/moq/issues/13078) - related relay backfill spin planned in [moq-dev/moq#13099](https://github.com/moq-dev/moq/pull/13099) (`resume-backfill-spin.md`); ensure this fix never re-asks forever
 - [Metamorphic cache-transparency oracle and recovery branch reachability](/quest/0.22.0/sim-metamorphic-cache.md) - quest implemented by [#12828](https://github.com/moq-dev/moq/pull/12828)
-- [Spike: one logical track per front instead of failover in every reader](/quest/0.22.0/failover-one-track-spike.md) - quest implemented by [#13065](https://github.com/moq-dev/moq/pull/13065)
+- [One logical track per front](/quest/0.22.0/one-track-failover/README.md) - deletes `resume/reader.rs`; keep tests engine-independent

@@ -36,4 +36,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [One logical track per front spike](/quest/0.22.0/failover-one-track-spike.md) - draft PR #13065 proposes deleting resume/reader.rs while keeping recover.rs
+- [One logical track per front](/quest/0.22.0/one-track-failover/README.md) - deletes `resume/reader.rs` and keeps `recover.rs`; keep tests engine-independent
