@@ -4473,6 +4473,7 @@ dependencies = [
  "gstreamer-check",
  "hang",
  "kio",
+ "log",
  "moq-audio",
  "moq-mux",
  "moq-net",

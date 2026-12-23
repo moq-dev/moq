@@ -19617,6 +19617,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "_plugin"
+              "env-filter"
+            ];
           }
           {
             name = "tokio";
@@ -19626,11 +19630,6 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
-          }
-          {
-            name = "tracing-subscriber";
-            packageId = "tracing-subscriber";
-            features = [ "env-filter" ];
           }
           {
             name = "url";
@@ -19655,6 +19654,10 @@ rec {
             features = [ "v1_16" ];
           }
           {
+            name = "log";
+            packageId = "log";
+          }
+          {
             name = "moq-audio";
             packageId = "moq-audio";
             usesDefaultFeatures = false;
@@ -19671,6 +19674,10 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
+          }
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
           }
           {
             name = "workspace-hack";
@@ -22046,6 +22053,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_manual"
+          "_plugin"
           "_relay"
           "default"
           "env-filter"

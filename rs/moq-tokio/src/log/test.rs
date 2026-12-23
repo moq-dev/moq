@@ -227,14 +227,94 @@ fn a_span_field_stays_on_one_line() {
 	}
 }
 
-/// Everything but a line break reads as `tracing-subscriber` writes it: colours, and its own
+/// Each `(control, escaped)` pair a peer can send to drive a terminal.
+const CONTROLS: [(&str, &str); 7] = [
+	("\x1b[31m", "\\x1b[31m"),
+	("\x1b]0;title\x07", "\\x1b]0;title\\x07"),
+	("\0", "\\x00"),
+	("\x0e", "\\x0e"),
+	("\x7f", "\\x7f"),
+	("\u{85}", "\\u{85}"),
+	("\u{9b}31m", "\\u{9b}31m"),
+];
+
+/// Assert `written` holds `count` copies of the escaped hostile value, and no control character
+/// but our own colours, which it has only with `ansi`.
+fn assert_escaped(written: &str, escaped: &str, count: usize, ansi: bool) {
+	let line = written.strip_suffix('\n').expect("the event ends its line");
+	assert_eq!(line.matches(&format!("demo{escaped}END")).count(), count, "{written:?}");
+	assert_eq!(line.contains('\x1b'), ansi, "{written:?}");
+	// The styles the formatter uses for a level, a name, and punctuation.
+	let ours = ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[3m", "\x1b[32m"];
+	let rest = ours
+		.iter()
+		.fold(line.to_string(), |line, style| line.replace(style, ""));
+	assert!(!rest.contains(char::is_control), "{written:?}");
+}
+
+#[test]
+fn a_field_cannot_drive_the_terminal() {
+	/// A `Debug` that writes its text as is, a character at a time.
+	struct Raw<'a>(&'a str);
+
+	impl std::fmt::Debug for Raw<'_> {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			self.0.chars().try_for_each(|c| std::fmt::Write::write_char(f, c))
+		}
+	}
+
+	for ansi in [false, true] {
+		for (raw, escaped) in CONTROLS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}END");
+			tracing::info!("{hostile}");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = %hostile, "display");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = ?format_args!("{hostile}"), "debug");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = ?Raw(&hostile), "custom debug");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+
+			// `str`'s own `Debug` already escaped these, and they aren't escaped twice.
+			let debug = format!("{raw:?}");
+			tracing::info!(path = ?hostile, "debug str");
+			assert_escaped(&written.take(), debug.trim_matches('"'), 1, ansi);
+			tracing::info!(path = hostile.as_str(), "str");
+			assert_escaped(&written.take(), debug.trim_matches('"'), 1, ansi);
+
+			let err = Refused(hostile.clone(), io::Error::other(hostile));
+			tracing::info!(error = &err as &(dyn std::error::Error + 'static), "error");
+			assert_escaped(&written.take(), escaped, 2, ansi);
+		}
+	}
+}
+
+#[test]
+fn a_span_field_cannot_drive_the_terminal() {
+	for ansi in [false, true] {
+		for (raw, escaped) in CONTROLS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}END");
+			let span = tracing::info_span!("session", path = %hostile, track = tracing::field::Empty);
+			span.record("track", tracing::field::display(&hostile));
+			let _entered = span.enter();
+			tracing::info!("in the span");
+			assert_escaped(&written.take(), escaped, 2, ansi);
+		}
+	}
+}
+
+/// Everything but a control character reads as `tracing-subscriber` writes it: colours, and its own
 /// escaping of a message's control characters.
 #[test]
 fn other_output_is_unchanged() {
 	fn log() {
 		let err = Refused("demo".into(), io::Error::other("gone"));
 		let _entered = tracing::info_span!("session", id = 7, path = %"demo/caf\u{e9}").entered();
-		tracing::warn!(path = %"demo", track = ?"a\nb", error = &err as &(dyn std::error::Error + 'static), "refused");
+		tracing::warn!(path = %"demo\ttab", track = ?"a\nb", error = &err as &(dyn std::error::Error + 'static), "refused");
 		tracing::info!("literal \\n and \x1b[31mred\x07 \u{85}");
 		tracing::debug!(count = 3);
 	}

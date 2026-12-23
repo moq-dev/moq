@@ -33,6 +33,8 @@ _manual = ["kio/manual"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension on moq-relay's own links, and `tls::allows_http_bootstrap`. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]
+# `Log::init_tracing`, which moq-gst uses to leave the `log` logger to its host. Private and hidden from the docs.
+_plugin = []
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
 watch = ["moq-crypto/watch"]

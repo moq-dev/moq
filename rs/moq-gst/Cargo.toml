@@ -27,10 +27,9 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["_plugin", "env-filter"] }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { workspace = true }
 
 [build-dependencies]
@@ -40,12 +39,15 @@ gst-plugin-version-helper = "0.8"
 futures = { workspace = true }
 # A test clock for synced sinks, so lateness checks hold however loaded the machine is.
 gst-check = { package = "gstreamer-check", version = "0.25", features = ["v1_16"] }
+# The logger slot the plugin leaves to its host.
+log = "0.4"
 # Decodes the OpusHead the sink publishes, so the surround regression checks playback.
 moq-audio = { path = "../moq-audio", default-features = false }
 swole = { workspace = true }
 # Runs the tests that need a variable set or unset in a child process given it.
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [[bench]]
