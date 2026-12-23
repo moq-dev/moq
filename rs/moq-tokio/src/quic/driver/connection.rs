@@ -342,7 +342,7 @@ impl Watch {
 			state.inner.poll_timeout().map(|at| at.saturating_duration_since(now)),
 			state.last_polled.map(|at| now.saturating_duration_since(at)),
 			state.close_seen,
-			state.drained_reported,
+			state.endpoint_events.is_none(),
 			state.buffered_transmit.is_some(),
 		)
 	}
@@ -652,6 +652,32 @@ impl Connection {
 		self.0.state.lock().inner.send_stream(id).priority().is_ok()
 	}
 
+	/// What the endpoint hears after this connection reports that it drained, while kuic closes and
+	/// drains it too
+	#[cfg(test)]
+	pub(crate) fn heard_from_drained(&self) -> Vec<EndpointEvent> {
+		let mut state = self.0.state.lock();
+		state.forward_endpoint_events();
+		let (events, mut heard) = mpsc::unbounded_channel();
+		let endpoint = state.endpoint_events.replace(events);
+		state.report_drained();
+		assert!(heard.try_recv().is_ok_and(|(_, event)| event.is_drained()));
+
+		let now = Instant::now();
+		state.inner.close(now, 0u32.into(), String::new());
+		state
+			.inner
+			.handle_timeout(now.saturating_add(Duration::from_secs(3600)));
+		assert!(state.inner.is_drained());
+		state.forward_endpoint_events();
+
+		// The endpoint itself still has to hear
+		state.endpoint_events = endpoint;
+		std::iter::from_fn(|| heard.try_recv().ok())
+			.map(|(_, event)| event)
+			.collect()
+	}
+
 	/// Whether send stream `id` was released, so kuic no longer keeps how it ended
 	#[cfg(test)]
 	pub(crate) fn send_released(&self, id: StreamId) -> bool {
@@ -812,7 +838,9 @@ pub(crate) struct State {
 	timer: Option<kio::clock::Sleep>,
 	timer_deadline: Option<Instant>,
 	conn_events: events::Receiver,
-	endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+	/// The way to the endpoint, until it has been told this connection is drained, which it must
+	/// hear exactly once and last.
+	endpoint_events: Option<mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>>,
 	/// The terminal error [`Connection::poll_closed`] reports, set once by the driver: kuic's
 	/// reason, once any CONNECTION_CLOSE it owes is on the socket, or why the driver stopped,
 	/// which kuic cannot take and so wins over its reason everywhere.
@@ -821,9 +849,6 @@ pub(crate) struct State {
 	/// anything sent it.
 	closed: Option<Error>,
 	closed_waiters: kio::WaiterList,
-	/// Whether the endpoint has been told this connection is drained, which it must hear exactly
-	/// once: kuic hands a freed handle to the next connection, so a repeat would remove that one.
-	drained_reported: bool,
 	/// When the driver last ran, and whether the endpoint's close reached it, for a stall report
 	last_polled: Option<Instant>,
 	close_seen: bool,
@@ -850,10 +875,9 @@ impl State {
 			timer: None,
 			timer_deadline: None,
 			conn_events,
-			endpoint_events,
+			endpoint_events: Some(endpoint_events),
 			closed: None,
 			closed_waiters: kio::WaiterList::new(),
-			drained_reported: false,
 			last_polled: None,
 			close_seen: false,
 			slot,
@@ -934,9 +958,19 @@ impl State {
 
 	fn forward_endpoint_events(&mut self) {
 		while let Some(event) = self.inner.poll_endpoint_events() {
-			self.drained_reported |= event.is_drained();
+			self.tell_endpoint(event);
+		}
+	}
+
+	/// Send the endpoint `event`, which is the last one once it says the connection is drained
+	fn tell_endpoint(&mut self, event: EndpointEvent) {
+		let last = event.is_drained();
+		if let Some(events) = &self.endpoint_events {
 			// If the endpoint driver is gone, noop.
-			let _ = self.endpoint_events.send((self.handle, event));
+			let _ = events.send((self.handle, event));
+		}
+		if last {
+			self.endpoint_events = None;
 		}
 	}
 
@@ -945,9 +979,7 @@ impl State {
 	/// Nothing sends one later, so it frees the connection's slot and stops the endpoint's
 	/// `close` waiting on it, even while the application still holds the handle.
 	fn report_drained(&mut self) {
-		if !std::mem::replace(&mut self.drained_reported, true) {
-			let _ = self.endpoint_events.send((self.handle, EndpointEvent::drained()));
-		}
+		self.tell_endpoint(EndpointEvent::drained());
 	}
 
 	/// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
