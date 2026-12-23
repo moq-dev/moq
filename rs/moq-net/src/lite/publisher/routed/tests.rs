@@ -25,6 +25,7 @@ use super::Answer;
 use crate::coding::Decode;
 use crate::lite::{self, AnnounceBroadcast, Version, subscriber::route_stream::Writer, test_transport::*};
 use crate::model::ProduceTest;
+use crate::route::node::Claim;
 use crate::{Hop, Identity, Path, Prefix, Prefixes, origin};
 
 /// Where claims are announced: some above what grants and prefixes name, some deeper than a
@@ -168,6 +169,8 @@ struct Peer {
 	decoder: lite::AnnounceDecoder,
 	/// The claims it holds, by Announce ID.
 	live: BTreeMap<u64, Held>,
+	/// What each Announce ID was last sent as, in the order they started.
+	sent: Vec<Claim>,
 }
 
 impl Peer {
@@ -177,6 +180,7 @@ impl Peer {
 			cursor: 0,
 			decoder: lite::AnnounceDecoder::default(),
 			live: BTreeMap::new(),
+			sent: Vec::new(),
 		}
 	}
 
@@ -187,7 +191,13 @@ impl Peer {
 		let mut msgs = Vec::new();
 		while !slice.is_empty() {
 			let msg = crate::coding::decode_buf(&mut slice, Version::Lite07, |r, v| AnnounceBroadcast::decode(r, v));
-			msgs.push(msg.expect("announce message"));
+			let msg = msg.expect("announce message");
+			match &msg {
+				AnnounceBroadcast::Start { claim, .. } => self.sent.push(claim.clone()),
+				AnnounceBroadcast::Change { id, claim } => self.sent[*id as usize] = claim.clone(),
+				_ => {}
+			}
+			msgs.push(msg);
 		}
 		self.cursor += buf.len();
 		msgs
@@ -223,6 +233,13 @@ impl Peer {
 	fn holds(&self) -> BTreeSet<Held> {
 		self.live.values().cloned().collect()
 	}
+
+	/// Each claim it holds, as it was last sent.
+	fn copies(&self) -> BTreeMap<Held, Claim> {
+		(self.live.iter())
+			.map(|(id, held)| (held.clone(), self.sent[*id as usize].clone()))
+			.collect()
+	}
 }
 
 /// A writer to a fresh log, and the peer reading it.
@@ -243,7 +260,7 @@ fn flush(writer: &mut Writer) {
 /// What a fresh answer on `consumer` under `grant` reads and tells for `prefix`, once it settles.
 struct View {
 	reads: BTreeSet<Path>,
-	shown: BTreeSet<Held>,
+	shown: BTreeMap<Held, Claim>,
 }
 
 /// What a fresh answer on `consumer` under `grant` reads and tells for `prefix`, once it settles.
@@ -277,7 +294,7 @@ fn shown(consumer: &origin::Consumer, grant: Option<usize>, prefix: &Path, hidde
 		.unwrap_or_default();
 	View {
 		reads,
-		shown: peer.holds(),
+		shown: peer.copies(),
 	}
 }
 
@@ -617,9 +634,9 @@ impl Sim {
 			.collect();
 		let view = |index: usize| &views[index - first];
 		let held = self.peer.holds();
-		for claim in &view(effect).shown {
+		for claim in view(effect).shown.keys() {
 			// A change queued behind the one in effect may only take claims away.
-			if (effect + 1..self.grants.len()).any(|later| !view(later).shown.contains(claim)) {
+			if (effect + 1..self.grants.len()).any(|later| !view(later).shown.contains_key(claim)) {
 				continue;
 			}
 			let (path, identity) = claim;
@@ -677,12 +694,10 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 		let expected = shown(&sim.consumer, sim.grants.last().unwrap().1, &asked.path, asked.hidden).shown;
-		let held = sim
-			.peer
-			.holds()
-			.into_iter()
-			.filter(|(path, _)| path.has_prefix(&asked.path))
-			.collect::<BTreeSet<_>>();
+		// As last sent, so a change that never went out shows too.
+		let held: BTreeMap<Held, Claim> = (sim.peer.copies().into_iter())
+			.filter(|((path, _), _)| path.has_prefix(&asked.path))
+			.collect();
 		prop_assert_eq!(held, expected, "peer holdings diverged under {:?}", asked.path);
 	}
 	// Quiet changes have not reached the answer yet. Rebuild from the last
@@ -720,10 +735,14 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 		"a grant change still to read: {:?}",
 		answer.regrant
 	);
-	let keys: BTreeSet<&(Path, Identity)> = answer.told.claims.map.keys().chain(answer.live.map.keys()).collect();
-	for key in keys {
-		let shown = answer.told.claims.contains_key(key) && answer.shows(&key.0);
-		prop_assert_eq!(answer.live.contains_key(key), shown, "whether the peer holds {:?}", key);
+	for key in answer.told.all() {
+		let held = answer.told.get(&key).expect("listed above");
+		prop_assert_eq!(
+			held.sent.is_some(),
+			answer.shows(&key.0),
+			"whether the peer holds {:?}",
+			key
+		);
 	}
 	Ok(())
 }
@@ -965,6 +984,43 @@ fn a_forwarded_claim_at_nested_exact_paths_is_told_only_where_it_serves() {
 	assert_eq!(presented(deeper, ""), [("room/a/b".to_string(), 2)]);
 }
 
+/// A claim that moves only in how far above its path it is tells the peer so, and says nothing where
+/// the session's root clamps both to the same.
+#[test]
+fn a_claim_moving_only_above_its_path_is_told_where_the_peer_sees_it() {
+	for (root, changes) in [("", vec![2, 1]), ("room", vec![])] {
+		let origin = Hop::new(1).unwrap().produce();
+		let identity = Identity::random();
+		let info = |above| {
+			let lane = origin::Lane {
+				above,
+				..Default::default()
+			};
+			origin::RouteInfo::new()
+				.with_identity(identity.clone(), 0)
+				.with_lane(lane)
+		};
+		let claim = origin.forward("room/a", info(1)).unwrap();
+		origin.route_node();
+		let mut answer = Answer::alone(origin.consume().scope(root, &Prefixes::all()).unwrap());
+		let (mut writer, mut peer) = stream();
+		answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+		sent(&mut answer, &mut writer, &mut peer);
+		let mut told = Vec::new();
+		for above in [2, 1] {
+			claim.update(info(above)).unwrap();
+			origin.route_node();
+			for msg in sent(&mut answer, &mut writer, &mut peer) {
+				match msg {
+					AnnounceBroadcast::Change { claim, .. } => told.push(claim.item.above),
+					msg => panic!("only a change is due, not {msg:?}"),
+				}
+			}
+		}
+		assert_eq!(told, changes, "rooted at {root:?}");
+	}
+}
+
 /// A route announced at its own exact path through such a handle, as a peer's broadcast relayed
 /// through it is, is told to a lite-07 peer there, as a broadcast is.
 #[test]
@@ -1156,7 +1212,12 @@ fn withdrawn_claims_give_back_their_room() {
 	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);
 	burst(&origin, &mut answer, &mut writer, &mut peer);
-	assert!(answer.live.map.capacity() <= DRAINED, "{}", answer.live.map.capacity());
+	assert!(answer.told.paths.is_empty(), "every claim ended");
+	assert!(
+		answer.told.identities.capacity() <= DRAINED,
+		"{}",
+		answer.told.identities.capacity()
+	);
 }
 
 /// The same for a routing peer, sent the claims under the node's route.

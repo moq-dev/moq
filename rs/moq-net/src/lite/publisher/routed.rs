@@ -45,7 +45,7 @@ use crate::{
 		relay,
 	},
 	stats::{self, RouteClose, Withdrawal},
-	util::shrink,
+	util::{Few, shrink},
 };
 
 /// A node key the answer reads: the session's own, or a mount's.
@@ -56,71 +56,6 @@ const MAIN: Source = 0;
 
 /// A claim as the handle names it: its absolute path there, and its identity.
 type Named = (Path, Identity);
-
-/// Claims by the broadcast the handle names, with the identities at each path, so the claims
-/// a region reaches are a lookup rather than a scan of them all.
-struct Claims<V> {
-	map: HashMap<Named, V>,
-	paths: BTreeMap<Path, BTreeSet<Identity>>,
-}
-
-impl<V> Default for Claims<V> {
-	fn default() -> Self {
-		Self {
-			map: HashMap::new(),
-			paths: BTreeMap::new(),
-		}
-	}
-}
-
-impl<V> Claims<V> {
-	fn get(&self, key: &Named) -> Option<&V> {
-		self.map.get(key)
-	}
-
-	fn contains_key(&self, key: &Named) -> bool {
-		self.map.contains_key(key)
-	}
-
-	fn insert(&mut self, key: Named, value: V) {
-		self.paths.entry(key.0.clone()).or_default().insert(key.1.clone());
-		self.map.insert(key, value);
-	}
-
-	fn remove(&mut self, key: &Named) -> Option<V> {
-		let value = self.map.remove(key)?;
-		if let Some(identities) = self.paths.get_mut(&key.0) {
-			identities.remove(&key.1);
-			if identities.is_empty() {
-				self.paths.remove(&key.0);
-			}
-		}
-		shrink(&mut self.map);
-		Some(value)
-	}
-
-	/// The claims at or beneath any of `regions`.
-	fn within<'a>(&'a self, regions: impl IntoIterator<Item = &'a Path>) -> BTreeSet<Named> {
-		let paths = (regions.into_iter()).flat_map(|region| {
-			(self.paths.get_key_value(region.as_str()).into_iter()).chain(route::below(&self.paths, region))
-		});
-		Self::named(paths)
-	}
-
-	/// The claims a change at any of `regions` reaches (see [`route::Moved::reach`]).
-	fn reached(&self, regions: &[route::Moved]) -> BTreeSet<Named> {
-		Self::named(regions.iter().flat_map(|region| region.reach(&self.paths)))
-	}
-
-	/// The claims at each path `paths` yields, its identities listed once however often several
-	/// regions reach it.
-	fn named<'a>(paths: impl Iterator<Item = (&'a Path, &'a BTreeSet<Identity>)>) -> BTreeSet<Named> {
-		let paths: BTreeMap<&Path, &BTreeSet<Identity>> = paths.collect();
-		(paths.into_iter())
-			.flat_map(|(path, identities)| identities.iter().map(|identity| (path.clone(), identity.clone())))
-			.collect()
-	}
-}
 
 /// A mount beneath what the answer reads for one prefix, read at its target.
 struct Mount {
@@ -174,49 +109,134 @@ impl Holds {
 	}
 }
 
-/// Every claim the node told, with the key that told it, also found by identity, since a change to
-/// one of an identity's routes may move whether its claims beneath are shown.
+/// Every claim the node told, by the broadcast the handle names, so the claims a region reaches are
+/// a lookup rather than a scan of them all. Also found by identity, since a change to one of an
+/// identity's routes may move whether its claims beneath are shown.
 #[derive(Default)]
 struct Told {
-	claims: Claims<(Source, Claim)>,
+	/// The claims at each path, nearly always of one identity.
+	paths: BTreeMap<Path, Few<Identity, Held>>,
 	identities: HashMap<Identity, Copies>,
+}
+
+/// A claim the node told, and what the peer holds of it.
+struct Held {
+	/// The key that told it.
+	source: Source,
+	claim: Claim,
+	/// What the peer was sent of it, while it is shown. Every change to `claim` is sent as it is
+	/// told, so the peer's copy differs in nothing but what [`Sent`] keeps.
+	sent: Option<Sent>,
+}
+
+/// The peer's copy of a claim.
+struct Sent {
+	announce: Announced,
+	/// How far above its path the peer was told the claim is, which the answer clamps.
+	above: u64,
 }
 
 /// The claims told of one identity.
 #[derive(Default)]
 struct Copies {
-	paths: BTreeSet<Path>,
+	/// Where they are, nearly always at one path.
+	paths: Few<Path, ()>,
 	/// Held once one was judged to serve the peer nothing, so whichever route of the identity
 	/// arrives next judges it again.
 	hold: Option<origin::Hold>,
 }
 
+impl Copies {
+	/// The paths at or beneath `region`.
+	fn within(&self, region: &Path) -> impl Iterator<Item = &Path> {
+		let (one, many) = match &self.paths {
+			Few::One(path, ()) => (Some(path).filter(|path| route::within(path, region)), None),
+			Few::Many(paths) => (
+				None,
+				Some((paths.get_key_value(region).into_iter()).chain(route::below(paths, region))),
+			),
+		};
+		(one.into_iter()).chain(many.into_iter().flatten().map(|(path, ())| path))
+	}
+}
+
 impl Told {
-	fn insert(&mut self, key: Named, source: Source, claim: Claim) {
-		self.identities
-			.entry(key.1.clone())
-			.or_default()
-			.paths
-			.insert(key.0.clone());
-		self.claims.insert(key, (source, claim));
+	fn get(&self, (path, identity): &Named) -> Option<&Held> {
+		self.paths.get(path)?.get(identity)
 	}
 
-	fn remove(&mut self, key: &Named) {
-		if self.claims.remove(key).is_none() {
-			return;
+	fn get_mut(&mut self, (path, identity): &Named) -> Option<&mut Held> {
+		self.paths.get_mut(path)?.get_mut(identity)
+	}
+
+	/// The node's key `source` told `claim`. Returns whether that changes what the peer holds of
+	/// it, besides how far above its path it is.
+	fn insert(&mut self, key: &Named, source: Source, claim: Claim) -> bool {
+		if let Some(held) = self.get_mut(key) {
+			held.source = source;
+			let mut before = std::mem::replace(&mut held.claim, claim);
+			before.item.above = held.claim.item.above;
+			return held.sent.is_some() && before != held.claim;
 		}
-		if let Some(copies) = self.identities.get_mut(&key.1) {
-			copies.paths.remove(&key.0);
+		let (path, identity) = key;
+		let copies = self.identities.entry(identity.clone()).or_default();
+		copies.paths.insert(path.clone(), ());
+		let held = Held {
+			source,
+			claim,
+			sent: None,
+		};
+		let identities = self.paths.entry(path.clone()).or_default();
+		identities.insert(identity.clone(), held);
+		false
+	}
+
+	fn remove(&mut self, (path, identity): &Named) -> Option<Held> {
+		let identities = self.paths.get_mut(path)?;
+		let held = identities.remove(identity)?;
+		if identities.is_empty() {
+			self.paths.remove(path);
+		}
+		if let Some(copies) = self.identities.get_mut(identity) {
+			copies.paths.remove(path);
 			if copies.paths.is_empty() {
-				self.identities.remove(&key.1);
+				self.identities.remove(identity);
 				shrink(&mut self.identities);
 			}
 		}
+		Some(held)
 	}
 
 	/// The key that told the claim.
 	fn source(&self, key: &Named) -> Option<Source> {
-		self.claims.get(key).map(|(source, _)| *source)
+		self.get(key).map(|held| held.source)
+	}
+
+	/// Every claim.
+	fn all(&self) -> BTreeSet<Named> {
+		Self::named(self.paths.iter())
+	}
+
+	/// The claims at or beneath any of `regions`.
+	fn within<'a>(&'a self, regions: impl IntoIterator<Item = &'a Path>) -> BTreeSet<Named> {
+		let paths = (regions.into_iter()).flat_map(|region| {
+			(self.paths.get_key_value(region.as_str()).into_iter()).chain(route::below(&self.paths, region))
+		});
+		Self::named(paths)
+	}
+
+	/// The claims a change at any of `regions` reaches (see [`route::Moved::reach`]).
+	fn reached(&self, regions: &[route::Moved]) -> BTreeSet<Named> {
+		Self::named(regions.iter().flat_map(|region| region.reach(&self.paths)))
+	}
+
+	/// The claims at each path `paths` yields, its identities listed once however often several
+	/// regions reach it.
+	fn named<'a>(paths: impl Iterator<Item = (&'a Path, &'a Few<Identity, Held>)>) -> BTreeSet<Named> {
+		let paths: BTreeMap<&Path, &Few<Identity, Held>> = paths.collect();
+		(paths.into_iter())
+			.flat_map(|(path, identities)| identities.keys().map(|identity| (path.clone(), identity.clone())))
+			.collect()
 	}
 }
 
@@ -268,7 +288,7 @@ struct Announced {
 }
 
 /// A route the peer holds: its Route ID, and the Announce ID of each claim under it.
-struct Sent {
+struct Routed {
 	id: u64,
 	claims: HashMap<node::Broadcast, Announced>,
 }
@@ -321,15 +341,13 @@ pub(in crate::lite) struct Answer {
 	parts: Option<Box<Parts>>,
 	encoder: lite::AnnounceEncoder,
 	/// The routes a routing peer holds.
-	routes: HashMap<NodeName, Sent>,
+	routes: HashMap<NodeName, Routed>,
 	next_route: u64,
 	/// Every claim the node told for any other peer, as the handle names it, before
-	/// filtering, with the key that told it.
+	/// filtering, with the key that told it and what the peer holds of it.
 	told: Told,
 	/// What changed among the origin's routes that may move whether a told claim serves the peer.
 	limited: origin::Limited,
-	/// The claims such a peer holds: their Announce ID, and what it was sent.
-	live: Claims<(Announced, Claim)>,
 	/// What the permit and this handle let the peer be shown, relative to the root.
 	shown: crate::auth::Members,
 	/// The claims where what the peer is shown changed, brought in line with the grant once its
@@ -402,7 +420,6 @@ impl Answer {
 			next_route: 0,
 			told: Told::default(),
 			limited,
-			live: Claims::default(),
 			withdrawn: false,
 			announced: false,
 			cause: None,
@@ -655,8 +672,7 @@ impl Answer {
 			let mut visible = crate::auth::Delta::default();
 			visible.intersect(&delta, &self.allowed);
 			let changed = route::Moved::scopes(self.origin.root(), &visible);
-			self.stale.extend(self.told.claims.reached(&changed));
-			self.stale.extend(self.live.reached(&changed));
+			self.stale.extend(self.told.reached(&changed));
 			self.shown.apply(&visible);
 			if !self.routing {
 				self.renarrow(&delta)?;
@@ -797,7 +813,6 @@ impl Answer {
 		self.regrant = None;
 		self.told = Told::default();
 		self.routes = HashMap::new();
-		self.live = Claims::default();
 		self.encoder = lite::AnnounceEncoder::new(Version::Lite07);
 	}
 
@@ -859,12 +874,10 @@ impl Answer {
 		}
 		if !removed.is_empty() {
 			// Both ends drop every claim the removed prefixes covered.
-			for key in self.live.within(&removed) {
-				let (announce, _) = self.live.remove(&key).expect("listed above");
-				self.encoder.end(announce.id);
-			}
-			for key in self.told.claims.within(&removed) {
-				self.told.remove(&key);
+			for key in self.told.within(&removed) {
+				if let Some(sent) = self.told.remove(&key).and_then(|held| held.sent) {
+					self.encoder.end(sent.announce.id);
+				}
 			}
 			// A routing peer asked for the whole tree, and now for nothing.
 			for (_, sent) in self.routes.drain() {
@@ -1052,11 +1065,10 @@ impl Answer {
 					true => read,
 					false => mount.mount.at(),
 				});
-				let named = self.told.claims.within(named).into_iter();
+				let named = self.told.within(named).into_iter();
 				let gone: Vec<Named> = named.filter(|key| self.told.source(key) == Some(source)).collect();
 				for key in gone {
-					self.told.remove(&key);
-					self.sync(writer, key, true)?;
+					self.end(writer, &key, true)?;
 				}
 			}
 		}
@@ -1099,17 +1111,15 @@ impl Answer {
 	fn resync(&mut self, writer: &mut Writer) -> Result<(), Error> {
 		let mut rest = Vec::new();
 		for key in std::mem::take(&mut self.stale) {
-			let told = self.told.claims.contains_key(&key);
-			match self.live.contains_key(&key) {
-				// Neither held nor told, as once the node took it away: nothing to say.
-				false if !told => {}
-				// No longer granted, it is lost to the peer: its publisher never ended it.
-				true if !told || !self.shows(&key.0) => self.sync(writer, key, true)?,
-				_ => rest.push(key),
+			match self.told.get(&key) {
+				// The node took it away since, and the peer's copy with it.
+				None => {}
+				Some(held) if held.sent.is_some() && !self.shows(&key.0) => self.sync(writer, &key, false)?,
+				Some(_) => rest.push(key),
 			}
 		}
 		for key in rest {
-			self.sync(writer, key, true)?;
+			self.sync(writer, &key, false)?;
 		}
 		Ok(())
 	}
@@ -1141,7 +1151,7 @@ impl Answer {
 				self.routes.entry(origin).or_insert_with(|| {
 					let id = *next;
 					*next += 1;
-					Sent {
+					Routed {
 						id,
 						claims: HashMap::new(),
 					}
@@ -1230,22 +1240,17 @@ impl Answer {
 			None => (path, change),
 		};
 		let key = (named, identity);
-		let lost = match change {
+		match change {
 			Change::Live(claim) => {
-				self.told.insert(key.clone(), source, claim);
-				false
+				let changed = self.told.insert(&key, source, claim);
+				self.sync(writer, &key, changed)
 			}
-			change => {
-				// Another key may show it now, as when a mount took its place.
-				if self.told.source(&key) == Some(source) {
-					self.told.remove(&key);
-				}
-				// Ended where the node says, so a presentation a grant change moves ends before
-				// it starts again elsewhere: a peer filing both at one path keeps the new one.
-				change == Change::Lost
-			}
-		};
-		self.sync(writer, key, lost)
+			// Ended where the node says, so a presentation a grant change moves ends before
+			// it starts again elsewhere: a peer filing both at one path keeps the new one.
+			change if self.told.source(&key) == Some(source) => self.end(writer, &key, change == Change::Lost),
+			// Another key shows it now, as when a mount took its place.
+			_ => Ok(()),
+		}
 	}
 
 	/// How many segments the peer's path for the absolute `path` has: the most a claim shown
@@ -1285,7 +1290,7 @@ impl Answer {
 
 	/// Whether the origin still holds the claim `key` itself, not just others of its identity.
 	fn holds(&self, key: &Named) -> bool {
-		let Some((source, claim)) = self.told.claims.get(key) else {
+		let Some(Held { source, claim, .. }) = self.told.get(key) else {
 			return false;
 		};
 		let path = match self.mounts.get(source) {
@@ -1312,7 +1317,7 @@ impl Answer {
 				origin::Affected::Filings(filings) => (filings.iter())
 					.flat_map(|(identity, at)| self.beneath(identity, at))
 					.collect(),
-				origin::Affected::All => self.told.claims.map.keys().cloned().collect(),
+				origin::Affected::All => self.told.all(),
 			};
 			self.recheck(writer, keys)?;
 		}
@@ -1320,7 +1325,7 @@ impl Answer {
 
 	/// The told claims of `identity` that a route filed at the absolute, origin-side `at` covers.
 	fn beneath(&self, identity: &Identity, at: &Path) -> Vec<Named> {
-		let Some(Copies { paths, .. }) = self.told.identities.get(identity) else {
+		let Some(copies) = self.told.identities.get(identity) else {
 			return Vec::new();
 		};
 		// Each key names what it told its own way: a route above a mount's target covers all of it.
@@ -1334,7 +1339,7 @@ impl Answer {
 		std::iter::once((MAIN, at.clone()))
 			.chain(mounts)
 			.flat_map(|(source, region)| {
-				(route::within_set(paths, &region).map(|path| (path.clone(), identity.clone())))
+				(copies.within(&region).map(|path| (path.clone(), identity.clone())))
 					.filter(|key| self.told.source(key) == Some(source))
 					.collect::<Vec<_>>()
 			})
@@ -1350,10 +1355,10 @@ impl Answer {
 			if self.stale.contains(&key) {
 				continue;
 			}
-			let Some(source) = self.told.source(&key) else {
+			let Some(held) = self.told.get(&key) else {
 				continue;
 			};
-			match (self.serves(source, &key), self.live.contains_key(&key)) {
+			match (self.serves(held.source, &key), held.sent.is_some()) {
 				// One the origin let go of is ended by the node, which says whether it was withdrawn.
 				(Some(false), true) if self.holds(&key) => gone.push(key),
 				(Some(true), false) => came.push(key),
@@ -1362,31 +1367,37 @@ impl Answer {
 			}
 		}
 		for key in gone.into_iter().chain(came) {
-			self.sync(writer, key, true)?;
+			self.sync(writer, &key, false)?;
 		}
 		Ok(())
 	}
 
-	/// Bring the peer's claim `key` in line with what the node told and the answer
-	/// shows. A claim that goes is `lost`, or else ended.
-	fn sync(&mut self, writer: &mut Writer, key: Named, lost: bool) -> Result<(), Error> {
-		let depth = self.depth(&key.0);
-		let serves = (self.told.source(&key)).is_some_and(|source| self.serves(source, &key) != Some(false));
+	/// Bring the peer's copy of the told claim `key` in line with what the answer shows of it,
+	/// `changed` when the node just told the claim otherwise (see [`Told::insert`]). A copy that goes
+	/// is lost, not ended: the claim is still told, so its publisher never ended it.
+	fn sync(&mut self, writer: &mut Writer, key: &Named, changed: bool) -> Result<(), Error> {
+		let Some(source) = self.told.source(key) else {
+			return Ok(());
+		};
+		let serves = self.serves(source, key) != Some(false);
 		if !serves && let Some(copies) = self.told.identities.get_mut(&key.1) {
 			copies.hold.get_or_insert_with(|| self.limited.hold(&key.1));
 		}
-		let wanted = (self.told.claims.get(&key))
-			.filter(|_| serves && self.shows(&key.0))
-			.map(|(source, claim)| {
-				let mut claim = claim.clone();
-				// A claim above a mount's target covers all of the mount, so as the handle names it,
-				// it is no more above the path than the mount point is.
-				let mount = self.mounts.get(source).map(|mount| mount.mount.beneath(&key.0));
-				claim.item.above = claim.item.above.min(mount.unwrap_or(depth)).min(depth);
-				claim
-			});
-		match (self.live.map.get_mut(&key), wanted) {
-			(None, Some(claim)) => {
+		let shown = serves && self.shows(&key.0);
+		// A claim above a mount's target covers all of the mount, so as the handle names it,
+		// it is no more above the path than the mount point is.
+		let depth = self.depth(&key.0);
+		let mount = self.mounts.get(&source).map(|mount| mount.mount.beneath(&key.0));
+		let most = mount.unwrap_or(depth).min(depth);
+		let held = self.told.get_mut(key).expect("told above");
+		let above = held.claim.item.above.min(most);
+		let present = |claim: &Claim| {
+			let mut claim = claim.clone();
+			claim.item.above = above;
+			claim
+		};
+		match (&mut held.sent, shown) {
+			(None, true) => {
 				// The peer names every claim from the session's root.
 				let relative = (key.0.strip_prefix(self.origin.root())).expect("shown claims are under the root");
 				tracing::debug!(route = %key.0, "announce");
@@ -1394,38 +1405,43 @@ impl Answer {
 				writer.buffer(&Wire::Start {
 					suffix,
 					identity: key.1.clone(),
-					claim: claim.clone(),
+					claim: present(&held.claim),
 				})?;
-				let announce = announce.expect("lite-07 assigns announce ids");
-				let held = Announced {
-					id: announce,
+				let announce = Announced {
+					id: announce.expect("lite-07 assigns announce ids"),
 					_guard: self.origin.stats().egress(key.0.clone()).announce(),
 				};
-				self.live.insert(key, (held, claim));
+				held.sent = Some(Sent { announce, above });
 				self.announced = true;
 			}
-			(Some((announce, held)), Some(claim)) => {
-				let id = announce.id;
-				if *held != claim {
+			(Some(sent), true) => {
+				if changed || sent.above != above {
 					writer.buffer(&Wire::Change {
-						id,
-						claim: claim.clone(),
+						id: sent.announce.id,
+						claim: present(&held.claim),
 					})?;
-					*held = claim;
+					sent.above = above;
 				}
 			}
-			(Some(_), None) => {
-				let (announce, _) = self.live.remove(&key).expect("matched above");
-				let id = announce.id;
-				// Still told, it left because the answer no longer shows it, as when a change
-				// queued before a grant change is judged by the new grant: its publisher never
-				// ended it.
-				let lost = lost || self.told.claims.contains_key(&key);
-				writer.buffer(&Wire::End { id, lost })?;
+			(sent @ Some(_), false) => {
+				let id = sent.take().expect("matched above").announce.id;
+				writer.buffer(&Wire::End { id, lost: true })?;
 				self.encoder.end(id);
 			}
-			(None, None) => {}
+			(None, false) => {}
 		}
+		Ok(())
+	}
+
+	/// The node no longer tells the claim `key`: end the peer's copy, if it holds one, as `lost`
+	/// unless its publisher ended it.
+	fn end(&mut self, writer: &mut Writer, key: &Named, lost: bool) -> Result<(), Error> {
+		let Some(sent) = self.told.remove(key).and_then(|held| held.sent) else {
+			return Ok(());
+		};
+		let id = sent.announce.id;
+		writer.buffer(&Wire::End { id, lost })?;
+		self.encoder.end(id);
 		Ok(())
 	}
 }
@@ -1731,11 +1747,7 @@ impl GrantBench {
 				let mut peer = Self::reading(crate::auth::Link::new(false), consumer.clone(), held.clone());
 				(peer.answer.request(false, Vec::new(), vec![(Path::empty(), false)])).expect("a valid edit");
 				peer.drain();
-				assert_eq!(
-					peer.answer.told.claims.map.len(),
-					claims + 2,
-					"the node tells every claim"
-				);
+				assert_eq!(peer.answer.told.all().len(), claims + 2, "the node tells every claim");
 				peer
 			})
 			.collect();
@@ -1747,8 +1759,28 @@ impl GrantBench {
 			held.0.consume().route_node();
 			for peer in &mut peers {
 				peer.drain();
-				assert_eq!(peer.answer.live.map.len(), if above == 0 { 2 } else { 0 });
+				assert_eq!(peer.answer.encoder.held(), if above == 0 { 2 } else { 0 });
 			}
+		}
+	}
+
+	/// `viewers` peers of one origin holding `broadcasts` broadcasts. The call connects each peer and
+	/// tells it every broadcast, returning them all, so the heap the call retains is what listing the
+	/// broadcasts costs: each session's own state and its table on the origin's route node.
+	pub fn listing(viewers: usize, broadcasts: usize) -> impl FnOnce() -> Vec<Self> {
+		let held = std::rc::Rc::new(Self::origin(broadcasts));
+		// File every broadcast on the route node now, so the call pays only for its viewers.
+		held.0.consume().route_node();
+		move || {
+			(0..viewers)
+				.map(|_| {
+					let mut peer = Self::reading(crate::auth::Link::new(false), held.0.consume(), held.clone());
+					(peer.answer.request(false, Vec::new(), vec![(Path::empty(), false)])).expect("a valid edit");
+					peer.drain();
+					assert_eq!(peer.answer.encoder.held(), broadcasts, "the peer is sent every claim");
+					peer
+				})
+				.collect()
 		}
 	}
 
@@ -1761,12 +1793,12 @@ impl GrantBench {
 			.request(false, Vec::new(), vec![(Path::empty(), false)])
 			.expect("a valid edit");
 		this.drain();
-		assert_eq!(this.answer.live.map.len(), claims, "the peer is sent every claim");
+		assert_eq!(this.answer.encoder.held(), claims, "the peer is sent every claim");
 		this.regrant(&[]);
-		assert_eq!(this.answer.live.map.len(), 0, "the revoked claims end");
+		assert_eq!(this.answer.encoder.held(), 0, "the revoked claims end");
 		this.regrant(&["a/live"]);
 		assert_eq!(
-			this.answer.live.map.len(),
+			this.answer.encoder.held(),
 			claims,
 			"the narrower grant still shows every claim"
 		);
