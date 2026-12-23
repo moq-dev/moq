@@ -1451,6 +1451,42 @@ fn a_live_join_waits_out_a_backlog() {
 	}
 }
 
+/// A live join upstream never placed starts at the newest group held once the track ends, not
+/// at the first the feed sent.
+#[test]
+#[cfg(feature = "async")]
+fn a_waiting_join_starts_at_the_newest_group_of_an_ended_track() {
+	let noop = kio::Waiter::noop();
+	for answers in [true, false] {
+		let mut producer = track_producer("test", Info::timed());
+		producer.received();
+		match answers {
+			true => {
+				producer.anchored();
+				producer.answers_joins();
+			}
+			false => {
+				producer.starts_at_keys();
+				producer.edge_past_backlog();
+			}
+		}
+		for key in 0..4 {
+			write_group(&producer, key);
+		}
+		let mut join = producer.subscribe(Subscription::from(Range::from(Start::Live {
+			min: Some(Duration::ZERO),
+			max: Some(Duration::from_secs(30)),
+		})));
+		assert!(join.poll_recv_group(&noop).is_pending(), "answers={answers}");
+		producer.finish_at(Position::group(4)).unwrap();
+		let mut got = Vec::new();
+		while let Poll::Ready(Ok(Some(group))) = join.poll_recv_group(&noop) {
+			got.push(group.start);
+		}
+		assert_eq!(got, [3], "answers={answers}");
+	}
+}
+
 /// An idle copy that declared an end it has not reached yet still waits for the live
 /// feed, while one that finished reports its settled largest.
 #[test]

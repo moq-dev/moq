@@ -1706,6 +1706,15 @@ impl TrackState {
 		}
 	}
 
+	/// Where a live join that waited on where the live edge is starts: the group upstream named
+	/// past a backlog, however many landed since, or else the latest.
+	pub(super) fn named_live(&self) -> Option<u64> {
+		match self.data.upstream.edge {
+			EdgeSource::Backlog { newest: Some(_), .. } => self.first_live(),
+			_ => self.latest_live(),
+		}
+	}
+
 	/// The cache reflects the live feed again, which reaches `edge` if the route named it:
 	/// a live join that waited starts at its newest group now.
 	pub(super) fn go_live(&mut self, edge: Option<u64>) {

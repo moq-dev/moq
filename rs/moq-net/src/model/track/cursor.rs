@@ -1760,9 +1760,10 @@ impl Cursor {
 			None if self.filter.window.is_settled() => false,
 			// The live feed had no group when the ranges resolved, so the newest one then was
 			// the first to arrive, or the newest once it went live, however many have arrived
-			// or left since. A live join not yet started reaches back by its lag, and one waiting
-			// on where the live edge is has not started either.
-			None => self.filter.window.settle(state.first_live(), holdings),
+			// or left since. A live join not yet started reaches back by its lag.
+			None if self.filter.window.is_pending() => self.filter.window.settle(state.first_live(), holdings),
+			// A live join waiting on where the live edge is has not started either.
+			None => self.filter.window.settle(state.named_live(), holdings),
 		};
 		drop(state);
 		if moved {
