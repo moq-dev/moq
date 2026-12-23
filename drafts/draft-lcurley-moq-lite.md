@@ -377,7 +377,8 @@ A receiver keeps each neighbour's copy of a destination node's claims and adopts
 
 ## Closed Sessions and Drains {#closed-sessions}
 - **`DEAD`**: when a routing session closes and no lower-numbered session to the same relay remains open, the node sends one `DEAD(Hop, Far Node ID)` to each neighbour that received a route through that hop (propagated once per neighbour). `DEAD` invalidates matching routes on that stream (retaining their Route IDs until updated or `ROUTE_END`). Nodes remember the highest closed `Session Number` per relay pair and ignore routes at or below it as unusable (may garbage-collect once unreferenced).
-- **`DRAIN`**: on receiving `GOAWAY`, a node sends one `DRAIN(Node ID)` to each neighbour that received a route through that node (propagated once per neighbour), marking matching routes draining while keeping them usable.
+- **Drains**: `GOAWAY` drains only its own session. Its receiver ranks every route and claim learned on that session as draining while keeping them usable, and forwards them with the `Draining` flag (`0x2`) while nothing better remains; other sessions to the same node are unaffected.
+- **`DRAIN`** (legacy): a node MUST NOT send `DRAIN`, and MUST ignore a valid one.
 - Receiving `DEAD` or `DRAIN` naming a hop/node on no live route from that peer (or wrong `Far Node ID`) MUST close with `PROTOCOL_VIOLATION`.
 - A node closes a session with `CONTROL_MESSAGE_TIMEOUT` (`0x11`) if its Announce Stream makes no write progress for 10 seconds with pending messages, and MAY close one whose backlog exceeds a local bound.
 
@@ -612,6 +613,7 @@ DRAIN Message {
   Node ID (..),
 }
 ~~~
+Legacy: accepted and ignored ({{closed-sessions}}).
 
 ### ANNOUNCE_START {#announce-start}
 ~~~
@@ -998,7 +1000,7 @@ GOAWAY Message {
 }
 ~~~
 More than one `GOAWAY` or URI `> 8,192` bytes -> `PROTOCOL_VIOLATION`.
-Recipients MUST validate redirect URIs against local policy (scheme, authority, port) before reconnecting (closing without reconnecting on failure), SHOULD keep using the redirect URI until it fails before reverting to the original, and rank routes through the draining node last.
+Recipients MUST validate redirect URIs against local policy (scheme, authority, port) before reconnecting (closing without reconnecting on failure), SHOULD keep using the redirect URI until it fails before reverting to the original, and rank routes learned on the draining session last ({{closed-sessions}}).
 
 ### AUTH, AUTH_OK, AUTH_ERROR {#auth-message}
 ~~~
@@ -1139,6 +1141,7 @@ This document has no IANA actions.
 - Excluded control characters from published paths, refused per claim.
 - Added `.`-prefixed hidden path filtering and `ANNOUNCE_REQUEST.Hidden`.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
+- Scoped `GOAWAY` to its session: draining propagates through the `Draining` flag of `ROUTE`, and `DRAIN` is no longer sent, only validated and ignored.
 - Added `Identity` (optional/empty on requests; non-empty UTF-8 up to 256 bytes on claims), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
 - Concrete announcements answering a claim carry an `Identity` of their own by default; a request pinned to the claim's `Identity` at a path now served under another `Identity` is refused with `UNROUTABLE`.
 - A relay forwards a request naming `Node` only while holding a covering claim of `Node` (or holds it until that claim's copy arrives); without one it is refused with `UNROUTABLE` rather than sent along the selected route.
@@ -1200,7 +1203,7 @@ Key structural differences from {{moqt}} (draft-23):
 - **Non-blocking setup**: each peer sends `SETUP` on a unidirectional stream without blocking initial requests.
 - **Group addressing & framing**: Groups are addressed by start timestamp (with non-overlapping `[start, End)` spans via `GROUP_END`) rather than sequential Group IDs; no subgroups, Object ID gaps, or object properties.
 - **No FETCH, multi-range SUBSCRIBE**: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges (optionally FINned right after `SUBSCRIBE` for a one-round-trip request); `SUBSCRIBE` supports multiple composable Ranges (`Time`, `Position`, `Live`, `Joined`) with per-Range resolution.
-- **Built-in routing & auth**: path-vector relay routing (`ROUTE`/`DEAD`/`DRAIN`/`ANNOUNCE_FLOOR`), UTF-8 `/`-delimited paths, and in-band prefix-grant `AUTH` streams are native rather than separate extensions.
+- **Built-in routing & auth**: path-vector relay routing (`ROUTE`/`DEAD`/`ANNOUNCE_FLOOR`), UTF-8 `/`-delimited paths, and in-band prefix-grant `AUTH` streams are native rather than separate extensions.
 
 
 # Acknowledgments

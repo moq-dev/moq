@@ -1657,9 +1657,100 @@ impl Mesh {
 		settle(&mut self.0);
 	}
 
+	/// `from` sends `to` GOAWAY on one of their sessions.
+	fn goaway(&mut self, from: u64, to: u64, link: usize) {
+		self.0.get_mut(&to).unwrap().goaway(10 * from as usize + link);
+		self.settle();
+	}
+
 	fn routes(&self, at: u64, to: u64) -> bool {
 		self.0[&at].best(node(to)).is_some()
 	}
+
+	/// The relay `at` sends to for `to`, and whether that route ranks as draining.
+	fn next(&self, at: u64, to: u64) -> (u64, bool) {
+		let (via, offer) = self.0[&at].best(node(to)).expect("a route");
+		(via as u64 / 10, offer.draining)
+	}
+}
+
+/// A relay whose lease asks it to reconnect sends GOAWAY on a session it then replaces:
+/// only what crosses the old session drains, and the replacement clears it mesh-wide.
+#[test]
+fn a_reconnect_clears_the_drain() {
+	let mut mesh = Mesh::new(&[1, 2, 3]);
+	mesh.link(1, 2, 1);
+	mesh.link(1, 3, 1);
+	mesh.claim(2);
+	mesh.goaway(2, 1, 1);
+	assert_eq!(mesh.next(1, 2), (2, true));
+	assert_eq!(mesh.next(3, 2), (1, true), "the drain travels with the route");
+	mesh.link(1, 2, 2);
+	assert_eq!(mesh.next(1, 2), (2, false), "the replacement is healthy");
+	assert_eq!(mesh.next(3, 2), (1, false));
+	mesh.close(1, 2, 1);
+	assert_eq!(mesh.next(1, 2), (2, false));
+	assert_eq!(mesh.next(3, 2), (1, false));
+}
+
+/// A relay shutting down sends GOAWAY on every session, parallel ones included. Every route
+/// through it then drains, so relays past its neighbours go around it, and only then.
+#[test]
+fn a_shutdown_is_routed_around() {
+	// 3 reaches 4 through 1 and 2, or by the longer way through 5, 6, and 7.
+	let mut mesh = Mesh::new(&[1, 2, 3, 4, 5, 6, 7]);
+	mesh.link(1, 2, 1);
+	mesh.link(1, 2, 2);
+	for (a, b) in [(2, 4), (1, 3), (3, 5), (5, 6), (6, 7), (7, 4)] {
+		mesh.link(a, b, 1);
+	}
+	mesh.claim(4);
+	assert_eq!(mesh.next(3, 4), (1, false));
+	mesh.goaway(2, 1, 1);
+	assert_eq!(mesh.next(3, 4), (1, false), "a parallel session still serves");
+	mesh.goaway(2, 1, 2);
+	assert_eq!(mesh.next(3, 4), (5, false));
+	mesh.goaway(2, 4, 1);
+	assert_eq!(mesh.next(3, 4), (5, false));
+	assert_eq!(mesh.next(1, 4), (3, false), "its neighbour goes around it too");
+}
+
+/// An older relay still names a neighbour that sent GOAWAY, even one only replacing a
+/// session. A named node changes no route and is told to nobody, while the older relay's own
+/// route still says it drains.
+#[test]
+fn an_older_relays_drain_is_ignored() {
+	let mut mesh = Mesh::new(&[2, 3, 4]);
+	mesh.link(2, 3, 1);
+	mesh.link(3, 4, 1);
+	mesh.claim(2);
+	// Relay 1, older, reaches 2 as well.
+	let router = mesh.0.get_mut(&3).unwrap();
+	open(router, 10, Role::Routing(node(1)));
+	router.recv(10, unit_route(2, 1, false)).unwrap();
+	mesh.settle();
+	let router = mesh.0.get_mut(&3).unwrap();
+	router.recv(10, Msg::Drain { node: node(2) }).unwrap();
+	assert_eq!(router.drain(), [], "nothing to tell anyone");
+	let draining = |router: &Relay| -> Vec<_> {
+		(router.usable(node(2)).into_iter())
+			.map(|best| (best.via, best.offer.draining))
+			.collect()
+	};
+	assert_eq!(draining(router), [(10, false), (21, false)]);
+	router.recv(10, unit_route(2, 1, true)).unwrap();
+	assert_eq!(draining(router), [(10, true), (21, false)]);
+	// It names only a node on a live route it offered.
+	assert_eq!(router.recv(10, Msg::Drain { node: node(9) }), Err(Error::Unrouted));
+}
+
+/// [`route`], as [`Relay`] takes it.
+fn unit_route(origin: u64, via: u64, draining: bool) -> Msg<u64, u64> {
+	let Msg::Route { origin, offer } = route(origin, via, 1) else {
+		unreachable!()
+	};
+	let offer = offer.map(|offer| Offer { draining, ..offer });
+	Msg::Route { origin, offer }
 }
 
 /// Two sessions between the same pair of relays: whichever closes first, even the one

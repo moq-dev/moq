@@ -258,15 +258,13 @@ fn route_layout() {
 		far: NodeName::new(node(2)),
 	};
 	golden(dead, &typed(9, &[1, 0, 6, 2, 0]));
-	let drain = Route::Drain {
-		node: NodeName::new(node(2)),
-	};
-	golden(drain, &typed(10, &[2, 0]));
 }
 
 #[test]
 fn route_messages_refuse_nonsense() {
-	let refused: [(u8, &[u8]); 14] = [
+	let refused: [(u8, &[u8]); 15] = [
+		// Unknown types, the first of them the DRAIN of `moq-lite-07`, well-formed there.
+		(0x0a, &[2, 0]),
 		(0x0b, &[]),
 		// A tail, a flag of 2, and a field cut short.
 		(6, &[0]),

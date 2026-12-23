@@ -231,9 +231,6 @@ fn claims_out_of_line_close_the_link() {
 		vec![Route::Floor { route: 0, revision: 1 }],
 		vec![offer(&[2])],
 		vec![Route::OfferEnd { id: 0 }],
-		vec![Route::Drain {
-			node: NodeName::new(node(3)),
-		}],
 	];
 	for script in scripts {
 		let (mut victim, mut route) = Victim::edge(|config| config);

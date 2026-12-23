@@ -91,7 +91,10 @@ struct Running {
 	routing: bool,
 	/// The peer's cost and priority are in effect.
 	priced: bool,
-	draining: bool,
+	/// The peer sent GOAWAY.
+	peer_left: bool,
+	/// This side sent GOAWAY, or leaves.
+	leaving: bool,
 	stale: bool,
 	rights: Rights,
 	answer: Answer,
@@ -281,7 +284,8 @@ impl<S: Session> Plane<S> {
 			stream,
 			routing,
 			priced: link.peer.is_some(),
-			draining: false,
+			peer_left: false,
+			leaving: false,
 			stale: false,
 			rights: link.rights.clone(),
 			answer: Answer::new(routing, link.rights.regions(service)),
@@ -328,9 +332,13 @@ impl Running {
 		usage: &mut Usage,
 		waiter: &kio::Waiter,
 	) -> Result<Option<Over>, Error> {
-		if !self.draining && link.going_away.poll(waiter).is_ready() {
-			self.draining = true;
+		if !self.peer_left && link.going_away.poll(waiter).is_ready() {
+			self.peer_left = true;
 			self.stream.goaway();
+		}
+		if !self.leaving && link.going_away.poll_sent(waiter).is_ready() {
+			self.leaving = true;
+			self.stream.leave();
 		}
 		if self.stale != link.stale {
 			self.stale = link.stale;

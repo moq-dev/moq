@@ -4,7 +4,7 @@
 //!
 //! The chain `D - C - R - A` carries `D`'s broadcasts to `A`. `R` counts its sessions
 //! with `C` and `A` under their own labels. `D` drains and then leaves, so `C` tells `R`
-//! with DRAIN and then DEAD, and `R` passes each on to `A`. Each changes `R`'s route to
+//! with a draining ROUTE and then DEAD, and `R` passes each on to `A`. Each changes `R`'s route to
 //! `D`, which `R` charges to `C`'s label with every broadcast it rewrote.
 
 use crate::{mesh_withdraw::produce_origin, support};
@@ -40,10 +40,10 @@ fn routes(registry: &stats::Registry, label: &str) -> stats::Routes {
 	entry.presence.routes
 }
 
-fn withdrawals(dead: u64, drain: u64) -> stats::Withdrawals {
+/// Withdrawals of `dead` closed sessions, and no DRAIN, which only older relays send.
+fn withdrawals(dead: u64) -> stats::Withdrawals {
 	let mut withdrawals = stats::Withdrawals::default();
 	withdrawals.dead = dead;
-	withdrawals.drain = drain;
 	withdrawals
 }
 
@@ -73,26 +73,26 @@ async fn a_relay_counts_its_route_layer_per_peer_label() {
 	let c_routes = routes(&registry, "c");
 	assert_eq!((c_routes.changed, c_routes.rewritten), (1, BROADCASTS), "{c_routes:?}");
 	// Nothing withdrew a route yet, and `A` caused no change.
-	assert_eq!(c_routes.received, withdrawals(0, 0), "{c_routes:?}");
+	assert_eq!(c_routes.received, withdrawals(0), "{c_routes:?}");
 	assert_eq!(routes(&registry, "a"), stats::Routes::default());
 
-	// `D` drains: `C` ranks its route to `D` draining and tells `R`, which tells `A`.
+	// `D` drains: `C` offers `R` its route to `D` again as draining, withdrawing nothing.
 	d_c.client.goaway(Goaway::new()).unwrap();
 	settle().await;
 	let c_routes = routes(&registry, "c");
-	assert_eq!(c_routes.received, withdrawals(0, 1), "{c_routes:?}");
+	assert_eq!(c_routes.received, withdrawals(0), "{c_routes:?}");
 	assert_eq!(
 		(c_routes.changed, c_routes.rewritten),
 		(2, 2 * BROADCASTS),
 		"{c_routes:?}"
 	);
-	assert_eq!(routes(&registry, "a").sent, withdrawals(0, 1));
+	assert_eq!(routes(&registry, "a").sent, withdrawals(0));
 
 	// `D` leaves: `C` names the closed session to `R`, which passes it on.
 	drop(d_c);
 	settle().await;
 	let c_routes = routes(&registry, "c");
-	assert_eq!(c_routes.received, withdrawals(1, 1), "{c_routes:?}");
+	assert_eq!(c_routes.received, withdrawals(1), "{c_routes:?}");
 	// The route's end takes its claims with it: they are rewritten as claims ending, not
 	// behind the route.
 	assert_eq!(
@@ -101,8 +101,8 @@ async fn a_relay_counts_its_route_layer_per_peer_label() {
 		"{c_routes:?}"
 	);
 	let a_routes = routes(&registry, "a");
-	assert_eq!(a_routes.sent, withdrawals(1, 1), "{a_routes:?}");
-	assert_eq!(a_routes.received, withdrawals(0, 0), "{a_routes:?}");
+	assert_eq!(a_routes.sent, withdrawals(1), "{a_routes:?}");
+	assert_eq!(a_routes.received, withdrawals(0), "{a_routes:?}");
 	assert_eq!((a_routes.changed, a_routes.rewritten), (0, 0), "{a_routes:?}");
 	// No route or session was refused anywhere.
 	for routes in [c_routes, a_routes] {

@@ -97,7 +97,6 @@ impl Turnover {
 					old.finished();
 					old_up = false;
 					if !new_up {
-						draining = false;
 						known = None;
 					}
 				}
@@ -150,21 +149,20 @@ impl Turnover {
 			let mut state = node.lock();
 			state.catch_up();
 			let best = state.router.best(id(7));
-			let stale = self.trace.contains(&Stale) && !self.trace.contains(&Fresh);
-			let expected = if new_up && (!old_up || stale) {
+			let demoted = draining || self.trace.contains(&Stale) && !self.trace.contains(&Fresh);
+			let expected = if new_up && (!old_up || demoted) {
 				Some(new())
 			} else {
 				old_up.then_some(old.key())
 			};
 			if best.map(|(key, _)| key) != expected
-				&& !(new_up && old_up && !stale && best.is_some_and(|(key, _)| key == new()))
+				&& !(new_up && old_up && !demoted && best.is_some_and(|(key, _)| key == new()))
 			{
 				return Err("SurvivingRoute");
 			}
-			// A stale session recovers, whereas GOAWAY names the neighbour
-			// on both parallel routes as long as it remains heard.
+			// Either demotes the old session alone, never the replacement beside it.
 			for candidate in state.router.usable(id(7)) {
-				if candidate.offer.draining != (draining || stale && candidate.via == old.key()) {
+				if candidate.offer.draining != (demoted && candidate.via == old.key()) {
 					return Err("Demotion");
 				}
 			}

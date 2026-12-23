@@ -605,8 +605,8 @@ impl Session {
 	}
 
 	/// Leave this session for a successor to the same peer: it drains at both ends as after
-	/// [`goaway`](Self::goaway), but between two relays on moq-lite 07 no GOAWAY is sent, since the
-	/// peer would tell the mesh that this whole relay drains. The routes this side offers on the
+	/// [`goaway`](Self::goaway), but between two relays on moq-lite 07 no GOAWAY is sent, since an
+	/// older peer would tell the mesh that this whole relay drains. The routes this side offers on the
 	/// session are offered as draining instead.
 	pub(crate) fn leave(&self) -> Result<(), Error> {
 		self.goaway.leave()

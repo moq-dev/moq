@@ -34,7 +34,6 @@ Culprit: [#8901](https://github.com/moq-dev/moq/pull/8901) (`feat(moq-net): the 
 
 ## Related
 
-- [Make GOAWAY session-scoped and stop sending DRAIN](/quest/0.22.0/session-scoped-goaway-draining.md) - also edits `rs/kixel-net/src/route/relay.rs`
 - [moq-dev/moq#13324](https://github.com/moq-dev/moq/pull/13324) - merged PR that introduced `moq-net`'s `util::Few` for `routed.rs` `Told`
 - [moq-dev/moq#13303](https://github.com/moq-dev/moq/pull/13303) - open PR editing `rs/kixel-net/src/route/relay.rs`
 - [moq-dev/moq#13336](https://github.com/moq-dev/moq/pull/13336) - open PR editing `rs/kixel-net/src/route/relay.rs`

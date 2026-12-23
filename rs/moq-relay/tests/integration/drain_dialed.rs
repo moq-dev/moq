@@ -1,11 +1,11 @@
 //! A draining relay drains the cluster links it dialed, as it does those it accepted:
-//! each peer hears its GOAWAY and tells the others the relay is draining, and the
+//! each peer hears its GOAWAY and ranks its routes as draining, and the
 //! relay closes each link once its accepted sessions have left and nothing reads
 //! through it.
 //!
 //! Three real relays on loopback: C dials A, and L dials both. L drains, so A and C
-//! each hear L's GOAWAY themselves, and the first to hear it sends the other a DRAIN
-//! for it, while L, which sent the GOAWAY, sends none. A reader at A reads L's
+//! each hear L's GOAWAY themselves and rank what they learned there as draining, with no
+//! relay sending a DRAIN. A reader at A reads L's
 //! broadcast, so a link stays up while it reads, and L exits once it stops.
 
 use moq_net::frame::Frame;
@@ -136,6 +136,21 @@ impl Node {
 			.expect("resolves");
 	}
 
+	/// Resolve once this relay's route for `name` ranks as draining.
+	async fn drains(&self, name: &str) {
+		let mut routes = self.origin.consume().routes();
+		kio::clock::timeout(TIMEOUT, async {
+			loop {
+				let event = routes.next().await.expect("origin open");
+				if event.announce.prefix.as_str() == name && event.announce.route.draining() {
+					return;
+				}
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("timed out ranking {name} as draining"));
+	}
+
 	/// Drain and wait for the relay to exit.
 	async fn stop(self) {
 		self.trigger.start();
@@ -165,7 +180,7 @@ impl Mesh {
 
 		// A and C first, until each learns the other's broadcast over the one link between
 		// them: their route exchange is then up, so each forwards L's routes to the other as
-		// it learns them, which is what a DRAIN for L is later sent along.
+		// it learns them.
 		let a = Node::start("a", &[], Duration::ZERO).await;
 		let c = Node::start("c", &[a.port], Duration::ZERO).await;
 		let broadcast_a = a.publish("a");
@@ -229,30 +244,10 @@ impl Mesh {
 		}
 	}
 
-	/// Each neighbour hears the GOAWAY on the link L dialed and tells the other, unless the
-	/// other told it first: a DRAIN never goes back to the neighbour it came from. Either
-	/// way the link between them carries one, and each one sent arrives.
+	/// Resolve once A and C each rank L's broadcast as draining: every link to L heard its
+	/// GOAWAY, and neither offers the other a way around it.
 	async fn told(&self) {
-		let told = || {
-			let (a, c) = (self.a.routes(), self.c.routes());
-			let (a_sent, c_sent) = (a.sent.count(Withdrawal::Drain), c.sent.count(Withdrawal::Drain));
-			a_sent + c_sent > 0
-				&& a_sent == c.received.count(Withdrawal::Drain)
-				&& c_sent == a.received.count(Withdrawal::Drain)
-		};
-		kio::clock::timeout(TIMEOUT, async {
-			while !told() {
-				tokio::task::yield_now().await;
-			}
-		})
-		.await
-		.unwrap_or_else(|_| {
-			panic!(
-				"no DRAIN for L crossed between A and C: A {:?}, C {:?}",
-				self.a.routes(),
-				self.c.routes()
-			)
-		});
+		tokio::join!(self.a.drains("l"), self.c.drains("l"));
 	}
 }
 
@@ -272,12 +267,10 @@ async fn a_draining_relay_closes_its_dialed_links_once_nothing_reads_them() {
 	mesh.reads().await;
 	assert!(!mesh.l.running.is_finished(), "L exited under a reader");
 
-	// The draining relay, which sent the GOAWAY, names itself in no DRAIN.
-	assert_eq!(
-		mesh.l.routes().sent.count(Withdrawal::Drain),
-		0,
-		"the draining relay sent a DRAIN"
-	);
+	// The drain travels with the routes alone.
+	for node in [&mesh.a, &mesh.c, &mesh.l] {
+		assert_eq!(node.routes().sent.count(Withdrawal::Drain), 0, "a relay sent a DRAIN");
+	}
 
 	let Mesh { a, c, l, reader, .. } = mesh;
 	drop(reader);

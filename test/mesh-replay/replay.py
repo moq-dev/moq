@@ -1717,7 +1717,7 @@ def markdown(report: dict) -> str:
             "Links of each draining relay, as its neighbour saw the drain (`*` dialed by the draining relay):",
             "",
         ]
-        lines += [row(["Event", "GOAWAY heard (DRAIN)", "Closed only (DEAD)"]), row(["---"] * 3)]
+        lines += [row(["Event", "GOAWAY heard", "Closed only"]), row(["---"] * 3)]
         for event in rolls:
             heard = [star(link, event) for link in event["links"] if link["saw"] == "drain"]
             closed = [star(link, event) for link in event["links"] if link["saw"] == "dead"]

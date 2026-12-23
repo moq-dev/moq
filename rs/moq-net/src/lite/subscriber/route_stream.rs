@@ -358,14 +358,13 @@ impl Running {
 			self.peer_left = true;
 			self.routed.goaway();
 		}
-		// Our leaving demotes only this session's routes, both ways: the peer is healthy, so the
-		// mesh is told nothing, and a successor session to it ranks as usual.
+		// Our leaving also offers this side's routes over the session as draining. Either way a
+		// successor session to the peer ranks as usual.
 		if !self.leaving && going_away.poll_sent(waiter).is_ready() {
 			self.leaving = true;
 			self.routed.leave();
 		}
-		// A stale peer's routes rank as draining until it is live again, without the
-		// GOAWAY's lasting word to the mesh.
+		// A stale peer's routes rank as draining until it is live again, where a GOAWAY lasts.
 		while let Poll::Ready(stale) = subscriber.draining.poll_stale(waiter, self.stale) {
 			self.stale = stale;
 			self.routed.stale(stale);

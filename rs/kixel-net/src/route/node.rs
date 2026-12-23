@@ -111,7 +111,7 @@ pub struct Served {
 	pub cost: Metric,
 	/// The lowest link priority on the way.
 	pub priority: i8,
-	/// The way crosses a node that sent GOAWAY.
+	/// The way crosses a session whose far end sent GOAWAY, is being left, or is stale.
 	pub draining: bool,
 	/// Whether a route reaches it; while none does it stays shown, and serves nothing.
 	pub available: bool,
@@ -878,7 +878,7 @@ impl Stream {
 		self.node.lock().router.answered(self.key)
 	}
 
-	/// The peer sent GOAWAY: what it gave ranks below everything else.
+	/// The peer sent GOAWAY: what it gave over this session ranks below everything else.
 	pub fn goaway(&self) {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
@@ -889,7 +889,7 @@ impl Stream {
 	}
 
 	/// This side is leaving the session: every route over it, either way, ranks below
-	/// everything else, without naming either node draining to the mesh.
+	/// everything else.
 	pub fn leave(&self) {
 		let mut state = self.node.lock();
 		let now = self.now(&state);

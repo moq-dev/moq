@@ -1,8 +1,13 @@
 use kixel_net::{
 	auth::Grant,
-	link::{Attach, CloseCode, Config, Error, Service},
-	route::{Node, NodeName, node::Gone},
+	link::{Attach, Attached, CloseCode, Config, Error, Service},
+	route::{
+		Node, NodeName,
+		node::{Gone, Output},
+	},
+	transport::memory::Session,
 };
+use std::task::Poll;
 
 use crate::support::*;
 
@@ -70,21 +75,27 @@ fn a_dead_link_reroutes() {
 	assert_eq!(last(seen), [from("show", 1, 6)]);
 }
 
-/// GOAWAY ranks a relay's routes last everywhere (DRAIN), so claims leave before it does.
+/// A relay that sends GOAWAY on every link, parallel ones included, has its routes ranked
+/// last everywhere, so claims leave before it does.
 #[test]
 fn a_draining_relay_is_routed_around() {
 	let mut world = World::new();
 	let nodes: Vec<Node> = (1..=4).map(|id| world.node(id, true)).collect();
 	claim(&nodes[0], "show");
 	// 1 - 2 - 4 is the cheap way, 1 - 3 - 4 the other.
-	let leaving = world.link(relay(1, &nodes[0]), |_| relay(2, &nodes[1]));
+	let leaving = [(); 2].map(|()| world.link(relay(1, &nodes[0]), |_| relay(2, &nodes[1])));
 	let _other = world.link(relay(1, &nodes[0]).with_cost(5), |_| relay(3, &nodes[2]));
 	let cheap = world.link(relay(2, &nodes[1]), |_| relay(4, &nodes[3]));
 	let dear = world.link(relay(3, &nodes[2]), |_| relay(4, &nodes[3]));
 	let [cheap_in, dear_in] = [&cheap, &dear].map(|link| link.server.service(Service::Moq).unwrap());
 	assert_eq!(serve(&cheap_in), [from("show", 1, 2)]);
-	// 2 goes away from everything it is linked to.
-	leaving.server.goaway(kixel_net::goaway::Goaway::new()).unwrap();
+	serve(&dear_in);
+	// 2 leaves one of its links to 1, and the other carries on.
+	leaving[0].server.goaway(kixel_net::goaway::Goaway::new()).unwrap();
+	world.settle();
+	assert_eq!(last(serve(&dear_in)), []);
+	// Then it goes away from everything it is linked to.
+	leaving[1].server.goaway(kixel_net::goaway::Goaway::new()).unwrap();
 	cheap.client.goaway(kixel_net::goaway::Goaway::new()).unwrap();
 	world.settle();
 	assert_eq!(last(serve(&dear_in)), [from("show", 1, 6)]);
@@ -92,6 +103,36 @@ fn a_draining_relay_is_routed_around() {
 		world.ended(cheap.server_driver).is_none(),
 		"the link stays up meanwhile"
 	);
+}
+
+/// A GOAWAY drains its link at both ends, so each moves to a dearer successor beside it.
+#[test]
+fn a_goaway_moves_both_ends_to_a_successor() {
+	let mut world = World::new();
+	let nodes: Vec<Node> = (1..=2).map(|id| world.node(id, true)).collect();
+	claim(&nodes[0], "one");
+	claim(&nodes[1], "two");
+	let old = world.link(relay(1, &nodes[0]), |_| relay(2, &nodes[1]));
+	let new = world.link(relay(1, &nodes[0]).with_cost(5), |_| relay(2, &nodes[1]).with_cost(5));
+	let ends = |pair: &Pair| [&pair.client, &pair.server].map(|end| end.service(Service::Moq).unwrap());
+	let (old_ends, new_ends) = (ends(&old), ends(&new));
+	assert_eq!(old_ends.each_ref().map(read), [Some(true); 2]);
+	assert_eq!(new_ends.each_ref().map(read), [Some(false); 2]);
+	old.server.goaway(kixel_net::goaway::Goaway::new()).unwrap();
+	world.settle();
+	assert_eq!(old_ends.each_ref().map(read), [Some(false); 2]);
+	assert_eq!(new_ends.each_ref().map(read), [Some(true); 2]);
+}
+
+/// Whether a reader follows the one claim `service` serves, as it last said.
+fn read(service: &Attached<Session>) -> Option<bool> {
+	let mut read = None;
+	while let Poll::Ready(Ok(output)) = service.poll_serve(&noop()) {
+		if let Output::Serve { served, .. } = output {
+			read = Some(served.primary);
+		}
+	}
+	read
 }
 
 /// A relay exchanges no routes with an end whose grant covers only part of the tree: that one's

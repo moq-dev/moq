@@ -253,7 +253,6 @@ impl Heard {
 				}))
 			}
 			Route::Dead { hop, far } => node(stream.recv(node::Msg::Dead { hop, far })),
-			Route::Drain { node: name } => node(stream.recv(node::Msg::Drain { node: name })),
 			Route::Request { .. } => Err(violation("a CLAIM_REQUEST inside a batch of claims")),
 		}
 	}

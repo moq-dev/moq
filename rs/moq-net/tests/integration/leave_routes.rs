@@ -1,14 +1,13 @@
 #![cfg(feature = "async")]
 
 //! Leaving a lite-07 session with this side's own GOAWAY demotes that session's routes here
-//! alone: the peer is healthy, so the mesh is told nothing.
+//! alone, and what it offers there: both ends are healthy, so neither ranks as draining elsewhere.
 //!
 //! Relay `S` peers with publisher `P` over a cheap session, and with `W`, which counts what
 //! `S` sends it. `S` leaves the cheap session, by `Session::goaway` or for the transport it prefers,
 //! and a dearer successor to `P` comes up. `S`'s readers move to the successor, which ranks
-//! as usual rather than as draining, and `W` hears no DRAIN. Leaving for the preferred transport
-//! says nothing of `S` either: `P`'s readers of what `S` publishes move the same way, and `P`'s
-//! neighbour hears no DRAIN. `Session::goaway` does, since a relay sends it to shut down.
+//! as usual rather than as draining, and `P`'s readers of what `S` publishes move the same way.
+//! The neighbours of both, `W` and `X`, hear no DRAIN and rank neither as draining.
 
 use crate::{mesh_withdraw::produce_origin, support};
 
@@ -204,16 +203,14 @@ async fn leaving_demotes_only_the_session(leave: Leave) {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	assert_eq!(drains(&registry, "s"), 0, "S named the healthy P draining");
 	assert!(!current(&w, "room").await.draining(), "W ranks the room as draining");
-	if let Leave::Fallback = leave {
-		kio::clock::timeout(TIMEOUT, route_at(&mut dens, "den", |route| !route.draining()))
-			.await
-			.expect("P's reader moves to a successor ranked as usual");
-		assert_eq!(drains(&registry, "p"), 0, "P named the healthy S draining");
-		assert!(
-			!current(&x, "den").await.draining(),
-			"P's neighbour ranks the den as draining"
-		);
-	}
+	kio::clock::timeout(TIMEOUT, route_at(&mut dens, "den", |route| !route.draining()))
+		.await
+		.expect("P's reader moves to a successor ranked as usual");
+	assert_eq!(drains(&registry, "p"), 0, "P named the healthy S draining");
+	assert!(
+		!current(&x, "den").await.draining(),
+		"P's neighbour ranks the den as draining"
+	);
 	drop((old, successor, machine));
 }
 

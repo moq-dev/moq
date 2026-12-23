@@ -150,9 +150,9 @@ struct Sending {
 /// per-source tasks, which have to react to a peer that drains and then goes quiet.
 ///
 /// Either side's GOAWAY ranks the session's routes as draining here, so readers move to a
-/// replacement's routes as they land. The two stay apart because only the peer's says
-/// anything about the peer: a route layer names the peer draining to the mesh on the peer's
-/// alone, and our own demotes the session's routes locally.
+/// replacement's routes as they land. Neither says anything of the node at the other end,
+/// whose other sessions rank as usual. The two stay apart because only our own also marks what
+/// this side offers over the session as draining.
 #[derive(Clone)]
 pub struct GoingAway {
 	/// Set once the peer's GOAWAY is recorded.
@@ -452,9 +452,9 @@ impl Handle {
 		Ok(())
 	}
 
-	/// Leave the session for another to the same peer without sending a GOAWAY, which would name
-	/// this whole node as draining. The session drains here as after [`send`](Self::send), which
-	/// may still follow.
+	/// Leave the session for another to the same peer without sending a GOAWAY, which would ask
+	/// the peer to leave too. The session drains here as after [`send`](Self::send), which may
+	/// still follow.
 	pub fn leave(&self) {
 		if let Ok(mut state) = self.trigger.write() {
 			self.sent.store(true, Ordering::Release);

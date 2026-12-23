@@ -206,14 +206,14 @@ Only the peer's grants limit what it is told and may claim:
 - When either grant narrows, the sender ends each claim no longer covered with `CLAIM_END(Lost=1)`, and when one widens it sends what that uncovers, without a new request.
 - A receiver ignores a claim outside what it granted, which may have crossed the change, until a grant covers it. It MUST NOT close the link for one.
 
-`ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, or `CLAIM_FLOOR` on such a stream is a `PROTOCOL_VIOLATION`.
+`ROUTE`, `ROUTE_END`, `DEAD`, or `CLAIM_FLOOR` on such a stream is a `PROTOCOL_VIOLATION`.
 
 ## Links between Routing Nodes {#routing}
 A routing node sets `Routing = 1` on a service's Route Stream only if both endpoints sent a `Node ID`, and each granted the other the empty prefix for both of the service's rights.
 It therefore opens the stream only once it has the peer's `SETUP` and the answer to its empty `AUTH`, and decided the peer's own grant.
 `Routing = 1` from a peer that sent no `Node ID` is a `PROTOCOL_VIOLATION`.
 
-When both set it, the endpoints exchange routes and the claims behind them as {{moql}} "Relay Routing", "Floors", and "Closed Sessions and Drains" specify, each asking for the empty prefix.
+When both set it, the endpoints exchange routes and the claims behind them as {{moql}} "Relay Routing", "Floors", and "Closed Sessions and Drains" specify, without `DRAIN`, each asking for the empty prefix.
 An endpoint MUST close such a link with `UNAUTHORIZED` once one of those grants no longer covers the empty prefix.
 
 Session Numbers are compared only within one service.
@@ -435,12 +435,6 @@ DEAD Message {
   Message Length (i),
   Hop (..),
   Far Node ID (..),
-}
-
-DRAIN Message {
-  Type (i) = 0xA,
-  Message Length (i),
-  Node ID (..),
 }
 ~~~
 

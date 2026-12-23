@@ -1052,9 +1052,9 @@ impl Rng {
 struct Mirror {
 	stream: Stream,
 	router: Router<Key, Identity, Attr>,
-	/// How many closed sessions, draining nodes, and route ends it read.
+	/// How many closed sessions, draining routes, and route ends it read.
 	dead: usize,
-	drain: usize,
+	draining: usize,
 	ended: usize,
 }
 
@@ -1073,7 +1073,7 @@ impl Mirror {
 			stream,
 			router,
 			dead: 0,
-			drain: 0,
+			draining: 0,
 			ended: 0,
 		};
 		mirror.ask();
@@ -1115,7 +1115,8 @@ impl Mirror {
 			};
 			match &msg {
 				Msg::Dead { .. } => self.dead += 1,
-				Msg::Drain { .. } => self.drain += 1,
+				Msg::Drain { .. } => panic!("a GOAWAY is its session's alone, and names no node"),
+				Msg::Route { offer: Some(offer), .. } if offer.draining => self.draining += 1,
 				Msg::Route { offer: None, .. } => self.ended += 1,
 				_ => {}
 			}
@@ -1269,8 +1270,8 @@ fn unread_routing_departed_relays_leave_no_notices() {
 }
 
 /// A routing neighbour that stops reading while a neighbour behind this node reconnects
-/// and churns its claims is left a bounded delta: no closed session or draining node it
-/// never held a route through, and once it reads, it takes every message and ends with
+/// and churns its claims is left a bounded delta: no closed session it never held a route
+/// through, and once it reads, it takes every message and ends with
 /// the far node's claims.
 #[test]
 fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
@@ -1343,10 +1344,10 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 	}
 	mirror.read_all();
 	assert!(
-		mirror.dead > 0 && mirror.drain > 0 && mirror.ended > 0,
-		"{} closed sessions, {} draining nodes, {} route ends",
+		mirror.dead > 0 && mirror.draining > 0 && mirror.ended > 0,
+		"{} closed sessions, {} draining routes, {} route ends",
 		mirror.dead,
-		mirror.drain,
+		mirror.draining,
 		mirror.ended
 	);
 	converged(&mirror);

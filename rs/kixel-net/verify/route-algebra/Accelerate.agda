@@ -10,7 +10,7 @@
 -- draining once it sent GOAWAY on every live link marks none of them draining that
 -- was not. The fixed point of `plain` is then a fixed point with both
 -- (`accelerated-fixed`): neither removes or demotes a route the iteration itself
--- would keep.
+-- would keep. The router names no node draining: its GOAWAY is `drains` on one link.
 --------------------------------------------------------------------------------
 
 open import Data.Nat.Base using (ℕ)

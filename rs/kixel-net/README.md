@@ -42,7 +42,7 @@ has a [separate proof](verify/route-algebra/README.md).
   the router's revision history and the reader's record of ended claims.
   It omits derived indexes (checked by the router), counters used only for
   measurement and traffic logs.
-- `remote_floor_drain_and_limits` interleaves a named drain, a session-2
+- `remote_floor_drain_and_limits` interleaves an older relay's DRAIN, which is ignored, a session-2
   closure and session-3 replacement with a delayed session-1 route changing
   between 3, 31 and 32 hops. Both streams carry a near-saturated claim.
 - `turnover` races two ordered streams to the same neighbour. One schedule

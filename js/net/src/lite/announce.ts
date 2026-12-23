@@ -72,7 +72,7 @@ export interface Claim {
 	above: bigint;
 	/** No route reaches the claim from the node that told it: requests for it fail until one does. */
 	unavailable: boolean;
-	/** A node on the way to its publisher sent GOAWAY. */
+	/** The way to its publisher crosses a draining session. */
 	draining: boolean;
 	/** A marked session lies on the way to its publisher, so a relay never tells it over another. */
 	marked: boolean;

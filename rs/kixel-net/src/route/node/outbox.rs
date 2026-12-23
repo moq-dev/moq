@@ -94,8 +94,6 @@ struct Epoch {
 	phase: Phase,
 	/// Closed sessions to name, each with its far end, in the order the router named them.
 	dead: VecDeque<(Hop, NodeName)>,
-	/// Nodes that sent GOAWAY.
-	drain: BTreeSet<NodeName>,
 	/// Claims to announce.
 	arrive: BTreeMap<Broadcast, Arrive>,
 	/// Claims the peer holds that go, and why.
@@ -227,7 +225,6 @@ impl Epoch {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
 			&& !matches!(&self.phase, Phase::Ordered(order) if !order.is_empty())
-			&& self.drain.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
 			&& self.replaced.is_empty()
@@ -258,20 +255,8 @@ impl Epoch {
 				}
 			}
 		}
-		// A draining node, before a route naming it goes.
-		let draining = (self.drain.iter()).find(|node| live(wire, &|hop| hop.node == **node));
-		if let Some(node) = draining.copied() {
-			self.drain.remove(&node);
-			return Some(Msg::Drain { node });
-		}
 		if !self.origins.is_empty() {
 			return Some(self.next_origin(wire));
-		}
-		// A draining node a route sent here names.
-		while let Some(node) = self.drain.pop_first() {
-			if live(wire, &|hop| hop.node == node) {
-				return Some(Msg::Drain { node });
-			}
 		}
 		// Freeze the scoped delta too. Repeated changes to one path must not
 		// indefinitely postpone the withdrawal of another.
@@ -546,17 +531,6 @@ impl Outbox {
 		self.epochs.back_mut().expect("opened above")
 	}
 
-	/// Whether a live route the peer holds or one queued to it names this node.
-	fn names(&self, node: NodeName) -> bool {
-		let named = |hop: &Hop| hop.node == node;
-		let wired = (self.wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named));
-		let queued = (self.epochs.iter().flat_map(|epoch| epoch.origins.values())).any(|origin| match &origin.route {
-			Route::Offer(offer) | Route::Reset(offer) => offer.path.iter().any(named),
-			Route::Same | Route::End => false,
-		});
-		wired || queued
-	}
-
 	/// Take what the router queued for the peer, in its `flush`th flush.
 	pub fn push(&mut self, queued: Queued<crate::Identity, super::Attr>, flush: u64) {
 		if self.muted {
@@ -633,11 +607,8 @@ impl Outbox {
 					dead.push_back((hop, far));
 				}
 			}
-			Msg::Drain { node } => {
-				if self.names(node) {
-					self.open().drain.insert(node);
-				}
-			}
+			// The router never sends one.
+			Msg::Drain { .. } => {}
 			Msg::Announce { changes } => {
 				let epoch = self.open();
 				for (index, (broadcast, change)) in changes.into_iter().enumerate() {
@@ -735,17 +706,6 @@ impl Outbox {
 				origin.clear();
 			}
 		}
-		// A queued offer can be the last route naming a draining node. Forget its
-		// notice now: a slow peer may never pop any of these short-lived routes.
-		if !epoch.drain.is_empty()
-			&& let Route::Offer(old) | Route::Reset(old) = previous
-		{
-			for hop in old.path.iter() {
-				if self.open().drain.contains(&hop.node) && !self.names(hop.node) {
-					self.open().drain.remove(&hop.node);
-				}
-			}
-		}
 	}
 
 	/// The next message to send, if any.
@@ -840,7 +800,6 @@ impl Outbox {
 			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
 			origins
 				+ epoch.dead.len()
-				+ epoch.drain.len()
 				+ epoch.arrive.len()
 				+ epoch.depart.len()
 				+ epoch.replaced.len()

@@ -1169,7 +1169,7 @@ impl Routed {
 	}
 
 	/// This side is leaving the session: every route over it ranks below everything else at both
-	/// ends, while neither node is named draining to anybody. Idempotent.
+	/// ends, while other sessions to the peer rank as usual. Idempotent.
 	pub(in crate::lite) fn leave(&mut self) {
 		self.stream.leave();
 	}

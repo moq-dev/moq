@@ -167,7 +167,6 @@ impl Answer {
 			node::Msg::Route { origin, offer } => self.route(origin, offer, out),
 			node::Msg::Claims { origin, changes, floor } => self.claims(origin, changes, floor, out),
 			node::Msg::Dead { hop, far } => out.push(Route::Dead { hop, far }),
-			node::Msg::Drain { node } => out.push(Route::Drain { node }),
 			node::Msg::Announce { changes } => {
 				for ((path, identity), change) in changes {
 					self.announce(path, identity, change, out);
@@ -181,8 +180,8 @@ impl Answer {
 				self.synced(&read, out);
 				self.pump(stream)?;
 			}
-			// The other half asks.
-			node::Msg::Ask(_) => {}
+			// The other half asks, and the router never sends a drain.
+			node::Msg::Ask(_) | node::Msg::Drain { .. } => {}
 		}
 		Ok(())
 	}

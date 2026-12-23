@@ -264,7 +264,7 @@ impl Failure {
 pub(super) struct Row {
 	pub cost: Cost,
 	pub faults: Faults,
-	/// Dead hops and draining nodes left once it settled.
+	/// Dead hops left once it settled.
 	pub pending: usize,
 	/// The hops every relay's request crosses once it settled, summed.
 	pub hops: usize,
@@ -499,10 +499,7 @@ pub(super) fn carries(arm: Arm, relays: usize) {
 			let case = format!("{}: {} on {}", arm.name(), failure.as_str(), shape.name);
 			assert_eq!(row.right, Ok(()), "{case}");
 			assert_eq!(row.faults, Faults::default(), "{case}");
-			// A relay that sent GOAWAY stays named while routes cross it.
-			if failure != Failure::Goaway {
-				assert_eq!(row.pending, 0, "{case}");
-			}
+			assert_eq!(row.pending, 0, "{case}");
 			if !matches!(failure, Failure::Heal | Failure::Restart) {
 				assert_eq!(row.cost.sent.starts, 0, "{case}: a reader saw a claim start again");
 			}

@@ -526,7 +526,7 @@ fn track_resync_needs_two_empty_offers() {
 	}
 }
 
-/// Leaving a session sends no GOAWAY while the peer may be a relay, which would take it for
+/// Leaving a session sends no GOAWAY while the peer may be a relay, an older one taking it for
 /// the whole node draining, and sends one to a peer known to be a leaf.
 #[test]
 fn leaving_spares_only_a_possible_relay_a_goaway() {

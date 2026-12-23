@@ -27,8 +27,11 @@
 //! order, and a restarted relay is a new one. A floor only refuses stale routes sooner, so a node
 //! keeps every floor of a pair a heard route joins and, of the rest, those heard routes
 //! stopped joining last, while they number no more than those pairs: the table is bounded
-//! by the heard routes. A node that sent GOAWAY is named once per neighbour in a
-//! [`Msg::Drain`], and every route through it ranks as draining. A node advertises once per burst of input,
+//! by the heard routes. GOAWAY is about one session, never the node that sent it: what
+//! this node learned over that session ranks as draining, and is offered on as draining
+//! while nothing better remains. A relay shutting down sends it on every session, so every
+//! route through that relay drains. A [`Msg::Drain`] from an older relay is checked and
+//! ignored. A node advertises once per burst of input,
 //! when the caller drains it. There is no hold, no doubt, and no routing timer: the only
 //! clock is the reader's debounce from unavailable to offline, which runs from when the
 //! reader first showed the claim unavailable. The route exchange between routing nodes
@@ -97,7 +100,7 @@
 //! saturates there.
 //!
 //! The rule is the bake-off's pick (moq-dev/moq#8880): `tests/multi.rs` with `floor`,
-//! `batch`, `drain`, and `claimed`, which `tests/multicast.rs` compares it against. It
+//! `batch`, and `claimed`, which `tests/multicast.rs` compares it against. It
 //! leaves out the pick's `epoch`, which bounded the floors by ordering a relay's runs: a
 //! Relay ID names one run, and the heard routes bound the floors.
 //! `tests/multicast_search.rs` searches every delivery order on small meshes, and
@@ -160,7 +163,7 @@ pub type ClaimOrder = (Rank, bool, usize, NodeName);
 pub struct Offer {
 	/// Every node it crossed, the forwarding node it leads to first and the sender last.
 	pub path: Arc<[Hop]>,
-	/// A node on its path sent GOAWAY: it ranks below every route that avoids one.
+	/// It crosses a draining session: it ranks below every route that avoids one.
 	pub draining: bool,
 	/// The lowest link priority on its path.
 	pub priority: i8,
@@ -220,7 +223,8 @@ pub struct Here<'a> {
 	pub closed: &'a BTreeMap<(Id, Id), u64>,
 	/// Closed sessions a live heard route still names.
 	pub dead: &'a BTreeMap<Hop, NodeName>,
-	/// Nodes named as draining.
+	/// Nodes whose every route ranks as draining. The router names none, since a GOAWAY
+	/// demotes only its own session.
 	pub draining: &'a BTreeSet<NodeName>,
 }
 
@@ -325,7 +329,7 @@ pub struct Claim<A> {
 	pub cost: Metric,
 	/// The lowest link priority between the two.
 	pub priority: i8,
-	/// The way to the publisher crosses a node that sent GOAWAY.
+	/// The way to the publisher crosses a draining session.
 	pub draining: bool,
 	/// No way to the publisher reaches it from the node that told it, which keeps it, as
 	/// its reader shows it, while the claim may return. Set only on a claim told to an
@@ -731,7 +735,8 @@ pub enum Msg<I, A> {
 		/// Peer node at the far end of the closed session.
 		far: NodeName,
 	},
-	/// `node` sent GOAWAY.
+	/// `node` sent GOAWAY, as only an older relay says. The router checks it, ignores it,
+	/// and never sends it.
 	Drain {
 		/// Draining node.
 		node: NodeName,
@@ -875,8 +880,7 @@ struct Peer<I, A> {
 	/// Its transport reports it stale, until it is live again.
 	stale: bool,
 	/// This node is leaving the session: every route over it, either way, ranks as draining.
-	/// That says nothing about either node, so neither is named draining to the mesh. Lasts,
-	/// unlike `stale`, which the neighbour being heard again clears.
+	/// Lasts, unlike `stale`, which the neighbour being heard again clears.
 	leaving: bool,
 	/// Its first marker arrived: what it sends now answers what this node asked.
 	answering: bool,
@@ -1288,7 +1292,7 @@ pub struct Kept {
 	pub heard: usize,
 	/// Claims told to endpoints and scoped neighbours.
 	pub told: usize,
-	/// Dead hops and draining nodes.
+	/// Dead hops.
 	pub pending: usize,
 	/// Pairs of relays with a session known closed, as the floors keep them.
 	pub closed: usize,
@@ -1325,16 +1329,14 @@ pub struct Router<N, I, A> {
 	rx_pairs: BTreeMap<(Id, Id), BTreeSet<(NodeName, N)>>,
 	/// How many heard routes that are not ended hold each hop.
 	live: BTreeMap<Hop, usize>,
-	/// Hops and nodes no live heard route may name any more, for [`Self::forget`].
-	unnamed: (BTreeSet<Hop>, BTreeSet<NodeName>),
+	/// Hops no live heard route may name any more, for [`Self::forget`].
+	unnamed: BTreeSet<Hop>,
 	/// Closed sessions a live heard route still names, each with its far end.
 	dead: BTreeMap<Hop, NodeName>,
 	/// Per pair of relays, the highest session known closed, as the near relay numbered it.
 	closed: BTreeMap<(Id, Id), u64>,
 	/// The floors of pairs no heard route joins, oldest first.
 	loose: Loose,
-	/// Nodes named as draining that a live heard route still crosses.
-	draining: BTreeSet<NodeName>,
 	/// Forwarding nodes whose route changed since the neighbours were last told.
 	stale: BTreeSet<NodeName>,
 	best: BTreeMap<NodeName, Best<N>>,
@@ -1428,11 +1430,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			rx_hops: BTreeMap::new(),
 			rx_pairs: BTreeMap::new(),
 			live: BTreeMap::new(),
-			unnamed: (BTreeSet::new(), BTreeSet::new()),
+			unnamed: BTreeSet::new(),
 			dead: BTreeMap::new(),
 			closed: BTreeMap::new(),
 			loose: Loose::default(),
-			draining: BTreeSet::new(),
 			stale: BTreeSet::new(),
 			best: BTreeMap::new(),
 			ways: BTreeMap::new(),
@@ -1789,8 +1790,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.done();
 	}
 
-	/// `peer` sent GOAWAY: every route through it ranks as draining, and so does every
-	/// claim it gave.
+	/// `peer` sent GOAWAY: every route and claim it gave over this session ranks as draining.
+	/// Another session to the same node, such as a reconnect's replacement, ranks as usual.
 	pub fn goaway(&mut self, peer: N) {
 		let Some(state) = self.peers.get_mut(&peer) else {
 			return;
@@ -1799,24 +1800,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			return;
 		}
 		state.draining = true;
-		let Some(node) = state.routing() else {
-			// The claims it gave this node now lead through a draining neighbour.
-			let broadcasts: Vec<_> = state.broadcasts().map(|broadcast| (broadcast, Change::Lost)).collect();
-			self.restate_batch(broadcasts);
-			self.done();
-			return;
-		};
-		let mut touched = BTreeSet::new();
-		self.drains(node, None, &mut touched);
-		for origin in touched {
-			self.reselect(origin);
-		}
-		self.done();
+		self.rerank(peer);
 	}
 
 	/// `peer`'s transport reports it `stale`, or live again. While stale, every route through it ranks as draining, here and at every node
-	/// this node's routes reach, and so does every claim it gave. Unlike a GOAWAY it names
-	/// nothing draining to the mesh, so being live again restores every route at once.
+	/// this node's routes reach, and so does every claim it gave. Being live again restores
+	/// every route at once.
 	pub fn stale(&mut self, peer: N, stale: bool) {
 		let Some(state) = self.peers.get_mut(&peer) else {
 			return;
@@ -1830,8 +1819,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// This node is leaving its session with `peer`: every route and claim `peer` gave ranks as
 	/// draining here, and every route this node offers over that session is offered as draining,
-	/// so readers at both ends move to a successor's routes as they land. Unlike a GOAWAY it
-	/// names no node draining: both are healthy, and a successor session ranks as usual.
+	/// so readers at both ends move to a successor's routes as they land. A successor session
+	/// ranks as usual.
 	pub fn leave(&mut self, peer: N) {
 		let Some(state) = self.peers.get_mut(&peer) else {
 			return;
@@ -2229,18 +2218,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 			}
 			Msg::Drain { node } if routing => {
-				// It names a node only on a live route it offered.
+				// Older relays name a neighbour that sent GOAWAY, even one replacing a single session.
+				// Acting on that would demote healthy sessions, and their routes carry the drain anyway.
 				let named = (self.rx_hops.range(hops_of(node)))
 					.filter_map(|(_, by)| by.get(&from))
 					.flatten()
 					.any(|origin| !self.heard[origin][&from].ended);
 				if !named {
 					return Err(Error::Unrouted);
-				}
-				let mut touched = BTreeSet::new();
-				self.drains(node, Some(from), &mut touched);
-				for origin in touched {
-					self.reselect(origin);
 				}
 			}
 			Msg::Announce { changes } if !routing => self.adopt(from, changes)?,
@@ -2484,12 +2469,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		*count -= 1;
 		if *count == 0 {
 			self.live.remove(&hop);
-			self.unnamed.0.insert(hop);
-			self.unnamed.1.insert(hop.node);
+			self.unnamed.insert(hop);
 		}
 	}
 
-	/// Forget each dead hop and draining node no live heard route names, and the oldest
+	/// Forget each dead hop no live heard route names, and the oldest
 	/// floors no heard route joins while they outnumber the pairs heard routes join.
 	fn forget(&mut self) {
 		// Bounded by the heard routes, as the floors they join are.
@@ -2498,16 +2482,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let pair = self.loose.pop_oldest().expect("a loose floor");
 			self.closed.remove(&pair);
 		}
-		for hop in std::mem::take(&mut self.unnamed.0) {
+		for hop in std::mem::take(&mut self.unnamed) {
 			self.visit();
 			if !self.live.contains_key(&hop) {
 				self.dead.remove(&hop);
-			}
-		}
-		for node in std::mem::take(&mut self.unnamed.1) {
-			self.visit();
-			if self.live.range(hops_of(node)).next().is_none() {
-				self.draining.remove(&node);
 			}
 		}
 	}
@@ -2566,33 +2544,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.forget();
 	}
 
-	/// `node` is draining: `from` said so, or its own GOAWAY when `None`.
-	fn drains(&mut self, node: NodeName, from: Option<N>, touched: &mut BTreeSet<NodeName>) {
-		self.visit();
-		if !self.draining.insert(node) {
-			return;
-		}
-		let tell: BTreeSet<N> = (self.tx_hops.range(hops_of(node)))
-			.flat_map(|(_, by)| by.keys())
-			.filter(|peer| Some(**peer) != from)
-			.copied()
-			.collect();
-		for peer in tell {
-			self.send(peer, Msg::Drain { node });
-		}
-		self.unnamed.1.insert(node);
-		self.forget();
-		let routes = (self.rx_hops.range(hops_of(node))).flat_map(|(_, by)| by.values().flatten());
-		touched.extend(routes.copied());
-	}
-
 	/// Every route to `origin` a neighbour offers that this node may use, as it would
 	/// hold it: priced and ranked over the link it came on.
 	pub fn usable(&self, origin: NodeName) -> Vec<Best<N>> {
 		let here = Here {
 			closed: &self.closed,
 			dead: &self.dead,
-			draining: &self.draining,
+			draining: &BTreeSet::new(),
 		};
 		let mut usable = Vec::new();
 		for (&via, heard) in self.heard.get(&origin).into_iter().flatten() {
@@ -4532,7 +4490,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			told: (self.peers.values().flat_map(|peer| peer.told.values()))
 				.map(BTreeMap::len)
 				.sum(),
-			pending: self.dead.len() + self.draining.len(),
+			pending: self.dead.len(),
 			closed: self.closed.len(),
 			waiting: self.waiting.len(),
 		}
@@ -4629,7 +4587,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			dead,
 			closed,
 			loose,
-			draining,
 			stale,
 			best,
 			ways: _,
@@ -4675,7 +4632,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let loose: Vec<&(Id, Id)> = loose.by_age.values().collect();
 		(
 			(me, forwards, debounce, sessions, peers, routing, fresh, heard, unnamed),
-			(dead, closed, loose, draining, stale, best, marks, known, revs),
+			(dead, closed, loose, stale, best, marks, known, revs),
 			(sources, ended, dirty, waiting, since, gone, reader.shown(), out),
 			withdrawn,
 			history,

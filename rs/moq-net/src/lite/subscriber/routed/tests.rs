@@ -49,6 +49,15 @@ fn route(node: NodeName) -> Wire {
 	}
 }
 
+/// [`route`], which the peer ranks as draining.
+fn draining(node: NodeName) -> Wire {
+	let Wire::Route { mut offer } = route(node) else {
+		unreachable!()
+	};
+	offer.draining = true;
+	Wire::Route { offer }
+}
+
 fn claim(above: u64) -> Claim<Attr> {
 	Claim {
 		item: Attr { epoch: 0, above },
@@ -1178,6 +1187,42 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Malformed);
 }
 
+/// An older relay names a neighbour that sent GOAWAY in a DRAIN, which the session takes,
+/// counts, and otherwise ignores: only the relay's own route drains what it serves. One
+/// naming a node on no route it offered closes the session.
+#[kio::test]
+async fn an_older_relays_drain_is_counted_and_ignored() {
+	let (mut subscriber, _consumer) = forwarding();
+	let registry = counted(&mut subscriber);
+	let mut routed = routing(&subscriber);
+	let node = |id| NodeName {
+		relay: crate::NodeId::new(id).unwrap(),
+		..PEER
+	};
+	routed.receive(route(node(8))).unwrap();
+	routed.receive(start("live/a")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	let drains = |routed: &Routed| -> Vec<bool> {
+		(routed.served.values())
+			.map(|served| served.route.route.draining)
+			.collect()
+	};
+	assert_eq!(drains(&routed), [false]);
+
+	routed.receive(Wire::Drain { node: node(8) }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(drains(&routed), [false]);
+	routed.receive(draining(node(8))).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(drains(&routed), [true]);
+	let counted = routes(&registry);
+	assert_eq!((counted.received.drain, counted.sent.drain), (1, 0), "{counted:?}");
+
+	let err = routed.receive(Wire::Drain { node: node(9) });
+	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
+}
+
 /// A peer that declared no Node ID sends no routes: the close it earns is its role's.
 #[kio::test]
 async fn a_route_from_a_non_routing_peer_closes_for_its_role() {
@@ -1231,7 +1276,7 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	assert_eq!(routes(&registry).refused.scope, 1);
 
 	// The route drains, so the node hands the claim over again with its new rank.
-	routed.receive(Wire::Drain { node: far }).unwrap();
+	routed.receive(draining(far)).unwrap();
 	pump(&mut routed, &subscriber);
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
