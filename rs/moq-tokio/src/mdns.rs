@@ -385,6 +385,18 @@ pub struct Peer {
 }
 
 impl Peer {
+	/// A peer advertising `node`, for a test that has no multicast to discover one.
+	#[cfg(feature = "test-support")]
+	pub fn for_test(node: Url, fingerprint: Option<String>, credential: impl Into<String>) -> Self {
+		Self {
+			id: node.to_string(),
+			addrs: Vec::new(),
+			fingerprint,
+			node: Some(node),
+			credential: credential.into(),
+		}
+	}
+
 	/// Every URL worth trying to reach this peer at, best first.
 	///
 	/// A canonical [`node`](Self::node) URL is the only candidate when there is

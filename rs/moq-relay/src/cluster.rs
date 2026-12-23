@@ -488,16 +488,10 @@ impl DialTarget {
 	}
 
 	/// A LAN peer's advertised addresses, each carrying that peer's credential, its
-	/// routes ranked at `priority`. `tls` is the dial template's, for a peer with no fingerprint.
-	fn from_lan_peer(
-		peer: &moq_tokio::mdns::Peer,
-		priority: origin::Priority,
-		tls: &moq_tokio::tls::Connect,
-	) -> anyhow::Result<Self> {
+	/// routes ranked at `priority`.
+	fn from_lan_peer(peer: &moq_tokio::mdns::Peer, priority: origin::Priority) -> anyhow::Result<Self> {
 		let mut urls = peer.urls();
-		if peer.fingerprint.is_none() {
-			lan_unpinned(&urls, tls)?;
-		}
+		urls.iter().try_for_each(lan_verified)?;
 		let (key, cost) = lan_addresses(&peer.id, &mut urls, &peer.credential)?;
 		Ok(Self {
 			key,
@@ -514,12 +508,14 @@ impl DialTarget {
 	}
 }
 
-/// Refuse a LAN peer without a fingerprint whose dial would fetch one over plain HTTP, where
-/// anyone on the network could answer.
-fn lan_unpinned(urls: &[Url], tls: &moq_tokio::tls::Connect) -> anyhow::Result<()> {
+/// Refuse a LAN URL whose dial would not verify the peer's certificate: `http://` can fetch the
+/// fingerprint it trusts or fall back to `ws://`, and the others carry no TLS, so anyone on the
+/// network could answer. A pinned fingerprint changes neither.
+fn lan_verified(url: &Url) -> anyhow::Result<()> {
 	anyhow::ensure!(
-		!moq_tokio::tls::allows_http_bootstrap(tls) || urls.iter().all(|url| url.scheme() != "http"),
-		"peer advertised an http:// URL without a certificate fingerprint"
+		matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),
+		"a LAN peer needs an https, moqt, moql, wss, or tls URL, not {}://",
+		url.scheme()
 	);
 	Ok(())
 }
@@ -1064,8 +1060,9 @@ pub struct Config {
 
 	/// This relay's own externally-reachable URL (identity). Sent to
 	/// `--cluster-api-url` as a `?node=` query param so the endpoint can return
-	/// this node's peers, and advertised over mDNS when LAN discovery is on. On
-	/// its own it neither opens nor accepts a connection.
+	/// this node's peers, and advertised over mDNS when LAN discovery is on, which
+	/// needs an `https`, `moqt`, `moql`, `wss`, or `tls` URL. On its own it neither
+	/// opens nor accepts a connection.
 	#[usage(
 		name = "cluster-node",
 		long = "cluster-node",
@@ -3156,16 +3153,9 @@ impl Cluster {
 			// A dial ending is ordinary (that peer went away), but discovery ending is
 			// the relay going blind, so `run_mdns` only returns an error.
 			let priority = self.shared.config.lan.priority();
-			let tls = self
-				.shared
-				.connect
-				.as_ref()
-				.expect("--cluster-lan needs Cluster::with_connect")
-				.tls
-				.clone();
 			mesh.sources.push(Child::new(
 				"LAN discovery",
-				Self::run_mdns(commands, discovery, priority, tls),
+				Self::run_mdns(commands, discovery, priority),
 			));
 		}
 
@@ -3178,12 +3168,11 @@ impl Cluster {
 	/// (node first) on `/.cluster/<credential>`, with the advertised fingerprint
 	/// pinned. The lower discovery id dials; the other waits inbound. A LAN dial
 	/// never carries `?jwt=`: [`Config::token`] is for non-LAN peers
-	/// only. An `http://` node with no fingerprint is skipped unless `tls` verifies it.
+	/// only. A node URL without verified TLS is skipped.
 	async fn run_mdns(
 		commands: DialCommands,
 		mut discovery: moq_tokio::mdns::Discovery,
 		priority: origin::Priority,
-		tls: moq_tokio::tls::Connect,
 	) -> anyhow::Result<()> {
 		use moq_tokio::mdns::Event;
 
@@ -3193,7 +3182,7 @@ impl Cluster {
 					if !discovery.should_dial(&peer.id) {
 						continue;
 					}
-					let target = match DialTarget::from_lan_peer(&peer, priority, &tls) {
+					let target = match DialTarget::from_lan_peer(&peer, priority) {
 						Ok(target) => target,
 						Err(err) => {
 							tracing::warn!(%err, "invalid LAN peer advertisement; skipping");
@@ -3745,6 +3734,7 @@ async fn lan_discovery(
 		config = config.with_fingerprint(fingerprint.clone());
 	}
 	if let Some(url) = node {
+		lan_verified(&url).context("invalid --cluster-node")?;
 		// The advertisement is multicast in the clear. The secret authenticates the
 		// record, it does not hide it, so anything in the query is handed to every
 		// listener on the network.
@@ -5629,24 +5619,52 @@ mod tests {
 		}
 	}
 
-	/// A plaintext fingerprint fetch is never what decides whom a LAN peer is.
+	/// A LAN peer is dialed only where TLS verifies it. A pinned fingerprint admits nothing
+	/// else, and the dial's `insecure` is no input here.
 	#[test]
-	fn lan_http_node_needs_a_fingerprint_or_configured_trust() {
-		let http = [Url::parse("http://relay.example.com/").unwrap()];
-		let https = [Url::parse("https://relay.example.com/").unwrap()];
-		let mut tls = moq_tokio::tls::Connect::default();
-		lan_unpinned(&https, &tls).unwrap();
-		assert!(lan_unpinned(&http, &tls).is_err());
-		// Custom roots don't turn the fetch off, so they don't admit the peer either.
-		tls.root = vec!["ca.pem".into()];
-		assert!(lan_unpinned(&http, &tls).is_err());
+	fn lan_peers_need_a_verified_scheme() {
+		for (scheme, verified) in LAN_SCHEME_CASES {
+			for fingerprint in [None, Some("ab".repeat(32))] {
+				let node = Url::parse(&format!("{scheme}://relay.example.com/")).unwrap();
+				let peer = moq_tokio::mdns::Peer::for_test(node, fingerprint.clone(), "proof");
+				let target = DialTarget::from_lan_peer(&peer, origin::Priority::default());
+				assert_eq!(target.is_ok(), verified, "{scheme}, fingerprint {fingerprint:?}");
+				if let Ok(target) = target {
+					assert_eq!(target.url.scheme(), scheme);
+					assert_eq!(target.fingerprint, fingerprint);
+				}
+			}
+		}
+	}
 
-		let mut pinned = moq_tokio::tls::Connect::default();
-		pinned.fingerprint = vec!["ab".repeat(32)];
-		lan_unpinned(&http, &pinned).unwrap();
-		let mut insecure = moq_tokio::tls::Connect::default();
-		insecure.insecure = Some(true);
-		lan_unpinned(&http, &insecure).unwrap();
+	const LAN_SCHEME_CASES: [(&str, bool); 10] = [
+		("https", true),
+		("moqt", true),
+		("moql", true),
+		("wss", true),
+		("tls", true),
+		("http", false),
+		("ws", false),
+		("tcp", false),
+		("unix", false),
+		("ftp", false),
+	];
+
+	/// A node URL every LAN peer would skip fails startup, even beside a fingerprint to pin.
+	#[tokio::test]
+	async fn lan_discovery_refuses_an_unverified_node_scheme() {
+		for (scheme, _) in LAN_SCHEME_CASES.into_iter().filter(|(_, verified)| !verified) {
+			for fingerprint in [None, Some("ab".repeat(32))] {
+				let mut advertise = LanAdvertise::new(4443);
+				advertise.fingerprint = fingerprint;
+				let node = Url::parse(&format!("{scheme}://relay.example.com/")).unwrap();
+				let Err(err) = lan_discovery(&advertise, Some(node), None, Default::default()).await else {
+					panic!("advertised {scheme}://");
+				};
+				let err = format!("{err:#}");
+				assert!(err.contains("--cluster-node") && err.contains(scheme), "{err}");
+			}
+		}
 	}
 
 	#[test]

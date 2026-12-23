@@ -96,7 +96,7 @@ enabled = true
 
 Without `secret`, any host on the LAN can join; set `secret` on untrusted networks.
 
-A peer advertising an `http://` node URL without a certificate fingerprint is skipped, unless `connect.tls` sets `fingerprint` or `insecure`.
+With LAN discovery on, `cluster.node` must be an `https`, `moqt`, `moql`, `wss`, or `tls` URL. Startup fails on any other scheme, and a peer advertising one is skipped, whatever `connect.tls` sets.
 
 ## Dynamic peer lists
 
