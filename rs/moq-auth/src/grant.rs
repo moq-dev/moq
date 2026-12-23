@@ -250,8 +250,8 @@ impl Grant {
 	}
 
 	/// Refuse a grant that admits nothing (no publish, subscribe, dial, or accept paths), asks
-	/// to be revalidated without a bound or at no interval, names an invalid stats tier
-	/// or label, holds malformed or too much metadata, names a root or mount a relay cannot
+	/// to be revalidated without a bound or at no interval, lists more than 1,024 prefixes in
+	/// one field, names an invalid stats tier or label, holds malformed or too much metadata, names a root or mount a relay cannot
 	/// resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
 		if [&self.publish.path, &self.subscribe.path, &self.dial, &self.accept]
@@ -259,6 +259,17 @@ impl Grant {
 			.all(Prefixes::is_empty)
 		{
 			return Err(crate::Error::UselessGrant);
+		}
+		// Parsing refuses these too, but a grant built in process is never parsed.
+		for (field, prefixes) in [
+			("publish", &self.publish.path),
+			("exclude_hidden", &self.publish.exclude_hidden),
+			("subscribe", &self.subscribe.path),
+			("dial", &self.dial),
+			("accept", &self.accept),
+		] {
+			crate::wire::bounded(prefixes.len())
+				.map_err(|err| crate::Error::InvalidGrant(format!("{field}: {err}")))?;
 		}
 		if self.revalidate.is_some() && self.expires.is_none() {
 			return Err(crate::Error::UnboundedRevalidate);
@@ -338,6 +349,34 @@ mod tests {
 			label: Some("project/key/123".into()),
 			metadata: BTreeMap::from([("user".into(), "alice".into())]),
 			link: Some(Link::Upstream),
+		}
+	}
+
+	/// A grant built in process holds each of its lists to the limit a parsed one does.
+	#[test]
+	fn a_list_of_too_many_prefixes_is_refused() {
+		let list = |count: usize| -> Prefixes { (0..count).map(|i| format!("a{i}").parse().unwrap()).collect() };
+		let grants = |count: usize| {
+			let all = prefixes(&[""]);
+			let mut dial = Grant::new(all.clone(), all.clone());
+			dial.dial = list(count);
+			let mut accept = Grant::new(all.clone(), all.clone());
+			accept.accept = list(count);
+			let mut hidden = Grant::new(all.clone(), all.clone());
+			hidden.publish.exclude_hidden = list(count);
+			[
+				Grant::new(list(count), all.clone()),
+				Grant::new(all, list(count)),
+				dial,
+				accept,
+				hidden,
+			]
+		};
+		for grant in grants(1024) {
+			grant.validate().unwrap();
+		}
+		for grant in grants(1025) {
+			assert!(matches!(grant.validate(), Err(crate::Error::InvalidGrant(_))));
 		}
 	}
 

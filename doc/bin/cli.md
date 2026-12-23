@@ -12,7 +12,8 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 | Command | Purpose |
 | --- | --- |
 | `import <ts\|fmp4\|mp4\|flv\|h264>` | Pipe containers or elementary streams from stdin (e.g., FFmpeg) into MoQ. |
-| `import capture` | Capture camera, display, window, or app + microphone (or pace Y4M and WAV files) and encode natively. |
+| `import capture` | Capture camera, display, window, or app + microphone and encode natively (`capture` feature). |
+| `import raw` | Pace raw Y4M video and/or 48 kHz WAV audio files into the native encoders in real time. |
 | `import <rtmp\|srt\|webrtc\|hls\|rtsp>` | Bridge legacy push/pull protocols and IP cameras into MoQ. |
 | `import archive <url>` | Serve a recorded archive from S3/GCS/Azure/disk as a broadcast. |
 | `export <fmp4\|mkv\|ts\|flv\|h264\|h265>` | Write a broadcast to stdout. |
@@ -30,7 +31,7 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 moq <MoQ connection/listen flags> <verb> [options]
 ```
 
-The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, encoders follow the lowest send estimate among the sessions they publish to, so they back off for the most congested subscriber.
+The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, `--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled connections to the certificate endpoint, `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain, and encoders follow the lowest send estimate among the sessions they publish to so they back off for the most congested subscriber.
 
 ```bash
 # Publish a file via FFmpeg (no re-encoding)
@@ -46,7 +47,7 @@ moq --connect https://relay.example.com/rooms/1 --connect-token "$TOKEN" --broad
 
 ## Import
 
-- **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
+- **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. The wrong container fails at once, naming the `import` format to use instead. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
 - **RTSP (`import rtsp`)**: pulls H.264/H.265 + AAC from IP cameras over outbound RTSP without re-encoding and reconnects automatically on drops. See [IP camera dashboards](/concept/use-case/cameras).
 - **Gateway memory**: each publisher a gateway takes (RTMP, SRT, RTSP, WebRTC, or HLS) holds at most 256 MiB, plus the frame being written, across the newest groups of its tracks. Past that it loses its own cached frames, never another publisher's, and keeps publishing.
 
@@ -57,7 +58,7 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 
 ## Export
 
-Filter renditions on `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` with `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`, and `--audio <on|off>`. For MPEG-TS, use repeatable `--track` selectors (`video`, `audio`, `scte35`, `pid=...`, `lang=...`, `name=...`).
+Filter renditions on `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` with `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`, and `--audio <on|off>`. Cap fragment/cluster duration on `fmp4`, `mp4`, and `mkv` with `--fragment-duration`. For MPEG-TS, use repeatable `--track` selectors (`video`, `audio`, `teletext`, `scte35`, `pid=...`, `lang=...`, `name=...`) and `--mux-rate` for CBR null-packet padding.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
@@ -78,8 +79,8 @@ Requires the `play` Cargo feature. H.264 falls back to a built-in software decod
 ```bash
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms                     # fixed playout buffer instead of auto
-moq ... play --render terminal --audio off     # Kitty graphics or truecolor half-blocks over SSH
-moq ... play --video off                       # audio only, no window
+moq ... play --render terminal --audio off     # --render <window|terminal|kitty|halfblock>
+moq ... play --video off --metrics play.ndjson # audio only, logging speaker metrics every 250ms
 ```
 
 `--delay` defaults to `auto` (adaptive [audio jitter](/concept/audio-jitter) buffer); `--stretch` defaults to `200ms` (set `0` to disable time-stretching). `moq play` follows announcements and publisher restarts automatically. Press `q`, `Esc`, or `Ctrl-C` to quit.
@@ -96,25 +97,28 @@ Playback ends once the broadcast's media ends. If a track is cut short, the file
 
 ## Capture
 
-Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically, encoding Opus audio on demand by default and video continuously (`--video demand` encodes video only while watched):
+Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically (add `openh264` or `kodecs-h264-encode` for software H.264 encoding), encoding Opus audio on demand by default (`--audio <on|demand|off>`) and video continuously (`--video <on|demand|off>`):
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
 moq ... import capture --display --system-audio
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265
-moq ... import capture --video demand --rendition sd=0.25
+moq ... import capture --video demand --rendition sd=0.25 --no-thumbnail
 ```
 
-Run `moq devices` to list camera, display, window, and app-audio IDs. Repeat `--rendition NAME=SCALE` for simulcast rungs encoded only when watched.
+Run `moq devices` to list camera, display, window, and app-audio IDs. Repeat `--rendition NAME=SCALE` for simulcast rungs encoded only when watched; `--bitrate`, `--audio-bitrate`, `--hardware`, and `--software` control encoding.
 
-Every default build can publish files in real time instead of devices:
+## Raw files
+
+Every default build can pace raw Y4M video and/or WAV audio files into the native encoders without devices; video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`:
 
 ```bash
-moq ... import capture --video-file in.y4m --audio-file in.wav
-moq ... import capture --video-file in.y4m --audio off --loop    # publish a clip forever
+moq ... import raw --video-file in.y4m --audio-file in.wav
+moq ... import raw --video-file in.y4m --loop    # publish a clip forever
+moq ... import raw --video-file in.y4m --demand  # wait for a subscriber before pacing
 ```
 
-Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Files and devices can't be mixed, so give both files or turn the other medium off. With `--rendition`, the file's own size also encodes only while watched, even under `--video on`.
+Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, and `--software` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
 
 ## Transcode
 
@@ -178,10 +182,10 @@ Writes one group (latest by default, or `--group <start>`) to stdout.
 Record broadcasts to `file://`, `s3://`, `gs://`, or `az://` (credentials from `AWS_*`, `GOOGLE_*`, `AZURE_*` env vars) and replay them later as ordinary broadcasts. Requires `moq-lite-07` (the default) for track discovery. See [Archives](/concept/archives).
 
 ```bash
-# Record everything under `event` (optional DVR pruning with --retention 1h)
+# Record everything under `event` (optional DVR pruning with --retention 1h and --retention-grace 30s)
 moq --connect https://relay.example.com/anon --broadcast event export archive s3://recordings
 
-# Serve one recorded stream under a new broadcast name
+# Serve one recorded stream under a new broadcast name (follows live recordings every --refresh, default 1s)
 moq --connect https://relay.example.com/anon --broadcast event-replay.hang \
     import archive s3://recordings/event/@<token>
 ```
@@ -215,6 +219,7 @@ moq --cluster-lan --cluster-lan-secret /etc/moq/cluster.key import capture
 
 ```bash
 moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
+moq auth public --key private.jwk --out public.jwk
 moq auth sign --key private.jwk --root rooms/123 --publish alice.hang --subscribe '' > alice.jwt
 moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --listen 127.0.0.1:4440 --key-dir keys/ --public-subscribe anon
@@ -229,10 +234,10 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 ## Retention and latency
 
 - **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
-- **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, and device or `--loop` capture take no linger.
+- **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, and `import raw --loop` take no linger.
 - **`export --max-delay`** (default `500ms`, for `fmp4`/`mp4`/`h264`/`h265`): skips groups that fall further behind live.
 - **`export --delay`** (default `1s` for `ts`, `500ms` for `flv`/`mkv`/`rtmp`): release buffer behind source time so frames emit in decode order; `--delay 0` emits immediately without deadline drops.
-- **`export ts --follow <duration>` / `--stitch`**: waits up to `--follow` for a returning publisher, and with `--stitch` transitions onto a replacement publisher identity as a marked MPEG-TS program switch.
+- **`export ts --follow <duration>` / `--stitch`**: waits up to `--follow` for a returning publisher, and with `--stitch` transitions onto a replacement publisher identity as a marked MPEG-TS program switch. A broadcast nested under one still live, such as a transcode under its source, can take 5 s longer to exit.
 
 ## Reports and feedback
 

@@ -1,9 +1,12 @@
 // What an ordered read returns from nextItem: groups in key order, and a gap for every group it gives up on.
 // Ports the Rust `track::Ordered` item tests, so both read the same.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
+import { Signal } from "@moq/signals";
+import { DEFAULT_EXPIRY } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
+import { DropSet } from "./drops.ts";
 import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
 import { settlesWithin, textFrame } from "./mock.ts";
@@ -1459,3 +1462,54 @@ test("nextSkip alone resolves Start::Time via fill handler and received open gro
 	recvReq.close();
 	received.close();
 });
+
+// A verdict the upstream subscription repeats changes nothing, so it touches no signal a reader
+// waits on nor scans the track's runs, until saying it again would keep its record longer. An
+// unrelated group changes neither. Mirrors the Rust
+// `a_repeated_verdict_wakes_no_reader`.
+test.each(["loseTrackGroups", "dropTrackGroups", "skipTrackGroups"] as const)(
+	"a repeated %s wakes no reader",
+	async (verdict) => {
+		const producer = anchoredTrack();
+		hooks.startTrack(producer, { start: 0n });
+		const readers = Array.from({ length: 4 }, () => producer.subscribe({ ranges: [{ start: 0n }] }).ordered());
+		hooks.timeStarts(producer, [[0n, 0n]]);
+		for (const key of [0n, 2n, 4n]) put(producer, key);
+		const say = (start: bigint, end: bigint) =>
+			verdict === "dropTrackGroups"
+				? hooks.dropTrackGroups(producer, start, end, staleHole(500))
+				: hooks[verdict](producer, start, end);
+		const park = async () => {
+			for (const reader of readers) items(reader);
+			const waiting = readers.map((reader) => reader.nextItem().catch(() => undefined));
+			expect(await settlesWithin(Promise.race(waiting), manual())).toBe(false);
+		};
+		const spies = (["set", "update", "mutate"] as const).map((name) => spyOn(Signal.prototype, name));
+		const scans = spyOn(DropSet.prototype, "overlapping");
+		const changes = (start: bigint, end: bigint) => {
+			for (const spy of spies) spy.mockClear();
+			scans.mockClear();
+			say(start, end);
+			return spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+		};
+		try {
+			await park();
+			expect(changes(0n, 9n)).toBeGreaterThan(0);
+			expect(changes(0n, 9n)).toBe(0);
+			expect(changes(7n, 8n)).toBe(0);
+			put(producer, 20n);
+			expect(changes(0n, 9n)).toBe(0);
+			expect(scans).not.toHaveBeenCalled();
+			expect(changes(0n, 10n)).toBeGreaterThan(0);
+			if (verdict === "dropTrackGroups") {
+				manual().jump(Duration.millis(DEFAULT_EXPIRY.asMillis() / 2));
+				expect(changes(0n, 10n)).toBeGreaterThan(0);
+				expect(changes(0n, 10n)).toBe(0);
+			}
+		} finally {
+			for (const spy of [...spies, scans]) spy.mockRestore();
+			for (const reader of readers) reader.close();
+			producer.close();
+		}
+	},
+);

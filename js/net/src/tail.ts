@@ -2,7 +2,7 @@ import { type Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import { Runs } from "./drops.ts";
 import { StreamCode } from "./error.ts";
-import { type Run, runGaps } from "./internal.ts";
+import { mergeRuns, type Run, runGaps } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
 
@@ -71,6 +71,8 @@ export class Tail {
 	#grace: () => Duration | undefined;
 	// Verdicts for headers still in flight. Adjacent drops with the same code cost one run.
 	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
+	// Groups whose stream arrived and has not ended, read or waiting unread, which flow control bounds.
+	readonly #carrying = new Set<bigint>();
 	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
 	#retired?: Run;
 
@@ -84,6 +86,20 @@ export class Tail {
 		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
+	}
+
+	/**
+	 * Whether a stream for group `key` arrived and has not ended, read or waiting unread. Mirrors
+	 * the Rust `Tail::carries`.
+	 */
+	carries(key: bigint): boolean {
+		return this.#carrying.has(key);
+	}
+
+	/** Count a stream refused before it was read, as every stream the publisher opens is. */
+	refuse(): void {
+		this.#streams += 1;
+		this.#bump();
 	}
 
 	/** Group streams whose header arrived, whether they finished or were reset. */
@@ -105,6 +121,8 @@ export class Tail {
 		this.#streams += 1;
 		if (this.#first === undefined || key < this.#first) this.#first = key;
 		this.#active += 1;
+		const carries = !this.#carrying.has(key);
+		if (carries) this.#carrying.add(key);
 		this.#account(key, key + 1n);
 
 		let stall!: () => void;
@@ -122,6 +140,7 @@ export class Tail {
 				if (state === "done") return;
 				if (state === "held") this.#active -= 1;
 				if (held) this.#held.delete(held);
+				if (carries) this.#carrying.delete(key);
 				state = "done";
 				this.#bump();
 			},
@@ -214,6 +233,20 @@ export class Tail {
 		const retired = this.#retired;
 		if (retired && retired.start <= key && key < retired.end && this.isSpent(key)) return StreamCode.Cancel;
 		return undefined;
+	}
+
+	/**
+	 * The parts of `[start, end)` a {@link drop} named, or may have: where its verdict was retired, and
+	 * everything below what the ledger forgot, which cannot say whether each was delivered or dropped.
+	 */
+	droppedIn(start: bigint, end: bigint): Run[] {
+		const forgotten = { start, end: min(end, this.#ledger.forgotten ?? 0n) };
+		const named = this.#dropped
+			.overlapping(start, end)
+			.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		const from = max(start, this.#retired?.start ?? end);
+		const to = min(end, this.#retired?.end ?? start);
+		return mergeRuns([forgotten], named, from < to ? this.spent(from, to) : []);
 	}
 
 	/** Whether a missing key needs a fresh subscription, as in {@link spent}. */

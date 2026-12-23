@@ -43,7 +43,7 @@ docker run -p 4443:4443/udp -p 4443:4443/tcp -v "$PWD/relay.toml:/app/relay.toml
 docker run -i moqdev/moq --help
 ```
 
-Static release binaries and provenance attestations (`gh attestation verify`) are attached to every [GitHub release](https://github.com/moq-dev/moq/releases). Each archive and package carries a `THIRD-PARTY-NOTICES` file with the licenses of the code it links.
+Static release binaries and provenance attestations (`gh attestation verify`) are attached to every [GitHub release](https://github.com/moq-dev/moq/releases).
 
 ## Debian and Ubuntu
 

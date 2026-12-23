@@ -2439,6 +2439,72 @@ test.each([
 	},
 );
 
+// A Group Stream reset while it waits for its subscription's TRACK_INFO still opens and fails its
+// group once the info lands, so the reader recovers it like any other reset. Mirrors the Rust
+// integration tests in `group_reset.rs`.
+test.each(["ordered", "unordered"] as const)(
+	"lite-07: a group reset before TRACK_INFO is recovered (%s)",
+	async (kind) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const source = subscriber.consume(Path.from("room"));
+		const track = source.track("video").subscribe({ ranges: [{}] });
+		const ordered = kind === "ordered" ? track.ordered() : undefined;
+		const got: bigint[] = [];
+		const read = async () => {
+			while (got.length < 3) {
+				const group = await (ordered ? ordered.nextGroup() : track.recvGroup());
+				if (!group) return;
+				expect((await group.readFrame())?.payload).toEqual(new Uint8Array([Number(group.start)]));
+				got.push(group.start);
+			}
+		};
+		const serve = async (subscribe: bigint, key: bigint, reset: boolean) => {
+			const stream = handStream(version);
+			if (reset) stream.reset(StreamCode.Internal);
+			else {
+				stream.write(await liteFrame(new Uint8Array([Number(key)])));
+				stream.finish();
+			}
+			return { running: subscriber.runGroup(new Group({ subscribe, key }), stream.reader) };
+		};
+		try {
+			const info = await opened(0);
+			const live = await opened(1);
+			await live.writing;
+			const parked = [await serve(0n, 0n, false), await serve(0n, 1n, true), await serve(0n, 2n, false)];
+			const reading = read();
+			await drainReactions();
+			expect(got).toEqual([]);
+
+			await answerTrackInfo(info, version, 1000);
+			await respond(live, version, [
+				{ start: answer(version, 0n, 0n, { position: { group: 2n, frame: 1 }, ended: true }) },
+			]);
+			await Promise.all(parked.map(({ running }) => running));
+
+			const recovery = await opened(2);
+			const sent = new Reader(recovery.outbound, undefined, version);
+			expect(await sent.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(sent, version);
+			expect(ask.ranges?.[0].start?.absolute).toBe(1n);
+			await respond(recovery, version, [{ start: answer(version, 1n) }]);
+			await (await serve(ask.id, 1n, false)).running;
+			recovery.inbound.close();
+
+			await reading;
+			if (kind === "unordered") got.sort();
+			expect(got).toEqual([0n, 1n, 2n]);
+			expect(streams).toHaveLength(3);
+		} finally {
+			track.close();
+			source.close();
+			subscriber.close();
+		}
+	},
+);
+
 // Lite-07: a fetch's Group Stream reset to make room competes for the same cap. When Firefox drops
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
@@ -4392,15 +4458,14 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
 		// A stream of our subscription parked on another copy stops on OLD without
 		// taking that copy over or aborting it.
-		const other = arrive(5n);
+		const other = hooks.receiveGroup(entry.track, { start: 5n, offset: 0 });
 		const parked = handStream(version);
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
 		await send(old(5n));
 		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
 		await running;
-		expect(other.group.closed.peek()).toBeUndefined();
-		other.group.finish();
-		other.read.done();
+		expect(other.closed.peek()).toBeUndefined();
+		other.finish();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();
@@ -4911,6 +4976,40 @@ test.each(
 		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), new Reader(group, undefined, version));
 		await drainReactions();
 		expect(hooks.knowsEdge(track)).toBe(true);
+	} finally {
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// Before lite-05 a publisher may reset a group's stream and serve the group again. The new stream
+// can land before the reset does, so it waits for the first and takes over. Mirrors the Rust
+// `a_group_served_again_on_lite_04_takes_over`.
+test.each(
+	[Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_04].map((v) => [versionName(v), v] as const),
+)("a group served again on %s takes over", async (_, version) => {
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe();
+	try {
+		const stream = await opened(0);
+		await stream.reading;
+		await respond(stream, version, [{ ok: new SubscribeOk({}) }]);
+		const first = handStream(version);
+		const again = handStream(version);
+		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
+		await drainReactions();
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), again.reader);
+		again.write(new Uint8Array([1, 7]));
+		again.finish();
+		await drainReactions();
+		expect(again.stopped()).toBeUndefined();
+		first.reset(StreamCode.Cancel);
+		await running;
+		const group = await track.recvGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([7]));
 	} finally {
 		track.close();
 		broadcast.close();

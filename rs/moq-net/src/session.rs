@@ -1663,6 +1663,9 @@ impl Drop for Working {
 #[non_exhaustive]
 pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
+	///
+	/// One broader than what the peer may publish counts once for each of the prefixes beneath
+	/// it that it is held at.
 	pub announces: usize,
 
 	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every
@@ -1681,7 +1684,7 @@ pub struct Limits {
 	///
 	/// A lite-07 claim may copy most of its path from another the peer holds, so a few bytes
 	/// on the wire can name a path thousands of bytes long; this bounds what those paths hold,
-	/// whatever the count.
+	/// whatever the count. A claim held at several prefixes counts the path of each.
 	pub announce_bytes: usize,
 
 	/// Bytes the newest group of every track we receive from the peer may hold in all.
@@ -1691,7 +1694,8 @@ pub struct Limits {
 	/// session sheds its own live edges in delivery's priority order, the lowest-priority
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
-	/// written keeps its newest frame. Defaults to 256 MiB; `None` leaves them unbounded, as
+	/// written keeps its newest frame. A track nothing refills, as one published in process,
+	/// gives up its taken frames only after every such edge nobody reads. Defaults to 256 MiB; `None` leaves them unbounded, as
 	/// a relay does for its trusted peers.
 	///
 	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here

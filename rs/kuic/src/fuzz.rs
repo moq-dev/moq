@@ -276,7 +276,7 @@ pub fn streams(data: &[u8]) -> bool {
 				let _ = crate::send::Stream::new(StreamId(id), &mut state, &mut pending, false).finish();
 			}
 			StreamOp::ReceivedStopSending { id, error_code } => {
-				let _ = state.received_stop_sending(StreamId(id), varint(error_code));
+				let _ = state.received_stop_sending(StreamId(id), varint(error_code), &mut pending);
 			}
 			StreamOp::ReceivedReset {
 				id,
@@ -284,12 +284,15 @@ pub fn streams(data: &[u8]) -> bool {
 				final_offset,
 				reliable_size,
 			} => {
-				let _ = state.received_reset(frame::ResetStream {
-					id: StreamId(id),
-					error_code: varint(error_code),
-					final_offset: varint(final_offset),
-					reliable_size: reliable_size.map(varint),
-				});
+				let _ = state.received_reset(
+					frame::ResetStream {
+						id: StreamId(id),
+						error_code: varint(error_code),
+						final_offset: varint(final_offset),
+						reliable_size: reliable_size.map(varint),
+					},
+					&mut pending,
+				);
 			}
 			StreamOp::Reset { id } => {
 				let _ = crate::send::Stream::new(StreamId(id), &mut state, &mut pending, false).reset(0u32.into());

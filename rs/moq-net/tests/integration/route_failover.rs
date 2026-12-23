@@ -296,11 +296,14 @@ impl Links {
 		let mut options = MockConnectOptions::new(lite07());
 		options.server_publish = Some(from.consume());
 		options.client_subscribe = Some(to.clone());
-		options.server_stats = self
-			.registry
-			.tier(stats::Tier::new(moq_net::Path::from_static(name)))
-			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		options.server_stats = self.session(name);
 		options
+	}
+
+	fn session(&self, name: &'static str) -> stats::Session {
+		self.registry
+			.tier(stats::Tier::new(moq_net::Path::from_static(name)))
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")))
 	}
 
 	async fn link(&self, name: &'static str, from: &origin::Producer, to: &origin::Producer, cost: u64) -> MockPair {
@@ -380,6 +383,88 @@ fn cut(pair: &MockPair) {
 /// How long the moves in [`next_hop_moves_keep_a_live_reader`] take to land: past the new
 /// next hop's upstream latency both ways.
 const MOVE: u64 = 75;
+
+/// A learns P's claim through B. A direct request from B must not get that
+/// claim back, even on the session that did not deliver it.
+#[kio::test]
+async fn sibling_sessions_share_a_split_horizon() {
+	let [p, a, b] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let _pb = peer_with_latency(lite07(), &p, &b, Duration::ZERO).await;
+	let ab = peer_with_latency(lite07(), &a, &b, Duration::ZERO).await;
+	let ba = peer_with_latency(lite07(), &b, &a, Duration::ZERO).await;
+	let mut feed = Feed::new(track, kio::clock::now(), STEP);
+	feed.run(5).await;
+	let remote = a.consume().request("live", None).await.unwrap();
+	let mut reader = remote.track("video").unwrap().subscribe(None).await.unwrap();
+	reader.recv_group().await.unwrap().unwrap();
+	for session in [&ab.server, &ba.client] {
+		let echo = session.consume_broadcast("live").unwrap();
+		assert!(
+			echo.track("video").unwrap().subscribe(None).await.is_err(),
+			"A served B its own route"
+		);
+	}
+}
+
+/// The direct publisher dies before the survivors hear each other's withdrawals.
+/// Even on separate sessions the two ends must recognize the same neighbour.
+#[kio::test]
+async fn a_two_relay_loop_ends_with_its_routes() {
+	for dual in [false, true] {
+		for stagger in [0, 12] {
+			let [p, a, b] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+			let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+			let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+			broadcast.announce().unwrap();
+			let latency = Duration::from_millis(5);
+			let pa = peer_with_latency(lite07(), &p, &a, latency).await;
+			let pb = peer_with_latency(lite07(), &p, &b, latency).await;
+			let links = Links::new();
+			let mut between = Vec::new();
+			for (from, to) in [(&a, &b), (&b, &a)].into_iter().take(if dual { 2 } else { 1 }) {
+				let from = from.clone().with_link(origin::Link::Peer);
+				let to = to.clone().with_link(origin::Link::Peer);
+				let mut options = MockConnectOptions::new(lite07());
+				options.server_stats = links.session("between");
+				options.client_subscribe = Some(to.clone());
+				options.server_publish = Some(from.consume().with_hidden(true));
+				options.client_publish = Some(to.consume().with_hidden(true));
+				options.server_subscribe = Some(from);
+				options.client_stats = links.session("between");
+				options.latency = latency;
+				between.push(connect_mock(options).await);
+			}
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			let mut readers = Vec::new();
+			for node in [&a, &b] {
+				let remote = node.consume().request("live", None).await.unwrap();
+				let sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
+				readers.push((remote, sub));
+			}
+			let mut feed = Feed::new(track, kio::clock::now(), STEP);
+			feed.run(10).await;
+			for (_, sub) in &mut readers {
+				sub.recv_group().await.unwrap().unwrap();
+			}
+			for link in &between {
+				link.client_transport.delay_unis(Duration::from_millis(100));
+			}
+			cut(&pa);
+			kio::clock::sleep(Duration::from_millis(stagger)).await;
+			cut(&pb);
+			kio::clock::sleep(Duration::from_millis(2500)).await;
+			drop(readers);
+			kio::clock::sleep(Duration::from_secs(35)).await;
+			if stagger > 0 {
+				assert!(links.subscriptions()["between"] > 0, "no failover attempt");
+			}
+			assert_eq!(links.open()["between"], 0, "dual={dual}, stagger={stagger}");
+		}
+	}
+}
 
 /// `P` publishes `live` to `A` and `B`, and the relay `R` pulls both, preferring `A`. A
 /// reader on `D`, one hop past `R`, follows `live` while `R`'s route to `P` moves four

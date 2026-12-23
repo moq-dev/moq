@@ -13,6 +13,24 @@ pub enum Error {
 	#[error("no usable video encoder found (tried: {0})")]
 	NoEncoder(String),
 
+	/// No encoder matching the requested codec / hardware preference could be
+	/// opened, and at least one of them because the picture is smaller than its
+	/// driver encodes. The bounds are on the coded size, so a picture the driver
+	/// pads up to them encodes too.
+	#[error("{size} is below the {codec} encoder's minimum {} (tried: {tried})", minimum(*min_width, *min_height))]
+	BelowMinimum {
+		/// The codec that was asked for.
+		codec: crate::encode::Codec,
+		/// The picture size that was asked for.
+		size: crate::Size,
+		/// The smallest coded width the driver encodes, or `None` if it names no width.
+		min_width: Option<u32>,
+		/// The smallest coded height the driver encodes, or `None` if it names no height.
+		min_height: Option<u32>,
+		/// Each encoder tried, and why it refused.
+		tried: String,
+	},
+
 	/// Every decoder this build has for the requested codec and hardware preference
 	/// failed to open on this machine, at least one with a fault: missing drivers,
 	/// no device, or a library error. A codec this build has no decoder for, or a
@@ -122,6 +140,16 @@ pub enum Error {
 	/// [unscaled](moq_net::Timestamp::unscaled) timestamp, which has no time.
 	#[error(transparent)]
 	TimeOverflow(#[from] moq_net::TimeOverflow),
+}
+
+/// Names the bounds a driver reports, at least one of which is known.
+fn minimum(width: Option<u32>, height: Option<u32>) -> String {
+	match (width, height) {
+		(Some(width), Some(height)) => format!("size of {}", crate::Size::new(width, height)),
+		(Some(width), None) => format!("width of {width}"),
+		(None, Some(height)) => format!("height of {height}"),
+		(None, None) => "size".to_owned(),
+	}
 }
 
 impl Error {

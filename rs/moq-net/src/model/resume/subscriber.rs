@@ -1,3 +1,4 @@
+use super::super::record::Gap;
 use super::*;
 
 /// One reader's subscription to a logical track; see the module docs.
@@ -280,6 +281,21 @@ impl Subscriber {
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.give_back(key);
 				sub.untell(key..key + 1);
+			}
+		}
+		self.disarm();
+	}
+
+	/// Take back what every copy settled in `run`; see [`track::Subscriber::take_back`].
+	pub(in super::super) fn take_back(&mut self, run: std::ops::Range<u64>) {
+		{
+			let mut reader = self.reader();
+			reader.remove_drop(run.clone());
+			for copy in &mut reader.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.take_back(run.clone());
+				}
+				copy.reopen();
 			}
 		}
 		self.disarm();
@@ -815,6 +831,33 @@ impl Subscriber {
 	}
 }
 
+impl Reader {
+	/// Set each of `gaps` to what the copies say of it. Any of them may hold it, but only the
+	/// serving one accounts for it, from where it starts: what another gave up, or one whose route
+	/// failed, is that route's own verdict.
+	fn look_up_gaps(&self, gaps: &mut [(std::ops::Range<u64>, Gap)]) {
+		for (gap, is) in gaps.iter_mut() {
+			let skipped = self.route.skips.hole_end(gap.start).is_some_and(|end| gap.end <= end);
+			*is = match skipped || self.drops.overlaps(gap) {
+				true => Gap::Held,
+				false => Gap::Open,
+			};
+		}
+		for copy in &self.copies {
+			let Sub::Ready(sub) = &copy.sub else { continue };
+			let mut said = gaps.to_vec();
+			sub.look_up_gaps(&mut said);
+			let accounts = Some(copy.generation) == self.generation && !sub.route_failed();
+			let start = copy.start(self.groups.0);
+			for ((gap, is), (_, said)) in gaps.iter_mut().zip(said) {
+				if said == Gap::Held || (said == Gap::Given && *is == Gap::Open && accounts && start <= gap.start) {
+					*is = said;
+				}
+			}
+		}
+	}
+}
+
 impl super::super::record::SkipLookup for Reader {
 	fn with_skips(&self, f: &mut dyn FnMut(super::super::record::SkipEnd<'_>)) {
 		if let Some(copy) = self.copies.last() {
@@ -825,15 +868,18 @@ impl super::super::record::SkipLookup for Reader {
 
 impl Subscriber {
 	/// Settle `record` under a single lock of the resume reader, borrowing its settled
-	/// range cover without cloning.
+	/// range cover without cloning. `reports` says whether the reader polls drops.
 	pub(in super::super) fn settle_record(
-		&self,
+		&mut self,
 		handed: Option<u64>,
 		held: Option<u64>,
+		reports: bool,
 		record: &mut super::super::record::Record,
 		account: impl FnOnce() -> Arc<super::super::cache::Track>,
 	) {
 		let mut guard = self.reader();
+		// Before the record reopens what a placed range now owes on its own, which no copy hears of.
+		let reopened = guard.reopen_folded(&mut record.delivered);
 		let _ = guard.window();
 		let from = guard.window.start().map_or(0, |start| start.max(guard.groups.0));
 		let ranges = guard
@@ -851,7 +897,28 @@ impl Subscriber {
 		};
 		let skips: Option<&dyn super::super::record::SkipLookup> = Some(&*guard);
 		record.settle_with(account, &mut (), standing, skips);
+		if record.crowded() {
+			let mut gaps = record.gaps();
+			guard.look_up_gaps(&mut gaps);
+			record.judge_gaps(gaps, reports);
+		}
+		// A copy's own record may hold gaps another route's groups fill in this one.
+		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
+		if guard.copies.iter().any(exceeded) {
+			record.exceed();
+		}
+		drop(guard);
+		// The group read parked before the copies took anything back walks them again.
+		if reopened {
+			Idle::reopen(&mut self.idle);
+		}
 	}
+
+	/// Set each of `gaps` to what the copies say of it; see [`track::Subscriber::look_up_gaps`].
+	pub(in super::super) fn look_up_gaps(&self, gaps: &mut [(std::ops::Range<u64>, Gap)]) {
+		self.reader().look_up_gaps(gaps)
+	}
+
 	/// Assign the local read floor and exclusive cap; see [`track::Subscriber::with_range`].
 	/// `delivered` says which groups a lowered floor newly owes.
 	pub(in super::super) fn set_range(&mut self, start: u64, end: Option<u64>, delivered: &Delivered) {

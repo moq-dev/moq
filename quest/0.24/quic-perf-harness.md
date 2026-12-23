@@ -36,5 +36,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kuic's hardware cost is a nightly series on a dedicated quiet host](/quest/m4/perf/kuic-series.md) - intra-repo `kuic` hardware regression tracking
+- [kuic's hardware cost is a nightly series on a dedicated quiet host](/quest/0.24/perf/kuic-series.md) - intra-repo `kuic` hardware regression tracking
 - [Evaluate Profile-Guided Optimization on moq-relay](/quest/0.24/relay-pgo.md) - complementary relay-level perf evaluation

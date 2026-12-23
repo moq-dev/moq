@@ -16,13 +16,10 @@ pub(in super::super) fn successor(
 		// A hold on the copy read, or on any copy of the group that failed, promises a copy
 		// that takes the group over, which continues this reader too. One on a copy still
 		// arriving waits on that copy, which the reader takes instead.
-		if state
-			.data
-			.copies
-			.holds
-			.get(&key)
-			.is_some_and(|held| held.iter().any(|copy| copy.is_read_by(reader) || copy.is_aborted()))
-		{
+		if state.data.copies.holds.get(&key).is_some_and(|held| {
+			held.iter()
+				.any(|(copy, _)| copy.is_read_by(reader) || copy.is_aborted())
+		}) {
 			return Poll::Pending;
 		}
 		// Every copy, since one that fails or cannot serve the frame may sit before one that can.
@@ -463,8 +460,12 @@ impl Drop for Hold {
 			return;
 		};
 		if let btree_map::Entry::Occupied(mut holds) = state.data.copies.holds.entry(self.key) {
-			if let Some(at) = holds.get().iter().position(|held| held.is_copy(&self.arriving)) {
-				holds.get_mut().swap_remove(at);
+			let held = holds.get_mut();
+			if let Some(at) = held.iter().position(|(held, _)| held.is_copy(&self.arriving)) {
+				held[at].1 -= 1;
+				if held[at].1 == 0 {
+					held.swap_remove(at);
+				}
 			}
 			if holds.get().is_empty() {
 				holds.remove();

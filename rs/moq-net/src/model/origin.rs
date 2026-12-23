@@ -2045,9 +2045,14 @@ impl RouteEntry {
 // Published names are literal coordinates. Navigation belongs to Relative,
 // resolved before publication, so a name remains stable when carried by a URL. A control
 // character would let a name forge lines in logs and listings. Decoding still accepts both,
-// so a peer sending one loses that broadcast and not its session.
+// so a peer sending one loses that broadcast and not its session. A decoded root and suffix
+// each fit the wire's depth limit where their join might not, so it is checked here too: it
+// bounds the table's depth, and what the origin holds can always be encoded again.
 fn publish_path(path: &Path) -> Result<(), Error> {
 	nameable(path)?;
+	if crate::path::wire_depth(path) > Path::MAX_PARTS {
+		return Err(BoundsExceeded.into());
+	}
 	if path.as_str().chars().any(char::is_control) {
 		return Err(Error::Path(path::Error::ControlChar));
 	}
@@ -2060,11 +2065,7 @@ fn publish_path(path: &Path) -> Result<(), Error> {
 /// Validate a broadcast path requested directly on a session without an origin table.
 #[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) fn validate_direct_path(path: &Path) -> Result<(), Error> {
-	publish_path(path)?;
-	if crate::path::wire_depth(path) > Path::MAX_PARTS {
-		return Err(BoundsExceeded.into());
-	}
-	Ok(())
+	publish_path(path)
 }
 
 /// Cache, budget, and stats parameters cloned from an origin for direct single-session
@@ -2230,11 +2231,11 @@ fn serves_from(entry: &RouteEntry, from: &Path, allowed: &Prefixes, exact: &Exac
 /// [`Horizon::effective`] horizon. Requesters excluding a peer some covering
 /// route passes through get a front of their own, so its failover never adopts
 /// a route flowing back through one of its readers, nor a local view a peer's
-/// route. Every other requester shares the plain front, so fronts scale with
-/// the peers in the path's route chains rather than with viewer sessions. A
-/// request naming an identity other than the path's winner, such as a relay
-/// forwarding toward the pool member its own route names, follows that
-/// identity's routes on a front of its own.
+/// route. A cluster peer or upstream always gets one of its own, whatever its routes
+/// pass through yet. Every other requester shares the plain front, so fronts scale
+/// with relays rather than with viewer sessions. A request naming an identity other
+/// than the path's winner, such as a relay forwarding toward the pool member its own
+/// route names, follows that identity's routes on a front of its own.
 type FrontKey = (Path, Horizon, Option<Identity>);
 
 /// Which routes a reader sees: the split-horizon exclusion and the local-only view.
@@ -2308,10 +2309,10 @@ impl Horizon {
 	/// session carries a hop of its own, and a viewer's never shows up in a chain, so
 	/// this is what lets viewers share a front.
 	///
-	/// Decided per request: a peer whose hop joins a chain later gets the filtered
-	/// front on its next request, while what it already reads stays on the plain
-	/// front. That cannot loop, since the peer serves our requests through its own
-	/// split horizon, which never routes back through us.
+	/// Only for [`Link::Local`] requesters: one whose hop joins a chain later gets the
+	/// filtered front on its next request, while what it already reads stays on the plain
+	/// front. A relay's request keeps its exclusion instead, since its plain front could
+	/// fail over onto that relay's own route and the two would then feed each other.
 	///
 	/// The hop cap bounds what is advertised, not what serves a request, so it never
 	/// applies here.
@@ -2858,18 +2859,18 @@ impl Mount {
 		if self.exact && !rest.is_empty() {
 			return None;
 		}
-		let resolved = self.target.join(&rest).ok()?;
-		(crate::path::wire_depth(&resolved) <= Path::MAX_PARTS).then_some(resolved)
+		crate::path::reroot(&self.target, &rest)
 	}
 
 	/// Where the origin-side absolute `path` shows on the handle, when it is at or
-	/// beneath the target. A route covering the target has no handle-side name.
+	/// beneath the target and the result fits the wire limits. A route covering the target has
+	/// no handle-side name.
 	fn name(&self, path: &Path) -> Option<Path> {
 		let rest = path.strip_prefix(&self.target)?;
 		if self.exact && !rest.is_empty() {
 			return None;
 		}
-		self.at.join(&rest).ok()
+		crate::path::reroot(&self.at, &rest)
 	}
 
 	/// Whether the origin-side absolute `path` has a handle-side name within the
@@ -3315,9 +3316,10 @@ impl Producer {
 	///
 	/// The cache never evicts a live track's newest group, so give each untrusted in-process
 	/// publisher (such as a gateway's client) a handle of its own from this. Past the limit the
-	/// publisher sheds its own cached frames in the order a session does, keeping the frame being
-	/// written and never touching another handle's; it can keep publishing. A frame still
-	/// streaming in when its group is shed loses that group, whose writer then fails.
+	/// publisher sheds its own cached frames in the order a session does, giving up tracks nobody reads
+	/// before what readers took of another, such as its catalog. It keeps the frame being written,
+	/// never touches another handle's, and can keep publishing. A frame still streaming in when
+	/// its group is shed loses that group, whose writer then fails.
 	///
 	/// Each call starts a fresh budget, replacing any this handle had, and also gives the handle
 	/// its own allowance for allocating frames in flight up front. A broadcast keeps the budget of
@@ -3547,6 +3549,12 @@ impl Producer {
 		publish_path(full).is_ok() && self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
 	}
 
+	/// How many places [`Self::forward`] files a route at `prefix` at: none it would refuse.
+	#[cfg(feature = "async")]
+	pub(crate) fn places(&self, prefix: &Path) -> usize {
+		Announcing::new(self, prefix, false).map_or(0, |announcing| announcing.prefixes.len())
+	}
+
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
@@ -3554,12 +3562,6 @@ impl Producer {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
-		}
-		// A decoded prefix and suffix are each within the wire limit, but their
-		// join might not be. Enforcing here bounds the table depth and guarantees the
-		// path can be re-encoded when forwarded.
-		if crate::path::wire_depth(&full) > Path::MAX_PARTS {
-			return Err(BoundsExceeded.into());
 		}
 		// Resolve the ingress counters once, keyed by the absolute broadcast path.
 		let ingress = self.stats.ingress(&full);
@@ -4116,9 +4118,6 @@ impl Announcing {
 	fn new(producer: &Producer, prefix: impl TryInto<Path, Error: Into<Error>>, spread: bool) -> Result<Self, Error> {
 		let requested = producer.root.join(&path::convert(prefix)?)?;
 		publish_path(&requested)?;
-		if crate::path::wire_depth(&requested) > Path::MAX_PARTS {
-			return Err(BoundsExceeded.into());
-		}
 		if !producer.scope.publishes(&requested) {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
@@ -7516,7 +7515,7 @@ impl kio::Task for FrontServe {
 						};
 					}
 				}
-				// The table moved while the serving route still wins: news for every fetched group
+				// The table moved while the serving route still wins: news for every group
 				// waiting on a route that lost it.
 				if self.front.news() != news {
 					for io in self.tracks.values() {
@@ -12756,18 +12755,20 @@ impl Consumer {
 		}
 
 		let fallback = state.resolver.is_some() && (self.horizon.node == NodeFilter::Any || self.horizon.pin.is_some());
-		// Even a table hit can later switch to a resolver target. Preserve peer
-		// exclusions for that switch, while ordinary viewers still share a front.
-		let horizon = if fallback && self.link != Link::Local {
-			Horizon {
-				max_hops: None,
-				..self.horizon
-			}
-		} else {
-			Horizon {
+		// A relay's front outlives the routes it was minted under, and may later switch to one
+		// through that relay or to a resolver target, so it keeps the exclusion from the start.
+		// Ordinary viewers still share a front.
+		let horizon = match self.link {
+			Link::Local => Horizon {
 				ingress: None,
 				..self.horizon.effective(&state.routes, &absolute)
-			}
+			},
+			Link::Peer | Link::Upstream => Horizon {
+				max_hops: None,
+				ingress: self.horizon.ingress.filter(|_| fallback),
+				exclude: self.horizon.exclude.filter(|peer| *peer != Hop::UNKNOWN),
+				..self.horizon
+			},
 		};
 
 		// Nothing serves the path: no announced broadcast and no served route.

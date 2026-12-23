@@ -3640,9 +3640,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.6.1"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5496951b4bb69b4531468ab953436f135b76d0dcf56a52ea139ce401430808d3"
+checksum = "41bb43f098719cbb30e59c07b868d4b1617835314f6af5e1862c590a12261676"
 dependencies = [
  "aes",
  "aes-kw",
@@ -4326,7 +4326,6 @@ version = "0.22.4"
 dependencies = [
  "anyhow",
  "axum",
- "axum-server",
  "base64 0.23.1",
  "bytes",
  "ctor",
@@ -4474,6 +4473,7 @@ dependencies = [
  "gstreamer-check",
  "hang",
  "kio",
+ "log",
  "moq-audio",
  "moq-mux",
  "moq-net",
@@ -4904,7 +4904,7 @@ dependencies = [
  "tracing-test",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.0",
+ "web-transport-proto 0.7.1",
  "workspace-hack",
 ]
 
@@ -4972,7 +4972,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "web-transport-proto 0.7.0",
+ "web-transport-proto 0.7.1",
  "workspace-hack",
 ]
 
@@ -9827,9 +9827,9 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d3f14c18ab78af2cec790710b7f2d161a002722bc8282dfac7755da97a717c5"
+checksum = "28f8b1596bbca983932bf7c89d8bf5b56e6479c85faf7242d5cdcab3494c91f0"
 dependencies = [
  "bytes",
  "http",
@@ -10605,6 +10605,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "indexmap 2.15.0",
+ "kodecs-h264",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",

@@ -187,6 +187,108 @@ async fn an_announce_past_the_cap_closes_the_session() {
 	}
 }
 
+/// A claim filed at two exact paths takes a slot at each, gives both back as it ends, and past
+/// the cap closes the session.
+#[kio::test]
+async fn a_claim_takes_a_slot_at_each_exact_path() {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07", "moq-transport-22"] {
+		let version: Version = version.parse().unwrap();
+		for cap in [2, 1] {
+			let client = produce_origin(1);
+			let server = produce_origin(2);
+			let paths = ["r", "r/x/1", "r/x/2"].map(|path| moq_net::Path::new(path).unwrap());
+			let mut options = MockConnectOptions::new(version);
+			options.client_publish = Some(client.consume());
+			options.server_subscribe = Some(server.scope_exact("", &paths).unwrap());
+			options.server_limits = Some(limits(cap));
+			let pair = connect_mock(options).await;
+
+			for _ in 0..3 {
+				let claim = client.claim("r/x", moq_net::origin::RouteOptions::default()).unwrap();
+				kio::clock::sleep(Duration::from_secs(1)).await;
+				drop(claim);
+				kio::clock::sleep(Duration::from_secs(1)).await;
+			}
+			let closed = futures::FutureExt::now_or_never(pair.client.closed());
+			match cap {
+				2 => assert!(closed.is_none(), "{version}: closed with {closed:?}"),
+				_ => assert!(
+					matches!(
+						closed,
+						Some(moq_net::Error::Session(moq_net::SessionError::TooManyRequests))
+					),
+					"{version}: {closed:?}"
+				),
+			}
+		}
+	}
+}
+
+/// A grant moving from one claim to another moves the slots of the places they are filed at with
+/// it, so one that fits the cap keeps the session, and one that brings back more closes it.
+#[kio::test]
+async fn a_rotated_grant_moves_slots_between_claims() {
+	for version in [
+		"moq-lite-05",
+		"moq-lite-06",
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-22",
+	] {
+		let version: Version = version.parse().unwrap();
+		let client = produce_origin(1);
+		let server = produce_origin(2);
+		// The peer is asked for `a` and `b` apart, on a stream each before moq-lite-07.
+		let paths = ["a", "a/x/1", "a/x/2", "b", "b/x/1", "b/x/2"].map(|path| moq_net::Path::new(path).unwrap());
+		let mut options = MockConnectOptions::new(version);
+		options.client_publish = Some(client.consume());
+		options.server_subscribe = Some(server.scope_exact("", &paths).unwrap());
+		// Two places for the claim the grant covers, and one for the claim it holds back.
+		options.server_limits = Some(limits(3));
+		let pair = connect_mock(options).await;
+		let authorize = |prefixes: &[&str]| {
+			let mut grant = moq_net::auth::Grant::default();
+			grant.publish = (prefixes.iter())
+				.map(|prefix| moq_net::Prefix::try_from(*prefix).unwrap())
+				.collect();
+			pair.server.auth().authorize(&grant);
+		};
+		authorize(&["a"]);
+		let _claims = ["a/x", "b/x"].map(|path| {
+			let options = moq_net::origin::RouteOptions::default();
+			client.claim(path, options).unwrap()
+		});
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		// Back and forth, since which claim moves first is up to chance.
+		for round in 0..16 {
+			for granted in ["b", "a"] {
+				authorize(&[granted]);
+				kio::clock::sleep(Duration::from_secs(1)).await;
+				let closed = futures::FutureExt::now_or_never(pair.client.closed());
+				assert!(closed.is_none(), "{version}: round {round} closed with {closed:?}");
+				let mut routes = server.consume().routes();
+				let mut listed = Vec::new();
+				while let Some(event) = futures::FutureExt::now_or_never(routes.next()).flatten() {
+					listed.push(event.announce.prefix.to_string());
+				}
+				listed.sort();
+				let expected = [1, 2].map(|place| format!("{granted}/x/{place}"));
+				assert_eq!(listed, expected, "{version}: round {round}");
+			}
+		}
+
+		authorize(&["a", "b"]);
+		let err = kio::clock::timeout(TIMEOUT, pair.client.closed())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: a grant past the cap kept the session"));
+		assert!(
+			matches!(err, moq_net::Error::Session(moq_net::SessionError::TooManyRequests)),
+			"{version}: closed with {err}"
+		);
+	}
+}
+
 /// On moq-lite-07 a forwarding peer's route takes a slot as well as each claim under it,
 /// so whatever a peer makes the route layer hold stays under the cap: here its route and
 /// first claim fill it, and the second claim closes the session.

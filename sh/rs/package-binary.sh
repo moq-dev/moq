@@ -2,14 +2,14 @@
 set -euo pipefail
 
 # Build and package a workspace binary for release.
-# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH] [--features LIST]
+# Usage: ./package-binary.sh --crate CRATE [--bin NAME] [--binary PATH]
 #   [--target TARGET] [--version VERSION] [--output DIR]
 #
 # --bin overrides the binary/command name when it differs from the crate (e.g.
 # the `moq-cli` crate ships its binary as `moq`); it defaults to the crate name.
 #
 # Builds via `nix build .#<bin>` against the flake-pinned toolchain unless
-# --binary supplies an existing build, whose Cargo features --features names. Produces
+# --binary supplies an existing build. Produces
 # <output>/<crate>-v<version>-<target>.tar.gz, named after the release tag so
 # a URL rewritten from one tag to the next still resolves; the layout matches
 # the Homebrew tap templates in .github/homebrew/Formula/.
@@ -21,14 +21,13 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 CRATE=""
 BIN=""
 BINARY=""
-FEATURES=""
 TARGET=""
 VERSION=""
 OUTPUT_DIR="dist"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --crate | --bin | --binary | --features | --target | --version | --output)
+        --crate | --bin | --binary | --target | --version | --output)
             if [[ $# -lt 2 ]]; then
                 echo "Error: $1 requires a value" >&2
                 exit 1
@@ -37,7 +36,6 @@ while [[ $# -gt 0 ]]; do
                 --crate) CRATE="$2" ;;
                 --bin) BIN="$2" ;;
                 --binary) BINARY="$2" ;;
-                --features) FEATURES="$2" ;;
                 --target) TARGET="$2" ;;
                 --version) VERSION="$2" ;;
                 --output) OUTPUT_DIR="$2" ;;
@@ -45,7 +43,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h | --help)
-            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--features LIST] [--target TARGET] [--version VERSION] [--output DIR]"
+            echo "Usage: $0 --crate CRATE [--bin NAME] [--binary PATH] [--target TARGET] [--version VERSION] [--output DIR]"
             exit 0
             ;;
         *)
@@ -149,13 +147,10 @@ if [[ -f "$CRATE_DIR/README.md" ]]; then
 fi
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$PACKAGE_DIR/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$PACKAGE_DIR/"
-# Binary redistributions must carry the notices of the third-party code they link:
-# the nix package's own, or those of the prebuilt binary's crates.
-if [[ -n "${RESULT_LINK:-}" ]]; then
-    cp "$RESULT_LINK/share/doc/$CRATE/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
-else
-    "$WORKSPACE_DIR/sh/notices.sh" generate --crate "$CRATE" --target "$TARGET" --features "$FEATURES" \
-        --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+# moq-cli links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
+# redistributions must carry.
+if [[ "$CRATE" == moq-cli ]]; then
+    cp "$WORKSPACE_DIR/LICENSE-OPUS" "$WORKSPACE_DIR/LICENSE-IJG" "$PACKAGE_DIR/"
 fi
 
 mkdir -p "$OUTPUT_DIR"

@@ -2741,6 +2741,82 @@ async fn namespaces_past_the_cap_close_the_session() {
 	subscriber.start_announce(b, last, Admit::Session(None)).unwrap();
 }
 
+/// A namespace above several prefixes of the origin's scope takes a slot at each, gives them all
+/// back as it ends, and takes none when they run past the cap.
+#[kio::test]
+async fn a_namespace_takes_a_slot_at_each_place() {
+	let mut subscriber = subscriber_with_tracks(&[]);
+	let prefixes = (["r/a", "r/b", "r/c"].into_iter())
+		.map(|prefix| crate::Prefix::try_from(prefix).unwrap())
+		.collect();
+	subscriber.origin = subscriber.origin.scope("", &prefixes).unwrap();
+	subscriber.announces = crate::session::Slots::new(3);
+	let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).unwrap();
+	let path = crate::Path::from_static("r");
+
+	let first = advert(&subscriber);
+	let id = (subscriber.start_announce(path.clone(), first, Admit::Session(None))).unwrap();
+	assert_eq!(subscriber.announces.available(), 0);
+	subscriber.stop_announce(path.clone(), id, false, true).unwrap();
+	assert_eq!(subscriber.announces.available(), 3);
+
+	subscriber.announces = crate::session::Slots::new(2);
+	let over = advert(&subscriber);
+	assert!(matches!(
+		subscriber.start_announce(path, over, Admit::Session(None)),
+		Err(Error::TooManyRequests)
+	));
+	assert_eq!(subscriber.announces.available(), 2);
+}
+
+/// A limit moving from one namespace to another gives back the places of the first before the
+/// other takes its own, whether the other was held back or arrives before anything saw the change.
+#[kio::test]
+async fn a_moved_limit_gives_back_slots_before_taking_them() {
+	let mut subscriber = subscriber_with_tracks(&[]);
+	let prefixes = (["a/1", "a/2", "b/1", "b/2"].into_iter())
+		.map(|prefix| crate::Prefix::try_from(prefix).unwrap())
+		.collect();
+	subscriber.origin = subscriber.origin.scope("", &prefixes).unwrap();
+	subscriber.announces = crate::session::Slots::new(3);
+	let auth = subscriber.auth.clone();
+	let authorize = |prefix: &str| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from(prefix).unwrap().into();
+		auth.handle().authorize(&grant);
+	};
+	let advert = |subscriber: &Subscriber| subscriber.route(None, &cluster::Peer::default()).unwrap();
+	let attached = |subscriber: &Subscriber| {
+		let state = subscriber.state.lock();
+		let mut attached: Vec<_> = (state.broadcasts.iter())
+			.filter(|(_, entry)| entry.dynamic.is_some())
+			.map(|(path, _)| path.to_string())
+			.collect();
+		attached.sort();
+		attached
+	};
+
+	authorize("a");
+	let a = advert(&subscriber);
+	(subscriber.start_announce(crate::Path::from_static("a"), a, Admit::Session(None))).unwrap();
+	assert_eq!(subscriber.announces.available(), 1);
+
+	// `b` arrives under the new limit, before the task following it runs.
+	authorize("b");
+	let b = advert(&subscriber);
+	(subscriber.start_announce(crate::Path::from_static("b"), b, Admit::Session(None))).unwrap();
+	assert_eq!(attached(&subscriber), ["b"]);
+	assert_eq!(subscriber.announces.available(), 0);
+
+	let mut epoch = 0;
+	for prefix in ["a", "b", "a"] {
+		authorize(prefix);
+		assert!(subscriber.poll_limit(&mut epoch, &kio::Waiter::noop()).is_pending());
+		assert_eq!(attached(&subscriber), [prefix]);
+		assert_eq!(subscriber.announces.available(), 0);
+	}
+}
+
 /// Changing liveness touches only the active route, and withdrawing a newer advert
 /// restores the older one at the current liveness.
 #[kio::test]

@@ -44,6 +44,37 @@ fn targets_refuse_what_they_cannot_apply() {
 	}
 }
 
+#[test]
+fn retina_never_logs_a_camera_url() {
+	let mut directives = vec![
+		"trace",
+		"retina=trace",
+		"trace,retina::client=trace,retina::client::parse=trace,retina::client::teardown=trace",
+	];
+	if cfg!(feature = "env-filter") {
+		// A field makes a directive outrank any that names only a target.
+		directives.push(
+			"trace,retina::client[{message}]=trace,retina::client::parse[{message}]=trace,retina::client::teardown[{message}]=trace",
+		);
+	}
+	for rust_log in directives {
+		let written = Output::default();
+		let _guard = subscribe_with(&written, false, Some(rust_log));
+		macro_rules! refused {
+			($($target:literal)*) => {$(
+				assert!(!log::log_enabled!(target: $target, log::Level::Warn), "{rust_log}: {}", $target);
+				log::warn!(target: $target, "rtsp://cam/?token=s3cret");
+				assert_eq!(written.take(), "", "{rust_log}: {}", $target);
+				log::error!(target: $target, "still logged");
+				assert!(written.take().contains("still logged"), "{rust_log}: {}", $target);
+			)*};
+		}
+		refused!("retina::client" "retina::client::parse" "retina::client::teardown");
+		log::warn!(target: "retina::codec::h264", "bad SPS");
+		assert!(written.take().contains("bad SPS"), "{rust_log}");
+	}
+}
+
 fn redact(url: &str) -> String {
 	RedactedUrl::new(&Url::parse(url).unwrap()).to_string()
 }
@@ -97,9 +128,17 @@ impl Output {
 
 /// Log this thread through what [`Log::init`] installs, into `written`.
 fn subscribe(written: &Output, ansi: bool) -> tracing::subscriber::DefaultGuard {
+	subscribe_with(written, ansi, None)
+}
+
+/// [`subscribe`], for a `RUST_LOG` value.
+fn subscribe_with(written: &Output, ansi: bool, rust_log: Option<&str>) -> tracing::subscriber::DefaultGuard {
 	let writer = written.clone();
 	let layer = output(move || writer.clone()).with_ansi(ansi);
-	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+	Log::new(tracing::Level::DEBUG)
+		.subscriber(rust_log, layer)
+		.unwrap()
+		.set_default()
 }
 
 /// Log this thread through `tracing-subscriber`'s own format, into `written`.
@@ -108,7 +147,10 @@ fn subscribe_plain(written: &Output, ansi: bool) -> tracing::subscriber::Default
 	let layer = tracing_subscriber::fmt::layer()
 		.with_writer(move || writer.clone())
 		.with_ansi(ansi);
-	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+	Log::new(tracing::Level::DEBUG)
+		.subscriber(None, layer)
+		.unwrap()
+		.set_default()
 }
 
 /// An error whose message and source both come from a peer.
@@ -185,14 +227,94 @@ fn a_span_field_stays_on_one_line() {
 	}
 }
 
-/// Everything but a line break reads as `tracing-subscriber` writes it: colours, and its own
+/// Each `(control, escaped)` pair a peer can send to drive a terminal.
+const CONTROLS: [(&str, &str); 7] = [
+	("\x1b[31m", "\\x1b[31m"),
+	("\x1b]0;title\x07", "\\x1b]0;title\\x07"),
+	("\0", "\\x00"),
+	("\x0e", "\\x0e"),
+	("\x7f", "\\x7f"),
+	("\u{85}", "\\u{85}"),
+	("\u{9b}31m", "\\u{9b}31m"),
+];
+
+/// Assert `written` holds `count` copies of the escaped hostile value, and no control character
+/// but our own colours, which it has only with `ansi`.
+fn assert_escaped(written: &str, escaped: &str, count: usize, ansi: bool) {
+	let line = written.strip_suffix('\n').expect("the event ends its line");
+	assert_eq!(line.matches(&format!("demo{escaped}END")).count(), count, "{written:?}");
+	assert_eq!(line.contains('\x1b'), ansi, "{written:?}");
+	// The styles the formatter uses for a level, a name, and punctuation.
+	let ours = ["\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[3m", "\x1b[32m"];
+	let rest = ours
+		.iter()
+		.fold(line.to_string(), |line, style| line.replace(style, ""));
+	assert!(!rest.contains(char::is_control), "{written:?}");
+}
+
+#[test]
+fn a_field_cannot_drive_the_terminal() {
+	/// A `Debug` that writes its text as is, a character at a time.
+	struct Raw<'a>(&'a str);
+
+	impl std::fmt::Debug for Raw<'_> {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			self.0.chars().try_for_each(|c| std::fmt::Write::write_char(f, c))
+		}
+	}
+
+	for ansi in [false, true] {
+		for (raw, escaped) in CONTROLS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}END");
+			tracing::info!("{hostile}");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = %hostile, "display");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = ?format_args!("{hostile}"), "debug");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+			tracing::info!(path = ?Raw(&hostile), "custom debug");
+			assert_escaped(&written.take(), escaped, 1, ansi);
+
+			// `str`'s own `Debug` already escaped these, and they aren't escaped twice.
+			let debug = format!("{raw:?}");
+			tracing::info!(path = ?hostile, "debug str");
+			assert_escaped(&written.take(), debug.trim_matches('"'), 1, ansi);
+			tracing::info!(path = hostile.as_str(), "str");
+			assert_escaped(&written.take(), debug.trim_matches('"'), 1, ansi);
+
+			let err = Refused(hostile.clone(), io::Error::other(hostile));
+			tracing::info!(error = &err as &(dyn std::error::Error + 'static), "error");
+			assert_escaped(&written.take(), escaped, 2, ansi);
+		}
+	}
+}
+
+#[test]
+fn a_span_field_cannot_drive_the_terminal() {
+	for ansi in [false, true] {
+		for (raw, escaped) in CONTROLS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}END");
+			let span = tracing::info_span!("session", path = %hostile, track = tracing::field::Empty);
+			span.record("track", tracing::field::display(&hostile));
+			let _entered = span.enter();
+			tracing::info!("in the span");
+			assert_escaped(&written.take(), escaped, 2, ansi);
+		}
+	}
+}
+
+/// Everything but a control character reads as `tracing-subscriber` writes it: colours, and its own
 /// escaping of a message's control characters.
 #[test]
 fn other_output_is_unchanged() {
 	fn log() {
 		let err = Refused("demo".into(), io::Error::other("gone"));
 		let _entered = tracing::info_span!("session", id = 7, path = %"demo/caf\u{e9}").entered();
-		tracing::warn!(path = %"demo", track = ?"a\nb", error = &err as &(dyn std::error::Error + 'static), "refused");
+		tracing::warn!(path = %"demo\ttab", track = ?"a\nb", error = &err as &(dyn std::error::Error + 'static), "refused");
 		tracing::info!("literal \\n and \x1b[31mred\x07 \u{85}");
 		tracing::debug!(count = 3);
 	}

@@ -321,6 +321,7 @@ impl<const N: usize> Credit<N> {
 						data: Bytes::from_static(&[0]),
 					},
 					1,
+					&mut pending,
 				)
 				.unwrap();
 			}

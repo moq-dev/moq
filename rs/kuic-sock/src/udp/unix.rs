@@ -29,7 +29,7 @@ pub struct UdpSocketState {
 	gro_segments: usize,
 	may_fragment: bool,
 
-	/// True if we have received EINVAL error from `sendmsg` system call at least once.
+	/// True once a send that `sendmsg` refused went through without its `IP_TOS` cmsg.
 	///
 	/// If enabled, we assume that old kernel is used and switch to fallback mode.
 	/// In particular, we do not use IP_TOS cmsg_type in this case,
@@ -228,12 +228,12 @@ impl UdpSocketState {
 		self.may_fragment
 	}
 
-	/// Returns true if we previously got an EINVAL error from `sendmsg` syscall.
+	/// Returns true if a refused send previously went through without its `IP_TOS` cmsg.
 	pub(crate) fn sendmsg_einval(&self) -> bool {
 		self.sendmsg_einval.load(Ordering::Relaxed)
 	}
 
-	/// Sets the flag indicating we got EINVAL error from `sendmsg` syscall.
+	/// Records that a refused send went through without its `IP_TOS` cmsg.
 	#[cfg(not(any(apple, target_os = "openbsd", target_os = "netbsd")))]
 	fn set_sendmsg_einval(&self) {
 		self.sendmsg_einval.store(true, Ordering::Relaxed)
@@ -276,6 +276,8 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 	let mut iovec: libc::iovec = unsafe { mem::zeroed() };
 	let mut cmsgs = cmsg::Aligned([0u8; cmsg::LEN]);
 	let dst_addr = socket2::SockAddr::from(transmit.destination);
+	let mut sendmsg_einval = state.sendmsg_einval();
+	let mut retried = false;
 	prepare_msg(
 		transmit,
 		&dst_addr,
@@ -283,13 +285,17 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 		&mut iovec,
 		&mut cmsgs,
 		encode_src_ip,
-		state.sendmsg_einval(),
+		sendmsg_einval,
 	);
 
 	loop {
 		let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
 
 		if n >= 0 {
+			// The same datagram went through without `IP_TOS`, so that is what was refused.
+			if retried {
+				state.set_sendmsg_einval();
+			}
 			return Ok(());
 		}
 
@@ -303,26 +309,25 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 				// offers no easy way for us to detect this short of an EIO or sometimes EINVAL
 				// when we try to actually send datagrams using it.
 				#[cfg(any(target_os = "linux", target_os = "android"))]
-				if let Some(libc::EIO) | Some(libc::EINVAL) = e.raw_os_error() {
-					// Prevent new transmits from being scheduled using GSO.
-					if state.max_gso_segments.swap(1, Ordering::Relaxed) > 1 {
-						crate::udp::log::info!("`libc::sendmsg` failed with {e}; halting segmentation offload");
-					}
-
+				if let Some(libc::EIO) | Some(libc::EINVAL) = e.raw_os_error()
+					&& let Some(segment_size) = transmit.effective_segment_size()
+				{
 					// Immediately retry this batch as individual datagrams rather than waiting
 					// for the upper layer to time out and retransmit. This includes GSO batches
 					// built before offload was halted. The individual sends carry no
 					// `UDP_SEGMENT`, so a repeated failure falls through below instead of
 					// recursing.
-					if let Some(segment_size) = transmit.effective_segment_size() {
-						return send_individual_datagrams(state, io, transmit, segment_size);
-					}
+					return send_individual_datagrams(state, io, transmit, segment_size);
 				}
 
-				// Some arguments to `sendmsg` are not supported. Switch to
-				// fallback mode and retry if we haven't already.
-				if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EIO)) && !state.sendmsg_einval() {
-					state.set_sendmsg_einval();
+				// Some arguments to `sendmsg` are not supported. Retry without `IP_TOS` if this
+				// send carried it.
+				if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EIO))
+					&& !sendmsg_einval
+					&& is_ipv4(transmit.destination)
+				{
+					sendmsg_einval = true;
+					retried = true;
 					prepare_msg(
 						transmit,
 						&dst_addr,
@@ -330,7 +335,7 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 						&mut iovec,
 						&mut cmsgs,
 						encode_src_ip,
-						state.sendmsg_einval(),
+						sendmsg_einval,
 					);
 					continue;
 				}
@@ -341,8 +346,9 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 	}
 }
 
+/// Resends a refused GSO batch one datagram at a time, halting offload once one goes through.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn send_individual_datagrams(
+fn send_individual_datagrams(
 	state: &UdpSocketState,
 	io: SockRef<'_>,
 	transmit: &Transmit<'_>,
@@ -360,6 +366,11 @@ pub(super) fn send_individual_datagrams(
 			src_ip: transmit.src_ip,
 		};
 		send(state, io, &transmit)?;
+
+		// Segmentation is what was refused only if the datagrams go out alone.
+		if state.max_gso_segments.swap(1, Ordering::Relaxed) > 1 {
+			crate::udp::log::info!("GSO send rejected; halting segmentation offload");
+		}
 	}
 
 	Ok(())
@@ -456,6 +467,11 @@ pub(crate) fn recv_single(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &m
 	Ok(1)
 }
 
+/// True for IPv4 or IPv4-mapped IPv6, whose ECN mark travels in `IP_TOS`.
+fn is_ipv4(destination: SocketAddr) -> bool {
+	destination.ip().to_canonical().is_ipv4()
+}
+
 fn prepare_msg(
 	transmit: &Transmit<'_>,
 	dst_addr: &socket2::SockAddr,
@@ -488,10 +504,7 @@ fn prepare_msg(
 	hdr.msg_controllen = cmsg::LEN as _;
 	let mut encoder = unsafe { cmsg::Encoder::new(hdr) };
 	let ecn = transmit.ecn.map_or(0, |x| x as libc::c_int);
-	// True for IPv4 or IPv4-Mapped IPv6
-	let is_ipv4 = transmit.destination.is_ipv4()
-		|| matches!(transmit.destination.ip(), IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some());
-	if is_ipv4 {
+	if is_ipv4(transmit.destination) {
 		if !sendmsg_einval {
 			#[cfg(not(target_os = "netbsd"))]
 			{
@@ -566,6 +579,9 @@ fn prepare_recv(
 ///
 /// `flags` are the `msg_flags` the kernel returned. `MSG_CTRUNC` keeps the datagram with the
 /// metadata that fit: losing metadata beats losing the packet.
+///
+/// A datagram from source port 0 is dropped, since no reply can reach it. It decodes as empty so
+/// the rest of the batch keeps its place in the caller's buffers.
 pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 	name: &libc::sockaddr_storage,
 	hdr: &M,
@@ -581,6 +597,8 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 			);
 		});
 	}
+	let addr = decode_socket_addr(name)?;
+	let len = if addr.port() == 0 { 0 } else { len };
 	let mut ctrl = ControlMetadata {
 		ecn_bits: 0,
 		dst_ip: None,
@@ -597,7 +615,7 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 	Ok(RecvMeta {
 		len,
 		stride: ctrl.stride,
-		addr: decode_socket_addr(name)?,
+		addr,
 		ecn: EcnCodepoint::from_bits(ctrl.ecn_bits),
 		dst_ip: ctrl.dst_ip,
 		interface_index: ctrl.interface_index,
@@ -915,6 +933,33 @@ mod tests {
 				assert_eq!(meta.interface_index, Some(loopback), "{case}");
 			}
 		}
+	}
+
+	/// A datagram from source port 0 carries nothing to the caller, since no reply can reach it.
+	#[test]
+	fn source_port_zero_is_dropped() {
+		let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+		receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+		sender.send_to(b"hello", receiver.local_addr().unwrap()).unwrap();
+
+		let mut buf = [0u8; 16];
+		let mut iov = IoSliceMut::new(&mut buf);
+		// SAFETY: an all-zero `sockaddr_storage` is a valid value.
+		let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
+		let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
+		// SAFETY: all-zero is a valid `msghdr`.
+		let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
+		prepare_recv(&mut iov, &mut name, &mut ctrl, &mut hdr);
+		// SAFETY: `prepare_recv` pointed `hdr` at buffers that outlive the call.
+		let len = retry_if_interrupted(|| unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut hdr, 0) }).unwrap();
+		assert_eq!(decode_recv(&name, &hdr, hdr.msg_flags, len as usize).unwrap().len, 5);
+
+		// Binding cannot choose port 0, so rewrite the address the kernel reported.
+		// SAFETY: the kernel wrote a `sockaddr_in` for this IPv4 socket.
+		unsafe { (*(&raw mut name).cast::<libc::sockaddr_in>()).sin_port = 0 };
+		let meta = decode_recv(&name, &hdr, hdr.msg_flags, len as usize).unwrap();
+		assert_eq!((meta.len, meta.stride), (0, 0));
 	}
 
 	#[test]

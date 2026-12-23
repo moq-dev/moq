@@ -992,3 +992,50 @@ test("draft-07's SUBSCRIBE_START says the largest before any group arrives", asy
 	expect(await reader.largest()).toEqual({ group: 4n, frame: 2 });
 	reader.close();
 });
+
+// A publisher opens one stream per group on a subscription, so a second is refused rather than
+// waiting on the first, which goes on. Mirrors the Rust `a_second_stream_for_a_carried_group_is_refused`.
+test.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
+	"%p: a second stream for a group its subscription carries is refused",
+	async (version) => {
+		const { subscriber, reader, respond } = await subscribed(version);
+		await respond({ start: answer(version, 0n) });
+		const first = groupStream(subscriber, 0n);
+		first.write("0.0");
+		await settle();
+		for (let i = 0; i < 4; i++) {
+			const again = groupStream(subscriber, 0n);
+			// Refused, unread, while the first is still open.
+			await again.handled;
+		}
+		first.write("0.1");
+		first.finish();
+		await first.handled;
+		expect(await readAll(await reader.recvGroup())).toEqual(["0.0", "0.1"]);
+		reader.close();
+		subscriber.close();
+	},
+);
+
+// A group whose stream arrived after its verdict takes the verdict back, so the publisher giving
+// it up again is news. Before lite-07, where such a stream is still read.
+test("lite-06 a verdict counts again once the group arrived", async () => {
+	const { subscriber, reader, respond } = await subscribed(Version.DRAFT_06, GRACE, { start: 0n });
+	await respond({ start: answer(Version.DRAFT_06, 0n) });
+	const drop = { drop: new SubscribeDrop({ start: 0n, end: 3n }) };
+	await respond(drop);
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 0n, 3n)).toMatchObject({ start: 0n, end: 3n });
+	const group = groupStream(subscriber, 1n);
+	group.write("1.0");
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
+	await respond(drop);
+	await settle();
+	group.reset();
+	await group.handled;
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toMatchObject({ start: 1n, end: 2n });
+	reader.close();
+	subscriber.close();
+});

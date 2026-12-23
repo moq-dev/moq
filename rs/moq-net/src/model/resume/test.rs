@@ -1745,7 +1745,7 @@ fn a_failed_group_ends_once_no_route_will_serve_it() {
 }
 
 /// A failed group's own route refusing the rest ends it with that refusal, unless the
-/// refusal is itself a delivery failure: then it waits for the next route.
+/// refusal is itself a route failure: then it waits for the next route.
 #[test]
 #[cfg(feature = "async")]
 fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
@@ -1843,6 +1843,180 @@ fn an_unroutable_group_waits_for_another_route() {
 	}
 }
 
+/// A subscribed group cut by one route after another continues from the third once that route
+/// gets its content back: a refusal that may pass waits for news of the route, which neither
+/// replaces the copy nor wakes anything else.
+#[test]
+#[cfg(feature = "async")]
+fn a_group_cut_twice_asks_the_third_route_again_on_news() {
+	for refusal in [Error::Stream(StreamError::Unroutable), Error::IdleTimeout] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let all = track::Range::ALL.with_order(track::Order::Ascending);
+		let all = Subscription::default().with_ranges([all]);
+		let sub = logical.consume().subscribe(all).now_or_never().unwrap().unwrap();
+		let mut ordered = sub.ordered();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let Poll::Ready(Ok(Some(track::Item::Group(mut reading)))) = ordered.poll_next_item(&kio::Waiter::noop())
+		else {
+			panic!("the group")
+		};
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+		open.handle().abort(Error::Stream(StreamError::Unroutable)).unwrap();
+
+		let b = copy();
+		let mut rest = b.create_empty(group::Info { start: 0 }).unwrap();
+		rest.start_at(1).unwrap();
+		rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+		routes.serve(b.consume());
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		rest.handle().abort(Error::Stream(StreamError::Unroutable)).unwrap();
+
+		let c = copy();
+		let requests = c.requests();
+		routes.serve(c.consume());
+		let wake = Arc::new(Wake::default());
+		let waker = wake.clone().into();
+		let mut cx = std::task::Context::from_waker(&waker);
+		{
+			let mut next = std::pin::pin!(reading.read_frame());
+			assert!(next.as_mut().poll(&mut cx).is_pending());
+			let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+			assert_eq!((request.key(), request.frame_start()), (0, 2));
+			request.reject(refusal.clone());
+			assert!(next.as_mut().poll(&mut cx).is_pending(), "{refusal:?}");
+			assert!(requests.requested_fill_group().now_or_never().is_none(), "no news yet");
+
+			wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+			routes.news();
+			assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed), "{refusal:?}");
+			assert!(next.as_mut().poll(&mut cx).is_pending());
+			let request = requests
+				.requested_fill_group()
+				.now_or_never()
+				.unwrap_or_else(|| panic!("{refusal:?}: asked again on news"))
+				.unwrap();
+			let mut rest = request.accept(None).unwrap().expect("a fresh group");
+			rest.write_frame(Frame::new(ts(2), b"c".as_ref())).unwrap();
+			rest.finish().unwrap();
+			let Poll::Ready(frame) = next.as_mut().poll(&mut cx) else {
+				panic!("{refusal:?}: the rest")
+			};
+			assert_eq!(&frame.unwrap().unwrap().payload[..], b"c");
+		}
+		assert_eq!(read(&mut reading), None);
+	}
+}
+
+/// A group its route evicts while the subscription lives on is asked for again each time that
+/// route has news, however often it was still between routes, which costs no attempt. News from
+/// before the loss counts too: it may have overtaken the reset.
+#[test]
+#[cfg(feature = "async")]
+fn an_evicted_group_asks_its_route_again_on_news() {
+	for (fetched, reset, staged) in [
+		(false, StreamError::TooFarBehind, false),
+		(true, StreamError::TooFarBehind, false),
+		(false, StreamError::Unroutable, false),
+		// The news came while the copy's info was in flight, after the route was asked.
+		(false, StreamError::Unroutable, true),
+	] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		let requests = a.requests();
+		if staged {
+			let asked = routes.stage(a.consume());
+			routes.news();
+			routes.splice(a.consume(), asked);
+		} else {
+			routes.serve(a.consume());
+		}
+		let mut sub = history(&logical);
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		if reset == StreamError::Unroutable && !staged {
+			routes.news();
+		}
+		let mut reading = match fetched {
+			true => logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap(),
+			false => recv(&mut sub),
+		};
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+		open.handle().abort(Error::Stream(reset.clone())).unwrap();
+		assert!(reading.read_frame().now_or_never().is_none());
+		let ask = |context: &str| {
+			let request = requests.requested_fill_group().now_or_never();
+			request
+				.unwrap_or_else(|| panic!("fetched={fetched}, {reset:?}, staged={staged}: {context}"))
+				.unwrap()
+		};
+		for _ in 0..4 {
+			ask("asked").reject(Error::Stream(StreamError::Unroutable));
+			let res = reading.read_frame().now_or_never();
+			assert!(res.is_none(), "fetched={fetched}, {reset:?}, staged={staged}: {res:?}");
+			assert!(requests.requested_fill_group().now_or_never().is_none(), "no news yet");
+			routes.news();
+			assert!(reading.read_frame().now_or_never().is_none());
+		}
+		let mut rest = ask("asked on the last news").accept(None).unwrap().expect("a group");
+		rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+		rest.finish().unwrap();
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut reading), None);
+	}
+}
+
+/// A request that fails on a route still serving is no loss of that route, so no news follows:
+/// it is asked once more at once, and failing again is the route's verdict.
+#[test]
+#[cfg(feature = "async")]
+fn a_request_failing_on_a_serving_route_is_asked_once_more() {
+	for (fetched, recovers) in [(false, false), (true, false), (false, true), (true, true)] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		let requests = a.requests();
+		routes.serve(a.consume());
+		let mut sub = history(&logical);
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let mut reading = match fetched {
+			true => logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap(),
+			false => recv(&mut sub),
+		};
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+		open.handle().abort(Error::Stream(StreamError::TooFarBehind)).unwrap();
+		assert!(reading.read_frame().now_or_never().is_none());
+		let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		request.reject(Error::Stream(StreamError::Internal));
+		assert!(reading.read_frame().now_or_never().is_none(), "fetched={fetched}");
+		let request = requests.requested_fill_group().now_or_never();
+		let request = request.expect("asked once more").unwrap();
+		if recovers {
+			let mut rest = request.accept(None).unwrap().expect("a group");
+			rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+			rest.finish().unwrap();
+			assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+			assert_eq!(read(&mut reading), None);
+			continue;
+		}
+		request.reject(Error::Stream(StreamError::Cancel));
+		let res = reading.read_frame().now_or_never();
+		assert!(
+			matches!(res, Some(Err(Error::Stream(StreamError::Cancel)))),
+			"fetched={fetched}: {res:?}"
+		);
+		assert!(
+			requests.requested_fill_group().now_or_never().is_none(),
+			"past the limit"
+		);
+	}
+}
+
 /// A failed group no front is left to move ends once the serving route refuses the rest
 /// and its subscription will not deliver the group either, even when that refusal is a
 /// delivery failure: no next route will come. It waits while the fetch is unanswered, or
@@ -1911,7 +2085,7 @@ fn a_finished_tracks_fetch_moves_off_a_dying_route() {
 		open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		assert!(fetched.read_frame().now_or_never().is_none(), "rerouted={rerouted}");
 		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-		request.reject(Error::Stream(StreamError::Cancel));
+		request.reject(Error::IdleTimeout);
 		assert!(fetched.read_frame().now_or_never().is_none(), "rerouted={rerouted}");
 
 		if !rerouted {
@@ -10991,4 +11165,116 @@ fn the_last_routes_lost_group_is_a_gap() {
 			"cut {cut}: {items:?}"
 		);
 	}
+}
+
+/// A front's reader ends with a retryable error once its route leaves more starts between its
+/// groups unnamed than a reader may remember, and a new subscription reads on.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_past_the_limit_end_a_front_reader() {
+	let limit = crate::model::record::MAX_GAPS as u64;
+	let routes = Producer::new();
+	let logical = track::RouteRequest::new(Arc::new(broadcast::Info::default()), "test", routes.consume())
+		.accept(crate::track::Info::timed());
+	let source = track::Producer::new(
+		Arc::new(broadcast::Info::default()),
+		"test",
+		crate::track::Info::timed(),
+	);
+	source.received();
+	source.proven();
+	routes.serve(source.consume());
+	let subscribe = || match logical
+		.consume()
+		.subscribe(Subscription::default().with_max(None))
+		.poll_ok(&kio::Waiter::noop())
+	{
+		Poll::Ready(Ok(sub)) => sub,
+		_ => panic!("logical subscription should resolve"),
+	};
+	let write = |key| {
+		let frame = Frame::new(ts(key), &b"x"[..]);
+		source.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+	};
+	let mut sub = subscribe();
+	let mut ended = None;
+	for n in 0..2 * limit {
+		write(2 * n);
+		match sub.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, 2 * n),
+			Poll::Ready(Err(err)) => {
+				ended = Some((n, err));
+				break;
+			}
+			_ => panic!("group {n} is unread"),
+		}
+	}
+	let (n, err) = ended.expect("the reader ends");
+	assert!(n > limit, "ended after {n} groups");
+	assert!(err.transient(), "{err}");
+
+	let mut again = subscribe();
+	assert!(matches!(
+		again.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(group))) if group.start == 2 * n
+	));
+	write(2 * n + 2);
+	assert!(matches!(
+		again.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(group))) if group.start == 2 * n + 2
+	));
+}
+
+/// Only the serving copy accounts for a gap: once a route failed over, what the old copy counted
+/// as accounted for stays open for the new route to deliver.
+#[test]
+#[cfg(feature = "async")]
+fn only_the_serving_copy_accounts_for_a_gap() {
+	use crate::model::record::Gap;
+	let routes = Producer::new();
+	let logical = track::RouteRequest::new(Arc::new(broadcast::Info::default()), "test", routes.consume())
+		.accept(crate::track::Info::timed());
+	let source = || {
+		let source = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		source.received();
+		source.proven();
+		for key in [0, 10] {
+			let frame = Frame::new(ts(key), &b"x"[..]);
+			source.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+		}
+		source
+	};
+	let first = source();
+	// Skips past what a track retains leave the lowest accounted for, with no verdict held.
+	let last = 100 + 4 * track::MAX_FINAL_RUNS as u64;
+	first.skip_groups(5..6);
+	for key in (100..last).step_by(2) {
+		first.skip_groups(key..key + 1);
+	}
+	routes.serve(first.consume());
+	let mut sub = match logical
+		.consume()
+		.subscribe(Subscription::default().with_max(None))
+		.poll_ok(&kio::Waiter::noop())
+	{
+		Poll::Ready(Ok(sub)) => sub,
+		_ => panic!("logical subscription should resolve"),
+	};
+	let look = |sub: &track::Subscriber| {
+		let mut gaps = [(5..6, Gap::Open)];
+		sub.look_up_gaps(&mut gaps);
+		gaps[0].1
+	};
+	let _ = recv(&mut sub);
+	assert_eq!(look(&sub), Gap::Given);
+
+	let second = source();
+	routes.serve(second.consume());
+	let _newer = second.create_group(Frame::new(ts(20), &b"x"[..])).unwrap();
+	assert_eq!(recv(&mut sub).start, 20);
+	assert_eq!(look(&sub), Gap::Open);
 }

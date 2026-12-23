@@ -90,7 +90,7 @@ fn route(origin: u64, via: u64, cost: Metric) -> Msg<u64, Run> {
 
 /// Attributes with an epoch and a distance, as a restarted publisher's claims, or a
 /// broader claim presented at a narrower path, carry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Run {
 	epoch: u64,
 	above: u64,
@@ -2427,4 +2427,5 @@ fn a_reshape_costs_what_moves_not_what_stays() {
 	assert_eq!(work(10), work(1_000));
 }
 
+mod copies;
 mod limits;

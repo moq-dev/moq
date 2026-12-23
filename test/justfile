@@ -330,10 +330,10 @@ mixed-cache *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
-# Play the live HLS conformance ladder in Chrome over a rate-limited link.
+# Play live HLS in Chrome: the conformance ladder over a rate-limited link, then low latency.
 hls-player:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-hls --test integration --run-ignored only -E 'test(=player::playback)'
+    just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
 
 # The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use klaw::{Disabled, Explore, Machine};
 
-use super::{At, Cursor, Cutting, Id, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
+use super::{At, Cursor, Cutting, Expiry, Id, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
 use crate::export::grid::Groups;
 
 /// Every segment lasts two seconds.
@@ -108,6 +108,8 @@ type Frozen = (u64, u64, Vec<Row>, bool, bool);
 #[derive(Clone)]
 struct Window {
 	duration: Duration,
+	/// Media expires sooner than the window lasts.
+	expiry: Option<Expiry>,
 	state: State,
 	closed: bool,
 	/// Every row appended from position `base` on: none before it is reachable anymore.
@@ -137,6 +139,7 @@ fn row(segment: u64, media: bool) -> Row {
 		media: pts,
 		end: LENGTH * (segment as u32 + 1),
 		discontinuity: 0,
+		broken: false,
 		stop: !media,
 		complete: media,
 		content: None,
@@ -154,12 +157,18 @@ fn frozen(live: &Producer) -> Frozen {
 	)
 }
 
+/// The oldest position held, for the playlist or only for a recording.
+fn oldest(state: &State) -> u64 {
+	let first = state.produced - state.rows.len() as u64;
+	state.retained.iter().map(|(at, _)| *at).fold(first, u64::min)
+}
+
 fn reader(state: &State) -> Reader {
 	Reader {
 		cursor: Cursor::open(state),
 		epoch: state.resets,
 		opened: state.produced,
-		expected: state.produced - state.rows.len() as u64,
+		expected: oldest(state),
 		emitted: None,
 		read: false,
 		done: false,
@@ -175,6 +184,7 @@ impl Window {
 		let state = live.state.read().clone();
 		Self {
 			duration,
+			expiry: None,
 			reader: None,
 			state,
 			closed: false,
@@ -188,9 +198,9 @@ impl Window {
 		}
 	}
 
-	/// The oldest position any cursor may still reach: one opening now starts at the window's.
+	/// The oldest position any cursor may still reach: one opening now starts at the oldest held.
 	fn reachable(&self) -> u64 {
-		let first = self.state.produced - self.state.rows.len() as u64;
+		let first = oldest(&self.state);
 		(self.reader.iter())
 			.filter(|reader| !reader.done)
 			.map(|reader| reader.expected)
@@ -213,7 +223,7 @@ impl Window {
 	}
 
 	fn push(&mut self, live: &Producer, segment: u64, media: bool) {
-		live.push(row(segment, media), self.duration);
+		live.push_all([row(segment, media)], self.duration, self.expiry);
 		let state = live.state.read();
 		// A finished window refuses the row.
 		if state.produced > self.base + self.log.len() as u64 {
@@ -577,12 +587,18 @@ impl Explore for Model {
 	}
 }
 
-/// Each window: one evicting by duration, and one evicting only past [`MAX_SEGMENTS`] rows after
-/// a pause.
-fn models(witness: bool) -> [Model; 2] {
+/// Each window: one evicting by duration, one evicting only past [`MAX_SEGMENTS`] rows after a
+/// pause, and one listing a single row, since its media expires, while a recording keeps more.
+fn models(witness: bool) -> [Model; 3] {
+	let mut expiring = Model::new(Duration::from_secs(4), false, witness);
+	expiring.window.expiry = Some(Expiry {
+		max_age: LENGTH,
+		segment: LENGTH,
+	});
 	[
 		Model::new(Duration::from_secs(4), false, witness),
 		Model::new(Duration::from_secs(3_600), true, witness),
+		expiring,
 	]
 }
 
@@ -610,6 +626,9 @@ fn the_search_reaches_each_case() {
 		r.lagged && w.state.resets == 0
 	});
 	found("a late cursor skips an unserved listed row", 0, |r, _| r.skipped);
+	found("a late cursor reads media that left the playlist", 2, |r, w| {
+		r.retained && r.opened == w.state.produced
+	});
 	found("a pause jumps a cursor past expired gaps", 1, |r, _| {
 		r.emitted.is_some_and(|e| e > MAX_SEGMENTS as u64)
 	});

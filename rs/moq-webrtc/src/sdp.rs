@@ -296,13 +296,15 @@ fn refuse(offer: &str, lines: Lines) -> Result<(Cow<'_, str>, Refused)> {
 /// of the media (e.g. video) that WAS negotiated. So we give any such line a
 /// placeholder static payload; the media stays rejected (port 0), so the
 /// placeholder is never used.
+///
+/// str0m also mints a MediaStream per line, so every line is moved to [`STREAM_ID`].
 pub fn render_answer(answer: &str0m::change::SdpAnswer, refused: &Refused) -> String {
 	// SDP uses CRLF line endings (RFC 4566); splitting and rejoining on "\r\n"
 	// round-trips exactly, including the trailing CRLF.
 	let answer = answer
 		.to_sdp_string()
 		.split("\r\n")
-		.map(ensure_media_format)
+		.map(|line| share_stream(line).unwrap_or_else(|| ensure_media_format(line)))
 		.collect::<Vec<Cow<str>>>()
 		.join("\r\n");
 	restore_sections(&candidates_on_accepted(&answer), refused)
@@ -384,6 +386,27 @@ pub fn cap_answer(answer: &str, rate: moq_net::bandwidth::Rate) -> String {
 		}
 	}
 	out
+}
+
+/// The MediaStream every line we send belongs to. A browser plays audio and video in sync
+/// only within one stream.
+pub const STREAM_ID: &str = "moq";
+
+/// Move a line naming str0m's own MediaStreams to [`STREAM_ID`], keeping its track; `None`
+/// for any other line.
+fn share_stream(line: &str) -> Option<Cow<'_, str>> {
+	const SEMANTIC: &str = "a=msid-semantic: WMS ";
+	if line.starts_with(SEMANTIC) {
+		return Some(Cow::Owned(format!("{SEMANTIC}{STREAM_ID}")));
+	}
+	// `a=msid:<stream> <track>`, or the same as an `a=ssrc:<ssrc>` attribute.
+	let attribute = line.strip_prefix("a=")?;
+	let attribute = attribute.strip_prefix("ssrc:").map_or(Some(attribute), |ssrc| {
+		ssrc.split_once(' ').map(|(_, attribute)| attribute)
+	})?;
+	let (_, track) = attribute.strip_prefix("msid:")?.split_once(' ')?;
+	let prefix = &line[..line.len() - attribute.len()];
+	Some(Cow::Owned(format!("{prefix}msid:{STREAM_ID} {track}")))
 }
 
 /// Give an `m=` line a placeholder format payload when it has none (see

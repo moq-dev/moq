@@ -1,4 +1,4 @@
-//! `import capture --video-file` / `--audio-file`: paces Y4M pictures and WAV samples into the
+//! `import raw --video-file` / `--audio-file`: paces Y4M pictures and WAV samples into the
 //! encoders in real time, as a camera and microphone would deliver them, with no device.
 //!
 //! Both media start at one instant, so the file's own A/V alignment reaches the wire: picture
@@ -13,13 +13,13 @@ use std::time::Duration;
 use anyhow::Context;
 use kio::clock::Instant;
 
-use super::{CaptureArgs, Mode};
+use super::RawArgs;
 use crate::{wav, y4m};
 
 /// How much audio each write carries: one Opus frame.
 const AUDIO_BLOCK: Duration = Duration::from_millis(20);
 
-/// The files an `import capture` reads, opened and checked before anything is published.
+/// The files an `import raw` reads, opened and checked before anything is published.
 pub(crate) struct Files {
 	video: Option<Video>,
 	audio: Option<Audio>,
@@ -43,20 +43,22 @@ struct Audio {
 
 impl Files {
 	/// Open the files `args` name, refusing a header the encoders can't take.
-	pub(crate) fn open(args: &CaptureArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
-		let video = match (&args.video_file, args.video) {
-			(Some(path), Mode::On | Mode::Demand) => Some(Video::open(path, args, bandwidth.clone())?),
-			_ => None,
-		};
-		let audio = match (&args.audio_file, args.audio) {
-			(Some(path), Mode::On | Mode::Demand) => Some(Audio::open(path, args, bandwidth)?),
-			_ => None,
-		};
-		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to capture");
+	pub(crate) fn open(args: &RawArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
+		let video = args
+			.video_file
+			.as_deref()
+			.map(|path| Video::open(path, args, bandwidth.clone()))
+			.transpose()?;
+		let audio = args
+			.audio_file
+			.as_deref()
+			.map(|path| Audio::open(path, args, bandwidth))
+			.transpose()?;
+		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to import");
 		Ok(Self {
 			video,
 			audio,
-			demand: args.video == Mode::Demand || args.audio == Mode::Demand,
+			demand: args.demand,
 			looping: args.looping,
 		})
 	}
@@ -170,22 +172,21 @@ async fn until(at: Instant, stop: &moq_mux::Stop) -> bool {
 }
 
 impl Video {
-	fn open(path: &Path, args: &CaptureArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
+	fn open(path: &Path, args: &RawArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
 		let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 		let reader =
 			y4m::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let header = reader.header();
 		let mut config = moq_video::encode::Config::new(header.size.width, header.size.height, header.framerate);
-		config.bitrate = args.bitrate.map(moq_net::bandwidth::Rate::from_bps);
-		config.codec = args.codec.into();
-		config.backend = args.backend();
-		config.device = crate::device(&args.vaapi_device, &args.v4l2_encoder);
+		config.bitrate = args.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
+		config.codec = args.encode.codec.into();
+		config.backend = args.encode.backend();
+		config.device = crate::device(&args.encode.vaapi_device, &args.encode.v4l2_encoder);
 		let mut options = moq_video::encode::Options::new(config);
 		options.bandwidth = bandwidth;
-		// Published alone, the file keeps the recent past. In a ladder every rung, the file's own
-		// size included, encodes only while watched.
-		options.retain = args.video == Mode::On;
-		let mut renditions = args.renditions.clone();
+		// Every rendition keeps the recent past unless `--demand` is set.
+		options.retain = !args.demand;
+		let mut renditions = args.encode.renditions.clone();
 		renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 		Ok(Self {
 			reader,
@@ -212,7 +213,6 @@ impl Video {
 			if let Some(rendition) = rendition {
 				rung.config = rendition.config(&options.config)?;
 				rung.track = Some(rendition.track());
-				rung.retain = false;
 			}
 			rung.lower = producers.last().map(moq_video::encode::Producer::rung);
 			let producer = moq_video::encode::Producer::new(broadcast, catalog.clone(), rung)
@@ -285,7 +285,7 @@ impl Ladder {
 }
 
 impl Audio {
-	fn open(path: &Path, args: &CaptureArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
+	fn open(path: &Path, args: &RawArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
 		let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 		let reader =
 			wav::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
@@ -294,6 +294,7 @@ impl Audio {
 		// on purpose.
 		options.config.kind = Some(moq_audio::encode::Kind::Music);
 		options.config.bitrate = args
+			.encode
 			.audio_bitrate
 			.map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
 		options.bandwidth = bandwidth;

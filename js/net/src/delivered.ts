@@ -201,13 +201,13 @@ export class Delivered {
 	 * The keys it gave back before that `judged` no longer holds, and any other gap it doesn't, it
 	 * counts as handed out unjudged again first, so the gaps never outlive the ranges that owed
 	 * them, as the Rust `Record::retire` bounds them. A live join still waiting gets back what it
-	 * holds once it places, as any range added later does.
+	 * holds once it places, as any range added later does. Returns the runs taken back.
 	 */
-	reopen(judged: Judged): void {
+	reopen(judged: Judged): readonly Run[] {
 		const unjudged = this.#unjudged;
-		if (!unjudged) return;
+		if (!unjudged) return [];
 		const held = unjudged.#runs.flatMap(([first, last]) => judged.placed(first, last + 1n));
-		if (held.length === 0) return;
+		if (held.length === 0) return held;
 		const last = this.#runs.at(-1);
 		if (last) {
 			for (const gap of [...this.gaps(0n, last[1])]) {
@@ -222,6 +222,7 @@ export class Delivered {
 			}
 		}
 		for (const run of held) this.remove(run.start, run.end);
+		return held;
 	}
 
 	/**

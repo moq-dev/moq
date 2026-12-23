@@ -2,17 +2,22 @@
 import { strict as assert } from "node:assert";
 import { launch } from "./harness";
 
-const SECONDS = 12;
-// ITU-R BT.1359-1: viewers accept sound up to 90 ms early or 185 ms late, and notice it past 45 ms
-// early or 125 ms late. WHEP playback runs up to 181 ms late with or without a transcoder: Chromium
-// buffers the sound and shows the picture at once. Until https://github.com/moq-dev/moq/issues/13137
-// is fixed, allow the worst seen plus a quarter and 20 ms, as test/audio-quality budgets a lag. Then
-// hold it to [-45, 125].
-const [EARLY, LATE] = [-90, 246];
+const SECONDS = 20;
+// ITU-R BT.1359-1: viewers notice sound more than 45 ms early or 125 ms late.
+const [EARLY, LATE] = [-45, 125];
+// Chromium shows the picture at once and buffers the sound, about 140 ms late. Once sender reports
+// have synced the two, it holds the picture back to match about 16 ms at a time, so a start delayed
+// by a busy host takes over ten seconds to settle.
+const SETTLED = 14;
+// Until then, sound may be 90 ms early, as BT.1359-1 accepts, or as late as the worst once seen
+// (181 ms) plus a quarter and 20 ms, as test/audio-quality budgets a lag.
+const [EARLIEST, LATEST] = [-90, 246];
 
 const [origin, whep, size, fps] = process.argv.slice(2);
 assert(origin && whep && size && fps);
-const browser = await launch(["--autoplay-policy=no-user-gesture-required", "--mute-audio"]);
+// Play into Chromium's own null output, since a real device adds its latency (139 ms on one desktop
+// against 42 ms) to the sound alone, which no gateway can change.
+const browser = await launch(["--autoplay-policy=no-user-gesture-required", "--disable-audio-output"]);
 try {
 	const page = await browser.newPage();
 	// Navigate to a real loopback origin for local network access.
@@ -38,7 +43,7 @@ try {
 			// One stream, so the element keeps its picture in time with its sound.
 			const stream = new MediaStream(receivers.map((receiver) => receiver.track));
 			const video = document.createElement("video");
-			// Heard by nobody: the browser itself is muted.
+			// Heard by nobody: the browser has no audio output.
 			video.muted = false;
 			video.srcObject = stream;
 			await video.play();
@@ -113,12 +118,10 @@ try {
 	assert.equal(`${video.frameWidth}x${video.frameHeight}`, size);
 	assert.ok(video.framesDecoded >= (SECONDS - 1) * Number(fps), "video ran at its frame rate");
 	assert.ok(offsets.length >= SECONDS - 3, `only ${offsets.length} flashes`);
-	// Receivers may slew the two together over the first seconds.
-	const settled = offsets.slice(3);
-	assert.ok(
-		settled.every((offset) => offset >= EARLY && offset <= LATE),
-		"audio stays in time with the picture",
-	);
+	const within = (from: number, to: number | undefined, early: number, late: number) =>
+		offsets.slice(from, to).every((offset) => offset >= early && offset <= late);
+	assert.ok(within(3, SETTLED, EARLIEST, LATEST), "audio stays near the picture while they sync");
+	assert.ok(within(SETTLED, undefined, EARLY, LATE), "audio stays in time with the picture");
 } finally {
 	await browser.close();
 }

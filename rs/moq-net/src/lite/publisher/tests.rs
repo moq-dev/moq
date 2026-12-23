@@ -1466,8 +1466,6 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 				} else {
 					match answer {
 						Answer::Resolved => &[3, 7],
-						Answer::Warm if version == Version::Lite01 => &[3, 7, 9],
-						_ if version == Version::Lite01 => all,
 						Answer::Warm => &[9],
 						Answer::Cached => &[7],
 						Answer::Reported => &[9],

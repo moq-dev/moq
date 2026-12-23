@@ -17,7 +17,7 @@ use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
 use super::driver::Owner;
-use super::playlist::{Segment, Snapshot};
+use super::playlist::{LowLatency, Segment, Snapshot};
 use super::{Source, Sources, grid, mpd, renditions, segments};
 use crate::Result;
 
@@ -536,9 +536,48 @@ pub(crate) struct Handoff {
 	/// Its `EXT-X-TARGETDURATION`, which a replacement serving the same playlist URI keeps.
 	target_duration: u64,
 	part_target: Arc<std::sync::OnceLock<Duration>>,
-	/// The retired identity, while it lists or still waits to list a segment: the replacement
-	/// keeps listing those (see [`Rendition::after`]).
-	previous: Option<Arc<Rendition>>,
+	/// The retired identity, whose lineage the replacement takes (see [`Rendition::after`]).
+	retired: Arc<Rendition>,
+	/// It lists or still waits to list a segment, which the replacement keeps listing.
+	lists: bool,
+}
+
+/// The retired identities whose segments a rendition's playlist still lists ahead of its own,
+/// oldest first. Only the newest identity owns any, so dropping it never recurses through them.
+enum Lineage {
+	Owned(Vec<Arc<Rendition>>),
+	/// Replaced in turn: the replacement owns them, and requests in flight here still reach them.
+	Replaced(Vec<Weak<Rendition>>),
+}
+
+impl Default for Lineage {
+	fn default() -> Self {
+		Self::Owned(Vec::new())
+	}
+}
+
+impl Lineage {
+	fn list(&self) -> Vec<Arc<Rendition>> {
+		match self {
+			Self::Owned(list) => list.clone(),
+			Self::Replaced(list) => list.iter().filter_map(Weak::upgrade).collect(),
+		}
+	}
+
+	/// Hand every identity to a replacement.
+	fn take(&mut self) -> Vec<Arc<Rendition>> {
+		let list = self.list();
+		*self = Self::Replaced(list.iter().map(Arc::downgrade).collect());
+		list
+	}
+
+	fn release(&mut self, released: &[Arc<Rendition>]) {
+		let kept = |held: *const Rendition| !released.iter().any(|gone| std::ptr::eq(Arc::as_ptr(gone), held));
+		match self {
+			Self::Owned(list) => list.retain(|held| kept(Arc::as_ptr(held))),
+			Self::Replaced(list) => list.retain(|held| kept(held.as_ptr())),
+		}
+	}
 }
 
 /// Which segments a rendition lists, shared by its media watcher and [`Rendition::retire`] so a
@@ -547,6 +586,9 @@ pub(crate) struct Handoff {
 struct Claim {
 	/// Segments numbered below this are a predecessor's (see [`Rendition::after`]).
 	start: u64,
+	/// A predecessor claimed segments, so the first one listed starts a discontinuity, even once
+	/// none of theirs is left to list.
+	broken: bool,
 	/// The first segment this identity will not list: the one after its open segment, else the
 	/// one after the newest it listed. Final once a retired identity's window closes.
 	next: u64,
@@ -554,7 +596,8 @@ struct Claim {
 	covered: Option<moq_net::Timestamp>,
 	/// Set by [`Rendition::retire`]: only the groups it had already read are listed.
 	retired: bool,
-	/// A segment waits on a later one to start before it is listed.
+	/// A segment waits on a later one to start before it is listed: one numbered from
+	/// [`start`](Self::start), since those before it are skipped.
 	pending: bool,
 	/// The newest group this identity read from its track.
 	seen: Option<u64>,
@@ -684,17 +727,19 @@ pub struct Rendition {
 	clock: Option<Clock>,
 	/// This rendition's window over its segments.
 	live: Arc<segments::Producer>,
+	/// The max age of its media track, once its info is known; `None` before, or without one.
+	max_age: Mutex<Option<Duration>>,
 	/// What every rendition of the broadcast shares: discontinuity counts and the run.
-	fanout: renditions::Fanout,
+	fanout: Arc<renditions::Fanout>,
 	/// Follows the media track's groups into [`live`](Self::live); ends when the rendition drops.
 	watcher: Mutex<Watcher>,
 	/// Which segments this identity lists. A channel so the media watcher wakes once a
 	/// [`retire`](Self::retire) leaves no segment pending.
 	claim: kio::Producer<Claim>,
-	/// The retired identity this one replaced under the same playlist URI, whose segments its playlist
+	/// The retired identities this one replaced under the same playlist URI, whose segments its playlist
 	/// still lists ahead of its own until the window slides past them (see [`after`](Self::after)).
-	/// Released once none is listed, or by a restart.
-	previous: Mutex<Option<Arc<Rendition>>>,
+	/// Each is released once it lists none, or by a restart.
+	lineage: Mutex<Lineage>,
 	/// The broadcast serving this rendition's media. A sibling is bound when the rendition is
 	/// created, and ends the rendition when it ends. Shared with a background init build.
 	media: Arc<Media>,
@@ -780,7 +825,6 @@ pub(crate) struct Demand(Option<Arc<Rendition>>);
 impl Drop for Demand {
 	fn drop(&mut self) {
 		let Some(rendition) = self.0.take() else { return };
-		let window = rendition.fanout.window();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		watcher.requests -= 1;
 		if watcher.requests != 0 || watcher.stopped {
@@ -793,7 +837,9 @@ impl Drop for Demand {
 		// eviction happens only as a later segment is listed. Start at completion, so an encode or
 		// slow fetch never expires mid-request.
 		let target = Duration::from_secs(rendition.target_duration());
-		let duration = target.saturating_mul(3).max(window.saturating_add(target));
+		let duration = target
+			.saturating_mul(3)
+			.max(rendition.fanout.window.saturating_add(target));
 		watcher.idle = Some(rendition.fanout.spawn(Idle {
 			rendition: Arc::downgrade(&rendition),
 			duration,
@@ -846,6 +892,7 @@ impl kio::Task for Idle {
 		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
 		// it had open when the last player left.
 		claim.start = claim.next;
+		claim.broken = false;
 		claim.pending = false;
 		claim.unplaced = None;
 		claim.seen = None;
@@ -858,7 +905,7 @@ impl kio::Task for Idle {
 		} else {
 			rendition.live.clear();
 			claim.covered = None;
-			rendition.previous.lock().expect("previous lock poisoned").take();
+			*rendition.lineage_mut() = Lineage::default();
 		}
 		Poll::Ready(())
 	}
@@ -1028,7 +1075,7 @@ impl Rendition {
 		source: &moq_mux::Source,
 		interval: Duration,
 		clock: Option<Clock>,
-		fanout: renditions::Fanout,
+		fanout: Arc<renditions::Fanout>,
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
@@ -1054,10 +1101,11 @@ impl Rendition {
 			part_target: part_target(interval, config.framerate),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
+			max_age: Mutex::default(),
 			fanout,
 			watcher: Mutex::default(),
 			claim: kio::Producer::default(),
-			previous: Mutex::new(None),
+			lineage: Mutex::default(),
 			media: Arc::new(media),
 			run: kio::Producer::default(),
 			building: Building::default(),
@@ -1077,7 +1125,7 @@ impl Rendition {
 		source: &moq_mux::Source,
 		interval: Duration,
 		clock: Option<Clock>,
-		fanout: renditions::Fanout,
+		fanout: Arc<renditions::Fanout>,
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
@@ -1111,10 +1159,11 @@ impl Rendition {
 			),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
+			max_age: Mutex::default(),
 			fanout,
 			watcher: Mutex::default(),
 			claim: kio::Producer::default(),
-			previous: Mutex::new(None),
+			lineage: Mutex::default(),
 			media: Arc::new(media),
 			run: kio::Producer::default(),
 			building: Building::default(),
@@ -1188,13 +1237,21 @@ impl Rendition {
 		self.target_duration = handoff.target_duration;
 		self.part_target = handoff.part_target.clone();
 		let start = handoff.next;
+		let mut lineage = handoff.retired.lineage_mut().take();
+		if handoff.lists {
+			lineage.push(handoff.retired.clone());
+		}
 		self.claim = kio::Producer::new(Claim {
 			start,
+			// A group still to be placed has no number yet, so it leaves `start` at zero.
+			broken: !lineage.is_empty() || start > 0,
 			next: start,
 			..Claim::default()
 		});
 		self.live = Arc::new(segments::Producer::new(start));
-		self.previous = Mutex::new(handoff.previous.clone());
+		self.lineage = Mutex::new(Lineage::Owned(lineage));
+		// Only the owner releases them, and it may be replaced before it lists or renders anything.
+		self.inherited(&[]);
 		self
 	}
 
@@ -1232,10 +1289,8 @@ impl Rendition {
 			next,
 			target_duration: self.target_duration,
 			part_target: self.part_target.clone(),
-			previous: match lists {
-				true => Some(self.clone()),
-				false => self.previous(),
-			},
+			retired: self.clone(),
+			lists,
 		}
 	}
 
@@ -1262,28 +1317,21 @@ impl Rendition {
 			.unwrap_or_else(|_| unreachable!("the rendition holds its claim"))
 	}
 
-	fn previous(&self) -> Option<Arc<Rendition>> {
-		self.previous.lock().expect("previous lock poisoned").clone()
+	fn lineage_mut(&self) -> std::sync::MutexGuard<'_, Lineage> {
+		self.lineage.lock().expect("lineage lock poisoned")
 	}
 
 	/// The retired identities whose segments this one's playlist still lists, oldest first.
 	fn lineage(&self) -> Vec<Arc<Rendition>> {
-		let mut lineage = Vec::new();
-		let mut next = self.previous();
-		while let Some(rendition) = next {
-			next = rendition.previous();
-			lineage.push(rendition);
-		}
-		lineage.reverse();
-		lineage
+		self.lineage_mut().list()
 	}
 
 	/// The predecessors' rows listed ahead of `own`, oldest first, each with its identity.
 	///
-	/// They are trimmed as one window with `own`, as if one identity had listed them all. Rows
-	/// before a jump in the numbering are dropped, as a skip clears one identity's window. A
-	/// predecessor none of whose rows is left is released, along with every older one, once none
-	/// of them can list another.
+	/// They are trimmed as one window with `own`, as if one identity had listed them all, and up to
+	/// the last whose media its own track may expire. Rows before a jump in the numbering are
+	/// dropped, as a skip clears one identity's window. A predecessor none of whose rows is left is
+	/// released once it can list no other.
 	fn inherited(&self, own: &[segments::Row]) -> Vec<(Arc<Rendition>, segments::Row)> {
 		let lineage = self.lineage();
 		if lineage.is_empty() {
@@ -1291,7 +1339,10 @@ impl Rendition {
 		}
 		// Each read whole, so its rows are all it will ever list once it reads closed.
 		let windows: Vec<_> = lineage.iter().map(|rendition| rendition.live.window()).collect();
-		let closed = windows.iter().all(|window| window.closed);
+		let listing: Vec<_> = windows
+			.iter()
+			.map(|window| (window.closed, window.segments.len()))
+			.collect();
 		let mut rows: std::collections::VecDeque<_> = lineage
 			.iter()
 			.zip(windows)
@@ -1308,7 +1359,16 @@ impl Rendition {
 		let numbers: Vec<_> = rows.iter().map(|(_, row)| row.segment).collect();
 		let mut trimmed = broken(&numbers, inherited);
 		rows.drain(..trimmed);
-		let window = self.fanout.window();
+		// Another track may serve its rows for less long than those before them.
+		let expired = rows
+			.back()
+			.and_then(|(_, newest)| {
+				rows.iter().take(rows.len() - 1).rposition(|(rendition, row)| {
+					let expiry = rendition.as_ref().and_then(|rendition| rendition.expiry());
+					expiry.is_some_and(|expiry| expiry.passes(row, newest))
+				})
+			})
+			.map_or(0, |last| trimmed + last + 1);
 		while trimmed < inherited {
 			let rest = match rows.get(1) {
 				Some((_, second)) => rows
@@ -1319,7 +1379,7 @@ impl Rendition {
 					.saturating_sub(super::span(second.pts)),
 				None => Duration::ZERO,
 			};
-			if !segments::evicts(window, rows.len(), rest) {
+			if trimmed >= expired && !segments::evicts(self.fanout.window, rows.len(), rest) {
 				break;
 			}
 			rows.pop_front();
@@ -1330,14 +1390,30 @@ impl Rendition {
 			.take(inherited - trimmed)
 			.map(|(rendition, row)| (rendition.expect("an inherited row"), row))
 			.collect();
-		// Nothing lists anything older than the oldest identity left, whose rows followed every
-		// older one's last.
-		match rows.first() {
-			Some((oldest, _)) => *oldest.previous.lock().expect("previous lock poisoned") = None,
-			None if closed => *self.previous.lock().expect("previous lock poisoned") = None,
-			None => {}
+		// Rows are trimmed oldest first, so an identity's are all gone once that many are.
+		let mut end = 0;
+		let released: Vec<_> = lineage
+			.into_iter()
+			.zip(listing)
+			.filter(|(_, (closed, len))| {
+				end += len;
+				*closed && (*len == 0 || end <= trimmed)
+			})
+			.map(|(rendition, _)| rendition)
+			.collect();
+		if !released.is_empty() {
+			self.lineage_mut().release(&released);
 		}
 		rows
+	}
+
+	/// When its track stops serving what it lists, if ever.
+	fn expiry(&self) -> Option<segments::Expiry> {
+		let max_age = *self.max_age.lock().expect("max age lock poisoned");
+		max_age.map(|max_age| segments::Expiry {
+			max_age,
+			segment: self.segment,
+		})
 	}
 
 	/// Advertise `target_duration` seconds as `EXT-X-TARGETDURATION`: the one this rendition's
@@ -1376,8 +1452,14 @@ impl Rendition {
 	}
 
 	/// This rendition's identity in its broadcast.
-	fn key(&self) -> renditions::Key {
+	pub(super) fn key(&self) -> renditions::Key {
 		(self.kind, self.name.clone())
+	}
+
+	/// This identity's own window.
+	#[cfg(test)]
+	pub(crate) fn live(&self) -> &segments::Producer {
+		&self.live
 	}
 
 	/// The [tag](segments::tag) every segment URL carries.
@@ -1395,9 +1477,19 @@ impl Rendition {
 	/// List a burst of segments under one write lock, unless the bound sibling ended.
 	fn push_all(&self, rows: Vec<segments::Row>) {
 		if !rows.is_empty() && self.media.admits(&self.live) {
-			self.live.push_all(rows, self.fanout.window());
+			let shortened = self.live.shortened();
+			self.live.push_all(rows, self.fanout.window, self.expiry());
+			if !shortened && self.live.shortened() {
+				tracing::warn!(
+					rendition = %self.name,
+					window = ?self.fanout.window,
+					max_age = ?self.expiry().map(|expiry| expiry.max_age),
+					segments = self.live.window().segments.len(),
+					"the track's max age can't serve the whole playlist window; listing fewer segments"
+				);
+			}
 			// Release the predecessors this push slid out, even with nobody rendering.
-			if self.previous().is_some() {
+			if !self.lineage().is_empty() {
 				self.inherited(&self.live.window().segments);
 			}
 		}
@@ -1417,12 +1509,13 @@ impl Rendition {
 		// never start its own.
 		self.build.lock().expect("build lock poisoned").take();
 		self.live.clear();
+		// A closed window keeps its rows, so it keeps their parts too: nothing would index them again.
 		#[cfg(feature = "server")]
-		{
+		if !self.live.window().closed {
 			*self.parts.write_any() = Arc::default();
 		}
 		// Its predecessors' rows are the previous run's too.
-		*self.previous.lock().expect("previous lock poisoned") = None;
+		*self.lineage_mut() = Lineage::default();
 		let mut run = self.run_mut();
 		*run = Run {
 			generation,
@@ -1471,6 +1564,9 @@ impl Rendition {
 		watcher.media.take();
 		watcher.parts.take();
 		self.live.cut();
+		// Wakes a reload held for a cut nothing publishes any more, now that the window shows why.
+		#[cfg(feature = "server")]
+		let _ = self.parts.close();
 	}
 
 	/// Fail this rendition's window with `err`.
@@ -1566,16 +1662,17 @@ impl Rendition {
 	pub(crate) fn render_playlist(
 		&self,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Result<Option<(String, Sources)>> {
 		if self.is_minted() {
 			return Ok(None);
 		}
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
-		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), hold_back.is_some())?;
-		snapshot.hold_back = hold_back;
-		if hold_back.is_none() {
+		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), low_latency.is_some())?;
+		snapshot.hold_back = low_latency.map(|ll| ll.hold_back);
+		snapshot.skip &= low_latency.is_some_and(|ll| ll.skip);
+		if low_latency.is_none() {
 			// A recorder and the synchronous library API never start or advertise HTTP reloads.
 			snapshot.part_target = None;
 			snapshot.open = None;
@@ -1594,7 +1691,7 @@ impl Rendition {
 		}
 		// A live playlist must contain a complete segment before exposing its open parts.
 		// Players that do not load parts otherwise receive a 200 playlist with no EXTINF.
-		if hold_back.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
+		if low_latency.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
 			return Ok(None);
 		}
 		if snapshot.segments.is_empty() && snapshot.open.is_none() && !snapshot.finished {
@@ -1647,10 +1744,10 @@ impl Rendition {
 	pub(crate) async fn load_playlist(
 		&self,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
-		kio::wait(|waiter| playlist.poll(self, waiter, query, hold_back)).await
+		kio::wait(|waiter| playlist.poll(self, waiter, query, low_latency)).await
 	}
 
 	/// Snapshot the media playlist from the current window.
@@ -1807,6 +1904,14 @@ impl Rendition {
 		let discontinuity_sequence = inherited
 			.first()
 			.map_or(window.discontinuity, |(_, row)| row.discontinuity);
+		// While the first listed segment starts a discontinuity, its tag has slid into the sequence.
+		// A player merging a delta update would keep that tag from its last playlist and count the
+		// discontinuity twice, so it gets the full playlist until the segment slides out.
+		let skip = inherited
+			.first()
+			.map(|(_, row)| row)
+			.or(window.segments.first())
+			.is_some_and(|row| !row.broken);
 		let rows = inherited
 			.iter()
 			.map(|(rendition, row)| {
@@ -1944,6 +2049,7 @@ impl Rendition {
 			open,
 			#[cfg(not(feature = "server"))]
 			open: None,
+			skip,
 		}
 	}
 
@@ -1996,7 +2102,14 @@ impl Rendition {
 			})
 			// A zero-duration segment cannot be requested by DASH timing.
 			.filter(|(_, d)| *d > 0)
-			.collect();
+			.collect::<Vec<_>>();
+		let depth = match self.live.shortened() {
+			// It lists less than the window for good, so only what it lists may be sought.
+			true => segments.last().map_or(Duration::ZERO, |(t, d)| {
+				Duration::from_millis(t + d - segments[0].0).min(self.fanout.window)
+			}),
+			false => self.fanout.window,
+		};
 		let (framerate, sample_rate, channel_count) = match &self.config {
 			Config::Video(_) => (self.metadata().framerate, None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
@@ -2017,6 +2130,7 @@ impl Rendition {
 			timescale: TIMESCALE,
 			segments,
 			ended,
+			depth,
 			tag,
 			init: init.hash.clone(),
 			generation: run.generation.clone(),
@@ -3154,9 +3268,9 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
-		let result = ready!(self.poll_state(rendition, waiter, query, hold_back));
+		let result = ready!(self.poll_state(rendition, waiter, query, low_latency));
 		*self = Self::Done;
 		Poll::Ready(result)
 	}
@@ -3166,7 +3280,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
 		loop {
 			match self {
@@ -3209,7 +3323,7 @@ impl Playlist {
 						Some(previous) => &**previous,
 						None if *mapped => rendition,
 						None => {
-							let rendered = rendition.render_playlist(query, hold_back)?;
+							let rendered = rendition.render_playlist(query, low_latency)?;
 							if rendered.is_some() {
 								return Poll::Ready(Ok(rendered));
 							}
@@ -3224,14 +3338,14 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.render_playlist(query, hold_back));
+						return Poll::Ready(rendition.render_playlist(query, low_latency));
 					}
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {
 						return Poll::Ready(Ok(None));
 					}
-					return Poll::Ready(rendition.render_playlist(query, hold_back));
+					return Poll::Ready(rendition.render_playlist(query, low_latency));
 				}
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("polled a finished playlist render"),
@@ -4021,7 +4135,7 @@ impl Follow {
 		{
 			claim.next = claim.next.max(open + 1);
 		}
-		claim.pending = grid.waiting();
+		claim.pending = grid.waiting(claim.start);
 		if ended {
 			return Some(Ok(()));
 		}
@@ -4103,8 +4217,9 @@ impl WatchMedia {
 					// decode under another init. It then starts where the predecessor finally stopped,
 					// and on the same track past the last group the predecessor read, which another
 					// config may have muxed.
-					let previous = self.rendition.upgrade().and_then(|rendition| rendition.previous());
-					follow.broken = previous.is_some();
+					let rendition = self.rendition.upgrade();
+					follow.broken = rendition.as_ref().is_some_and(|rendition| rendition.claim().broken);
+					let previous = rendition.and_then(|rendition| rendition.lineage().pop());
 					self.step = match previous {
 						Some(previous) => Step::Previous(previous),
 						None => Step::Bind,
@@ -4149,6 +4264,7 @@ impl WatchMedia {
 						}));
 					};
 					let info = ready!(track.info().into_inner().poll_ok(waiter))?;
+					*rendition.max_age.lock().expect("max age lock poisoned") = info.max_age;
 					self.source = Some(GroupTrack {
 						broadcast: broadcast.clone(),
 						track: track.clone().unmetered(),
@@ -4759,6 +4875,7 @@ fn row(
 		media: if stop { pts } else { media },
 		end,
 		discontinuity: rendition.fanout.stamp(&rendition.key(), broken, end),
+		broken,
 		stop,
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,
@@ -5394,6 +5511,7 @@ mod tests {
 			media: moq_net::Timestamp::ZERO,
 			end: Duration::from_secs(1),
 			discontinuity: 0,
+			broken: false,
 			stop: false,
 			complete: true,
 			content: None,

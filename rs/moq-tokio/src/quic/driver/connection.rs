@@ -57,10 +57,13 @@ impl Connecting {
 	) -> Self {
 		let conn = ConnectionRef(Arc::new(ConnectionInner {
 			state: Mutex::new(State::new(conn, handle, endpoint_events, conn_events, slot)),
-			shared: Shared::default(),
+			shared: Shared {
+				ref_count: AtomicUsize::new(1),
+				..Default::default()
+			},
 		}));
 
-		let driver = ConnectionDriver::new(conn.clone());
+		let driver = ConnectionDriver::new(conn.0.clone());
 		runtime.spawn(
 			async {
 				if let Some(Err(e)) = crate::panic::isolate(driver).await {
@@ -164,14 +167,15 @@ fn poll_established(waiter: &kio::Waiter, conn: &ConnectionRef) -> Poll<Result<(
 #[must_use = "connection drivers must be spawned for their connections to function"]
 #[derive(Debug)]
 struct ConnectionDriver {
-	conn: ConnectionRef,
+	/// Not a [`ConnectionRef`], which counts the application's handles
+	conn: Arc<ConnectionInner>,
 	span: Span,
 	/// Holds the waiter `poll_transmit` parks on, which the application's calls wake
 	park: kio::Park,
 }
 
 impl ConnectionDriver {
-	fn new(conn: ConnectionRef) -> Self {
+	fn new(conn: Arc<ConnectionInner>) -> Self {
 		let span = {
 			let conn = &mut conn.state.lock();
 			debug_span!("drive", id = %conn.handle)
@@ -646,6 +650,12 @@ impl Connection {
 		)
 	}
 
+	/// The state the driver keeps, which outlives the last handle
+	#[cfg(test)]
+	pub(crate) fn inner(&self) -> Arc<ConnectionInner> {
+		self.0.0.clone()
+	}
+
 	/// Whether kuic still holds the send stream's state alongside any terminal result
 	#[cfg(test)]
 	pub(crate) fn has_send_stream(&self, id: StreamId) -> bool {
@@ -742,7 +752,7 @@ impl Connection {
 	}
 }
 
-/// Open a stream in `dir`, or wait for the peer to allow another
+/// Open a stream in `dir`, or wait for the peer's stream limit and our own to allow another
 fn poll_open(
 	waiter: &kio::Waiter,
 	conn: &ConnectionRef,
@@ -805,6 +815,7 @@ impl Drop for ConnectionRef {
 			// be constructed for the newly opened stream.
 			conn.implicit_close();
 		}
+		conn.inner.discard_unread();
 	}
 }
 

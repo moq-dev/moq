@@ -1,8 +1,7 @@
 self-hosted-runner:
-  # Runner groups in kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix.
+  # The generic `public` runner group's label (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix).
   labels:
     - public
-    - public-async
     - public-nvidia
     - nixos
 paths:

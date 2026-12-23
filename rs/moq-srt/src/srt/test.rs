@@ -255,3 +255,59 @@ async fn a_stale_answer_applies_to_no_later_handshake() {
 		.unwrap();
 	second.await.unwrap().expect("the second caller never connected");
 }
+
+/// A vanished caller's connection ends once its whole messages are released.
+#[test]
+fn a_vanished_caller_ends_with_its_last_whole_message() {
+	// Past the idle timeout, so the caller is given up on before its message is due.
+	const LATENCY: Duration = Duration::from_secs(8);
+	let listening: SocketAddr = "10.0.0.1:9000".parse().unwrap();
+	let network = kuic::sim::udp::Network::new(1);
+	let host = |bind: &str| {
+		Network::Sim(crate::sim::Host {
+			network: network.clone(),
+			bind: bind.parse().unwrap(),
+		})
+	};
+	let (server, client) = (host("10.0.0.1:9000"), host("10.0.0.2:5000"));
+	clock::sim::run_seeded(1, async move {
+		let options = crate::server::options(LATENCY);
+		assert!(options.session.peer_idle_timeout < LATENCY);
+		let mut listener = Listener::bind(&server, listening, options.clone()).await.unwrap();
+		let caller = clock::sim::spawn(async move { connect(&client, listening, None, options).await.unwrap() });
+		let mut receiver = listener.accept().await.unwrap().accept(None).await.unwrap().unwrap();
+		let (connection, clock, socket) = caller.await.unwrap();
+
+		// Drive the caller by hand: one whole message, then the first packet of a later one.
+		let sent = Instant::now();
+		let mut caller = DuplexConnection::new(connection);
+		let whole = Bytes::from_static(b"whole");
+		let unfinished = Bytes::from(vec![7; 2 * SRT_PAYLOAD]);
+		for (at, payload) in [(sent, whole.clone()), (sent.saturating_add(LATENCY / 4), unfinished)] {
+			caller.handle_data_input(clock.now(), Some((clock.to_srt(at), payload)));
+		}
+		let (mut buffer, mut media) = (Vec::new(), 0);
+		while media < 2 {
+			let now = clock.now();
+			assert!(!caller.should_close(now));
+			if caller.should_update_statistics(now) {
+				caller.update_statistics(now);
+			}
+			let Some(packet) = caller.next_packet(now) else {
+				clock::sleep(caller.next_timer(now, false).saturating_duration_since(now)).await;
+				continue;
+			};
+			media += usize::from(matches!(packet.0, Packet::Data(_)));
+			send(&socket, &mut buffer, &packet, None).await.unwrap();
+		}
+
+		assert_eq!(receiver.recv().await.expect("the whole message").1, whole);
+		assert!(receiver.recv().await.is_none(), "an unfinished message was delivered");
+		let took = Instant::now().saturating_duration_since(sent);
+		assert_eq!(receiver.ended().await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+		assert!(
+			(LATENCY..LATENCY + LATENCY / 8).contains(&took),
+			"the connection ended after {took:?}"
+		);
+	});
+}

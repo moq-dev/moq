@@ -107,11 +107,9 @@ pub(super) struct PathData {
 	/// configured packet threshold, raised to the farthest reordering a late ACK showed here, up
 	/// to `MAX_REORDERING` (RFC 9002 section 6.1.1)
 	pub(super) reordering: u32,
-	/// Number of the first packet sent on this path
-	///
-	/// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
-	/// a packet was sent on a later path.
-	first_packet: Option<u64>,
+	/// The first 1-RTT packet number not sent before this 4-tuple took over the path: those tracked
+	/// below it went to an earlier one, and those from it on to this one or a later one
+	pub(super) first_packet: u64,
 
 	/// Snapshot of the qlog recovery metrics
 	recovery_metrics: RecoveryMetrics,
@@ -171,7 +169,7 @@ impl PathData {
 			first_packet_after_rtt_sample: None,
 			in_flight: InFlight::new(),
 			reordering: config.packet_threshold,
-			first_packet: None,
+			first_packet: 0,
 			recovery_metrics: RecoveryMetrics::default(),
 			generation,
 		}
@@ -193,7 +191,7 @@ impl PathData {
 			first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
 			in_flight: InFlight::new(),
 			reordering: prev.reordering,
-			first_packet: None,
+			first_packet: 0,
 			recovery_metrics: prev.recovery_metrics.clone(),
 			generation,
 		}
@@ -501,7 +499,6 @@ impl<R: Route> Path<R> {
 	/// count against the previous address.
 	pub(super) fn sent(&mut self, space: SpaceId, pn: u64, packet: SentPacket) {
 		self.data.in_flight.insert(&packet);
-		self.data.first_packet.get_or_insert(pn);
 		if let Some(forgotten) = self.spaces[space].sent_packets.insert(pn, packet) {
 			self.remove_in_flight(&forgotten);
 		}
@@ -531,9 +528,7 @@ impl<R: Route> Path<R> {
 			for info in space.sent_packets.values_mut(0) {
 				info.congestion = None;
 			}
-			for lost in space.lost_packets.values_mut(0) {
-				lost.congestion_path = None;
-			}
+			space.lost_packets.forget_answers();
 			space.controller_since = space.next_packet_number;
 		}
 	}
@@ -641,43 +636,38 @@ impl<R: Route> Path<R> {
 
 /// [`Path::spurious_loss`] once `space` holds losses, on the 4-tuple `data` the path runs on
 ///
-/// Out of line and route-independent, so both routes call one body and the lost history's range
-/// walk inlines once, as it did while the one-path route was its only caller.
+/// Out of line and route-independent, so both routes call one body and the lost history's walk
+/// inlines once, as it did while the one-path route was its only caller.
 #[inline(never)]
 fn spurious_loss(data: &mut PathData, space: &mut NumberSpace, ack: &frame::Ack, largest_before: Option<u64>) -> bool {
 	let generation = data.generation();
+	let since = space.controller_since;
 	let mut answered = false;
-	for range in ack.iter() {
-		let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
-
-		for pn in spurious_losses {
-			// A late packet still carried its mark into the peer's counts
-			let lost = space.lost_packets.remove(pn).expect("listed above");
-			if lost
-				.ecn_path
-				.is_some_and(|path| path != generation || pn < space.controller_since)
-			{
-				space.on_prior_path_acked(ack.ecn);
-			}
-			if lost.congestion_path == Some(generation) {
-				answered = true;
-				// The path delivered it this far behind a later packet, so a gap that deep is
-				// reordering there, not loss. The time threshold still bounds detection.
-				let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-				let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
-				data.reordering = cmp::max(data.reordering, overtaken);
-			}
+	let mut marked = 0;
+	let mut prior_marked = false;
+	space.lost_packets.take_acked(ack, |lost| {
+		let this_path = lost.path_generation == generation;
+		// A late packet still carried its mark into the peer's counts
+		marked += u64::from(lost.ecn);
+		prior_marked |= lost.ecn && (!this_path || lost.number < since);
+		if lost.answered && this_path {
+			answered = true;
+			// The path delivered it this far behind a later packet, so a gap that deep is
+			// reordering there, not loss. The time threshold still bounds detection.
+			let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(lost.number) + 1);
+			let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
+			data.reordering = cmp::max(data.reordering, overtaken);
 		}
+	});
+	space.ecn_accounted += marked;
+	if prior_marked {
+		space.on_prior_path_acked(ack.ecn);
 	}
 
 	// Once this ACK covers every loss this path's controller answered, its response was
-	// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
-	// of one would undo an unrelated cut.
-	answered
-		&& !space
-			.lost_packets
-			.range(..)
-			.any(|(_, lost)| lost.congestion_path == Some(generation))
+	// spurious. Losses it never heard, such as an earlier path's, prove nothing: a late ACK of
+	// one would undo an unrelated cut.
+	answered && space.lost_packets.all_spurious(generation)
 }
 
 /// One value per path of a many-path connection, in path ID order

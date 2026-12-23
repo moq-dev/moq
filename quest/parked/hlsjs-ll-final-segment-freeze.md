@@ -32,8 +32,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#13148](https://github.com/moq-dev/moq/pull/13148) merges to `main`, landing `test/video/ll-hls.browser.ts` and `player::low_latency` (check with `gh pr view 13148 -R moq-dev/moq --json state`)
-- Maintainer (action): Review the draft below (an agent can prefill [bug.yaml](https://github.com/video-dev/hls.js/issues/new?template=bug.yaml) in Chrome via `agent-browser` without submitting, after re-checking `CONTRIBUTING.md` and open issues per [upstream-reports](/quest/m4/upstream-reports.md); no AI/LLM ban was present in `video-dev/hls.js` on 2026-12-22), attach debug console output if requested by the template, submit it on `video-dev/hls.js`, and record the posted upstream issue URL here.
+- Maintainer (action): Review the draft below (an agent can prefill [bug.yaml](https://github.com/video-dev/hls.js/issues/new?template=bug.yaml) in Chrome via `agent-browser` without submitting, after re-checking `CONTRIBUTING.md` and open issues per [upstream-reports](/quest/0.24/upstream-reports.md); no AI/LLM ban was present in `video-dev/hls.js` on 2026-12-22), attach debug console output if requested by the template, submit it on `video-dev/hls.js`, and record the posted upstream issue URL here.
 
   **Title:** LL-HLS playback freezes in the final segment instead of firing `ended` when `EXT-X-ENDLIST` arrives with remaining parts
 
@@ -55,5 +54,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add nightly Chrome LL-HLS playback test with hls.js](/quest/0.22.x/ll-hls/hlsjs-nightly.md) - [#13148](https://github.com/moq-dev/moq/pull/13148) adds `test/video/ll-hls.browser.ts` and its `onwaiting` workaround
-- [Report approved upstream bugs](/quest/m4/upstream-reports.md) - upstream bug-reporting conventions and approval policy
+- [Report approved upstream bugs](/quest/0.24/upstream-reports.md) - upstream bug-reporting conventions and approval policy
+- [Nightly Chrome LL-HLS playback test](/test/video/ll-hls.browser.ts) ([#13148](https://github.com/moq-dev/moq/pull/13148)) - holds the `onwaiting` workaround this quest removes

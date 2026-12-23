@@ -51,13 +51,6 @@
       # inputs its own CI tested.
       inputs.flake-utils.follows = "flake-utils";
     };
-    # vango, which lints the Rust manifests (`just rs lint`).
-    rust2 = {
-      url = "github:kixel-ai/rust2";
-      # No `quest` or `swole` follows: a bump of either would move this input too, and
-      # sh/dispatch.sh would run the whole gate for it.
-      inputs.flake-utils.follows = "flake-utils";
-    };
   };
 
   outputs =
@@ -68,7 +61,6 @@
       rust-overlay,
       quest,
       swole,
-      rust2,
       ...
     }:
     let
@@ -160,15 +152,6 @@
           python3
         ];
 
-        # Lint needs neither the `rust2-vm` the package links for `vango test --mir` nor
-        # the toolchain std's panic locations name, 7 GiB in every Rust dev shell.
-        vango = rust2.packages.${system}.vango.overrideAttrs (old: {
-          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.removeReferencesTo ];
-          postInstall = ''
-            remove-references-to -t "$(rustc --print sysroot)" $out/bin/vango
-          '';
-        });
-
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -191,7 +174,8 @@
             libvpx
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
-            vango
+            cargo-sort
+            cargo-shear
             cargo-edit
             cargo-semver-checks
             cargo-deny
@@ -304,10 +288,6 @@
           # same artifact ships in both .deb and .rpm. No docker needed.
           cargo-zigbuild
           zig
-
-          # Generates the THIRD-PARTY-NOTICES native artifacts ship (sh/notices.sh).
-          # Keep .github/actions/cargo-about's version in step.
-          cargo-about
         ];
 
         # Tools needed to regenerate and sign the apt/rpm repositories.
@@ -417,8 +397,6 @@
           uniffi-bindgen-go
           # `just go audit`, nightly.
           pkgs.govulncheck
-          # sh/go/stage.sh stages the library's THIRD-PARTY-NOTICES, as a release does.
-          pkgs.cargo-about
         ];
 
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
@@ -755,9 +733,6 @@
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
-
-          # Only audio-quality --listen needs the full-band scorer.
-          visqol = pkgs.callPackage ./nix/visqol.nix { };
 
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 

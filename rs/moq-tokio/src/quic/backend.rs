@@ -8,6 +8,7 @@ use crate::quic::Resolved;
 use crate::quic::ServerId;
 use futures::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
+use moq_net::loopback;
 use std::collections::HashMap;
 use std::net;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,50 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
+}
+
+/// The longest body a fingerprint fetch reads: SHA-256 as hex, and a line ending.
+const MAX_FINGERPRINT: usize = 64 + "\r\n".len();
+
+/// Fetch the certificate fingerprint served at `url`, from that host alone and reading at
+/// most [`MAX_FINGERPRINT`] bytes.
+async fn fetch_fingerprint(url: url::Url) -> Result<[u8; 32]> {
+	let fetch = |err: reqwest::Error| Error::FetchFingerprint(crate::error::message(err));
+	let mut response = reqwest::Client::builder()
+		.no_proxy()
+		.redirect(reqwest::redirect::Policy::none())
+		// A few compressed bytes could inflate past the bound before it is checked.
+		.no_gzip()
+		.no_brotli()
+		.no_zstd()
+		.no_deflate()
+		.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
+		.build()
+		.map_err(fetch)?
+		.get(url)
+		.send()
+		.await
+		.map_err(fetch)?;
+	// Not `error_for_status`, which passes a redirect.
+	if !response.status().is_success() {
+		return Err(Error::FingerprintStatus(response.status().as_u16()));
+	}
+
+	let mut body = Vec::new();
+	while let Some(chunk) = response
+		.chunk()
+		.await
+		.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?
+	{
+		if body.len() + chunk.len() > MAX_FINGERPRINT {
+			return Err(Error::InvalidFingerprint(format!(
+				"longer than {MAX_FINGERPRINT} bytes"
+			)));
+		}
+		body.extend_from_slice(&chunk);
+	}
+	let body = std::str::from_utf8(&body).map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
+	crate::tls::parse_fingerprint(body).map_err(|err| Error::InvalidFingerprint(err.to_string()))
 }
 
 /// Attach a qlog stream writing into the configured directory, if any.
@@ -642,18 +687,7 @@ impl Client {
 				// process default when another crate in the graph builds it as `rustls-no-provider`.
 				crate::crypto::install_default();
 
-				let resp = reqwest::get(fingerprint.as_str())
-					.await
-					.map_err(|err| Error::FetchFingerprint(crate::error::message(err)))?;
-				let status = resp.status().as_u16();
-				let resp = resp.error_for_status().map_err(|_| Error::FingerprintStatus(status))?;
-
-				let fingerprint = resp
-					.text()
-					.await
-					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
-					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
+				let fingerprint = fetch_fingerprint(fingerprint).await?;
 
 				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));

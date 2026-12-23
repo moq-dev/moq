@@ -321,10 +321,10 @@ impl Delivered {
 	}
 
 	/// Take back each key a fold counted as handed out unjudged that `judged` now holds, so it
-	/// is owed again.
-	pub fn reopen(&mut self, judged: &Cover) {
+	/// is owed again, returning the runs taken back.
+	pub fn reopen(&mut self, judged: &Cover) -> Vec<std::ops::Range<u64>> {
 		if self.unjudged.is_empty() {
-			return;
+			return Vec::new();
 		}
 		let mut held = Vec::new();
 		for run in self.unjudged.iter() {
@@ -332,9 +332,10 @@ impl Delivered {
 				held.push(*hit.start()..*hit.end() + 1);
 			}
 		}
-		for run in held {
-			self.remove(run);
+		for run in &held {
+			self.remove(run.clone());
 		}
+		held
 	}
 
 	/// Count every key below `floor` as handed out for good: none is owed again, whatever

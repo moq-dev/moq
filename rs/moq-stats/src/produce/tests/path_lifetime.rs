@@ -143,3 +143,28 @@ async fn a_live_path_keeps_its_closed_lifetimes() {
 	assert_eq!(usage.publisher.active_subscriptions(), 0);
 	assert!(usage.announced.is_empty());
 }
+
+/// A viewer back on the next drain that has yet to subscribe has moved nothing, but the path
+/// stays listed with what its last lifetime counted.
+#[tokio::test(start_paused = true)]
+async fn a_returning_path_stays_listed_before_it_moves() {
+	let (producer, origin) = test_producer(None);
+	let registry = producer.registry();
+	let (_, stats) = announced(&origin).await;
+	drop(live(registry, 148).await);
+	drive_tick().await;
+	assert_eq!(read_default(&stats).await.paths[PATH].publisher.bytes, 148);
+
+	let viewer = registry
+		.tier(Tier::default())
+		.session(moq_net::stats::SessionInfo::new(Path::from_static("viewer")));
+	let data = produce_origin();
+	let _source = data.route(PATH, origin::RouteOptions::default()).expect("route");
+	let _resolved = data.consume().with_stats(viewer).request(PATH, None).await.unwrap();
+	for _ in 0..3 {
+		drive_tick().await;
+		let bucket = read_default(&stats).await;
+		let usage = bucket.paths.get(PATH).expect("still listed");
+		assert_eq!((usage.publisher.bytes, usage.subscriber.bytes), (148, 148));
+	}
+}

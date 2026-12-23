@@ -769,8 +769,11 @@ impl Fmp4Track {
 					*declared = declaration;
 				} else {
 					// Until the init is written, and in a regular MP4 until it is finished, the
-					// track turns with the catalog.
+					// track turns and stretches with the catalog.
 					declared.trak.tkhd.matrix = declaration.trak.tkhd.matrix;
+					if self.is_video {
+						declared.trak.mdia.minf.stbl.stsd = declaration.trak.mdia.minf.stbl.stsd;
+					}
 				}
 			}
 			None => self.declaration = Some(declaration),
@@ -840,6 +843,11 @@ impl Fmp4Track {
 		// Fragments are written at the timescale the track was created with, which a later
 		// init for the same rendition may not share.
 		trak.mdia.mdhd.timescale = super::mdhd_timescale(self.timescale)?;
+		if let Rendition::Video(config, _) = &self.config {
+			for codec in &mut trak.mdia.minf.stbl.stsd.codecs {
+				super::fill_pasp(codec, config);
+			}
+		}
 		self.config.rotate(&mut trak);
 		let trex = trexs.pop().unwrap_or_else(|| default_trex(self.track_id));
 		Ok(Some(Declaration {
@@ -862,9 +870,9 @@ impl Declaration {
 	}
 }
 
-/// The `stsd` a returning or reconfigured rendition must keep, without the AAC bitrate
-/// hints a catalog's `bitrate` churns: decoders ignore them. With `guessed`, one side's
-/// Opus pre-skip and input rate (metadata) were made up without an OpusHead, so only the
+/// The `stsd` a returning or reconfigured rendition must keep, without the display aspect or the
+/// AAC bitrate hints a catalog's `bitrate` churns: decoders ignore them. With `guessed`, one
+/// side's Opus pre-skip and input rate (metadata) were made up without an OpusHead, so only the
 /// rest must agree. Its gain was not: a wrong gain changes every sample, so a nonzero one
 /// fails.
 fn sample_entry(trak: &mp4_atom::Trak, guessed: bool) -> mp4_atom::Stsd {
@@ -880,7 +888,11 @@ fn sample_entry(trak: &mp4_atom::Trak, guessed: bool) -> mp4_atom::Stsd {
 				opus.dops.pre_skip = 0;
 				opus.dops.input_sample_rate = 0;
 			}
-			_ => {}
+			codec => {
+				if let Some((_, pasp)) = super::visual_pasp(codec) {
+					*pasp = None;
+				}
+			}
 		}
 	}
 	stsd

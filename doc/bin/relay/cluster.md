@@ -96,6 +96,8 @@ enabled = true
 
 Without `secret`, any host on the LAN can join; set `secret` on untrusted networks.
 
+A peer advertising an `http://` node URL without a certificate fingerprint is skipped, unless `connect.tls` sets `fingerprint` or `insecure`.
+
 ## Dynamic peer lists
 
 Point `[cluster.api]` at an HTTP(S) endpoint or local file returning a JSON array of peer URLs or objects. The relay polls (honoring `Cache-Control`) or watches the file and reconciles changes live:
@@ -124,6 +126,6 @@ Authenticate cluster peers with **mTLS** (recommended) or **JWTs** (`cluster.tok
 - **mTLS**: configure a dedicated `[cluster.listen]` port with `root = ["cluster-ca.pem"]` (so the public port never prompts browsers for client certs), give each dialing relay `[connect.tls]` `cert`/`key`, and authorize peers in `moq auth serve` with `--mtls-publish '' --mtls-subscribe '' --mtls-link peer`.
 - **JWT**: put a token file in `cluster.token` (auto-reloaded and renewed in band on `moq-lite-07`) or per peer in `connect` / `api.url`.
 
-The accepting relay treats an inbound relay as a cluster peer only when its auth grant sets `link` (`peer` or `upstream`). Never set it for a client or a device that is not a relay: it unlocks relay limits, hidden routes, a later drain, and, with `dial`, carrying tunnels for others. `--mtls-link` covers every certificate, so give such a device its own rule with `link = "none"`. See [Authentication](/bin/relay/auth#mtls).
+The accepting relay treats an inbound relay as a cluster peer only when its auth grant sets `link` (`peer` or `upstream`). Never set it for a client or a device that is not a relay: it unlocks relay limits, hidden routes, a later drain, and, with `dial`, carrying tunnels for others. `--mtls-link` covers every certificate, so give such a device its own rule with `link = "none"`. See [Authentication](/bin/relay/auth#mtls). A relay left as a client still carries broadcasts, but one that reaches readers over several such links may reappear for a moment as it ends.
 
 Inspect live outbound peer status and reconnect counts via [`GET /nodes`](/bin/relay/http#get-nodes) on the internal listener.

@@ -13,6 +13,7 @@ def dispatch_env(**overrides):
         "CHECK_JOBS",
         "CHECK_MODULES",
         "CHECK_FAIL_FAST",
+        "CHECK_PARALLEL_RUST",
         "CHECK_TIMES",
         "CHECK_RERUN",
         "GITHUB_BASE_REF",

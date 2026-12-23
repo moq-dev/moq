@@ -15,7 +15,7 @@ Steps:
 1. **Centralize shared cross-language fixtures in `vectors/`**:
    - Audit active cross-language fixtures reported by `sh/rs/reads.sh` and `sh/js/workspace.py` (such as `doc/concept/audio-jitter/*.json`, `rs/hang/fixtures/*.json`, `rs/moq-json/tests/*.json`, `rs/moq-auth/tests/corpus.json`).
    - Skip `drafts/moq-e2ee-01.json` and any E2EE fixtures (already deleted by [delete-e2ee](/quest/0.23/delete-e2ee.md)), and keep crate-private media fixtures and non-vector config/proof files (`packaging/`, `nix/`, `verify/`) where they belong.
-   - Move the shared cross-language fixtures into `vectors/` (grouped by domain, e.g. `vectors/audio-jitter/`, `vectors/catalog/`, `vectors/json/`, `vectors/auth/`), keeping `vectors/json/*-regressions.json` and any existing `vectors/resume-model/` files in place, update Rust and JS readers, and keep `sh/rs/reads.sh` and `sh/js/workspace.py`'s relative-input detection in place so remaining non-vector climbs stay covered and [rs-select-non-build-paths](/quest/m4/rs-select-non-build-paths.md) remains compatible.
+   - Move the shared cross-language fixtures into `vectors/` (grouped by domain, e.g. `vectors/audio-jitter/`, `vectors/catalog/`, `vectors/json/`, `vectors/auth/`), keeping `vectors/json/*-regressions.json` and any existing `vectors/resume-model/` files in place, update Rust and JS readers, and keep `sh/rs/reads.sh` and `sh/js/workspace.py`'s relative-input detection in place so remaining non-vector climbs and in-crate proof reads (`verify/`) stay covered.
 2. **Fix `rs/moq-interop` paths**:
    - Move `test/interop/clients/rust/*.rs` into `rs/moq-interop/src/bin/` and update `rs/moq-interop/Cargo.toml` so it no longer uses `../../` target paths.
    - Simplify `sh/rs/select.sh` and `sh/dispatch.sh` to drop the `test/interop/clients/rust/` special case while keeping general out-of-crate target resolution if any other manifest uses it.
@@ -28,4 +28,3 @@ Steps:
 Public API: none. Wire: none.
 
 - [Delete experimental moq-e2ee crates and packages](/quest/0.23/delete-e2ee.md) - deletes `drafts/moq-e2ee-01.json`, so E2EE fixtures stay untouched here
-- [Keep proof-only edits from rebuilding Rust dependents in the merge queue](/quest/m4/rs-select-non-build-paths.md) - extends `sh/rs/reads.sh`, which stays intact

@@ -1,4 +1,4 @@
-use super::{Entry, GroupState, Inflate, MAX_CACHE_BYTES, Pace};
+use super::{Entry, GroupState, Inflate, InflateBudget, MAX_CACHE_BYTES, Pace};
 use crate::frame::{self, Cached, Payload};
 use crate::model::object::Fields;
 use crate::{Error, Result, StreamError, stats};
@@ -173,17 +173,20 @@ impl Prefetch {
 		entry.end
 	}
 
-	/// Refill with up to `budget` of the completed frames from `index` on, under the
+	/// Refill with up to `frames` of the completed frames from `index` on, under the
 	/// group's guard.
 	///
 	/// A compressed group fills its stored slices, with `raw` their inflated sizes beside
 	/// them, and otherwise returns the job [`Self::inflate`] runs once the guard is released.
+	/// That job stops at `budget`, and the batch with it: empty while the group's inflated copy
+	/// is still short of `index`, so the caller runs it, yields, and fills again.
 	pub(super) fn fill(
 		&mut self,
 		state: &GroupState,
 		index: usize,
-		budget: usize,
+		frames: usize,
 		raw: bool,
+		budget: &mut InflateBudget,
 	) -> Result<Option<Inflate>> {
 		let sized = state.sized();
 		self.reset(sized && (raw || state.meta.is_some()));
@@ -192,7 +195,7 @@ impl Prefetch {
 		if index >= state.committed() {
 			return Ok(None);
 		}
-		let end = index.saturating_add(budget.min(Self::CAP));
+		let end = index.saturating_add(frames.min(Self::CAP));
 		// Below the stored slices, a plain read takes the inflated copy's frames as they are.
 		if index < state.held()
 			&& let Some(plain) = state.plain(raw)
@@ -215,17 +218,24 @@ impl Prefetch {
 			})
 			.count();
 		// Taken before any slot is written, so a refusal leaves the batch empty.
-		let job = match &state.flate {
-			Some(flate) if !raw && count > 0 => Some(state.inflate(flate, index, index + count - 1)?),
+		let mut job = match &state.flate {
+			Some(flate) if !raw && count > 0 => Some(state.inflate(flate, index, index + count - 1, Some(budget))?),
 			_ => None,
 		};
+		let count = job
+			.as_ref()
+			.map_or(count, |job| job.end().saturating_sub(index).min(count));
 		let mut end = 0;
 		for entry in entries.range(index, index + count) {
 			end = self.push(entry, sized && (raw || state.meta.is_some()));
 		}
 		drop(entries);
-		// The batch is the reader's whatever the group sheds, so it counts as taken.
-		state.pace.took(end);
+		// The batch is the reader's whatever the group sheds, so it counts as taken: now, or
+		// once inflated.
+		match &mut job {
+			Some(job) => job.taken = end,
+			None => state.pace.took(end),
+		}
 		Ok(job)
 	}
 

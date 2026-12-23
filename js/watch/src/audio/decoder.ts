@@ -290,6 +290,13 @@ export class Decoder {
 	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
 	readonly #running: Computed<boolean>;
 
+	readonly #blocked = new Signal(false);
+	/**
+	 * Whether audio wants to play but the browser holds its AudioContext, as blocked autoplay does until
+	 * a user gesture. The ring reports a stall meanwhile, though nothing is buffering. @internal
+	 */
+	readonly blocked: Getter<boolean> = this.#blocked;
+
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
 
@@ -621,7 +628,11 @@ export class Decoder {
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Browser.Gesture.unlock(effect, context);
+		const running = Browser.Gesture.unlock(effect, context);
+		effect.run((inner) => {
+			// Audio that failed has nothing for a gesture to start.
+			inner.set(this.#blocked, !inner.get(running) && !inner.get(this.#out.error), false);
+		});
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}

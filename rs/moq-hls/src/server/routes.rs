@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, segments};
+use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -233,9 +233,11 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 		}
 	};
 	let blocking = directives.is_some();
+	let skip = matches!(query_value(query, "_HLS_skip"), Some("YES" | "v2"));
 	let child = child_query(query);
 	let query = child.as_deref();
 	let timeout_duration = Duration::from_secs(rendition.target_duration().saturating_mul(3));
+	let deadline = kio::clock::now().saturating_add(timeout_duration);
 	let lazy = rendition.is_lazy();
 	let mut demand = rendition.request(true);
 	let serve = async {
@@ -268,19 +270,28 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			rendition = replacement;
 			demand = rendition.request(true);
 		}
+		// Bytes that stall past one more target duration cost the last segment its parts, not the
+		// player its `EXT-X-ENDLIST`.
+		let last_cut = Duration::from_secs(rendition.target_duration()).min(READY_TIMEOUT);
+		let mut until = kio::clock::now().saturating_add(last_cut);
+		if blocking {
+			until = until.min(deadline);
+		}
+		let _ = kio::clock::timeout_at(until, rendition.last_cut()).await;
 		let siblings = visit.broadcaster.playlists(query, at.route.include.is_some());
 		let hold_back = siblings
 			.iter()
 			.filter_map(|(r, _)| r.known_playlist_target())
 			.chain(rendition.known_playlist_target())
 			.max();
+		let low_latency = hold_back.map(|hold_back| LowLatency { hold_back, skip });
 		let loaded = if !blocking && !lazy {
-			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, hold_back)).await {
+			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency)).await {
 				Ok(result) => result,
-				Err(_) => rendition.render_playlist(query, hold_back),
+				Err(_) => rendition.render_playlist(query, low_latency),
 			}
 		} else {
-			rendition.load_playlist(query, hold_back).await
+			rendition.load_playlist(query, low_latency).await
 		};
 		let response = match loaded {
 			Ok(Some((mut body, mut sources))) => {
@@ -311,7 +322,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 	// A lazy encode may take longer than catalog discovery. Blocking reloads have
 	// their own deadline of three target durations.
 	if blocking {
-		kio::clock::timeout(timeout_duration, serve)
+		kio::clock::timeout_at(deadline, serve)
 			.await
 			.unwrap_or_else(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "blocking reload timed out"))
 	} else {
@@ -763,6 +774,7 @@ fn server_error(err: crate::Error) -> Response {
 mod tests {
 	mod cold_master;
 	mod continuity;
+	mod delta;
 	mod parts;
 
 	use super::*;

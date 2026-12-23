@@ -48,7 +48,7 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data. A rate cap is refused: use the session pacer instead.
+	/// outgoing data held until acknowledged. A rate cap is refused: use the session pacer instead.
 	pub limits: Limits,
 
 	/// Close the session after this long without hearing from the peer, or `None` to never time

@@ -616,7 +616,9 @@ fn server(algorithm: Algorithm) -> Http {
 	let server = Server::new(policy).unwrap();
 	let listener = block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
 	let url = format!("http://{}/", listener.local_addr().unwrap());
-	RUNTIME.runtime.spawn(async move { server.serve(listener).await });
+	RUNTIME
+		.runtime
+		.spawn(async move { axum::serve(listener, server.router()).await });
 	// reqwest reads rustls's process default, which a binary's main installs.
 	moq_crypto::provider::install_default();
 	let http = Http {

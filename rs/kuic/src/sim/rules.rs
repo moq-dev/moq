@@ -14,7 +14,7 @@
 //! - The fixed bit: both sides grease it by default (RFC 9287), and whether the peer allowed
 //!   that is inside the encrypted transport parameters.
 //! - No datagram past the path MTU: only the harness knows the path's MTU, so the test `Pair`
-//!   owns that check (`quest/m4/quic-sim-mtu.md`).
+//!   owns that check (`quest/0.24/quic-sim-mtu.md`).
 //! - PTO backoff and the idle timeout: neither shows on the wire without the sender's timers.
 
 use std::{collections::HashMap, fmt, net::SocketAddr};

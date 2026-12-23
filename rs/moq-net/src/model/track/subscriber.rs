@@ -384,6 +384,10 @@ impl Subscriber {
 	/// they cover there. One missing the frames asked for reads [`Error::Lagged`] rather
 	/// than starting short.
 	///
+	/// A reader that never writes groups off for age remembers each gap between the groups it read
+	/// that the publisher never accounted for ([`Producer::append_group`] skips them). Past 4,096
+	/// of them it ends with a retryable error, and a new subscription reads on.
+	///
 	/// Returns `Ok(Some(group))` when a group is available, `Ok(None)` when the track is
 	/// finished or the ranges are read, or the error when the track has been aborted.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -421,6 +425,9 @@ impl Subscriber {
 		admit: impl FnOnce(&mut Self, &Reserved) -> bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
+		if let Some(err) = self.exceeded() {
+			return Poll::Ready(Err(err));
+		}
 		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
@@ -432,7 +439,11 @@ impl Subscriber {
 			_ => None,
 		};
 		self.settle_record(handed);
-		res
+		// Nothing would wake a parked read for what this settle found.
+		match self.exceeded() {
+			Some(err) if res.is_pending() => Poll::Ready(Err(err)),
+			_ => res,
+		}
 	}
 
 	pub(super) fn poll_group_unsettled(
@@ -876,6 +887,20 @@ impl Subscriber {
 		}
 	}
 
+	/// Take back everything this front's copy settled in `run`, which the front discarded: each
+	/// group it handed out is owed again while cached, each verdict is reported again, and
+	/// what it gave up is judged again. What it still asks a fill for stays asked. The caller
+	/// rescans the drops once for every run; see [`Self::rescan_drops`].
+	pub(in super::super) fn take_back(&mut self, run: ops::Range<u64>) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.take_back(run),
+			Inner::Resume(resume, logical) => {
+				logical.record.take_back(run.clone());
+				resume.take_back(run);
+			}
+		}
+	}
+
 	/// Record `key` as handed out. An ordered read never goes back, and any reader
 	/// stops expecting what is past its budget, so only the gaps within it cost memory.
 	pub(super) fn hand_out(&mut self, key: u64, ordered: bool) {
@@ -967,11 +992,34 @@ impl Subscriber {
 						.record
 						.settle_with(|| state.read().cache.clone(), &mut (), reader, skips),
 				}
+				if cursor.record.crowded() {
+					let mut gaps = cursor.record.gaps();
+					cursor.look_up_gaps(&mut gaps);
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some());
+				}
 			}
 			Inner::Resume(resume, logical) => {
 				let state = &logical.state;
-				resume.settle_record(handed, held, &mut logical.record, || state.read().cache.clone());
+				let reports = logical.dropping;
+				resume.settle_record(handed, held, reports, &mut logical.record, || {
+					state.read().cache.clone()
+				});
 			}
+		}
+	}
+
+	/// Why this reader ended, once its record passed [`MAX_GAPS`](super::super::record::MAX_GAPS):
+	/// the publisher left that many starts between the groups it served unnamed. Every group read
+	/// fails with it from then on.
+	pub(crate) fn exceeded(&self) -> Option<Error> {
+		self.record().exceeded()
+	}
+
+	/// Set each of `gaps`, between two keys a reader settled, to what is said here of it.
+	pub(in super::super) fn look_up_gaps(&self, gaps: &mut [(ops::Range<u64>, Gap)]) {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.look_up_gaps(gaps),
+			Inner::Resume(resume, _) => resume.look_up_gaps(gaps),
 		}
 	}
 

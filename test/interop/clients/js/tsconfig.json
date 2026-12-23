@@ -30,6 +30,7 @@
 		"source-selection",
 		"audio-unsupported.browser.ts",
 		"audio-unsupported",
+		"audio-blocked",
 		"../../../../js/common/worklet.d.ts"
 	]
 }

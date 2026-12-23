@@ -302,6 +302,16 @@ impl Connection {
 		route!(&mut self.inner, c => c.abandon_quiesce(code, keep))
 	}
 
+	/// Drop every stream and datagram the application has not read, once the connection is closed
+	/// and no reader is left; does nothing before the close
+	///
+	/// Behind the private `_quiesce` feature, like [`Self::poll_quiesce`]: only a driver knows
+	/// its last handle went.
+	#[cfg(feature = "_quiesce")]
+	pub fn discard_unread(&mut self) {
+		route!(&mut self.inner, c => c.discard_unread())
+	}
+
 	/// Provide control over streams
 	#[must_use]
 	pub fn recv_stream(&mut self, id: StreamId) -> recv::Stream<'_> {
@@ -617,7 +627,8 @@ impl Connection {
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
-	/// for twice the interval, and live again on the next packet heard. QUIC also asks for an ACK
+	/// for twice the interval, taken from our own idle timeout alone so a peer advertising a
+	/// shorter one can't hasten it, and live again on the next packet heard. QUIC also asks for an ACK
 	/// at least once per interval, on one of its own when it only receives, and turns stale once
 	/// two intervals pass with sends unacknowledged, until the peer acknowledges something sent
 	/// since. Only the idle timeout closes a quiet connection.
@@ -729,6 +740,12 @@ impl Connection {
 	#[cfg(test)]
 	pub(crate) fn packet_numbers(&self, space: SpaceId) -> (u64, Option<u64>) {
 		route!(&self.inner, c => c.packet_numbers(space))
+	}
+
+	/// How many 1-RTT packets the data path holds as sent, and how many as lost
+	#[cfg(test)]
+	pub(crate) fn tracked_packets(&self) -> (usize, usize) {
+		route!(&self.inner, c => c.tracked_packets())
 	}
 
 	/// The ECN codepoints counted on packets received in `space`, as this connection's ACKs report

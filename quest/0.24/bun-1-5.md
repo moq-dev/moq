@@ -31,4 +31,3 @@ Implementation steps once `kixel-ai/quest` ships Bun 1.5+:
 
 - [Adopt formatter defaults after evaluating Bun](/quest/0.24/formatter-defaults.md) - unblocked for the `bun lint` + `bun fmt` evaluation once this lands
 - [Build all tsc and Vite JS packages with Bun.build dts emit](/quest/0.24/js-bun-build-dts.md) - requires Bun 1.5
-- [Typecheck remaining JS benches in check scripts](/quest/m4/bun-check.md) - same `bun check` toolchain

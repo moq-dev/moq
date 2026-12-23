@@ -1,9 +1,9 @@
-//! `import capture --video-file --audio-file` into `play --output-video --output-audio`, with no
+//! `import raw --video-file --audio-file` into `play --output-video --output-audio`, with no
 //! device on either side: the publisher paces a Y4M and a WAV file through the software H.264
 //! and Opus encoders, and the player writes what it presents back to files with its metrics.
 //!
 //! Run both directly, the player dialing the publisher's listener, and through a relay.
-#![cfg(unix)]
+#![cfg(all(unix, any(feature = "openh264", feature = "kodecs-h264-encode")))]
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -156,7 +156,7 @@ async fn round_trip(
 	let played = stderr(&mut player);
 	exits("the player", player, played).await;
 	let published = exits("the publisher", publisher, published).await;
-	// kodecs-h264 in a default build; openh264 where a workspace build enables it. The log may
+	// openh264 or kodecs-h264, depending on which software encoder feature is enabled. The log may
 	// be colored, so match the line's words rather than its field syntax.
 	let encoder = published
 		.lines()
@@ -235,13 +235,13 @@ async fn round_trip(
 	assert_eq!(manifest["audio"]["sample_rate"], wav::SAMPLE_RATE, "{manifest}");
 }
 
-/// The capture flags both publishers share: start once watched, and stay up briefly after EOF
+/// The raw import flags both publishers share: start once watched, and stay up briefly after EOF
 /// for the player to drain.
-fn capture(video: &Path, audio: &Path) -> Vec<std::ffi::OsString> {
-	let mut args: Vec<std::ffi::OsString> = ["--broadcast", "demo", "import", "--linger", "2s", "capture"]
+fn raw(video: &Path, audio: &Path) -> Vec<std::ffi::OsString> {
+	let mut args: Vec<std::ffi::OsString> = ["--broadcast", "demo", "import", "--linger", "2s", "raw"]
 		.map(Into::into)
 		.into();
-	args.extend(["--software", "--video", "demand", "--video-file"].map(Into::into));
+	args.extend(["--software", "--demand", "--video-file"].map(Into::into));
 	args.push(video.into());
 	args.push("--audio-file".into());
 	args.push(audio.into());
@@ -258,7 +258,7 @@ async fn files_play_back_from_a_listening_publisher() {
 	let mut publish = moq("info");
 	publish
 		.args(["--listen-unix-bind", socket.to_str().unwrap(), "--auth-public", ""])
-		.args(capture(&video, &audio));
+		.args(raw(&video, &audio));
 	let mut publisher = publish.spawn().unwrap();
 	// Wait for the listener before the player dials it.
 	let mut lines = BufReader::new(publisher.stderr.take().unwrap());
@@ -302,11 +302,7 @@ async fn files_play_back_through_a_relay() {
 		format!("--connect={}", fixture.url),
 		format!("--connect-tls-fingerprint={}", fixture.fingerprint),
 	];
-	let mut publisher = moq("info")
-		.args(&connection)
-		.args(capture(&video, &audio))
-		.spawn()
-		.unwrap();
+	let mut publisher = moq("info").args(&connection).args(raw(&video, &audio)).spawn().unwrap();
 	let published = stderr(&mut publisher);
 	round_trip(directory.path(), publisher, published, &connection, "webtransport").await;
 }

@@ -9199,6 +9199,28 @@ fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
 	);
 }
 
+/// A front takes back all its copy settled, a group the copy wrote off by its own budget
+/// included: the front discarded that verdict, so it is judged and reported again.
+#[test]
+#[cfg(feature = "async")]
+fn taking_back_reports_a_stale_group_again() {
+	let mut producer = track_producer("test", Info::timed());
+	append_at(&mut producer, 0);
+	append_at(&mut producer, 900);
+	append_at(&mut producer, 2_500);
+	let mut subscriber = producer.subscribe(within(Duration::from_millis(100), 2));
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_drop(&waiter).is_pending());
+	let stale = Poll::Ready((0..1, Hole::stale(Duration::from_millis(100))));
+	for _ in 0..2 {
+		assert_eq!(drain(&mut subscriber), vec![2, 1]);
+		assert_eq!(subscriber.poll_drop(&waiter), stale);
+		assert!(subscriber.poll_drop(&waiter).is_pending());
+		subscriber.take_back(0..3);
+		subscriber.rescan_drops();
+	}
+}
+
 /// Drift is measured only against groups the ranges cover: a group in the gap between
 /// two spans is never read, so it neither sets the edge nor replaces the newest group
 /// below it. A group in the later span is read, so it does: here group 9, where the live
@@ -16901,6 +16923,77 @@ fn taken_frames_pay_before_owed_ones() {
 		),
 		"the taken frame was kept"
 	);
+}
+
+/// A high-priority catalog a viewer read, then more unread media than a 25 kB session holds,
+/// returning whether a late viewer still reads the catalog and how many media frames are left.
+/// `refill` serves every track's fills, and `stays` keeps the first viewer subscribed.
+#[cfg(feature = "async")]
+fn catalog_then_media(refill: bool, stays: bool) -> (bool, usize) {
+	const FRAME: usize = 10_000;
+	let pool = cache::Pool::unbounded();
+	let broadcast = session_broadcast(&pool, Some(25_000));
+	let track = |name: &str, priority| {
+		let producer = Producer::new(broadcast.clone(), name, Info::timed().with_priority(priority));
+		let requests = refill.then(|| producer.requests());
+		(producer, requests)
+	};
+	let kept = |producer: &Producer| {
+		let mut group = producer.consume().peek_group(0).expect("the edge stays cached");
+		match group.read_frame().now_or_never() {
+			Some(Ok(Some(_))) => true,
+			Some(Err(Error::Stream(StreamError::Evicted))) => false,
+			// Shed too: the read waits on a handler to bring the frame back.
+			None if refill => false,
+			read => panic!("{read:?}"),
+		}
+	};
+
+	let (mut catalog, _requests) = track("catalog", 100);
+	finished_group(&mut catalog, FRAME);
+	let mut viewer = catalog.subscribe(live_join());
+	let mut group = viewer.assert_group();
+	assert!(matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))));
+	drop(group);
+	let _viewer = stays.then_some(viewer);
+
+	let mut media = [track("a", 0), track("b", 0), track("c", 0), track("d", 0)];
+	// Two media frames past the catalog's exceed the budget once, before any late reader.
+	for (producer, _) in &mut media[..2] {
+		finished_group(producer, FRAME);
+	}
+	assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
+	if !refill {
+		// Every further track pays with the oldest unread one, never the catalog.
+		for (producer, _) in &mut media[2..] {
+			finished_group(producer, FRAME);
+			assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
+		}
+	}
+	let left = media
+		.iter()
+		.filter(|(producer, _)| producer.consume().peek_group(0).is_some() && kept(producer))
+		.count();
+	(kept(&catalog), left)
+}
+
+/// A local publisher past its live-edge budget gives up media nobody reads before the catalog
+/// its viewer took, which nothing upstream could bring back for a later viewer, whether or not
+/// that viewer is still there.
+#[test]
+#[cfg(feature = "async")]
+fn a_local_publisher_keeps_its_catalog_last() {
+	for stays in [true, false] {
+		assert_eq!(catalog_then_media(false, stays), (true, 1), "stays: {stays}");
+	}
+}
+
+/// A copy a handler refills, as a relay's of its client's track is, keeps shedding what its
+/// readers took first: a late viewer has the catalog fetched again.
+#[test]
+#[cfg(feature = "async")]
+fn a_refilled_copy_sheds_its_taken_catalog_first() {
+	assert_eq!(catalog_then_media(true, true), (false, 2));
 }
 
 /// Shedding a received compressed edge whose plain copy a reader started inflates nothing
@@ -25525,6 +25618,73 @@ fn a_stale_run_settles_once_the_open_range_reaches_it() {
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((5..6, Hole::stale(budget))));
 }
 
+/// A run asked of a fill before the track's stale drop settles it is no longer owed once the
+/// drop is reported: the fill's late answer is not handed out after it.
+#[test]
+#[cfg(feature = "async")]
+fn a_reported_stale_run_is_not_filled_later() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let budget = Duration::from_millis(500);
+	let first = Range {
+		start: Start::within(budget),
+		end: Some(5),
+		..Default::default()
+	};
+	let open = Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max: Some(budget),
+	});
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([first, open]));
+	producer.give_up(5..6, Hole::stale(budget));
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_drop(&noop).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the unsettled run is asked of a fill");
+	};
+	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
+	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
+	write_filled(fill.accept(5, None), 5);
+	drop(fill);
+	assert!(!drain_groups(&mut reader).contains(&5), "5 was reported dropped");
+}
+
+/// Growing only the window can settle a drop that landed before, so the fill asked under the
+/// narrower one is withdrawn as the drop is reported.
+#[test]
+#[cfg(feature = "async")]
+fn a_stale_run_a_wider_window_settles_is_not_filled_later() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let budget = Duration::from_millis(500);
+	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
+	producer.give_up(5..6, Hole::stale(budget));
+	let window = |end: Option<u64>| {
+		Subscription::default().with_ranges([Range {
+			start: Start::Live {
+				min: Some(budget),
+				max: Some(budget),
+			},
+			end,
+			..Default::default()
+		}])
+	};
+	let mut reader = producer.subscribe(window(Some(5)));
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_drop(&noop).is_pending(), "nothing above 5 is read");
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the unsettled run is asked of a fill");
+	};
+	reader.update(window(None)).unwrap();
+	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
+	// In order, so no skip lands that has the reader look at its drops again.
+	for key in 0..=5 {
+		write_filled(fill.accept(key, None), key);
+	}
+	drop(fill);
+	assert!(!drain_groups(&mut reader).contains(&5), "5 was reported dropped");
+}
+
 /// Expanding the local cap reveals a drop with no track write. An unchanged poll
 /// by another task must also arm that task for the next drop.
 #[test]
@@ -28709,6 +28869,85 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 	assert_eq!(read_numbered(&mut behind), None, "at the live edge");
 }
 
+/// A plain reader past slices its copy shed before inflating them boards a flight from frame 0,
+/// though the copy still stores its frame, and inflates its way there a bounded batch per poll.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_past_uninflated_slices_boards_a_flight() {
+	let info = Info::default().with_compression(Compression::Deflate);
+	let producer = track_producer("test", info);
+	let requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	const FRAMES: u32 = 200;
+	for index in 0..FRAMES {
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
+			.unwrap();
+	}
+	let live = live.finish().unwrap();
+	let mut reader = live.consume();
+	reader.skip_to(u64::from(FRAMES) - 1);
+	// Everything but the last few slices.
+	assert!(live.handle().shed(u64::MAX, 6_000) > 0);
+	assert_eq!(read_numbered(&mut reader), None);
+	let fill = asked(&requests).expect("a flight");
+	assert_eq!(fill.start(), Position { group: 0, frame: 0 });
+	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
+	for index in 0..FRAMES {
+		flight
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
+			.unwrap();
+	}
+	let mut polls = 0;
+	let read = loop {
+		let before = crate::model::flate::INFLATED.get();
+		let read = read_numbered(&mut reader);
+		let inflated = crate::model::flate::INFLATED.get() - before;
+		assert!(inflated <= 1 << 20, "one poll inflated {inflated} bytes");
+		polls += 1;
+		if read.is_some() || polls > FRAMES {
+			break read;
+		}
+	};
+	assert_eq!(read, Some(FRAMES - 1));
+	assert!(polls >= FRAMES * 16 / 1024, "{polls} polls");
+}
+
+/// A reader still inflating its way to a frame its group holds is not stalled, so its budget
+/// never gives up on it, as on no group with frames in hand.
+#[test]
+#[cfg(feature = "async")]
+fn inflating_toward_a_held_frame_never_expires() {
+	let info = Info::timed().with_compression(Compression::Deflate);
+	let producer = track_producer("test", info);
+	producer.received();
+	elapse(&producer, Duration::ZERO);
+	let mut subscriber = producer.subscribe(replay().with_max(Duration::from_millis(1)));
+	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+	let frame = bytes::Bytes::from(vec![0; 1 << 20]);
+	for _ in 0..4 {
+		group.write_frame(Frame::new(Timestamp::ZERO, frame.clone())).unwrap();
+	}
+	let mut reader = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	reader.skip_to(3);
+	// Far past the budget, with the group still open.
+	let next = Timestamp::from_secs(10).unwrap();
+	let mut newer = producer.create_empty(group::Info { start: 10_000 }).unwrap();
+	newer.write_frame(Frame::new(next, frame.clone())).unwrap();
+	elapse(&producer, Duration::from_secs(10));
+	let waiter = kio::Waiter::noop();
+	let mut polls = 0;
+	while polls < 3 {
+		assert!(reader.poll_read_frame(&waiter).is_pending(), "poll {polls}");
+		polls += 1;
+	}
+	assert!(matches!(reader.poll_read_frame(&waiter), Poll::Ready(Ok(Some(read))) if read.payload == frame));
+	// Out of frames, it is.
+	assert!(matches!(
+		reader.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Old)))
+	));
+}
+
 /// The size of `payload` as a frame, for [`group::Producer::poll_ready`], which weighs
 /// nothing else.
 #[cfg(feature = "async")]
@@ -31575,5 +31814,162 @@ fn reuse_ignores_provisional_fill_info() {
 			drop(broadcast.create_track("audio", None).unwrap());
 		});
 		assert!(events.is_empty(), "{events:?}");
+	}
+}
+
+/// Read and report every group of a received feed whose groups sit two starts apart, naming the
+/// start between each two when `named`, until the reader fails. Returns how many it read, the most
+/// runs its record billed, and why it ended.
+#[cfg(feature = "async")]
+fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>) {
+	let (producer, pool) = pooled_producer(1 << 14);
+	producer.received();
+	producer.proven();
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(None));
+	let mut most = 0;
+	for n in 0..groups {
+		let key = 2 * n;
+		let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+		if named {
+			producer.skip_groups(key + 1..key + 2);
+		}
+		match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, key),
+			Poll::Ready(Err(err)) => return (n, most, Some(err)),
+			_ => panic!("group {key} is unread"),
+		}
+		subscriber.record_mut().tell(key..key + 1, Report::Final);
+		drained_drops(&mut subscriber);
+		most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
+	}
+	(groups, most, None)
+}
+
+/// A reader whose publisher never accounts for the starts between its groups ends with a
+/// retryable error once it remembers more such gaps than its limit, so its record stays
+/// bounded; one whose publisher names them reads on.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_past_the_limit_end_a_reader() {
+	let limit = super::super::record::MAX_GAPS as u64;
+	let (read, most, err) = read_every_other_start(2 * limit, false);
+	let err = err.expect("the reader ends");
+	assert!(err.transient(), "{err} is worth asking the same source again");
+	assert!((limit..=limit + limit / 4).contains(&read), "ended after {read} groups");
+	assert!(most <= 3 * limit, "the record grew to {most} runs");
+
+	let (read, most, err) = read_every_other_start(2 * limit, true);
+	assert_eq!((read, err.is_none()), (2 * limit, true));
+	assert!(most <= 200, "the record grew to {most} runs");
+}
+
+/// A backlog longer than both the reader's limit and the skips its track retains is read whole, in
+/// either order, whether or not the reader reports drops or an upstream has yet to answer its fills: the cache accounts for each group still
+/// unread, and the track for each skip it forgot.
+#[test]
+#[cfg(feature = "async")]
+fn a_long_backlog_leaves_no_open_gap() {
+	// Past the limit by more than a count may lag, and by the skips the track retains.
+	let groups = super::super::record::MAX_GAPS as u64 * 7 / 4;
+	let (producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	for n in 0..groups {
+		let frame = Frame::new(Timestamp::from_millis(2 * n).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(2 * n + 1).unwrap();
+		producer.skip_groups(2 * n + 1..2 * n + 2);
+	}
+	for (order, fills, reports) in [
+		(Order::Descending, false, true),
+		(Order::Ascending, false, false),
+		(Order::Descending, true, false),
+	] {
+		let _unanswered = fills.then(|| producer.requests());
+		let mut subscriber =
+			producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest).with_order(order)]));
+		let mut read = 0;
+		loop {
+			// One drop a group, as a publisher forwards them.
+			if reports {
+				let _ = subscriber.poll_drop(&kio::Waiter::noop());
+			}
+			match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(group))) => {
+					if reports {
+						(subscriber.record_mut()).tell(group.start..group.start + 1, Report::Final);
+					}
+					read += 1;
+				}
+				Poll::Pending => break,
+				Poll::Ready(res) => panic!(
+					"{order:?} fills={fills} reports={reports}: ended after {read} groups: {:?}",
+					res.err()
+				),
+			}
+		}
+		assert_eq!(read, groups, "{order:?} fills={fills} reports={reports}");
+	}
+}
+
+/// A backlog of groups with nothing named between them ends its reader too, whether or not its
+/// upstream ever answers a fill for them.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_in_a_backlog_end_its_reader() {
+	let groups = 3 * super::super::record::MAX_GAPS as u64;
+	let (mut producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	let _unanswered = producer.requests();
+	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest)]));
+	producer.start_at(2 * groups).unwrap();
+	for n in 0..groups {
+		let frame = Frame::new(Timestamp::from_millis(2 * n).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(2 * n + 1).unwrap();
+	}
+	let mut read = 0;
+	let err = loop {
+		let _ = subscriber.poll_drop(&kio::Waiter::noop());
+		match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(_))) => read += 1,
+			Poll::Ready(Err(err)) => break err,
+			_ => panic!(
+				"the reader never ended: {read} groups, {} runs",
+				subscriber.record().runs()
+			),
+		}
+	};
+	assert!(err.transient(), "{err}");
+	assert!(read < groups, "ended after {read} groups");
+}
+
+/// The track accounts for a gap only once nothing there is still owed: a group evicted unread, or
+/// one its subscription alone dropped, is asked for again, and a verdict it holds is reported.
+#[test]
+#[cfg(feature = "async")]
+fn a_gap_is_given_only_once_nothing_there_is_owed() {
+	let (producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	for key in [0, 10] {
+		let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+	}
+	producer.skip_groups(1..3);
+	let mut state = producer.state.write().ok().unwrap();
+	let now = state.cache.pool().now_wall();
+	state.data.production.arrivals.account(3..9, now);
+	state.data.eviction.lost.evicted(5, now, 1);
+	state.data.eviction.lost.dropped(7..8, now);
+	for (gap, is) in [
+		(1..3, Gap::Held),
+		(3..5, Gap::Given),
+		(5..6, Gap::Held),
+		(7..8, Gap::Held),
+		(9..10, Gap::Open),
+		(10..11, Gap::Held),
+	] {
+		assert_eq!(state.judge_gap(&gap), is, "{gap:?}");
 	}
 }

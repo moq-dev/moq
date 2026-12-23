@@ -187,8 +187,11 @@ impl crate::transport::poll::SendStream for Acking {
 
 	fn observe_acks(&self, offset: &u64, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
 		let mut state = self.0.lock().unwrap();
+		if state.unsupported {
+			return;
+		}
+		report(offset.saturating_sub(state.sent), offset.saturating_sub(state.acked));
 		if state.sent > state.acked {
-			report(offset.saturating_sub(state.sent), offset.saturating_sub(state.acked));
 			state.report = Some(report);
 		}
 	}
@@ -262,8 +265,24 @@ fn session_billing(
 	impl Fn() -> crate::stats::Presence + use<>,
 	crate::stats::Session,
 ) {
-	use crate::stats::{Registry, SessionInfo, Tier};
-	let registry = Registry::new(crate::stats::Config::new());
+	let registry = crate::stats::Registry::new(crate::stats::Config::new());
+	let (writer, session) = registered_billing(stream, &registry);
+	(writer, move || presence(&registry), session)
+}
+
+/// The readout of the only session on `registry`.
+fn presence(registry: &crate::stats::Registry) -> crate::stats::Presence {
+	let mut sessions = registry.snapshot().sessions();
+	assert_eq!(sessions.len(), 1, "one tier");
+	sessions.pop().unwrap().1
+}
+
+/// A writer over `stream` billing to the egress of a session on `registry`, past a one-byte header.
+fn registered_billing(
+	stream: &Acking,
+	registry: &crate::stats::Registry,
+) -> (Writer<Acking, crate::lite::Version>, crate::stats::Session) {
+	use crate::stats::{SessionInfo, Tier};
 	let session = registry
 		.tier(Tier::default())
 		.session(SessionInfo::new(crate::Path::from_static("demo")));
@@ -273,12 +292,7 @@ fn session_billing(
 	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
 	writer.bill(meter.delegate());
 	writer.buffer_varint(0).unwrap();
-	let readout = move || {
-		let mut sessions = registry.snapshot().sessions();
-		assert_eq!(sessions.len(), 1, "one tier");
-		sessions.pop().unwrap().1
-	};
-	(writer, readout, session)
+	(writer, session)
 }
 
 /// Buffer and flush a frame of `size`, writing only its first `written` bytes of payload.
@@ -340,7 +354,7 @@ fn egress_bills_acknowledged_payload() {
 	stream.ack(1 + 3 * 102 + 50);
 	writer.abort(&Error::Stream(StreamError::Cancel));
 	stream.ack(u64::MAX);
-	assert_eq!(billed(&registry), (300, 3));
+	assert_eq!(billed(&registry), (348, 3), "with what arrived of the frame it cut");
 }
 
 /// A late ACK proves the first frame and only part of the second. The reset
@@ -392,6 +406,185 @@ fn excluded_egress_counts_partial_delivery_across_reset() {
 	report(20, 60);
 	assert_eq!(total.bytes(), 140);
 	assert_eq!(billed(&registry), (0, 0));
+}
+
+/// Tiny frames queued together cost records for the bytes waiting rather than one per frame, and
+/// a stream keeps none of the room once its burst drained.
+#[test]
+fn tiny_frames_cost_records_per_byte() {
+	const FRAMES: u64 = 10_000;
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	let waiter = &kio::Waiter::noop();
+	for _ in 0..FRAMES {
+		write_frame(&mut writer, 0, 0);
+	}
+	let held = |writer: &Writer<Acking, _>| {
+		let billing = writer.billing.as_ref().unwrap();
+		let Ack::Asking(asked) = &billing.ack else {
+			panic!("still asking")
+		};
+		(billing.delivery.records(), asked.len(), asked.capacity())
+	};
+	let ((records, _), offsets, _) = held(&writer);
+	assert!(
+		records <= 1 + FRAMES as usize / 128 && offsets <= records + 1,
+		"{records} records and {offsets} offsets"
+	);
+
+	// Its newest frame still waits, which must not keep the room either.
+	stream.ack(writer.written() - 1);
+	writer.poll_settle(waiter);
+	let ((records, room), offsets, offset_room) = held(&writer);
+	assert_eq!((records, offsets), (1, 1));
+	assert!(room <= 8 && offset_room <= 8, "{room} and {offset_room}");
+
+	stream.ack(writer.written());
+	writer.poll_settle(waiter);
+	assert_eq!((billed(&registry), billed_groups(&registry)), ((0, FRAMES), 1));
+}
+
+/// Tiny frames that each went out before the next was written bill as each is acknowledged.
+#[test]
+fn tiny_frames_sent_apart_bill_apart() {
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	let waiter = &kio::Waiter::noop();
+	for _ in 0..10 {
+		write_frame(&mut writer, 3, 3);
+		stream.send(writer.written());
+	}
+	for frame in 1..=10 {
+		stream.ack(1 + 4 * frame);
+		writer.poll_settle(waiter);
+		assert_eq!(billed(&registry), (3 * frame, frame));
+	}
+}
+
+/// A finished stream let go of before the peer acknowledged it all, as when the session ends,
+/// bills the delivered prefix of frames that share an offset.
+#[test]
+fn a_finished_stream_bills_the_prefix_it_delivered() {
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	for _ in 0..10 {
+		write_frame(&mut writer, 3, 3);
+	}
+	let closing = writer.closing().unwrap();
+	stream.ack(1 + 4 * 6 + 2);
+	drop(closing);
+	assert_eq!(billed(&registry), (3 * 6 + 1, 6));
+}
+
+/// An object that carries no frame, as one ending a group, never counts as a dropped frame, even
+/// when queued right behind a tiny one.
+#[test]
+fn an_object_without_a_frame_is_never_dropped() {
+	use crate::{Path, Timestamp, stats};
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()))
+		.with_peer_acks(true);
+	let scope = session.egress(Path::from_static("live"));
+	let sub = scope.subscribe();
+	let mut writer = Writer::new(Acking::default(), crate::lite::Version::Lite07);
+	writer.bill(scope.meter().for_group(Some(&sub), 0).delegate());
+	for (size, timestamp) in [(10, Some(Timestamp::ZERO)), (0, None)] {
+		writer.buffer_varint(size).unwrap();
+		writer.frame(size, timestamp);
+		writer.buffer_raw(&vec![0; size as usize]);
+		assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	}
+	drop(writer);
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	let dropped = report.traffic[0].publisher.dropped;
+	assert_eq!((dropped.frames, dropped.bytes), (1, 10));
+}
+
+/// One thing a stream or its transport does.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+	/// Write a frame of this size, the first of a group or not.
+	Frame(u16, bool),
+	/// The transport sends this many more of the bytes it took.
+	Send(u16),
+	/// The peer acknowledges this many more of the bytes sent.
+	Ack(u16),
+}
+
+proptest::proptest! {
+	#![proptest_config(proptest::prelude::ProptestConfig {
+		cases: if cfg!(miri) { 4 } else { 256 },
+		failure_persistence: None,
+		..Default::default()
+	})]
+
+	/// Whatever the frame sizes and packet boundaries, the totals are those of the delivered
+	/// prefix by byte once the stream resets, and of what went out. Until then they only trail
+	/// it, by at most the 128 bytes of tiny frames that can share an offset.
+	#[test]
+	fn totals_match_the_delivered_prefix(steps in {
+		use proptest::prelude::*;
+		let size = || prop_oneof![4 => 0..8u16, 2 => 0..300u16, 1 => 0..3000u16];
+		prop::collection::vec(prop_oneof![
+			4 => (size(), prop::bool::weighted(0.1)).prop_map(|(size, opens)| Step::Frame(size, opens)),
+			1 => size().prop_map(Step::Send),
+			1 => size().prop_map(Step::Ack),
+		], 0..200)
+	}, late in 0..2000u64) {
+		let stream = Acking::default();
+		let registry = crate::stats::Registry::new(crate::stats::Config::new());
+		let (mut writer, _session) = registered_billing(&stream, &registry);
+		let waiter = &kio::Waiter::noop();
+		// Each frame's payload and whether it opens a group.
+		let mut frames: Vec<(u64, u64, bool)> = Vec::new();
+		let (mut sent, mut acked) = (0, 0);
+		let payload = |frames: &[(u64, u64, bool)], through: u64| -> u64 {
+			frames.iter().map(|&(start, end, _)| end.min(through).saturating_sub(start)).sum()
+		};
+		for step in steps {
+			match step {
+				Step::Frame(size, opens) => {
+					if opens {
+						writer.group();
+					}
+					write_frame(&mut writer, size.into(), size.into());
+					let end = writer.written();
+					frames.push((end - u64::from(size), end, opens || frames.is_empty()));
+				}
+				Step::Send(bytes) => {
+					sent = (sent + u64::from(bytes)).min(writer.written());
+					stream.send(sent);
+				}
+				Step::Ack(bytes) => {
+					acked = (acked + u64::from(bytes)).min(sent);
+					stream.ack(acked);
+				}
+			}
+			writer.poll_settle(waiter);
+			let presence = presence(&registry);
+			proptest::prop_assert_eq!(presence.transmitted_bytes, Some(payload(&frames, sent)));
+			// Between the prefix by whole frame, less one shared record, and by byte.
+			let whole = frames.iter().rev().find(|frame| frame.1 <= acked).map_or(0, |frame| frame.1);
+			proptest::prop_assert!(presence.sent_bytes <= payload(&frames, acked));
+			proptest::prop_assert!(presence.sent_bytes + 128 >= payload(&frames, whole));
+		}
+		let written = writer.written();
+		drop(writer);
+		let report = stream.0.lock().unwrap().report.take();
+		if let Some(mut report) = report {
+			acked = (acked + late).min(sent);
+			report(written - sent, written - acked);
+		}
+		let presence = presence(&registry);
+		proptest::prop_assert_eq!(presence.transmitted_bytes, Some(payload(&frames, sent)));
+		proptest::prop_assert_eq!(presence.sent_bytes, payload(&frames, acked));
+		let delivered = || frames.iter().filter(|frame| frame.1 <= acked);
+		proptest::prop_assert_eq!(billed(&registry), (presence.sent_bytes, delivered().count() as u64));
+		proptest::prop_assert_eq!(billed_groups(&registry), delivered().filter(|frame| frame.2).count() as u64);
+	}
 }
 
 /// The groups `registry` billed.

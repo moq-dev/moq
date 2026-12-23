@@ -18,6 +18,19 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
 
+/// The most prefixes one list of a token, key scope, or grant may name, counted as listed.
+/// Rooting a list copies the root into each member, so this bounds that copying. The same
+/// limit `moq_net::Prefixes` reads and `@moq/auth`'s `wire.ts` holds.
+pub(crate) const MAX_PREFIXES: usize = 1024;
+
+/// Refuse a list of more than [`MAX_PREFIXES`].
+pub(crate) fn bounded(count: usize) -> Result<(), String> {
+	match count > MAX_PREFIXES {
+		true => Err(format!("more than {MAX_PREFIXES} prefixes")),
+		false => Ok(()),
+	}
+}
+
 /// The wire form of [`Claims`](crate::Claims).
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize, Default)]
@@ -304,11 +317,9 @@ impl Grants {
 			Prefix::try_from(normalized.as_str()).map_err(|err| format!("legacy prefix {prefix:?}: {err}"))
 		};
 		let prefixes = |prefixes: Option<Vec<String>>| -> Result<Access, String> {
-			let path: Prefixes = prefixes
-				.unwrap_or_default()
-				.iter()
-				.map(legacy)
-				.collect::<Result<_, _>>()?;
+			let prefixes = prefixes.unwrap_or_default();
+			bounded(prefixes.len())?;
+			let path: Prefixes = prefixes.iter().map(legacy).collect::<Result<_, _>>()?;
 			Ok(Access::new(path))
 		};
 		Ok((prefixes(self.put)?, prefixes(self.get)?))
@@ -435,7 +446,7 @@ impl Default for Metadata {
 /// refused, and nothing else takes the alias: configs, flags, origin scopes, and AUTH_OK
 /// stay strict. `@moq/auth`'s `wire.ts` mirrors this.
 ///
-/// Deleted in two steps (`quest/m4/grant-alias-delete.md`): the first
+/// Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first
 /// version migration after 0.22 writes bare prefixes, and the one after it deletes the
 /// read, once tokens and key scopes minted with `/**` have expired or been re-minted.
 pub(crate) mod alias {
@@ -462,6 +473,8 @@ pub(crate) mod alias {
 
 	impl Serialize for Written<'_> {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+			// Nothing reads a longer list, so signing or exporting one fails instead.
+			bounded(self.0.len()).map_err(serde::ser::Error::custom)?;
 			serializer.collect_seq(self.0.iter().map(written))
 		}
 	}
@@ -493,6 +506,7 @@ pub(crate) mod alias {
 	impl<'de> Deserialize<'de> for List {
 		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 			let texts = Vec::<String>::deserialize(deserializer)?;
+			bounded(texts.len()).map_err(serde::de::Error::custom)?;
 			let prefixes = texts.iter().map(|text| read(text)).collect::<Result<_, _>>();
 			prefixes.map(List).map_err(serde::de::Error::custom)
 		}
@@ -645,6 +659,44 @@ pub(crate) mod alias {
 			for text in ["/foo/**", "foo//**", "foo/", "/foo"] {
 				assert!(read(text).is_err(), "{text}");
 			}
+		}
+
+		/// Every list a token, key scope, or grant names is bounded, legacy ones included, and
+		/// one too long to read is never written.
+		#[kio::test]
+		async fn bounds_the_prefixes_a_list_names() {
+			let list = |count: usize| -> Vec<String> { (0..count).map(|i| format!("a{i}")).collect() };
+			let reads = |count: usize| {
+				let list = list(count);
+				[
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(
+						serde_json::json!({"subscribe": {"path": list, "rate": 8000}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"put": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"subscribe": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"get": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(
+						serde_json::json!({"publish": {"path": [""], "exclude_hidden": list}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"dial": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"accept": list})).is_ok(),
+				]
+			};
+			assert_eq!(reads(MAX_PREFIXES), [true; 9]);
+			assert_eq!(reads(MAX_PREFIXES + 1), [false; 9]);
+
+			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
+			let sign = |count: usize| {
+				let prefixes = list(count).into_iter().map(|text| text.parse().unwrap());
+				key.sign(&crate::Claims::default().with_publish(prefixes))
+			};
+			key.verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
+			let err = sign(MAX_PREFIXES + 1).unwrap_err().to_string();
+			assert!(err.contains("more than 1024 prefixes"), "{err}");
 		}
 
 		#[test]

@@ -9,6 +9,7 @@ use moq_net::{Identity, Timestamp, track};
 use tower::ServiceExt;
 
 use super::{READY_TIMEOUT, Server};
+use crate::export::{Kind, Route, include::Lookup};
 
 struct Published {
 	route: moq_net::origin::Route,
@@ -594,6 +595,39 @@ async fn an_include_rendition_is_listed_once_its_broadcast_resolves() {
 		.unwrap();
 	request.serve(moq_net::broadcast::Info::new().produce());
 	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
+}
+
+// An include's first encode has no deadline, but its last segment's cut does.
+#[tokio::test(start_paused = true)]
+async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let (root_url, child_url) = (crate::export::token(&root), crate::export::token(&child));
+	let _parent = publish(&origin, "room/live", &root, &parent_catalog());
+	let include = publish(&origin, "room/ladder", &child, &catalog());
+	let server = Server::new(origin.consume(), Default::default());
+	let prefix = format!("@{root_url}/include/rung%2Fa/video/same/@{child_url}");
+	master(&server, &prefix, true).await;
+	frames(&include.video, 0);
+	let uri = format!("/room/live/{prefix}/media.m3u8");
+	assert_eq!(request(&server, &uri).await.0, StatusCode::OK);
+
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = Route::parse(&uri).unwrap().include.unwrap();
+	let found = broadcaster.include(&at, Kind::Video, "same").await.unwrap();
+	let Lookup::Found(rendition) = found else {
+		panic!("the include is listed")
+	};
+	let _demand = rendition.request(true);
+	rendition.stall_cuts();
+	rendition.end();
+	rendition.close();
+	let (status, playlist) = kio::clock::timeout(READY_TIMEOUT, request(&server, &uri))
+		.await
+		.expect("the final playlist stalled");
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	assert!(playlist.ends_with("#EXT-X-ENDLIST\n"), "{playlist}");
 }
 
 #[tokio::test(start_paused = true)]

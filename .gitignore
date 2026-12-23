@@ -20,8 +20,6 @@
 
 # Per-checkout scratch output, such as benchmark logs and agent notes.
 /.tmp/
-# The wheel's notices, which release-py-ffi.yml generates per target.
-/THIRD-PARTY-NOTICES
 # The old name, so a worktree's leftover scratch is never committed by accident.
 /.scratch/
 # sh/rs/cargo-nix.sh's scratch plan, beside the real one.

@@ -573,6 +573,18 @@ export function subtractRuns<R extends Run>(runs: readonly R[], cut: readonly Ru
 	return kept;
 }
 
+/** Every key in any of `lists` as sorted, disjoint, non-adjacent runs, in one pass over sorted lists. */
+export function mergeRuns(...lists: (readonly Run[])[]): Run[] {
+	const merged: Run[] = [];
+	for (const { start, end } of lists.flat().sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))) {
+		if (start >= end) continue;
+		const last = merged[merged.length - 1];
+		if (last && start <= last.end) last.end = max(last.end, end);
+		else merged.push({ start, end });
+	}
+	return merged;
+}
+
 /**
  * `drops` with each of the sorted, disjoint `runs` inserted as {@link insertDrop} inserts it, in
  * one pass: folding in a span of many runs costs the runs, not their square.
@@ -950,6 +962,8 @@ export interface ResumeSource {
 	 * for it again reports it again. Mirrors the Rust `Reader::untell`.
 	 */
 	untell(start: bigint, end: bigint): void;
+	/** Take back what every copy settled in `runs`; see `hooks.takeBack`. */
+	takeBack(runs: readonly Run[]): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
 	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
@@ -1843,6 +1857,12 @@ interface Hooks {
 	fold: (subscriber: Subscriber, at: bigint) => void;
 	/** Forget what a route copy reported of `[start, end)`, which its reader's wire was never told. */
 	untell: (subscriber: Subscriber, start: bigint, end: bigint) => void;
+	/**
+	 * Take back everything a front's copy settled in `runs`, which the front discarded: each group it
+	 * handed out is owed again while cached, each verdict is reported again, and what it gave up is
+	 * judged again. Mirrors the Rust `Subscriber::take_back`.
+	 */
+	takeBack: (subscriber: Subscriber, runs: readonly Run[]) => void;
 	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
 	maxAgeBound: (subscriber: Subscriber) => number | undefined;
 	/**

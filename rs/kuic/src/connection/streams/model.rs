@@ -28,7 +28,7 @@ impl Machine for Sender {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
-		let mut s = StreamsState::new(Side::Client, 0u32.into(), 0u32.into(), 16, VarInt::MAX, VarInt::MAX);
+		let mut s = StreamsState::new(Side::Client, 1u32.into(), 0u32.into(), 16, VarInt::MAX, VarInt::MAX);
 		s.set_params(&TransportParameters {
 			initial_max_streams_uni: 1u32.into(),
 			initial_max_data: 1u32.into(),
@@ -64,8 +64,8 @@ impl Machine for Sender {
 					if !finished && !reset {
 						limit = 3;
 					}
-					s.received_max_stream_data(id, 3).unwrap();
-					s.received_max_stream_data(id, 0).unwrap();
+					s.received_max_stream_data(id, 3, &mut pending).unwrap();
+					s.received_max_stream_data(id, 0, &mut pending).unwrap();
 				}
 				Event::Write => {
 					let poll = tx.try_write(&mut &b"x"[..]);
@@ -85,7 +85,7 @@ impl Machine for Sender {
 					finished |= ok;
 				}
 				Event::Stop => {
-					s.received_stop_sending(id, 1u32.into()).unwrap();
+					s.received_stop_sending(id, 1u32.into(), &mut pending).unwrap();
 					stopped = true;
 				}
 				Event::Reset => {

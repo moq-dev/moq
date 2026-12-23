@@ -65,5 +65,4 @@ deployed `0.22` exporters already accept `0` as unpadded and skip the wait).
 
 ## Related
 
-- [Stream MKV export blocks in unknown-size clusters](/quest/0.22.0/mkv-export-streaming-clusters.md) - sibling quest for `#12944`
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - must carry the `mux_rate.rs` change upstream to `kodecs-mpegts` before deleting local modules

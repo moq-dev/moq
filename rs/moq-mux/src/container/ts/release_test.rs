@@ -676,6 +676,55 @@ async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
 	assert_eq!(released, bytes);
 }
 
+/// A passthrough whose broadcast ends cleanly with only a route that refuses its catalog left
+/// covering the path writes every packet, then ends cleanly, stitching or not.
+#[tokio::test(start_paused = true)]
+async fn a_release_ends_cleanly_under_a_route_that_refuses_its_catalog() {
+	for stitch in [false, true] {
+		let origin = crate::source::produce_origin();
+		let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+		let objects = clock_run(100, 0x1fff);
+		let bytes = bytes(objects.iter().map(|object| &object.payload));
+		let live = origin.route("live", route()).unwrap();
+		let mut broadcast = live.broadcast().clone();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
+		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
+		let mut passthrough = PassthroughTrack::new(track.name());
+		passthrough.pcr_pid = objects[0].pcr_pid;
+		catalog
+			.mutate(|catalog| catalog.ext.mpegts.passthrough = Some(passthrough), None)
+			.unwrap();
+		// The entire object reaches Release at once, whose later runs then wait on its clock.
+		let mut group = Lazy::creating(&track, &track.requests());
+		group
+			.write_frame(moq_net::Timestamp::ZERO, Bytes::from(bytes.clone()))
+			.unwrap();
+		group.finish().unwrap();
+		let source = crate::source::resolved(&origin, "live").await;
+		let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+			.await
+			.unwrap()
+			.with_replay();
+		let mut follower = super::Follower::new(release).unwrap().with_stitch(stitch);
+		let first = kio::clock::timeout(STALL, follower.next()).await.unwrap().unwrap();
+		let mut packets = first.expect("the first run").payload.to_vec();
+
+		// Nothing serves the parent's tracks, so the origin refuses them.
+		let _parent = origin.route("live", route()).unwrap();
+		let _finished = track.finish().unwrap();
+		catalog.finish().unwrap();
+		drop((catalog, broadcast, live));
+		assert!(
+			packets.len() < bytes.len(),
+			"runs were still buffered when the route went"
+		);
+		while let Some(frame) = kio::clock::timeout(STALL, follower.next()).await.unwrap().unwrap() {
+			packets.extend_from_slice(&frame.payload);
+		}
+		assert_eq!(packets, bytes, "stitch {stitch}");
+	}
+}
+
 #[tokio::test(start_paused = true)]
 async fn opening_packets_keep_their_spacing_across_pcr_wrap() {
 	let mut mux = fixture::Mux::default();

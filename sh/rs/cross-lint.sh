@@ -14,7 +14,11 @@
 # natively, but never run clippy on them, so a lint in platform-gated test or
 # bench code goes unchecked.
 #
-# Usage: sh/rs/cross-lint.sh --wasm PACKAGE...
+# `--wasm` instead proves the browser crates build for wasm32-wasip1 free of
+# browser bindings and native I/O. Its serial builds share nothing with the
+# gate's, so Nightly's Features runs it (`just rs wasm`), not the merge queue.
+#
+# Usage: sh/rs/cross-lint.sh --wasm [PACKAGE...]
 #        sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
@@ -25,7 +29,10 @@ cd "$(git rev-parse --show-toplevel)"
 targets=(aarch64-apple-darwin x86_64-pc-windows-msvc)
 
 # The dev shell's compiler plus those targets' std, pinned in flake.nix.
-sysroot=$(nix build --no-link --print-out-paths .#rust-cross)
+# Root the toolchain so a store collection cannot delete it between runs.
+# mbx may have evicted the directory a `target` symlink points to, so create that.
+mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-cross" --print-out-paths .#rust-cross)
 export PATH="$sysroot/bin:$PATH"
 # Put the Cargo shim `mbx setup` installs back in front, as the dev shell
 # does, so the build stays cached.
@@ -60,6 +67,7 @@ clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUST
 
 if [[ "${1:-}" == --wasm ]]; then
     shift
+    if (($# == 0)); then set -- qmux moq-stats moq-net hang moq-json moq-msf; fi
     # Select by path to disambiguate the older qmux used by interop tests.
     for package in "$@"; do
         modes=(minimal)

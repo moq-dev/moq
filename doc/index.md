@@ -82,11 +82,10 @@ See the [concepts](/concept/) page for a breakdown of the layering, rationale, a
 
 | Use case | Reach for |
 | --- | --- |
-| [Robotics](/concept/use-case/robotics) | Pull-based multi-camera uplinks, priority controls, and telemetry with [`moq-video`](/lib/rs/moq-video), [`moq-net`](/lib/rs/moq-net), and [`<moq-watch>`](/lib/js/watch). |
-| [Voice and video AI](/concept/use-case/ai) | Server-side media in [Rust](/lib/rs/) or [Python](/lib/py/), faster-than-real-time playback in the browser. |
-| [Interactive streams](/concept/use-case/interactive) | Sub-second video down, bids or controls up over [`@moq/json`](/lib/js/json). See [MoQ Boy](/bin/demo#moq-boy). |
-| [Conferencing](/concept/use-case/conferencing) | [`@moq/room`](/lib/js/room) for the roster, [`<moq-publish>`](/lib/js/publish) and [`<moq-watch>`](/lib/js/watch) in the browser, plus [WebRTC](/bin/webrtc) for WHIP/WHEP clients. |
 | [Live streaming](/concept/use-case/distribution) | Ingest with [OBS](/bin/obs), [RTMP](/bin/rtmp), or [SRT](/bin/srt); distribute with [moq-relay](/bin/relay/); watch with [`<moq-watch>`](/lib/js/watch); keep legacy players via [HLS](/bin/hls). |
+| [Conferencing](/concept/use-case/conferencing) | [`@moq/room`](/lib/js/room) for the roster, [`<moq-publish>`](/lib/js/publish) and [`<moq-watch>`](/lib/js/watch) in the browser, plus [WebRTC](/bin/webrtc) for WHIP/WHEP clients. |
+| [Interactive streams](/concept/use-case/interactive) | Sub-second video down, bids or controls up over [`@moq/json`](/lib/js/json). See [MoQ Boy](/bin/demo#moq-boy). |
+| [Voice and video AI](/concept/use-case/ai) | Server-side media in [Rust](/lib/rs/) or [Python](/lib/py/), faster-than-real-time playback in the browser. |
 
 ## Start here
 

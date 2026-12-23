@@ -426,11 +426,11 @@ impl Launch {
 			version,
 			tasks,
 			goaway.going_away().clone(),
-		)
-		.with_auth(auth.clone());
-
+		);
 		subscriber.announces = announces;
 		subscriber.tracks = tracks;
+		// Last, so the task following the limit counts against the same slots.
+		let subscriber = subscriber.with_auth(auth.clone());
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.

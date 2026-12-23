@@ -1656,6 +1656,32 @@ async fn many_tracks_stay_within_the_live_edge_limit() {
 	}
 }
 
+/// A publisher past its live-edge limit drops media nobody watches before the catalog a viewer
+/// already read, so a later viewer can still join.
+#[tokio::test(start_paused = true)]
+async fn a_read_catalog_outlasts_unwatched_media() {
+	const TRACKS: u8 = 20;
+	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut flv = Flv::new(&origin.with_live_edges(Some(1_000_000)), "live", TRACKS);
+	flv.keyframes(0..TRACKS, 0, 1_000);
+	let consumer = flv.route.broadcast().consume();
+	let read = async || {
+		let track = consumer.track(hang::catalog::Catalog::DEFAULT_NAME).unwrap();
+		let mut track = track.subscribe(None).await.unwrap();
+		let mut group = track.recv_group().await.unwrap().expect("a catalog");
+		group.read_frame().await
+	};
+	assert!(read().await.unwrap().is_some());
+
+	flv.keyframes(0..TRACKS, 1_000, 100_000);
+	assert!(
+		flv.held().await < usize::from(TRACKS),
+		"the publisher never passed its limit"
+	);
+	assert!(matches!(read().await, Ok(Some(_))), "the catalog was evicted");
+}
+
 /// An `onMetaData` tag stating 30 fps, 2500 kbps of video, and 128 kbps of audio.
 fn metadata_body() -> Vec<u8> {
 	let mut body = b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x03".to_vec();

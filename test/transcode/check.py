@@ -17,7 +17,7 @@ import sys
 
 # ITU-R BT.1359-1: viewers notice sound more than 45 ms early or 125 ms late.
 EARLY, LATE = 0.045, 0.125
-# Shorter captures hold too few flashes to compare. The clips run 20 s.
+# Shorter captures hold too few flashes to compare. The clips run 28 s.
 SECONDS = 8
 
 

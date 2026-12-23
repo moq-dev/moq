@@ -63,6 +63,12 @@ pub(crate) fn wire_depth(path: &Path) -> usize {
 	path.as_str().split_terminator('/').count()
 }
 
+/// `rest` rooted at `base`, or `None` when no path this node can hold is that long or deep:
+/// each may fit alone where the two together do not.
+pub(crate) fn reroot(base: &Path, rest: &Path) -> Option<Path> {
+	(base.join(rest).ok()).filter(|path| wire_depth(path) <= Path::MAX_PARTS)
+}
+
 impl From<Error> for crate::Error {
 	fn from(err: Error) -> Self {
 		match err {

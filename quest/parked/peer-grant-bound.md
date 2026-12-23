@@ -7,7 +7,7 @@ in Rust and JS, including a regrant compared against the previous grant.
 Measure JS in a browser, not node or bun.
 
 Re-matching live routes after a regrant is out of scope; it is
-[its own quest](/quest/m4/regrant-route-recheck.md).
+[its own quest](/quest/0.24/regrant-route-recheck.md).
 
 ## Plan
 
@@ -41,4 +41,4 @@ Remaining:
 
 ## Related
 
-- [A regrant re-checks only the routes it can change](/quest/m4/regrant-route-recheck.md) - the route fan-out after a regrant, which this leaves alone
+- [A regrant re-checks only the routes it can change](/quest/0.24/regrant-route-recheck.md) - the route fan-out after a regrant, which this leaves alone

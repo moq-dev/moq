@@ -3,6 +3,7 @@ use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Registry;
+use tracing_subscriber::filter::FilterFn;
 #[cfg(any(not(target_os = "android"), test))]
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layered, SubscriberExt};
@@ -28,12 +29,15 @@ pub struct Log {
 	pub level: Level,
 }
 
-/// The registry under [`Log`]'s filter.
+/// [`Log`]'s filter.
 #[cfg(feature = "env-filter")]
-type Filtered = Layered<tracing_subscriber::EnvFilter, Registry>;
-/// The registry under [`Log`]'s filter.
+type Filter = tracing_subscriber::EnvFilter;
+/// [`Log`]'s filter.
 #[cfg(not(feature = "env-filter"))]
-type Filtered = Layered<tracing_subscriber::filter::Targets, Registry>;
+type Filter = tracing_subscriber::filter::Targets;
+
+/// The registry under [`Log`]'s filter and [`hides_camera_urls`].
+type Filtered = Layered<FilterFn, Layered<Filter, Registry>>;
 
 impl Default for Log {
 	fn default() -> Self {
@@ -60,44 +64,64 @@ impl Log {
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
 	///
-	/// Each event on stderr is exactly one line: a `\n` or `\r` inside it is written as a
-	/// literal `\n` or `\r`, so a peer's string can't forge a log line. Logcat records keep
-	/// theirs, since logcat frames each record itself, and a subscriber you install yourself
-	/// needs its own escaping.
+	/// Each event on stderr is exactly one line, with every control character but a tab inside it
+	/// escaped: a line break as a literal `\n` or `\r`, and ESC as a literal `\x1b`. So a peer's
+	/// string can't forge a log line or drive the terminal. Logcat records aren't escaped, since
+	/// logcat frames each record itself, and a subscriber you install yourself needs its own
+	/// escaping.
 	pub fn init(&self) -> crate::Result<()> {
-		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
-		// Everywhere else, format to stderr.
-		#[cfg(target_os = "android")]
-		let subscriber = self.subscriber(
-			tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?,
-		)?;
-		#[cfg(not(target_os = "android"))]
-		let subscriber = self.subscriber(output(std::io::stderr))?;
-
-		subscriber
+		self.process()?
 			.try_init()
 			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
 
 		Ok(())
 	}
 
-	/// What [`init`](Self::init) installs, logging through `output`.
+	/// [`init`](Self::init) without forwarding `log` crate records, for a plugin: the process has
+	/// one `log` logger, and it is the host's to set, even after loading us.
+	#[cfg(feature = "_plugin")]
+	pub fn init_tracing(&self) -> crate::Result<()> {
+		tracing::subscriber::set_global_default(self.process()?).map_err(|e| crate::Error::SetSubscriber(e.to_string()))
+	}
+
+	/// The subscriber for this process: its `RUST_LOG`, logging to stderr or logcat.
+	fn process(&self) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<>> {
+		let rust_log = std::env::var("RUST_LOG").ok();
+
+		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
+		// Everywhere else, format to stderr.
+		#[cfg(target_os = "android")]
+		let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
+		#[cfg(not(target_os = "android"))]
+		let output = output(std::io::stderr);
+
+		self.subscriber(rust_log.as_deref(), output)
+	}
+
+	/// What [`init`](Self::init) installs for a `RUST_LOG` value, logging through `output`.
 	///
 	/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
 	/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
-	fn subscriber<L>(&self, output: L) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
+	fn subscriber<L>(
+		&self,
+		rust_log: Option<&str>,
+		output: L,
+	) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
 	where
 		L: tracing_subscriber::Layer<Filtered> + Send + Sync,
 	{
-		Ok(tracing_subscriber::registry().with(self.filter()?).with(output))
+		Ok(tracing_subscriber::registry()
+			.with(self.filter(rust_log)?)
+			.with(FilterFn::new(hides_camera_urls as fn(&tracing::Metadata<'_>) -> bool))
+			.with(output))
 	}
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(feature = "env-filter")]
-	fn filter(&self) -> crate::Result<tracing_subscriber::EnvFilter> {
+	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
 		let mut filter = tracing_subscriber::EnvFilter::builder()
 			.with_default_directive(self.level().into())
-			.from_env_lossy();
+			.parse_lossy(rust_log.unwrap_or_default());
 		for (target, level) in CAPS {
 			filter = filter.add_directive(format!("{target}={level}").parse()?);
 		}
@@ -106,21 +130,94 @@ impl Log {
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(not(feature = "env-filter"))]
-	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
-		targets(std::env::var("RUST_LOG").ok().as_deref(), self.level())
+	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
+		targets(rust_log, self.level())
 	}
 }
 
 /// The `fmt` layer [`Log::init`] logs through, writing to `writer`.
 #[cfg(any(not(target_os = "android"), test))]
-fn output<W>(writer: W) -> fmt::Layer<Filtered, fmt::format::DefaultFields, OneLine, W>
+fn output<W>(writer: W) -> fmt::Layer<Filtered, EscapedFields, OneLine, W>
 where
 	W: for<'writer> fmt::MakeWriter<'writer> + 'static,
 {
-	fmt::layer().event_format(OneLine).with_writer(writer)
+	fmt::layer()
+		.event_format(OneLine)
+		.fmt_fields(EscapedFields)
+		.with_writer(writer)
 }
 
-/// The default event format, with every line break inside an event escaped.
+/// The default field format, with ESC escaped inside every value.
+///
+/// Only here can a value's ESC be told from the one that starts our own colours. [`OneLine`]
+/// escapes every other control character.
+#[cfg(any(not(target_os = "android"), test))]
+struct EscapedFields;
+
+#[cfg(any(not(target_os = "android"), test))]
+impl<'writer> fmt::FormatFields<'writer> for EscapedFields {
+	fn format_fields<R>(&self, writer: fmt::format::Writer<'writer>, fields: R) -> std::fmt::Result
+	where
+		R: tracing_subscriber::field::RecordFields,
+	{
+		use tracing_subscriber::field::VisitOutput;
+
+		let mut visitor = EscapedVisitor(fmt::format::DefaultVisitor::new(writer, true));
+		fields.record(&mut visitor);
+		visitor.0.finish()
+	}
+}
+
+/// The visitor behind [`EscapedFields`]. The methods it leaves out all call `record_debug`.
+#[cfg(any(not(target_os = "android"), test))]
+struct EscapedVisitor<'writer>(fmt::format::DefaultVisitor<'writer>);
+
+#[cfg(any(not(target_os = "android"), test))]
+impl tracing::field::Visit for EscapedVisitor<'_> {
+	/// Already escaped: as a message by `DefaultVisitor`, and as any other field by `str`'s `Debug`.
+	fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+		self.0.record_str(field, value);
+	}
+
+	/// Already escaped by `DefaultVisitor`, which colours the inside of the value too.
+	fn record_error(&mut self, field: &tracing::field::Field, value: &(dyn std::error::Error + 'static)) {
+		self.0.record_error(field, value);
+	}
+
+	fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+		self.0.record_debug(field, &EscapedValue(value));
+	}
+}
+
+/// A value whose `Debug` output has each ESC escaped.
+#[cfg(any(not(target_os = "android"), test))]
+struct EscapedValue<'a>(&'a dyn std::fmt::Debug);
+
+#[cfg(any(not(target_os = "android"), test))]
+impl std::fmt::Debug for EscapedValue<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		use std::fmt::Write;
+
+		struct Escaping<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+
+		impl Write for Escaping<'_, '_> {
+			fn write_str(&mut self, text: &str) -> std::fmt::Result {
+				for part in text.split_inclusive('\x1b') {
+					match part.strip_suffix('\x1b') {
+						Some(text) => write!(self.0, "{text}\\x1b")?,
+						None => self.0.write_str(part)?,
+					}
+				}
+				Ok(())
+			}
+		}
+
+		write!(Escaping(f), "{:?}", self.0)
+	}
+}
+
+/// The default event format, with every control character inside an event escaped but tabs and
+/// the ESC of our own colours. [`EscapedFields`] escapes a value's ESC.
 ///
 /// It escapes the finished event rather than wrapping the field formatter's writer:
 /// `fmt::format::Writer::new` always turns colours off, and only an event format can turn them
@@ -149,13 +246,19 @@ where
 
 		// Only the newline that ends the event stays one.
 		let line = line.strip_suffix('\n').unwrap_or(&line);
-		for part in line.split_inclusive(['\n', '\r']) {
-			if let Some(text) = part.strip_suffix('\n') {
-				write!(writer, "{text}\\n")?;
-			} else if let Some(text) = part.strip_suffix('\r') {
-				write!(writer, "{text}\\r")?;
-			} else {
+		let escaped = |c: char| c.is_control() && !matches!(c, '\t' | '\x1b');
+		for part in line.split_inclusive(escaped) {
+			let Some(control) = part.chars().next_back().filter(|&c| escaped(c)) else {
 				writer.write_str(part)?;
+				continue;
+			};
+			writer.write_str(&part[..part.len() - control.len_utf8()])?;
+			// Spelled as `tracing-subscriber` spells those it escapes itself.
+			match control {
+				'\n' => writer.write_str("\\n")?,
+				'\r' => writer.write_str("\\r")?,
+				c if c.is_ascii() => write!(writer, "\\x{:02x}", u32::from(c))?,
+				c => write!(writer, "\\u{{{:x}}}", u32::from(c))?,
 			}
 		}
 		writeln!(writer)
@@ -207,6 +310,15 @@ const CAPS: [(&str, LevelFilter); 9] = [
 	("tokio", LevelFilter::INFO),
 	("runtime", LevelFilter::INFO),
 ];
+
+/// Refuse what `retina::client` logs below `error`: it prints a camera's URLs, whose query may hold
+/// a token, at up to `warn`.
+///
+/// A layer of its own rather than one of [`CAPS`], which a more specific `RUST_LOG` directive, such
+/// as `retina::client::parse[{message}]=trace`, outranks.
+fn hides_camera_urls(metadata: &tracing::Metadata<'_>) -> bool {
+	*metadata.level() == Level::ERROR || !metadata.target().starts_with("retina::client")
+}
 
 /// A URL rendered without its credentials, for logging.
 ///

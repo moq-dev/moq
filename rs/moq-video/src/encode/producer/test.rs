@@ -1004,7 +1004,7 @@ async fn unwatched_encoder_reopens_on_a_funded_keyframe() {
 	}
 }
 
-/// A rung nobody watches takes writes without opening an encoder, even one asked to retain.
+/// A rung nobody watches takes writes without opening an encoder.
 #[tokio::test(start_paused = true)]
 #[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
 async fn unwatched_rung_writes_never_open_an_encoder() {
@@ -1029,12 +1029,124 @@ async fn unwatched_rung_writes_never_open_an_encoder() {
 		Some(low.rung()),
 	);
 	let mut micros = 0;
-	for retain in [false, true] {
-		high.retain = retain;
+	high.write(frame(&mut micros)).await.unwrap();
+	assert!(probe::take().is_empty());
+	assert!(enabled(&catalog, "high"));
+}
+
+/// A retained rung encodes with nobody watching while its grant funds it, stops once a probed
+/// grant falls below its band, and reopens at a funded rate once the grant recovers.
+#[tokio::test(start_paused = true)]
+#[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
+async fn an_unwatched_retained_rung_encodes_only_while_funded() {
+	let _probe = probe::exclusive();
+	let ceiling = Rate::from_mbps(2);
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(4))).unwrap();
+	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
+	// A rung only disables while a session probes for it.
+	let _probing = moq_net::fuzz::ProbeTarget::new(&bandwidth);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let low = probed(
+		&broadcast,
+		&catalog,
+		"low",
+		Rate::from_kbps(500),
+		moq_net::bandwidth::Allocator::unlimited(),
+		None,
+	);
+	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	high.retain = true;
+	let mut micros = 0;
+
+	for _ in 0..3 {
 		high.write(frame(&mut micros)).await.unwrap();
-		assert!(probe::take().is_empty());
-		assert!(enabled(&catalog, "high"));
 	}
+	let funded: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	assert_eq!(funded.iter().filter(|event| **event == "open").count(), 1, "{funded:?}");
+	assert_eq!(
+		funded.iter().filter(|event| **event == "encode").count(),
+		3,
+		"{funded:?}"
+	);
+	assert_eq!(high.bitrate(), Some(ceiling));
+
+	// Funded in part, history nobody watches still stays under the grant.
+	let partial = Rate::from_kbps(1_500);
+	estimate.set(Some(partial)).unwrap();
+	high.write(frame(&mut micros)).await.unwrap();
+	assert_eq!(high.bitrate(), Some(partial));
+	assert!(enabled(&catalog, "high"));
+	let _ = probe::take();
+
+	estimate.set(Some(Rate::from_kbps(600))).unwrap();
+	for _ in 0..3 {
+		high.write(frame(&mut micros)).await.unwrap();
+	}
+	assert!(!enabled(&catalog, "high"));
+	assert_eq!(high.bitrate(), None);
+	let unfunded: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	assert_eq!(unfunded, ["flush", "drop"]);
+
+	estimate.set(Some(partial)).unwrap();
+	for _ in 0..10 {
+		tokio::time::advance(Duration::from_millis(100)).await;
+		high.write(frame(&mut micros)).await.unwrap();
+	}
+	assert!(enabled(&catalog, "high"));
+	assert!(high.bitrate().unwrap() <= partial);
+	let resumed: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	assert_eq!(
+		resumed.iter().filter(|event| **event == "open").count(),
+		1,
+		"{resumed:?}"
+	);
+	assert_eq!(resumed.last(), Some(&"encode"), "{resumed:?}");
+}
+
+/// A retained rung's history runs on through a viewer coming and going, broken only where its
+/// grant stopped it, after which it resumes on a new group.
+#[cfg(feature = "openh264")]
+#[tokio::test(start_paused = true)]
+async fn a_retained_rung_breaks_only_when_disabled() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(4))).unwrap();
+	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
+	let _probing = moq_net::fuzz::ProbeTarget::new(&bandwidth);
+	let unlimited = moq_net::bandwidth::Allocator::unlimited();
+	let low = probed(&broadcast, &catalog, "low", Rate::from_kbps(500), unlimited, None);
+	let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(2)));
+	options.track = Some("video".into());
+	options.lower = Some(low.rung());
+	options.bandwidth = bandwidth;
+	options.retain = true;
+	let mut high = Producer::new(&broadcast, catalog, options).await.unwrap();
+	let mut micros = 0;
+
+	high.write(frame(&mut micros)).await.unwrap();
+	let viewer = subscribe(&broadcast).await;
+	high.write(frame(&mut micros)).await.unwrap();
+	drop(viewer);
+	for _ in 0..3 {
+		high.write(frame(&mut micros)).await.unwrap();
+	}
+
+	estimate.set(Some(Rate::from_kbps(600))).unwrap();
+	high.write(frame(&mut micros)).await.unwrap();
+	assert_eq!(high.bitrate(), None);
+	estimate.set(Some(Rate::from_mbps(4))).unwrap();
+	tokio::time::advance(Duration::from_secs(1)).await;
+	high.write(frame(&mut micros)).await.unwrap();
+	assert!(high.bitrate().is_some());
+
+	let viewer = subscribe(&broadcast).await;
+	let _finished = high.finish().await.unwrap();
+	// A late reader catches up newest first: the resumed frame, the marker where the rung
+	// stopped, then the first five, unbroken by the viewer.
+	assert_eq!(read(viewer).await, [1, 1, 5]);
 }
 
 /// A rung whose last viewer left drains and closes its encoder, then follows the grant down to

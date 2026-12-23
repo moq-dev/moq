@@ -775,13 +775,11 @@ mod mkv {
 			.collect()
 	}
 
-	/// Check an export carries `expected`, a cluster per frame or per group.
-	fn check(exporter: Exporter, cluster: Cluster, expected: Vec<Vec<u8>>) {
+	/// Check an export carries `expected`, a chunk each after the header.
+	fn check(exporter: Exporter, expected: Vec<Vec<u8>>) {
 		let mut chunks = Vec::new();
 		drain(exporter, |chunk| chunks.push(chunk));
-		if let Cluster::Frame = cluster {
-			assert_eq!(chunks.len(), 1 + expected.len());
-		}
+		assert_eq!(chunks.len(), 1 + expected.len());
 		assert!(
 			blocks(&chunks.concat()) == expected,
 			"the export lost or changed a block"
@@ -791,7 +789,7 @@ mod mkv {
 	fn opus(cluster: Cluster) -> Fresh<Cluster, Exporter> {
 		let expected = blocks(OPUS);
 		assert!(!expected.is_empty());
-		check(opus_exporter(&cluster), cluster, expected);
+		check(opus_exporter(&cluster), expected);
 		Fresh::new(cluster, opus_exporter)
 	}
 
@@ -831,11 +829,11 @@ mod mkv {
 	fn video(case: Video) -> VideoExport {
 		let from = (case, flv_video(case.size));
 		let expected = (0..FRAMES).map(|index| avc_frame(index, case.size)).collect();
-		check(video_exporter(&from), case.cluster, expected);
+		check(video_exporter(&from), expected);
 		Fresh::new(from, video_exporter)
 	}
 
-	/// H.264 across frame size, a cluster per frame as a live viewer takes them or per group.
+	/// H.264 across frame size, a cluster per frame or per group.
 	#[bench(args = videos(), setup = video, before = refill, bytes = |case: Video| case.size * FRAMES)]
 	fn mkv_video_export(fresh: &mut VideoExport) -> Served {
 		let (_, exporter) = fresh.take();

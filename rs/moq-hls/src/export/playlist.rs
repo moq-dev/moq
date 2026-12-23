@@ -38,6 +38,37 @@ pub(crate) struct Snapshot {
 	pub hold_back: Option<Duration>,
 	/// Parts of the proven-open segment, followed by a preload hint for its next part.
 	pub open: Option<OpenSegment>,
+	/// Answer a live low-latency playlist with a delta update, skipping what its player already has.
+	pub skip: bool,
+}
+
+/// What a media playlist served over HTTP adds to a plain render.
+#[derive(Clone, Copy)]
+pub(crate) struct LowLatency {
+	/// Largest part target in the multivariant playlist, for a common hold-back.
+	pub hold_back: Duration,
+	/// Whether the player asked for a delta update (`_HLS_skip`).
+	pub skip: bool,
+}
+
+/// The span before the end of the last whole segment that a delta update never skips
+/// (`CAN-SKIP-UNTIL`): six target durations, RFC 8216bis's minimum.
+///
+/// Safari refuses to play a playlist that advertises less.
+fn skip_boundary(target_duration: u64) -> Duration {
+	Duration::from_secs(target_duration.saturating_mul(6))
+}
+
+/// How many of the listed segments start within `boundary` of the end, given their durations
+/// newest first.
+pub(crate) fn recent(boundary: Duration, durations: impl Iterator<Item = Duration>) -> usize {
+	let mut span = Duration::ZERO;
+	durations
+		.take_while(|duration| {
+			span = span.saturating_add(*duration);
+			span <= boundary
+		})
+		.count()
 }
 
 /// One listed segment.
@@ -145,12 +176,26 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		let hold_back = ((snapshot.hold_back.unwrap_or(Duration::ZERO).as_secs_f64() * 3.0).max(target * 3.0)
 			* 100_000.0)
 			.ceil() / 100_000.0;
-		let control = if snapshot.finished { "" } else { "CAN-BLOCK-RELOAD=YES," };
+		let control = if snapshot.finished {
+			String::new()
+		} else {
+			let boundary = skip_boundary(snapshot.target_duration).as_secs();
+			format!("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL={boundary},")
+		};
 		let _ = writeln!(out, "#EXT-X-SERVER-CONTROL:{control}PART-HOLD-BACK={hold_back:.5}");
 	}
 	if snapshot.discontinuity_sequence > 0 {
 		let _ = writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{}", snapshot.discontinuity_sequence);
 	}
+	// Only segments too old to list parts, so every part tag stays.
+	let skipped = if snapshot.skip && !snapshot.finished && snapshot.part_target.is_some() {
+		let boundary = skip_boundary(snapshot.target_duration);
+		let recent = recent(boundary, segments.iter().rev().map(|s| s.duration));
+		// Even one overrunning the boundary by itself: no player holds the newest segment yet.
+		segments.len().saturating_sub(recent.max(1))
+	} else {
+		0
+	};
 	fn map<'a>(segment: &'a Segment, init: &'a str) -> &'a str {
 		segment.map.as_deref().unwrap_or(init)
 	}
@@ -163,11 +208,17 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		},
 		|segment| map(segment, init),
 	);
-	let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	if skipped > 0 {
+		let _ = writeln!(out, "#EXT-X-SKIP:SKIPPED-SEGMENTS={skipped}");
+		// The first segment left restates its map and wall clock, whose tags may be skipped.
+		current = "";
+	} else {
+		let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
+	}
 
 	// The wall clock a player derives for the next segment from the last one stated.
 	let mut derived: Option<Wall> = None;
-	for segment in segments {
+	for segment in &segments[skipped..] {
 		if segment.discontinuity {
 			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
 		}
@@ -271,6 +322,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "0123abcd", None);
@@ -325,10 +377,11 @@ mod tests {
 			part_target: Some(Duration::from_millis(500)),
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 		let out = render_media(&snapshot, "init", Some("jwt=abc"));
 		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
-		assert!(out.contains("CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.50000"));
+		assert!(out.contains("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12,PART-HOLD-BACK=1.50000"));
 		assert!(out.contains("BYTERANGE=\"120@0\",INDEPENDENT=YES"));
 		assert!(out.contains("BYTERANGE=\"80@120\""));
 		assert!(out.contains("seg/r7-abcd.4.m4s?jwt=abc"));
@@ -366,6 +419,7 @@ mod tests {
 					independent: true,
 				}],
 			}),
+			skip: false,
 		};
 		let out = render_media(&snapshot, "init", Some("jwt=x"));
 		assert!(
@@ -406,6 +460,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "0123abcd", None);
@@ -443,6 +498,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "0123abcd", None);
@@ -482,6 +538,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "0123abcd", Some("jwt=x"));
@@ -510,6 +567,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "0123abcd", None);
@@ -542,6 +600,7 @@ mod tests {
 			part_target: Some(Duration::from_millis(500)),
 			hold_back: Some(Duration::from_millis(500)),
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "init", None);
@@ -578,6 +637,7 @@ mod tests {
 			part_target: None,
 			hold_back: None,
 			open: None,
+			skip: false,
 		};
 
 		let out = render_media(&snapshot, "11111111", None);

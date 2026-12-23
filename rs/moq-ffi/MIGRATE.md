@@ -5,10 +5,10 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22.7 -> 0.22.8
 
-### Default builds fall back to software H.264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))
 
-A source build (`cargo build -p moq-ffi`) now falls back to the pure-Rust `kodecs-h264` when no hardware codec opens, instead of failing.
-Its software encoder can run slower than real time at higher resolutions: add `--features openh264` to keep the previous software-encode speed.
+A source build (`cargo build -p moq-ffi`) now decodes H.264 through the pure-Rust `kodecs-h264` when no hardware decoder opens, instead of failing.
+Software H.264 encoding remains opt-in (`--features openh264`).
 The published libraries still carry OpenH264, so they need no change.
 
 ## 0.4 -> 0.22

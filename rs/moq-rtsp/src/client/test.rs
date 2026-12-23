@@ -1580,6 +1580,78 @@ async fn forbidden_is_unauthorized() {
 	assert!(matches!(err, Error::Unauthorized(_)), "{err}");
 }
 
+#[tokio::test]
+async fn a_continuous_pull_never_sends_teardown() {
+	kio::clock::host_time(); // real sockets
+	let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+	let (_broadcast, _catalog, pull) = pull(client(server.url()));
+	let session = within("the session", server.accept(0)).await;
+	pull.abort();
+	// Resolves once the client hangs up: an error unless it sent a TEARDOWN first.
+	assert!(within("the hangup", session.teardown).await.is_err());
+}
+
+/// The error of a pull whose DESCRIBE a camera answers with `response`, then hangs up.
+async fn describe_error(response: impl AsRef<[u8]>) -> String {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("rtsp://{}/live?token=s3cret", listener.local_addr().unwrap());
+	let (_broadcast, _catalog, pull) = pull(client(url.parse().unwrap()));
+	let (mut socket, _) = within("the dial", listener.accept()).await.unwrap();
+	// The client sends nothing past the DESCRIBE until it is answered.
+	let mut request = Vec::new();
+	while !request.ends_with(b"\r\n\r\n") {
+		request.push(within("the DESCRIBE", socket.read_u8()).await.unwrap());
+	}
+	socket.write_all(response.as_ref()).await.unwrap();
+	socket.shutdown().await.unwrap();
+	within("the pull", pull).await.unwrap().unwrap_err().to_string()
+}
+
+#[tokio::test]
+async fn an_error_never_shows_a_query() {
+	kio::clock::host_time(); // real sockets
+	// retina quotes the URL it dialed.
+	let err =
+		describe_error("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n").await;
+	assert!(err.contains("/live has unexpected content type text/html"), "{err}");
+	assert!(!err.contains("s3cret"), "{err}");
+
+	// retina dumps the bytes of a message cut short, `?token=s3cret` starting its second row.
+	let err = describe_error("RTSP/1.0 200 OK\r\nContent-Base: rtsp://cam/live/aa?token=s3cret").await;
+	assert!(err.contains("Incomplete RTSP message"), "{err}");
+	for leak in ["s3cret", "token", "73 33 63"] {
+		assert!(!err.contains(leak), "{err}");
+	}
+}
+
+#[tokio::test]
+async fn an_error_never_shows_a_malformed_sdp() {
+	kio::clock::host_time(); // real sockets
+	// The parser quotes a bad version, and retina the whole body.
+	for (body, reason) in [
+		("v=pr1vate\r\ns=s3cret\r\n", "Invalid version at line 1"),
+		(
+			"v=0\r\ns=s3cret\r\n\r\nconn: s3cret\r\nm=pr1vate\r\n",
+			"Missing field Media port in line 5",
+		),
+	] {
+		let err = describe_error(format!(
+			"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{body}",
+			body.len()
+		))
+		.await;
+		assert!(
+			err.contains(&format!("Unable to parse SDP: {reason}\n\nconn: ")),
+			"{err}"
+		);
+		for leak in ["pr1vate", "s3cret", "v=", "s="] {
+			assert!(!err.contains(leak), "{err}");
+		}
+	}
+}
+
 #[test]
 fn only_rtsp_urls_are_accepted() {
 	assert!(matches!(

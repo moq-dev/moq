@@ -98,7 +98,7 @@ impl Stream {
 	/// Unless this method errors, it waits until some of `buf` can be written into this stream,
 	/// and then writes as much as it can without waiting again, advancing `buf` past it. Due to
 	/// congestion and flow control, this may be less than `buf.remaining()`. A [`Bytes`](bytes::Bytes)
-	/// source is taken without copying.
+	/// source is taken without copying, small chunks aside.
 	///
 	/// # Cancel safety
 	///

@@ -21,6 +21,7 @@ Implementation:
 4. **Verify parity and retire the hand-written JS port:**
    - Run the browser test suite (Chromium and Firefox), `just test interop --all`, and `just check` against the generated packages.
    - Delete the hand-written JS protocol/model implementations (`js/{net,qmux,hang,json,msf,auth,stats}`), preserving shared browser and interop tests and updating workspace configs (`package.json`, `sh/dispatch.sh`, size/release workflows).
+   - In the same PR, delete every open quest that only edits those packages (such as [js-route-resume](/quest/0.24/js-route-resume.md)) and cut the JS half from those that also edit Rust (such as [connect-policy-state](/quest/0.24/connect-policy-state.md), [owed-walk-skipped-in](/quest/0.24/owed-walk-skipped-in.md), and [hot-path-waste](/quest/0.24/perf/hot-path-waste.md)). Find them with `git grep -lE 'js/(net|qmux|hang|json|msf|auth|stats)' quest/`.
 
 Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `@moq/stats` move to the shared-`.wasm` generated bindings (preserving public TypeScript interfaces where practical; propose any necessary public API break separately and enumerate approved changes in `MIGRATE.md` and PR `## Impact`), and hand-written `@moq/qmux` retires (per [moq-dev/moq#12466](https://github.com/moq-dev/moq/issues/12466)). `@moq/clock` remains for Phase 2 packages. Wire: none.
 
@@ -40,4 +41,4 @@ Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `
 ## Related
 
 - [Delete moq-e2ee, js/e2ee, and the E2EE draft](/quest/0.23/delete-e2ee.md) - may remove `moq-e2ee` and `js/e2ee` before this cutover runs
-- [Drop lite-01 through lite-04 in js/net](/quest/m4/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires
+- [Drop lite-01 through lite-04 in js/net](/quest/0.23/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires

@@ -12,6 +12,14 @@ use super::{Export, catalog};
 use crate::catalog::CatalogFormat;
 use crate::container::Frame;
 
+/// How long another identity's route has to answer for its catalog once the export ended, or
+/// until the follow runs out if that is later. Only the answer tells a replacement from a
+/// parent's route that covers the path without serving it, and a silent one must not keep the
+/// export from ending. Silence is common: over lite-07 a relay holds a request that a covering
+/// claim cannot route until its routes change, rather than refuse it. A catalog that is served
+/// answers within a round trip to its publisher.
+const PROBE: Duration = Duration::from_secs(5);
+
 /// What a [`Follower`] carries across its path's identities: an [`Export`], or a
 /// [`Release`](super::Release) of a passthrough track.
 pub trait Followed: sealed::Followed {}
@@ -130,9 +138,12 @@ enum Serving {
 	/// stream by the identity the export reads when it is acted on: a replacement still being
 	/// acquired may give way to the identity it was to replace meanwhile.
 	Handed(moq_net::broadcast::Consumer),
-	/// A return or another stream that refused its catalog: nothing is followed until the
-	/// next change.
+	/// A broadcast that refused its catalog, or never answered for it: nothing is followed until
+	/// the next change.
 	Refused,
+	/// A broadcast that went before the identities said so. Their next change says what serves the
+	/// path now, so an ended export waits for it up to this time.
+	Left(Instant),
 }
 
 /// A broadcast handed out since the export carried on into its identity ([`Serving::Handed`]).
@@ -185,10 +196,11 @@ enum State<E: catalog::Catalog> {
 /// [`Following`](moq_net::origin::Following).
 ///
 /// The same stream (the same identity) returning within the [follow](Self::with_follow)
-/// continues the export. Another identity taking the path fails with
+/// continues the export. Another identity serving a catalog at the path fails with
 /// [`Error::Replaced`](crate::Error::Replaced), unless [stitching](Self::with_stitch), which
-/// switches the program to it at once. Subscriptions are sticky, so without stitching a
-/// replaced publisher that stays up keeps the export until it ends.
+/// switches the program to it at once. One that refuses its catalog, as a parent's route covering
+/// the path does, leaves the path unserved and changes nothing. Subscriptions are sticky, so
+/// without stitching a replaced publisher that stays up keeps the export until it ends.
 ///
 /// A track failure is followed only when its cause says the publisher left: the source failed
 /// to deliver, as [`moq_net::Error::retry`] answers (a lost route, an ended session, a cancel,
@@ -197,9 +209,11 @@ enum State<E: catalog::Catalog> {
 /// here at once.
 ///
 /// An identity that comes back is awaited until its catalog serves a first snapshot, with no
-/// deadline but its own end. A return that refuses its catalog waits for the next change, and
-/// the follow running out reports that refusal. A refusal to resolve the path at all fails at
-/// once, as it does for every [`Following`](moq_net::origin::Following) reader.
+/// deadline but its own end. Once the export ended, another identity has five seconds to accept
+/// the catalog subscription, or the rest of the follow if that is longer. A return that refuses
+/// its catalog waits for the next change, and the follow running out reports that refusal. A
+/// refusal to resolve the path at all fails at once, as it does for every
+/// [`Following`](moq_net::origin::Following) reader.
 pub struct Follower<T: Followed = Export<crate::catalog::Consumer<()>>> {
 	export: T,
 	state: State<T::Ext>,
@@ -212,6 +226,9 @@ pub struct Follower<T: Followed = Export<crate::catalog::Consumer<()>>> {
 	closed: bool,
 	/// Why the last return refused its catalog, reported instead of the end if the follow runs out.
 	failed: Option<crate::Error>,
+	/// When another identity was first probed since the export last carried on, which bounds every
+	/// probe since: a route that keeps changing without answering gets no more time.
+	probed: Option<Instant>,
 	follow: Duration,
 	stitch: bool,
 	timer: Option<Pin<Box<kio::clock::Sleep>>>,
@@ -236,6 +253,7 @@ impl<T: Followed> Follower<T> {
 			priming: true,
 			closed: false,
 			failed: None,
+			probed: None,
 			follow: Duration::ZERO,
 			stitch: false,
 			timer: None,
@@ -356,23 +374,19 @@ impl<T: Followed> Follower<T> {
 				}
 				State::Settling { end, deadline } => {
 					self.poll_identities(waiter)?;
-					let target = match self.handed() {
-						Some(Handed::Return(target)) => Some(target.clone()),
-						Some(Handed::Other(target)) if self.stitch => Some(target.clone()),
-						Some(Handed::Other(_)) => {
-							return Poll::Ready(Err(crate::Error::Replaced(self.path.to_string())));
-						}
-						None => None,
-					};
-					if let Some(target) = target {
+					if let Serving::Handed(target) = &self.serving {
 						self.state = State::Resuming {
-							subscription: self.subscribe(target),
+							subscription: self.subscribe(target.clone()),
 							end,
 							deadline,
 						};
 						continue;
 					}
-					if self.closed || self.elapsed(waiter, deadline) {
+					let until = match self.serving {
+						Serving::Left(until) => deadline.max(until),
+						_ => deadline,
+					};
+					if self.closed || self.elapsed(waiter, until) {
 						return Poll::Ready(self.gone(end));
 					}
 					self.state = State::Settling { end, deadline };
@@ -390,7 +404,11 @@ impl<T: Followed> Follower<T> {
 						self.state = State::Settling { end, deadline };
 						continue;
 					}
+					let other = !self.returns(&subscription.target);
 					match subscription.catalog.poll_ok(waiter) {
+						Poll::Ready(Ok(_)) if other && !self.stitch => {
+							return Poll::Ready(Err(crate::Error::Replaced(self.path.to_string())));
+						}
 						Poll::Ready(Ok(catalog)) => {
 							self.carry_on(&subscription.target, catalog)?;
 							self.state = State::Running {
@@ -399,16 +417,29 @@ impl<T: Followed> Follower<T> {
 							};
 						}
 						// Refused, or gone before the identities say so: nothing is followed until
-						// the next change. Only the follow running out reports a refusal.
+						// the next change. Only the follow running out reports a return's refusal: another
+						// identity's says it does not serve the path, so the export ends as it did.
 						Poll::Ready(Err(err)) => {
 							tracing::warn!(path = %self.path, %err, "catalog subscription failed, still waiting");
-							if !left(&err) {
+							self.serving = match left(&err) {
+								true => Serving::Left(self.probed().saturating_add(PROBE)),
+								false => Serving::Refused,
+							};
+							if !other && !left(&err) {
 								self.failed = Some(err);
 							}
-							self.serving = Serving::Refused;
 							self.state = State::Settling { end, deadline };
 						}
 						Poll::Pending => {
+							if other {
+								let until = deadline.max(self.probed().saturating_add(PROBE));
+								if self.elapsed(waiter, until) {
+									tracing::warn!(path = %self.path, "catalog subscription never answered, giving up on it");
+									self.serving = Serving::Refused;
+									self.state = State::Settling { end, deadline };
+									continue;
+								}
+							}
 							self.state = State::Resuming {
 								subscription,
 								end,
@@ -427,7 +458,7 @@ impl<T: Followed> Follower<T> {
 	/// left, returning why the export awaits the first snapshot once it carried on.
 	///
 	/// When stitching, the old identity keeps playing until the replacement's catalog is
-	/// subscribed, however long that takes, and a replacement that goes first is no switch. The
+	/// subscribed, however long that takes, and one that goes first or refuses is no switch. The
 	/// old program's track subscriptions yield priority while acquiring the replacement.
 	///
 	/// A return is carried on into as soon as its catalog is subscribed, rather than once the
@@ -471,24 +502,23 @@ impl<T: Followed> Follower<T> {
 				self.carry_on(&subscription.target, catalog)?;
 				Ok(Some(missing.map_or(Missing::Switch, Missing::Return)))
 			}
-			// Gone before the identities say so: no switch until the next change.
-			Poll::Ready(Err(err)) if left(&err) => {
-				tracing::warn!(path = %self.path, %err, "identity went before its catalog subscribed");
-				self.serving = Serving::Refused;
-				self.abandon(switching)
-			}
-			// A return that refuses its catalog waits for the next change, as one after the
-			// output ended does. Only the follow running out reports the refusal.
-			Poll::Ready(Err(err)) if missing.is_some() => {
+			// Refused, or gone before the identities say so: no switch until the next change, as
+			// after the output ended. Only the follow running out reports a return's refusal.
+			Poll::Ready(Err(err)) => {
 				tracing::warn!(path = %self.path, %err, "catalog subscription failed, still waiting");
-				self.failed = Some(err);
+				if missing.is_some() && !left(&err) {
+					self.failed = Some(err);
+				}
 				self.serving = Serving::Refused;
 				self.abandon(switching)
 			}
-			// The replacement would not serve, so the switch fails loud.
-			Poll::Ready(Err(err)) => Err(err),
 			Poll::Pending => Ok(None),
 		}
+	}
+
+	/// When the probes that share one bound began: now, if none has since the export carried on.
+	fn probed(&mut self) -> Instant {
+		*self.probed.get_or_insert_with(kio::clock::now)
 	}
 
 	/// Drop the catalog subscription [`Self::poll_switch`] holds, if any, giving the old program's
@@ -509,6 +539,7 @@ impl<T: Followed> Follower<T> {
 		self.export.followed(target, catalog, self.follow)?;
 		self.serving = Serving::Ours;
 		self.failed = None;
+		self.probed = None;
 		tracing::info!(
 			path = %self.path,
 			identity = ?self.export.identity(),

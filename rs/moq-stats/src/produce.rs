@@ -7,7 +7,7 @@ use std::time::Duration;
 use std::task::{Poll, ready};
 
 use kio::clock::Instant;
-use moq_net::stats::{Presence, Registry, Report, Tier, Traffic, TrafficEntry};
+use moq_net::stats::{Presence, Registry, Report, SessionEntry, Tier, Traffic, TrafficEntry};
 use moq_net::{Path, broadcast, origin, track};
 use serde::Serialize;
 
@@ -71,6 +71,9 @@ pub struct Config {
 	/// A return after the linger is a new epoch, which an aggregating reader
 	/// keeps apart for its grace, so a short linger on a flapping bucket
 	/// multiplies that reader's state.
+	///
+	/// With [`Self::roots`], also how long a root's view that is being read stays
+	/// announced after the root's last session, at any depth.
 	pub linger: Duration,
 	/// Also publish each root's own view at
 	/// [`root_prefix`](crate::root_prefix)`(prefix, root)/node/<node>`, for every
@@ -80,9 +83,11 @@ pub struct Config {
 	/// A root's view carries the traffic on paths at or under the root, named
 	/// relative to it, and the sessions scoped to the root or beneath it, in the
 	/// same counter tracks as the node's broadcast, bucketed where the node's are: by the
-	/// leading [`Self::depth`] segments of the full path. It is announced while a session scoped
-	/// to exactly that root is counted, plus the [`Self::linger`], and a root
-	/// returning after that is a new broadcast. The registry also stops counting
+	/// leading [`Self::depth`] segments of the full path. Its counter tracks are listed like the
+	/// node's, but each is built on the drain after a reader asks for it and dropped once nobody
+	/// reads it. The view is announced while a session scoped
+	/// to exactly that root is counted, plus the [`Self::linger`] while someone reads it, and a
+	/// root returning after that is a new broadcast. The registry also stops counting
 	/// `<prefix>` under each session's own root, where a relay mounts the view.
 	pub roots: bool,
 }
@@ -440,7 +445,7 @@ impl Drain {
 		let advertised = advertised_path(&task.prefix, task.node.as_ref())
 			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
 			.ok()?;
-		let mut node = NodePublisher::create(&task, &advertised)?;
+		let mut node = NodePublisher::create(&task, &advertised, Serve::Always)?;
 		node.outcome_registry = Some(task.registry.clone());
 		let now = kio::clock::now();
 		Some(Self {
@@ -479,9 +484,10 @@ impl Drain {
 	}
 
 	/// Sort this drain's rows into each root's view, creating a view for every root
-	/// a session row names and running each through its own publisher.
+	/// a live session row names and running each through its own publisher.
 	///
-	/// A row reaches every view at or above it, so the cost is rows times path depth.
+	/// A row reaches every view at or above it, so the cost is rows times path depth. Only a
+	/// view being read keeps a copy of its rows; one that is not just counts them.
 	fn collect_roots(&mut self) {
 		for view in self.roots.values_mut() {
 			view.reset();
@@ -492,6 +498,10 @@ impl Drain {
 				continue;
 			}
 			if !self.roots.contains_key(entry.root.as_str()) {
+				// A row that already ended would announce a view only to retire it unread.
+				if entry.closed {
+					continue;
+				}
 				let view = RootView::create(&self.task, &entry.root);
 				self.roots.insert(entry.root.as_str().to_string(), view);
 			}
@@ -502,8 +512,13 @@ impl Drain {
 		}
 		for entry in &self.report.sessions {
 			for (root, _) in ancestors(entry.root.as_str()) {
-				if let Some(view) = self.roots.get_mut(root) {
+				let Some(view) = self.roots.get_mut(root) else {
+					continue;
+				};
+				if view.read {
 					view.report.sessions.push(entry.clone());
+				} else if let Some(node) = &mut view.node {
+					node.add_sessions(entry, view.depth, false);
 				}
 			}
 		}
@@ -517,11 +532,15 @@ impl Drain {
 					.path
 					.strip_prefix(&view.root)
 					.expect("an ancestor prefixes its path");
-				view.report.traffic.push(entry);
+				if view.read {
+					view.report.traffic.push(entry);
+				} else if let Some(node) = &mut view.node {
+					node.add_traffic(&entry, view.depth, false);
+				}
 			}
 		}
 		for view in self.roots.values_mut() {
-			if let Some(node) = &mut view.node {
+			if let Some(node) = view.node.as_mut().filter(|_| view.read) {
 				node.collect(&view.report, self.tick, view.depth);
 			}
 		}
@@ -537,11 +556,15 @@ impl Drain {
 		self.node.serve_requests(&self.report, self.tick, stamp);
 		let linger = self.task.linger;
 		// Dropping a view's publisher ends its broadcast.
-		self.roots.retain(|_, view| !view.lingered(stamp.at, linger));
+		self.roots.retain(|_, view| !view.retired(stamp.at, linger));
 		for view in self.roots.values_mut() {
 			if let Some(node) = &mut view.node {
 				node.flush(self.tick, stamp, view.depth, linger);
-				node.serve_requests(&view.report, self.tick, stamp);
+				// A request that came since the view was collected finds no rows: the next
+				// drain collects them.
+				if view.read {
+					node.serve_requests(&view.report, self.tick, stamp);
+				}
 			}
 		}
 	}
@@ -551,9 +574,9 @@ impl Drain {
 	#[cfg(feature = "bench")]
 	fn bucket_frame_bytes(&self) -> bench::FrameBytes {
 		let mut bytes = bench::FrameBytes::default();
-		for track in self.node.buckets.values() {
-			bytes.held = bytes.held.max(track.snapshot.held);
-			bytes.wrote = bytes.wrote.max(track.snapshot.wrote);
+		for snapshot in self.node.buckets.values().filter_map(|track| track.snapshot.as_ref()) {
+			bytes.held = bytes.held.max(snapshot.held);
+			bytes.wrote = bytes.wrote.max(snapshot.wrote);
 		}
 		bytes
 	}
@@ -604,7 +627,7 @@ struct Snapshot<T> {
 	/// The interval the newest group opened in, which the next group has to pass.
 	opened: Option<u64>,
 	/// Whether an earlier track may have published under this name, so the first group drops
-	/// the keys below it: see [`Output::adopt`].
+	/// the keys below it: see [`Self::resume`].
 	recreated: bool,
 	deltas: bool,
 	/// The newest snapshot payload written, and what the last update wrote
@@ -616,6 +639,17 @@ struct Snapshot<T> {
 }
 
 impl<T: Serialize> Snapshot<T> {
+	/// Publish on `track`, whose name an earlier hold, of this publisher or one before it, may have
+	/// published under. The first group drops the keys below it, and opens past `retired`, the
+	/// newest group a hold of the name this drain released wrote.
+	fn resume(track: track::Producer, config: moq_json::snapshot::Config, retired: Option<u64>) -> Self {
+		Self {
+			recreated: true,
+			largest: retired,
+			..Self::new(track, config)
+		}
+	}
+
 	fn new(track: track::Producer, config: moq_json::snapshot::Config) -> Self {
 		Self {
 			track: Some(track),
@@ -756,6 +790,21 @@ fn info() -> track::Info {
 		.with_max_age(None)
 }
 
+/// Publish on the track `request` asked for, or create `name` without one: an on-demand track,
+/// resumed past any earlier hold of the name (see [`Snapshot::resume`]).
+fn adopt<T: Serialize>(
+	broadcast: &broadcast::Producer,
+	name: &str,
+	request: Option<track::Request>,
+	retired: Option<u64>,
+) -> Result<Snapshot<T>, moq_net::Error> {
+	let track = match request {
+		Some(request) => request.accept(info()),
+		None => broadcast.create_track(name, info()).ok_or(moq_net::Error::Duplicate)?,
+	};
+	Ok(Snapshot::resume(track, config(), retired))
+}
+
 /// The snapshot codec every stats track encodes with.
 fn config() -> moq_json::snapshot::Config {
 	let config = moq_json::snapshot::Config::default();
@@ -772,23 +821,17 @@ impl<V: Serialize> Output<V> {
 		))
 	}
 
-	/// Publish on the track `request` asked for, or create `name` without one: an on-demand
-	/// track whose name an earlier hold, of this publisher or one before it, may have published
-	/// under. Its first group drops the keys below it, and opens past `retired`, the newest group
-	/// a hold of the name this drain released wrote.
+	/// Publish on demand; see [`adopt`].
 	fn adopt(
 		broadcast: &broadcast::Producer,
 		name: &str,
 		request: Option<track::Request>,
 		retired: Option<u64>,
 	) -> Result<Self, moq_net::Error> {
-		let mut output = match request {
-			Some(request) => Self::new(request.accept(info())),
-			None => Self::create(broadcast, name)?,
-		};
-		output.snapshot.recreated = true;
-		output.snapshot.largest = retired;
-		Ok(output)
+		Ok(Self {
+			snapshot: adopt(broadcast, name, request, retired)?,
+			frame: Frame::default(),
+		})
 	}
 
 	fn new(track: track::Producer) -> Self {
@@ -831,7 +874,10 @@ struct RootView {
 	/// `None` when the root's broadcast could not be announced, held anyway so the
 	/// refusal is logged once per run of the root rather than every drain.
 	node: Option<NodePublisher>,
-	/// This drain's rows at or under the root, refilled every drain.
+	/// Whether someone wanted one of the view's tracks when this drain began. A view nobody
+	/// reads keeps its cumulative counters alone, with no track and no copy of its rows.
+	read: bool,
+	/// This drain's rows at or under the root, refilled every drain the view is read.
 	report: Report,
 	/// Whether this drain carried a session scoped to exactly this root.
 	live: bool,
@@ -846,11 +892,12 @@ impl RootView {
 			.and_then(|prefix| advertised_path(&prefix, task.node.as_ref()))
 			.inspect_err(|err| tracing::warn!(%err, %root, "stats: root path too long"))
 			.ok()
-			.and_then(|advertised| NodePublisher::create(task, &advertised));
+			.and_then(|advertised| NodePublisher::create(task, &advertised, Serve::OnDemand));
 		Self {
 			root: root.clone(),
 			depth: task.depth.saturating_sub(root.parts().count()),
 			node,
+			read: false,
 			report: Report::default(),
 			live: false,
 			empty_since: None,
@@ -860,15 +907,28 @@ impl RootView {
 	/// Start a drain with no rows.
 	fn reset(&mut self) {
 		self.live = false;
-		self.report.traffic.clear();
-		self.report.sessions.clear();
+		self.read = (self.node.as_ref()).is_some_and(|node| node.route.broadcast().demand().wanted());
+		if self.read {
+			self.report.traffic.clear();
+			self.report.sessions.clear();
+			return;
+		}
+		self.report = Report::default();
+		if let Some(node) = &mut self.node {
+			node.reset_unread();
+		}
 	}
 
-	/// Whether this drain left the root without a session for at least `linger`.
-	fn lingered(&mut self, now: Instant, linger: Duration) -> bool {
+	/// Whether this drain left the root without a session and the view without a reader, or
+	/// without a session for at least `linger`: the linger keeps a reader's view across a gap
+	/// in sessions, and an unread one has nobody to keep it for.
+	fn retired(&mut self, now: Instant, linger: Duration) -> bool {
 		if self.live {
 			self.empty_since = None;
 			return false;
+		}
+		if !self.node.as_ref().is_some_and(NodePublisher::wanted) {
+			return true;
 		}
 		let since = *self.empty_since.get_or_insert(now);
 		now.saturating_duration_since(since) >= linger
@@ -917,7 +977,15 @@ impl OutcomeTrack {
 	}
 }
 
-/// The node's stats broadcast and its change-detection state.
+/// When a [`NodePublisher`]'s counter tracks, its totals and buckets, exist.
+enum Serve {
+	/// For as long as they are listed.
+	Always,
+	/// Only while read, so an unread broadcast holds no encoder.
+	OnDemand,
+}
+
+/// The node's stats broadcast and its counters.
 struct NodePublisher {
 	/// The node's route, which owns its broadcast.
 	route: origin::Route,
@@ -925,7 +993,9 @@ struct NodePublisher {
 	/// presence or prefix track parks until the next drain serves it instead
 	/// of being rejected `NotFound` on the spot.
 	dynamic: broadcast::Requests,
-	local: HashMap<Path, HashMap<Tier, SideSlots>>,
+	/// Lists the counter tracks of a [`Serve::OnDemand`] broadcast, which exist only while read;
+	/// `None` when they exist for as long as they are listed.
+	lister: Option<broadcast::Lister>,
 	totals: TotalsTrack,
 	/// Held presence tracks, keyed by stats label.
 	presence: HashMap<Path, PresenceTrack>,
@@ -937,7 +1007,7 @@ struct NodePublisher {
 	prefixes: HashMap<String, PrefixTrack>,
 	/// Each live bucket's track, keyed by bucket.
 	buckets: HashMap<String, BucketTrack>,
-	/// The newest group of each presence or prefix track this drain released, keyed by name: a
+	/// The newest group of each on-demand track this drain released, keyed by name: a
 	/// hold of the name adopted in the same drain shares its timestamp, so it waits a drain
 	/// rather than reuse the group. Later drains stamp later milliseconds, so it is cleared on
 	/// each.
@@ -1014,8 +1084,18 @@ fn tier_entry<'a, V: Default>(tiers: &'a mut HashMap<Tier, V>, tier: &Tier) -> &
 /// The always-present `totals.json` track and its per-tier sums. Never pruned
 /// while the broadcast lives, so it is cumulative within the broadcast identity.
 struct TotalsTrack {
-	output: Output<Totals>,
+	/// `None` while nobody reads a [`Serve::OnDemand`] broadcast's.
+	output: Option<Output<Totals>>,
 	sums: Cumulative<Totals>,
+}
+
+impl TotalsTrack {
+	fn publish(&mut self, stamp: Stamp) {
+		if let Some(output) = &mut self.output {
+			self.sums.fill(&mut output.frame);
+			output.publish(TOTALS_TRACK, stamp);
+		}
+	}
 }
 
 /// One stats label's requested `presence.json` track and its per-tier sums,
@@ -1133,7 +1213,8 @@ impl PrefixTrack {
 struct BucketTrack {
 	/// The track name, for logs.
 	name: String,
-	snapshot: Snapshot<BucketBody>,
+	/// `None` while nobody reads a [`Serve::OnDemand`] broadcast's.
+	snapshot: Option<Snapshot<BucketBody>>,
 	/// This drain's frame, refilled in place every drain.
 	body: BucketBody,
 	/// Whether this drain carried a row for the bucket.
@@ -1165,7 +1246,7 @@ struct BucketTier {
 	/// keeps the label listed: a label's sessions in several roots are separate
 	/// rows, and one ending must not take its counts off the label.
 	#[serde(skip)]
-	ended: HashMap<Path, Presence>,
+	ended: HashMap<Path, Closed<Presence>>,
 	/// This drain's ending rows, folded into `ended` once published.
 	#[serde(skip)]
 	ending: Vec<(Path, Presence)>,
@@ -1173,10 +1254,18 @@ struct BucketTier {
 	/// one keeps the path listed: a reader sees no gap between them, so the row
 	/// must not start over.
 	#[serde(skip)]
-	ended_paths: HashMap<Path, ClosedPath>,
+	ended_paths: HashMap<Path, Closed<ClosedPath>>,
 	/// This drain's closing path rows, folded into `ended_paths` once published.
 	#[serde(skip)]
 	ending_paths: Vec<(Path, ClosedPath)>,
+}
+
+/// What a row's closed runs counted, kept while a later run keeps the row listed.
+#[derive(Default)]
+struct Closed<V> {
+	value: V,
+	/// Whether this drain carried a later run of the row.
+	listed: bool,
 }
 
 /// What a path's closed lifetimes counted, as its row carries it.
@@ -1200,17 +1289,31 @@ struct PathUsage {
 }
 
 impl BucketTrack {
-	fn create(broadcast: &broadcast::Producer, bucket: &Path) -> Result<Self, moq_net::Error> {
+	/// Create the bucket's track, or only list it when `lister` serves it on demand.
+	fn create(
+		broadcast: &broadcast::Producer,
+		lister: Option<&broadcast::Lister>,
+		bucket: &Path,
+	) -> Result<Self, moq_net::Error> {
 		// A new counter run under its own name: readers keep its counters apart from
 		// an earlier epoch's, and its first MoQ group is where they start.
 		let epoch = Epoch::mint();
 		let name = crate::bucket_track(bucket, &epoch);
-		let track = broadcast
-			.create_track(name.as_str(), info())
-			.ok_or(moq_net::Error::Duplicate)?;
+		let snapshot = match lister {
+			Some(lister) => {
+				lister.add(name.as_str(), info())?;
+				None
+			}
+			None => {
+				let track = broadcast
+					.create_track(name.as_str(), info())
+					.ok_or(moq_net::Error::Duplicate)?;
+				Some(Snapshot::new(track, config()))
+			}
+		};
 		Ok(Self {
 			name,
-			snapshot: Snapshot::new(track, config()),
+			snapshot,
 			body: BucketBody {
 				epoch,
 				tiers: Frame::default(),
@@ -1244,8 +1347,30 @@ impl BucketTrack {
 		&mut entries[index].1
 	}
 
-	/// Add one traffic row, listing its path with each side that has moved.
-	fn add_traffic(&mut self, entry: &TrafficEntry, publisher: bool, subscriber: bool) {
+	/// Drop every live entry and the memory the last drain's rows took, for a bucket nobody
+	/// reads. Called between drains, when every closed row is folded.
+	fn release(&mut self) {
+		self.snapshot = None;
+		for (_, tier) in &mut self.body.tiers.entries {
+			tier.paths = Frame::default();
+			tier.labels = Frame::default();
+			tier.ending = Vec::new();
+			tier.ending_paths = Vec::new();
+			tier.ended.shrink_to_fit();
+			tier.ended_paths.shrink_to_fit();
+		}
+	}
+
+	/// Add one traffic row, listing its path with each side that has moved when `list`.
+	///
+	/// A side can go idle while its entry lives on: the last viewer leaves but the publisher
+	/// still holds the path, so the egress counters are kept and resume where they stopped.
+	/// They never return to zero, so once moved a side stays in every frame until its entry
+	/// leaves. A path that returns right after it closed is listed before it moves, too, so
+	/// one missing from a frame really restarted.
+	fn add_traffic(&mut self, entry: &TrafficEntry, list: bool) {
+		let publisher = entry.publisher != Traffic::default();
+		let subscriber = entry.subscriber != Traffic::default();
 		let tier = self.tier(&entry.tier);
 		let add = |totals: &mut Totals| {
 			totals.publisher.add(entry.publisher);
@@ -1255,11 +1380,16 @@ impl BucketTrack {
 		if entry.closed {
 			add(&mut tier.folded);
 		}
-		if publisher || subscriber {
-			let row = ClosedPath {
-				publisher: path_row(entry.publisher),
-				subscriber: path_row(entry.subscriber),
-			};
+		let ended = tier.ended_paths.get_mut(&entry.path);
+		let returned = ended.map(|closed| closed.listed = true).is_some();
+		if !publisher && !subscriber && !returned {
+			return;
+		}
+		let row = ClosedPath {
+			publisher: path_row(entry.publisher),
+			subscriber: path_row(entry.subscriber),
+		};
+		if list {
 			tier.paths.entries.push((
 				entry.path.clone(),
 				PathUsage {
@@ -1271,25 +1401,35 @@ impl BucketTrack {
 					},
 				},
 			));
-			if entry.closed {
-				tier.ending_paths.push((entry.path.clone(), row));
-			}
+		}
+		if entry.closed {
+			tier.ending_paths.push((entry.path.clone(), row));
 		}
 	}
 
 	/// Add one sessions row. The registry reports a label only while a session
 	/// or request holds its counters, plus its final readout, so every row is
-	/// listed: a label held by an idle request must not drop out and return
+	/// listed (when `list`): a label held by an idle request must not drop out and return
 	/// looking reset.
-	fn add_sessions(&mut self, label: &Path, tier: &Tier, presence: Presence, closed: bool) {
+	fn add_sessions(&mut self, entry: &SessionEntry, list: bool) {
+		let SessionEntry {
+			label,
+			tier,
+			presence,
+			closed,
+			..
+		} = entry;
 		let tier = self.tier(tier);
-		tier.totals.sessions.add(presence);
-		if closed {
-			tier.folded.sessions.add(presence);
+		tier.totals.sessions.add(*presence);
+		if let Some(ended) = tier.ended.get_mut(label) {
+			ended.listed = true;
 		}
-		tier.labels.entries.push((label.clone(), presence));
-		if closed {
-			tier.ending.push((label.clone(), presence));
+		if list {
+			tier.labels.entries.push((label.clone(), *presence));
+		}
+		if *closed {
+			tier.folded.sessions.add(*presence);
+			tier.ending.push((label.clone(), *presence));
 		}
 	}
 
@@ -1303,8 +1443,7 @@ impl BucketTrack {
 		now.saturating_duration_since(since) >= linger
 	}
 
-	/// Write this drain's frame; moq-json skips an unchanged one. A frame too
-	/// large to cache ends this bucket's track alone.
+	/// Finish this drain's frame and write it.
 	fn publish(&mut self, stamp: Stamp) {
 		let tiers = &mut self.body.tiers.entries;
 		tiers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1329,44 +1468,68 @@ impl BucketTrack {
 				ending_paths,
 				..
 			} = tier;
-			ended.retain(|label, _| labels.entries.binary_search_by(|row| row.0.cmp(label)).is_ok());
+			ended.retain(|_, closed| std::mem::take(&mut closed.listed));
 			for (label, presence) in &mut labels.entries {
-				if let Some(folded) = ended.get(label) {
-					presence.add(*folded);
+				if let Some(closed) = ended.get(label) {
+					presence.add(closed.value);
 				}
 			}
 			for (label, presence) in ending.drain(..) {
-				ended.entry(label).or_default().add(presence);
+				ended.entry(label).or_default().value.add(presence);
 			}
 			// Likewise a path's closed lifetimes, until the first drain without it. A side
-			// that counted in one stays listed as long as the path does (see `SlotState`).
+			// that counted in one stays listed as long as the path does.
 			ended_paths.retain(|path, closed| {
-				let Ok(index) = paths.entries.binary_search_by(|row| row.0.cmp(path)) else {
+				if !std::mem::take(&mut closed.listed) {
 					return false;
-				};
-				let row = &mut paths.entries[index].1;
-				if let Some(publisher) = &mut row.publisher {
-					publisher.add(closed.publisher);
 				}
-				if let Some(subscriber) = &mut row.subscriber {
-					subscriber.add(closed.subscriber);
+				if let Ok(index) = paths.entries.binary_search_by(|row| row.0.cmp(path)) {
+					let row = &mut paths.entries[index].1;
+					let sides = [
+						(&mut row.publisher, closed.value.publisher),
+						(&mut row.subscriber, closed.value.subscriber),
+					];
+					for (side, closed) in sides {
+						if closed != Traffic::default() {
+							side.get_or_insert_default().add(closed);
+						}
+					}
 				}
 				true
 			});
 			for (path, row) in ending_paths.drain(..) {
-				let closed = ended_paths.entry(path).or_default();
+				let closed = &mut ended_paths.entry(path).or_default().value;
 				closed.publisher.add(row.publisher);
 				closed.subscriber.add(row.subscriber);
 			}
 		}
-		if let Err(err) = self.snapshot.update(&self.body, stamp) {
+		self.write(stamp);
+	}
+
+	/// Write this drain's finished frame while the track exists; moq-json skips an
+	/// unchanged one. A frame too large to cache ends this bucket's track alone.
+	fn write(&mut self, stamp: Stamp) {
+		if let Some(snapshot) = &mut self.snapshot
+			&& let Err(err) = snapshot.update(&self.body, stamp)
+		{
 			tracing::warn!(?err, name = self.name, "stats: failed to write bucket frame");
 		}
 	}
 
 	/// Finish the track, a deliberate end that also unlists it.
-	fn finish(mut self) {
-		let _ = self.snapshot.finish();
+	fn finish(mut self, lister: Option<&broadcast::Lister>) {
+		if let Some(snapshot) = &mut self.snapshot {
+			let _ = snapshot.finish();
+		}
+		finish_listing(lister, &self.name);
+	}
+}
+
+/// Unlist a track `lister` serves on demand, as one that finished.
+fn finish_listing(lister: Option<&broadcast::Lister>, name: &str) {
+	if let Some(lister) = lister {
+		// It fails only once the broadcast closed, which ended the listing.
+		let _ = lister.finish(broadcast::Kind::Track, name);
 	}
 }
 
@@ -1404,8 +1567,9 @@ fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 
 impl NodePublisher {
 	/// Announce a broadcast at `advertised` with its totals track and, at depth 0,
-	/// the one bucket's track, which both live for the publisher's life.
-	fn create(task: &Task, advertised: &Path) -> Option<Self> {
+	/// the one bucket's track, which are both listed for the publisher's life and exist
+	/// when `serve` says.
+	fn create(task: &Task, advertised: &Path, serve: Serve) -> Option<Self> {
 		// A fresh identity per announcement: a restart is a new broadcast, so no relay
 		// resumes it from groups cached under the old one.
 		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
@@ -1417,21 +1581,30 @@ impl NodePublisher {
 		};
 		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
 
+		let dynamic = route.broadcast().requests();
 		let name = TOTALS_TRACK;
-		let totals = match Output::create(route.broadcast(), name) {
-			Ok(output) => TotalsTrack {
-				output,
-				sums: Cumulative::new(),
-			},
+		let created = match serve {
+			Serve::Always => Output::create(route.broadcast(), name).map(|output| (Some(output), None)),
+			Serve::OnDemand => dynamic.lister().and_then(|lister| {
+				lister.add(name, info())?;
+				Ok((None, Some(lister)))
+			}),
+		};
+		let (output, lister) = match created {
+			Ok(created) => created,
 			Err(err) => {
 				tracing::warn!(?err, name, "stats: failed to create track");
 				return None;
 			}
 		};
+		let totals = TotalsTrack {
+			output,
+			sums: Cumulative::new(),
+		};
 
 		let mut buckets = HashMap::new();
 		if task.depth == 0 {
-			match BucketTrack::create(route.broadcast(), &Path::empty()) {
+			match BucketTrack::create(route.broadcast(), lister.as_ref(), &Path::empty()) {
 				Ok(track) => {
 					buckets.insert(String::new(), track);
 				}
@@ -1442,12 +1615,15 @@ impl NodePublisher {
 			}
 		}
 
-		let dynamic = route.broadcast().requests();
+		// Buckets come and go from here on, each a live change to the listing.
+		if let Some(lister) = &lister {
+			lister.synced();
+		}
 
 		Some(Self {
 			route,
 			dynamic,
-			local: HashMap::new(),
+			lister,
 			totals,
 			presence: HashMap::new(),
 			outcome_registry: None,
@@ -1458,88 +1634,90 @@ impl NodePublisher {
 		})
 	}
 
-	/// Run this drain's rows through change detection into the pending frames,
-	/// and add them to the totals and every held presence and prefix track.
-	fn collect(&mut self, report: &Report, tick: u64, depth: usize) {
-		let Self {
-			route,
-			local,
-			totals,
-			presence,
-			prefixes,
-			buckets,
-			..
-		} = self;
+	/// Whether anyone reads the broadcast: one of its tracks, or its listing, as a reader
+	/// waiting for a bucket does.
+	fn wanted(&self) -> bool {
+		let listed =
+			|lister: &broadcast::Lister| matches!(lister.poll_wanted(&kio::Waiter::noop()), Poll::Ready(Ok(())));
+		self.route.broadcast().demand().wanted() || self.lister.as_ref().is_some_and(listed)
+	}
 
+	/// Start a drain nobody reads: keep the cumulative counters alone, giving back every track
+	/// and row buffer. A reader that joined since asks for its track again.
+	fn reset_unread(&mut self) {
+		self.totals.output = None;
+		self.totals.sums.reset();
+		self.presence = HashMap::new();
+		self.prefixes = HashMap::new();
+		for track in self.buckets.values_mut() {
+			track.reset();
+			track.release();
+		}
+	}
+
+	/// Count one traffic row in the totals and its bucket, listing its path when `list`.
+	fn add_traffic(&mut self, entry: &TrafficEntry, depth: usize, list: bool) {
+		self.totals.sums.add(&entry.tier, entry.closed, |sum| {
+			sum.publisher.add(entry.publisher);
+			sum.subscriber.add(entry.subscriber);
+		});
+		if let Some(track) = self.bucket(&bucket_key(&entry.path, depth)) {
+			track.add_traffic(entry, list);
+		}
+	}
+
+	/// Count one sessions row in the totals and its bucket, listing its label when `list`.
+	fn add_sessions(&mut self, entry: &SessionEntry, depth: usize, list: bool) {
+		self.totals
+			.sums
+			.add(&entry.tier, entry.closed, |sum| sum.sessions.add(entry.presence));
+		if let Some(track) = self.bucket(&bucket_key(&entry.label, depth)) {
+			track.add_sessions(entry, list);
+		}
+	}
+
+	/// Add this drain's rows to the pending frames, the totals, and every held presence and
+	/// prefix track.
+	fn collect(&mut self, report: &Report, tick: u64, depth: usize) {
 		// Each row looks its ancestors up in the held set, so the cost is rows
 		// times path depth, and nothing when no prefix is held.
-		if !prefixes.is_empty() {
-			for track in prefixes.values_mut() {
+		if !self.prefixes.is_empty() {
+			for track in self.prefixes.values_mut() {
 				track.reset();
 			}
 			for entry in &report.traffic {
 				for (prefix, child) in ancestors(entry.path.as_str()) {
-					if let Some(track) = prefixes.get_mut(prefix) {
+					if let Some(track) = self.prefixes.get_mut(prefix) {
 						track.add(entry, child, tick);
 					}
 				}
 			}
 		}
 
-		totals.sums.reset();
-		for entry in &report.traffic {
-			totals.sums.add(&entry.tier, entry.closed, |sum| {
-				sum.publisher.add(entry.publisher);
-				sum.subscriber.add(entry.subscriber);
-			});
-		}
-		for track in presence.values_mut() {
+		self.totals.sums.reset();
+		for track in self.presence.values_mut() {
 			track.sums.reset();
 		}
-		for entry in &report.sessions {
-			totals
-				.sums
-				.add(&entry.tier, entry.closed, |sum| sum.sessions.add(entry.presence));
-			if let Some(track) = presence.get_mut(&entry.label) {
-				track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
-			}
-		}
-
-		for track in buckets.values_mut() {
+		for track in self.buckets.values_mut() {
 			track.reset();
 		}
 		for entry in &report.traffic {
-			let slots = local
-				.entry(entry.path.clone())
-				.or_default()
-				.entry(entry.tier.clone())
-				.or_default();
-			slots.seen = tick;
-			let publisher = slots.publisher.observe(entry.publisher);
-			let subscriber = slots.subscriber.observe(entry.subscriber);
-			let key = bucket_key(&entry.path, depth);
-			if let Some(track) = Self::bucket(route.broadcast(), buckets, &key) {
-				track.add_traffic(entry, publisher, subscriber);
-			}
+			self.add_traffic(entry, depth, true);
 		}
 		for entry in &report.sessions {
-			let key = bucket_key(&entry.label, depth);
-			if let Some(track) = Self::bucket(route.broadcast(), buckets, &key) {
-				track.add_sessions(&entry.label, &entry.tier, entry.presence, entry.closed);
+			if let Some(track) = self.presence.get_mut(&entry.label) {
+				track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
 			}
+			self.add_sessions(entry, depth, true);
 		}
 	}
 
 	/// Get or create the track for bucket `key`, `None` if the broadcast refused it.
-	fn bucket<'a>(
-		broadcast: &broadcast::Producer,
-		buckets: &'a mut HashMap<String, BucketTrack>,
-		key: &Path,
-	) -> Option<&'a mut BucketTrack> {
-		if !buckets.contains_key(key.as_str()) {
-			match BucketTrack::create(broadcast, key) {
+	fn bucket(&mut self, key: &Path) -> Option<&mut BucketTrack> {
+		if !self.buckets.contains_key(key.as_str()) {
+			match BucketTrack::create(self.route.broadcast(), self.lister.as_ref(), key) {
 				Ok(track) => {
-					buckets.insert(key.to_string(), track);
+					self.buckets.insert(key.to_string(), track);
 				}
 				Err(err) => {
 					tracing::warn!(?err, bucket = %key, "stats: failed to create bucket track");
@@ -1547,45 +1725,40 @@ impl NodePublisher {
 				}
 			}
 		}
-		buckets.get_mut(key.as_str())
+		self.buckets.get_mut(key.as_str())
 	}
 
-	/// End bucket tracks that lingered empty, publish the pending frames, then
-	/// drop change-detection state for entries this drain did not carry (the
-	/// registry pruned them).
+	/// End bucket tracks that lingered empty, then publish the pending frames.
 	fn flush(&mut self, tick: u64, stamp: Stamp, depth: usize, linger: Duration) {
 		// At depth 0 the one bucket's track lives for the producer's life.
 		for (_, track) in self
 			.buckets
 			.extract_if(|_, track| depth > 0 && track.lingered(stamp.at, linger))
 		{
-			track.finish();
+			track.finish(self.lister.as_ref());
 		}
 		for track in self.buckets.values_mut() {
 			track.publish(stamp);
 		}
 
-		self.totals.sums.fill(&mut self.totals.output.frame);
-		self.totals.output.publish(crate::TOTALS_TRACK, stamp);
+		self.totals.publish(stamp);
 		for track in self.presence.values_mut() {
 			track.publish(stamp);
 		}
 		for track in self.prefixes.values_mut() {
 			track.publish(tick, stamp);
 		}
-
-		self.local.retain(|_, tiers| {
-			tiers.retain(|_, slots| slots.seen == tick);
-			!tiers.is_empty()
-		});
 	}
 
-	/// Serve requests for outcomes, presence and prefix tracks.
+	/// Serve requests for outcomes, presence and prefix tracks, and for the counter tracks
+	/// of a [`Serve::OnDemand`] broadcast.
 	///
 	/// A presence track is held only while requested, for any stats label, and
 	/// answered at once with the label's current counters from `report`. It is
 	/// reclaimed once its last consumer leaves, so the held set follows live
 	/// readers. A prefix track follows the same rules for a broadcast prefix.
+	/// A [`Serve::OnDemand`] counter track is held the same way, but its counters run
+	/// whether or not it is held.
 	/// Any other name is rejected: a bucket's track is served only while it is
 	/// listed.
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
@@ -1605,11 +1778,27 @@ impl NodePublisher {
 		let released = released.chain(prefixes.map(|(_, track)| (track.name, track.output.snapshot.largest)));
 		self.retired
 			.extend(released.filter_map(|(name, largest)| Some((name, largest?))));
+		if self.lister.is_some() {
+			if let Some(output) = self.totals.output.take_if(|output| output.unwanted())
+				&& let Some(largest) = output.snapshot.largest
+			{
+				self.retired.insert(TOTALS_TRACK.to_string(), largest);
+			}
+			for track in self.buckets.values_mut() {
+				if let Some(snapshot) = track.snapshot.take_if(|snapshot| snapshot.unwanted())
+					&& let Some(largest) = snapshot.largest
+				{
+					self.retired.insert(track.name.clone(), largest);
+				}
+			}
+		}
 
 		// Pop everything queued, keeping one request per name so each track is
 		// built from an actual request.
 		let mut labels: HashMap<Path, track::Request> = HashMap::new();
 		let mut paths: HashMap<Path, track::Request> = HashMap::new();
+		let mut totals = None;
+		let mut buckets: HashMap<Path, track::Request> = HashMap::new();
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(&noop) {
 			if let Some(registry) = &self.outcome_registry
@@ -1633,6 +1822,18 @@ impl NodePublisher {
 				});
 				continue;
 			}
+			if self.lister.is_some() {
+				if request.name() == TOTALS_TRACK {
+					totals.get_or_insert(request);
+					continue;
+				}
+				if let Some((bucket, _)) = crate::parse_bucket_track(request.name())
+					&& (self.buckets.get(bucket.as_str())).is_some_and(|track| track.name == request.name())
+				{
+					buckets.entry(bucket).or_insert(request);
+					continue;
+				}
+			}
 			let keyed = match parse_presence_track(request.name()) {
 				Some(label) => Some((&mut labels, label)),
 				None => parse_prefix_track(request.name())
@@ -1654,6 +1855,47 @@ impl NodePublisher {
 		for (path, request) in paths {
 			self.adopt_prefix(report, path, Some(request), tick, stamp);
 		}
+		if let Some(request) = totals {
+			self.adopt_totals(Some(request), stamp);
+		}
+		for (bucket, request) in buckets {
+			self.adopt_bucket(bucket.as_str(), Some(request), stamp);
+		}
+	}
+
+	/// Hold a [`Serve::OnDemand`] broadcast's requested totals track, publishing its current
+	/// counters so the subscription resolves at once.
+	fn adopt_totals(&mut self, request: Option<track::Request>, stamp: Stamp) {
+		// Defensive only, as in `adopt_presence`.
+		if self.totals.output.is_some() {
+			if let Some(request) = request {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			}
+			return;
+		}
+		let retired = self.retired.get(TOTALS_TRACK).copied();
+		match Output::adopt(self.route.broadcast(), TOTALS_TRACK, request, retired) {
+			Ok(output) => self.totals.output = Some(output),
+			Err(err) => tracing::warn!(?err, "stats: failed to adopt totals track"),
+		}
+		self.totals.publish(stamp);
+	}
+
+	/// Hold a [`Serve::OnDemand`] broadcast's listed bucket track; see [`Self::adopt_totals`].
+	fn adopt_bucket(&mut self, bucket: &str, request: Option<track::Request>, stamp: Stamp) {
+		let track = self.buckets.get_mut(bucket).expect("only a listed bucket is adopted");
+		if track.snapshot.is_some() {
+			if let Some(request) = request {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			}
+			return;
+		}
+		let retired = self.retired.get(&track.name).copied();
+		match adopt(self.route.broadcast(), &track.name, request, retired) {
+			Ok(snapshot) => track.snapshot = Some(snapshot),
+			Err(err) => tracing::warn!(?err, name = track.name, "stats: failed to adopt bucket track"),
+		}
+		track.write(stamp);
 	}
 
 	/// Hold a requested label's presence track, publishing its current counters
@@ -1732,7 +1974,10 @@ impl NodePublisher {
 impl Drop for NodePublisher {
 	/// Finish every track, then close the broadcast.
 	fn drop(&mut self) {
-		self.totals.output.finish();
+		if let Some(output) = &mut self.totals.output {
+			output.finish();
+		}
+		finish_listing(self.lister.as_ref(), TOTALS_TRACK);
 		for track in self.presence.values_mut() {
 			track.output.finish();
 		}
@@ -1740,7 +1985,7 @@ impl Drop for NodePublisher {
 			track.output.finish();
 		}
 		for (_, track) in self.buckets.drain() {
-			track.finish();
+			track.finish(self.lister.as_ref());
 		}
 		for (_, track) in self.outcomes.drain() {
 			if let Some(group) = track.group {
@@ -1750,41 +1995,6 @@ impl Drop for NodePublisher {
 		}
 		self.route.broadcast().close();
 	}
-}
-
-/// Emission state for one `(path, tier, side)` slot, owned by the publish
-/// task. The task is single-threaded so this needs no atomics.
-#[derive(Default)]
-struct SlotState {
-	/// Whether any counter on this side has moved since the registry created
-	/// the entry.
-	moved: bool,
-}
-
-impl SlotState {
-	/// Note this drain's readout, returning whether the side has ever moved.
-	///
-	/// A side can go idle while its entry lives on: the last viewer leaves but
-	/// the publisher still holds the path, so the egress counters are kept and
-	/// resume where they stopped. Omitting it would make its return look like
-	/// a fresh entry to a reader diffing frames, and the old total would count
-	/// twice. So once moved, a path stays in every frame until `flush` drops
-	/// its state with the entry, and a path missing from a frame really
-	/// restarted. A live side has a started counter above zero, so it has
-	/// always moved.
-	fn observe(&mut self, snap: Traffic) -> bool {
-		self.moved |= snap != Traffic::default();
-		self.moved
-	}
-}
-
-/// Emission state for one `(path, tier)`: a [`SlotState`] per side.
-#[derive(Default)]
-struct SideSlots {
-	publisher: SlotState,
-	subscriber: SlotState,
-	/// The last drain that reported this `(path, tier)`.
-	seen: u64,
 }
 
 /// The leading `depth` segments of `path`, the bucket it publishes under, or the whole path
@@ -1815,6 +2025,7 @@ pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 #[cfg(test)]
 mod tests {
 	mod path_lifetime;
+	mod root_views;
 
 	/// The group budget every stats track has under test, small enough that a test
 	/// overflows it with a handful of paths.
@@ -2954,9 +3165,6 @@ mod tests {
 		let _ab = session("a/b", "x");
 		let c = session("c", "y");
 		let _top = session("", "z");
-		for (path, bytes) in [("a/live", 1), ("a/b/cam", 2), ("c/live", 4), ("d/live", 8)] {
-			moq_net::fuzz::bump_publisher_bytes(registry, Path::from_static(path), &Tier::default(), bytes);
-		}
 		drive_tick().await;
 
 		let view = |root: &str| {
@@ -2964,17 +3172,28 @@ mod tests {
 			format!("{prefix}/node")
 		};
 		assert_eq!(view("a/b"), ".stats/root/a\\/b/node", "a root is one segment");
-		let read = |root: &str| {
-			let origin = origin.clone();
-			let path = view(root);
-			async move {
-				let broadcast = origin.consume().request(path.as_str(), None).await.expect("announced");
-				let mut frame = read_bucket(&broadcast, "").await;
-				frame.tiers.remove("").unwrap_or_default()
-			}
+		let follow = async |path: String| {
+			let broadcast = origin.consume().request(path.as_str(), None).await.expect("announced");
+			let mut bucket = crate::Consumer::new(broadcast).bucket(Path::empty()).unwrap();
+			bucket.next().await.unwrap().expect("a first frame");
+			bucket
+		};
+		let mut a = follow(view("a")).await;
+		let mut ab = follow(view("a/b")).await;
+		let mut c_view = follow(view("c")).await;
+		// The empty root's view is the node's own broadcast, which sees everything.
+		let mut top = follow(".stats/node".to_string()).await;
+		for (path, bytes) in [("a/live", 1), ("a/b/cam", 2), ("c/live", 4), ("d/live", 8)] {
+			moq_net::fuzz::bump_publisher_bytes(registry, Path::from_static(path), &Tier::default(), bytes);
+		}
+		drive_tick().await;
+
+		let read = async |bucket: &mut crate::consume::BucketConsumer| {
+			let mut frame = bucket.next().await.unwrap().expect("a frame");
+			frame.tiers.remove("").unwrap_or_default()
 		};
 
-		let a = read("a").await;
+		let a = read(&mut a).await;
 		let paths: BTreeMap<_, _> = a
 			.paths
 			.iter()
@@ -2989,19 +3208,16 @@ mod tests {
 		assert_eq!(a.labels.len(), 1, "one label across two roots");
 		assert_eq!(a.labels["x"].sessions_started, 2);
 
-		let ab = read("a/b").await;
+		let ab = read(&mut ab).await;
 		let paths: Vec<_> = ab.paths.keys().map(String::as_str).collect();
 		assert_eq!(paths, ["cam"]);
 		assert_eq!(ab.labels["x"].sessions_started, 1, "a parent's session stays out");
 
-		let c_view = read("c").await;
+		let c_view = read(&mut c_view).await;
 		assert_eq!(c_view.publisher.bytes, 4);
 		assert_eq!(c_view.labels.keys().collect::<Vec<_>>(), ["y"]);
 
-		// The empty root's view is the node's own broadcast, which sees everything.
-		let top = origin.consume().request(".stats/node", None).await.expect("node");
-		let mut frame = read_bucket(&top, "").await;
-		let top = frame.tiers.remove("").unwrap();
+		let top = read(&mut top).await;
 		assert_eq!(top.publisher.bytes, 15);
 		assert_eq!(
 			top.labels["x"].sessions_started, 2,

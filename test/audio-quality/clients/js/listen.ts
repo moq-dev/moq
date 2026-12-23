@@ -3,7 +3,7 @@
  * reference beside what the browser and the native player rendered, aligned to start on the same
  * sample of it, cut to the same length, loudness matched, and offered blind on a local A/B page.
  *
- *     bun listen.ts --run <run dir> --clips ../../clips --out <run dir>/listen --rows <tag>,... [--visqol DIR]
+ *     bun listen.ts --run <run dir> --clips ../../clips --out <run dir>/listen --rows <tag>,...
  *
  * `--rows` names every recording run.sh expected (`<tag>.f32` and `<tag>.pcm.json`, from
  * `driver.ts --record`, `native.ts --record`, or `ptt.ts --clip`); one missing or empty fails the
@@ -16,22 +16,19 @@
  *
  * Writes each export under an opaque name in `<clip>/<profile>/` (16-bit stereo WAV, 48 kHz),
  * `metrics.json` mapping names to sources, and `index.html`. The page needs no server and nothing
- * from the player: open it from disk. With --visqol pointing to the Nix package,
- * visqol.json contains per-segment full-band scores and coverage for looped clips.
+ * from the player: open it from disk.
  *
  * @module
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { Detector } from "./src/clicks.ts";
 import { type PcmLayout, PTT_RELEASE_MS, PTT_TALK_MS, type Sample } from "./src/schema.ts";
-import { peak as correlationPeak, type Perceptual, RATE, score, spans } from "./src/visqol.ts";
 
 const { values } = parseArgs({
 	options: {
 		run: { type: "string" },
-		visqol: { type: "string" },
 		clips: { type: "string" },
 		out: { type: "string" },
 		seconds: { type: "string", default: "30" },
@@ -39,7 +36,7 @@ const { values } = parseArgs({
 	},
 });
 if (!values.run || !values.clips || !values.out || values.rows === undefined) {
-	console.error("usage: listen.ts --run DIR --clips DIR --out DIR --rows TAG,... [--seconds 30] [--visqol DIR]");
+	console.error("usage: listen.ts --run DIR --clips DIR --out DIR --rows TAG,... [--seconds 30]");
 	process.exit(2);
 }
 const { run, clips, out } = values as { run: string; clips: string; out: string };
@@ -47,6 +44,7 @@ const rows = values.rows.split(",").filter((tag) => tag !== "");
 const seconds = Number(values.seconds);
 
 /** Every export's rate and layout. */
+const RATE = 48_000;
 const CHANNELS = 2;
 /** First audio is the tune-in: alignment and export start this long after it. */
 const WARMUP_S = 5;
@@ -134,7 +132,7 @@ function fft(re: Float64Array, im: Float64Array, inverse = false): void {
  * Where in the looped `clip` the `probe` starts, and how well it matches there (a normalized
  * correlation, 1 for identical): the lag of the cross-correlation's peak against two loops of it.
  */
-function align(clip: Float64Array, probe: Float64Array, reference?: number): { offset: number; match: number } {
+function align(clip: Float64Array, probe: Float64Array): { offset: number; match: number } {
 	const length = clip.length;
 	let n = 1;
 	while (n < 2 * length + probe.length) n <<= 1;
@@ -155,7 +153,8 @@ function align(clip: Float64Array, probe: Float64Array, reference?: number): { o
 		ai[i] = m;
 	}
 	fft(ar, ai, true);
-	const offset = correlationPeak(ar.subarray(0, length), probe.length, reference);
+	let offset = 0;
+	for (let k = 1; k < length; k++) if (ar[k] > ar[offset]) offset = k;
 	let probeEnergy = 0;
 	let clipEnergy = 0;
 	for (let i = 0; i < probe.length; i++) {
@@ -166,10 +165,9 @@ function align(clip: Float64Array, probe: Float64Array, reference?: number): { o
 }
 
 /** `frames` of `clip`, looped from its start. */
-function loop(clip: Stereo, frames: number, offset = 0): Stereo {
+function loop(clip: Stereo, frames: number): Stereo {
 	const out: Stereo = [new Float32Array(frames), new Float32Array(frames)];
-	for (let c = 0; c < CHANNELS; c++)
-		for (let i = 0; i < frames; i++) out[c][i] = clip[c][(offset + i) % clip[c].length];
+	for (let c = 0; c < CHANNELS; c++) for (let i = 0; i < frames; i++) out[c][i] = clip[c][i % clip[c].length];
 	return out;
 }
 
@@ -392,9 +390,15 @@ function match(items: Omit<Item, "gainDb">[]): Item[] {
 }
 
 /** The player's own counters from a row's last sample. */
-function player(samples: Sample[]): Item["player"] {
-	const last = samples.at(-1);
-	if (!last) return undefined;
+function player(tag: string): Item["player"] {
+	const path = join(run, `${tag}.ndjson`);
+	let lines: string[];
+	try {
+		lines = readFileSync(path, "utf8").trim().split("\n");
+	} catch {
+		return undefined;
+	}
+	const last = JSON.parse(lines.at(-1) ?? "{}") as Sample;
 	return {
 		playerUnderruns: last.playerUnderruns,
 		playerSkips: last.playerSkips,
@@ -447,7 +451,6 @@ for (const tag of rows) {
 if (byTrial.size === 0) fail("no listening rows were selected");
 
 const trials: Trial[] = [];
-const perceptual: Perceptual[] = [];
 for (const { clip, profile, rows: recorded } of byTrial.values()) {
 	if (recorded.length === 0) continue;
 	// Push-to-talk compares against what the publisher sent; every other profile against the clip, looped.
@@ -503,9 +506,9 @@ for (const { clip, profile, rows: recorded } of byTrial.values()) {
 	if (frames < seconds * RATE) {
 		console.warn(`${clip}/${profile}: only ${(frames / RATE).toFixed(1)} s of the ${seconds} s window recorded`);
 	}
-	const cut = (audio: Stereo, start: number, size = frames): Stereo => [
-		audio[0].slice(start, start + size),
-		audio[1].slice(start, start + size),
+	const cut = (audio: Stereo, start: number): Stereo => [
+		audio[0].slice(start, start + frames),
+		audio[1].slice(start, start + frames),
 	];
 	const items: Omit<Item, "gainDb">[] = [];
 	const control = measure("reference", opaque(clip, profile, "reference"), sent ? cut(sent, 0) : loop(clean, frames));
@@ -516,52 +519,10 @@ for (const { clip, profile, rows: recorded } of byTrial.values()) {
 	}
 	items.push(control);
 	for (const row of aligned) {
-		const samples = !existsSync(join(run, `${row.tag}.ndjson`))
-			? []
-			: readFileSync(join(run, `${row.tag}.ndjson`), "utf8")
-					.split("\n")
-					.filter(Boolean)
-					.map((line) => JSON.parse(line) as Sample);
-		if (values.visqol && !sent) {
-			const layout = JSON.parse(readFileSync(join(run, `${row.tag}.pcm.json`), "utf8")) as PcmLayout;
-			const { ranges, trimmedMs } = spans(samples, layout, row.audio[0].length, row.start, frames);
-			const segments: Perceptual["segments"] = [];
-			for (const { from, to, reference } of ranges) {
-				// ImagePatchCreator needs 45 columns: an 80 ms Hann window and 44 hops of 20 ms.
-				if (to - from < (0.08 + 44 * 0.02) * RATE) continue;
-				const audio = cut(row.audio, from, to - from);
-				const { offset, match } =
-					from === row.start
-						? { offset: 0, match: row.match }
-						: align(voice, mono(audio, 0, Math.min(to - from, PROBE_S * RATE)), reference);
-				// ViSQOL matches patches locally through stretch. Restart its search after every skip.
-				let mos: number;
-				try {
-					mos = score(values.visqol, (ref, deg) => {
-						wav(ref, loop(clean, to - from, offset), 1);
-						wav(deg, audio, 1);
-					});
-				} catch (error) {
-					// A tool failure invalidates the run, but keep the recordings and other scores.
-					fail(`${row.tag} at frame ${from}: ViSQOL failed: ${error}`);
-					continue;
-				}
-				segments.push({
-					startMs: ((from - row.start) * 1000) / RATE,
-					durationMs: ((to - from) * 1000) / RATE,
-					offsetMs: (offset * 1000) / RATE,
-					match,
-					mos,
-				});
-			}
-			const scoredMs = segments.reduce((sum, s) => sum + s.durationMs, 0);
-			const mos = scoredMs ? segments.reduce((sum, s) => sum + s.durationMs * s.mos, 0) / scoredMs : null;
-			perceptual.push({ tag: row.tag, mos, scoredMs, windowMs: (frames * 1000) / RATE, trimmedMs, segments });
-		}
 		items.push({
 			...measure(row.who, opaque(clip, profile, row.who), cut(row.audio, row.start)),
 			match: Math.round(row.match * 1000) / 1000,
-			player: player(samples),
+			player: player(row.tag),
 		});
 		console.log(
 			`${row.tag}: from ${(row.start / RATE).toFixed(3)} s, matching ${row.match.toFixed(3)} there, ${(frames / RATE).toFixed(1)} s`,
@@ -585,7 +546,6 @@ const metrics = ordered.map(({ items, ...trial }) => ({
 	items: items.map(({ audio: _, ...rest }) => rest),
 }));
 mkdirSync(out, { recursive: true });
-if (values.visqol) writeFileSync(join(out, "visqol.json"), `${JSON.stringify(perceptual, null, 2)}\n`);
 writeFileSync(join(out, "metrics.json"), `${JSON.stringify(metrics, null, 1)}\n`);
 writeFileSync(join(out, "index.html"), page(metrics));
 for (const { clip, profile, items } of metrics) {

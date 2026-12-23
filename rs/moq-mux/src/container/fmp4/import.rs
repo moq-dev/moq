@@ -119,14 +119,6 @@ impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
 		}
 	}
 
-	/// See [`Output::batches`].
-	fn batches(&self) -> crate::Result<bool> {
-		match self {
-			Self::Video(rendition) => Ok(rendition.config()?.reorder.is_some()),
-			Self::Audio(_) => Ok(true),
-		}
-	}
-
 	/// Take what the track measured toward an initial catalog waiting for it.
 	fn measure(&mut self, estimator: &Estimator, ended: bool) {
 		match self {
@@ -185,19 +177,6 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
 	/// One Legacy frame per sample.
 	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Output<E> {
-	/// Whether the track's `jitter` may cover its fragments' span. Exporters read the `jitter` of
-	/// video that declares no `reorder` as how deep it reorders, and would hold every frame, or
-	/// shift its decode time, by a whole fragment.
-	fn batches(&self) -> crate::Result<bool> {
-		match self {
-			Self::Passthrough(output) => output.rendition.batches(),
-			Self::Video(producer) => Ok(producer.config()?.reorder.is_some()),
-			Self::Audio(_) => Ok(true),
-		}
-	}
 }
 
 /// A track republishing its source fragments whole, writing groups by hand.
@@ -1223,9 +1202,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				continue;
 			};
 			let track = self.tracks.get_mut(&pending.id).expect("planned media track");
-			if !track.output.batches()? {
-				continue;
-			}
 			media!(&mut track.output, producer => producer.reorder(jitter), output => output.estimator.burst(jitter));
 			// The catalog is static: only the fragment it waited for declares the source's cadence.
 			if self.initial_reservation.is_some() {

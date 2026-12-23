@@ -25,11 +25,6 @@ task_cache = "public"
 paths = ["rs/Cargo.nix"]
 command = ["nix", "run", ".#cargo-nix-land"]
 
-[land.landing_checks.kuic]
-workflow = "kuic-landing.yml"
-artifact = "kuic-landing"
-file = "result.json"
-
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
 # them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
@@ -187,8 +182,8 @@ python3 sh/js/workspace.py test --units moq-doc
 # configuration as well as their own trees.
 [tests.go]
 tier = "pr"
-paths = ["sdk/", "go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE"]
+paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just go check"
 
 [tests.c]
@@ -199,7 +194,7 @@ run = "just c check"
 
 [tests.cpp]
 tier = "pr"
-paths = ["sdk/", "cpp/moq/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+paths = ["sdk/", "cpp/moq/", "test/interop/clients/cpp/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just cpp check"
 
@@ -367,14 +362,7 @@ run = "python3 bench/targets.test.py"
 [tests.tooling-kuic]
 tier = "pr"
 tags = ["tooling"]
-paths = [
-    "bench/kuic.test.py",
-    "bench/kuic.py",
-    "bench/kuic_landing.py",
-    ".github/workflows/kuic-landing.yml",
-    "bench/legacy_fuzz.py",
-    "rs/kuic/Cargo.toml",
-]
+paths = ["bench/kuic.test.py", "bench/kuic.py", "bench/legacy_fuzz.py", "rs/kuic/Cargo.toml"]
 run = "python3 bench/kuic.test.py"
 
 [tests.tooling-legacy-fuzz]
@@ -382,12 +370,6 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["bench/legacy_fuzz.test.py", "bench/legacy_fuzz.py"]
 run = "python3 bench/legacy_fuzz.test.py"
-
-[tests.tooling-swole-base]
-tier = "pr"
-tags = ["tooling"]
-paths = ["bench/swole_base.test.py", "bench/swole_base.py"]
-run = "python3 bench/swole_base.test.py"
 
 [tests.tooling-bench-local]
 tier = "pr"
@@ -465,7 +447,6 @@ paths = [
     "sh/dispatch-query.test.py",
     "quest.toml",
     "sh/dispatch.sh",
-    "sh/jq.sh",
     "sh/changed.sh",
     "sh/ls-files.sh",
     "sh/flake-inputs.py",
@@ -646,16 +627,10 @@ tags = ["tooling"]
 paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
 run = "bun test ./sh/gh/publish.test.ts"
 
-[tests.tooling-notices]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/notices.test.py", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE", "Cargo.toml", "Cargo.lock"]
-run = "python3 sh/notices.test.py"
-
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "LICENSE-OPUS", "LICENSE-IJG"]
 run = "python3 sh/rs/package-rename.test.py"
 
 [tests.tooling-gradle]
@@ -695,6 +670,12 @@ paths = [
     "rust-toolchain.toml",
 ]
 run = "python3 sh/rs/select.test.py"
+
+[tests.tooling-sort]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
+run = "python3 sh/rs/sort.test.py"
 
 [tests.tooling-tsan]
 tier = "pr"
@@ -821,7 +802,6 @@ paths = [
     "sh/checks.sh",
     "bench/lock.sh",
     "bench/legacy_fuzz.py",
-    "bench/swole_base.py",
     ".github/workflows/nightly.yml",
     ".github/workflows/suite-kani.yml",
     "flake.lock",

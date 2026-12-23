@@ -28,11 +28,10 @@ forbid() {
     esac
 }
 
-# Git decides what is binary. Lockfiles are generated dependency metadata, and
-# notices/ holds third-party license text verbatim.
+# Git decides what is binary. Lockfiles are generated dependency metadata.
 # Spell the UTF-8 bytes as escapes so the match works in every locale.
 forbid "em dashes are forbidden; replace them with plain punctuation (UI placeholders use '-')." \
-    -F $'\xe2\x80\x94' -- . ':!*.lock' ':!notices/'
+    -F $'\xe2\x80\x94' -- . ':!*.lock'
 
 # A public Rust item is documented or not public.
 forbid "#[doc(hidden)] is forbidden; make the item private, delete it, or document it." \

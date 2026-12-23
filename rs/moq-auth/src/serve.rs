@@ -725,9 +725,10 @@ impl Server {
 		Ok(policy)
 	}
 
-	/// Refuse with 401 every request whose HTTP Basic password is not `secret`, so only
-	/// the relays can drive the session table. A relay sends it from its URL's userinfo,
-	/// as in `https://relay:<secret>@auth.example/`.
+	/// Refuse every request whose HTTP Basic password is not `secret`, so only the relays
+	/// can drive the session table. A relay sends it from its URL's userinfo, as in
+	/// `https://relay:<secret>@auth.example/`. The 401 carries `WWW-Authenticate: Basic`,
+	/// which a relay reads as an outage rather than a refusal of its client.
 	///
 	/// Refuses an empty secret, which a relay without userinfo would present.
 	pub fn with_secret(mut self, secret: impl Into<Arc<str>>) -> crate::Result<Self> {
@@ -787,12 +788,18 @@ impl Server {
 	}
 
 	/// Serve on a TCP listener until the task is dropped.
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}
 
 	/// Serve on a unix listener until the task is dropped.
 	#[cfg(unix)]
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve_unix(&self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}
@@ -827,12 +834,16 @@ async fn guard(
 			next.run(request).await
 		}
 		_ => {
-			// A relay reads this 401 as a refusal, so its log alone cannot tell a wrong secret from a denied token.
+			// The challenge tells a relay that its own secret is wrong, not its client's credential.
 			tracing::warn!(
 				presented = password.is_some(),
 				"listen secret mismatch; check the secret in the relay's --auth-url"
 			);
-			StatusCode::UNAUTHORIZED.into_response()
+			(
+				StatusCode::UNAUTHORIZED,
+				[(axum::http::header::WWW_AUTHENTICATE, "Basic")],
+			)
+				.into_response()
 		}
 	}
 }

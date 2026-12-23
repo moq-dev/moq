@@ -22,4 +22,6 @@ const track = broadcast.createTrack("state.json", { compression: "deflate" });
 
 ## Relay behavior
 
-Relays never compress; they store and forward compressed groups as-is. If a subscriber connects on an older protocol version that lacks compression, the relay inflates the group once and shares that cached copy across all plain readers (bounded by the 32 MiB frame limit to prevent decompression bombs).
+Relays never compress; they store and forward compressed groups as-is. If a subscriber connects on an older protocol version that lacks compression, the relay inflates the group once, a bounded batch at a time, and shares that cached copy across all plain readers. No frame may inflate past 32 MiB.
+
+A relay inflates only what a reader takes. Once a group outgrows its 32 MiB cache, or the relay runs short of memory, the oldest compressed frames are dropped as they are. A plain reader (an older protocol version, or an application reading the frames) that has not reached them is evicted from the group, unless the publisher can replay the group. Start a new group often enough that readers stay well within 32 MiB, or upgrade them to `moq-lite-07`, which reads the stored frames.

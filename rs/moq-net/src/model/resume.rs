@@ -139,8 +139,11 @@ struct Route {
 	/// The id the next stage takes.
 	next_stage: u64,
 	/// Bumped each time the table moves while the serving route still wins: the news a
-	/// fetched group its route withdrew waits for, as the copy it was asked of stays.
+	/// group its route withdrew waits for, as the copy it was asked of stays.
 	news: u64,
+	/// The `news` when `copy`'s route was asked for it, before its info arrived. A group lost
+	/// after the table moved may already have the news it waits for.
+	served_at: u64,
 }
 
 impl Route {
@@ -387,17 +390,18 @@ impl Producer {
 	/// Stage `copy`, whose info is still in flight, for fetches until the returned
 	/// [`Staged`] is spliced with [`Self::splice`] or dropped.
 	pub(super) fn stage(&self, copy: track::Consumer) -> Staged {
-		let id = match self.state.write() {
+		let (id, news) = match self.state.write() {
 			Ok(mut route) => {
 				let id = route.next_stage;
 				route.next_stage += 1;
 				route.staged = Some((id, copy));
-				id
+				(id, route.news)
 			}
-			Err(_) => u64::MAX,
+			Err(_) => (u64::MAX, 0),
 		};
 		Staged {
 			id,
+			news,
 			state: self.state.clone(),
 		}
 	}
@@ -411,13 +415,15 @@ impl Producer {
 	/// Serve the track from `copy`, the one `staged` was made for, subscribing every reader
 	/// to it: what was fetched from it is handed out from here on.
 	pub(super) fn splice(&self, copy: track::Consumer, staged: Staged) {
-		self.serve_from(copy, Some(staged.id));
+		self.serve_from(copy, Some(&staged));
 	}
 
-	fn serve_from(&self, copy: track::Consumer, stage: Option<u64>) {
+	fn serve_from(&self, copy: track::Consumer, staged: Option<&Staged>) {
+		let stage = staged.map(|staged| staged.id);
 		let mut outgoing = None;
 		if let Ok(mut route) = self.state.write() {
 			route.generation += 1;
+			route.served_at = staged.map_or(route.news, |staged| staged.news);
 			let harvest = std::mem::take(&mut route.harvest);
 			outgoing = route
 				.copy
@@ -556,6 +562,8 @@ impl Drop for Producer {
 /// next route instead.
 pub(super) struct Staged {
 	id: u64,
+	/// The [`Route::news`] when it was staged.
+	news: u64,
 	state: kio::Producer<Route>,
 }
 

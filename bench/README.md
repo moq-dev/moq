@@ -614,41 +614,11 @@ from other host work.
 
 ### kuic
 
-[kuic landing count](/.github/workflows/kuic-landing.yml) runs after each
-affected squash lands on `main`. It compares the landing with its first parent,
-posts increases and moved controls on the PR, and includes SwoleSim's function
-deltas for control misses. A maintainer with push access can accept an increase
-in a PR comment or review with a line like
-`kuic-accept: sent_packets.rs::typical_connection +42`. Copy the exact row
-from the report. The largest such allowance covers that row alone, in absolute
-instructions. A decrease on an untouched control still fails.
-
-For the push head, `quest land` reads `result.json` from the hosted reporter's
-`kuic-landing` artifact. It files a release blocker in `quest/0/` for an
-unaccepted control movement or a failed measurement. Earlier affected commits
-in a multi-commit push get PR reports but need manual filing.
-
-The policy is one exact instruction-count rule for every kuic change. PRs count
-against their merge-base with `main`, and the landing workflow counts each
-affected squash against its first parent. Batch counts skip landings already
-judged by that workflow. Hardware counters, timing, code size, and relay rounds
-are separate comparison work for the nightly series, pre-release audits, or an
-on-demand investigation, rather than a per-PR gate.
-
-Batch counts use the landing PR's moq-bot comment
-`<!-- kuic-landing SHA RESULT -->` with the full squash SHA. Skip `passed`
-and `accepted`. Skip `regression` only once the linked run ID appears in the
-landing filer's `quest/0/` history on main, even if the quest was later deleted.
-A missing result or `failed` count still needs measuring. For local inspection,
-add `--landing-report /tmp/kuic.json` to the count command and run
-`python3 bench/kuic_landing.py report --dry-run /tmp/kuic.json` at the same commit.
-The dry run ignores GitHub allowances.
-
 `rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
 perf counters, swole timing, and paired QUIC relay rounds) are not required
-per PR. A nightly kuic hardware series is planned (`quest/m4/perf/kuic-series.md`);
+per PR. A nightly kuic hardware series is planned (`quest/0.24/perf/kuic-series.md`);
 until that dedicated runner is active, pre-release runs (`RELEASE.md`) provide
 kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
 hardware sampling is never skipped when counts and `.text` are unchanged; keep
@@ -1043,11 +1013,13 @@ window whose reservations hold more or fewer send-rate slices than the transport
 can give (every one over WebTransport with `getStats()`, none over qmux or
 without it), a resume cycle that never gets its slice, or an unavailable CPU
 clock fail the run; timing never does. Weekly runs
-`--smoke`, whose racing sweep runs every mode and a rotated query at 4 URLs x 2
-reconnects x 64 characters, and keeps its run directory as the `bench-browser`
-artifact. `consoles.jsonl` beside `report.json` retains page console messages and
-uncaught errors, including failed setup and samples. Each entry identifies its
-page, role, variant, workload, round and pass; `time` is Unix milliseconds.
+`--smoke`, which checks `current` alone, without the `aa` and `copy` controls
+that only calibrate timing. Its racing sweep runs every mode and a rotated query
+at 4 URLs x 2 reconnects x 64 characters. The job keeps the run directory as the
+`bench-browser` artifact. `consoles.jsonl` beside `report.json` retains page
+console messages and uncaught errors, including failed setup and samples. Each
+entry identifies its page, role, variant, workload, round and pass; `time` is
+Unix milliseconds.
 Console levels do not change the benchmark's existing failure checks.
 
 The in-memory frame, retained-history, gap ledger, bandwidth allocation, cached-group
@@ -1128,7 +1100,8 @@ route hold, from Chromium's precise memory info; `serve_us` and
 `read_us` include no setup. Bun's collector scans its
 stack conservatively, so the fixture refuses to run there.
 
-The browser smoke lane preserves one measured round of all seven fixtures, and drift,
+The browser smoke lane runs all seven fixtures once with `--smoke`: one build, no
+warmup and no traced pass, with every correctness check still on. Drift,
 ledger, bandwidth, replay and buffered also run in the weekly JS benchmark leg. Timing is
 observational, with the A/A spread showing the host's noise floor.
 
@@ -1312,13 +1285,6 @@ fails, as when the base cannot build or run, its head is timed alone: the run
 keeps its trend points, the comparison lists those benchmarks as unpaired, and
 the gate fails the job after the upload. A head that fails alone too fails the
 job without a report.
-
-swole refuses a harness that speaks another protocol, so a base that pins another
-`swole` is paired as a commit holding that base with this commit's `swole`
-(`bench/swole_base.py`), as `just bench <base>` does too. The comparison still
-names the base, while swole's own report and output name that commit. When such a pair fails and the base's benchmarks compile with their own
-`swole` but not with this commit's, the comparison lists them as mismatched, a
-pair skipped for a `swole` version mismatch, instead of unpaired.
 
 Pairing cancels load common to both samples of a pair, but not load that slows
 one side more, which a hosted runner's neighbors can; the 10% bar leaves room

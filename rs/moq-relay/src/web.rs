@@ -262,7 +262,7 @@ impl Builder {
 	///
 	/// The timeout closes a connection that sits that long with no complete request in
 	/// flight, including one stalled in its TLS handshake or headers or idle in keep-alive,
-	/// bounds an HTTP request's auth admission (answering 502 past it), and bounds a
+	/// or that stops sending a request body or taking a response, bounds an HTTP request's auth admission (answering 502 past it), and bounds a
 	/// WebSocket's MoQ SETUP after the upgrade. `none`, or a timeout past the clock's
 	/// range, waits forever; zero is refused. Defaults to
 	/// [`moq_tokio::listen::Config::default`].
@@ -524,6 +524,9 @@ impl Web {
 	/// extra routes it merged in. An embedder driving a [`crate::Relay`]
 	/// passes that router to [`crate::Relay::with_web`] instead of calling this.
 	/// Every route can extract the accepted peer as `ConnectInfo<SocketAddr>`.
+	///
+	/// [`with_listen`](Builder::with_listen)'s timeout keeps bounding a connection that an
+	/// extra route upgrades to another protocol; only the relay's WebSocket route lifts it.
 	pub async fn serve(self, app: Router) -> anyhow::Result<()> {
 		let Web {
 			state,
@@ -549,7 +552,7 @@ impl Web {
 		let streams = u32::try_from(state.auth.verifications()).unwrap_or(u32::MAX);
 
 		let http = if let Some(listener) = http_listener {
-			let mut server = crate::listener::server(
+			let server = crate::listener::server(
 				listener,
 				crate::listener::Config {
 					health: health.clone(),
@@ -558,8 +561,7 @@ impl Web {
 				},
 				WebAcceptor::plain(ws, rtmp.clone(), state.clone()),
 			)?;
-			server.http_builder().http2().max_concurrent_streams(streams);
-			Some(Box::pin(server.serve(app.clone())))
+			Some(Box::pin(server.max_concurrent_streams(streams).serve(app.clone())))
 		} else {
 			None
 		};
@@ -569,7 +571,7 @@ impl Web {
 				qmux: tls_stream,
 				..https_tls.expect("HTTPS config was built before binding")
 			};
-			let mut server = crate::listener::server(
+			let server = crate::listener::server(
 				listener,
 				crate::listener::Config {
 					health: health.clone(),
@@ -578,8 +580,7 @@ impl Web {
 				},
 				WebAcceptor::tls(tls, ws, rtmp, state.clone()),
 			)?;
-			server.http_builder().http2().max_concurrent_streams(streams);
-			Some(Box::pin(server.serve(app)))
+			Some(Box::pin(server.max_concurrent_streams(streams).serve(app)))
 		} else {
 			None
 		};
@@ -2755,7 +2756,9 @@ mod tests {
 		let auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		config.auth.url = Some(format!("http://{}/", auth.local_addr().unwrap()).parse().unwrap());
 		let auth_server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(crate::task::boxed(async move { auth_server.serve(auth).await }));
+		tokio::spawn(crate::task::boxed(async move {
+			axum::serve(auth, auth_server.router()).await
+		}));
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
@@ -3062,6 +3065,7 @@ mod tests {
 	async fn slow_request_headers_are_timed_out() {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+		kio::clock::host_time();
 		let timeout = std::time::Duration::from_millis(200);
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());

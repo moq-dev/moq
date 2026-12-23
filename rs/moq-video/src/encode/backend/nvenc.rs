@@ -34,7 +34,9 @@
 //! on the device contends for, so per frame they cap the whole GPU.
 //!
 //! The hardware sets a floor on the picture: a session narrower than the
-//! driver's minimum is refused at open (145 on an RTX 3070 Ti), so the bottom
+//! driver's minimum is refused at open (145x49 in H.264 and 129x33 in H.265 on an
+//! RTX 3070 Ti, from `NV_ENC_CAPS_WIDTH_MIN` and `NV_ENC_CAPS_HEIGHT_MIN`, which
+//! `kodecs-nvenc` cannot query, so the error does not name them), so the bottom
 //! rung of a rendition ladder can be too small for NVENC even though the GPU
 //! conversion and resize handle it.
 

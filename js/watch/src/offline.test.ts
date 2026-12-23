@@ -104,6 +104,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		},
 		audio: {
 			in: { enabled: new Signal(false) },
+			blocked: new Signal(false),
 			source: { out: { catalog: new Signal(undefined), error: new Signal(undefined) } },
 		},
 		broadcast: { out: { status: new Signal("connecting"), error: new Signal(undefined) } },

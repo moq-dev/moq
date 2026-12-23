@@ -13,7 +13,12 @@
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	ops::Range,
+	task::Poll,
+	time::Duration,
+};
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
@@ -40,6 +45,8 @@ pub(crate) struct Tail {
 	evicted: BTreeMap<u64, Instant>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
+	// Groups whose stream arrived and has not ended, bounded by the receive stream credit too.
+	carrying: BTreeSet<u64>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
@@ -62,6 +69,7 @@ impl Tail {
 			active: 0,
 			evicted: BTreeMap::new(),
 			writers: BTreeMap::new(),
+			carrying: BTreeSet::new(),
 			ended: false,
 		}
 	}
@@ -239,6 +247,10 @@ impl Tail {
 		if groups.is_empty() {
 			return;
 		}
+		// Accounted for already, as by a repeated verdict: no eviction mark can clear.
+		if self.covers(groups.clone()) {
+			return self.expire(now);
+		}
 		self.ledger.account(groups, now);
 		self.evicted
 			.retain(|&key, _| !self.ledger.covers(key.saturating_add(1)..key.saturating_add(2)));
@@ -277,6 +289,16 @@ impl Tail {
 		self.ledger.accounted(groups)
 	}
 
+	/// Whether a stream for group `key` arrived and has not ended, read or waiting unread.
+	pub fn carries(&self, key: u64) -> bool {
+		self.carrying.contains(&key)
+	}
+
+	/// Count a stream refused before it was read, as every stream the publisher opens is.
+	pub fn refuse(&mut self) {
+		self.streams += 1;
+	}
+
 	/// Whether a data stream whose header arrived is still being read.
 	pub fn is_reading(&self) -> bool {
 		self.active > 0
@@ -299,6 +321,8 @@ pub(crate) struct Reading {
 	stream: u64,
 	active: bool,
 	writer: Option<u64>,
+	/// The group this stream is the one to [carry](Tail::carries).
+	carries: Option<u64>,
 }
 
 impl Reading {
@@ -310,10 +334,12 @@ impl Reading {
 				stream: 0,
 				active: false,
 				writer: None,
+				carries: None,
 			};
 		};
 		state.streams += 1;
 		state.active += 1;
+		let carries = group.filter(|group| state.carrying.insert(*group));
 		if let Some(group) = group {
 			state.first = Some(state.first.map_or(group, |first| first.min(group)));
 			state.account(group..group.saturating_add(1), now);
@@ -323,6 +349,7 @@ impl Reading {
 			stream: state.streams,
 			active: true,
 			writer: None,
+			carries,
 		}
 	}
 
@@ -378,6 +405,9 @@ impl Drop for Reading {
 			&& let Ok(mut state) = tail.write()
 		{
 			state.active -= u64::from(self.active);
+			if let Some(key) = self.carries {
+				state.carrying.remove(&key);
+			}
 			if let Some(key) = self.writer {
 				state.writers.remove(&(key, self.stream));
 			}

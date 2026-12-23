@@ -303,3 +303,106 @@ fn av1_groups_decode_from_a_forced_cut() {
 		(Some(coded.width), Some(coded.height))
 	);
 }
+
+/// The driver's own minimum decides what opens. The narrowest picture it takes encodes, one block
+/// narrower is refused naming the minimum, and a driver that names none refuses nothing for its
+/// size. A raised minimum stands in for the refusal on a GPU that encodes small pictures.
+#[test]
+#[ignore = "requires a VA-API H.265 encoder; run just rs gpu"]
+fn h265_below_the_drivers_minimum_names_it() {
+	let node = vaapi::test_node();
+	let config = |width: u32, height: u32| {
+		let mut config = Config::new(width, height, FrameRate::new(30, 1).unwrap());
+		config.codec = Codec::H265;
+		config.device = crate::Device::Render(node.clone());
+		config.backend = encode::Backend::Named(NAME.into());
+		config
+	};
+	let (_, limits) = vaapi::encoders(kodecs_vaapi::Codec::H265, Some(&node))
+		.next()
+		.expect("the test node encodes H.265");
+	eprintln!("{} reports {limits:?}", node.display());
+
+	let open = |width: u32, height: u32| encode::Encoder::new(&config(width, height));
+	let (width, height) = (640, 480);
+	assert!(open(width, height).is_ok(), "{width}x{height} is over any minimum");
+
+	if let Some(min) = limits.min_width {
+		// The narrowest picture the driver pads up to its minimum.
+		let narrowest = (2..=min)
+			.step_by(2)
+			.find(|&width| limits.check(width, height).is_ok())
+			.unwrap();
+		eprintln!("the narrowest picture is {narrowest} wide");
+		let mut encoder = open(narrowest, height).expect("the narrowest picture opens");
+		let pixels = I420::new(
+			Size::new(narrowest, height),
+			vec![128; (narrowest * height * 3 / 2) as usize],
+		);
+		let frame = Frame::new(Timestamp::ZERO, Surface::I420(pixels.unwrap()));
+		let units = encoder.encode_all(&frame).expect("the narrowest picture encodes");
+		assert!(units[0].keyframe);
+
+		if narrowest > 2 {
+			let below = narrowest - 2;
+			for backend in [encode::Backend::Named(NAME.into()), encode::Backend::Hardware] {
+				let config = Config {
+					backend,
+					..config(below, height)
+				};
+				let err = encode::Encoder::new(&config).err().expect("too narrow");
+				eprintln!("{below}x{height}: {err}");
+				assert!(
+					matches!(&err, Error::BelowMinimum { size, min_width, min_height, .. }
+						if *size == Size::new(below, height)
+							&& (*min_width, *min_height) == (limits.min_width, limits.min_height)),
+					"{err:?}"
+				);
+				assert!(err.to_string().contains(&min.to_string()), "{err}");
+			}
+
+			// A raised picture would be refused all the same, so its size is not blamed.
+			let mut no_ceiling = config(below, height);
+			no_ceiling.qp.max = Some(0);
+			let mut unpaired = config(below, height);
+			unpaired.color = Some(Color {
+				matrix: Matrix::Bt601,
+				..Color::BT709
+			});
+			for config in [no_ceiling, unpaired] {
+				let err = encode::Encoder::new(&config).err().expect("refused at any size");
+				assert!(matches!(err, Error::NoEncoder(_)), "{err:?}");
+			}
+		}
+	}
+
+	// Each side alone, and no side at all, over what this driver reports.
+	let mut injected = limits;
+	(injected.min_width, injected.min_height) = (None, None);
+	assert_eq!(
+		excluded(&config(16, 16), injected),
+		None,
+		"an unknown minimum refuses nothing"
+	);
+	assert!(place(&config(16, 16), [(node.clone(), injected)].into_iter()).is_some());
+	injected.min_width = Some(1280);
+	let minimum = Minimum {
+		width: Some(1280),
+		height: None,
+	};
+	assert_eq!(excluded(&config(width, height), injected), Some(minimum));
+	assert_eq!(excluded(&config(1280, height), injected), None);
+	injected.max_height = Some(height);
+	assert_eq!(
+		excluded(&config(width, 2 * height), injected),
+		None,
+		"a picture over the maximum too is not refused for its minimum"
+	);
+
+	// A node whose minimum rules the picture out leaves it to the next one.
+	injected.max_height = limits.max_height;
+	let nodes = || [(PathBuf::from("wide"), injected), (node.clone(), limits)].into_iter();
+	let size = Size::new(width, height);
+	assert_eq!(place(&config(width, height), nodes()), Some((node.clone(), size)));
+	assert_eq!(place(&config(width, height), nodes().take(1)), None);
+}

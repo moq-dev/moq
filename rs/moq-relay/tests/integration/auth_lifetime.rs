@@ -668,7 +668,7 @@ async fn a_configured_token_replaces_an_empty_url_jwt() {
 	policy.keys = Some(moq_auth::serve::Keys::File(key_path));
 	let server = moq_auth::serve::Server::new(policy).unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let verifier = tokio::spawn(async move { server.serve(listener).await.unwrap() });
+	let verifier = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
 	let (port, relay) = spawn_relay(build_auth(auth_url)).await;
 
 	// The default versions include ones without a SETUP token, so the token rides the URL too.
@@ -1535,7 +1535,7 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 		let server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(async move { server.serve(listener).await });
+		tokio::spawn(async move { axum::serve(listener, server.router()).await });
 		url
 	};
 
@@ -1644,7 +1644,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	// The cluster listener serves its own identity, apart from the public one.
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
@@ -1763,7 +1763,7 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let cluster = crate::spawn_cluster(cluster::Options::default());
 	let (addr, relay) = spawn_quic_relay_with(build_auth(auth_url), Some(root), cluster.clone()).await;

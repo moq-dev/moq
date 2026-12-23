@@ -1,4 +1,4 @@
-# Re-split legacy m3-m5 quests into version-named milestones
+# [M] Re-split legacy m3-m5 quests into version-named milestones
 
 ## Goal
 
@@ -30,8 +30,7 @@ Classify each quest by **release compatibility** first (per
      ended-track reads and BBR3 pacing collapse).
    - Development velocity and test/CI confidence (`ci/`, `interop-green/`,
      `test-flakes-N`, local dev-loops, test pruning, and test-harness
-     guardrails; also move `quest/0.22.x/test-flakes-6/` into `0.22.0` once
-     [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).
+     guardrails).
    - Prioritized core verification wave (decided 2026-12-12): `formal-invariants/`,
      `send-credit-machine`, `drill-sensitivity-coverage`, `sim-assertions`,
      `sim-adversarial-sweep`, `sim-metamorphic-cache`, `cluster-fault-schedules`,
@@ -104,8 +103,7 @@ Classify each quest by **release compatibility** first (per
 
 1. Sweep any quests still left in `quest/m3/`, `quest/m4/`, and
    `quest/m5/` (previously skipped due to open claim PRs or cross-batch
-   `Required` dependencies), plus `quest/0.22.x/test-flakes-6/` into `0.22.0`
-   once [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges,
+   `Required` dependencies),
    using the rubric above. If any legacy quest is still
    actively claimed by an open PR, record a `## Waiting` item on that PR or
    finish moving all unclaimed quests first. Leave `quest/m3/proxy/README.md`

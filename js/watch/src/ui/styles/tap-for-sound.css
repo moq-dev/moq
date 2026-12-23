@@ -1,0 +1,31 @@
+/* Sits above the picture, which keeps playing behind it. */
+.tap-for-sound {
+	position: absolute;
+	top: var(--spacing-16);
+	left: 50%;
+	z-index: 2;
+	padding: var(--spacing-8) var(--spacing-16);
+	transform: translateX(-50%);
+	font: inherit;
+	font-size: 0.875rem;
+	font-weight: 600;
+	color: var(--color-white);
+	white-space: nowrap;
+	background-color: var(--color-black-alpha-85);
+	border: var(--spacing-1) solid var(--color-white-alpha-20);
+	border-radius: 999px;
+	cursor: pointer;
+	pointer-events: auto;
+	/* Audio the browser allows is still blocked for a moment while its context starts. */
+	animation: tap-for-sound-in 150ms var(--ease) 300ms backwards;
+}
+
+.tap-for-sound:hover {
+	border-color: var(--color-white-alpha-60);
+}
+
+@keyframes tap-for-sound-in {
+	from {
+		opacity: 0;
+	}
+}

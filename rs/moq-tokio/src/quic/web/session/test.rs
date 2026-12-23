@@ -5,6 +5,7 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
+	task::{Context, Waker},
 };
 
 use rcgen::CertifiedKey;
@@ -13,6 +14,11 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use super::*;
 
 const SESSION: VarInt = VarInt::from_u32(0);
+
+/// The accept state of a session on `conn` that no handshake preceded.
+fn session_accept(conn: crate::quic::driver::connection::Connection) -> SessionAccept {
+	SessionAccept::new(conn, SESSION, Arc::new(CloseReason::new(false)), Sorter::default())
+}
 
 #[derive(Debug, Default)]
 struct Gate {
@@ -116,21 +122,9 @@ async fn gated_pair_with_transport(
 	[crate::quic::driver::endpoint::Endpoint; 2],
 	Arc<Gate>,
 ) {
-	crate::crypto::install_default();
-
-	let CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-
-	let mut server_config =
-		crate::quic::driver::server::Config::with_single_cert(vec![cert.der().clone()], key).unwrap();
+	let (mut server_config, mut client_config) = configs();
 	server_config.transport = server_transport;
+	client_config.transport = client_transport;
 	let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 	let gate = Arc::new(Gate::default());
 	let socket = Socket {
@@ -143,21 +137,45 @@ async fn gated_pair_with_transport(
 		socket,
 	)
 	.unwrap();
-
-	let mut roots = rustls::RootCertStore::empty();
-	roots.add(cert.der().clone()).unwrap();
-	let mut client_config = crate::quic::driver::client::Config::with_root_certificates(Arc::new(roots)).unwrap();
-	client_config.transport = client_transport;
 	let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 	let client = crate::quic::driver::endpoint::Endpoint::new(Default::default(), udp).unwrap();
-
-	let connecting = client
-		.connect(&client_config, server.local_addr(), "localhost")
-		.unwrap();
-	let accept = async { server.accept().await.unwrap().accept().unwrap().await.unwrap() };
-	let (client_conn, server_conn) = tokio::join!(async { connecting.await.unwrap() }, accept);
-
+	let (client_conn, server_conn) = establish(&client, &client_config, &server).await;
 	(client_conn, server_conn, [client, server], gate)
+}
+
+/// Connect `client` to `server`, returning each end's connection.
+async fn establish(
+	client: &crate::quic::driver::endpoint::Endpoint,
+	config: &crate::quic::driver::client::Config,
+	server: &crate::quic::driver::endpoint::Endpoint,
+) -> (
+	crate::quic::driver::connection::Connection,
+	crate::quic::driver::connection::Connection,
+) {
+	let connecting = client.connect(config, server.local_addr(), "localhost").unwrap();
+	let accept = async { server.accept().await.unwrap().accept().unwrap().await.unwrap() };
+	tokio::join!(async { connecting.await.unwrap() }, accept)
+}
+
+/// A server's configuration, and that of a client trusting its certificate.
+fn configs() -> (crate::quic::driver::server::Config, crate::quic::driver::client::Config) {
+	crate::crypto::install_default();
+
+	let CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&signing_key)?;
+		Ok(rcgen::CertifiedKey { cert, signing_key })
+	})()
+	.unwrap();
+	let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+
+	let server = crate::quic::driver::server::Config::with_single_cert(vec![cert.der().clone()], key).unwrap();
+	let mut roots = rustls::RootCertStore::empty();
+	roots.add(cert.der().clone()).unwrap();
+	let client = crate::quic::driver::client::Config::with_root_certificates(Arc::new(roots)).unwrap();
+	(server, client)
 }
 
 /// Rejecting a CONNECT cannot accidentally advertise success or an interim response.
@@ -763,16 +781,6 @@ async fn close_ends_when_the_peer_withholds_credit() {
 	drop(connected);
 }
 
-fn assert_reset(err: Error) {
-	assert!(
-		matches!(
-			&err,
-			Error::Read(crate::quic::driver::recv::Error::Reset(code)) if code.into_inner() == 7
-		),
-		"{err:?}"
-	);
-}
-
 /// A CONNECT stream cut off by the connection's close is ordinary teardown, not a warning.
 #[tokio::test]
 #[tracing_test::traced_test]
@@ -796,10 +804,7 @@ async fn capsule_read_ends_quietly_with_connection() {
 
 /// Run the server's CONNECT reader over a stream the client writes `prefix` to and then ends
 /// with `end`, returning the recorded close and the HTTP/3 code the client's connection got.
-async fn connect_stream_end(
-	prefix: &'static [u8],
-	end: impl FnOnce(crate::quic::driver::send::Stream),
-) -> (Error, u64) {
+async fn connect_stream_end(prefix: &[u8], end: impl FnOnce(crate::quic::driver::send::Stream)) -> (Error, u64) {
 	let (client, server, _endpoints) = pair().await;
 	let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
 	send.write_all(prefix).await.unwrap();
@@ -826,6 +831,38 @@ async fn capsule_read_truncated_is_a_message_error() {
 		logs_contain("failed to read capsule"),
 		"a truncated capsule was not reported"
 	);
+}
+
+/// A complete capsule settles the session as soon as it arrives, with the CONNECT stream still
+/// open: a close capsule needs its 4-byte code, and one without it is an H3_MESSAGE_ERROR.
+#[tokio::test]
+async fn complete_capsule_settles_an_open_connect_stream() {
+	// Real sockets, so the host clock: a watchdog the close beats never fires.
+	kio::clock::host_time();
+	for length in 0..=4 {
+		// One DATA frame carrying a CloseWebTransportSession capsule with `length` payload bytes.
+		let mut wire = vec![0x00, 3 + length, 0x68, 0x43, length];
+		wire.extend_from_slice(&[0, 0, 0, 7][..length.into()]);
+
+		let mut open = None;
+		let (err, code) = kio::clock::timeout(
+			Duration::from_secs(10),
+			connect_stream_end(&wire, |send| open = Some(send)),
+		)
+		.await
+		.unwrap_or_else(|_| panic!("length {length}: timed out"));
+
+		if length < 4 {
+			assert!(matches!(err, Error::Http3 { code: 0x010e, .. }), "{length}: {err:?}");
+			assert_eq!(code, 0x010e);
+		} else {
+			assert!(
+				matches!(err, Error::Closed(7, ref reason) if reason.is_empty()),
+				"{err:?}"
+			);
+			assert_eq!(code, web_transport_proto::error_to_http3(7));
+		}
+	}
 }
 
 /// A CONNECT stream finished without a capsule closes the session cleanly with code 0.
@@ -882,40 +919,12 @@ async fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
 	assert!(send.closed().await.unwrap().is_none());
 	client.close(0u32.into(), "done");
 	server.closed().await;
-	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), Vec::new());
+	let mut accept = session_accept(server);
 	let mut recv = kio::wait(|waiter| accept.poll_accept_uni(waiter))
 		.await
 		.expect("buffered uni precedes the close");
 	assert_eq!(recv.read_to_end(64).await.unwrap(), b"last");
 	assert!(kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.is_err());
-}
-
-/// A uni stream reset before its header arrived reports the reset, not a foreign session.
-#[tokio::test]
-async fn uni_reset_before_header() {
-	let (client, server, _endpoints) = pair().await;
-
-	// The stream type alone, so the reset also cuts off the session ID.
-	let mut send = client.open_uni(Default::default()).await.unwrap();
-	send.write_all(&[0x40, 0x54][..]).await.unwrap();
-	send.reset(7u32.into());
-
-	let recv = server.accept_uni().await.unwrap();
-	let err = read_uni_header(recv).await.err().unwrap();
-	assert_reset(err);
-}
-
-/// A bi stream reset before its header arrived reports the reset, not a foreign session.
-#[tokio::test]
-async fn bi_reset_before_header() {
-	let (client, server, _endpoints) = pair().await;
-
-	let (send, _recv) = client.open_bi(Default::default()).await.unwrap();
-	send.reset(7u32.into());
-
-	let (send, recv) = server.accept_bi().await.unwrap();
-	let err = SessionAccept::decode_bi(send, recv, SESSION).await.err().unwrap();
-	assert_reset(err);
 }
 
 /// A stream reset before any payload still delivers its header, so the peer attributes the
@@ -1082,7 +1091,7 @@ async fn uni_other_session() {
 		send.finish();
 	}
 
-	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), Vec::new());
+	let mut accept = session_accept(server);
 	let mut recv = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
 	assert_eq!(recv.read_to_end(64).await.unwrap(), [0x00]);
 }
@@ -1130,7 +1139,7 @@ async fn handshake_takes_qpack_and_unknown_streams_first() {
 
 	// Closing the QPACK stream would end the peer's HTTP/3 connection, so the session holds it.
 	let accept = server.web().expect("an HTTP/3 session").accept.lock().unwrap();
-	assert!(accept.qpack_encoder.is_some(), "the QPACK stream was dropped");
+	assert_eq!(accept.sorter.critical().count(), 1, "the QPACK stream was dropped");
 }
 
 /// A stream that stalls partway through its header does not hold off the control stream
@@ -1179,4 +1188,310 @@ async fn handshake_ends_with_the_connection() {
 	send.write_all(&[0x02][..]).await.unwrap();
 	client.close(0u32.into(), "done");
 	assert!(crate::quic::web::Request::accept(server).await.is_err());
+}
+
+/// More streams than one poll sorts.
+const MANY: usize = 3 * web::SORT_BUDGET as usize;
+
+const GONE: crate::quic::driver::VarInt =
+	crate::quic::driver::VarInt::from_u32(super::super::error::WT_SESSION_GONE as u32);
+
+/// Open a unidirectional stream carrying `bytes`, finished if `fin`.
+async fn open_uni(
+	conn: &crate::quic::driver::connection::Connection,
+	bytes: &[u8],
+	fin: bool,
+) -> Option<crate::quic::driver::send::Stream> {
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(bytes).await.unwrap();
+	if fin {
+		send.finish();
+		return None;
+	}
+	Some(send)
+}
+
+/// Wait until the peer received everything written to `send`.
+async fn acked(send: &crate::quic::driver::send::Stream) {
+	kio::wait(|waiter| send.poll_acked(waiter, send.offset()))
+		.await
+		.unwrap();
+}
+
+/// Counts its wakes.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+	fn wake(self: Arc<Self>) {
+		self.0.fetch_add(1, Ordering::SeqCst);
+	}
+}
+
+/// Poll until ready, returning how many polls yielded first. Each must have woken its waiter,
+/// since nothing else would.
+fn count_yields<T>(mut poll: impl FnMut(&Waiter) -> Poll<T>) -> (usize, T) {
+	let mut yields = 0;
+	loop {
+		let wakes = Arc::new(Wakes::default());
+		let waiter = Waiter::new(wakes.clone().into());
+		if let Poll::Ready(value) = poll(&waiter) {
+			return (yields, value);
+		}
+		assert!(wakes.0.load(Ordering::SeqCst) > 0, "pending without a wake");
+		yields += 1;
+	}
+}
+
+/// An accept skips a bounded number of streams per poll, then still finds the session's own.
+#[tokio::test]
+async fn accept_uni_yields_between_skipped_streams() {
+	// Another session's streams, those of an unknown type, and those with no header at all.
+	for skipped in [&[0x40, 0x54, 0x04][..], &[0x21], &[]] {
+		let (client, server, _endpoints) = pair().await;
+		for _ in 0..MANY {
+			open_uni(&client, skipped, true).await;
+		}
+		let own = open_uni(&client, &[0x40, 0x54, 0x00, b'x'], false).await.unwrap();
+		acked(&own).await;
+
+		let mut accept = session_accept(server);
+		let (yields, recv) = count_yields(|waiter| accept.poll_accept_uni(waiter));
+		assert_eq!(recv.unwrap().read_chunk(1).await.unwrap().unwrap(), &b"x"[..]);
+		assert!(yields >= MANY / web::SORT_BUDGET as usize, "{yields} yields");
+	}
+}
+
+/// A receive skips a bounded number of datagrams per poll, then still finds the session's own.
+#[tokio::test]
+async fn recv_datagram_yields_between_skipped_datagrams() {
+	let (client, server, _endpoints) = pair().await;
+	let (client, server) = sessions(true, client, server).await;
+	for _ in 0..MANY {
+		client
+			.connection()
+			.send_datagram(&[0x01][..], Default::default())
+			.unwrap();
+	}
+	client.send_datagram(&b"ok"[..], Default::default()).unwrap();
+	// A stream written after them arrives after them: loopback does not reorder.
+	let mut last = client.open_uni(Default::default()).await.unwrap();
+	last.write_all(&b"last"[..]).await.unwrap();
+	let _last = server.accept_uni().await.unwrap();
+
+	let (yields, datagram) = count_yields(|waiter| server.poll_recv_datagram(waiter));
+	assert_eq!(datagram.unwrap(), &b"ok"[..]);
+	assert!(yields >= MANY / web::SORT_BUDGET as usize, "{yields} yields");
+}
+
+/// Ahead of SETTINGS, only streams that still hold their credit are kept, and one poll sorts a
+/// bounded number.
+#[tokio::test]
+async fn handshake_keeps_only_streams_holding_credit() {
+	let (client, server, _endpoints) = pair().await;
+	// Ended with their headers, or before them, so their credit is back with the client.
+	for header in [&[0x40, 0x54, 0x00][..], &[0x02], &[0x03], &[0x21], &[]] {
+		for _ in 0..MANY / 5 {
+			open_uni(&client, header, true).await;
+		}
+	}
+	// One with bytes left to read, and one still mid-header.
+	open_uni(&client, &[0x40, 0x54, 0x00, b'x'], true).await;
+	let _partial = open_uni(&client, &[0x40], false).await;
+	let mut control = Vec::new();
+	let mut settings = web_transport_proto::Settings::default();
+	settings.enable_webtransport(1);
+	settings.encode(&mut control);
+	let control = open_uni(&client, &control, false).await.unwrap();
+	acked(&control).await;
+
+	let (yields, result) = {
+		let mut handshake = std::pin::pin!(Settings::connect(&server));
+		count_yields(|waiter| waiter.poll_future(handshake.as_mut()))
+	};
+	assert!(yields >= MANY / web::SORT_BUDGET as usize, "{yields} yields");
+	let (_settings, sorter) = result.unwrap();
+	// One QPACK stream of each type, and the one still mid-header.
+	assert_eq!(sorter.critical().count(), 3);
+	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), sorter);
+	let mut kept = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
+	assert_eq!(kept.read_to_end(8).await.unwrap(), b"x");
+	assert!(accept.poll_accept_uni(&Waiter::noop()).is_pending());
+}
+
+/// A close sorts every arrival before it ends any stream, however many polls that takes, so none
+/// of the session's is spared as mid-header.
+#[tokio::test]
+async fn close_sorts_past_a_yield() {
+	let (client, server, _endpoints) = pair().await;
+	let (client, server) = sessions(true, client, server).await;
+	let qpack = open_uni(&client.conn, &[0x02], false).await.unwrap();
+	let mut own = Vec::new();
+	for _ in 0..MANY {
+		own.push(open_uni(&client.conn, &[0x40], false).await.unwrap());
+	}
+	acked(own.last().unwrap()).await;
+	// Accept them all mid-header, then let every header complete: first more than a poll's worth
+	// that end naming another session, leaving nothing to wait for, then the session's own.
+	let mut accept = std::pin::pin!(server.accept_uni());
+	while server.web().unwrap().accept.lock().unwrap().sorter.critical().count() <= own.len() {
+		assert!(futures::poll!(accept.as_mut()).is_pending());
+	}
+	for mut other in own.drain(..MANY - 8) {
+		other.write_all(&[0x54, 0x04][..]).await.unwrap();
+		other.finish();
+	}
+	for send in &mut own {
+		send.write_all(&[0x54, 0x00][..]).await.unwrap();
+	}
+	for send in &own {
+		acked(send).await;
+	}
+
+	server.close(2, "bye");
+	for send in own {
+		assert_eq!(send.closed().await.unwrap(), Some(GONE));
+		send.reset(GONE);
+	}
+	{
+		use futures::FutureExt;
+		assert!(qpack.closed().now_or_never().is_none(), "the QPACK stream was stopped");
+	}
+	let err = client.closed().await;
+	assert!(
+		matches!(err, Error::Closed(2, ref reason) if reason == "bye"),
+		"{err:?}"
+	);
+}
+
+/// A client and server session over the simulator, 20 ms apart.
+#[cfg(feature = "test-support")]
+async fn sim_sessions() -> (Session, Session, [crate::quic::driver::endpoint::Endpoint; 2]) {
+	use crate::quic::driver::{endpoint, sim};
+	let network = sim::Network::new(1);
+	let (client_addr, server_addr) = ("10.0.0.2:4433".parse().unwrap(), "10.0.0.1:443".parse().unwrap());
+	for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
+		network.path(from, to, |path| path.latency = Duration::from_millis(10));
+	}
+	let (server_config, client_config) = configs();
+	let server = network
+		.endpoint(server_addr, endpoint::Config::default().with_server(server_config))
+		.unwrap();
+	let client = network.endpoint(client_addr, Default::default()).unwrap();
+	let (client_conn, server_conn) = establish(&client, &client_config, &server).await;
+	let (client_session, server_session) = sessions(true, client_conn, server_conn).await;
+	(client_session, server_session, [client, server])
+}
+
+/// A stream ended with WT_SESSION_GONE means the peer closed the session: no further stream is
+/// accepted, and without a reason within the grace the session ends, along with every wait.
+#[cfg(feature = "test-support")]
+#[test]
+fn session_gone_ends_the_session() {
+	// The code reaches the reader as a reset, and the writer as a stop.
+	for stop in [false, true] {
+		kio::clock::sim::run(async move {
+			let (client, server, _endpoints) = sim_sessions().await;
+			let (mut send, recv) = client.conn.open_bi(Default::default()).await.unwrap();
+			send.write_all(client.web().unwrap().header_bi.clone()).await.unwrap();
+			let (server_send, mut server_recv) = server.accept_bi().await.unwrap();
+			let start = kio::clock::Instant::now();
+			match stop {
+				true => recv.stop(GONE),
+				false => send.reset(GONE),
+			}
+			let ended = async {
+				match stop {
+					true => server_send.closed().await.map(drop).map_err(|err| format!("{err:?}")),
+					false => server_recv.closed().await.map_err(|err| format!("{err:?}")),
+				}
+			};
+			let later = async {
+				kio::clock::sleep(Duration::from_millis(100)).await;
+				open_uni(&client.conn, &[0x40, 0x54, 0x00, b'x'], true).await;
+				let (mut send, _recv) = client.conn.open_bi(Default::default()).await.unwrap();
+				send.write_all(client.web().unwrap().header_bi.clone()).await.unwrap();
+				kio::clock::sleep(Duration::from_millis(100)).await;
+				assert!(server.poll_accept_uni(&Waiter::noop()).is_pending());
+				assert!(server.poll_accept_bi(&Waiter::noop()).is_pending());
+				// Parked across the end, which wakes it to drain what arrived.
+				server.accept_uni().await.unwrap();
+				server.closed().await
+			};
+			let (ended, closed) = kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(ended, later) })
+				.await
+				.expect("the session outlived its grace");
+			assert!(ended.unwrap_err().contains("Session(Closed(0"));
+			assert!(matches!(closed, Error::Closed(0, _)), "{closed:?}");
+			let elapsed = start.elapsed();
+			assert!(
+				elapsed >= web::gone_grace(Duration::ZERO) && elapsed < Duration::from_secs(3),
+				"{elapsed:?}"
+			);
+		});
+	}
+}
+
+/// A closing peer may hold its capsule for a whole grace of its own, waiting on our streams, so
+/// the reason still counts after that long.
+#[cfg(feature = "test-support")]
+#[test]
+fn session_gone_waits_out_the_peers_grace() {
+	kio::clock::sim::run(async {
+		let (client, server, _endpoints) = sim_sessions().await;
+		let send = open_uni(&client.conn, &[0x40, 0x54, 0x00], false).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		send.reset(GONE);
+		let capsule = async {
+			kio::clock::sleep(Duration::from_millis(1500)).await;
+			client.close(21, "version");
+		};
+		let (err, ()) = tokio::join!(recv.closed(), capsule);
+		assert!(
+			matches!(&err, Err(crate::quic::web::recv::Error::Session(Error::Closed(21, reason))) if reason == "version"),
+			"{err:?}"
+		);
+	});
+}
+
+/// A local close while the peer's reason is awaited owns the teardown: the grace running out
+/// ends neither it nor the CONNECT stream under its capsule.
+#[cfg(feature = "test-support")]
+#[test]
+fn session_gone_leaves_a_local_close_alone() {
+	kio::clock::sim::run(async {
+		let (client, server, _endpoints) = sim_sessions().await;
+		// Never reset, so the close waits out its own grace before the capsule.
+		let _open = open_uni(&client.conn, &[0x40, 0x54, 0x00], false).await.unwrap();
+		let _held = server.accept_uni().await.unwrap();
+		let send = open_uni(&client.conn, &[0x40, 0x54, 0x00], false).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		send.reset(GONE);
+		let mut read = std::pin::pin!(recv.closed());
+		// The grace starts within this poll loop, one way from the reset.
+		let close = kio::clock::sleep(web::gone_grace(Duration::ZERO) - Duration::from_millis(40));
+		assert!(
+			kio::clock::timeout(Duration::from_millis(15), read.as_mut())
+				.await
+				.is_err()
+		);
+		close.await;
+		server.close(21, "version");
+		kio::clock::sleep(Duration::from_millis(80)).await;
+		{
+			use futures::FutureExt;
+			assert!(client.close.get().is_none(), "the capsule is still held");
+			let connect = client.web().unwrap().connect_send.lock().unwrap();
+			let connect = connect.as_ref().expect("CONNECT stream");
+			assert!(
+				connect.closed().now_or_never().is_none(),
+				"the CONNECT stream was stopped"
+			);
+		}
+		let err = client.closed().await;
+		assert!(
+			matches!(err, Error::Closed(21, ref reason) if reason == "version"),
+			"{err:?}"
+		);
+	});
 }

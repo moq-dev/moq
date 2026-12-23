@@ -210,6 +210,8 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 		viewer.close();
 		relay.close();
 		await watch;
+		// What the sessions had queued settles on this clock, not the next test's.
+		await clock.advance(Duration.ZERO);
 	}
 });
 
@@ -606,11 +608,9 @@ async function replay({
 		await until(PACKET);
 		// Arrival traces are already timed at the subscriber. Exercise transport for
 		// startup, PROBE and failover, without sending a recording over a second link.
-		// Use the publisher's normal audio join interval on paced links. Opening
-		// a stream per packet adds group turnover to every 20 ms of audio.
-		publication = publish(latency || fault || schedule.length ? server : origin, 0, {
-			join: fault || schedule.length ? JOIN : undefined,
-		});
+		// Use the publisher's normal audio join interval: a group per packet costs
+		// most of a long replay and exercises nothing more of the player.
+		publication = publish(latency || fault || schedule.length ? server : origin, 0, { join: JOIN });
 		for (const { at, timestamp, sound, picture } of arrivals) {
 			await until(START + at);
 			const pts = fault === "restart" && START + at >= RESTART ? START + at - RESTART : timestamp;

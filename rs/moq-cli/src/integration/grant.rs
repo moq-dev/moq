@@ -1,6 +1,7 @@
 //! What `moq` does when the relay's publish grant leaves out a broadcast it was told to
 //! publish: an explicit publish fails naming it, and optional feedback only warns.
 
+use std::io::{Seek, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -122,8 +123,14 @@ async fn an_import_outside_the_grant_fails_naming_its_broadcast() {
 #[tokio::test]
 async fn a_short_import_outside_the_grant_fails_naming_its_broadcast() {
 	let relay = relay().await;
-	let mut child = moq(&relay, "denied.hang", &["import", "ts"]).spawn().unwrap();
-	child.stdin.take().unwrap().write_all(CLIP).await.unwrap();
+	// A file already holds its end, where writing a pipe would race the child's exit.
+	let mut input = tempfile::tempfile().unwrap();
+	input.write_all(CLIP).unwrap();
+	input.rewind().unwrap();
+	let child = moq(&relay, "denied.hang", &["import", "ts"])
+		.stdin(Stdio::from(input))
+		.spawn()
+		.unwrap();
 	assert_refused(child, "denied.hang").await;
 }
 
@@ -309,6 +316,7 @@ async fn an_echo_waits_for_every_token_before_warning() {
 
 /// An import never reads its viewers' feedback, so its listener refuses it rather than
 /// republishing it through the uplink that shares its origin.
+#[cfg(any(feature = "openh264", feature = "kodecs-h264-encode"))]
 #[tokio::test]
 async fn a_listening_capture_keeps_viewer_feedback_off_its_uplink() {
 	let relay = relay().await;
@@ -323,7 +331,7 @@ async fn a_listening_capture_keeps_viewer_feedback_off_its_uplink() {
 	]
 	.concat();
 	let mut publisher = moq(&relay, "room/live", &args)
-		.args(["capture", "--software", "--audio", "off", "--loop", "--video-file"])
+		.args(["raw", "--software", "--loop", "--video-file"])
 		.arg(&video)
 		.env("RUST_LOG", "info")
 		.stdin(Stdio::null())

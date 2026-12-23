@@ -39,8 +39,10 @@ use super::{
 	VIDEO_EX_HEADER, VIDEO_PACKET_CODED_FRAMES, VIDEO_PACKET_MULTITRACK, VIDEO_PACKET_SEQUENCE_START,
 };
 use crate::catalog::Stream;
+use crate::codec::video::Reorder;
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
+use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::{ExportSource, Frame};
 use moq_net::stats::Bill;
 
@@ -216,8 +218,14 @@ struct FlvTrack {
 	/// The current group's clock, when its rendition declared `reorder` at the group's start,
 	/// holding each frame with the config record it was read under and its source's bill.
 	declared: Option<DeclaredClock<Held>>,
-	/// How far to run the authored decode clock behind the PTS, in FLV milliseconds.
-	dts_reserve: u32,
+	/// Clocks the frames of video that declares no `reorder`, across groups, until one that does.
+	clock: DecodeClock<Held>,
+	/// How [`Self::clock`] bounds the reordering, read at each keyframe.
+	bound: Bound,
+	/// The source's count of timeline restarts when [`Self::clock`] last started over.
+	restart: u64,
+	/// The latest arrival read, or when the clock's timer found its longest-held frame overdue.
+	latest: kio::clock::Instant,
 	/// Last authored video DTS, in FLV milliseconds.
 	last_dts: Option<u32>,
 	/// The config record the last sequence-header tag announced.
@@ -254,8 +262,10 @@ enum Read {
 }
 
 impl FlvTrack {
-	/// Read `source`, the track the catalog moved this rendition to.
+	/// Read `source`, the track the catalog moved this rendition to, once the frames the old one
+	/// left held for their DTS are released.
 	fn rebind(&mut self, source: ExportSource) {
+		self.clock = Default::default();
 		self.source = source.continuing(&self.source);
 		self.read = Read::Live;
 		self.empty = kio::clock::now();
@@ -279,7 +289,7 @@ impl FlvTrack {
 				*shift = (*shift).max(config.reorder.map_or(0, u32::from));
 			}
 			self.fallback_description = fallback_description(&config);
-			self.dts_reserve = dts_reserve(&config);
+			self.clock = Default::default();
 			self.config = Some(config);
 		}
 		self.source = source;
@@ -328,15 +338,6 @@ impl FlvTrack {
 		!matches!(self.read, Read::Live)
 	}
 
-	/// The tag timestamp of a frame presented at `pts` on the tag clock, on the inferred clock.
-	fn tag_timestamp(&self, pts: u32) -> crate::Result<u32> {
-		if self.flavor.has_composition_time() {
-			author_dts(pts, self.dts_reserve, self.last_dts)
-		} else {
-			Ok(pts)
-		}
-	}
-
 	/// Start a group: queue the last one's frames, settled by `arrived`, the keyframe's arrival,
 	/// then clock this one at the depth its rendition declares now, or on the inferred clock.
 	fn start_group(
@@ -351,6 +352,14 @@ impl FlvTrack {
 			Some(config) if self.flavor.has_composition_time() => crate::container::declared::depth(config)?,
 			_ => None,
 		};
+		// The inferred clock spans groups, so it is only flushed when a declaration replaces it.
+		if depth.is_some() {
+			self.infer(key, shift, true, jitter)?;
+			self.clock = Default::default();
+		} else if let Some(config) = &self.config {
+			let config = self.source.video_config(config).unwrap_or_else(|| config.clone());
+			self.bound = Reorder::inferred(&config, self.source.description().map(|record| record.as_ref()));
+		}
 		let prior = self.declared.take();
 		self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
 		Ok(())
@@ -382,11 +391,11 @@ impl FlvTrack {
 					arrival.arrived = arrival.arrived.max(settled);
 				}
 				// Where not even a tick per leading frame fits above the last tag, each still goes a
-				// tick past the one before, as on the inferred clock ([`author_dts`]).
+				// tick past the one before, as on the inferred clock ([`Self::infer`]).
 				let timestamp = dts + i128::from(shift);
 				let timestamp = (self.last_dts).map_or(timestamp, |last| timestamp.max(i128::from(last) + 1));
 				let timestamp = u32::try_from(timestamp).map_err(|_| Error::TimestampRange)?;
-				self.queue(key, (arrival, record, bill), timestamp, shift, jitter)?;
+				self.queue(key, (arrival, record, bill), timestamp, timestamp.into(), shift, jitter)?;
 			}
 			Ok::<_, crate::Error>(())
 		})();
@@ -394,13 +403,43 @@ impl FlvTrack {
 		released
 	}
 
-	/// Queue `arrival` as a tag decoding at `timestamp`, under the config `record` it was read with,
+	/// Queue each frame the inferred clock settles, every one when `flush`. A DTS before the tag
+	/// clock's zero is written on the first tick free there, but goes out when it decodes: judged by
+	/// its tag, every frame after the first there would be late.
+	fn infer(
+		&mut self,
+		key: (u8, usize),
+		shift: u32,
+		flush: bool,
+		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
+	) -> crate::Result<()> {
+		loop {
+			let settle = match flush {
+				true => Settle::All,
+				false => (self.clock).settle(self.bound, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
+			};
+			let Some(((mut arrival, record, bill), dts)) = self.clock.pop(self.bound, settle) else {
+				return Ok(());
+			};
+			if !flush {
+				(self.bound).release(&mut arrival.arrived, &mut arrival.read, self.latest);
+			}
+			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
+			let dts = dts.div_euclid(90) + i128::from(shift);
+			let timestamp = u32::try_from(dts.max(floor)).map_err(|_| Error::TimestampRange)?;
+			let decode = if dts < 0 { dts } else { i128::from(timestamp) };
+			self.queue(key, (arrival, record, bill), timestamp, decode, shift, jitter)?;
+		}
+	}
+
+	/// Queue `arrival` as a tag at `timestamp`, going out at `decode` in milliseconds, under the config `record` it was read with,
 	/// counted on the `bill` of the source it was read from.
 	fn queue(
 		&mut self,
 		key: (u8, usize),
 		(arrival, record, bill): Held,
 		timestamp: u32,
+		decode: i128,
 		shift: u32,
 		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
 	) -> crate::Result<()> {
@@ -425,7 +464,7 @@ impl FlvTrack {
 				arrived,
 				read,
 				deadline_floor: None,
-				decode: moq_net::Timestamp::from_millis(u64::from(timestamp))?.try_into()?,
+				decode: crate::jitter::Decode::from_ticks(decode * 90),
 				restart,
 				sync,
 				leading,
@@ -504,6 +543,7 @@ impl<S: Stream> Export<S> {
 	/// minutes. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
 	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
+	/// Whatever the delay, video that may reorder waits until its decode order settles.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.delay = delay;
 		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
@@ -592,7 +632,7 @@ impl<S: Stream> Export<S> {
 	/// How many frames the export holds between its sources and the output.
 	#[cfg(test)]
 	pub(super) fn buffered(&self) -> usize {
-		self.jitter.len()
+		self.jitter.len() + self.video.iter().map(|track| track.clock.len()).sum::<usize>()
 	}
 
 	#[cfg(test)]
@@ -608,6 +648,7 @@ impl<S: Stream> Export<S> {
 		for kind in [0, 1] {
 			let count = if kind == 0 { self.video.len() } else { self.audio.len() };
 			for index in 0..count {
+				let mut silent = false;
 				loop {
 					let track = if kind == 0 {
 						&mut self.video[index]
@@ -693,6 +734,7 @@ impl<S: Stream> Export<S> {
 							}
 							Poll::Pending => {
 								track.empty = kio::clock::now();
+								silent = true;
 								break;
 							}
 						};
@@ -720,6 +762,12 @@ impl<S: Stream> Export<S> {
 					}
 					let key = (kind, index);
 					let record = track.config_record()?;
+					track.latest = track.latest.max(arrival.arrived);
+					if arrival.restart != track.restart {
+						track.infer(key, self.shift, true, &mut self.jitter)?;
+						track.clock = Default::default();
+						track.restart = arrival.restart;
+					}
 					if kind == 0 && arrival.item.keyframe {
 						track.start_group(key, arrival.arrived, self.shift, &mut self.jitter)?;
 					}
@@ -735,9 +783,22 @@ impl<S: Stream> Export<S> {
 							)?;
 							track.release(key, Some(arrived), self.shift, false, &mut self.jitter)?;
 						}
+						None if track.flavor.has_composition_time() => {
+							let pts = crate::container::ticks(arrival.item.timestamp, crate::container::NINETY_KHZ)?;
+							let (arrived, bytes) = (arrival.arrived, arrival.bytes);
+							track.clock.push((arrival, record, bill), pts, arrived, bytes);
+							track.infer(key, self.shift, false, &mut self.jitter)?;
+						}
 						None => {
-							let timestamp = track.tag_timestamp(frame_timestamp_ms(&arrival.item, self.shift)?)?;
-							track.queue(key, (arrival, record, bill), timestamp, self.shift, &mut self.jitter)?;
+							let timestamp = frame_timestamp_ms(&arrival.item, self.shift)?;
+							track.queue(
+								key,
+								(arrival, record, bill),
+								timestamp,
+								timestamp.into(),
+								self.shift,
+								&mut self.jitter,
+							)?;
 						}
 					}
 				}
@@ -749,6 +810,14 @@ impl<S: Stream> Export<S> {
 				// Nothing settles the frames held when a track ends, so they keep their own arrival.
 				if track.finished() && self.header_emitted {
 					track.release((kind, index), None, self.shift, true, &mut self.jitter)?;
+					track.infer((kind, index), self.shift, true, &mut self.jitter)?;
+				}
+				// A silent source reads no later arrival to settle what its clock holds, so its timer does.
+				if silent {
+					while let Poll::Ready(now) = track.clock.poll_overdue(track.bound, self.jitter.delay(), waiter) {
+						track.latest = track.latest.max(now);
+						track.infer((kind, index), self.shift, false, &mut self.jitter)?;
+					}
 				}
 			}
 		}
@@ -760,6 +829,12 @@ impl<S: Stream> Export<S> {
 		if continued {
 			return self.fill(waiter);
 		}
+		// A clock counting pictures can hold its first past two delays, so an acquisition waits for it.
+		let held = (self.video.iter().enumerate())
+			.filter(|(_, track)| !track.finished() && track.clock.holds_first(track.bound))
+			.map(|(index, _)| (0, index))
+			.collect();
+		self.jitter.await_held(held, MAX_REORDER_SPAN);
 		Ok(())
 	}
 
@@ -953,7 +1028,7 @@ impl<S: Stream> Export<S> {
 	/// Move each bound track the catalog moved to another track or broadcast onto it. The tag
 	/// shape is fixed by the header, so the new track must carry the same codec.
 	fn rebind(&mut self, catalog: &Catalog) -> crate::Result<()> {
-		for track in &mut self.video {
+		for (index, track) in self.video.iter_mut().enumerate() {
 			let Some(config) = catalog.video.renditions.get(&track.name) else {
 				continue;
 			};
@@ -966,7 +1041,9 @@ impl<S: Stream> Export<S> {
 			ensure_legacy(&config.container, "video", &track.name)?;
 			if let Some(source) = ExportSource::for_video(&self.source, &track.name, config, self.delay)? {
 				track.fallback_description = fallback_description(config);
-				track.dts_reserve = dts_reserve(config);
+				let key = (0, index);
+				track.release(key, None, self.shift, true, &mut self.jitter)?;
+				track.infer(key, self.shift, true, &mut self.jitter)?;
 				track.rebind(source);
 			}
 		}
@@ -1033,7 +1110,10 @@ impl<S: Stream> Export<S> {
 				fallback_description,
 				config: Some(config.clone()),
 				declared: None,
-				dts_reserve: dts_reserve(config),
+				clock: Default::default(),
+				bound: Bound::Ticks { floor: 0, lookahead: 0 },
+				restart: 0,
+				latest: kio::clock::Instant::ZERO,
 				last_dts: None,
 				announced: None,
 				alongside: Default::default(),
@@ -1087,7 +1167,10 @@ impl<S: Stream> Export<S> {
 				fallback_description: None,
 				config: None,
 				declared: None,
-				dts_reserve: 0,
+				clock: Default::default(),
+				bound: Bound::Ticks { floor: 0, lookahead: 0 },
+				restart: 0,
+				latest: kio::clock::Instant::ZERO,
 				last_dts: None,
 				announced: None,
 				alongside: Default::default(),
@@ -1393,24 +1476,6 @@ fn write_i24(out: &mut BytesMut, value: i32) -> crate::Result<()> {
 	}
 	out.put_slice(&(value as u32).to_be_bytes()[1..]);
 	Ok(())
-}
-
-fn author_dts(pts: u32, reserve: u32, last: Option<u32>) -> crate::Result<u32> {
-	let mut dts = pts.saturating_sub(reserve);
-	if let Some(prev) = last
-		&& dts <= prev
-	{
-		dts = prev.checked_add(1).ok_or(Error::TimestampRange)?;
-	}
-	Ok(dts)
-}
-
-fn dts_reserve(config: &hang::catalog::VideoConfig) -> u32 {
-	config
-		.jitter
-		.and_then(|t| u32::try_from(t.as_millis()).ok())
-		.filter(|reserve| *reserve > 0)
-		.unwrap_or(1)
 }
 
 /// Append an enhanced-RTMP video `SequenceStart` tag body: ex-header + FourCC +

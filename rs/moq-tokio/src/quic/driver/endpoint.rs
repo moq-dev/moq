@@ -40,7 +40,7 @@ pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
 
 /// How long [`Endpoint::close`] waits on its connections before it logs which ones.
 ///
-/// A closing period is three PTOs, so a close this slow is not a peer that is merely slow to answer.
+/// A closing period is at most three PTOs, so a close this slow is not a peer that is merely slow to answer.
 pub(super) const CLOSE_STALL: Duration = Duration::from_secs(5);
 
 /// The UDP socket an [`Endpoint`] runs on: a std [`UdpSocket`](std::net::UdpSocket), or an

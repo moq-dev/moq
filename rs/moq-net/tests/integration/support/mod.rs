@@ -306,6 +306,12 @@ pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()
 }
 
+/// Whether a SUBSCRIBE on `version` can name the groups it wants. Lite01/02 always join live at
+/// the newest group.
+pub fn carries_ranges(version: moq_net::Version) -> bool {
+	!["moq-lite-01", "moq-lite-02"].contains(&version.as_str())
+}
+
 /// splitmix64, so every platform builds the same seeded cases.
 pub struct Rng(pub u64);
 

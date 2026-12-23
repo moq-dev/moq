@@ -127,7 +127,7 @@ client = "kuic"
 server = "ngtcp2"
 case = "connectionmigration"
 result = "failed"
-why = "kuic's client never moves to a server's preferred address (quest/m4/quic-preferred-address.md), and ngtcp2's server fails this against every client on interop.seemann.io."
+why = "kuic's client never moves to a server's preferred address (quest/0.24/quic-preferred-address.md), and ngtcp2's server fails this against every client on interop.seemann.io."
 
 [[known]]
 client = "kuic"

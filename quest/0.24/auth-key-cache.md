@@ -32,4 +32,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-V34ZDVBT.
 
 ## Related
 
-- [The auth server's session caps cost O(1) per connect](/quest/m4/auth-session-index.md) - removes O(N) session scans under `moq-auth`'s mutex
+- [The auth server's session caps cost O(1) per connect](/quest/0.24/auth-session-index.md) - removes O(N) session scans under `moq-auth`'s mutex

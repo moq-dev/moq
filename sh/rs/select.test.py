@@ -250,21 +250,38 @@ class SelectTest(unittest.TestCase):
 
     def test_gate_proves_send_depth_for_spawned_tasks(self):
         # Changes to spawned tasks or their dependencies can deepen their Send proofs.
-        # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
+        script = (ROOT / "sh/rs/send-depth.sh").read_text()
+        crates = re.search(r"^all=\((.*)\)$", script, re.M).group(1).split()
+        proof = ["rs send-depth " + " ".join(crates)]
+        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
-                self.assertNotIn("rs send-depth", self.selected(path, strict=False))
-                calls = self.selected(path, strict=True)
-                self.assertEqual(calls.count("rs send-depth"), 1, calls)
-        # The script that runs the proof selects moq-net, so an edit to it is proved too.
-        self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
-        # Only the lint phase runs it, so the gate compiles it once.
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-cli/src/main.rs", strict=True))
-        # moq-tokio spawns the driver, so its own changes are proved too.
-        self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
-        # The relay spawns cluster dials and accepted sessions, its deepest futures.
-        self.assertIn("rs send-depth", self.selected("rs/moq-relay/src/cluster.rs", strict=True))
+                self.assertEqual(self.selected(path, action="send-depth"), proof)
+        # Its script and the flake, which pins its nightly, prove every crate, and compile no other.
+        for path in ("sh/rs/send-depth.sh", "flake.lock", "flake.nix"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path, action="send-depth"), proof)
+                self.assertEqual(self.selected(path, strict=True), [])
+        # Each crate the script proves follows its own changes, and none it does not reach.
+        for crate in crates:
+            with self.subTest(crate=crate):
+                (call,) = self.selected(f"rs/{crate}/src/lib.rs", action="send-depth")
+                self.assertIn(crate, call.split()[2:])
+        self.assertEqual(self.selected("rs/moq-watch/src/lib.rs", action="send-depth"), ["rs send-depth moq-watch"])
+        # moq-net-tests builds against moq-net without changing it, and its name only starts with moq-net's.
+        for path in ("rs/moq-cli/src/main.rs", "rs/moq-net-tests/tests/integration/main.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected(path, action="send-depth"), [])
+        # Its own module runs it, so the gate compiles it once.
+        for action in ("lint", "test"):
+            calls = self.selected("rs/moq-net/src/lib.rs", action=action, strict=True)
+            self.assertFalse(any(call.startswith("rs send-depth") for call in calls), calls)
+
+    def test_send_depth_refuses_a_crate_it_does_not_prove(self):
+        result = subprocess.run(
+            ["bash", "sh/rs/send-depth.sh", "moq-net", "moq-cli"], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("usage: sh/rs/send-depth.sh", result.stderr)
 
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.
@@ -303,55 +320,63 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/libmoq/src/lib.rs", action="test"))
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-auth/src/lib.rs"))
 
-    def test_media_defaults_are_isolated_from_device_features(self):
-        for path, github_actions in (("rs/moq-audio/src/lib.rs", False), ("Cargo.lock", True)):
-            with self.subTest(path=path, github_actions=github_actions):
-                self.assertNotIn("rs media-defaults", self.selected(path, github_actions=github_actions, strict=False))
-                calls = self.selected(path, github_actions=github_actions, strict=True)
-                self.assertEqual(calls.count("rs media-defaults"), 1, calls)
-        # A crate with no media dependents needs no extra compile.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs", strict=True))
-        # The device-feature test build stays a single build.
-        self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test", strict=True))
+    def test_isolated_feature_builds_run_nightly_not_in_the_gate(self):
+        # Each recompiles moq-net or the media crates in a shape no other build shares.
+        nightly = subprocess.run(
+            ["just", "--show", "rs::features"], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout
+        recipes = ("no-async", "net-fuzz", "media-defaults", "wasm")
+        for recipe in recipes:
+            self.assertIn(f"run just rs {recipe}\n", nightly)
+        for path in ("rs/moq-net/src/lib.rs", "rs/moq-audio/src/lib.rs", "Cargo.lock"):
+            for action in ("check", "check-test", "lint", "test", "fix"):
+                with self.subTest(path=path, action=action):
+                    calls = self.selected(path, action=action, strict=True)
+                    self.assertTrue(calls)
+                    for recipe in recipes:
+                        self.assertNotIn(f"rs {recipe}", calls)
+        # Only the features they isolate read net-tree.sh, so an edit to it builds nothing here.
+        self.assertEqual(self.selected("sh/rs/net-tree.sh", strict=True), [])
 
-    def test_gate_builds_net_alone(self):
-        # Every other build unifies `async` and `test-support` back in, so
-        # local check runs `rs no-async` (its doc half stays under CI_STRICT)
-        # while the strict gate also builds `rs net-fuzz`, for moq-net and its
-        # dependencies.
-        recipes = ("rs no-async", "rs net-fuzz")
-        for path, action in (
-            ("rs/moq-net/src/lib.rs", "check"),
-            ("rs/kio/src/lib.rs", "check-test"),
-            ("sh/rs/net-tree.sh", "check"),
-            ("Cargo.lock", "lint"),
-        ):
-            with self.subTest(path=path, action=action):
-                non_strict = self.selected(path, action=action, strict=False)
-                calls = self.selected(path, action=action, strict=True)
-                self.assertEqual(non_strict.count("rs no-async"), 1, non_strict)
-                self.assertNotIn("rs net-fuzz", non_strict)
-                for recipe in recipes:
-                    self.assertEqual(calls.count(recipe), 1, calls)
-        # A crate with no moq-net dependents needs no extra compile, and the
-        # test and fix lanes build the default features only.
-        for path, action in (
-            ("rs/moq-auth/src/lib.rs", "lint"),
-            ("rs/moq-net/src/lib.rs", "test"),
-            ("rs/moq-net/src/lib.rs", "fix"),
-        ):
-            with self.subTest(path=path, action=action):
-                calls = self.selected(path, action=action, strict=True)
-                for recipe in recipes:
-                    self.assertNotIn(recipe, calls)
-        # moq-net-tests builds against moq-net without changing it, and its
-        # name only starts with moq-net's, so it runs none of moq-net's builds.
-        for action in ("lint", "check-test"):
-            with self.subTest(path="rs/moq-net-tests", action=action):
-                calls = self.selected("rs/moq-net-tests/tests/integration/main.rs", action=action, strict=True)
-                self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
-                for recipe in recipes + ("rs send-depth",):
-                    self.assertNotIn(recipe, calls)
+    def test_the_cross_lint_builds_no_wasi_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            calls = scratch / "calls"
+            calls.touch()
+            (scratch / "sysroot/bin").mkdir(parents=True)
+            nix = scratch / "nix"
+            nix.write_text(f"#!/bin/sh\necho {scratch}/sysroot\n")
+            cargo = scratch / "sysroot/bin/cargo"
+            cargo.write_text(
+                f'#!/bin/sh\n[ "$1" != metadata ] || exec {shutil.which("cargo")} "$@"\necho "$*" >>{calls}\n'
+            )
+            mbx = scratch / "mbx"
+            mbx.write_text("#!/bin/sh\n")
+            for stub in (nix, cargo, mbx):
+                stub.chmod(0o755)
+            changed = scratch / "changed"
+            changed.write_text("rs/moq-net/src/lib.rs\n")
+            env = dict(
+                os.environ,
+                LOCAL_SUPERVISED="1",
+                PATH=f"{scratch}:{os.environ['PATH']}",
+                BASH_ENV=os.devnull,
+                CI_STRICT="1",
+            )
+
+            def targets(*command):
+                calls.write_text("")
+                result = subprocess.run(["bash", *command], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return set(re.findall(r"--target[= ](\S+)", calls.read_text()))
+
+            self.assertEqual(
+                targets("sh/rs/select.sh", "cross", str(changed)),
+                {"aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-apple-ios"},
+            )
+            self.assertEqual(targets("sh/rs/cross-lint.sh", "--wasm"), {"wasm32-wasip1"})
+            for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
+                self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
 
     def test_every_selection_compiles_the_full_test_build(self):
         # A selection narrows only which tests run, so its crates and their
@@ -626,6 +651,37 @@ class SelectTest(unittest.TestCase):
                 ],
             )
 
+    def test_reads_lists_proofs_and_docs_inside_the_crate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "rs/a/src").mkdir(parents=True)
+            (repo / "rs/a/Cargo.toml").write_text('[package]\nname = "a"\n')
+            (repo / "rs/a/src/lib.rs").write_text(
+                '#![doc = include_str!("../README.md")]\nconst COMMAND: &str = "verify";\n'
+            )
+            (repo / "rs/a/src/test.rs").write_text(
+                'let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();\n'
+                'Path::new(&root).join("verify").join("One.agda");\n'
+                'Path::new(&root)\n    .join("verify/route");\n'
+                'format!("{root}/verify-two/{name}.txt");\n'
+                'concat!(env!("CARGO_MANIFEST_DIR"), "/MIGRATE.md");\n'
+                'Path::new(&root).join("src/data.txt");\n'
+            )
+            result = subprocess.run(
+                ["bash", str(ROOT / "sh/rs/reads.sh")], cwd=repo, check=True, capture_output=True, text=True
+            )
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    "rs/a rs/a/MIGRATE.md rs/a/src/test.rs:6",
+                    "rs/a rs/a/README.md rs/a/src/lib.rs:1",
+                    "rs/a rs/a/verify rs/a/src/test.rs:2",
+                    "rs/a rs/a/verify-two/*.txt rs/a/src/test.rs:5",
+                    "rs/a rs/a/verify/route rs/a/src/test.rs:4",
+                ],
+            )
+
     def test_dispatch_scope_covers_out_of_crate_targets(self):
         scope = dispatch_scope()
         metadata = json.loads(
@@ -693,6 +749,55 @@ class SelectTest(unittest.TestCase):
                 self.assertNotIn("moq-cli", crates)
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+
+    def test_a_proof_or_doc_selects_only_its_readers(self):
+        # Nothing builds or reads these, the shape of moq-dev/moq#10253.
+        for path in (
+            "rs/moq-net/verify/resume/ResumeReader.tla",
+            "rs/moq-net/verify/added/Added.cfg",
+            "rs/moq-net/verify-verus/README.md",
+            "rs/moq-net/README.md",
+            "rs/moq-net/MIGRATE.md",
+            "rs/kio/macros/CHANGELOG.md",
+        ):
+            for action in ("lint", "test"):
+                with self.subTest(path=path, action=action):
+                    self.assertEqual(self.selected(path, action=action, strict=True), [])
+        # The cross lint runs no recipe to record, so its own report says it skipped.
+        with tempfile.NamedTemporaryFile("w") as changed:
+            changed.write("rs/moq-net/verify/resume/ResumeReader.tla\n")
+            changed.flush()
+            env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
+            report = subprocess.check_output(
+                ["bash", "sh/rs/select.sh", "cross", changed.name], cwd=ROOT, env=env, text=True
+            )
+        self.assertEqual(report, "rs: no crates affected; skipping.\n")
+        # A proof beside a source leaves the source's selection alone.
+        source = "rs/moq-stats/src/lib.rs"
+        self.assertEqual(
+            self.selected_crates("rs/moq-net/verify/resume/ResumeReader.tla", source), self.selected_crates(source)
+        )
+        # kixel-net's route tests read these vectors at run time, and its dependents never do.
+        for path in ("Vectors.agda", "Claim.agda"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(f"rs/kixel-net/verify/route-algebra/{path}"), {"kixel-net"})
+        # kio's library docs include its README.
+        self.assertTrue({"kio", "moq-net"} <= self.selected_crates("rs/kio/README.md"))
+        # Rust and manifests stay a library change, even among proofs.
+        for path in ("rs/moq-net/src/lib.rs", "rs/moq-net/verify-verus/Cargo.toml", "rs/moq-net/verify/added.rs"):
+            with self.subTest(path=path):
+                self.assertTrue({"moq-net", "moq-relay"} <= self.selected_crates(path))
+
+    def test_library_test_modules_are_test_only(self):
+        # sh/rs/select.sh stops a read from a `test` or `tests` module at its crate.
+        declared = 0
+        for source in (ROOT / "rs").glob("**/src/**/*.rs"):
+            text = source.read_text()
+            for module in re.finditer(r"((?:^\s*#\[.*\]\n)*)^\s*(?:pub(?:\(.*?\))? )?mod tests?;", text, re.M):
+                declared += 1
+                with self.subTest(source=source.relative_to(ROOT), line=text[: module.end()].count("\n") + 1):
+                    self.assertRegex(module[1], r"#\[cfg\((all\()?test\b")
+        self.assertGreater(declared, 0)
 
     def test_shared_resume_regressions_select_net(self):
         path = "vectors/resume-model/regressions.json"

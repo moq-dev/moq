@@ -5,6 +5,10 @@ use std::str::FromStr;
 use super::Path;
 use super::parts::{is_segment, parts};
 
+/// The most prefixes a serialized [`Prefixes`] may list, as many as a kixel Route Stream asks for.
+/// Rooting a set copies the root into each member, so this bounds what a grant can make us copy.
+const MAX_LISTED: usize = 1024;
+
 /// Why a string is not a valid [`Prefix`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -426,9 +430,14 @@ impl serde::Serialize for Prefixes {
 }
 
 impl<'de> serde::Deserialize<'de> for Prefixes {
-	/// Reads a list and reduces it, so a persisted grant is canonical after a round trip.
+	/// Reads a list of at most 1,024 prefixes and reduces it, so a persisted grant is canonical
+	/// after a round trip.
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		Ok(Vec::<Prefix>::deserialize(deserializer)?.into_iter().collect())
+		let listed = Vec::<Prefix>::deserialize(deserializer)?;
+		if listed.len() > MAX_LISTED {
+			return Err(serde::de::Error::custom(format!("more than {MAX_LISTED} prefixes")));
+		}
+		Ok(listed.into_iter().collect())
 	}
 }
 

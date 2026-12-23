@@ -702,7 +702,7 @@ impl Track {
 		}
 		self.held = Some(pending.cut);
 		if pending.frame.keyframe {
-			self.timing.describe(stream_type, self.source.description(), name);
+			self.timing.describe(stream_type, &self.source, name);
 			// A group decodes on its own clock at the depth its rendition declares now. The
 			// inferred clock spans groups, so it is only flushed when a declaration replaces it.
 			let depth = self.timing.reorder;
@@ -1246,7 +1246,9 @@ impl Track {
 /// What a video rendition declares about its reordering, which bounds its [`DecodeClock`].
 #[derive(Default)]
 struct Timing {
-	/// What the catalog declares about the rendition's timing.
+	/// The rendition as the catalog last declared it.
+	config: Option<VideoConfig>,
+	/// What [`Self::config`] declares about its timing, at the size its source resolved.
 	catalog: CatalogTiming,
 	/// The avcC/hvcC [`Self::declared`], [`Self::fields`] and [`Self::hrd`] were read from.
 	description: Option<Bytes>,
@@ -1264,15 +1266,33 @@ struct Timing {
 impl Timing {
 	/// Take the rendition's timing from a catalog snapshot, before or after the program
 	/// tables are written.
-	fn configure(&mut self, config: &VideoConfig, name: &str) -> crate::Result<()> {
-		self.catalog = CatalogTiming::new(config);
+	fn configure(&mut self, config: &VideoConfig, source: &ExportSource, name: &str) -> crate::Result<()> {
+		self.config = Some(config.clone());
+		self.resolve(source);
 		self.level = Some(video_level(config, name));
 		self.reorder = crate::container::declared::depth(config)?;
 		Ok(())
 	}
 
-	/// Read the reorder depth from the codec config a keyframe is carried with.
-	fn describe(&mut self, stream_type: StreamType, description: Option<&Bytes>, name: &str) {
+	/// Bound the reordering by the level at the coded size, which the codec config carries where
+	/// the catalog omits it. A source that has yet to read its size, such as one reading on in a
+	/// group the last one left, keeps the bound already resolved.
+	fn resolve(&mut self, source: &ExportSource) {
+		let Some(config) = &self.config else { return };
+		self.catalog = match source.video_config(config) {
+			Some(config) => CatalogTiming::new(&config),
+			None => CatalogTiming {
+				level_reorder: self.catalog.level_reorder,
+				..CatalogTiming::new(config)
+			},
+		};
+	}
+
+	/// Read the reorder depth from the codec config a keyframe is carried with, which is where an
+	/// in-band track first learns its size.
+	fn describe(&mut self, stream_type: StreamType, source: &ExportSource, name: &str) {
+		self.resolve(source);
+		let description = source.description();
 		if self.description.as_ref() == description {
 			return;
 		}
@@ -3060,7 +3080,7 @@ where
 			// `framerate` the publisher declares after the tables still sizes the decode clock.
 			for (name, config) in catalog.video.renditions.iter() {
 				if let Some(track) = self.program.tracks.get_mut(name).filter(|track| track.listed) {
-					track.timing.configure(config, name)?;
+					track.timing.configure(config, &track.source, name)?;
 				}
 			}
 			// A listed track drains to its own end. Once withdrawn, either a finish or a
@@ -3191,7 +3211,7 @@ where
 				}
 			};
 			track.kind = kind;
-			track.timing.configure(config, name)?;
+			track.timing.configure(config, &track.source, name)?;
 			self.refresh(name, track, pid, track_descriptors(&mpegts, name));
 		}
 		for (name, config) in catalog.audio.renditions.iter() {

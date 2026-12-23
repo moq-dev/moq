@@ -121,8 +121,8 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 					lint(r#"python3 sh/rs/c_char.py "$@""#);
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
-				// vango reads unpacked registry sources but never fetches them.
-				lint("cargo fetch --locked && vango lint");
+				lint("cargo shear --deny-warnings");
+				lint("bash sh/rs/sort.sh --check");
 				lint(
 					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
 				);

@@ -318,8 +318,8 @@ pub(super) struct Front {
 	/// route lost waits for.
 	moves: u64,
 	/// How many of those moves left the serving route winning with no takeover pending and its
-	/// claim still holding the path: the news a fetched group its route lost waits for, as it
-	/// has no copy of its own for [`Self::unstrand`] to ask again.
+	/// claim still holding the path: the news a group its route lost waits for, as
+	/// [`Self::unstrand`] asks again only for whole tracks.
 	news: u64,
 	/// Routes excluded from selection: their source ended while still advertised.
 	excluded: HashSet<u64>,

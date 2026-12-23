@@ -26,6 +26,8 @@ rs/moq-gst/src/sink/session.rs 1 the GStreamer element's tasks on its plugin run
 rs/moq-gst/src/source/imp.rs 5 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
 rs/moq-hls/src/server/mod.rs 1 0.22.x compatibility: `Server` starts the driver its caller never took (removed in 0.23 by quest/0.23/hls-server-no-tokio-spawn.md)
 rs/moq-relay/src/connection.rs 2 an io_uring worker's session handed to the shared runtime: a child the worker polled would keep it on the ring thread
+rs/moq-relay/src/listener.rs 1 one task per accepted HTTP connection, as `axum_server`'s loop did: a child of the accept loop would serialize every connection onto one thread
+rs/moq-relay/src/listener/idle.rs 1 one task per HTTP/2 stream, as hyper's own executor does: hyper hands it the stream and gives no owner to poll it
 rs/moq-relay/src/relay.rs 1 one task per accepted connection: a child of the accept loop would serialize every session onto one thread
 rs/moq-relay/src/uring.rs 5 io_uring worker tasks on the worker's own executor (accept loop, connections, session driver, pacing) beside supervision on the shared runtime, and joining worker threads, which blocks
 rs/moq-relay/src/web.rs 1 one task per `tls://` connection on the HTTPS listener: a child of the acceptor would serialize every session onto one thread

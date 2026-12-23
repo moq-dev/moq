@@ -1,6 +1,6 @@
-import { expect, onTestFinished, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
+import { hostTime, Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { Skipped, StreamCode } from "./error.ts";
@@ -976,5 +976,62 @@ test("a reached end outlives its forgotten skip", async () => {
 		expect(done(late)).toBe("done");
 		reader.close();
 		late.close();
+	});
+});
+
+test("the last track out of the pool stops its sweep", async () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
+	const open = () => {
+		const track = new cache.Track(pool, {
+			protects: () => false,
+			evict: () => {},
+			settle: () => {},
+			expireDrops: () => false,
+			holdsDrops: () => false,
+		});
+		const entry = { charge: track.charge() };
+		track.insert(entry);
+		return () => track.remove(entry);
+	};
+	const later = sleep(Duration.millis(1_200));
+	const [first, second] = [open(), open()];
+	first();
+	// The other track keeps the sweep, due every half window.
+	expect(await clock.fire()).toEqual(Instant.ZERO.saturatingAdd(Duration.millis(500)));
+	second();
+	expect(await clock.fire()).toEqual(Instant.ZERO.saturatingAdd(Duration.millis(1_200)));
+	await later;
+});
+
+// Each pair leaves a pool sweeping, then outlasts its sweep in a guarded test that installs no
+// clock, which fails if the sweep still runs. See `cache.test-util.ts`.
+describe("a sweep never outlives its test", () => {
+	const leak = () => {
+		const producer = pooled(new cache.Pool({ expiry: Duration.millis(100) }));
+		finished(producer, 1); // may expire
+		finished(producer, 1); // the live edge
+	};
+
+	const manual = new Manual();
+	test("a pool on a Manual clock is left behind", () => {
+		onTestFinished(manual.install().close);
+		leak();
+	});
+	test("a later test outlasts its sweep", async () => {
+		await manual.advance(Duration.secs(1));
+	});
+
+	// Unset when the later test is selected alone: no pool was left behind to outlast.
+	let outlasted: Promise<void> | undefined;
+	test("a pool on the host clock is left behind", () => {
+		hostTime(); // the case under test
+		leak();
+		// Due after the sweep, so the host fires it second.
+		outlasted = sleep(Duration.millis(100));
+	});
+	test("a later test outlasts its host sweep", async () => {
+		await outlasted;
 	});
 });

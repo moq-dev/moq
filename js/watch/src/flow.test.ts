@@ -118,6 +118,7 @@ test("discovery, catalog updates and independently draining audio and video", ()
 				paused: s.paused,
 				videoStalled: videoDry,
 				audioStalled: !s.muted && audioDry,
+				audioBlocked: false,
 				connectionError: s.net === "refused" ? relay : undefined,
 				broadcastError: state === "error" ? broadcast : undefined,
 			});

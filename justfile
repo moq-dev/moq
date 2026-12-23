@@ -51,10 +51,6 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
-[positional-arguments]
-kuic-landing *args:
-    python3 bench/kuic_landing.py "$@"
-
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
 bench-local *args:
@@ -98,14 +94,12 @@ bench-browser *args:
 # Install repo-wide tooling. Per-language deps install on first check.
 install:
     uv run --no-project python sh/js/install.py update
-    cargo install --locked cargo-semver-checks release-plz
-    cargo install --locked vango --git https://github.com/kixel-ai/rust2 --rev "$(uv run --no-project python -c 'import json; print(json.load(open("flake.lock"))["nodes"]["rust2"]["locked"]["rev"])')"
+    cargo install --locked cargo-shear cargo-sort cargo-semver-checks release-plz
 
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE
 # defaults to the PR base, then a main/release upstream, then origin/main.
-# Rust's test build doubles as the clippy gate, with a targeted default-media
-# lint for cfgs hidden by the device features (see sh/rs/select.sh).
+# Rust's test build doubles as the clippy gate (see sh/rs/select.sh).
 
 # Lint, compile, and test what the branch changed since BASE, plus its dependents.
 # A Rust phase that already passed here on the same inputs is skipped; CHECK_RERUN=1 runs it.
@@ -113,8 +107,7 @@ check $BASE="":
     sh/dispatch.sh check "$BASE"
 
 # The landing worker runs this gate in one job. The test build also enforces
-# clippy; a separate lint covers media tests with default features. The
-# feature matrix and optimized bindings run
+# clippy. The feature matrix, the WASI lint, and optimized bindings run
 # nightly. Missing tools fail under CI_STRICT. The host
 # land gate also sets CHECK_FAIL_FAST=1, so a failing batch stops at its first
 # failed module.

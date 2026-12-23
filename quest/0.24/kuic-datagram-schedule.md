@@ -21,4 +21,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-9Q877GBV.
 
 ## Related
 
-- [QUIC engine fast path](/quest/m4/relay-fast-path/quic-engine.md) - would replace this scheduler
+- [QUIC engine fast path](/quest/0.24/relay-fast-path/quic-engine.md) - would replace this scheduler

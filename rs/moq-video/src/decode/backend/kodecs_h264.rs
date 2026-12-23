@@ -29,6 +29,8 @@ pub(crate) struct KodecsH264 {
 /// Whether `error` costs a picture rather than the stream: damage or a missing
 /// reference, which the next keyframe restores. The rest describe a stream this
 /// decoder does not support.
+// TODO(https://github.com/moq-dev/kodecs/issues/451): replace this variant match with
+// a typed picture-loss vs stream-fatal outcome from kodecs-h264.
 fn is_picture_lost(error: Refusal) -> bool {
 	matches!(
 		error,

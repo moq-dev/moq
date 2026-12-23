@@ -59,7 +59,7 @@ fn a_chunk_of_one_sample_declares_nothing() {
 }
 
 /// An import of the test file's video track with `sps` as its parameter set.
-fn video(sps: &'static [u8], config: crate::catalog::Config) -> (Import, u32, u64) {
+fn video(sps: &'static [u8], config: crate::catalog::Config, cmaf: bool) -> (Import, u32, u64) {
 	use mp4_atom::Decode;
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
@@ -74,27 +74,28 @@ fn video(sps: &'static [u8], config: crate::catalog::Config) -> (Import, u32, u6
 		}
 	}
 	let (id, timescale) = (trak.tkhd.track_id, trak.mdia.mdhd.timescale);
-	let mut import = Import::new(broadcast, catalog.reserve()).with_cmaf(true);
+	let mut import = Import::new(broadcast, catalog.reserve()).with_cmaf(cmaf);
 	import.init(moov).unwrap();
 	(import, id, timescale.into())
 }
 
-/// Exporters read the jitter of video that declares no reorder as its reordering, so a fragment's
-/// span stays out of it.
+/// Video declares its fragments' span whether or not it declares how deep it reorders.
 #[test]
-fn only_video_declaring_its_reorder_declares_its_span() {
+fn video_declares_its_span_with_or_without_a_reorder() {
 	use crate::codec::h264::fixtures;
 	let _clock = crate::clock::mock();
-	for (sps, declares) in [(fixtures::SPS_IPB, true), (fixtures::SPS_FIELD, false)] {
-		let (mut import, id, timescale) = video(sps, Default::default());
-		let offsets: Vec<_> = (0..8).map(|sample| sample * SIZE).collect();
-		let frame = (timescale / 25) as u32;
-		let header = media_header_lasting(id, 0, frame, &offsets, SIZE as u32, Some(8 * SIZE));
-		import.decode(&header).unwrap();
-		let snapshot = import.catalog.snapshot();
-		let config = snapshot.video.renditions.values().next().unwrap();
-		assert_eq!(config.reorder.is_some(), declares);
-		assert_eq!(config.jitter, declares.then_some(Duration::from_millis(320)));
+	for (sps, reorder) in [(fixtures::SPS_IPB, Some(1)), (fixtures::SPS_FIELD, None)] {
+		for cmaf in [false, true] {
+			let (mut import, id, timescale) = video(sps, Default::default(), cmaf);
+			let offsets: Vec<_> = (0..8).map(|sample| sample * SIZE).collect();
+			let frame = (timescale / 25) as u32;
+			let header = media_header_lasting(id, 0, frame, &offsets, SIZE as u32, Some(8 * SIZE));
+			import.decode(&header).unwrap();
+			let snapshot = import.catalog.snapshot();
+			let config = snapshot.video.renditions.values().next().unwrap();
+			assert_eq!(config.reorder, reorder);
+			assert_eq!(config.jitter, Some(Duration::from_millis(320)), "cmaf: {cmaf}");
+		}
 	}
 }
 
@@ -103,7 +104,7 @@ fn only_video_declaring_its_reorder_declares_its_span() {
 fn passthrough_measures_frames_not_fragments() {
 	let _clock = crate::clock::mock();
 	let config = crate::catalog::Config::default().with_estimate_wait(Duration::from_secs(5));
-	let (mut import, id, timescale) = video(crate::codec::h264::fixtures::SPS_FIELD, config);
+	let (mut import, id, timescale) = video(crate::codec::h264::fixtures::SPS_FIELD, config, true);
 	let frame = timescale / 50;
 	for fragment in 0..80 {
 		let start = fragment * 2 * frame;
@@ -124,7 +125,7 @@ fn passthrough_measures_frames_not_fragments() {
 fn passthrough_measures_uneven_fragments() {
 	let _clock = crate::clock::mock();
 	let config = crate::catalog::Config::default().with_estimate_wait(Duration::from_secs(5));
-	let (mut import, id, timescale) = video(crate::codec::h264::fixtures::SPS_FIELD, config);
+	let (mut import, id, timescale) = video(crate::codec::h264::fixtures::SPS_FIELD, config, true);
 	let frame = timescale / 50;
 	let mut start = 0;
 	// Each fragment opens a group, and the one a second in is larger than the first.

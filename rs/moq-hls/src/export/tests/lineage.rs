@@ -34,3 +34,186 @@ async fn listing_releases_a_replaced_replacement() {
 	assert_eq!(replaced.strong_count(), 0, "none of its segments is left to list");
 	assert!(test.listed("video0", 22).await.media_sequence > 5);
 }
+
+// A new generation releases each replacement's predecessor while it holds the feed, often the last
+// reference to it, whose drop must wait for the feed: it takes the claim a watcher holds to stamp.
+#[tokio::test(start_paused = true)]
+async fn a_new_generation_releases_the_last_hold_on_a_predecessor() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut records = test.publish("video0");
+	for sequence in 0..3 {
+		records.gop(sequence);
+	}
+	test.listed("video0", 1).await;
+	test.renditions.fanout().set_generation(Some("run-1".into()));
+	let old = Arc::downgrade(&test.rendition("video0"));
+	test.catalog.video.renditions.get_mut("video0").unwrap().coded_width = Some(1280);
+	test.sync();
+	assert!(old.upgrade().is_some(), "the replacement still lists its predecessor");
+
+	test.renditions.fanout().set_generation(Some("run-2".into()));
+	assert!(old.upgrade().is_none(), "the new run kept the old one's rendition");
+}
+
+// A replacement reading a track behind the segments already listed opens only segments it will skip.
+// Replaced again, it never lists one, so it must not outlast the update that replaced it.
+#[tokio::test(start_paused = true)]
+async fn replacements_listing_nothing_are_released() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	for sequence in 100..103 {
+		media.gop(sequence);
+	}
+	test.listed("video0", 101).await;
+	let mut behind = test.publish("behind");
+	test.catalog.video.renditions.get_mut("video0").unwrap().track = Some("behind".into());
+	let mut replaced = Vec::new();
+	for index in 0..20 {
+		replaced.push(Arc::downgrade(&test.rendition("video0")));
+		resize(&mut test, 1280 + index);
+		// The first identity lists its last segment, and each replacement completes one it skips.
+		media.gop(103 + u64::from(index));
+		behind.gop(u64::from(index));
+		// Nothing renders in between: only the updates may release them.
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+	let held = replaced.iter().filter(|identity| identity.strong_count() > 0).count();
+	assert_eq!(held, 1, "only the first identity lists segments");
+	assert_eq!(numbers(&test.rendition("video0").snapshot()), [100, 101, 102]);
+}
+
+// A group off the grid may still open a segment its replacement would list, so it keeps an identity
+// waiting on it, but only until it closes without listing that segment.
+#[tokio::test(start_paused = true)]
+async fn replacements_that_waited_in_vain_are_released() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	for sequence in 0..3 {
+		media.gop(sequence);
+	}
+	test.listed("video0", 1).await;
+	let mut replaced = Vec::new();
+	for index in 0..20 {
+		replaced.push(Arc::downgrade(&test.rendition("video0")));
+		let track = format!("next{index}");
+		test.catalog.video.renditions.get_mut("video0").unwrap().track = Some(track.clone());
+		test.sync();
+		// Ends the replaced identity, whose group stays in segment 2, before this one reads its own.
+		media.finish();
+		media = test.publish(&track);
+		media.at(5_000);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+	let held = replaced.iter().filter(|identity| identity.strong_count() > 0).count();
+	assert!(
+		held <= 2,
+		"{held} held: the one listing segments and the one still waiting"
+	);
+	assert_eq!(numbers(&test.rendition("video0").snapshot()), [0, 1, 2]);
+}
+
+// Players may hold segments an identity listed before its timestamps went back and cleared them, so
+// whatever is listed next under another init starts a discontinuity, though that identity is gone.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_starts_a_discontinuity_after_a_cleared_window() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	for sequence in 10..13 {
+		media.gop(sequence);
+	}
+	test.listed("video0", 11).await;
+	// As a rewind does, which moq-net refuses on a timed track such as this one.
+	let cleared = test.rendition("video0");
+	cleared.live().clear();
+
+	// Replaced twice: the first replacement never reads any media.
+	let read = |test: &mut Groups, track: &str| {
+		test.catalog.video.renditions.get_mut("video0").unwrap().track = Some(track.into());
+		test.sync();
+	};
+	read(&mut test, "unread");
+	media.cut();
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	let window = cleared.live().window();
+	assert!(window.closed && window.segments.is_empty(), "it listed another");
+	read(&mut test, "next");
+	let mut next = test.publish("next");
+	for sequence in 13..16 {
+		next.gop(sequence);
+	}
+	let snapshot = test.listed("video0", 14).await;
+	assert_eq!(numbers(&snapshot), [13, 14]);
+	let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
+	let sequence = snapshot.discontinuity_sequence;
+	assert!(breaks[0] || sequence > 0, "{breaks:?} at {sequence}");
+}
+
+// A group still waiting to be placed has no segment number to hand over, yet the segment it may list
+// is under another init than the newest identity's.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_replacement_starts_a_discontinuity_after_an_unplaced_group() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	// Off the grid and past the next line, so once its successor starts it is segment 1.
+	let mut group = media.open(500);
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	resize(&mut test, 1280);
+	resize(&mut test, 1920);
+	let frame = vp8_frame(2_300_000, false);
+	hang::container::Frame {
+		timestamp: frame.timestamp,
+		payload: frame.payload,
+	}
+	.write_to(&mut group)
+	.unwrap();
+	group.finish().unwrap();
+	for sequence in 2..5 {
+		media.gop(sequence);
+	}
+	let snapshot = test.listed("video0", 3).await;
+	assert_eq!(numbers(&snapshot), [1, 2, 3]);
+	let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
+	assert_eq!(breaks, [false, true, false]);
+}
+
+// A rendition replaced once per segment never lists one while it is current, so with nobody
+// rendering only the updates can release the identities the window slid past.
+#[tokio::test(start_paused = true)]
+async fn replacements_listing_a_segment_each_slide_out() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	let mut replaced = Vec::new();
+	media.gop(0);
+	for sequence in 1..100 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		replaced.push(Arc::downgrade(&test.rendition("video0")));
+		resize(&mut test, 1280 + sequence as u32);
+		media.gop(sequence);
+	}
+	let held = replaced.iter().filter(|identity| identity.strong_count() > 0).count();
+	// Each lists one segment, and the newest may not have listed its own yet.
+	let listed = test.rendition("video0").snapshot().segments.len();
+	assert!(listed > 1);
+	assert!(held <= listed + 2, "{held} held for {listed} segments");
+}
+
+// A request in flight on a replacement outlives its own replacement: the playlist it renders still
+// lists every segment, so the media sequence never goes back on the next reload.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_replacement_still_lists_its_predecessors_segments() {
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	for sequence in 0..3 {
+		media.gop(sequence);
+	}
+	test.listed("video0", 1).await;
+	resize(&mut test, 1280);
+	for sequence in 3..5 {
+		media.gop(sequence);
+	}
+	let listed = numbers(&test.listed("video0", 3).await);
+	let replaced = test.rendition("video0");
+	resize(&mut test, 1920);
+	assert_eq!(numbers(&replaced.snapshot()), listed);
+	assert_eq!(numbers(&test.rendition("video0").snapshot()), listed);
+}

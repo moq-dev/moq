@@ -17,4 +17,4 @@ Public API change is breaking. Every caller drives or spawns the returned driver
 
 ## Related
 
-- [HLS follow once](/quest/m4/hls-follow-once.md) - sibling `moq_hls::Server` work
+- [HLS follow once](/quest/0.24/hls-follow-once.md) - sibling `moq_hls::Server` work

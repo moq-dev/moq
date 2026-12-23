@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use super::delivered::Delivered;
 use super::idle;
-use super::record::{Beside, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
+use super::record::{Beside, Gap, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
 use crate::ledger::{self, Ledger};
 
 use super::subscription;

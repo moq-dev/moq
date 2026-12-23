@@ -118,18 +118,20 @@ kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false
 # An exhaustive model checker for pure state machines, published from kixel-ai/klaw.
 klaw = "0.6.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
-kodecs-h264 = "0.5.1"
+# default-features off so bitstream-only users (`moq-mux`) and decode-only builds
+# (`moq-video` without `kodecs-h264-encode`) don't pull the pure-Rust encoder.
+kodecs-h264 = { version = "0.5.1", default-features = false }
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.4.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.5.0"
-# Opus, published from moq-dev/kodecs.
+# Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.2.1"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.4.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
-kodecs-srt = "0.6.1"
+kodecs-srt = "0.6.3"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
@@ -252,7 +254,7 @@ uniffi = "0.32"
 url = "2"
 usage-rs = "7.3.0"
 uuid = { version = "1.26", features = ["v7"] }
-web-transport-proto = "0.7.0"
+web-transport-proto = "0.7.1"
 web-transport-trait = "0.5"
 wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
@@ -300,6 +302,17 @@ opt-level = 3
 # `resample::tests::duration_and_samples_are_invariant_across_partitions_and_epochs`:
 # 0.9 CPU-seconds unoptimized, 0.14 optimized.
 [profile.dev.package.rubato]
+opt-level = 3
+
+# Same for the audio codecs `moq transcode` runs live: unoptimized they took a fifth of a core
+# for one stream, so a busy host delayed the sound that `just test transcode rtmp-whep` times.
+[profile.dev.package.kodecs-opus]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
 opt-level = 3
 
 # Same for zlib-rs, whose deflate/inflate hot loops use SIMD intrinsics: unoptimized,

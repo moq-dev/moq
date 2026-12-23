@@ -22,8 +22,10 @@ With `[auth] url`, the relay POSTs JSON to your auth server on each session even
 
 - **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed", "detail": "...", "root": "...", "tier": "..."}`) to reject.
 - **`attach`**: an additional credential presented [in band](#in-band-renewal) on a live session.
-- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential.
+- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries.
 - **`end`**: sent on close with duration, close reason, and byte counts.
+
+If your server or a proxy in front of it checks the relay's own Basic secret, answer a wrong one with `401` and `WWW-Authenticate: Basic`. The relay then treats your server as unavailable instead of refusing the client: new sessions fail and count as `unavailable`, while live ones stay until `expires`. Leave that header off when you reject a client's credential, or the relay keeps its live session.
 
 A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`, [`metadata`](#connection-metadata), and `link` (`"peer"` or `"upstream"`, for other relays only). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
 
@@ -127,7 +129,7 @@ Cap a session's publish or subscribe bandwidth (in bits per second) by replacing
 
 ### Path matching
 
-Grants are path prefixes relative to `root` (`foo` covers `foo` and `foo/bar`, not `foobar`; `""` covers everything). Wildcards like `*` or `**` are rejected in CLI flags and relay config.
+Grants are path prefixes relative to `root` (`foo` covers `foo` and `foo/bar`, not `foobar`; `""` covers everything). Wildcards like `*` or `**` are rejected in CLI flags and relay config. Each list in a token, key scope, or grant holds at most 1,024 prefixes; a longer one is refused.
 
 A client's dialed URL path sets its **session root**; all broadcast names are relative to it. For a grant allowing `demo`:
 
@@ -137,6 +139,12 @@ A client's dialed URL path sets its **session root**; all broadcast names are re
 | `/demo` | `demo` | everything (`""`) |
 | `/` | `""` | `demo` |
 | `/other` | refused | |
+
+| `root` | `publish` | `subscribe` | Effective publish | Effective subscribe |
+| --- | --- | --- | --- | --- |
+| `demo` | `my-stream` | `""` | `demo/my-stream` | `demo` |
+| `demo` | (none) | `""` | nothing | `demo` |
+| `""` | `""` | `""` | everything | everything |
 
 Libraries: [`moq-auth`](/lib/rs/moq-auth) (Rust) and [`@moq/auth`](/lib/js/auth) (TypeScript).
 
@@ -208,9 +216,17 @@ moq auth serve --listen 127.0.0.1:4440 \
   --tier edge --expires 1d --revalidate 1m --limits-remote 64
 ```
 
+| Presented | `--auth-public` | `--auth-url` to `moq auth serve` |
+| --- | --- | --- |
+| nothing | the public rules | `--public-*`, or refused |
+| a JWT | refused | verified, or refused |
+| a certificate | never requested: a client CA refuses to start | its rule, else `--mtls-*`, or refused |
+| a JWT and a certificate | never requested | refused |
+
 - Keys in `--key`, `--key-dir`, or `--key-set` reload automatically when files change.
 - A bad JWT is always refused; it never falls back to `--public-*`. A JWT and client certificate cannot be combined on one session.
-- Bind non-loopback addresses with `--listen-secret FILE` (sent by the relay as HTTP Basic password in `--auth-url https://relay:<secret>@auth.example.com/`). It serves plain HTTP, so put a TLS-terminating proxy in front of it for a relay on another host.
+- `--expires D` bounds grants without an expiry of their own; `--revalidate D` (minimum `1s`, requires `--expires`) re-checks live grants on that cadence; `--limits-token N` and `--limits-remote N` (require `--revalidate`) cap concurrent sessions per token and per remote address.
+- `--listen unix:///run/moq-auth.sock` serves over a Unix socket. Bind non-loopback addresses with `--listen-secret FILE` (sent by the relay as HTTP Basic password in `--auth-url https://relay:<secret>@auth.example.com/`). It serves plain HTTP, so put a TLS-terminating proxy in front of it for a relay on another host.
 - Run `moq auth serve --help` for all options.
 
 ### Migrating from the relay flags

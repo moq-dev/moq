@@ -15,6 +15,23 @@ impl RangeSet {
 		self.pred(x).is_some_and(|r| r.end > x)
 	}
 
+	/// Whether the set holds any heap
+	#[inline]
+	pub(crate) fn is_split(&self) -> bool {
+		matches!(self, Self::Tree(_))
+	}
+
+	/// At least the bytes the set holds on the heap, within a small factor.
+	///
+	/// A B-tree node holds up to 11 runs in 192 bytes, plus 96 for its children, and every node
+	/// but the root at least 5.
+	pub(crate) fn heap(&self) -> usize {
+		match self {
+			Self::Empty | Self::One(_) => 0,
+			Self::Tree(tree) => 192 + 48 * tree.len(),
+		}
+	}
+
 	/// Last run starting at or before x.
 	fn pred(&self, x: u64) -> Option<Range<u64>> {
 		match self {

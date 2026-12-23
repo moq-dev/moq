@@ -50,14 +50,14 @@ http-body = { workspace = true }
 http-cache-reqwest = { version = "1.0.0-alpha.6", features = ["manager-moka", "reqwest-middleware", "url-standard"], default-features = false }
 # Reclaims the socket under a WebSocket upgrade.
 hyper = { workspace = true }
-# `server-auto` reclaims the socket from under the auto builder `axum_server` serves with.
-hyper-util = { workspace = true, features = ["server-auto"] }
+# `server-auto` serves the web listeners, and reclaims the socket from under a WebSocket upgrade.
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
 kixel-net = { workspace = true }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
-moq-net = { workspace = true }
+moq-net = { workspace = true, features = ["_loopback"] }
 moq-stats = { workspace = true, features = ["async"] }
 # `_relay` offers the lite-07 `ietf` extension on the relay's own links.
 moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }

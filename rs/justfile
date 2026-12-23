@@ -47,15 +47,15 @@ check-test *args:
 lint *args:
     sh/xtask jobs lint "$@"
 
-# Auto-fix clippy, formatting, and manifests.
+# Auto-fix clippy/format/shear/sort.
 [positional-arguments]
 fix *args:
     bash sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
     cargo fmt --all
     rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
-    cargo fetch --locked
-    vango lint --fix
+    cargo shear --fix
     cargo hakari generate
+    bash sh/rs/sort.sh
 
 # Refresh tracked standalone Cargo.lock files, or verify them with --check.
 [positional-arguments]
@@ -84,6 +84,10 @@ check-test-changed $LIST:
 # Outside CI_STRICT it lints only those that name a platform (sh/rs/select.sh).
 cross-lint-changed $LIST:
     sh/rs/select.sh cross "$LIST"
+
+# `send-depth` for the crates a changed-file list (or `--all`) reaches.
+send-depth-changed $LIST:
+    sh/rs/select.sh send-depth "$LIST"
 
 # Like `fix`, but only the crates in a changed-file list plus their dependents.
 fix-changed $LIST:
@@ -169,7 +173,7 @@ capture *args:
 capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
-# Isolate the poll-only model with both storage backends, including dev edges.
+# Isolate the poll-only model with both storage backends, including dev edges. Nightly's `features` runs it.
 no-async:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -183,10 +187,12 @@ no-async:
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
+# Nightly's `features` runs it.
 net-fuzz:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features _fuzz --lib
 
-# Lint media tests without the device features the gate's test build enables.
+# Lint media tests without the device features the gate's test build enables,
+# which can hide unused items. Nightly's `features` runs it.
 media-defaults:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-audio -p moq-video --tests
 
@@ -282,7 +288,7 @@ c-tests *args:
 # Each shard is one of CI's parallel Features jobs, sized to finish well inside
 # its hour.
 #
-# isolated: per-crate feature subsets that a workspace build would unify away.
+# isolated: per-crate feature subsets that a workspace build would unify away, and the browser crates on WASI.
 # media: the media boundaries and their dependency absence contracts.
 # crates: no-default-features crate builds and moq-cli's capture tests.
 # lint: workspace all-features clippy and docs.
@@ -312,9 +318,13 @@ features *shards:
                 run just rs coroutines
                 run just rs quic-features --all
                 run just rs crypto-features --all
+                run just rs no-async
+                run just rs net-fuzz
+                run just rs wasm
                 ;;
             media)
                 run just rs media-features --all
+                run just rs media-defaults
                 ;;
             crates)
                 run bash sh/local.sh cargo check --locked --workspace --all-targets --no-default-features
@@ -604,9 +614,17 @@ watch-shaped:
     just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
-# flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
-send-depth:
-    bash sh/rs/send-depth.sh
+# flake's pinned nightly, or only the named crates'. `just ci` (CI_STRICT) runs those a diff
+# reaches (`send-depth-changed`); Nightly runs them all.
+[positional-arguments]
+send-depth *crates:
+    bash sh/rs/send-depth.sh "$@"
+
+# Lint the browser crates for wasm32-wasip1, or only the named ones, proving they pull in no
+# browser bindings or native I/O. Nightly's `features` runs it.
+[positional-arguments]
+wasm *crates:
+    bash sh/local.sh bash sh/rs/cross-lint.sh --wasm "$@"
 
 # Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
 # build's MIR. `just ci` (CI_STRICT) runs it when kuic is selected.
@@ -721,11 +739,6 @@ package-windows *args:
 [positional-arguments]
 package-nfpm *args:
     sh/rs/package-nfpm.sh "$@"
-
-# Generate the THIRD-PARTY-NOTICES a native artifact ships with cargo-about (see sh/notices.sh).
-[positional-arguments]
-notices *args:
-    sh/notices.sh "$@"
 
 # Build and package the moq-ffi native libraries, or only its bindings.
 [positional-arguments]

@@ -22,6 +22,13 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source test/lib/harness.sh
 harness_begin transcode "just test transcode ${ROWS[*]}"
+# Chromium times sound against picture live, so that row runs last and alone: a busy host makes it late.
+alone=()
+others=()
+for row in "${ROWS[@]}"; do
+    if [[ "$row" == rtmp-whep ]]; then alone=("$row"); else others+=("$row"); fi
+done
+ROWS=("${others[@]}" "${alone[@]}")
 for row in "${ROWS[@]}"; do harness_result "not run" suite=transcode case="$row"; done
 
 uv run --no-project python sh/js/install.py frozen
@@ -38,13 +45,13 @@ harness_spawn relay "$HARNESS_RUN/relay.log" "$HARNESS_RUN/moq-relay" test/strea
     --listen "$ADDR" --web-http-listen "$ADDR"
 harness_ready "$RELAY/certificate.sha256" 30 "$HARNESS_PID"
 
-# Generate `clip NAME SIZE FPS FILTER CODEC...`: 20 s that flash and beep each second.
+# Generate `clip NAME SIZE FPS FILTER CODEC...`: 28 s that flash and beep each second.
 # shellcheck disable=SC2329 # invoked by harness_spawn
 clip() {
     local name="$1" size="$2" fps="$3" filter="$4"
     shift 4
     ffmpeg -v error -f lavfi -i "testsrc2=size=$size:rate=$fps" \
-        -f lavfi -i "aevalsrc='0.5*sin(2*PI*1000*t)*lt(mod(t,1),0.1)':s=48000:c=mono" -t 20 \
+        -f lavfi -i "aevalsrc='0.5*sin(2*PI*1000*t)*lt(mod(t,1),0.1)':s=48000:c=mono" -t 28 \
         -vf "drawbox=color=white:t=fill:enable='lt(mod(t,1),0.1)',$filter" "$@" "$HARNESS_RUN/$name"
 }
 
@@ -62,9 +69,9 @@ play_ts() {
 # shellcheck disable=SC2329 # invoked by harness_spawn
 capture_ts() {
     play_ts "$1" &
-    # The export outlives the clip, then fails since the source's own route covers the withdrawn
-    # transcode beneath it (https://github.com/moq-dev/moq/issues/13136). check.py judges what it wrote.
-    timeout --signal INT 30 "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" export ts >"$HARNESS_RUN/$1-capture.ts" || true
+    # Exits 0 about 5 s after the transcode ends: the source's lingering route still covers its path,
+    # and the export gives it that long to serve a catalog there.
+    timeout --signal INT 40 "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" export ts >"$HARNESS_RUN/$1-capture.ts"
 }
 
 # shellcheck disable=SC2329 # invoked by harness_spawn
@@ -80,7 +87,7 @@ capture_whep() {
     bun test/interop/clients/js/whep-sync.ts "$RELAY" "$2" 640x360 30
 }
 
-# Fail a row that stalls, rather than wait on it: every clip is over in 20 s.
+# Fail a row that stalls, rather than wait on it: every clip is over in 28 s.
 # shellcheck disable=SC2329 # invoked by harness_spawn
 capture() {
     "$@" &
@@ -138,10 +145,20 @@ done
 for pid in "${makers[@]}"; do harness_wait "$pid"; done
 
 PIDS=()
+STATUSES=()
+# Wait for every capture started so far, keeping its status to grade.
+finish() {
+    local i
+    for ((i = ${#STATUSES[@]}; i < ${#PIDS[@]}; i++)); do
+        STATUSES[i]=0
+        harness_wait "${PIDS[$i]}" || STATUSES[i]=$?
+    done
+}
 for row in "${ROWS[@]}"; do
     output="$row.hang/transcode.hang"
     case "$row" in
         rtmp-whep)
+            finish
             transcode "$row" --no-video-rungs --audio-rung codec=opus
             listener rtmp
             rtmp="$LISTEN"
@@ -183,6 +200,8 @@ for row in "${ROWS[@]}"; do
     PIDS+=("$HARNESS_PID")
 done
 
+finish
+
 # What each capture must hold. The source renditions ride along where the gateway takes them.
 status=0
 for i in "${!ROWS[@]}"; do
@@ -197,7 +216,7 @@ for i in "${!ROWS[@]}"; do
         interlaced) want=(ts --video "codec=h264,size=1280x720,fps=30,rows=alike" --audio codec=ac3 --audio codec=aac) ;;
     esac
     echo "== $row"
-    if harness_wait "${PIDS[$i]}" && { [[ -z "${want[*]}" ]] ||
+    if ((STATUSES[i] == 0)) && { [[ -z "${want[*]}" ]] ||
         python3 test/transcode/check.py "$HARNESS_RUN/$row-capture.${want[0]}" "${want[@]:1}"; }; then
         [[ -n "${want[*]}" ]] || grep -E "frames in|concealed|against" "$HARNESS_RUN/$row-capture.log"
         echo "PASS $row"

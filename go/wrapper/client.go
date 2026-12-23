@@ -109,7 +109,7 @@ type ClientTLS struct {
 // (ServerConfig.QUIC). Zero and nil fields leave the choice to the library or backend.
 type QUICConfig struct {
 	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
-	// connection; zero keeps the default. MoQ opens a stream per group, and for
+	// connection, and those this end opens; zero keeps the default. MoQ opens a stream per group, and for
 	// a subscriber those arrive from the peer, so an endpoint subscribing to
 	// many tracks wants this raised.
 	MaxStreams uint64

@@ -26,6 +26,7 @@ const EDGE: LiveEdge = LiveEdge {
 	latest: Some(100),
 	largest: Some(Location { group: 100, object: 4 }),
 	next: Some(Location { group: 100, object: 5 }),
+	reported: None,
 };
 
 /// A start past the live edge is what the subscriber asked for, so it is used as given.
@@ -116,6 +117,7 @@ fn next_object_without_a_precise_edge_waits_for_the_next_group() {
 		latest: Some(100),
 		largest: None,
 		next: Some(Location { group: 101, object: 0 }),
+		reported: None,
 	};
 	let msg = subscribe(Filter::NextObject);
 	assert_eq!(
@@ -170,6 +172,7 @@ fn relative_counts_from_the_largest_group_over_an_empty_newest_group() {
 		latest: Some(1),
 		largest: Some(Location { group: 0, object: 2 }),
 		next: Some(Location { group: 0, object: 3 }),
+		reported: None,
 	};
 	let msg = subscribe(Filter::Relative(1));
 	assert_eq!(

@@ -734,8 +734,8 @@ impl Subscribe {
 	async fn run_mkv(self) -> anyhow::Result<()> {
 		let mut stdout = tokio::io::stdout();
 
-		// Mkv writes EBML + an unknown-size Segment header, then per-fragment
-		// Cluster elements. Avc3/Hev1 sources are transcoded to avc1/hvc1
+		// Mkv writes EBML + an unknown-size Segment header, then each frame's block
+		// inside unknown-size Clusters. Avc3/Hev1 sources are transcoded to avc1/hvc1
 		// shape internally (synthesizing avcC/hvcC from inline parameter sets).
 		let stream = self.stream().await?;
 		let mut mkv = moq_mux::container::mkv::Export::new(self.source, stream)

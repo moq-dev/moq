@@ -25,7 +25,7 @@ mod http_client;
 mod incoming;
 pub mod internal;
 pub mod limits;
-mod listener;
+pub mod listener;
 mod nodes;
 mod refusals;
 mod relay;

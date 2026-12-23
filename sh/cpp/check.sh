@@ -2,7 +2,8 @@
 # Build and install cpp/moq, then build the probe against the installed package
 # at C++17, at C++23, and at C++23 over bindings at C++17 through CMake, and run
 # each. Outside Windows, also builds and runs it through pkg-config at C++17
-# and compiles the doc samples and benchmark runner. The bindings compile once
+# and compiles the doc samples and benchmark runner. The C++17 build includes the
+# interop client, except under MSVC. The bindings compile once
 # per standard, and every consumer at that standard links them. CXX picks the
 # compiler on Unix; Windows uses MSVC.
 set -euo pipefail

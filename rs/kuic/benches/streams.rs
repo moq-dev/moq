@@ -6,6 +6,7 @@
 //! connection setup and dropping the remaining state outside the measurement. The
 //! reprioritize case moves streams that stay queued, never sending them. The group churn case
 //! moves and cancels send groups, one per subscription, while the rest have data queued. The
+//! control cases drain stream control frames, and poll with obsolete ones, across queue sizes. The
 //! grouped write case writes as the write size case's window case does, on a stream in a send
 //! group, so writes pass the grouped admission checks and wait in its ordered line.
 
@@ -28,7 +29,7 @@ use swole::bench;
 )]
 mod common;
 
-use common::{Pair, Setup, StreamsNow, WriteNow, payload};
+use common::{Pair, Setup, Sink, StreamsNow, WriteNow, payload};
 
 #[expect(dead_code, reason = "the scheduler benchmark exercises only its queued send paths")]
 #[path = "../src/connection/streams/schedule.rs"]
@@ -808,6 +809,84 @@ fn connection_blocked((churn, mut pair): (usize, Pair)) -> Pair {
 		stream.reset(0u32.into()).unwrap();
 	}
 	// The peer never grants credit, so no packets are exchanged.
+	pair
+}
+
+/// Transmits `control_obsolete` tries while the congestion window is spent.
+const CONTROL_POLLS: usize = 256;
+
+/// A client with `queued` streams, each owing a STREAM_DATA_BLOCKED, and its congestion window
+/// spent when `congested`.
+fn control(queued: usize, congested: bool) -> Pair {
+	const CONGESTION_WINDOW: u64 = 1 << 20;
+	let mut pair = Pair::new(Setup {
+		server_stream_receive_window: 1,
+		client_congestion_window: if congested { CONGESTION_WINDOW } else { 1 << 30 },
+		..Setup::default()
+	});
+	// Nobody reads, so no stream gets credit past the byte that spends it.
+	pair.server.sink = Sink::Ignore;
+	let ids: Vec<_> = (0..queued).map(|_| pair.open_uni(&payload(1))).collect();
+	pair.settle();
+
+	let noop = kio::Waiter::noop();
+	if congested {
+		let mut sent = 0;
+		while sent < 2 * CONGESTION_WINDOW {
+			pair.client()
+				.datagrams()
+				.send(payload(1000), Default::default())
+				.expect("room for a datagram");
+			sent += 1000;
+		}
+		let (now, mut buf) = (pair.now, Vec::new());
+		while pair.client().poll_transmit(&noop, now, 1, &mut buf).is_ready() {
+			buf.clear();
+		}
+	}
+	for id in ids {
+		let mut stream = pair.client().send_stream(id);
+		assert_eq!(stream.poll_write(&noop, &mut &b"x"[..]), Poll::Pending);
+		if congested {
+			// Makes the frame just queued obsolete
+			stream.finish().expect("open");
+		}
+	}
+	pair
+}
+
+fn control_live(queued: usize) -> Pair {
+	control(queued, false)
+}
+
+fn control_congested(queued: usize) -> Pair {
+	control(queued, true)
+}
+
+/// Write a STREAM_DATA_BLOCKED for each queued stream, so a cost per frame that grows with the
+/// queue shows as a slope.
+#[bench(args = [16, 256, 4096], setup = control_live, items = |queued: usize| queued)]
+fn control_drain(mut pair: Pair) -> Pair {
+	let (now, mut buf) = (pair.now, Vec::with_capacity(64 << 10));
+	while pair
+		.client()
+		.poll_transmit(&kio::Waiter::noop(), now, 1, &mut buf)
+		.is_ready()
+	{
+		buf.clear();
+	}
+	pair
+}
+
+/// Try to transmit with the congestion window spent, after each queued stream finished and so
+/// made its STREAM_DATA_BLOCKED obsolete, which must not cost each try a walk of them.
+#[bench(args = [16, 256, 4096], setup = control_congested, items = |_: usize| CONTROL_POLLS)]
+fn control_obsolete(mut pair: Pair) -> Pair {
+	let (now, mut buf) = (pair.now, Vec::new());
+	for _ in 0..CONTROL_POLLS {
+		let polled = pair.client().poll_transmit(&kio::Waiter::noop(), now, 1, &mut buf);
+		assert!(polled.is_pending(), "the congestion window has room");
+	}
 	pair
 }
 

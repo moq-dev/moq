@@ -47,6 +47,8 @@ struct Entry {
 }
 
 enum Phase {
+	/// The decider has yet to answer. A push is kept for the session, which lists once admitted.
+	Admitting,
 	Admitted,
 	Established {
 		/// Weak, so the table never keeps a finished session's transport open.
@@ -110,6 +112,14 @@ impl Sessions {
 }
 
 impl Registration {
+	/// The decider admitted the session, which starts now.
+	pub(crate) fn admitted(&self) {
+		let started = kio::clock::wall();
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
+		(entry.started, entry.phase) = (started, Phase::Admitted);
+	}
+
 	pub(crate) fn closed(&self) {
 		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
 		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
@@ -151,12 +161,23 @@ impl Registry {
 
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
+		self.insert(request, Phase::Admitted)
+	}
+
+	/// Track a session the decider is about to be asked about, until the returned guard is
+	/// dropped. A push from here on reaches the session once it is
+	/// [`admitted`](Registration::admitted).
+	pub(crate) fn admitting(&self, request: Request) -> Registration {
+		self.insert(request, Phase::Admitting)
+	}
+
+	fn insert(&self, request: Request, phase: Phase) -> Registration {
 		let handle = Handle::default();
 		// Allocated before the node-wide lock is taken.
 		let entry = Box::new(Entry {
 			request,
 			started: kio::clock::wall(),
-			phase: Phase::Admitted,
+			phase,
 			handle: handle.clone(),
 		});
 		// Process-wide so an activity id from another relay can never select this session.
@@ -187,13 +208,14 @@ impl Registry {
 			.entries
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
-			.map(|entry| {
+			.filter_map(|entry| {
 				let (session, closed) = match &entry.phase {
+					Phase::Admitting => return None,
 					Phase::Admitted => (None, None),
 					Phase::Established { session, .. } => (Some(session.clone()), None),
 					Phase::Closed(at) => (None, Some(*at)),
 				};
-				(View::from_session(&entry.request, entry.started, closed), session)
+				Some((View::from_session(&entry.request, entry.started, closed), session))
 			})
 			.collect();
 		matched
@@ -208,7 +230,8 @@ impl Registry {
 	}
 
 	/// Nudge every matching session and return their ids, in the order they
-	/// currently sit in the table.
+	/// currently sit in the table. A session still being admitted is one of them, though
+	/// [`list`](Self::list) leaves it out: it re-checks once admitted.
 	pub fn revalidate(&self, filter: &Filter) -> Vec<String> {
 		let mut ids = Vec::new();
 		for entry in self

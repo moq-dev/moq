@@ -151,6 +151,63 @@ test("mounting leaves the inline style to the page", async () => {
 	}
 });
 
+test("the rendered size steers selection only while the page sets no width or height", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	let resize = (_width: number, _height: number) => {};
+	using _dom = stubGlobals({
+		window: { devicePixelRatio: 2 },
+		ResizeObserver: class extends Observer {
+			constructor(callback: (entries: unknown[]) => void) {
+				super();
+				resize = (width, height) => callback([{ contentRect: { width, height } }]);
+			}
+		},
+	});
+	const el = new MoqWatch();
+	el.getBoundingClientRect = () => ({ width: 100, height: 50 }) as DOMRect;
+	const { target } = el.controls.video;
+	const selected = el.video.source.in.target;
+	try {
+		// Set before mount: neither mounting nor resizing touches it, and a partial cap stays partial.
+		target.set({ width: 1280 });
+		el.connectedCallback();
+		await yieldNow();
+		expect(selected.peek()).toEqual({ width: 1280 });
+		resize(200, 100);
+		expect(selected.peek()).toEqual({ width: 1280 });
+
+		// Cleared: the latest rendered size applies, without being written into the page's control.
+		target.set(undefined);
+		expect(selected.peek()).toEqual({ width: 400, height: 200 });
+		expect(target.peek()).toBeUndefined();
+
+		// Set after mount.
+		target.set({ height: 720 });
+		resize(300, 150);
+		expect(selected.peek()).toEqual({ height: 720 });
+
+		// Other budgets combine with the rendered size, notifying selection as it changes.
+		target.set({ pixels: 1000 });
+		expect(selected.peek()).toEqual({ pixels: 1000, width: 600, height: 300 });
+		const changed = selected.changed();
+		resize(50, 100);
+		expect(await changed).toEqual({ pixels: 1000, width: 100, height: 200 });
+
+		// Pinning a rendition and returning to Auto, as the quality menu does, keeps tracking.
+		target.set(undefined);
+		target.update((prev) => ({ ...prev, name: "hd" }));
+		target.update((prev) => ({ ...prev, name: undefined }));
+		resize(10, 20);
+		expect(selected.peek()).toEqual({ name: undefined, width: 20, height: 40 });
+
+		el.disconnectedCallback();
+		expect(selected.peek()).toEqual({ name: undefined });
+	} finally {
+		el.close();
+	}
+});
+
 test("one lent connection drives several elements, and closing one leaves it to the rest", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");

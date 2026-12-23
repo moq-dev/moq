@@ -156,7 +156,7 @@ as given:
   still need Screen Recording permission in either mode, as any
   ScreenCaptureKit capture does. The Mac tests
   cover both modes.
-  [The foreground app](/quest/m4/capture-foreground.md) takes the same mode,
+  [The foreground app](/quest/0.23/capture-foreground.md) takes the same mode,
   so one permission serves both.
 
 Tests, sized to what each runner has:

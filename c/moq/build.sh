@@ -69,18 +69,11 @@ cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTAL
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --config Release --prefix "$PACKAGE_DIR"
 
-# The workspace's dual license, plus the notices of the third-party code the moq-ffi
-# staticlib links, which binary redistributions must carry: the prebuilt input's own
-# when one is linked, else those of this tree's `cargo build-ffi` (its `openh264`).
-for license in LICENSE-MIT LICENSE-APACHE; do
-    cp "$SCRIPT_DIR/../../$license" "$PACKAGE_DIR/$license"
+# The workspace's dual license, plus the notices of Opus (kodecs-opus), jpeg-encoder's
+# IJG code, and OpenH264 that the moq-ffi staticlib links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG LICENSE-OPENH264:LICENSE-OPENH264; do
+    cp "$SCRIPT_DIR/../../${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
-if [[ -n "$FFI_DIR" ]]; then
-    python3 "$SCRIPT_DIR/../../sh/cpp/ffi.py" notices --directory "$FFI_DIR" --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
-else
-    "$SCRIPT_DIR/../../sh/notices.sh" generate --crate moq-ffi --features openh264 --target "$TARGET" \
-        --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
-fi
 
 # A placeholder the configure step missed would reach a consumer's linker as a literal.
 # Comments are skipped: configure_package_config_file names @PACKAGE_INIT@ in one.

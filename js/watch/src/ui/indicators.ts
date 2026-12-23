@@ -15,6 +15,7 @@ type Input = {
 	codec?: { kind: "video" | "audio"; names: string[] };
 	videoStalled: boolean;
 	audioStalled: boolean;
+	audioBlocked: boolean;
 };
 
 type Badge = { variant: "live" | "loading" | "connecting" | "error"; text: string };
@@ -33,7 +34,8 @@ function badge({ url, connection, broadcast, videoError }: Input): Badge | undef
 
 // What a viewer sees. The live badge describes the broadcast and can coexist with the spinner.
 export function indicators(input: Input) {
-	const { broadcast, videoStalled, audioStalled, paused, codec, connectionError, broadcastError, videoError } = input;
+	const { broadcast, videoStalled, audioStalled, audioBlocked, paused, codec } = input;
+	const { connectionError, broadcastError, videoError } = input;
 	const online = broadcast === "loading" || broadcast === "live";
 	let unsupported: string | undefined;
 	if (broadcast === "unsupported") unsupported = "Update your player to watch this broadcast";
@@ -61,7 +63,9 @@ export function indicators(input: Input) {
 			!paused &&
 			!videoError &&
 			codec?.kind !== "video" &&
-			(broadcast === "loading" || videoStalled || audioStalled),
+			// Audio the browser blocks waits on the viewer, not on data.
+			(broadcast === "loading" || videoStalled || (audioStalled && !audioBlocked)),
+		audioBlocked: audioBlocked && online && !paused && !refused && !unsupported,
 		offline: broadcast === "offline",
 		failed,
 		refused,
@@ -104,12 +108,15 @@ export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 			paused: effect.get(controls.paused),
 			codec,
 			videoStalled: !!effect.get(video.source.out.config) && effect.get(video.out.stalled),
-			// The ring starts stalled and drains when disabled. Only downloaded audio can buffer.
+			// The ring starts stalled and drains when disabled. Only downloaded audio can buffer, so
+			// not audio that failed.
 			audioStalled:
 				effect.get(audio.in.enabled) &&
 				!!effect.get(audio.source.out.config) &&
+				!effect.get(audio.out.error) &&
 				effect.get(controls.delay) !== "instant" &&
 				effect.get(audio.out.stalled),
+			audioBlocked: effect.get(audio.blocked),
 		});
 	});
 }

@@ -9,6 +9,9 @@
 //! with sends outstanding and none acknowledged. A cut either way is found within three intervals of
 //! the last proof. ACK progress restarts the two intervals even while older packets stay queued on a
 //! congested path. Only the idle timeout closes a quiet peer.
+//!
+//! A peer advertising a shorter idle timeout than ours shortens the interval we probe at, never the
+//! one it turns stale by, which comes from our own settings.
 
 use crate::{Duration, Instant, Side};
 

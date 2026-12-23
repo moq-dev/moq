@@ -56,5 +56,5 @@ rollback restarts the draining slot cold instead. The work stays on branch
 
 ## Related
 
-- [Keep cluster routes for sessions that stay on a draining relay](/quest/m4/relay-handoff-routes.md) - cross-generation internal peer link during overlap
+- [Keep cluster routes for sessions that stay on a draining relay](/quest/0.22.x/relay-handoff-routes.md) - cross-generation internal peer link during overlap
 - [Keep WebRTC flows across a relay handoff](/quest/parked/relay-handoff-webrtc.md) - shared-port non-QUIC UDP forwarding across generations

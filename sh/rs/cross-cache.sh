@@ -33,7 +33,8 @@ jq -se '
 ' "${sessions[-1]}"
 
 # A cache hit on moq-msf itself can hide an unloadable dependency.
-sysroot=$(nix build --no-link --print-out-paths .#rust-cross)
+# Root the toolchain so a store collection cannot delete it mid-run.
+sysroot=$(nix build --out-link "$CARGO_TARGET_DIR/nix-rust-cross" --print-out-paths .#rust-cross)
 for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
     deps="$cross/$target/debug/deps"
     serde=("$deps"/libserde-*.rmeta)

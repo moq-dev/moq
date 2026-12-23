@@ -18,7 +18,7 @@ Its decoders and driver are [fuzzed](fuzz/README.md).
 ## Routing model checks
 
 Run the ordinary Rust tests with `just rs test -p kixel-net --lib`. To isolate the
-models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots)'`.
+models, add `-E 'test(multicast_search) | test(remote_floor) | test(turnover) | test(coalesced_snapshots) | test(copies)'`.
 The three larger, ignored meshes run in `just test route-sweep`.
 These are bounded checks of the Rust machines. The unbounded route algebra
 has a [separate proof](verify/route-algebra/README.md).
@@ -50,6 +50,13 @@ has a [separate proof](verify/route-algebra/README.md).
   Another uses the same epoch on both streams and races staleness, recovery
   and either close. The driver confirms service immediately. A flush can
   split any receive burst and is weakly fair while outstanding.
+- `copies` takes one router through every order in which client, grant and
+  mesh sessions start, end and lose one claim filed at two nested paths,
+  turn draining, and close and reopen. A flat list of claims says what an end
+  closes. What the announcing relay holds, its clients' claims included, is
+  served until it lets go, and a copy held back stays hidden until its holder
+  lets it go. The clock never moves and every claim is at one
+  epoch, so the search needs no bound on churn.
 - `coalesced_snapshots` partitions each short input sequence into every
   possible flush and interleaves individual pops and mute. One origin and
   one claim exercise route resets, revisions, scoped restarts, revocation

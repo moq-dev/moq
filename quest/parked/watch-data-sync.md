@@ -23,7 +23,7 @@ releases it.
 - This replaces the sync code a web frontend writes today to hold KLV or
   MAVLink telemetry back to the video playhead.
 - Register with `Sync` where it runs when this starts. It no longer waits on
-  the [watch worker](/quest/m4/watch-worker.md), which moves `Sync` but
+  the [watch worker](/quest/0.24/watch-worker.md), which moves `Sync` but
   changes nothing this reader needs; whichever lands second adapts.
 
 Moved to m5 2026-11-12 (maintainer, /quest-audit): no named consumer, since that workaround exists.

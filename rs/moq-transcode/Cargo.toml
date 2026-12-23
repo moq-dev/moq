@@ -24,6 +24,9 @@ nvidia = ["moq-video/nvidia"]
 # Software H.264 encode/decode through moq-video's vendored OpenH264 backend.
 # Off by default; enable it in release builds.
 openh264 = ["moq-video/openh264"]
+# Pure-Rust software H.264 encoder through moq-video's `kodecs-h264-encode` feature.
+# Off by default; decoding stays enabled by default.
+kodecs-h264-encode = ["moq-video/kodecs-h264-encode"]
 # Intel/AMD VAAPI hardware codecs (Linux; libva dlopen'd at runtime, and
 # kodecs-vaapi checks its bindings in, so nothing is needed on the build host).
 vaapi = ["moq-video/vaapi"]

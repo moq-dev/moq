@@ -903,13 +903,15 @@ fn own_batch_overlong_claim_only_affects_itself() {
 }
 
 /// Ending a claim under `me` whose `withdraw` holds a stale copy queued under `me_marked`
-/// in the same `restate_batch` withdraws the copy rather than republishing it as live.
+/// in the same `restate_batch` withdraws the copy rather than republishing it as live. Both
+/// came from a peer, since what a client gave stands until it ends it.
 #[test]
 fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	let (node, _clock) = node();
 	let peer = routing_peer(&node, 1, 2);
 	let me = node.me();
 	let me_marked = NodeName { marked: true, ..me };
+	let [unmarked, marked] = [false, true].map(|marked| Filing { marked, remote: true });
 
 	let identity: Identity = "x".parse().unwrap();
 	let root: Broadcast = (Path::new("live").unwrap(), identity.clone());
@@ -927,16 +929,16 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	};
 
 	node.own_batch([
-		(Filing::default(), root.clone(), claim(0, 1)),
-		(MARKED, copy.clone(), claim(1, 1)),
+		(unmarked, root.clone(), claim(0, 1)),
+		(marked, copy.clone(), claim(1, 1)),
 	]);
 	let _ = claim_batches(&peer);
 
 	// Ending `root` on `me` holds `copy` on `me_marked` via `withdraw`; the queued cost
 	// update for `copy` in the same batch must not resurrect it as `Live`.
 	node.own_batch([
-		(Filing::default(), root.clone(), Change::Ended),
-		(MARKED, copy.clone(), claim(1, 5)),
+		(unmarked, root.clone(), Change::Ended),
+		(marked, copy.clone(), claim(1, 5)),
 	]);
 
 	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())

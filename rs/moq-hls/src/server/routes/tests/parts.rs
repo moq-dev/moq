@@ -119,6 +119,94 @@ impl Live {
 	}
 }
 
+// A takeover stops cutting the replaced run's segments, so it wakes a reload held for the last one.
+// Nothing here awaits after the window ends, so its last segment stays uncut.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_wakes_a_held_final_reload() {
+	struct Woken(std::sync::atomic::AtomicBool);
+	impl std::task::Wake for Woken {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+		}
+	}
+
+	let live = Live::new().await;
+	let rendition = live.rendition().await;
+	let _demand = rendition.request(true);
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	// As a track that ends cleanly leaves its window.
+	rendition.end();
+	rendition.close();
+	let woken = Arc::new(Woken(Default::default()));
+	let waker = woken.clone().into();
+	let mut context = Context::from_waker(&waker);
+	let mut held = std::pin::pin!(rendition.last_cut());
+	assert!(held.as_mut().poll(&mut context).is_pending(), "held for the last cut");
+	rendition.cut();
+	assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(held.as_mut().poll(&mut context).is_ready());
+}
+
+// The last segment's bytes may never arrive. The final playlist then answers without its parts,
+// rather than failing the reload that was held as the track ended or holding a later one.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_last_cut_still_answers_the_final_playlist() {
+	let live = Live::new().await;
+	let media = format!("/live/@{AT}/video/video0/media.m3u8");
+	let rendition = live.rendition().await;
+	let _demand = rendition.request(true);
+	let next = format!("{media}?_HLS_msn=1");
+	let mut held = std::pin::pin!(oneshot(live.app.clone(), &next));
+	assert!(futures::poll!(held.as_mut()).is_pending());
+	// End it just before the reload's own deadline, which must not turn the answer into a 503.
+	let target = Duration::from_secs(rendition.target_duration());
+	kio::clock::sleep(target * 3 - Duration::from_millis(100)).await;
+	assert!(futures::poll!(held.as_mut()).is_pending());
+	rendition.stall_cuts();
+	rendition.end();
+	rendition.close();
+	let start = kio::clock::now();
+	let held = held.await;
+	assert!(start.elapsed() <= Duration::from_millis(100), "{:?}", start.elapsed());
+	let start = kio::clock::now();
+	let later = oneshot(live.app.clone(), &media).await;
+	assert_eq!(start.elapsed(), target);
+	for response in [held, later] {
+		assert_eq!(response.status(), StatusCode::OK);
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert!(body.ends_with(b"#EXT-X-ENDLIST\n"));
+	}
+}
+
+// Labeling a run after its track ended keeps the listed rows, and their parts with them, so its
+// reloads still answer at once.
+#[tokio::test(start_paused = true)]
+async fn a_generation_after_the_end_keeps_the_final_parts() {
+	let live = Live::new().await;
+	let broadcaster = live.server.broadcaster("live").await.unwrap();
+	broadcaster.set_generation(Some("run-1")).unwrap();
+	let mut media = live.media;
+	frames(&mut media, 3_000, 5_800);
+	let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+	let _demand = rendition.request(true);
+	let _finished = media.finish().unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let parts = || {
+		assert!(rendition.poll_last_cut(&kio::Waiter::noop()).is_ready());
+		let low_latency = rendition
+			.known_playlist_target()
+			.map(|hold_back| LowLatency { hold_back, skip: false });
+		let (body, _) = rendition.render_playlist(None, low_latency).unwrap().unwrap();
+		assert!(body.ends_with("#EXT-X-ENDLIST\n"), "{body}");
+		body.lines().filter(|line| line.starts_with("#EXT-X-PART:")).count()
+	};
+	let before = parts();
+	assert!(before > 0);
+	broadcaster.set_generation(Some("run-2")).unwrap();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert_eq!(parts(), before);
+}
+
 // A segment still open streams each part as it is cut, and its stream is the segment once listed.
 #[tokio::test(start_paused = true)]
 async fn an_open_segment_streams_part_by_part() {

@@ -11,7 +11,7 @@ Non-goals: `player.out.quality` telemetry (next quest), `player.echo`, failed-jo
 Decided 2026-12-22 (maintainer, `/quest-import` of [moq-dev/moq#12923](https://github.com/moq-dev/moq/issues/12923) and [moq-dev/moq#12926](https://github.com/moq-dev/moq/issues/12926)):
 - ✅ Split combined playback state (`player.out.state`) as child 2 after `audio.out.blocked` and before `player.out.quality` (rejected: all-at-once; combined state alone without quality).
 - ✅ Fold the `#12926` "`LIVE` badge while paused/rewound" bullet here (`## Related` to `#12926`; the resize+docs quest in another PR owns `## Closes` for `#12926`).
-- ✅ Report a failed catalog as failed (`"error"` with `broadcast.out.error` set) rather than offline, and design `player.out.state` as plain serializable data (no `Error` instances or DOM nodes) ready for `/quest/m4/plan-watch-worker.md`, able to absorb retry/error display from `#12920`/`#12922`.
+- ✅ Report a failed catalog as failed (`"error"` with `broadcast.out.error` set) rather than offline, and design `player.out.state` as plain serializable data (no `Error` instances or DOM nodes) ready for `/quest/0.24/plan-watch-worker.md`, able to absorb retry/error display from `#12920`/`#12922`.
 - ✅ Model `PlayerState` as a discriminated union whose variants carry their own data (per `AGENTS.md`), rejected: a flat bag of independent booleans/strings (permits impossible states like `offline && buffering`) or keeping orthogonal UI flags (`audioBlocked`, `live`, `videoHidden`) on separate side-signals (violates driving the built-in UI solely from `player.out.state`).
 - ✅ Add an optional `connection` input on `PlayerInput` (a narrow structural `Getter` slice of `Moq.Connection` covering `url`, `status`, `error`, `failure`, `probe`, `sample`, and `transport`, wired from `<moq-watch>`'s `out.connection`): keeps `0.22` additive, gives headless `Player` callers full connection/retry state and transport quality, and degrades cleanly to origin/broadcast/media state when omitted (rejected: keeping `Player` connection-free and overlaying in `<moq-watch>` only).
 
@@ -43,7 +43,7 @@ Implementation guidance:
     - `{ kind: "failed"; paused: boolean; source: "connection" | "broadcast" | "catalog" | "video" | "audio" | "renderer"; message: string; retrying?: boolean }`
   - Carrying `paused: boolean` on `idle`, `connecting`, `offline`, `loading`, `unsupported`, and `failed` preserves shipped UI behavior whenever a player mounts paused (including before `url` is set) or enters a non-playing/error state while paused (center play button stays shown, buffering spinner stays hidden while paused, chrome stays pinned, and the status indicator still displays) without `<moq-watch-ui>` reading `controls.paused` directly.
   - Precedence order: `idle` (disabled / no URL) -> `unsupported` / `failed` from the connection, then the broadcast/catalog -> `connecting` -> `offline` -> `unsupported` / `failed` from the primary media source/decoder (per `primary()` in `js/watch/src/ui/components/primary.ts`) or renderer -> `loading` -> `paused` -> `buffering` -> `playing`. Media and renderer errors rank below `offline` because they can outlive the broadcast, and the shipped UI shows media errors only while it is `loading` or `live` (`js/watch/src/ui/indicators.ts:36-55`). Only primary media (video when video renditions exist, else audio) or the renderer produces top-level `unsupported`/`failed`; a non-primary media failure (such as an audio decoder error or unsupported audio codec while video plays) is carried in `secondaryError` on `paused`/`buffering`/`playing` so playing video is never hidden behind an audio error. Blocked autoplay (`audio.out.blocked`) never promotes `"playing"` into `"buffering"`.
-  - Add required `blocked: Getter<boolean>` on `Audio.DecoderOutput` (promoting the internal signal from [audio-blocked](/quest/0.22.0/audio-blocked.md)) and required `state: Getter<PlayerState>` on `PlayerOutput` and `<moq-watch>`'s `out` directly in `0.23` (no optional `?` additive shims).
+  - Add required `blocked: Getter<boolean>` on `Audio.DecoderOutput` (promoting the `@internal` `Audio.Decoder.blocked` signal) and required `state: Getter<PlayerState>` on `PlayerOutput` and `<moq-watch>`'s `out` directly in `0.23` (no optional `?` additive shims).
 - **Drive `<moq-watch-ui>` solely from `player.out.state` (`js/watch/src/ui/`)**:
   - Replace `observeIndicators` and direct status/error/paused/visibility reads across `js/watch/src/ui/element.ts` and `components/{live-badge,buffering-indicator,center-play,offline-indicator,refused-indicator,unsupported-indicator,failed-indicator,hidden-indicator}.ts` (plus the `"Tap for sound"` component from child 1) with pure rendering of `watch.out.state`.
   - Keep the Retry buttons as actions chosen by `state`: `failed` with `source: "connection"` calls `retry()` on the current `watch.out.connection`, and with `source: "video"` calls `watch.video.retry()`. Keep the shipped viewer text ("Could not connect", "Could not play this video") rather than showing the raw `message`.
@@ -57,11 +57,7 @@ Implementation guidance:
 
 Public API: breaking (`Audio.DecoderOutput.blocked: Getter<boolean>`, `PlayerOutput.state: Getter<PlayerState>`, `<moq-watch>` `out.state: Getter<PlayerState>`, `PlayerState` type, and optional `PlayerInput.connection` in `@moq/watch` / `@moq/watch/element`). Wire: none.
 
-## Required
-
-- [Report autoplay-blocked audio as audio.out.blocked](/quest/0.22.0/audio-blocked.md) - provides `audio.out.blocked` so `player.out.state` distinguishes blocked autoplay from buffering
-
 ## Related
 
 - [#12926](https://github.com/moq-dev/moq/issues/12926) - owns the `LIVE` badge while paused or rewound bullet; resize and docs stay with the quest closing `#12926`
-- [Plan: where the watch worker lives and who spawns it](/quest/m4/plan-watch-worker.md) - `player.out.state` stays plain serializable data so it can cross a worker signal bridge
+- [Plan: where the watch worker lives and who spawns it](/quest/0.24/plan-watch-worker.md) - `player.out.state` stays plain serializable data so it can cross a worker signal bridge

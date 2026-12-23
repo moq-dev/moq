@@ -26,30 +26,15 @@ pub use sink::ConnectionStatus;
 /// The media container selected by the `moqsink` `container` property.
 pub use sink::MediaContainer;
 
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::EnvFilter;
-
 /// Registers `moqsink` and `moqsrc` with `plugin` and installs a stderr tracing subscriber
-/// filtered by `RUST_LOG`, unless the host process already installed one.
+/// filtered by `RUST_LOG`, unless the host process already installed one. The `log` crate's logger
+/// is left for the host to set.
 pub fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
 	sink::register(plugin)?;
 	source::register(plugin)?;
 
-	let filter = EnvFilter::builder()
-		.with_default_directive(LevelFilter::INFO.into())
-		.from_env_lossy() // Allow overriding with RUST_LOG
-		.add_directive("h2=warn".parse().unwrap())
-		.add_directive("moq_tokio::quic::driver=info".parse().unwrap())
-		.add_directive("tracing::span=off".parse().unwrap())
-		.add_directive("tracing::span::active=off".parse().unwrap());
-
-	let logger = tracing_subscriber::FmtSubscriber::builder()
-		.with_writer(std::io::stderr)
-		.with_env_filter(filter)
-		.finish();
-
 	// An embedding application that installed its own subscriber keeps it.
-	let _ = tracing::subscriber::set_global_default(logger);
+	let _ = moq_tokio::Log::default().init_tracing();
 	Ok(())
 }
 

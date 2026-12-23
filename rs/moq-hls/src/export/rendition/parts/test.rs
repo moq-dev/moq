@@ -1,5 +1,13 @@
 use super::*;
 
+impl Rendition {
+	/// Stop cutting parts, as when a segment's bytes stall, while still following the window.
+	pub(crate) fn stall_cuts(&self) {
+		let stalled = self.fanout.spawn(|_: &kio::Waiter| Poll::Pending);
+		self.watcher.lock().unwrap().parts = Some(stalled);
+	}
+}
+
 #[test]
 fn missing_entries_are_outside_the_cutting_horizon() {
 	let index = Index {

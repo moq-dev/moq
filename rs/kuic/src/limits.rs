@@ -17,8 +17,12 @@ use crate::{Duration, MAX_STREAM_COUNT, VarInt};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-	/// Max concurrent streams the peer may open, applied to each direction: this many
+	/// Max concurrent streams each side may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
+	///
+	/// The peer hears it as its limit, and an open here waits on it as well as on the peer's. A
+	/// stream counts until all its state is gone, which waits for the peer to acknowledge how
+	/// it ended.
 	pub max_streams: Option<NonZeroU64>,
 	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
 	/// 1 MiB on kuic's mux
@@ -33,7 +37,14 @@ pub struct Limits {
 	/// monopolize receive buffers. Changed on a live connection, it applies as each stream's
 	/// credit is next extended.
 	pub stream_receive_window: Option<NonZeroU64>,
-	/// Cap on unacknowledged outgoing data, in bytes
+	/// Cap on outgoing data held until the peer acknowledges it, in bytes
+	///
+	/// Data counts until the buffer it was written from is released, and so does tracking which
+	/// parts of it the peer acknowledged or the network lost. A [`Bytes`](bytes::Bytes) the caller
+	/// sliced from a larger buffer counts by its own length, not that buffer's.
+	///
+	/// A full window blocks new writes. Tracking many separate ranges of data already written can
+	/// exceed it for a while, until the peer acknowledges more.
 	pub send_window: Option<NonZeroU64>,
 	/// Cap on what the peer sends, held by pacing its connection credit
 	///
@@ -58,6 +69,9 @@ pub struct Limits {
 	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
+	///
+	/// A peer advertising a shorter idle timeout than ours is probed sooner but turns stale no sooner.
+	/// Where we set none, one advertising a long timeout is probed no later than at the default's.
 	pub ping_interval: Option<Duration>,
 }
 

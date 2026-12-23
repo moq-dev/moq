@@ -184,7 +184,7 @@ impl kio::Task for Fetching {
 						.with_range(self.options.options.frame_start..)
 						.with_end(self.options.end);
 					let handoff = group.handoff();
-					let news = Some(asked.news);
+					let news = asked.news;
 					let filled = group.filled();
 					Poll::Ready(Ok(group.with_recover(Recover {
 						key: self.key,

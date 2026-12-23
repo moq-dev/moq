@@ -27,7 +27,8 @@ const watch = {
 	audio: {
 		in: { enabled: new Signal(true) },
 		source: { out: { config: new Signal({ codec: "opus" }) } },
-		out: { stalled: new Signal(!video) },
+		out: { stalled: new Signal(!video), error: new Signal(undefined) },
+		blocked: new Signal(false),
 	},
 	video: {
 		source: {

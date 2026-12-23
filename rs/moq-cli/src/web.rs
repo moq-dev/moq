@@ -42,22 +42,21 @@ pub async fn serve(
 	app: Router,
 	tls: Option<Arc<rustls::ServerConfig>>,
 ) -> anyhow::Result<()> {
-	let service = app.into_make_service();
-	match tls {
-		Some(config) => {
-			let config = axum_server::tls_rustls::RustlsConfig::from_config(config);
-			axum_server::from_tcp_rustls(listener, config)?.serve(service).await?;
-		}
-		None => {
-			axum_server::from_tcp(listener)?.serve(service).await?;
-		}
+	let mut server = moq_relay::listener::Server::tcp(listener);
+	if let Some(config) = tls {
+		server = server.with_tls(config);
 	}
-	Ok(())
+	Ok(server.serve(app).await?)
 }
 
 /// Serve the `/certificate.sha256` self-signed fingerprint over HTTP, so an
-/// `http://` client can pin a `--listen` server's generated cert.
-pub async fn run_web(bind: moq_tokio::listen::Bind, certificates: moq_tokio::tls::Certificates) -> anyhow::Result<()> {
+/// `http://` client can pin a `--listen` server's generated cert. `timeout` is the
+/// `--listen-timeout` its other connections get.
+pub async fn run_web(
+	bind: moq_tokio::listen::Bind,
+	certificates: moq_tokio::tls::Certificates,
+	timeout: Option<std::time::Duration>,
+) -> anyhow::Result<()> {
 	let listen = tokio::net::lookup_host(bind.to_string())
 		.await
 		.with_context(|| format!("invalid listen address {bind}"))?
@@ -85,10 +84,10 @@ pub async fn run_web(bind: moq_tokio::listen::Bind, certificates: moq_tokio::tls
 	// Dual-stack so the cert endpoint answers over IPv4 too, even on Windows
 	// where `[::]` is IPv6-only by default.
 	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind web listener at {listen}"))?;
-	let server = axum_server::from_tcp(listener)?;
-	server.serve(app.into_make_service()).await?;
-
-	Ok(())
+	Ok(moq_relay::listener::Server::tcp(listener)
+		.with_timeout(timeout)
+		.serve(app)
+		.await?)
 }
 
 #[cfg(test)]

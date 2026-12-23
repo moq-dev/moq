@@ -1979,13 +1979,22 @@ export async function decodeSubscribeResponse(r: Reader, version: Version): Prom
  * SUBSCRIBE_START, so a subscriber applying a burst of them can take the next before applying.
  */
 export function startBuffered(r: Reader, version: Version): boolean {
+	return buffered(r, version, [0x4]);
+}
+
+/** Like {@link startBuffered}, but for a SUBSCRIBE_DROP or SUBSCRIBE_OLD. */
+export function dropBuffered(r: Reader, version: Version): boolean {
+	return buffered(r, version, [0x2, 0x5]);
+}
+
+function buffered(r: Reader, version: Version, types: readonly number[]): boolean {
 	if (!hasRanges(version)) return false;
-	const start = r.tryPeek((c) => {
-		if (c.u53() !== 0x4) return false;
+	const whole = r.tryPeek((c) => {
+		if (!types.includes(c.u53())) return false;
 		c.read(c.u53());
 		return true;
 	});
-	return start === true;
+	return whole === true;
 }
 
 /** Like {@link decodeSubscribeResponse} but resolves `undefined` on a clean FIN. */

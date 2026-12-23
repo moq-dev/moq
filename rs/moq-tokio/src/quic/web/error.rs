@@ -113,9 +113,21 @@ pub(crate) struct CloseReason {
 
 #[derive(Debug, Default)]
 struct Reason {
-	err: Option<Recorded>,
-	/// Readers that saw WT_SESSION_GONE before the reason was recorded.
+	state: State,
+	/// Whoever waits for the next state: the CONNECT reader for WT_SESSION_GONE, and everyone
+	/// who saw it for the reason.
 	waiters: kio::WaiterList,
+}
+
+/// Where the session's close stands, each state following the last.
+#[derive(Debug, Default)]
+enum State {
+	#[default]
+	Open,
+	/// The peer ended a stream with WT_SESSION_GONE, so it closed the session, for a reason that
+	/// has yet to arrive.
+	Gone,
+	Closed(Recorded),
 }
 
 #[derive(Debug)]
@@ -134,6 +146,15 @@ impl Recorded {
 	}
 }
 
+impl State {
+	fn closed(&self) -> Option<&Recorded> {
+		match self {
+			Self::Closed(reason) => Some(reason),
+			Self::Open | Self::Gone => None,
+		}
+	}
+}
+
 impl CloseReason {
 	pub(crate) fn new(raw: bool) -> Self {
 		Self {
@@ -146,13 +167,13 @@ impl CloseReason {
 		self.reason
 			.lock()
 			.unwrap()
-			.err
-			.as_ref()
+			.state
+			.closed()
 			.map(|reason| reason.error().clone())
 	}
 
 	pub(super) fn peer(&self) -> Option<Error> {
-		match &self.reason.lock().unwrap().err {
+		match self.reason.lock().unwrap().state.closed() {
 			Some(Recorded::Peer(err)) => Some(err.clone()),
 			_ => None,
 		}
@@ -164,7 +185,7 @@ impl CloseReason {
 		if self.raw {
 			return code.into();
 		}
-		if self.reason.lock().unwrap().err.is_some() {
+		if self.reason.lock().unwrap().state.closed().is_some() {
 			return crate::quic::driver::VarInt::from_u64(WT_SESSION_GONE).unwrap();
 		}
 		crate::quic::driver::VarInt::try_from(web_transport_proto::error_to_http3(code)).unwrap()
@@ -187,7 +208,8 @@ impl CloseReason {
 	/// (draft-ietf-webtrans-http3 §4.4), or None for any other code.
 	///
 	/// The reset can beat the close capsule, so this is pending until the reason is recorded,
-	/// which the capsule or the connection's close always does.
+	/// which the capsule, the connection's close, or the end of the CONNECT reader's grace
+	/// always does.
 	pub(crate) fn poll_session_gone(
 		&self,
 		waiter: &kio::Waiter,
@@ -197,23 +219,54 @@ impl CloseReason {
 			return None;
 		}
 		let mut reason = self.reason.lock().unwrap();
-		Some(match &reason.err {
-			Some(err) => Poll::Ready(err.error().clone()),
-			None => {
+		if let State::Closed(err) = &reason.state {
+			return Some(Poll::Ready(err.error().clone()));
+		}
+		let mut woken = match std::mem::replace(&mut reason.state, State::Gone) {
+			State::Open => reason.waiters.take(),
+			State::Gone | State::Closed(_) => Default::default(),
+		};
+		reason.waiters.register(waiter);
+		drop(reason);
+		woken.wake();
+		Some(Poll::Pending)
+	}
+
+	/// Ready once the peer closed the session without having said why. Pending for good once
+	/// the reason is recorded.
+	pub(super) fn poll_gone(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let mut reason = self.reason.lock().unwrap();
+		match reason.state {
+			State::Gone => Poll::Ready(()),
+			State::Open => {
 				reason.waiters.register(waiter);
 				Poll::Pending
 			}
-		})
+			State::Closed(_) => Poll::Pending,
+		}
+	}
+
+	/// Ready while the session takes new streams: always, except between the peer closing it and
+	/// the reason being recorded, after which the accepts drain what arrived and end.
+	pub(super) fn poll_accepting(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let mut reason = self.reason.lock().unwrap();
+		match reason.state {
+			State::Gone => {
+				reason.waiters.register(waiter);
+				Poll::Pending
+			}
+			State::Open | State::Closed(_) => Poll::Ready(()),
+		}
 	}
 
 	/// Record the close reason, returning false if one was already recorded.
 	pub(super) fn set(&self, err: Recorded) -> bool {
 		let mut waiters = {
 			let mut reason = self.reason.lock().unwrap();
-			if reason.err.is_some() {
+			if reason.state.closed().is_some() {
 				return false;
 			}
-			reason.err = Some(err);
+			reason.state = State::Closed(err);
 			reason.waiters.take()
 		};
 		waiters.wake();

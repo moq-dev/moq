@@ -349,7 +349,8 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			.map_or(Duration::ZERO, |(old, new)| old.saturating_duration_since(new));
 		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "commit-clock", now = ?kio::clock::now(), old_released = ?self.active.released, new_first = ?first, ?shift, old_clock = ?self.active.clock.map(|clock| (clock.anchor, clock.base, clock.generation)), new_clock = ?engine.clock.map(|clock| (clock.anchor, clock.base, clock.generation)));
 		let offset = self.active.clock.map_or(0, |clock| clock.generation + 1);
-		for clock in [&mut engine.clock, &mut engine.previous].into_iter().flatten() {
+		let previous = engine.previous.as_mut().map(|previous| &mut previous.clock);
+		for clock in engine.clock.as_mut().into_iter().chain(previous) {
 			clock.anchor = clock.anchor.checked_add(shift).ok_or(moq_net::TimeOverflow)?;
 			clock.generation += offset;
 		}
@@ -375,6 +376,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			.transpose()?
 			.max(self.active.released);
 		engine.tracks.append(&mut self.active.tracks);
+		engine.rescan();
 		let old = std::mem::replace(&mut self.active, engine);
 		self.handoff = Some(Box::new(Handoff::Committed(Committed { keys, old })));
 		Ok(())
@@ -401,6 +403,8 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 				.tracks
 				.extract_if(.., |key, _| !keys.contains(key))
 				.collect();
+			debug_assert!(old.is_empty(), "a retired track holds frames");
+			old.rescan();
 			self.active = old;
 		}
 	}
@@ -692,7 +696,7 @@ pub(crate) struct Engine<K, T> {
 	clock: Option<Clock>,
 	/// The generation before it, for a track the restart has not reached yet, until the
 	/// current generation's first frame goes out.
-	previous: Option<Clock>,
+	previous: Option<Previous<K>>,
 	/// The next generation's frames, held while its clock is acquired.
 	acquire: Option<Acquire<K, T>>,
 	tracks: BTreeMap<K, Track<T>>,
@@ -854,6 +858,50 @@ struct Clock {
 	/// It was re-acquired on a lag past the delay and has not steered since: a lag that
 	/// outlasts the delay again on it is one the re-acquisition did not fix.
 	resynced: bool,
+}
+
+/// The clock the current generation replaced, kept until that generation's first frame goes out,
+/// so none it queued has gone out yet.
+struct Previous<K> {
+	clock: Clock,
+	/// The deadlines queued on the current generation.
+	queued: Earliest<K>,
+}
+
+/// The earliest deadline each track has queued on one generation, and the earliest of them all.
+struct Earliest<K> {
+	tracks: BTreeMap<K, Instant>,
+	order: BTreeSet<(Instant, K)>,
+}
+
+impl<K: Ord + Clone> Earliest<K> {
+	fn new() -> Self {
+		Self {
+			tracks: BTreeMap::new(),
+			order: BTreeSet::new(),
+		}
+	}
+
+	/// `key` queued a frame due at `deadline`.
+	fn insert(&mut self, key: K, deadline: Instant) {
+		if self.tracks.get(&key).is_some_and(|earliest| *earliest <= deadline) {
+			return;
+		}
+		self.remove(&key);
+		self.tracks.insert(key.clone(), deadline);
+		self.order.insert((deadline, key));
+	}
+
+	/// `key` dropped everything it had queued.
+	fn remove(&mut self, key: &K) {
+		if let Some((key, deadline)) = self.tracks.remove_entry(key) {
+			self.order.remove(&(deadline, key));
+		}
+	}
+
+	fn first(&self) -> Option<Instant> {
+		self.order.first().map(|(deadline, _)| *deadline)
+	}
 }
 
 /// What opened an acquisition, which decides how it ends.
@@ -1463,7 +1511,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// on that clock, and due no later than the current generation's first frame, so the
 	/// generations still go out in turn.
 	fn lagging(&self, key: &K, arrival: &Arrival<T>) -> Option<Clock> {
-		let previous = self.previous?;
+		let previous = self.previous.as_ref()?.clock;
 		let track = self.tracks.get(key)?;
 		let deadline = self.deadline(&previous, arrival.decode);
 		let lags = track.generation == previous.generation
@@ -1473,15 +1521,44 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		lags.then_some(previous)
 	}
 
-	/// The earliest deadline queued on the current generation.
+	/// The earliest deadline queued on the current generation, while the previous clock is kept.
 	fn opened(&self) -> Option<Instant> {
-		let generation = self.clock?.generation;
-		self.tracks
-			.values()
-			.flat_map(|track| &track.queue)
-			.filter(|(queued, ..)| *queued == generation)
-			.map(|(_, _, deadline, ..)| *deadline)
-			.min()
+		let first = self.previous.as_ref()?.queued.first();
+		debug_assert_eq!(first, self.current().map(|(_, deadline)| deadline).min());
+		first
+	}
+
+	/// The track and deadline of every frame queued on the current generation.
+	fn current(&self) -> impl Iterator<Item = (&K, Instant)> {
+		let generation = self.clock.map(|clock| clock.generation);
+		self.tracks.iter().flat_map(move |(key, track)| {
+			(track.queue.iter())
+				.filter(move |(queued, ..)| Some(*queued) == generation)
+				.map(move |(_, _, deadline, ..)| (key, *deadline))
+		})
+	}
+
+	/// Recompute [`Self::opened`] from the queues, after frames left them or moved some way other
+	/// than [`Self::queue`].
+	fn rescan(&mut self) {
+		if self.previous.is_none() {
+			return;
+		}
+		let mut queued = Earliest::new();
+		for (key, deadline) in self.current() {
+			queued.insert(key.clone(), deadline);
+		}
+		if let Some(previous) = &mut self.previous {
+			previous.queued = queued;
+		}
+	}
+
+	/// Open the next generation on `clock`, keeping the one it replaces.
+	fn replace(&mut self, clock: Clock) {
+		self.previous = self.clock.replace(clock).map(|clock| Previous {
+			clock,
+			queued: Earliest::new(),
+		});
 	}
 
 	/// Whether a frame moves its track off the clock: a restart, unless the track is crossing
@@ -1732,7 +1809,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				track.late = None;
 			}
 		}
-		self.previous = self.clock.replace(clock);
+		self.replace(clock);
 		self.steer = Steer::default();
 		for (key, frame) in acquire.frames {
 			let (deadline, stale) = self.judge(&clock, &frame, acquiring);
@@ -1805,6 +1882,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		if let Some(deadline) = deadline.filter(|_| !stale && !self.delay.is_zero()) {
 			self.spare(arrival.read, since(arrival.arrived, deadline) as f64 / 1e9);
 		}
+		let current = self.clock.is_some_and(|clock| clock.generation == generation);
+		let mut opening = (self.previous.as_mut()).map(|previous| (&mut previous.queued, key.clone()));
 		let track = self.tracks.entry(key).or_insert_with(|| Track {
 			queue: VecDeque::new(),
 			read_timer: None,
@@ -1824,7 +1903,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		track.generation = generation;
 		// A skip renews a fast feed's exemption only on the timeline it is on: queued on an earlier
 		// generation, it may be an old timeline's, whose decode times mean nothing on this one.
-		if arrival.delivered.gap && self.clock.is_some_and(|clock| clock.generation == generation) {
+		if arrival.delivered.gap && current {
 			self.fed.gap = Some(arrival.decode.as_nanos() as f64 / 1e9);
 		}
 		let missed = !self.delay.is_zero() && deadline.is_none_or(|deadline| deadline < arrival.arrived);
@@ -1864,6 +1943,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					},
 				));
 				self.horizon = self.horizon.max(Some(deadline));
+				if let Some((queued, key)) = opening.take_if(|_| current) {
+					queued.insert(key, deadline);
+				}
 				Push::Queued
 			}
 			// Past the deadline, or so far off the clock that no instant holds it.
@@ -1890,6 +1972,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				self.trimmed += 1 + track.queue.len() as u64;
 				track.queue.clear();
 				track.bytes = 0;
+				if let Some((queued, key)) = opening {
+					queued.remove(&key);
+				}
 			}
 		}
 		push
@@ -2144,7 +2229,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				since: arrival.read,
 				lagged: since(anchor, lagged.anchor) as f64 / 1e9,
 			});
-			self.previous = self.clock.replace(lagged);
+			self.replace(lagged);
 			self.steer = Steer::default();
 		}
 		Ok(())
@@ -2209,7 +2294,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// When a frame of `generation` decoding at `decode` goes out: on the current clock, or on the
 	/// previous one while that generation's tail is still going out.
 	pub fn at(&self, generation: u64, decode: Decode) -> Option<Instant> {
-		let clock = [self.clock, self.previous]
+		let clock = [self.clock, self.previous.as_ref().map(|previous| previous.clock)]
 			.into_iter()
 			.flatten()
 			.find(|clock| clock.generation == generation)?;
@@ -2457,6 +2542,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			}
 			track.admit = admit;
 		}
+		self.rescan();
 	}
 
 	/// The frame `key` releases next, if it has one queued.
@@ -2751,6 +2837,10 @@ mod backlog;
 #[cfg(test)]
 #[path = "jitter/leads.rs"]
 mod leads;
+
+#[cfg(test)]
+#[path = "jitter/opened.rs"]
+mod opened;
 
 #[cfg(test)]
 mod tests {

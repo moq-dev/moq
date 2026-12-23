@@ -13,7 +13,7 @@ In `js/net/src/group.ts`, `Producer.mirror()` calls `appendFrame` once per
 buffered frame even after clean FIN. Payload bytes already share storage.
 [The audit](https://github.com/moq-dev/moq/pull/11879) counted 32,768
 `Queue.push` calls while creating 32 consumers of one finished 1,024-frame
-group, before the first read. [Lazy cache replay](/quest/m4/perf/js-lazy-cache-replay.md)
+group, before the first read. [Lazy cache replay](/quest/0.22.x/js-lazy-cache-replay.md)
 skips unwanted groups. Here every reader asks for this group.
 
 Use the Rust `group::Consumer` cursor over a shared frame log as a reference

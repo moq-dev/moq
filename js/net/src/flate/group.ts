@@ -63,6 +63,8 @@ export class Compression {
 	#base = 0;
 	#failed?: Error;
 	#finished = false;
+	// Slices were shed before they were inflated, so no plain read can inflate past them.
+	#stranded = false;
 	/** Retained compressed payload bytes, separate from its optional plain copy. */
 	stored = 0;
 	/** Retained slice and shared plain bytes. */
@@ -83,7 +85,7 @@ export class Compression {
 		this.bytes += slice.payload.length;
 		const entry: Entry = { index: this.#next++, slice };
 		this.#frames.push(entry);
-		this.#pending.push(entry);
+		if (!this.#stranded) this.#pending.push(entry);
 		const result = new SliceFrame(frame.timestamp, frame.created, () => this.#inflate(entry));
 		slices.set(result, slice);
 		return result;
@@ -91,7 +93,7 @@ export class Compression {
 
 	#inflate(entry: Entry): Uint8Array {
 		if (this.#failed) throw this.#failed;
-		if (entry.index < this.#base) throw new StreamError(StreamCode.Evicted);
+		if (this.#stranded || entry.index < this.#base) throw new StreamError(StreamCode.Evicted);
 		if (entry.plain) return entry.plain;
 		try {
 			while (this.#pending.first && this.#pending.first.index <= entry.index) this.#decode(this.#pending.first);
@@ -120,12 +122,24 @@ export class Compression {
 		this.#decoded = entry.index + 1;
 	}
 
-	/** Advance the dictionary through a shed prefix, retaining neither its slices nor plain bytes. */
-	shed(base: number): void {
+	/**
+	 * Drop the frames below `base`, retaining neither their slices nor plain bytes.
+	 *
+	 * Slices no reader inflated yet advance the dictionary only for a plain reader past them, when
+	 * `wanted`, or a local writer. Otherwise nothing is inflated just to drop it, and later plain
+	 * reads are evicted. The Rust `GroupState::shed_to` never inflates for a reader: one riding a
+	 * flight there reads and drops the frames before its own, where a mirror here skips them.
+	 */
+	shed(base: number, wanted: boolean): void {
 		while (this.#frames.first && this.#frames.first.index < base) {
 			const entry = this.#frames.first;
-			// Later slices depend on this dictionary even if no plain reader took the prefix.
-			if (entry.index >= this.#decoded && !this.#failed) {
+			if (entry.index >= this.#decoded && !this.#failed && !this.#stranded) {
+				if (!wanted && !this.#encoder) {
+					this.#stranded = true;
+					this.#decoder = undefined;
+					this.#pending = new Queue();
+					continue;
+				}
 				try {
 					this.#skip(entry);
 				} catch (error) {

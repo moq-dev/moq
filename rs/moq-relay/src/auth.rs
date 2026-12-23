@@ -382,6 +382,23 @@ impl Granted {
 			&& other.accept.covers(&self.accept)
 	}
 
+	/// Drop what `serves` does not allow, under every verb.
+	fn restrict(&mut self, serves: &moq_net::auth::Grant) {
+		self.publish.path = self.publish.path.intersect(&serves.publish);
+		self.subscribe.path = self.subscribe.path.intersect(&serves.subscribe);
+		self.dial = self.dial.intersect(&serves.dial);
+		self.accept = self.accept.intersect(&serves.accept);
+	}
+
+	/// What a session is authorized for under this scope.
+	pub(crate) fn wire(&self) -> moq_net::auth::Grant {
+		moq_net::auth::Grant::default()
+			.with_publish(self.publish.path.clone())
+			.with_subscribe(self.subscribe.path.clone())
+			.with_dial(self.dial.clone())
+			.with_accept(self.accept.clone())
+	}
+
 	/// Whether the session may dial or accept a tunnel anywhere.
 	pub(crate) fn tunnels(&self) -> bool {
 		!self.dial.is_empty() || !self.accept.is_empty()
@@ -402,6 +419,9 @@ pub struct Lease {
 	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
 	session: Option<moq_net::auth::Handle>,
+	/// What the endpoint serves, when less than any grant may allow: `token` stays within it
+	/// through every re-check.
+	serves: Option<moq_net::auth::Grant>,
 	/// When the grant runs out, enforced here whoever drives the lease: a fixed
 	/// grant has no driver, and an auth server's may be mid-outage. Fixed on the ambient
 	/// clock when the grant arrives, so re-polling [`ended`](Self::ended) never
@@ -475,7 +495,7 @@ impl Lease {
 			pacer.pace(caps);
 		}
 		let metadata = metadata::Live::default();
-		metadata.set([(&grant.dial, &Arc::new(grant.metadata.clone()))]);
+		metadata.set([(0, &grant.dial, &Arc::new(grant.metadata.clone()))]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
@@ -484,6 +504,7 @@ impl Lease {
 			expires: grant.deadline(),
 			consumer,
 			session: None,
+			serves: None,
 			stats: Default::default(),
 			pacer,
 			caps,
@@ -500,6 +521,13 @@ impl Lease {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
 		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
+	}
+
+	/// Hold the scope to what `serves` allows, now and on every re-check, for an endpoint that
+	/// serves less than the grant may allow. In-band credentials are not held to it.
+	pub(crate) fn restrict(&mut self, serves: moq_net::auth::Grant) {
+		self.token.restrict(&serves);
+		self.serves = Some(serves);
 	}
 
 	/// Re-authorize `session` in place when a re-check changes what the grant allows,
@@ -550,7 +578,8 @@ impl Lease {
 		}
 	}
 
-	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
+	/// Ask the decider to re-check every credential the session holds now, and each one it is
+	/// still verifying once that is answered. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
 		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
@@ -622,10 +651,13 @@ impl Lease {
 						if let Err(reason) = still_valid(&grant) {
 							return reason;
 						}
-						let fresh = match self.token.recheck(&grant) {
+						let mut fresh = match self.token.recheck(&grant) {
 							Ok(fresh) => fresh,
 							Err(err) => return err.to_string().into(),
 						};
+						if let Some(serves) = &self.serves {
+							fresh.restrict(serves);
+						}
 						if fresh.root != self.token.root {
 							return lease::Reason::Narrowed;
 						}
@@ -667,12 +699,7 @@ impl Lease {
 										accept = %join(&fresh.accept),
 										"grant changed; re-authorizing the session",
 									);
-									let grant = moq_net::auth::Grant::default()
-										.with_publish(fresh.publish.path.clone())
-										.with_subscribe(fresh.subscribe.path.clone())
-										.with_dial(fresh.dial.clone())
-										.with_accept(fresh.accept.clone());
-									session.authorize(&grant);
+									session.authorize(&fresh.wire());
 									self.token.publish.path = fresh.publish.path;
 									self.token.subscribe.path = fresh.subscribe.path;
 									self.token.dial = fresh.dial;
@@ -689,7 +716,7 @@ impl Lease {
 							self.token.label = fresh.label;
 						}
 						self.expires = grant.deadline();
-						self.metadata.set([(&self.token.dial, &Arc::new(grant.metadata))]);
+						self.metadata.set([(0, &self.token.dial, &Arc::new(grant.metadata))]);
 					},
 					Err(reason) => return reason,
 				},

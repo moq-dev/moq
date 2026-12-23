@@ -805,6 +805,16 @@ async fn mount_bounds_the_named_path() {
 	announced.expect_next_active("a/b/x").await;
 	announced.assert_next_wait();
 
+	// Nor does the mount name it for a session's own listing, however its depth is counted.
+	let escaped = format!("t/{}", vec![r"d\/d"; Path::MAX_PARTS / 2 - 1].join("/"));
+	let [mounted] = &project.mounted(&Path::from_static("p1"))[..] else {
+		panic!("one mount");
+	};
+	assert!(mounted.name(&Path::from_static("t/x")).is_some());
+	for path in [deep, escaped] {
+		assert_eq!(mounted.name(&Path::new(&path).unwrap()), None, "{path}");
+	}
+
 	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
 	assert!(matches!(
 		producer.mount(over.as_str(), "t"),
@@ -8669,6 +8679,52 @@ async fn a_finished_broadcast_concludes_in_flight_subscriptions() {
 		.await
 		.expect("a cleanly finished track ended as an error");
 	assert!(end.is_none(), "a group followed the final one");
+}
+
+/// A peer starts reading before its own route arrives. Losing the direct route must
+/// drain the publisher's open group without ever asking the reader for it back.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_late_echo_cannot_replace_a_draining_publisher() {
+	for link in [Link::Peer, Link::Upstream] {
+		let producer = origin(1).produce();
+		let consumer = producer.clone().with_link(link).consume().excluding(origin(7));
+		let route = RouteInfo::new().with_identity(identity(), 0).with_hops(hops(&[10]));
+		let direct = producer.forward("room", route.clone()).unwrap();
+		let pending = consumer.request("room/alice", None);
+		let source = broadcast::Info::new().produce();
+		let track = source.create_track("video", crate::track::Info::timed()).unwrap();
+		queued(&direct).await.serve(&source);
+		let resolved = pending.await.unwrap();
+		let mut sub = resolved.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut group = track.append_next().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"head".as_ref()))
+			.unwrap();
+		let mut read = next_group(&mut sub).await.unwrap().unwrap();
+		assert_eq!(&read.read_frame().await.unwrap().unwrap().payload[..], b"head");
+
+		let echo = producer
+			.forward("room", route.with_via(origin(7)).with_cost(2))
+			.unwrap();
+		drop(direct);
+		settle(|| {
+			assert!(
+				echo.poll_requested(&kio::Waiter::noop()).is_pending(),
+				"asked {link:?} for its own feed"
+			);
+			resolved.is_closed()
+		})
+		.await;
+		group
+			.write_frame(Frame::new(group.key_time(), b"tail".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		drop(track.finish().unwrap());
+		assert_eq!(&read.read_frame().await.unwrap().unwrap().payload[..], b"tail");
+		assert!(read.read_frame().await.unwrap().is_none());
+		assert!(next_group(&mut sub).await.unwrap().is_none());
+	}
 }
 
 /// A route served from upstream is retracted (what the lite subscriber does on

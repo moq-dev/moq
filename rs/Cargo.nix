@@ -15777,9 +15777,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.6.1";
+        version = "0.6.3";
         edition = "2024";
-        sha256 = "1lq8111h3r4w2gm54spmvk87cnqkdx1m7fca8qqlb6xn9cdrb5jl";
+        sha256 = "0xhn4q90ln9chvhzasjg64sphqdisilbh1wwwlqbp73ik3q47fs1";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -18394,6 +18394,7 @@ rec {
             "dep:reqwest"
             "dep:moq-crypto"
             "moq-crypto/provider"
+            "moq-net/_loopback"
             "dep:rustls"
             "dep:rustls-platform-verifier"
             "dep:tokio"
@@ -18712,11 +18713,6 @@ rec {
             ];
           }
           {
-            name = "axum-server";
-            packageId = "axum-server";
-            features = [ "tls-rustls-no-provider" ];
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -19031,6 +19027,10 @@ rec {
             "dep:rind-object-store"
           ];
           "jemalloc" = [ "moq-tokio/jemalloc" ];
+          "kodecs-h264-encode" = [
+            "moq-video/kodecs-h264-encode"
+            "moq-transcode?/kodecs-h264-encode"
+          ];
           "nvidia" = [
             "moq-video/nvidia"
             "moq-transcode?/nvidia"
@@ -19082,6 +19082,7 @@ rec {
           "default"
           "gcs"
           "jemalloc"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "pipewire"
@@ -19616,6 +19617,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "_plugin"
+              "env-filter"
+            ];
           }
           {
             name = "tokio";
@@ -19625,11 +19630,6 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
-          }
-          {
-            name = "tracing-subscriber";
-            packageId = "tracing-subscriber";
-            features = [ "env-filter" ];
           }
           {
             name = "url";
@@ -19654,6 +19654,10 @@ rec {
             features = [ "v1_16" ];
           }
           {
+            name = "log";
+            packageId = "log";
+          }
+          {
             name = "moq-audio";
             packageId = "moq-audio";
             usesDefaultFeatures = false;
@@ -19670,6 +19674,10 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
+          }
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
           }
           {
             name = "workspace-hack";
@@ -20206,6 +20214,7 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
           }
           {
             name = "kodecs-h265";
@@ -20545,6 +20554,7 @@ rec {
             "async"
             "test-support"
           ];
+          "_web" = [ "async" ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20562,8 +20572,10 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_loopback"
           "_model"
           "_relay"
+          "_web"
           "async"
           "default"
           "test-support"
@@ -20707,6 +20719,7 @@ rec {
             features = [
               "tokio"
               "server-auto"
+              "service"
             ];
           }
           {
@@ -20749,6 +20762,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            features = [ "_loopback" ];
           }
           {
             name = "moq-stats";
@@ -21774,7 +21788,11 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_loopback"
+              "_web"
+              "async"
+            ];
           }
           {
             name = "qmux";
@@ -21884,7 +21902,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
           }
         ];
         devDependencies = [
@@ -22035,6 +22053,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_manual"
+          "_plugin"
           "_relay"
           "default"
           "env-filter"
@@ -22183,6 +22202,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "moq-video/kodecs-h264-encode" ];
           "nvidia" = [ "moq-video/nvidia" ];
           "openh264" = [ "moq-video/openh264" ];
           "v4l2" = [ "moq-video/v4l2" ];
@@ -22190,6 +22210,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "default"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "v4l2"
@@ -22219,11 +22240,6 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
-            name = "futures";
-            packageId = "futures";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22282,7 +22298,10 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "rustc-hash";
@@ -22324,7 +22343,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
             target = { target, features }: ("linux" == target."os" or null);
           }
         ];
@@ -22336,6 +22355,11 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "io-uring";
@@ -22583,10 +22607,8 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
-            features = [
-              "decode"
-              "encode"
-            ];
+            usesDefaultFeatures = false;
+            features = [ "decode" ];
           }
           {
             name = "kodecs-h265";
@@ -22894,6 +22916,11 @@ rec {
             packageId = "libc";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "pollster";
             packageId = "pollster";
           }
@@ -22951,6 +22978,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "kodecs-h264/encode" ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
             "dep:ash"
@@ -22988,6 +23016,7 @@ rec {
         resolvedDefaultFeatures = [
           "capture"
           "default"
+          "kodecs-h264-encode"
           "mediacodec"
           "nvidia"
           "openh264"
@@ -57040,11 +57069,11 @@ rec {
         ];
 
       };
-      "web-transport-proto 0.7.0" = rec {
+      "web-transport-proto 0.7.1" = rec {
         crateName = "web-transport-proto";
-        version = "0.7.0";
+        version = "0.7.1";
         edition = "2021";
-        sha256 = "1i8plybxlmbpmkgq50mw48kh06hn5mzhnwchqz7g52mpib0i8gsd";
+        sha256 = "1w4i9i4v7jndsm175bszr1wn8vmmyn5rvj7p5f9q7adwddcv3y18";
         libName = "web_transport_proto";
         authors = [
           "Luke Curley"
@@ -63125,6 +63154,22 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -64621,6 +64666,22 @@ rec {
             name = "indexmap";
             packageId = "indexmap 2.15.0";
             features = [ "serde" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "libc";

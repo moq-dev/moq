@@ -285,6 +285,14 @@ async fn bytes_count_as_sent_once_the_link_takes_them() {
 		let held = send.offset();
 		assert!(acked(&send, &held).is_pending(), "{version:?}: the link holds the rest");
 
+		// The unsent and undelivered bytes below `held`, as an observer across the reset sees them.
+		let reports = Arc::new(Mutex::new(Vec::new()));
+		let seen = reports.clone();
+		send.observe_acks(
+			&held,
+			Box::new(move |unsent, unacked| seen.lock().unwrap().push((unsent, unacked))),
+		);
+		let unsent = send.unsent(&held);
 		send.reset(1);
 		assert!(
 			matches!(acked(&send, &went_out), Poll::Ready(Ok(()))),
@@ -294,6 +302,18 @@ async fn bytes_count_as_sent_once_the_link_takes_them() {
 			matches!(acked(&send, &held), Poll::Ready(Err(_))),
 			"{version:?}: the reset discarded the rest"
 		);
+		let written = u64::from(held);
+		let (first_unsent, unacked) = reports.lock().unwrap()[0];
+		assert_eq!(first_unsent, unsent, "{version:?}");
+		assert!(
+			(unsent..=written - u64::from(went_out)).contains(&unacked),
+			"{version:?}: at least what went out is delivered"
+		);
+
+		// The records assembled before the reset still go out, and nothing after them.
+		up.send(Flow::Open).unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(reports.lock().unwrap().last(), Some(&(unsent, unsent)), "{version:?}");
 	}
 }
 

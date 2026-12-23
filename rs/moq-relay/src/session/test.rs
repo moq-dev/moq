@@ -158,6 +158,24 @@ async fn a_push_wakes_the_registration_once() {
 	assert!(reg.nudged().now_or_never().is_none(), "a single push wakes once");
 }
 
+/// A push while the decider is still being asked waits for the session, which lists once admitted.
+#[kio::test]
+async fn a_push_during_admission_reaches_the_admitted_session() {
+	use futures::FutureExt;
+
+	let registry = Registry::new();
+	let registration = registry.admitting(request("abc", "/room", "127.0.0.1:1"));
+	assert!(registry.list(&Filter::default()).is_empty());
+	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
+
+	registration.admitted();
+	assert_eq!(registry.list(&Filter::default()).len(), 1);
+	assert!(registration.nudged().now_or_never().is_some());
+
+	drop(registry.admitting(request("refused", "/room", "127.0.0.1:1")));
+	assert_eq!(registry.revalidate(&Filter::default()), ["abc"]);
+}
+
 /// An in-memory session accepted at `root`, with its undriven accepting half.
 async fn accepted(
 	root: &str,

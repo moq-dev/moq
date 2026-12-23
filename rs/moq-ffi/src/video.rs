@@ -531,9 +531,9 @@ fn spawn_codec<T: Send + 'static>(
 	(task.abort_handle(), receiver)
 }
 
-async fn codec_result<T, E>(result: tokio::sync::oneshot::Receiver<Result<T, E>>) -> Result<T, MoqError>
+async fn codec_result<T: Send, E>(result: tokio::sync::oneshot::Receiver<Result<T, E>>) -> Result<T, MoqError>
 where
-	E: Into<MoqError>,
+	E: Into<MoqError> + Send,
 {
 	crate::ffi::run(async move { result.await.map_err(|_| panic_error())?.map_err(Into::into) }).await
 }

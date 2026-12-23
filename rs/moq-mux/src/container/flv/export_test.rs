@@ -45,6 +45,12 @@ fn avcc() -> Vec<u8> {
 	out
 }
 
+/// An avcC carrying `sps`.
+fn sps_avcc(sps: &'static [u8]) -> Bytes {
+	let pps = Bytes::from_static(crate::codec::h264::fixtures::PPS);
+	crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[pps]).unwrap()
+}
+
 /// AudioSpecificConfig for AAC-LC, 44100 Hz, stereo.
 const ASC: [u8; 2] = [0x12, 0x10];
 const AV1C: [u8; 4] = [0x81, 0x08, 0x0c, 0x00];
@@ -1248,8 +1254,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 		in_band: false,
 	});
 	video_config.container = Container::Legacy;
-	video_config.description = Some(Bytes::from(avcc()));
-	video_config.jitter = Some(Duration::from_millis(80));
+	video_config.description = Some(sps_avcc(crate::codec::h264::fixtures::SPS_IPB));
 	catalog
 		.modify(None)
 		.unwrap()
@@ -1317,7 +1322,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 		.collect();
 	assert_eq!(
 		video_frames.iter().map(|(dts, _)| *dts).collect::<Vec<_>>(),
-		vec![0, 1, 2, 40],
+		vec![0, 1, 40, 80],
 		"video tag timestamps should be authored DTS"
 	);
 	assert_eq!(
@@ -1328,6 +1333,180 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 		vec![0, 80, 40, 120],
 		"composition time should recover the source PTS"
 	);
+}
+
+/// A Legacy High profile H.264 rendition at `level`, under the avcC `description`, that declares
+/// neither its size nor any timing.
+fn high_config(level: u8, description: Bytes) -> hang::catalog::VideoConfig {
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		profile: 0x64,
+		constraints: 0,
+		level,
+		in_band: false,
+	});
+	config.container = hang::catalog::Container::Legacy;
+	config.description = Some(description);
+	config
+}
+
+/// The `(DTS, PTS)` in ms of each frame exported of video under `config`: `groups` of PTS in
+/// decode order.
+async fn export_groups(config: hang::catalog::VideoConfig, groups: &[&[u64]]) -> Vec<(i64, i64)> {
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let consumer = producer.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
+	(catalog.modify(None).unwrap().video.renditions).insert(track.name().to_string(), config);
+	let mut video =
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	for group in groups {
+		for (index, &pts) in group.iter().enumerate() {
+			video
+				.write(crate::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(pts).unwrap(),
+					decode: None,
+					duration: None,
+					payload: Bytes::from_static(if index == 0 {
+						b"\0\0\0\x01\x65"
+					} else {
+						b"\0\0\0\x01\x41"
+					}),
+					keyframe: index == 0,
+				})
+				.unwrap();
+		}
+	}
+	let _finished = video.finish().unwrap();
+	catalog.finish().unwrap();
+	let delay = crate::container::Delay::default()
+		.with_min(RECORDING_MAX_DELAY)
+		.with_max(RECORDING_MAX_DELAY);
+	let exporter = open_export(crate::source::announced(&consumer).await).await;
+	let mut exporter = exporter.with_delay(delay).with_replay();
+	let mut exported = Vec::new();
+	assert!(
+		drain_until_idle(&mut exporter, &mut exported)
+			.await
+			.is_none_or(|end| end.is_ok())
+	);
+	parse_tags(&exported)
+		.iter()
+		.filter(|tag| tag.tag_type == super::TAG_VIDEO && tag.body[1] == super::AVC_NALU)
+		.map(|tag| {
+			let dts = i64::from(tag.timestamp);
+			(dts, dts + i64::from(super::read_i24(&tag.body[2..5])))
+		})
+		.collect()
+}
+
+/// The `jitter` a fragmented source declares is no reordering: the composition offsets come from
+/// the depth the SPS declares and its picture period, or the catalog's, or else from a count of
+/// pictures. Every frame decodes after the last, from zero, and no later than it presents.
+#[tokio::test(start_paused = true)]
+async fn a_batch_jitter_authors_no_composition_offset() {
+	use crate::codec::h264::fixtures::{SPS_IPB, SPS_IPB_VARIABLE};
+
+	// Groups of 50, without B-frames, one per reference, then three in a row.
+	let group = |run: u64, start: u64| -> Vec<u64> {
+		std::iter::once(0)
+			.chain((0..48 / run).flat_map(|at| std::iter::once(run).chain(1..run).map(move |i| at * run + i)))
+			.chain([49])
+			.map(|index| (start + index) * 40)
+			.collect()
+	};
+	for (name, sps, framerate, runs, most) in [
+		("the SPS's period", sps_avcc(SPS_IPB), None, &[1, 2][..], 80),
+		("the catalog's", sps_avcc(SPS_IPB_VARIABLE), Some(25.0), &[1, 2], 80),
+		("no period", sps_avcc(SPS_IPB_VARIABLE), None, &[1, 2, 4], 280),
+		// Level 3.1 holds five 720p pictures.
+		("no depth", Bytes::from(avcc()), None, &[1, 2, 4], 320),
+	] {
+		for &run in runs {
+			let groups = [group(run, 0), group(run, 50)];
+			let order: Vec<i64> = groups.iter().flatten().map(|&pts| pts as i64).collect();
+			let mut config = high_config(0x1f, sps.clone());
+			(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+			config.framerate = framerate;
+			// The span of the source's fragments.
+			config.jitter = Some(Duration::from_secs(2));
+			let frames = export_groups(config, &[&groups[0], &groups[1]]).await;
+			let case = format!("{name}, {run}: {frames:?}");
+			assert_eq!(frames.iter().map(|&(_, pts)| pts).collect::<Vec<_>>(), order, "{case}");
+			assert_eq!(frames[0].0, 0, "{case}");
+			assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0), "{case}");
+			assert!(
+				frames.iter().all(|(dts, pts)| (0..=most).contains(&(pts - dts))),
+				"{case}"
+			);
+		}
+	}
+}
+
+/// A catalog that omits the coded size still bounds the reordering by the level, at the size the
+/// SPS carries: no B-frame decodes after it presents.
+#[tokio::test(start_paused = true)]
+async fn a_level_bounds_reordering_without_a_catalog_size() {
+	let config = high_config(0x1e, sps_avcc(crate::codec::h264::fixtures::SPS_NO_VUI));
+	let frames = export_groups(config, &[&[0, 80, 40]]).await;
+	assert_eq!(frames.iter().map(|&(_, pts)| pts).collect::<Vec<_>>(), [0, 80, 40]);
+	assert!(frames.iter().all(|(dts, pts)| dts <= pts), "{frames:?}");
+}
+
+/// Live B-frames whose SPS and catalog declare nothing of their timing, paced at 25 fps behind a
+/// 100 ms delay, all go out: the clock knows the reordering before the first frame anchors the
+/// jitter buffer, a second in or at zero, where the opening frames decode before the
+/// timeline's start.
+#[tokio::test(start_paused = true)]
+async fn live_untimed_reordering_drops_nothing() {
+	for start in [1_000_000, 0] {
+		live_untimed_reordering(start).await;
+	}
+}
+
+async fn live_untimed_reordering(start: u64) {
+	use crate::container::test_util::{Live, video_frame};
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		config.framerate = None;
+	}
+	let delay = Duration::from_millis(100);
+	let mut export = open_export(live.source().await)
+		.await
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+	let mut out = Vec::new();
+	let order: Vec<u64> = (0..10u64)
+		.flat_map(|group| [0, 4, 2, 1, 3, 8, 6, 5, 7].map(|at| group * 9 + at))
+		.collect();
+	for (index, at) in order.iter().enumerate() {
+		tokio::time::advance(Duration::from_millis(40)).await;
+		live.track
+			.write(video_frame(start + at * 40_000, index % 9 == 0))
+			.unwrap();
+		tokio::task::yield_now().await;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			out.extend_from_slice(&chunk.unwrap().unwrap());
+		}
+	}
+	live.track.finish_in_place().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+	let offsets: Vec<i32> = parse_tags(&out)
+		.iter()
+		.filter(|tag| tag.tag_type == super::TAG_VIDEO && tag.body[1] == super::AVC_NALU)
+		.map(|tag| super::read_i24(&tag.body[2..5]))
+		.collect();
+	assert_eq!(offsets.len(), order.len(), "starting at {start}");
+	assert!(offsets.iter().all(|&offset| offset >= 0), "{offsets:?}");
 }
 
 /// The `(DTS, PTS)` of every AVC frame tag, and the audio tag timestamps, an export renders of
@@ -2094,7 +2273,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	// rewinds.
 	assert_eq!(
 		replace_declaring(&[0, 40], &[41, 45, 43]).await,
-		[(0, 0), (39, 40), (41, 43), (42, 47), (43, 45)]
+		[(0, 0), (40, 40), (41, 43), (42, 47), (43, 45)]
 	);
 }
 

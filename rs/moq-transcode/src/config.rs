@@ -121,7 +121,8 @@ pub struct Decoder {
 #[non_exhaustive]
 pub struct Encoder {
 	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
-	/// macOS, Media Foundation on Windows) and falls back to software for H.264.
+	/// macOS, Media Foundation on Windows) and falls back to software for H.264 when a software
+	/// encoder feature (`openh264` or `kodecs-h264-encode`) is enabled.
 	pub backend: moq_video::encode::Backend,
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).

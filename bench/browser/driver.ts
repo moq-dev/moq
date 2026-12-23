@@ -1027,7 +1027,8 @@ async function printComparisons() {
 		console.log(text);
 		lines.push(text);
 	};
-	line("\nPaired change, variant against reference (median of per-round deltas [range]; host load varies):");
+	if (pairs.length)
+		line("\nPaired change, variant against reference (median of per-round deltas [range]; host load varies):");
 	for (const entry of report.comparisons as ReturnType<typeof compare>) {
 		if (!HEADLINE.has(entry.metric)) continue;
 		const sign = (value: number) => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`;

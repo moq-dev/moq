@@ -23,6 +23,7 @@ client = [
     "dep:reqwest",
     "dep:moq-crypto",
     "moq-crypto/provider",
+    "moq-net/_loopback",
     "dep:rustls",
     "dep:rustls-platform-verifier",
     "dep:tokio",

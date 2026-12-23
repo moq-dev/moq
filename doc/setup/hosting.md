@@ -14,7 +14,7 @@ MoQ runs over QUIC (UDP) with an optional WebSocket fallback (TCP). That changes
 | **Managed MoQ CDN** ([moq.pro](https://moq.pro)) | Shipping fast, global fan-out, on-demand transcoding | No servers, certs, or kernel tuning to manage. |
 | **Single `moq-relay` VM/container** | MVPs, internal tools, up to thousands of concurrent streams | Simple ops; bound to one region and host failure domain. See [Production](/setup/prod). |
 | **Multi-region cluster** | Global low latency, HA failover, regional ingest | Requires peer mesh config and DNS/anycast routing. See [Clustering](/bin/relay/cluster). |
-| **Direct (relay-free)** | 1:1 local/LAN tools, edge capture, robotics on a private link | Use `moq --listen` or embed `moq-net` directly; no fan-out or NAT traversal. |
+| **Direct (relay-free)** | 1:1 local/LAN tools, edge capture on a private link | Use `moq --listen` or embed `moq-net` directly; no fan-out or NAT traversal. |
 
 ## Do not put an HTTP proxy in front of `moq-relay`
 

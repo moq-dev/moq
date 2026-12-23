@@ -42,10 +42,7 @@ esac
 version=$(grep -m1 '^version' "rs/$crate/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')
 cargo build --locked --release -p "$crate"
 mkdir -p dist
-notices=$(mktemp)
-trap 'rm -f "$notices"' EXIT
-sh/notices.sh generate --crate "$crate" --target "$(rustc -vV | awk '/^host:/ {print $2}')" --output "$notices"
-VERSION="$version" ARCH="$arch" BINARY_PATH="target/release/$bin" NOTICES_PATH="$notices" \
+VERSION="$version" ARCH="$arch" BINARY_PATH="target/release/$bin" \
     sh/rs/package-nfpm.sh "packaging/$crate/nfpm.yaml" "$packager" dist/
 if [[ "$packager" == deb && -f "packaging/$crate/transition.yaml" ]]; then
     VERSION="$version" ARCH="$arch" \

@@ -49,7 +49,9 @@ fn a_writer_blocked_on_both_limits_reports_both_before_it_sleeps() {
 			if connection {
 				conn.free(1);
 			} else {
-				conn.state.received_max_stream_data(id, WINDOW + 1).unwrap();
+				conn.state
+					.received_max_stream_data(id, WINDOW + 1, &mut Retransmits::default())
+					.unwrap();
 			}
 		}
 		assert_eq!(writer.wakes(), 1);
@@ -71,8 +73,8 @@ impl Conn {
 		};
 		let mut state = StreamsState::new(
 			Side::Server,
-			0u32.into(),
-			0u32.into(),
+			VarInt::MAX,
+			VarInt::MAX,
 			send_window,
 			VarInt::MAX,
 			VarInt::MAX,
@@ -148,7 +150,7 @@ impl Conn {
 	/// Acknowledge `frames` in one ACK frame.
 	fn ack(&mut self, frames: Vec<StreamMeta>) {
 		for frame in frames {
-			self.state.received_ack_of(frame);
+			self.state.received_ack_of(frame, &mut Retransmits::default());
 		}
 		self.state.end_ack_batch();
 	}

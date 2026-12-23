@@ -5,12 +5,15 @@ set -euo pipefail
 # distributes an XCFramework, but here we can link the host cdylib directly.
 build=$1
 lib=$2
+mkdir -p "$build"
 case "$(uname)" in
     Darwin) ext=dylib ;;
     Linux)
         ext=so
         if command -v nix >/dev/null; then
-            toolchain=$(nix build --no-link --print-out-paths '.#interop-swift^out')
+            # The client's runpath points into the toolchain, so root it for the whole run.
+            # The leading dot keeps the toolchain out of the uploaded failure artifact.
+            toolchain=$(nix build --out-link "$build/.nix-interop-swift" --print-out-paths '.#interop-swift^out')
             export PATH="$toolchain/bin:$PATH"
         fi
         ;;
@@ -20,7 +23,6 @@ case "$(uname)" in
         ;;
 esac
 cargo build-ffi
-mkdir -p "$build"
 cp "$lib/libmoq_ffi.$ext" "$build/"
 cargo run --locked --bin uniffi-bindgen --features cli -- \
     generate --library "$build/libmoq_ffi.$ext" --language swift --no-format --out-dir "$build"

@@ -89,14 +89,17 @@ interface Resolved {
  */
 const MIN_IDLE_TIMEOUT = Duration.secs(1);
 
-/** How many probe intervals the peer may go unheard before it counts as stale. */
+/** How many stale intervals the peer may go unheard before it counts as stale. */
 const STALE_INTERVALS = 2;
+
+/** Our idle timeout by default, and the one staleness counts from when ours is disabled. */
+const DEFAULT_IDLE_TIMEOUT = Duration.secs(30);
 
 const DEFAULT_CONFIG: Required<Config> = {
 	maxStreams: 100,
 	receiveWindow: 1_048_576,
 	streamReceiveWindow: 262_144,
-	idleTimeout: Duration.secs(30),
+	idleTimeout: DEFAULT_IDLE_TIMEOUT,
 	handshakeTimeout: Duration.secs(10),
 	maxRecordSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 	// Fill a full record by default; the record layer bounds the size.
@@ -830,7 +833,7 @@ export class Session {
 	#lastPingRecv?: bigint;
 	// Stops the idle loop, which a restart or the session's end replaces.
 	#idleStop?: AbortController;
-	// The peer went unheard for STALE_INTERVALS probe intervals; see {@link stale}.
+	// The peer went unheard for STALE_INTERVALS stale intervals; see {@link stale}.
 	#stale = false;
 	// Settles on the next change to `stale`, or the session's end; see {@link staleChanged}.
 	#staleChanged = Promise.withResolvers<void>();
@@ -1300,10 +1303,12 @@ export class Session {
 	}
 
 	/**
-	 * Whether the peer went unheard for twice the probe interval; the next frame it sends makes
-	 * it live again. The session probes a peer unheard for 3/10 of the idle timeout, so one late
-	 * or lost probe doesn't turn it stale. Only the idle timeout closes the session. Always false
-	 * when {@link probes} is, and when neither side has an idle timeout, since nothing probes.
+	 * Whether the peer went unheard for twice 3/10 of our own idle timeout, or of the default 30 s
+	 * when ours is disabled; the next frame it sends makes it live again. The session probes at
+	 * least once per 3/10, so one late or lost probe doesn't turn it stale. A peer's shorter idle
+	 * timeout only speeds up the probes, and may close the session before it turns stale. Only the
+	 * idle timeout closes the session. Always false when {@link probes} is, and when neither side
+	 * has an idle timeout, since nothing probes.
 	 */
 	get stale(): boolean {
 		return this.#stale;
@@ -1365,10 +1370,23 @@ export class Session {
 	 * arrive on a draft that carries QX_PING: 3/10 of the idle timeout, so a lost probe has room
 	 * for another before either side times out, as QUIC derives its PING interval. With neither
 	 * side's idle timeout nothing probes, so a server that sleeps between messages stays asleep.
+	 * Never longer than {@link #staleInterval}, or a healthy idle peer would turn stale unprobed.
 	 */
 	#probeInterval(): Duration | undefined {
-		if (!this.#paramsReceived || !this.probes) return undefined;
-		return this.#idleTimeout()?.mul(3).div(10);
+		const stale = this.#staleInterval();
+		return stale && this.#idleTimeout()?.mul(3).div(10).min(stale);
+	}
+
+	/**
+	 * The interval the peer turns stale after {@link STALE_INTERVALS} of: 3/10 of our own idle
+	 * timeout, so the peer's can speed up probing without deciding when it is stale. Undefined
+	 * whenever nothing probes.
+	 */
+	#staleInterval(): Duration | undefined {
+		if (!this.#paramsReceived || !this.probes || this.#idleTimeout() === undefined) return undefined;
+		const ms = this.#ourParams.maxIdleTimeout;
+		const ours = ms === 0n ? DEFAULT_IDLE_TIMEOUT : Duration.millis(Number(ms)).max(MIN_IDLE_TIMEOUT);
+		return ours.mul(3).div(10);
 	}
 
 	#startIdleTimer() {
@@ -1379,13 +1397,18 @@ export class Session {
 		if (timeout === undefined && probe === undefined) return;
 		const stop = new AbortController();
 		this.#idleStop = stop;
-		void this.#idleLoop(timeout, probe, stop.signal);
+		void this.#idleLoop(timeout, probe, this.#staleInterval(), stop.signal);
 	}
 
 	// Sleeps until the idle deadline, the next probe, or the peer turning stale, whichever is
 	// first, reading the activity on each wake: it only moves them later, so a sleep never needs
 	// cutting short.
-	async #idleLoop(timeout: Duration | undefined, probe: Duration | undefined, stop: AbortSignal) {
+	async #idleLoop(
+		timeout: Duration | undefined,
+		probe: Duration | undefined,
+		stale: Duration | undefined,
+		stop: AbortSignal,
+	) {
 		for (;;) {
 			if (this.#closed || stop.aborted) return;
 			const at = now();
@@ -1411,14 +1434,14 @@ export class Session {
 					probeAt = at.saturatingAdd(probe);
 				}
 				next = next === undefined ? probeAt : next.min(probeAt);
-				if (!this.#stale) {
-					const staleAt = this.#lastRecvAt.saturatingAdd(probe.mul(STALE_INTERVALS));
-					if (at.ge(staleAt)) {
-						this.#stale = true;
-						this.#notifyStale();
-					} else {
-						next = next.min(staleAt);
-					}
+			}
+			if (stale !== undefined && !this.#stale) {
+				const staleAt = this.#lastRecvAt.saturatingAdd(stale.mul(STALE_INTERVALS));
+				if (at.ge(staleAt)) {
+					this.#stale = true;
+					this.#notifyStale();
+				} else {
+					next = next === undefined ? staleAt : next.min(staleAt);
 				}
 			}
 			if (next === undefined) return;

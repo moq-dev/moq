@@ -252,6 +252,9 @@ struct State {
 	// same namespace replaced cannot overwrite it.
 	next_advert: u64,
 
+	// The auth epoch whose limit `broadcasts` last gave places back to.
+	limit_epoch: u64,
+
 	// Copies nobody subscribes to, kept for the linger with no subscription upstream:
 	// a session ending ends them too.
 	lingering: HashMap<u64, track::Producer>,
@@ -1053,8 +1056,9 @@ struct BroadcastState {
 
 	// The served route: dropping it (and the serve task's clone) retracts the
 	// route and rejects its queued requests. `None` while the session's limit holds
-	// it back, though the peer still advertises it.
-	dynamic: Option<crate::origin::Claim>,
+	// it back, though the peer still advertises it. With it, the slots it takes past `_slot`:
+	// one for each place past the first it is filed at.
+	dynamic: Option<(crate::origin::Claim, crate::session::Slot)>,
 
 	// Bumped each time the route attaches, so a serve task outlived by a limit that
 	// took the route away and gave it back ends rather than serve beside the new one.
@@ -1349,6 +1353,8 @@ impl Subscriber {
 
 	/// Bound what we subscribe to by the grant this session's tokens earn,
 	/// and what the peer may publish to us by the session's limit, as either changes.
+	///
+	/// Set the session's slots first: the task following the limit serves with a copy of them.
 	pub fn with_auth(mut self, auth: crate::auth::Link) -> Self {
 		self.auth = auth;
 		let this = self.clone();
@@ -1358,13 +1364,15 @@ impl Subscriber {
 		self
 	}
 
-	/// Follow the session's limit, attaching every withheld namespace a new limit
-	/// covers. Each route's own serve task holds itself back when a limit no longer
-	/// covers it.
+	/// Follow the session's limit, holding back every namespace a new limit no longer
+	/// covers, then attaching every withheld one it does.
 	fn poll_limit(&self, epoch: &mut u64, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
-			let permit = ready!(self.auth.poll_permit(crate::auth::Direction::Subscribe, epoch, waiter));
+			// Read under the lock, so nothing applies a newer limit before this one is done.
 			let mut state = self.state.lock();
+			let permit = ready!(self.auth.poll_permit(crate::auth::Direction::Subscribe, epoch, waiter));
+			self.withhold(&mut state, &permit);
+			state.limit_epoch = *epoch;
 			let mut attached = Vec::new();
 			for (path, entry) in state.broadcasts.iter_mut() {
 				if permit.within_limit(path.as_str())
@@ -1376,6 +1384,34 @@ impl Subscriber {
 			drop(state);
 			for (path, generation) in attached {
 				self.serve_route(path, generation);
+			}
+		}
+	}
+
+	/// Hold back every namespace the session's limit no longer covers, once per limit.
+	///
+	/// Runs before anything takes a slot, so a limit that moves places between namespaces fits
+	/// the cap whichever task sees it first. Costs nothing until the limit changes.
+	fn release_excluded(&self, state: &mut State) {
+		while let Poll::Ready(permit) = (self.auth).poll_permit(
+			crate::auth::Direction::Subscribe,
+			&mut state.limit_epoch,
+			&kio::Waiter::noop(),
+		) {
+			self.withhold(state, &permit);
+		}
+	}
+
+	/// Hold back every namespace `permit` does not cover, giving back the slots it took past
+	/// its first. Tracks in flight end on their own gates, with `Unauthorized`.
+	fn withhold(&self, state: &mut State, permit: &crate::auth::Permit) {
+		for (path, entry) in state.broadcasts.iter_mut() {
+			// A namespace its own request token authorized is exempt from the limit.
+			if entry.tokens == 0 && entry.dynamic.is_some() && !permit.within_limit(path.as_str()) {
+				tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace no longer authorized");
+				entry.dynamic = None;
+				// Dropping the namespace's token closes every source minted under it.
+				entry.live = Default::default();
 			}
 		}
 	}
@@ -1848,7 +1884,7 @@ impl Subscriber {
 						// of it, so it takes its announce slot before the decision.
 						Entry::Vacant(entry) => entry.insert(Advertisement {
 							id: None,
-							slot: std::sync::Arc::new(self.acquire_announce()?),
+							slot: std::sync::Arc::new(self.acquire_announce(&mut self.state.lock())?),
 						}),
 					};
 					let Some(advert) = self.route(params.cluster.as_ref(), peer) else {
@@ -1881,8 +1917,9 @@ impl Subscriber {
 								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
-								// A name no broadcast may have costs the peer only that namespace.
-								Err(Error::Path(err)) => {
+								// A name no broadcast may have, or one too deep beneath the session's
+								// root, costs the peer only that namespace.
+								Err(err @ (Error::Path(_) | Error::BoundsExceeded(_))) => {
 									tracing::debug!(path = ?path.as_str(), %err, "namespace refused; ignoring");
 								}
 								Err(err) => return Poll::Ready(Err(err)),
@@ -2573,10 +2610,12 @@ impl ServePublishNamespace {
 			this.buffer_error(stream, &Error::Stream(crate::StreamError::Unauthorized), &reason)?;
 			return Ok(ServeNamespaceState::Close { flush: true });
 		}
-		let existing = this.state.lock().broadcasts.get(&path).map(|entry| entry._slot.clone());
-		let slot: Option<crate::auth::Hold> = Some(match existing {
-			Some(slot) => slot,
-			None => std::sync::Arc::new(this.acquire_announce()?),
+		let slot: Option<crate::auth::Hold> = Some({
+			let mut state = this.state.lock();
+			match state.broadcasts.get(&path) {
+				Some(entry) => entry._slot.clone(),
+				None => std::sync::Arc::new(this.acquire_announce(&mut state)?),
+			}
 		});
 		let live = Box::new(LiveAnnounce {
 			path,
@@ -2962,6 +3001,7 @@ impl Subscriber {
 	/// Pair with [`Self::stop_announce`].
 	fn start_announce(&mut self, path: Path, advert: Advertised, admit: Admit) -> Result<u64, Error> {
 		let mut state = self.state.lock();
+		self.release_excluded(&mut state);
 		let (token, slot) = match admit {
 			Admit::Session(slot) => (false, slot),
 			Admit::Token(slot) => (true, slot),
@@ -2997,7 +3037,7 @@ impl Subscriber {
 		}
 		let mut route = entry.route.clone();
 		route.draining = self.draining.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		entry.dynamic = Some(self.forward(path, route.clone())?);
 		// Stored as forwarded, so `drain_route` compares against what readers see.
 		entry.route = route;
 		entry.generation += 1;
@@ -3054,7 +3094,7 @@ impl Subscriber {
 				if *newest == id {
 					entry.route = route.clone();
 					entry.route.draining = self.draining.is_set();
-					if let Some(dynamic) = &entry.dynamic {
+					if let Some((dynamic, _)) = &entry.dynamic {
 						dynamic.update(entry.route.clone())?;
 					}
 				}
@@ -3070,7 +3110,7 @@ impl Subscriber {
 				// A peer past its limits loses the session, not just this namespace.
 				let slot = match slot {
 					Some(slot) => slot,
-					None => std::sync::Arc::new(self.acquire_announce()?),
+					None => std::sync::Arc::new(self.take_announces(1)?),
 				};
 				// Outside the session's limit: held, not refused, so a wider limit can attach
 				// it while the peer still advertises it. Only a NAMESPACE entry gets here
@@ -3090,7 +3130,7 @@ impl Subscriber {
 					return Ok(());
 				}
 				// Propagates Error::Stream(StreamError::Unauthorized) if the namespace is out of scope.
-				let dynamic = self.origin.forward(&path, route.clone())?;
+				let dynamic = self.forward(&path, route.clone())?;
 
 				entry.insert(BroadcastState {
 					route: route.clone(),
@@ -3111,13 +3151,32 @@ impl Subscriber {
 	}
 
 	/// Take one slot of the session's announce cap. A peer past it loses the session.
-	fn acquire_announce(&self) -> Result<crate::session::Slot, Error> {
-		self.announces.acquire().inspect_err(|err| {
+	fn acquire_announce(&self, state: &mut State) -> Result<crate::session::Slot, Error> {
+		self.release_excluded(state);
+		self.take_announces(1)
+	}
+
+	/// Take `count` slots of the announce cap, closing the session of a peer past it. The
+	/// caller ran [`Self::release_excluded`] under the same lock.
+	fn take_announces(&self, count: usize) -> Result<crate::session::Slot, Error> {
+		self.announces.take(count).inspect_err(|err| {
 			self.session.clone().close(
 				super::error::to_session_code(&crate::SessionError::from(err)),
 				"too many announcements",
 			);
 		})
+	}
+
+	/// Land the peer's route in the origin, with a slot for each place past the first it is filed
+	/// at, as [`Self::acquire_announce`] takes for the first.
+	fn forward(
+		&self,
+		path: &Path,
+		route: crate::origin::RouteInfo,
+	) -> Result<(crate::origin::Claim, crate::session::Slot), Error> {
+		let more = self.origin.places(path).saturating_sub(1);
+		let slots = self.take_announces(more)?;
+		Ok((self.origin.forward(path, route)?, slots))
 	}
 
 	/// Release advertisement `id` of `path`, closing its sources when it was the last.
@@ -3139,7 +3198,7 @@ impl Subscriber {
 					// closes its sources (its token closes). Readers see it end only when
 					// the peer withdrew it; otherwise it goes offline.
 					let state = entry.remove();
-					if ended && let Some(dynamic) = state.dynamic {
+					if ended && let Some((dynamic, _)) = state.dynamic {
 						dynamic.ended();
 					}
 					return Ok(());
@@ -3151,7 +3210,7 @@ impl Subscriber {
 					restored.draining = state.route.draining;
 					if restored != state.route {
 						state.route = restored;
-						if let Some(dynamic) = &state.dynamic {
+						if let Some((dynamic, _)) = &state.dynamic {
 							dynamic.update(state.route.clone())?;
 						}
 					}
@@ -3195,7 +3254,7 @@ impl Subscriber {
 			return;
 		}
 		entry.route.draining = draining;
-		if let Some(dynamic) = &entry.dynamic {
+		if let Some((dynamic, _)) = &entry.dynamic {
 			let _ = dynamic.update(entry.route.clone());
 		}
 	}
@@ -3328,31 +3387,22 @@ impl RunRoute {
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
 		// own gates, with `Unauthorized`.
-		let mut excluded = false;
-		while let Poll::Ready(permit) =
-			this.auth
-				.poll_permit(crate::auth::Direction::Subscribe, &mut self.epoch, waiter)
-		{
-			excluded = !permit.within_limit(path.as_str());
-		}
+		while (this.auth)
+			.poll_permit(crate::auth::Direction::Subscribe, &mut self.epoch, waiter)
+			.is_ready()
+		{}
 		// The route lives in the entry: stop_announce removing it retracts
 		// the route, and this loop ends with it.
 		let mut state = this.state.lock();
+		this.release_excluded(&mut state);
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return Poll::Ready(None);
 		};
 		if entry.generation != self.generation {
 			return Poll::Ready(None);
 		}
-		// A namespace its own request token authorized is exempt from the limit.
-		if excluded && entry.tokens == 0 && entry.dynamic.is_some() {
-			tracing::info!(route = %crate::path::Rooted(this.origin.root(), path), "namespace no longer authorized");
-			entry.dynamic = None;
-			// Dropping the namespace's token closes every source minted under it.
-			entry.live = Default::default();
-		}
 		match &mut entry.dynamic {
-			Some(dynamic) => dynamic
+			Some((dynamic, _)) => dynamic
 				.poll_requested(waiter)
 				.map(|request| Some(request.ok_or(crate::Error::Closed))),
 			None => Poll::Ready(None),
@@ -3398,7 +3448,7 @@ impl kio::Task for RunRoute {
 					.get(path)
 					.filter(|entry| entry.generation == self.generation);
 				entry
-					.and_then(|entry| entry.dynamic.as_ref())
+					.and_then(|entry| entry.dynamic.as_ref().map(|(dynamic, _)| dynamic))
 					.map(|route| crate::model::broadcast::RequestValidity::for_source(route, request.path()))
 					.unwrap_or_else(|| {
 						crate::model::broadcast::RequestValidity::token(Some(kio::Producer::new(()).consume()))
@@ -6361,11 +6411,27 @@ fn end_track(track: &mut track::Producer, end: track::Position, properties: bool
 
 /// How [`Subscriber::open_group`] resolved a subgroup stream.
 enum Opened {
-	/// The group producer the stream writes into, and the Object ID it starts at.
-	Group(group::Producer, u64),
+	/// The group producer the stream writes into, the Object ID the stream starts at, and the
+	/// one below which the group already holds its objects.
+	Group {
+		producer: group::Producer,
+		start: u64,
+		repeated: u64,
+	},
 	/// A standalone terminal marker, which creates no payload group, and whether it
 	/// carried properties.
 	EndOfTrack { object: u64, properties: bool },
+}
+
+impl Opened {
+	/// A stream starting at `start` that repeats nothing `producer` holds.
+	fn group(producer: group::Producer, start: u64) -> Self {
+		Self::Group {
+			producer,
+			start,
+			repeated: 0,
+		}
+	}
 }
 
 /// How a subgroup stream ended cleanly.
@@ -6531,8 +6597,12 @@ impl RecvGroup {
 			Err(err) => return Poll::Ready(Err(err)),
 			Ok(opened) => opened,
 		};
-		let (producer, start) = match opened {
-			Opened::Group(producer, start) => (producer, start),
+		let (producer, start, repeated) = match opened {
+			Opened::Group {
+				producer,
+				start,
+				repeated,
+			} => (producer, start, repeated),
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
 				let end = if timing.is_some() && object > 0 {
@@ -6569,6 +6639,7 @@ impl RecvGroup {
 
 		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing);
 		ingest.expected_first = Some(start);
+		ingest.repeated = repeated;
 		ingest.track = Some(track.clone());
 		let res = wait!(Ingest => {
 			if let Poll::Ready(err) = track.poll_aborted(waiter) {
@@ -6686,6 +6757,18 @@ impl OpenGroup {
 		}
 	}
 
+	/// Whether a stream with no objects ends a group it never claimed to start, while no fill
+	/// failed to head that group. It proves nothing about what the group holds, which another
+	/// stream or fill delivers, so it opens no group and gives none up.
+	fn cut(&self, start: Option<u64>, header: &ietf::GroupHeader, fill: &kio::Producer<Fill>) -> bool {
+		let key = header.group_id;
+		let cut = start.is_none() && !header.flags.first_object && !self.headless && !fill.read().headless(key);
+		if cut {
+			tracing::debug!(key, "ignoring an empty stream for a group it does not start");
+		}
+		cut
+	}
+
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -6734,7 +6817,7 @@ impl OpenGroup {
 					if let Some((producer, next)) =
 						ready!(poll_claim_fill(fill, track, key, None, self.timed, reading, waiter))?
 					{
-						return Poll::Ready(Ok(Opened::Group(producer, next)));
+						return Poll::Ready(Ok(Opened::group(producer, next)));
 					}
 					self.step = OpenStep::PeekFirst;
 				}
@@ -6779,34 +6862,40 @@ impl OpenGroup {
 					// An empty stream proves neither, even with FIRST_OBJECT set.
 					if !fill.read().outstanding() {
 						let start = first.map(|first| first.id);
+						if self.cut(start, header, fill) {
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						}
 						if start.is_none_or(|id| id != 0 && !header.flags.first_object) && headless() {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
-						return Poll::Ready(Ok(Opened::Group(create(track)?, start.unwrap_or(0))));
+						return Poll::Ready(Ok(Opened::group(create(track)?, start.unwrap_or(0))));
 					}
 
 					// The first object's ID delta is its absolute Object ID (see `next_object_id`).
 					match first.map(|first| first.id) {
 						// A group delivered from its start stands alone, unless the fill already
-						// headed this very key: the publisher then served those objects
-						// twice, and the model has one producer per group. Refuse both unfinished
-						// pieces rather than cache a cut group as complete. A stream claiming
+						// headed this very key: a REQUEST_UPDATE after the one that asked for the
+						// fill serves its range again. The model has one producer per group, so
+						// this stream continues the head past the objects it holds, and the tail
+						// the head waited for is the duplicate. A stream claiming
 						// FIRST_OBJECT past Object ID 0 opens it too: the ingest refuses one whose
 						// first object misses a timed group's Group ID.
 						Some(id) if id == 0 || (header.flags.first_object && self.timed) => {
-							let headed = matches!(*fill.read(), Fill::Ready { key: s, .. } if s == key);
-							if headed {
-								tracing::warn!(key, "a whole group arrived for one the fill already headed");
-								if let Ok(mut state) = fill.write() {
-									state.cancel();
-								}
-								return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-							}
-
-							return Poll::Ready(Ok(Opened::Group(create(track)?, id)));
+							let head = fill
+								.write()
+								.map_err(|_| Error::Stream(crate::StreamError::Cancel))?
+								.claim(key, None, self.timed)?;
+							return Poll::Ready(Ok(match head {
+								Some((producer, repeated)) => Opened::Group {
+									producer,
+									start: id,
+									repeated,
+								},
+								None => Opened::group(create(track)?, id),
+							}));
 						}
 						// A group starting partway through is the tail of one the fill began, and
 						// without that head it has a hole at the front. A stream that ends without
@@ -6824,9 +6913,12 @@ impl OpenGroup {
 				OpenStep::ClaimTail(start) => {
 					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
-						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
-						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
-						(None, None) if !headless() => Ok(Opened::Group(create(track)?, 0)),
+						(Some(start), Some((producer, _))) => Ok(Opened::group(producer, start)),
+						(None, Some((producer, next))) => Ok(Opened::group(producer, next)),
+						(None, None) if self.cut(start, header, fill) => {
+							Err(Error::Stream(crate::StreamError::NotSupported))
+						}
+						(None, None) if !headless() => Ok(Opened::group(create(track)?, 0)),
 						(start, None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
@@ -6906,6 +6998,9 @@ pub(crate) struct GroupIngest {
 	prior_object: Option<u64>,
 	/// The live tail must begin exactly after the filled head, even if it is quiet.
 	pub(crate) expected_first: Option<u64>,
+	/// The group already holds every object below this ID, so this stream's copies of them are
+	/// read past.
+	repeated: u64,
 	properties: crate::model::object::Properties,
 	/// The property list `properties` was read from, for a status object, which has no frame.
 	raw: bytes::Bytes,
@@ -6935,6 +7030,8 @@ enum IngestPhase {
 	Admit { header: frame::Header },
 	/// Streaming the object payload.
 	Payload { frame: frame::Producer },
+	/// Reading past the payload of an object the group already holds.
+	Skip(SkipPayload),
 	/// An explicit end-of-group or end-of-track status arrived, so only the stream end may
 	/// follow.
 	Finished(Ended),
@@ -6950,6 +7047,7 @@ impl GroupIngest {
 			version,
 			prior_object: None,
 			expected_first: None,
+			repeated: 0,
 			properties: Default::default(),
 			raw: bytes::Bytes::new(),
 			gap: None,
@@ -8497,10 +8595,18 @@ impl SkipPayload {
 		}
 	}
 
-	fn poll(
+	/// A payload whose length was already read.
+	fn sized(size: u64) -> Self {
+		Self {
+			left: Some(size),
+			..Self::new()
+		}
+	}
+
+	fn poll<R: crate::transport::poll::RecvStream + crate::coding::Pause>(
 		&mut self,
 		waiter: &kio::Waiter,
-		stream: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+		stream: &mut Reader<R, Version>,
 	) -> Poll<Result<(), Error>> {
 		let mut left = match self.left {
 			Some(left) => left,
@@ -8982,6 +9088,10 @@ impl GroupIngest {
 						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let id = self.prior_object.expect("payload follows object ID");
+					if id < self.repeated {
+						self.phase = IngestPhase::Skip(SkipPayload::sized(size));
+						continue;
+					}
 					let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
 					self.check_first(group, id, timestamp)?;
 					let header = self.header(group, frame::Info { size, timestamp })?;
@@ -9024,6 +9134,10 @@ impl GroupIngest {
 							self.phase = IngestPhase::Delta;
 							continue;
 						}
+						if id < self.repeated {
+							self.phase = IngestPhase::Delta;
+							continue;
+						}
 						self.check_first(group, id, timestamp)?;
 						let header = self.header(group, frame::Info { size: 0, timestamp })?;
 						self.phase = IngestPhase::Admit { header };
@@ -9050,6 +9164,10 @@ impl GroupIngest {
 					} else {
 						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
+				}
+				IngestPhase::Skip(skip) => {
+					ready!(skip.poll(waiter, reader))?;
+					self.phase = IngestPhase::Delta;
 				}
 				IngestPhase::Payload { frame } => {
 					let failed = ready!(reader.poll_read_frame(waiter, frame)).err();

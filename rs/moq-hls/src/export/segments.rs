@@ -79,7 +79,7 @@ pub(crate) struct Producer {
 struct State {
 	/// Rows within the window, oldest first. Every row is a complete segment.
 	rows: VecDeque<Row>,
-	/// Media that slid out of the playlist but still fits the recording window, by append position.
+	/// Media that left the playlist but still fits the recording window, by append position.
 	retained: VecDeque<(u64, Row)>,
 	/// Media count and duration across both queues. Gaps spend neither budget.
 	media_count: usize,
@@ -98,6 +98,9 @@ struct State {
 	produced: u64,
 	/// The segment still collecting groups, when its parts may be served before it is listed.
 	open: Option<Open>,
+	/// A row was dropped only because its media would [expire](Expiry), so the playlist lists less
+	/// than its window.
+	shortened: bool,
 }
 
 /// A segment still collecting groups, whose parts may be served before the window lists it: the
@@ -148,6 +151,38 @@ pub(crate) const MAX_SEGMENTS: usize = 256;
 /// oldest: it lists more than [`MAX_SEGMENTS`], or the rest still covers `window`.
 pub(crate) fn evicts(window: Duration, len: usize, rest: Duration) -> bool {
 	len > MAX_SEGMENTS || (len >= 2 && rest >= window)
+}
+
+/// When a track stops serving the media its rows list: a group expires once its successor started a
+/// full max age ago.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Expiry {
+	/// The track's max age.
+	pub max_age: Duration,
+	/// The grid's segment length.
+	pub segment: Duration,
+}
+
+impl Expiry {
+	/// Whether `row` may expire before the segment after `newest`, the last one listed, is listed
+	/// in turn. Rows expire oldest first.
+	///
+	/// That segment is still open. It is listed once the one after it starts, which is no later
+	/// than the grid's slack past its line, however early or late their groups start. A part more
+	/// covers the frame that proves a group off the grid contains its line, and a request in flight.
+	pub fn passes(&self, row: &Row, newest: &Row) -> bool {
+		let line = self.segment.as_nanos().saturating_mul(u128::from(newest.segment) + 2);
+		let listing = Duration::from_nanos(u64::try_from(line).unwrap_or(u64::MAX))
+			.max(newest.end)
+			.saturating_add(self.segment / super::grid::SLACK)
+			.saturating_add(super::grid::MAX_PART);
+		// The first group's successor starts within the row, or ends it.
+		let superseded = match row.groups.len() > 1 {
+			true => super::span(row.media),
+			false => row.end,
+		};
+		listing.saturating_sub(superseded) > self.max_age
+	}
 }
 
 /// The URI tag naming the segments one config muxes from a track: the grid's
@@ -210,6 +245,8 @@ pub(crate) struct Row {
 	pub end: Duration,
 	/// The rendition's discontinuity sequence for this segment.
 	pub discontinuity: u64,
+	/// Whether this segment starts that discontinuity.
+	pub broken: bool,
 	/// Nothing to fetch: no group starts a segment in this grid slot, as after an overrun or
 	/// across a pause. Listed as a gap so the numbering stays consecutive.
 	pub stop: bool,
@@ -261,11 +298,12 @@ struct Cursor {
 }
 
 impl Cursor {
-	/// A cursor at the oldest row in `state`'s window.
+	/// A cursor at the oldest row `state` holds, one that left the playlist included.
 	fn open(state: &State) -> Self {
+		let first = state.produced - state.rows.len() as u64;
 		Self {
 			resets: state.resets,
-			next: state.produced - state.rows.len() as u64,
+			next: state.retained.front().map_or(first, |(at, _)| *at),
 			listed: Some(state.produced),
 		}
 	}
@@ -394,7 +432,7 @@ impl State {
 		})
 	}
 
-	fn push(&mut self, row: Row, window: Duration) {
+	fn push(&mut self, row: Row, window: Duration, expiry: Option<Expiry>) {
 		if let Some(back) = self.rows.back() {
 			// A backward jump in pts or segment number means the publisher restarted its timeline;
 			// the old window can't be stitched onto the new one, so start over.
@@ -418,7 +456,12 @@ impl State {
 				None => Duration::ZERO,
 			};
 			if !evicts(window, self.rows.len(), rest) {
-				break;
+				let expires = self.rows.len() >= 2
+					&& expiry.is_some_and(|expiry| expiry.passes(&self.rows[0], self.rows.back().unwrap()));
+				if !expires {
+					break;
+				}
+				self.shortened = true;
 			}
 			let at = self.produced - self.rows.len() as u64;
 			let expired = self.rows.pop_front().unwrap();
@@ -467,21 +510,23 @@ impl Producer {
 				resets: 0,
 				produced: 0,
 				open: None,
+				shortened: false,
 			}),
 		}
 	}
 
-	/// Append a single row, evicting the front of the window past `window` (see [`evicts`]).
+	/// Append a single row, evicting the playlist and recordings past `window` (see [`evicts`]).
 	#[cfg(test)]
 	pub fn push(&self, row: Row, window: Duration) {
-		self.push_all(std::iter::once(row), window);
+		self.push_all(std::iter::once(row), window, None);
 	}
 
 	/// Append every row in `rows` under one write lock, evicting the front of the window past
-	/// `window` (see [`evicts`]). A reader snapshots either before or after the whole burst,
-	/// never mid-burst across a post-pause gap jump. A window that ended, failed, or was cut
-	/// lists nothing more.
-	pub fn push_all(&self, rows: impl IntoIterator<Item = Row>, window: Duration) {
+	/// `window` (see [`evicts`]). Rows that may pass `expiry` before the next is listed leave the
+	/// playlist sooner, but stay for a [`Consumer`]. A reader snapshots either before or after the
+	/// whole burst, never mid-burst across a post-pause gap jump. A window that ended, failed, or
+	/// was cut lists nothing more.
+	pub fn push_all(&self, rows: impl IntoIterator<Item = Row>, window: Duration, expiry: Option<Expiry>) {
 		let mut rows = rows.into_iter().peekable();
 		if rows.peek().is_none() {
 			return;
@@ -493,8 +538,13 @@ impl Producer {
 			return;
 		}
 		for row in rows {
-			state.push(row, window);
+			state.push(row, window, expiry);
 		}
+	}
+
+	/// Whether the playlist ever listed less than its window, since its media would expire.
+	pub fn shortened(&self) -> bool {
+		self.state.read().shortened
 	}
 
 	/// Clear every retained row, after the media timestamps went back or a new publisher run
@@ -1222,6 +1272,7 @@ mod tests {
 			media: pts,
 			end: Duration::try_from(pts).unwrap() + Duration::from_millis(duration_ms),
 			discontinuity: 0,
+			broken: false,
 			stop: false,
 			complete: true,
 			content: None,

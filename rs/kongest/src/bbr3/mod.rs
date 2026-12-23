@@ -1550,6 +1550,16 @@ impl Bbr3 {
             self.extra_acked_delivered = 0;
             self.extra_acked_interval_start = Some(now);
             match self.state {
+                // Unlike the draft, a probe under `bw_delay` keeps its gain. A sender pacing about
+                // a packet per round trip restarts on nearly every send, and at a gain of 1.0 the
+                // next packet leaves just after the ACK: each sample then measures one packet per
+                // round trip, however fast the path, and `raise_bw_delay` never sees a higher one.
+                // One sample can raise both bounds, and BBR.max_bw holds it rounded.
+                BbrState::ProbeBw(ProbeBwSubstate::Up)
+                    if self.bw_delay.round() <= self.bw.round() =>
+                {
+                    self.set_pacing_rate();
+                }
                 BbrState::ProbeBw(_) => {
                     self.set_pacing_rate_with_gain(1.0);
                 }
@@ -9132,6 +9142,123 @@ mod test {
         step_round(&mut sim, &mut t, 120);
         assert!(sim.bbr.bw_delay.is_infinite());
         assert!(matches!(step_down_phase(&sim), StepDownPhase::Watching));
+    }
+
+    /// Sends a frame of `packets` every 250ms from `from` until `to` through the bottleneck, each
+    /// packet as soon as BBR's pacer releases it. A frame drops what is left of the one before,
+    /// as expired live media does, and the transport reports each poll that leaves nothing to
+    /// send. Returns the most the pacer let into flight at once.
+    fn paced_frames(sim: &mut Sim, from: u64, to: u64, packets: u64) -> u64 {
+        let (mut now, mut next_frame, mut left) = (from, from, 0);
+        let mut max_inflight = 0;
+        while now < to {
+            if now >= next_frame {
+                left = packets;
+                next_frame += 250 * MS;
+            }
+            let window = sim.bbr.window();
+            let mut release = None;
+            while left > 0 && sim.inflight + sim.mss <= window {
+                let (time, mss) = (sim.at(now), sim.mss);
+                release = sim.bbr.pace(time, mss);
+                if release.is_some() {
+                    break;
+                }
+                sim.send(now, 1);
+                let done = sim.btl_free_ns.max(now + sim.fwd_ns) + sim.btl_service_ns;
+                sim.btl_free_ns = done;
+                sim.flight.back_mut().unwrap().ack_ns = done + sim.ret_ns;
+                left -= 1;
+                max_inflight = max_inflight.max(sim.inflight);
+                if left == 0 {
+                    let in_flight = sim.inflight;
+                    sim.bbr.on_app_limited(in_flight);
+                }
+            }
+            let release =
+                release.map(|at| at.saturating_duration_since(sim.base).as_nanos() as u64);
+            let acked = sim.flight.front().map(|p| (p.ack_ns, p.pn));
+            let send = release.unwrap_or(next_frame).min(next_frame);
+            match acked {
+                Some((at, pn)) if at <= send => {
+                    now = at;
+                    sim.ack(now, [pn], left == 0);
+                }
+                _ => now = send,
+            }
+        }
+        max_inflight
+    }
+
+    /// A 70ms path collapses to 64 kbit/s under bursty media and heals. The step-down's cut
+    /// leaves the pacer spreading a frame's two packets about a round trip apart, and the probe
+    /// still raises `bw_delay` past the one packet per round trip a lone packet measures.
+    #[test]
+    fn probe_up_recovers_from_a_healed_collapse() {
+        const COLLAPSE: u64 = 2_000 * MS;
+        const HEAL: u64 = COLLAPSE + 2_600 * MS;
+        // The queue the collapse left has drained
+        const DRAINED: u64 = HEAL + 2_000 * MS;
+        // Three of the longest probe waits
+        const END: u64 = HEAL + 9_000 * MS;
+        let mut sim = cruising_kbr(Config::kbr(), 70);
+        (sim.fwd_ns, sim.ret_ns) = (35 * MS, 35 * MS);
+        sim.set_bw(12_500_000.0);
+        paced_frames(&mut sim, 0, COLLAPSE, 4);
+        sim.set_bw(8_000.0);
+        paced_frames(&mut sim, COLLAPSE, HEAL, 4);
+        let cut = sim.bbr.bw_delay;
+        assert!(cut < 10_000.0, "the collapse left bw_delay at {cut}");
+
+        sim.set_bw(12_500_000.0);
+        paced_frames(&mut sim, HEAL, DRAINED, 2);
+        let max_inflight = paced_frames(&mut sim, DRAINED, END, 2);
+        let lone = sim.mss as f64 / 0.07;
+        assert_eq!(
+            max_inflight,
+            2 * sim.mss,
+            "no packet joined another in flight"
+        );
+        assert!(
+            sim.bbr.bw_delay > 1.1 * lone,
+            "bw_delay {} stayed at one packet per round trip, {lone}",
+            sim.bbr.bw_delay
+        );
+        assert!(sim.bbr.pacing_rate > 1.1 * lone, "{}", sim.bbr.pacing_rate);
+    }
+
+    /// Only a ProbeBW_UP under `bw_delay` keeps its gain across an idle restart: any other phase,
+    /// and a ProbeBW_UP that no cut bounds, restart at BBR.bw as the draft does
+    #[test]
+    fn idle_restart_keeps_the_gain_only_of_a_bounded_probe_up() {
+        use ProbeBwSubstate::{Cruise, Down, Refill, Up};
+        // 1200 bytes per 90ms, which BBR.max_bw rounds down
+        let lone = 1200.0 / 0.09_f64;
+        for (substate, bw_delay, max_bw, gain) in [
+            (Up, 8_000.0, 500_000.0, 1.25),
+            (Up, lone, lone.round(), 1.25),
+            (Up, 600_000.0, 500_000.0, 1.0),
+            (Up, f64::INFINITY, 500_000.0, 1.0),
+            (Down, 8_000.0, 500_000.0, 1.0),
+            (Cruise, 8_000.0, 500_000.0, 1.0),
+            (Refill, 8_000.0, 500_000.0, 1.0),
+        ] {
+            let mut sim = cruising_kbr(Config::kbr(), 70);
+            sim.bbr.max_bw = max_bw;
+            sim.bbr.bw_delay = bw_delay;
+            sim.bbr.bound_bw_for_model();
+            // Every phase starts from ProbeBW_UP's gain, so one that drops it shows
+            sim.bbr.start_probe_bw_up();
+            sim.bbr.state = BbrState::ProbeBw(substate);
+            sim.bbr.on_app_limited(0);
+            sim.send(0, 1);
+            let rate = gain * 0.99 * sim.bbr.bw;
+            let paced = sim.bbr.pacing_rate;
+            assert!(
+                (paced - rate).abs() < 1.0,
+                "{substate:?} bw_delay {bw_delay} max_bw {max_bw}: paced at {paced}, not {rate}"
+            );
+        }
     }
 
     /// Receive timestamps arriving while a cut awaits verification hand `bw_delay` to the delay

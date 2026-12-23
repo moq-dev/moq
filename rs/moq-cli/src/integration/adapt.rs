@@ -1,6 +1,7 @@
 //! A `--listen` publisher encodes for the session it publishes to: behind a downlink that
 //! narrows to a bufferbloated bottleneck and then widens again, its encoder lowers its bitrate
 //! and recovers, rather than encoding at one fixed rate into the queue.
+#![cfg(any(feature = "openh264", feature = "kodecs-h264-encode"))]
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -122,12 +123,10 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 			"--broadcast",
 			"demo",
 			"import",
-			"capture",
+			"raw",
 			"--software",
 			"--bitrate",
 			&BITRATE.to_string(),
-			"--audio",
-			"off",
 			"--loop",
 			"--video-file",
 		])

@@ -50,6 +50,11 @@ jobs:
       # A failure goes to the fixer whatever else fails, so stop at the first
       # failed module (moq-dev/moq#7466).
       CHECK_FAIL_FAST: "1"
+      # The runner has 64 cores, which one Cargo build rarely fills, so the Rust
+      # modules with their own target directories run beside each other, and the
+      # bindings and JS beside them.
+      CHECK_JOBS: "6"
+      CHECK_PARALLEL_RUST: "1"
       NEXTEST_TEST_THREADS: 24
     steps:
       # Actions expressions compare strings case-insensitively, so enforce the
@@ -143,6 +148,15 @@ jobs:
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just gate
+
+      # `main` leaves these isolated shapes to Nightly's Features, which never
+      # runs on a backport. `no-async` is moq-net as crates.io users build it by
+      # default, and the gate's builds all turn `async` on.
+      - name: Isolated features
+        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release'
+        env:
+          CI_STRICT: "1"
+        run: exec nix develop --command just rs::no-async rs::net-fuzz rs::media-defaults
 
       # A backport or release-plz PR ships as a patch, so it must keep every
       # published API. `release`'s queue lands each PR as a merge commit, so the

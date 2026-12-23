@@ -55,8 +55,8 @@ pub struct ExportArgs {
 	pub tls: Tls,
 
 	/// Minimum media listed in each rendition's playlist window, at most 256 segments.
-	/// Keep it within the publisher's `--max-age`, since a segment is fetched from the
-	/// publisher's cache when it is first requested.
+	/// A track whose `--max-age` can't serve that much lists less, since a segment is
+	/// fetched from the publisher's cache when it is first requested.
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 

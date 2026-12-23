@@ -668,6 +668,37 @@ fn vpcc_color(mut vpcc: mp4_atom::VpcC, color: Option<&hang::catalog::Color>) ->
 	vpcc
 }
 
+/// The coded size and `pasp` box of a video sample entry, or `None` for any other codec.
+fn visual_pasp(codec: &mut mp4_atom::Codec) -> Option<(&mp4_atom::Visual, &mut Option<mp4_atom::Pasp>)> {
+	Some(match codec {
+		mp4_atom::Codec::Avc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Avc3(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hvc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hev1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Av01(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp08(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp09(entry) => (&entry.visual, &mut entry.pasp),
+		_ => return None,
+	})
+}
+
+/// Write the catalog's display aspect into a sample entry that has no `pasp`, unless its samples
+/// are square.
+fn fill_pasp(codec: &mut mp4_atom::Codec, config: &VideoConfig) {
+	let Some((visual, pasp @ None)) = visual_pasp(codec) else {
+		return;
+	};
+	let (Some(width), Some(height)) = (config.display_aspect_width, config.display_aspect_height) else {
+		return;
+	};
+	*pasp = crate::codec::video::reduce_aspect(
+		u128::from(width) * u128::from(visual.height),
+		u128::from(height) * u128::from(visual.width),
+	)
+	.filter(|(horizontal, vertical)| horizontal != vertical)
+	.map(|(h_spacing, v_spacing)| mp4_atom::Pasp { h_spacing, v_spacing });
+}
+
 pub(crate) fn synthesize_video_trak(
 	track_id: u32,
 	timescale: u64,
@@ -707,7 +738,7 @@ pub(crate) fn synthesize_video_trak(
 	let require_description = || description.ok_or_else(|| Error::MissingVideoDescription(config.codec.to_string()));
 
 	let colr = color_colr(config.color.as_ref()).into_iter().collect();
-	let sample_entry = match &config.codec {
+	let mut sample_entry = match &config.codec {
 		VideoCodec::H264(h264) => {
 			let mut cursor = std::io::Cursor::new(require_description()?);
 			let avcc = mp4_atom::Avcc::decode_body(&mut cursor).map_err(Error::mp4)?;
@@ -773,6 +804,7 @@ pub(crate) fn synthesize_video_trak(
 		}),
 		other => unreachable!("unsupported codecs rejected before geometry synthesis: {other:?}"),
 	};
+	fill_pasp(&mut sample_entry, config);
 
 	Ok(build_video_trak(
 		track_id,

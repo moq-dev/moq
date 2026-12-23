@@ -1,7 +1,6 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, Manual } from "@moq/clock/test";
-import { selectSubprotocol } from "@moq/qmux";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
@@ -726,52 +725,50 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
-// Run the fallback until the loopback peer has observed what the test needs.
-async function observeWebSocket<T>(server: Bun.Server<unknown>, props: DialOptions, observed: Promise<T>): Promise<T> {
+// Dial the fallback over a stubbed native WebSocketStream until `observe` has what the test needs
+// from the offered subprotocols or the bytes sent. The peer never answers, so the client stays in
+// the QMux handshake.
+async function observeDial<T>(
+	props: DialOptions,
+	observe: (protocols: string[], sent: ReadableStream<Uint8Array>) => T | Promise<T>,
+): Promise<T> {
 	stubTransport(undefined);
-	const controller = new AbortController();
-	const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
-		...props,
-		signal: controller.signal,
-	});
-	let settled = false;
-	const mark = () => {
-		settled = true;
+	const native = globalThis as { WebSocketStream?: unknown };
+	const original = native.WebSocketStream;
+	const observed = Promise.withResolvers<T>();
+	native.WebSocketStream = function StubWebSocketStream(url: string, options?: { protocols?: string[] }) {
+		const protocols = options?.protocols ?? [];
+		const sent = new TransformStream<Uint8Array, Uint8Array>();
+		observed.resolve(observe(protocols, sent.readable));
+		return {
+			url,
+			opened: Promise.resolve({
+				readable: new ReadableStream(),
+				writable: sent.writable,
+				protocol: protocols[0] ?? "",
+				extensions: "",
+			}),
+			closed: new Promise(() => {}),
+			close() {},
+		};
 	};
-	observed.then(mark, mark);
+	const controller = new AbortController();
+	const attempt = connect(new URL("https://observe-dial.example.com/"), { ...props, signal: controller.signal });
 	try {
-		const unexpected = attempt.then(
-			() => {
-				throw new Error("unexpected WebSocket connection");
-			},
-			async (err: unknown) => {
-				// Let a settling observation win over a handshake rejection (e.g. HTTP 400),
-				// while still failing fast when the dial errors before any request arrives.
-				if (!settled) await yieldNow();
-				if (settled) return await observed;
-				throw err;
-			},
-		);
-		return await Promise.race([observed, unexpected]);
+		const unexpected = attempt.then(() => {
+			throw new Error("unexpected WebSocket connection");
+		});
+		return await Promise.race([observed.promise, unexpected]);
 	} finally {
 		controller.abort();
 		(await attempt.catch(() => undefined))?.abort();
-		await server.stop(true);
+		native.WebSocketStream = original;
 	}
 }
 
 // The WebSocket subprotocols one connect() attempt asks a server for.
 function websocketOffer(props: DialOptions): Promise<string[]> {
-	const offer = Promise.withResolvers<string[]>();
-	const server = Bun.serve({
-		port: 0,
-		fetch(request) {
-			const protocols = request.headers.get("sec-websocket-protocol") ?? "";
-			offer.resolve(protocols.split(",").map((protocol) => protocol.trim()));
-			return new Response("no", { status: 400 });
-		},
-	});
-	return observeWebSocket(server, props, offer.promise);
+	return observeDial(props, (protocols) => protocols);
 }
 
 test("the WebSocket fallback offers the same versions", async () => {
@@ -805,34 +802,15 @@ interface ReceiveLimits {
 }
 
 // Read the WebSocket fallback's advertised receive limits from its first QMux record.
-function websocketStreamLimits(props: DialOptions) {
-	const parameters = Promise.withResolvers<ReceiveLimits>();
-	const server = Bun.serve({
-		port: 0,
-		fetch(request, server) {
-			const protocol = selectSubprotocol(request.headers.get("sec-websocket-protocol"), {
-				protocols: [ALPN_06],
-				versions: { [ALPN_06]: null },
-			});
-			if (!protocol) return new Response("no protocol", { status: 400 });
-			const headers = { "sec-websocket-protocol": protocol };
-			if (server.upgrade(request, { headers })) return;
-			return new Response("no upgrade", { status: 400 });
-		},
-		websocket: {
-			open(socket) {
-				socket.binaryType = "arraybuffer";
-			},
-			message(_socket, data) {
-				if (typeof data === "string") throw new Error("expected binary QMux record");
-				for (const frame of decodeRecord(new Uint8Array(data))) {
-					if (frame.type === "transport_parameters") parameters.resolve(frame.params);
-				}
-			},
-		},
+function websocketStreamLimits(props: DialOptions): Promise<ReceiveLimits> {
+	return observeDial({ versions: ["moq-lite-06"], ...props }, async (_protocols, sent) => {
+		const { value } = await sent.getReader().read();
+		if (!value) throw new Error("no QMux record");
+		for (const frame of decodeRecord(value)) {
+			if (frame.type === "transport_parameters") return frame.params;
+		}
+		throw new Error("no transport parameters in the first QMux record");
 	});
-	// The peer sends no QMux parameters back, so the client stays in the handshake.
-	return observeWebSocket(server, { versions: ["moq-lite-06"], ...props }, parameters.promise);
 }
 
 test("the WebSocket fallback grants stream limits and receive windows", async () => {

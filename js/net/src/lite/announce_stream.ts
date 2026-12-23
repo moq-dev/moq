@@ -2,11 +2,23 @@
 // says about discovery and routing in order: as a subscriber the edits of the prefixes it asks
 // for, and as a publisher the routes and claims answering what its peer asks for.
 
+import { Duration, sleep } from "@moq/clock";
 import { peerEnded } from "../error.ts";
 import { Writer } from "../stream.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { DataType } from "./stream.ts";
 import type { Version } from "./version.ts";
+
+// How long the peer may leave a waiting message untaken before the session closes, as
+// `STALL` in rs/moq-net's route stream.
+const STALL = Duration.secs(10);
+
+/** Why the stream can carry nothing more. @internal */
+export type Broken =
+	/** A send failed with `err`. */
+	| { kind: "failed"; err: unknown }
+	/** The peer stopped reading while messages waited. */
+	| { kind: "stalled" };
 
 const streams = new WeakMap<WebTransport, AnnounceStream>();
 
@@ -20,13 +32,13 @@ export class AnnounceStream {
 	#finished = false;
 	// A claim was sent, which only this stream's FIN ends.
 	#announced = false;
-	#break!: (err: unknown) => void;
+	#break!: (why: Broken) => void;
 
 	/**
-	 * Settles with the first send that failed: what this endpoint said is lost, and the session
-	 * with it.
+	 * Settles once a send failed or the peer stopped reading: what this endpoint said is lost, and
+	 * the session with it. A stalled send stays pending until the session closes.
 	 */
-	readonly broken: Promise<unknown>;
+	readonly broken: Promise<Broken>;
 
 	private constructor(quic: WebTransport, version: Version) {
 		this.#quic = quic;
@@ -49,10 +61,25 @@ export class AnnounceStream {
 	#open(): Promise<Writer> {
 		this.#writer ??= (async () => {
 			const writer = await Writer.open(this.#quic, { version: this.#version });
-			await writer.u53(DataType.Announce);
+			await this.#progress(writer.u53(DataType.Announce));
 			return writer;
 		})();
 		return this.#writer;
+	}
+
+	// Wait for the transport to take `write`, breaking the stream if that takes too long. Each write
+	// has its own deadline, so only a peer that takes nothing is cut off, however long the queue.
+	async #progress(write: Promise<void>): Promise<void> {
+		const written = new AbortController();
+		sleep(STALL, { signal: written.signal }).then(
+			() => this.#break({ kind: "stalled" }),
+			() => {},
+		);
+		try {
+			await write;
+		} finally {
+			written.abort();
+		}
 	}
 
 	/**
@@ -64,9 +91,9 @@ export class AnnounceStream {
 		if (msgs.some((msg) => msg.status === "start")) this.#announced = true;
 		const sent = this.#tail.then(async () => {
 			const writer = await this.#open();
-			for (const msg of msgs) await encodeAnnounceBroadcast(writer, msg, this.#version);
+			for (const msg of msgs) await this.#progress(encodeAnnounceBroadcast(writer, msg, this.#version));
 		});
-		this.#tail = sent.catch((err: unknown) => this.#break(err));
+		this.#tail = sent.catch((err: unknown) => this.#break({ kind: "failed", err }));
 		return sent;
 	}
 

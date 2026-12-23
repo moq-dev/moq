@@ -37,17 +37,23 @@ pub(crate) fn server_name(name: &str) -> Result<()> {
 	}
 }
 
-/// Whether an insecure `http://` certificate-fingerprint bootstrap may be honored for a
-/// connection.
-///
-/// Only when no stronger verification is configured: an explicit
-/// `--connect-tls-fingerprint` must never be weakened by an attacker-controlled
-/// plaintext fetch, and there is nothing to bootstrap when verification is
-/// disabled. With CA roots (the default), `http://` is the deliberate
-/// per-connection way to pin a self-signed relay, so it is allowed.
-pub(crate) fn allows_http_bootstrap(connect: &Connect) -> bool {
-	connect.fingerprint.is_empty() && !connect.insecure.unwrap_or_default()
+mod bootstrap {
+	/// Whether an insecure `http://` certificate-fingerprint bootstrap may be honored for a
+	/// connection.
+	///
+	/// Only when no stronger verification is configured: an explicit
+	/// `--connect-tls-fingerprint` must never be weakened by an attacker-controlled
+	/// plaintext fetch, and there is nothing to bootstrap when verification is
+	/// disabled. With CA roots (the default), `http://` is the deliberate
+	/// per-connection way to pin a self-signed relay, so it is allowed.
+	pub fn allows_http_bootstrap(connect: &super::Connect) -> bool {
+		connect.fingerprint.is_empty() && !connect.insecure.unwrap_or_default()
+	}
 }
+#[cfg(not(feature = "_relay"))]
+pub(crate) use bootstrap::allows_http_bootstrap;
+#[cfg(feature = "_relay")]
+pub use bootstrap::allows_http_bootstrap;
 
 /// Whether a dial presents an mTLS client certificate.
 pub(crate) fn has_client_cert(connect: &Connect) -> bool {

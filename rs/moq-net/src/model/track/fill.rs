@@ -13,10 +13,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map},
 	ops,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	},
+	sync::Arc,
 	task::Poll,
 	time::Duration,
 };
@@ -24,7 +21,11 @@ use std::{
 use rangemap::{RangeMap, RangeSet};
 
 use super::{Info, Order, Position, TrackState, demand};
-use crate::{Error, Result, StreamError, group, model::broadcast, util::SendCell};
+use crate::{
+	Error, Result, StreamError, group,
+	model::{broadcast, cache},
+	util::SendCell,
+};
 
 /// How many frames past a pending flight's start a reader may still share it, skipping what
 /// it already read rather than asking upstream again: joiners a few frames apart, such as
@@ -38,9 +39,8 @@ pub(in crate::model) struct FillState {
 	handlers: usize,
 	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
 	partial: usize,
-	// Whether a handler serves part of a live group, so the cache may shed what its readers
-	// took and refly it on demand; shared with the track's cache account.
-	refly: Arc<AtomicBool>,
+	// What the handlers bring back once shed, shared with the track's cache account.
+	refill: Arc<cache::Refill>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
@@ -557,7 +557,7 @@ impl FillState {
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -567,7 +567,7 @@ impl FillState {
 		if generation == self.generation {
 			self.handlers += 1;
 			self.partial += usize::from(partial);
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -576,7 +576,7 @@ impl FillState {
 	pub(super) fn partial_handler(&mut self, generation: u64) {
 		if generation == self.generation {
 			self.partial += 1;
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -586,14 +586,14 @@ impl FillState {
 		self.has_handlers() && self.partial > 0
 	}
 
-	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
-	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
-		self.refly = flag;
-		self.sync_refly();
+	/// Keep what the handlers serve in `refill`, which the track's cache account reads.
+	pub(super) fn share_refill(&mut self, refill: Arc<cache::Refill>) {
+		self.refill = refill;
+		self.sync_refill();
 	}
 
-	fn sync_refly(&self) {
-		self.refly.store(self.reflyable(), Ordering::Relaxed);
+	fn sync_refill(&self) {
+		self.refill.set(self.has_handlers(), self.reflyable());
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -610,7 +610,7 @@ impl FillState {
 		self.generation += 1;
 		self.handlers = 1;
 		self.partial = 0;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -626,7 +626,7 @@ impl FillState {
 		}
 		self.handlers -= 1;
 		self.partial -= usize::from(partial);
-		self.sync_refly();
+		self.sync_refill();
 		if self.handlers > 0 {
 			return None;
 		}
@@ -653,7 +653,7 @@ impl FillState {
 			return;
 		}
 		self.serving = Serving::Released;
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -683,7 +683,7 @@ impl FillState {
 		let Serving::History(listing) = std::mem::replace(&mut self.serving, Serving::Released) else {
 			unreachable!("serving history");
 		};
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
