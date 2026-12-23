@@ -13,7 +13,7 @@ package dev.moq.json
 //     val track = broadcast.publishTrack("status", TrackInfo(maxAge = Duration.ZERO,
 //         timescale = 1_000uL, compression = Compression.deflate()))
 //     val status = SnapshotProducer(broadcast, track, SnapshotConfig())
-//     status.update(Status(state = "live"), CatalogProducer(broadcast).now())
+//     status.update(Status(state = "live"), status.atOrAfter(CatalogProducer(broadcast).now()))
 //     val reader = SnapshotConsumer(consumer, "status")
 
 import dev.moq.MoqJson

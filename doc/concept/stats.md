@@ -17,6 +17,8 @@ A publisher can advertise a stats track (`stats: { track }`) and solicit viewer 
 - **CLI**: `moq import --report` and `--echo-path <path>`; `moq export --echo <name>` or `moq play --echo <name>`; read them with `moq export report`, `moq export health`, and `moq export echo`. See [Reports and feedback](/bin/cli#reports-and-feedback).
 - **Browser**: `<moq-publish stats echo-path="...">` and `<moq-watch echo="...">`.
 
+`.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over `LISTEN`/`PUBLISH`. Publisher stats and health grading stay.
+
 ### MPEG-TS sections
 
 MPEG-TS imports add an `mpegts` section with per-PID access-unit counts, quiet times, and ETSI TR 101 290 error counters (`tsSyncLoss`, `continuityCountError`, `pcrRepetitionError`, etc.). TS exports add a `release` section tracking dropped/trimmed frames, source gaps, deadline margin, and clock drift. See `moq_mux::container::ts::stats::Report` for exact field definitions.

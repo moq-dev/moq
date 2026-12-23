@@ -30,12 +30,8 @@ use std::{
 
 use crate::{BoundsExceeded, Error, Result, track};
 
-mod lowest;
-use lowest::{Dynamic, Following, Links, Nested};
-
 #[doc(inline)]
 pub use kixel_net::Rate;
-pub use lowest::{Lowest, Member};
 
 /// A rate cap: the sustained rate media may arrive or leave at, and the burst above it.
 ///
@@ -301,7 +297,7 @@ impl Weak {
 /// the allocator alone is not demand, as holding [`Viewers`] is not.
 ///
 /// A track published over several connections at once follows them all through
-/// [`lowest`](Self::lowest), or through a [`Lowest`] when connections come and go.
+/// [`lowest`](Self::lowest).
 ///
 /// Clones share one registry, so hand a clone to each sender.
 #[derive(Clone)]
@@ -313,52 +309,14 @@ enum Kind {
 	/// One connection's estimate.
 	One(Divider),
 	/// Several connections' estimates, each reservation following the lowest of its slices.
-	Lowest(Arc<Combined>),
-}
-
-/// The connections an [`Allocator::lowest`] follows.
-#[derive(Clone, Default)]
-struct Combined {
-	/// The fixed ones, each registry once.
-	dividers: Vec<Divider>,
-	/// The [`Lowest`] sets whose members it follows too.
-	sets: Vec<Nested>,
-}
-
-impl Combined {
-	/// Follow what `allocator` does too, as a cap when `cap`.
-	fn extend(&mut self, allocator: &Allocator, cap: bool) {
-		for divider in allocator.dividers() {
-			let cap = cap || divider.cap;
-			// A connection passed twice claims once, or its track would compete with itself.
-			match self.dividers.iter_mut().find(|known| known.id == divider.id) {
-				// An explicit connection takes precedence over the same budget used as a cap.
-				Some(known) => known.cap &= cap,
-				None => self.dividers.push(Divider { cap, ..divider.clone() }),
-			}
-		}
-		for nested in allocator.sets() {
-			nested.within(cap).insert(&mut self.sets);
-		}
-	}
+	Lowest(Arc<[Divider]>),
 }
 
 /// One connection's registry and the estimate it divides.
 #[derive(Clone)]
 struct Divider {
-	cap: bool,
 	estimate: Source,
-	/// Which estimate `estimate` is, since handles to one registry may divide different ones.
-	estimate_id: u64,
 	registry: kio::Producer<Registry>,
-	/// The registry's identity, shared by every handle to it.
-	id: u64,
-}
-
-/// An identity for a registry, an estimate or a reservation, never reused and ascending.
-fn next_id() -> u64 {
-	static NEXT: AtomicU64 = AtomicU64::new(0);
-	NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What a [`Divider`] divides, held without requesting it: each reservation mints its own
@@ -388,7 +346,7 @@ impl From<Consumer> for Source {
 	fn from(consumer: Consumer) -> Self {
 		match &consumer.inner {
 			Inner::Whole(state) => Self::Whole(state.passive()),
-			Inner::Share(_) | Inner::Lowest(_) | Inner::Following(_) | Inner::Unavailable => Self::Held(consumer),
+			Inner::Share(_) | Inner::Lowest(_) | Inner::Unavailable => Self::Held(consumer),
 		}
 	}
 }
@@ -397,10 +355,7 @@ impl Divider {
 	fn new(estimate: Consumer) -> Self {
 		Self {
 			estimate: estimate.into(),
-			estimate_id: next_id(),
-			cap: false,
 			registry: kio::Producer::default(),
-			id: next_id(),
 		}
 	}
 
@@ -497,7 +452,6 @@ impl Divider {
 
 		Ok(Claim {
 			share: Share {
-				cap: self.cap,
 				estimate,
 				registry: self.registry.consume(),
 				grants,
@@ -525,15 +479,12 @@ impl Allocator {
 	/// outruns any connection carrying it. A connection nobody reads the track through
 	/// claims nothing from its siblings and sets no ceiling, so losing the connection its
 	/// readers watched through hands the sender the next one's slice rather than holding
-	/// the last slice it was granted. While nobody reads the track, the reservation reports
-	/// the lowest slice it would get back, as an idle one on a single connection does. While
-	/// it is read only some other way, such as locally, none of these connections carries it,
-	/// so the reservation reports its ceiling.
+	/// the last slice it was granted. While no connection reads the track, the reservation
+	/// reports the lowest slice it would get back, as an idle one on a single connection does.
 	///
 	/// A connection's readers are the subscriptions its own sessions serve, so take each
 	/// allocator from its session or connection. A connection whose estimate is gone for
-	/// good drops out, and one passed twice counts once. An allocator from a [`Lowest`]
-	/// follows that set's members as they come and go. The reservation reports `None`
+	/// good drops out, and one passed twice counts once. The reservation reports `None`
 	/// while none of the connections it follows has an estimate, including when every one
 	/// reading the track lacks one, and once none of them ever will, closes as a single one does.
 	///
@@ -542,39 +493,27 @@ impl Allocator {
 	/// `Client::with_allocator` (with the `async` feature) handed one probes for nothing and
 	/// tells its readers apart from nobody's.
 	pub fn lowest(allocators: impl IntoIterator<Item = Allocator>) -> Self {
-		let mut combined = Combined::default();
+		let mut dividers: Vec<Divider> = Vec::new();
 		for allocator in allocators {
-			combined.extend(&allocator, false);
+			let flat = match allocator.0 {
+				Kind::One(divider) => vec![divider],
+				Kind::Lowest(dividers) => dividers.to_vec(),
+			};
+			// A connection passed twice claims once, or its track would compete with itself.
+			for divider in flat {
+				if !dividers.iter().any(|known| known.registry.is_clone(&divider.registry)) {
+					dividers.push(divider);
+				}
+			}
 		}
-		Self(Kind::Lowest(combined.into()))
+		Self(Kind::Lowest(dividers.into()))
 	}
 
-	/// Limit this allocator by a second budget shared across the same reservations.
-	/// The cap divides by demand and priority, but only the underlying connections
-	/// determine whether a sender can stop and rely on probing to resume.
-	/// An unavailable cap leaves the connection grants unchanged. If neither
-	/// has an estimate, grant the reservation ceiling so a sender can ramp
-	/// back up instead of holding a departed viewer's last rate.
-	pub fn capped(&self, cap: &Self) -> Self {
-		let mut combined = Combined::default();
-		combined.extend(self, false);
-		combined.extend(cap, true);
-		Self(Kind::Lowest(combined.into()))
-	}
-
-	/// The fixed connections this allocator claims on.
+	/// The dividers this allocator claims on.
 	fn dividers(&self) -> &[Divider] {
 		match &self.0 {
 			Kind::One(divider) => std::slice::from_ref(divider),
-			Kind::Lowest(combined) => &combined.dividers,
-		}
-	}
-
-	/// The sets whose members this allocator claims on.
-	fn sets(&self) -> &[Nested] {
-		match &self.0 {
-			Kind::One(_) => &[],
-			Kind::Lowest(combined) => &combined.sets,
+			Kind::Lowest(dividers) => dividers,
 		}
 	}
 
@@ -584,7 +523,6 @@ impl Allocator {
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
 		match &self.0 {
 			Kind::One(divider) => Self(Kind::One(Divider {
-				cap: divider.cap,
 				estimate: estimate
 					.unwrap_or(Consumer {
 						inner: Inner::Unavailable,
@@ -592,9 +530,7 @@ impl Allocator {
 						probed: false,
 					})
 					.into(),
-				estimate_id: next_id(),
 				registry: divider.registry.clone(),
-				id: divider.id,
 			})),
 			// Its connections bring their own estimates.
 			Kind::Lowest(_) => self.clone(),
@@ -607,10 +543,13 @@ impl Allocator {
 	/// them, but a session still probes up to the PROBE target its peer sends, since it
 	/// probes to the larger of the two. The override is the registry's, so it holds for
 	/// every clone and across the reconnects a persistent allocator spans. On an allocator
-	/// from [`lowest`](Self::lowest) it overrides every connection's, and on one from a
-	/// [`Lowest`] every later member's too.
+	/// from [`lowest`](Self::lowest) it overrides every connection's.
 	pub fn set_target(&self, target: Option<Rate>) {
-		lowest::set_target(self, target);
+		for divider in self.dividers() {
+			if divider.retarget(target).is_err() {
+				unreachable!("an allocator's registry has no limit")
+			}
+		}
 	}
 
 	/// Follow the probe target, for the session that probes on the reservations' behalf.
@@ -693,17 +632,8 @@ impl Allocator {
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
 		Reservation(match &self.0 {
 			Kind::One(divider) => Claims::One(divider.reserve(track, max)),
-			Kind::Lowest(combined) => {
-				let claims = combined.dividers.iter().map(|divider| divider.reserve(track, max));
-				match combined.sets.is_empty() {
-					true => Claims::Lowest(claims.collect()),
-					false => Claims::Dynamic(Links::follow(
-						track,
-						max,
-						claims.zip(&combined.dividers),
-						&combined.sets,
-					)),
-				}
+			Kind::Lowest(dividers) => {
+				Claims::Lowest(dividers.iter().map(|divider| divider.reserve(track, max)).collect())
 			}
 		})
 	}
@@ -722,8 +652,6 @@ pub struct Reservation(Claims);
 enum Claims {
 	One(Claim),
 	Lowest(Box<[Claim]>),
-	/// One per connection of a [`Lowest`]'s, which come and go.
-	Dynamic(Dynamic),
 }
 
 impl Reservation {
@@ -734,8 +662,13 @@ impl Reservation {
 	pub fn rate(&self) -> Option<Rate> {
 		match &self.0 {
 			Claims::One(claim) => claim.share.grant(),
-			Claims::Lowest(claims) => Fold::of(claims.iter().map(|claim| &claim.share), |_| false).rate(),
-			Claims::Dynamic(dynamic) => dynamic.rate(),
+			Claims::Lowest(claims) => {
+				let mut lowest = Lowest::default();
+				for claim in claims {
+					lowest.add(claim.share.live(), false);
+				}
+				lowest.rate()
+			}
 		}
 	}
 
@@ -747,7 +680,6 @@ impl Reservation {
 		let inner = match &self.0 {
 			Claims::One(claim) => Inner::Share(Box::new(claim.share.clone())),
 			Claims::Lowest(claims) => Inner::Lowest(claims.iter().map(|claim| claim.share.clone()).collect()),
-			Claims::Dynamic(dynamic) => Inner::Following(Box::new(dynamic.consume())),
 		};
 		Consumer {
 			inner,
@@ -770,10 +702,11 @@ impl Reservation {
 		let claims = match &self.0 {
 			Claims::One(claim) => std::slice::from_ref(claim),
 			Claims::Lowest(claims) => claims,
-			Claims::Dynamic(dynamic) => return dynamic.update(max),
 		};
 		for claim in claims {
-			claim.update(max);
+			if claim.resize(max).is_err() {
+				unreachable!("an allocator's registry has no limit")
+			}
 		}
 	}
 }
@@ -787,13 +720,6 @@ struct Claim {
 }
 
 impl Claim {
-	/// Change an [`Allocator`] claim's ceiling.
-	fn update(&self, max: Rate) {
-		if self.resize(max).is_err() {
-			unreachable!("an allocator's registry has no limit")
-		}
-	}
-
 	/// Change the ceiling, refusing one that would sum above the registry's limit.
 	fn resize(&self, max: Rate) -> Result<()> {
 		let Some(registry) = self.registry.upgrade() else {
@@ -812,9 +738,10 @@ impl Claim {
 		}
 		Ok(())
 	}
+}
 
-	/// Hand the room back, leaving the share to read `None`.
-	fn release(&self) {
+impl Drop for Claim {
+	fn drop(&mut self) {
 		let Some(registry) = self.registry.upgrade() else {
 			return;
 		};
@@ -825,19 +752,10 @@ impl Claim {
 	}
 }
 
-impl Drop for Claim {
-	fn drop(&mut self) {
-		self.release();
-	}
-}
-
 /// What a combined reservation follows, folded over its connections' slices: the lowest
-/// among those reading the track while any does, else the ceiling while anyone else does,
-/// else the lowest among every one with an estimate.
+/// among those reading the track while any does, else among every one with an estimate.
 #[derive(Default)]
-struct Fold {
-	/// An independent cap does not count as another network reader.
-	cap: Option<Rate>,
+struct Lowest {
 	/// The lowest slice of a connection reading the track, and whether every such one probes.
 	read: Option<(Rate, bool)>,
 	/// The lowest slice of any connection with an estimate, and whether every one probes.
@@ -845,39 +763,15 @@ struct Fold {
 	/// Whether any connection reads the track, estimate or not: one without an estimate
 	/// says to hold the rate, never to follow an idle connection's would-be slice.
 	reader: bool,
-	/// The reservation's ceiling, while the track is read some other way than through the
-	/// connection that reported it.
-	elsewhere: Option<Rate>,
-	/// Whether any connection counts, other than as a cap.
-	network: bool,
 }
 
-impl Fold {
-	/// Fold `shares` as they are right now, dropping out the ones gone for good, with whether
-	/// each is `probed`.
-	fn of<'a>(shares: impl IntoIterator<Item = &'a Share>, probed: impl Fn(&Share) -> bool) -> Self {
-		let mut fold = Self::default();
-		for share in shares {
-			fold.add(share.live(), probed(share));
-		}
-		fold
-	}
-
+impl Lowest {
 	/// Count one connection's reading, `None` once it dropped out, and whether it is probed.
 	fn add(&mut self, reading: Option<Reading>, probed: bool) {
 		let Some(reading) = reading else {
 			return;
 		};
-		if reading.cap {
-			self.cap = self.cap.into_iter().chain(reading.rate).min();
-			return;
-		}
-		self.network = true;
-		let reads = reading.state == track::AudienceState::Active;
-		self.reader |= reads;
-		if reading.state == track::AudienceState::Elsewhere {
-			self.elsewhere = Some(reading.max);
-		}
+		self.reader |= reading.read;
 		let Some(rate) = reading.rate else {
 			return;
 		};
@@ -886,25 +780,22 @@ impl Fold {
 			None => (rate, probed),
 		};
 		self.any = Some(fold(self.any));
-		if reads {
+		if reading.read {
 			self.read = Some(fold(self.read));
 		}
 	}
 
-	/// The readers' lowest while any connection reads the track, else every connection's. A
-	/// track read only elsewhere is not idle, and no connection here limits it: an idle one's
-	/// would-be slice must not, nor may it stay at what a reader that left was granted.
+	/// The readers' lowest while any connection reads the track, else every connection's.
 	fn followed(&self) -> Option<(Rate, bool)> {
-		match (self.reader, self.elsewhere) {
-			(true, _) => self.read,
-			(false, Some(max)) => Some((max, false)),
-			(false, None) => self.any,
+		match self.reader {
+			true => self.read,
+			false => self.any,
 		}
 	}
 
 	/// The slice followed, or `None` while none of the connections it follows has an estimate.
 	fn rate(&self) -> Option<Rate> {
-		self.followed().map(|(rate, _)| rate).into_iter().chain(self.cap).min()
+		self.followed().map(|(rate, _)| rate)
 	}
 
 	/// Whether every connection counted toward [`Self::rate`] is probed, so it can rise.
@@ -930,11 +821,7 @@ impl std::fmt::Debug for Allocator {
 				.debug_struct("Allocator")
 				.field("registered", &divider.registry.read().entries.len())
 				.finish(),
-			Kind::Lowest(combined) => f
-				.debug_struct("Allocator")
-				.field("lowest", &combined.dividers.len())
-				.field("sets", &combined.sets.len())
-				.finish(),
+			Kind::Lowest(dividers) => f.debug_struct("Allocator").field("lowest", &dividers.len()).finish(),
 		}
 	}
 }
@@ -1229,7 +1116,6 @@ impl Target {
 /// A share's view of the estimate it divides.
 #[derive(Clone)]
 struct Share {
-	cap: bool,
 	/// What's being divided, which may itself be a share.
 	estimate: Consumer,
 	registry: kio::Consumer<Registry>,
@@ -1258,10 +1144,8 @@ impl Share {
 			.grants
 			.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
 		Some(Reading {
-			cap: self.cap,
-			rate: estimate.map(|_| slice.rate).or(self.cap.then_some(slice.max)),
-			max: slice.max,
-			state: slice.state,
+			rate: estimate.map(|_| slice.rate),
+			read: slice.read,
 		})
 	}
 
@@ -1326,23 +1210,19 @@ impl Share {
 /// One connection's view of a claim.
 #[derive(Copy, Clone)]
 struct Reading {
-	cap: bool,
 	/// Its slice, `None` while the connection has no estimate.
 	rate: Option<Rate>,
-	/// The claim's ceiling.
-	max: Rate,
-	/// Who reads the claim's track.
-	state: track::AudienceState,
+	/// Whether the connection reads the claim's track.
+	read: bool,
 }
 
 /// One claim's slice of its connection's estimate.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct Slice {
 	rate: Rate,
-	max: Rate,
-	/// Who reads the claim's track: it counts toward the others' division while the
-	/// connection does, and reports what it would get back otherwise.
-	state: track::AudienceState,
+	/// Whether the connection reads the claim's track, so it counts toward the others'
+	/// division rather than reporting what it would get back.
+	read: bool,
 }
 
 /// One demanded track's claim, snapshotted out of the [`Registry`] so no lock is
@@ -1431,7 +1311,7 @@ impl Wake for Watch {
 #[derive(Copy, Clone)]
 struct Planned {
 	want: Want,
-	state: track::AudienceState,
+	state: track::DemandState,
 	/// Its slice, for an active entry; the others are worked out when read.
 	grant: u64,
 }
@@ -1498,7 +1378,7 @@ impl Plan {
 			.into_iter()
 			.map(|(want, demand)| Planned {
 				want,
-				state: demand.map_or(track::AudienceState::Active, |demand| {
+				state: demand.map_or(track::DemandState::Active, |demand| {
 					demand.poll_state_in(audience, &waiter)
 				}),
 				grant: 0,
@@ -1513,7 +1393,7 @@ impl Plan {
 		let mut order: Vec<_> = entries
 			.iter()
 			.enumerate()
-			.filter(|(_, entry)| entry.state == track::AudienceState::Active)
+			.filter(|(_, entry)| entry.state == track::DemandState::Active)
 			.map(|(index, entry)| Served {
 				entry: index,
 				want: entry.want,
@@ -1570,16 +1450,17 @@ impl Plan {
 	fn slice(&self, id: u64) -> Option<Slice> {
 		let at = self.entries.binary_search_by_key(&id, |entry| entry.want.id).ok()?;
 		let entry = &self.entries[at];
-		let rate = match entry.state {
-			track::AudienceState::Active => entry.grant,
-			track::AudienceState::Elsewhere | track::AudienceState::Idle => self.rejoin(entry.want),
-			track::AudienceState::Closed => return None,
-		};
-		Some(Slice {
-			rate: Rate::from_bps(rate),
-			max: entry.want.max,
-			state: entry.state,
-		})
+		match entry.state {
+			track::DemandState::Active => Some(Slice {
+				rate: Rate::from_bps(entry.grant),
+				read: true,
+			}),
+			track::DemandState::Idle => Some(Slice {
+				rate: Rate::from_bps(self.rejoin(entry.want)),
+				read: false,
+			}),
+			track::DemandState::Closed => None,
+		}
 	}
 
 	/// The rate of [`Self::slice`].
@@ -1610,19 +1491,20 @@ impl Plan {
 	}
 }
 
-/// Fold a combined reservation's connections (see [`lowest`]), arming `waiter` on each. One
-/// whose estimate or registry is gone for good drops out; `None` once every one has.
-fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<Fold> {
+/// The slice a combined reservation follows (see [`lowest`]) and whether every connection
+/// counted toward it probes, arming `waiter` on every connection. A connection whose estimate
+/// or registry is gone for good drops out; `None` once every one has.
+fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rate>, bool)> {
 	let mut live = false;
-	let mut fold = Fold::default();
+	let mut lowest = Lowest::default();
 	for share in shares.iter_mut() {
 		// One gone for good drops out.
 		if share.poll_armed(waiter).is_ok() {
 			live = true;
-			fold.add(share.reading(), share.probed());
+			lowest.add(share.reading(), share.probed());
 		}
 	}
-	live.then_some(fold)
+	live.then(|| (lowest.rate(), lowest.probed()))
 }
 
 /// Consumes bandwidth estimates, allowing reads and async change notifications.
@@ -1642,8 +1524,6 @@ enum Inner {
 	/// One track's slice on each connection it follows, of which it reads the lowest (see
 	/// [`Allocator::lowest`]).
 	Lowest(Box<[Share]>),
-	/// The same over a [`Lowest`]'s members, which come and go.
-	Following(Box<Following>),
 	/// [`Allocator::unlimited`]'s: no estimate, and never will be.
 	Unavailable,
 }
@@ -1655,7 +1535,6 @@ impl Consumer {
 			Inner::Whole(state) => state.is_closed(),
 			Inner::Share(share) => share.gone(),
 			Inner::Lowest(shares) => shares.iter().all(Share::gone),
-			Inner::Following(following) => following.is_closed(),
 			Inner::Unavailable => false,
 		}
 	}
@@ -1665,8 +1544,13 @@ impl Consumer {
 		match &self.inner {
 			Inner::Whole(state) => state.read().bitrate,
 			Inner::Share(share) => share.grant(),
-			Inner::Lowest(shares) => Fold::of(shares, |_| false).rate(),
-			Inner::Following(following) => following.rate(),
+			Inner::Lowest(shares) => {
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.live(), false);
+				}
+				lowest.rate()
+			}
 			Inner::Unavailable => None,
 		}
 	}
@@ -1685,8 +1569,13 @@ impl Consumer {
 	pub fn probed(&self) -> bool {
 		match &self.inner {
 			Inner::Share(share) => share.probed(),
-			Inner::Lowest(shares) => Fold::of(shares, Share::probed).probed(),
-			Inner::Following(following) => following.probed(),
+			Inner::Lowest(shares) => {
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.live(), share.probed());
+				}
+				lowest.probed()
+			}
 			Inner::Whole(_) | Inner::Unavailable => false,
 		}
 	}
@@ -1734,11 +1623,7 @@ impl Consumer {
 				Err(err) => return Poll::Ready(Err(err)),
 			},
 			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {
-				Some(fold) => (fold.rate(), fold.probed()),
-				None => return Poll::Ready(Err(Error::Dropped)),
-			},
-			Inner::Following(following) => match following.poll(waiter) {
-				Some(fold) => (fold.rate(), fold.probed()),
+				Some(lowest) => lowest,
 				None => return Poll::Ready(Err(Error::Dropped)),
 			},
 		};

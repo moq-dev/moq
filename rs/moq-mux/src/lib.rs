@@ -48,7 +48,6 @@ pub mod catalog;
 mod clock;
 pub mod codec;
 pub mod container;
-pub mod echo;
 mod error;
 pub mod estimate;
 pub mod follow;

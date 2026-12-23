@@ -1159,6 +1159,8 @@ pub(super) use flight::{
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
@@ -1167,8 +1169,8 @@ pub(crate) use producer::Routed;
 use producer::{
 	Alive, Writer, clamp_combined, clamp_max_delay, poll_combined_changed, snapshot_subscription, watch_combined,
 };
-pub(super) use producer::{AudienceState, DemandState, TrackWeak};
 pub use producer::{Demand, Finished, Producer, Requests};
+pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
@@ -1178,5 +1180,7 @@ pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};
 
+#[cfg(test)]
+mod at_or_after_tests;
 #[cfg(test)]
 mod test;

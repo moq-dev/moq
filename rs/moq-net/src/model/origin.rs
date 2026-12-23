@@ -1819,8 +1819,8 @@ struct RouteEntry {
 	/// which [`Lane::above`] already counts: what an update adds to the route it is given.
 	below: u8,
 	/// The absolute subtrees the announcing producer may not serve, even beneath
-	/// a covering prefix.
-	excluded: Arc<[Path]>,
+	/// a covering prefix; see [`OriginScope::unserved`].
+	unserved: Arc<[Path]>,
 	/// The absolute prefixes beneath which the announcing producer serves no hidden path.
 	hidden: Arc<[Path]>,
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
@@ -1913,7 +1913,7 @@ impl RouteEntry {
 	}
 
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
-	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
+	/// grant covers the entry's whole subtree, less what it withholds and what lies beneath its
 	/// exact paths. A claim filed at each exact path it covers serves only its own path at each
 	/// filing (see [`Self::alone`]), so a request resolves through the deepest one, once.
 	fn authorizes(&self, path: &Path) -> bool {
@@ -1928,19 +1928,19 @@ impl RouteEntry {
 		self.alone || (!self.exact.is_whole() && self.lane.above > 0)
 	}
 
-	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
+	/// Whether the absolute `path` is outside what the announcing producer withholds and hides.
 	fn permits(&self, path: &Path) -> bool {
-		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
+		!self.unserved.iter().any(|unserved| path.has_prefix(unserved)) && !hides(&self.hidden, path)
 	}
 
 	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
-	/// neither `excluded` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
+	/// neither `unserved` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
 	fn authorizes_subtree(&self) -> bool {
 		self.exact.is_whole()
 			&& !self
-				.excluded
+				.unserved
 				.iter()
-				.any(|excluded| self.prefix.has_prefix(excluded) || excluded.has_prefix(&self.prefix))
+				.any(|unserved| self.prefix.has_prefix(unserved) || unserved.has_prefix(&self.prefix))
 			&& !self
 				.hidden
 				.iter()
@@ -2976,13 +2976,26 @@ impl OriginScope {
 		}
 	}
 
-	/// Whether this view may publish at the absolute `prefix`: a mount is read-only,
-	/// so nothing is published at or beneath one, nor in an excluded subtree, nor at a
-	/// hidden path beneath an [`exclude_hidden`](Producer::exclude_hidden) prefix, nor where
-	/// it covers none of the exact paths.
+	/// The absolute subtrees this view never publishes or serves: each excluded one, and each
+	/// mount point's, as a mount is read-only.
+	fn withheld(&self) -> impl Iterator<Item = &Path> {
+		self.excluded.iter().chain(self.mounts.iter().map(|mount| &mount.at))
+	}
+
+	/// [`Self::withheld`] as a route is filed with it, shared when no mount adds to it.
+	fn unserved(&self) -> Arc<[Path]> {
+		match self.mounts.is_empty() {
+			true => self.excluded.clone(),
+			false => self.withheld().cloned().collect(),
+		}
+	}
+
+	/// Whether this view may publish at the absolute `prefix`: nothing is published in a
+	/// [withheld](Self::withheld) subtree, nor at a hidden path beneath an
+	/// [`exclude_hidden`](Producer::exclude_hidden) prefix, nor where it covers none of the
+	/// exact paths.
 	fn publishes(&self, prefix: &Path) -> bool {
-		self.mount(prefix).is_none()
-			&& !self.excluded.iter().any(|excluded| prefix.has_prefix(excluded))
+		!self.withheld().any(|withheld| prefix.has_prefix(withheld))
 			&& !hides(&self.hidden, prefix)
 			&& self.exact.reaches(prefix)
 	}
@@ -3532,7 +3545,7 @@ impl Producer {
 			shared: self.shared.clone(),
 			requested: full.clone(),
 			prefixes: vec![(full.clone(), 0)],
-			excluded: self.scope.excluded.clone(),
+			unserved: self.scope.unserved(),
 			hidden: self.scope.hidden.clone(),
 			// Limited to the broadcast's own path, the only one it serves, so a request beneath
 			// falls through to a broader route, as for a claim from this handle.
@@ -3903,9 +3916,9 @@ impl Producer {
 	/// that path, and presents the routes under `target` (or covering it) under
 	/// `at`. Permissions stay named from the handle's side: a later
 	/// [`scope`](Self::scope) authorizes `at/rest` as written. The mount is
-	/// read-only: nothing is published at or beneath `at`, so what a reader finds
-	/// there is only ever `target`'s. Whatever the origin holds at `at` itself is
-	/// hidden from the mounted handle.
+	/// read-only: nothing is published at or beneath `at`, nor served there by a claim
+	/// covering it, so what a reader finds there is only ever `target`'s. Whatever the
+	/// origin holds at `at` itself is hidden from the mounted handle.
 	///
 	/// Returns `Error::Stream(StreamError::Unauthorized)` unless this producer reaches all of
 	/// `target`, none of it [excluded](Self::exclude) nor limited to
@@ -3930,8 +3943,8 @@ impl Producer {
 	/// itself resolves at `target` itself: a broadcast at `target/rest` is neither presented
 	/// nor requestable as `at/rest`, and a request for `at/rest` fails with
 	/// `Error::Stream(StreamError::Unauthorized)`. A claim covering `target` still serves `at`.
-	/// Nothing is published at or beneath `at`. Returns `Error::Stream(StreamError::Unauthorized)`
-	/// unless this producer reaches `target` itself.
+	/// Nothing is published or served at or beneath `at`. Returns
+	/// `Error::Stream(StreamError::Unauthorized)` unless this producer reaches `target` itself.
 	pub fn mount_exact(
 		&self,
 		at: impl TryInto<Path, Error: Into<Error>>,
@@ -4049,8 +4062,8 @@ struct Announcing {
 	/// Where the route is filed in the table (see [`filed`]), each with how many segments
 	/// beneath the advertised prefix it lies.
 	prefixes: Vec<(Path, u8)>,
-	/// The absolute subtrees the producer may not serve.
-	excluded: Arc<[Path]>,
+	/// The absolute subtrees the producer may not serve; see [`OriginScope::unserved`].
+	unserved: Arc<[Path]>,
 	/// The absolute prefixes beneath which the producer serves no hidden path.
 	hidden: Arc<[Path]>,
 	/// The exact paths the producer is limited to.
@@ -4091,7 +4104,7 @@ impl Announcing {
 			shared: producer.shared.clone(),
 			requested,
 			prefixes,
-			excluded: producer.scope.excluded.clone(),
+			unserved: producer.scope.unserved(),
 			hidden: producer.scope.hidden.clone(),
 			exact: producer.scope.exact.clone(),
 			alone: spread,
@@ -4131,7 +4144,7 @@ impl Announcing {
 				epoch: route.epoch,
 				prefix: prefix.clone(),
 				below: *below,
-				excluded: self.excluded.clone(),
+				unserved: self.unserved.clone(),
 				hidden: self.hidden.clone(),
 				exact: self.exact.clone(),
 				alone: !self.exact.is_whole() && self.alone,

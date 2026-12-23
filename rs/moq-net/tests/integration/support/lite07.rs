@@ -1,4 +1,4 @@
-//! Reading what a side wrote on its lite-07 Announce Stream.
+//! Reading what a side wrote on its lite-07 Announce and Group Streams.
 
 /// The first byte of a lite-07 Announce Stream, and its ANNOUNCE_START and
 /// ANNOUNCE_REQUEST messages.
@@ -34,4 +34,18 @@ pub fn sent(transport: &super::mock::MockSession, kind: u64) -> usize {
 		}
 	}
 	count
+}
+
+/// The start of the group whose lite-07 Group Stream `buf` opens, and how many bytes its type
+/// and GROUP header take; `None` for another stream.
+pub fn group_header(buf: &[u8]) -> Option<(u64, usize)> {
+	const GROUP_STREAM: u64 = 0;
+	let mut rest = buf;
+	if varint(&mut rest)? != GROUP_STREAM {
+		return None;
+	}
+	let size = varint(&mut rest)? as usize;
+	let header = buf.len() - rest.len() + size;
+	let _subscribe = varint(&mut rest)?;
+	Some((varint(&mut rest)?, header))
 }

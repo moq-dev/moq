@@ -70,7 +70,6 @@ export namespace Auth {
 export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Getter<number | undefined>);
-		static capped(uplink: Bandwidth.Handle, cap: Bandwidth.Handle): Bandwidth.Handle;
 		close(): void;
 		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
@@ -926,6 +925,7 @@ export namespace Track {
 		appendGroup(frame: Group.Frame): Group.Producer;
 		appendHeader(info: Frame.Info): Group.Producer;
 		appendMetadata(start: Time.Timestamp): Group.Producer;
+		atOrAfter(timestamp: Time.Timestamp): Time.Timestamp;
 		close(): void;
 		get closed(): GetPromise<Error | null>;
 		demand(): Track.Demand;

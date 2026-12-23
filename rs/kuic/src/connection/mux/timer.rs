@@ -135,8 +135,12 @@ impl Timer {
 		self.backpressured = backpressured;
 	}
 
-	fn last_activity(&self) -> Instant {
-		self.last_recv.max(self.send_reset)
+	/// When the idle timeout next acts, a full window after the latest of the last receive, the
+	/// send that restarted it, and the start of its deferral
+	fn idle_at(&self) -> Option<Instant> {
+		let since = self.last_recv.max(self.send_reset);
+		let since = self.deferred.map_or(since, |deferred| since.max(deferred));
+		Some(since.saturating_add(self.idle?))
 	}
 
 	/// The interval to probe an unheard peer at, once established on a draft that carries
@@ -164,18 +168,19 @@ impl Timer {
 
 	/// The next instant [`Self::poll`] has something to do
 	pub(super) fn next(&self) -> Option<Instant> {
-		let idle = self.idle.map(|idle| match self.deferred {
-			Some(since) => since.saturating_add(idle),
-			None => self.last_activity().saturating_add(idle),
-		});
 		let rtt = self.rtt_interval.map(|every| self.last_ping.saturating_add(every));
 		let (probe, stale) = match self.probe_interval() {
 			Some(interval) => (Some(self.probe_at(interval)), self.stale_at(interval)),
 			None => (None, None),
 		};
-		[self.handshake, idle, probe, rtt, stale].into_iter().flatten().min()
+		[self.handshake, self.idle_at(), probe, rtt, stale]
+			.into_iter()
+			.flatten()
+			.min()
 	}
 
+	/// Act on every deadline reached by `now`, leaving [`Self::next`] later than `now` unless the
+	/// handshake or idle timeout closes the connection
 	pub(super) fn poll(&mut self, now: Instant) -> Due {
 		let mut due = Due {
 			handshake: self.handshake.is_some_and(|at| now >= at),
@@ -199,16 +204,17 @@ impl Timer {
 			due.stale = true;
 		}
 
-		if let Some(idle) = self.idle
-			&& now >= self.last_activity().saturating_add(idle)
-		{
-			match self.deferred {
-				// A peer that died with our buffers full must not hang here forever
-				Some(since) => due.idle = now >= since.saturating_add(idle),
-				None if self.backpressured => self.deferred = Some(now),
-				None => due.idle = true,
+		if self.idle_at().is_some_and(|at| now >= at) {
+			// Defer only once: a peer that died with our buffers full must not hang here forever
+			match self.backpressured && self.deferred.is_none() {
+				true => self.deferred = Some(now),
+				false => due.idle = true,
 			}
 		}
+		debug_assert!(
+			due.handshake || due.idle || self.next().is_none_or(|at| at > now),
+			"a handled deadline is still due"
+		);
 		due
 	}
 

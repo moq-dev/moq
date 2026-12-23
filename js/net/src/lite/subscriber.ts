@@ -3125,12 +3125,11 @@ export class Subscriber {
 				let refusal: Refusal;
 				if ("old" in resp) {
 					// Stale, recorded under the max age it names it judged under: a reader wider than that
-					// does not settle on it, and asks for the group with a request of its own. A group a
-					// fill asked for is recovered on its own, so the copy does not record it given up
-					// meanwhile. Mirrors the Rust `ServeLoop::apply_response`.
-					const hole = staleHole(resp.old.maxAge, entry.staleCap);
-					for (const given of runGaps(entry.fillGroups, start, end))
-						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
+					// does not settle on it, and asks for the group with a request of its own. That holds
+					// for a group a fill asked for too: its recovery ends with that fill's readers, and
+					// left unrecorded the group would look owed by this feed. Mirrors the Rust
+					// `ServeLoop::apply_response`.
+					hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (hasSkip(this.version)) {
 					hooks.loseTrackGroups(entry.track, start, end);

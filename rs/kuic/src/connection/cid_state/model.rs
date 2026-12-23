@@ -58,13 +58,18 @@ fn bounded_expiry_batches() {
 					let seq = u64::from(event - 3);
 					let result = s.on_cid_retirement(seq, LIMIT);
 					assert_eq!(result.is_ok(), seq < s.issued());
-					if let Ok(replace) = result {
+					if let Ok(retirement) = result {
 						let retired = active.remove(&seq);
 						if rotating.is_some_and(|end| active.range(..end).next().is_none()) {
 							rotating = None;
 						}
-						assert_eq!(replace, retired && active.len() as u64 + pending < LIMIT);
-						if replace {
+						let replace = active.len() as u64 + pending < LIMIT;
+						let expected = match retired {
+							true => Retirement::Retired { replace },
+							false => Retirement::Repeat,
+						};
+						assert_eq!(retirement, expected);
+						if retired && replace {
 							s.request(1);
 							pending += 1;
 						}

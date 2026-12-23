@@ -14,6 +14,7 @@ mod devices;
 mod fetch;
 mod follow;
 mod hls;
+mod inbound;
 #[cfg(test)]
 mod integration;
 mod moq;
@@ -39,7 +40,6 @@ use publish::Publish;
 use subscribe::{Subscribe, SubscribeArgs};
 
 use anyhow::Context;
-use moq_net::bandwidth;
 use moq_relay::shutdown::Signals;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -101,7 +101,7 @@ async fn spawn_server(
 	cluster: &moq_relay::cluster::Cluster,
 	net: &Net,
 	directions: Directions,
-	inbound: Option<bandwidth::Lowest>,
+	inbound: Option<inbound::Inbound>,
 ) -> anyhow::Result<(moq_relay::cluster::Started, Option<Shutdown>)> {
 	if !moq.serves() {
 		let started = boxed(|| cluster.clone().start())
@@ -200,8 +200,8 @@ struct Serving {
 	shutdown: moq_relay::shutdown::Observer,
 	lan: bool,
 	public_quic: bool,
-	/// The sessions the local publishers follow, each a member while it is served.
-	inbound: Option<bandwidth::Lowest>,
+	/// The estimate the local publishers follow, from the sessions they publish to.
+	inbound: Option<inbound::Inbound>,
 }
 
 /// Admit one ordinary client through its lease and serve it until it closes.
@@ -212,7 +212,7 @@ struct Serving {
 impl Serving {
 	async fn serve_client(&self, mut request: moq_tokio::server::Request) -> anyhow::Result<()> {
 		let origin = &self.cluster.origin;
-		let directions = &self.directions;
+		let directions = self.directions;
 		let auth_request = moq_relay::auth::request_for(&self.auth, &request);
 		// The listener's handshake deadline covers admission; `expired` closes a session
 		// it gives up on with the timeout code.
@@ -235,24 +235,26 @@ impl Serving {
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
-		// Restrict the local origin before re-rooting it at the peer's grant.
-		let subscribe = origin
-			.scope("", &directions.consume)
-			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
-			.ok();
+		let subscribe = directions
+			.consume
+			.then(|| origin.scope(&token.root, &token.publish.path).ok())
+			.flatten();
 		if publish.is_none() && subscribe.is_none() {
 			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
 		// Only a session this endpoint publishes to carries the encoders' media, so only its
-		// estimate can bound them.
+		// estimate bounds them and only it probes for their reservations.
 		let inbound = self.inbound.as_ref().filter(|_| publish.is_some());
 		if let Some(publish) = publish {
 			request = request.with_publisher(publish.consume());
 		}
 		if let Some(subscribe) = subscribe {
 			request = request.with_subscriber(subscribe);
+		}
+		if let Some(inbound) = inbound {
+			request = request.with_allocator(inbound.allocator());
 		}
 		let serving = self.shutdown.serve();
 		let session = self
@@ -261,8 +263,14 @@ impl Serving {
 			.await
 			.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??;
 
-		let _member = inbound.map(|inbound| inbound.add(session.allocator()));
-		moq_relay::supervise(session, lease, serving, None).await
+		let supervised = moq_relay::supervise(session.clone(), lease, serving, None);
+		match inbound {
+			Some(inbound) => tokio::select! {
+				result = supervised => result,
+				() = inbound.follow(session) => unreachable!("follows until dropped"),
+			},
+			None => supervised.await,
+		}
 	}
 }
 
@@ -565,40 +573,26 @@ async fn run() -> anyhow::Result<()> {
 }
 
 /// Which directions the stages need on the shared MoQ attachment.
-#[derive(Clone, Default)]
-struct Directions {
-	publish: bool,
-	consume: moq_net::Prefixes,
-}
-
-fn feedback_prefix(name: &str, path: &moq_net::path::Relative) -> anyhow::Result<moq_net::Path> {
-	moq_net::Path::new(name)?
-		.try_resolve(path)
-		.context("echo path walks above the broadcast root")
+#[derive(Clone, Copy, Default)]
+pub struct Directions {
+	/// Any `import`, or an `export --echo`: the Origin is published outward.
+	pub publish: bool,
+	/// Any `export` or `play`: the Origin is filled from the network.
+	pub consume: bool,
 }
 
 impl Directions {
-	fn of(moq: &MoqSide, stages: &[Command]) -> anyhow::Result<Self> {
-		let mut directions = Self::default();
-		for stage in stages {
-			match stage {
-				Command::Import(import) => {
-					directions.publish = true;
-					if import.source.is_capture()
-						&& let Some(path) = &import.echo_path
-					{
-						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
-						directions.consume.insert(moq_net::Prefix::try_from(prefix.as_str())?);
-					}
-				}
-				Command::Export(export) => {
-					directions.publish |= export.echo.is_some();
-					directions.consume = moq_net::Prefixes::all();
-				}
-				_ => {}
-			}
+	/// The union of what the stages need, so one attachment serves them all.
+	fn of(stages: &[Command]) -> Self {
+		let publishes = |stage: &Command| match stage {
+			Command::Import(_) => true,
+			Command::Export(export) => export.echo.is_some(),
+			_ => false,
+		};
+		Self {
+			publish: stages.iter().any(publishes),
+			consume: stages.iter().any(|stage| matches!(stage, Command::Export(_))),
 		}
-		Ok(directions)
 	}
 }
 
@@ -618,10 +612,12 @@ impl Directions {
 /// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
 /// their peak-hold bitrate so the encoder sees what is left. A `--listen`
-/// publisher follows, for each track, the lowest slice among the inbound sessions
-/// reading it, and one that also dials counts the uplink among them. With neither, the
-/// allocator is [`unlimited`](bandwidth::Allocator::unlimited) and those sources
-/// encode at their configured rate.
+/// publisher follows the highest send estimate among the inbound sessions it
+/// publishes to (see [`inbound`]), and one that also dials follows its uplink
+/// alone, so no direct viewer changes what the relay's audience gets. With
+/// neither, the allocator is
+/// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) and those sources encode
+/// at their configured rate.
 ///
 /// One allocator per connection, minted here rather than per stage, since dividing
 /// the estimate is only meaningful across everything sharing it. A stage that built
@@ -646,14 +642,17 @@ async fn spawn_moq(
 		None => None,
 	};
 
-	// Only a listener that publishes has encoders to follow its subscribers.
-	let inbound = (moq.serves() && directions.publish).then(bandwidth::Lowest::new);
-	let (started, shutdown) =
-		boxed(|| spawn_server(tasks, moq, &cluster, net, directions.clone(), inbound.clone())).await?;
+	// Only a listener that publishes has encoders to follow its subscribers, and one that also
+	// dials has them follow the uplink instead.
+	let inbound = (moq.serves() && directions.publish && dialer.is_none()).then(inbound::Inbound::new);
+	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
 
-	let mut allocator = inbound.as_ref().map(bandwidth::Lowest::allocator).unwrap_or_default();
+	let mut bandwidth = match &inbound {
+		Some(inbound) => inbound.allocator(),
+		None => moq_net::bandwidth::Allocator::unlimited(),
+	};
 	let mut connection = None;
 	let mut client = None;
 	if let Some((url, mut dialer)) = dialer {
@@ -661,27 +660,23 @@ async fn spawn_moq(
 		if directions.publish {
 			dialer = dialer.with_publisher(origin.consume());
 		}
-		if !directions.consume.is_empty() {
-			dialer = dialer.with_subscriber(origin.scope("", &directions.consume)?);
+		if directions.consume {
+			dialer = dialer.with_subscriber(origin.clone());
 		}
 
 		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
-		// anything connects, and every session probes for its reservations. Publishing both ways,
-		// the encoders follow the lower of the uplink and the listener's subscribers.
-		allocator = match &inbound {
-			Some(_) => bandwidth::Allocator::lowest([reconnect.allocator(), allocator]),
-			None => reconnect.allocator(),
-		};
+		// anything connects, and every session probes for its reservations.
+		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
 		tasks.spawn(boxed(|| async move { Ok(closed.await?.closed().await?) }));
 		connection = Some(reconnect);
 	}
 
 	Ok(Attached {
-		bandwidth: allocator,
+		bandwidth,
 		origin,
 		client,
 		connection,
@@ -724,7 +719,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	tasks.spawn(driver.run());
 
 	let directions = Directions {
-		consume: moq_net::Prefixes::all(),
+		consume: true,
 		publish: args.echo.is_some(),
 	};
 	let Attached {
@@ -742,7 +737,6 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		grant: connection
 			.as_ref()
 			.map(|connection| report::echo_grant(connection, &moq.target.tokens)),
-		recv_bandwidth: connection.as_ref().map(moq_tokio::Connecting::recv_bandwidth_weak),
 	});
 	let playing = play::Connection {
 		monitor: connection.as_ref().map(moq_tokio::Connecting::monitor),
@@ -774,7 +768,6 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let mut client = None;
 	let mut connection = None;
 	let local = tokio::task::LocalSet::new();
-	let directions = Directions::of(&moq, &stages)?;
 	let result = boxed(|| async {
 		let Attached {
 			bandwidth,
@@ -782,7 +775,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			client: dialer,
 			connection: attached,
 			shutdown,
-		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks)).await?;
+		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
 		if let Some(connection) = &connection {
@@ -833,6 +826,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 /// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
 ///
 /// Keep setup synchronous so its temporaries stay out of the poll frames of the pipelines.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn spawn_stages(
 	moq: &MoqSide,
 	stages: Vec<Command>,
@@ -867,14 +861,6 @@ fn spawn_stages(
 					.map(moq_net::path::Relative::new)
 					.transpose()?
 					.map(hang::catalog::Echo::new);
-				if import.source.is_capture()
-					&& let Some(section) = &echo
-				{
-					let prefix = feedback_prefix(&name, &section.path)?;
-					let mut echo = moq_mux::echo::EchoBandwidth::new(origin.consume(), prefix)?;
-					ingest.bandwidth = bandwidth.capped(&echo.allocator());
-					tasks.spawn(async move { Ok(echo.run().await?) });
-				}
 				if import.source.stdin_format().is_none() && !import.source.is_capture() {
 					ingest.echo = echo.clone();
 					if report {
@@ -1274,9 +1260,6 @@ fn spawn_export(
 			name,
 			connection: connection.map(moq_tokio::Connecting::monitor),
 			grant: connection.map(|connection| report::echo_grant(connection, &target.tokens)),
-			// Unlike play, a container export has no Viewers probe target.
-			// Its application-limited rate could hold the encoder down indefinitely.
-			recv_bandwidth: None,
 		});
 		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
@@ -1816,7 +1799,7 @@ mod tests {
 					auth,
 					directions: Directions {
 						publish: true,
-						consume: Default::default(),
+						consume: false,
 					},
 					shutdown: observer.clone(),
 					lan: false,
@@ -2079,7 +2062,7 @@ mod tests {
 		let mut tasks = JoinSet::new();
 		let directions = Directions {
 			publish: true,
-			consume: Default::default(),
+			consume: false,
 		};
 		let Err(err) = spawn_moq(&invocation.moq, &net, cluster, directions, &mut tasks).await else {
 			panic!("the occupied port must fail startup");
@@ -2109,7 +2092,7 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: Default::default(),
+				consume: false,
 			},
 			None,
 		)
@@ -2149,7 +2132,7 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: Default::default(),
+				consume: false,
 			},
 			None,
 		)
@@ -2228,7 +2211,7 @@ mod tests {
 			cluster,
 			Directions {
 				publish: true,
-				consume: Default::default(),
+				consume: false,
 			},
 			&mut tasks,
 		)

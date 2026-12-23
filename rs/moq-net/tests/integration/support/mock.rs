@@ -11,7 +11,7 @@
 //! two ends meet there.
 
 use std::{
-	collections::VecDeque,
+	collections::{BTreeMap, VecDeque},
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
@@ -203,6 +203,10 @@ pub struct MockSendStream {
 	/// Where to log every byte written (see [`MockSession::uni_writes`] and
 	/// [`MockSession::bidi_writes`]).
 	log: Option<WriteLog>,
+	/// The groups this side cuts short, for a uni stream (see [`MockSession::cut_group`]).
+	cuts: Option<Cuts>,
+	/// Reset after its GROUP header, so whatever the session writes next is swallowed.
+	cut: bool,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -251,6 +255,19 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
+		if self.cut {
+			return Poll::Ready(Ok(buf.len()));
+		}
+		if let Some(header) = self.cuts.take().and_then(|cuts| cut_header(&cuts, buf)) {
+			let written = ready!(self.inner.poll_write(waiter, &buf[..header]))?;
+			assert_eq!(written, header, "the stream takes a GROUP header whole");
+			let _ = self.wrote(buf.first().copied(), Poll::Ready(Ok(written)));
+			self.cut = true;
+			let offset = poll::SendStream::offset(self);
+			poll::SendStream::reset_at(self, &offset, moq_net::StreamError::TimestampMismatch.to_code());
+			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
+			return Poll::Ready(Ok(buf.len()));
+		}
 		if self.conn.hold_writes.load(Ordering::Relaxed) {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
 			return self.wrote(buf.first().copied(), written);
@@ -290,6 +307,9 @@ impl poll::SendStream for MockSendStream {
 	}
 
 	fn finish(&mut self) -> Result<(), Self::Error> {
+		if self.cut {
+			return Ok(());
+		}
 		if self
 			.withhold_fin
 			.as_ref()
@@ -345,6 +365,22 @@ impl Drop for MockSendStream {
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
 		}
 	}
+}
+
+/// How many more streams of each group a side cuts short, by group start.
+type Cuts = Arc<Mutex<BTreeMap<u64, usize>>>;
+
+/// How many bytes of `buf`, a uni stream's first write, are its lite-07 GROUP header, if
+/// `cuts` has that group cut short once more.
+fn cut_header(cuts: &Cuts, buf: &[u8]) -> Option<usize> {
+	let mut cuts = cuts.lock().unwrap();
+	if cuts.is_empty() {
+		return None;
+	}
+	let (start, header) = super::lite07::group_header(buf)?;
+	let left = cuts.get_mut(&start).filter(|left| **left > 0)?;
+	*left -= 1;
+	Some(header)
 }
 
 // ── RecvStream ──────────────────────────────────────────────────────
@@ -519,6 +555,8 @@ struct Side {
 	bidi_writes: Mutex<Option<Vec<WriteLog>>>,
 	/// Stream resets sent by this side.
 	resets: Resets,
+	/// See [`MockSession::cut_group`].
+	cuts: Cuts,
 	/// What [`poll::Session::metrics`] reports.
 	stats: Mutex<MockStats>,
 	/// How many times the stats were read.
@@ -583,6 +621,8 @@ impl MockSession {
 			bidi: None,
 			blocked: false,
 			log: None,
+			cuts: None,
+			cut: false,
 			done: false,
 			finished: false,
 			ack: false,
@@ -672,6 +712,7 @@ impl poll::Session for MockSession {
 		let mut send = self.send(send, line);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.ack = send.line.held;
+		send.cuts = Some(self.side.cuts.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			let log = Arc::new(Mutex::new(Vec::new()));
 			self.side.uni_writes.lock().unwrap().push(log.clone());
@@ -1014,6 +1055,18 @@ impl MockSession {
 			*gate.lock() = true;
 		}
 	}
+
+	/// Reset the next `times` lite-07 group streams this side opens for the group starting at
+	/// `start` right after their GROUP header, as a publisher that keeps failing one group.
+	pub fn cut_group(&self, start: u64, times: usize) {
+		self.side.cuts.lock().unwrap().insert(start, times);
+	}
+
+	/// How many more streams of the group starting at `start` will be cut.
+	pub fn cuts_left(&self, start: u64) -> usize {
+		self.side.cuts.lock().unwrap().get(&start).copied().unwrap_or(0)
+	}
+
 	/// Report no datagram support from now on, as qmux or WebSocket does.
 	pub fn disable_datagrams(&self) {
 		self.side.no_datagrams.store(true, Ordering::Relaxed);
@@ -1129,6 +1182,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			uni_writes: Default::default(),
 			bidi_writes: Default::default(),
 			resets: Default::default(),
+			cuts: Default::default(),
 			stats: Default::default(),
 			stats_reads: Default::default(),
 			panic_on_stats: Default::default(),

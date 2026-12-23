@@ -12,7 +12,7 @@ Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ re-introduce sole-viewer pub
 
 ### 1. Passive cap composition and demand-gated receive estimates (`rs/moq-net`, `rs/moq-tokio`, `js/net`)
 
-- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with `Allocator::lowest` and dynamic `bandwidth::Lowest` from [dynamic-allocator-lowest.md](/quest/0.22.x/dynamic-allocator-lowest.md)) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts` (or inherit the Rust API directly if `js/net` has retired to `rust2-wasm`): a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
+- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with `Allocator::lowest`) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts` (or inherit the Rust API directly if `js/net` has retired to `rust2-wasm`): a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
 - Re-introduce `Connecting::recv_bandwidth_weak` and `Connection::recv_bandwidth_weak` in `rs/moq-tokio/src/connection.rs` plus `moq_mux::report::Writer::{wanted, demand}` in `rs/moq-mux/src/report.rs` so `moq play --feedback` holds a receive-bandwidth `PROBE` consumer only while a downstream listener wants its pushed `feedback.json` track. Container `export --feedback` continues to omit `recv_bandwidth` so an application-limited export cannot hold an encoder down.
 
 ### 2. Sole-viewer feedback bandwidth policy (`rs/moq-mux`, `js/publish`)
@@ -43,8 +43,3 @@ Public API: additive `Allocator::capped`, `Bandwidth.Allocator.capped`, `Connect
 ## Required
 
 - [Replace .echo broadcasts with feedback over LISTEN/PUBLISH](/quest/0.23/feedback-publish.md) - provides `hang::feedback`, `Hang.Feedback`, and `LISTEN`/`PUBLISH` feedback plumbing
-
-## Related
-
-- [Dynamic Allocator::lowest membership for listeners in moq-net and moq-cli](/quest/0.22.x/dynamic-allocator-lowest.md) - complementary listener-side dynamic `Allocator::lowest` that `Allocator::capped` composes with
-- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - reverted the `0.22` `.echo` adaptation prototype that this quest re-introduces over `LISTEN`/`PUBLISH`

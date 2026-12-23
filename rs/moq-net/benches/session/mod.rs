@@ -104,6 +104,8 @@
 
 #[path = "../../tests/integration/support/harness.rs"]
 mod harness;
+#[path = "../../tests/integration/support/lite07.rs"]
+mod lite07;
 #[path = "../../tests/integration/support/mock.rs"]
 pub(crate) mod mock;
 pub(crate) mod watches;

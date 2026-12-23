@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `bandwidth::Lowest` combines connections that come and go, as `Allocator::lowest` does a fixed list: `add` an allocator for as long as the returned `bandwidth::Member` lives, and every reservation on `Lowest::allocator` follows the members reading its track.
 - `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
 - `auth::Watch::read` reads a grant snapshot and establishes the change baseline.
 - `Reconnect::direct` walks non-URL targets and ignores redirect URIs. `Reconnect::with_retry_from_startup` enables retries before the first session is established.
@@ -19,7 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `bandwidth::Allocator::lowest` and `capped` report a reservation's ceiling while its track is read only some other way than through their connections, such as locally, instead of the slice an idle connection would get.
 - A track whose producer drops, finished or not, stays readable in its open broadcast while its cache holds a group or its `track::Requests` handler lives: that handler keeps serving fills below where the track was cut until it drops or the broadcast closes, and a fetch below the cut or a read bounded below it (or below the declared end) is answered from what was kept, ending cleanly. With no `broadcast::Requests` handler to serve the name anew, any other read reaching a group it holds, or that its `track::Requests` handler still fills, drains what was kept, then ends as the track did (`Error::Dropped` if it never finished); otherwise a live read is asked anew, or finds nothing. Creating a track under its name replaces it. A relay's received copy answers only reads naming groups it holds whole, every frame of them still held.
 - An origin re-asking a source after a copy failed splices the answer only if it reaches past every copy of the track that failed (by written group and frame), so a source answering with the same content again, on the same channel or a fresh one, ends the track rather than looping.
 

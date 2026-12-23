@@ -31,7 +31,7 @@ const route = origin.route(Moq.Path.from("chat.room"), { hidden: true });
 const track = route.broadcast.createTrack("messages", { timescale: Moq.Time.Timescale.MILLI });
 // Undefined while a live track already holds the name.
 if (!track) throw new Error("track name taken");
-const now = Moq.Time.Timestamp.now();
+const now = track.atOrAfter(Moq.Time.Timestamp.now()); // moved past the newest group if the clock repeats
 const group = track.appendGroup({ payload: new TextEncoder().encode("hello"), timestamp: now });
 group.finish();
 route.announce();

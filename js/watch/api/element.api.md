@@ -86,6 +86,8 @@ export default class extends HTMLElement {
 	reset(): void;
 	seek(timestamp: Duration): void;
 	readonly signals: Effect;
+	get speed(): number;
+	set speed(value: number);
 	get stretch(): Duration;
 	set stretch(value: Duration);
 	readonly sync: Sync;

@@ -158,7 +158,11 @@ export default class MoqPublish extends HTMLElement {
 		announce: new Signal<AnnounceMode>("source"),
 		/** Whether to publish a stats track named in the catalog. */
 		stats: new Signal(false),
-		/** Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none. */
+		/**
+		 * Where viewers may publish feedback, relative to the broadcast, or undefined to solicit none.
+		 *
+		 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
+		 */
 		echoPath: new Signal<Moq.Path.Relative | undefined>(undefined),
 		/** Whether a muted or hidden track keeps its capture open. */
 		idle: new Signal<IdleMode>("hold"),
@@ -308,7 +312,6 @@ export default class MoqPublish extends HTMLElement {
 
 		this.broadcast = new Broadcast({
 			origin: follow(new Derived([active], (connection) => connection.origin)),
-			bandwidth: allocator,
 			enabled: this.#enabled,
 			announce: this.#announcing,
 			name: this.#name,
@@ -326,6 +329,7 @@ export default class MoqPublish extends HTMLElement {
 			broadcast: this.broadcast,
 			capture: this.#capture,
 			enabled: this.#videoEnabled,
+			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.video.close());
 
@@ -334,6 +338,7 @@ export default class MoqPublish extends HTMLElement {
 			enabled: this.#enabled,
 			muted: this.controls.audio.muted,
 			capture: audioCapture,
+			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.audio.close());
 
@@ -837,13 +842,15 @@ export default class MoqPublish extends HTMLElement {
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition reference is (from
 	 * `room/live`, `viewers` is `room/viewers`), mirrored by the `echo-path` attribute. Sets the
-	 * catalog's `echo` section and subscribes there to cap encoders for a single reporting viewer.
-	 * Undefined solicits none.
+	 * catalog's `echo` section, so a `<moq-watch echo>` publishes its feedback there. Undefined solicits none.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH` (attribute `feedback-path`).
 	 */
 	get echoPath(): Moq.Path.Relative | undefined {
 		return this.controls.echoPath.peek();
 	}
 
+	/** @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH` (attribute `feedback-path`). */
 	set echoPath(value: string | undefined) {
 		this.controls.echoPath.set(parseEchoPath(value ?? null));
 		this.#accept("echo-path");
