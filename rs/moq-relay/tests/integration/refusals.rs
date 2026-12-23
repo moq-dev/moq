@@ -235,6 +235,31 @@ async fn unavailable_auth_server_is_counted() {
 	relay.stop().await;
 }
 
+/// An auth server that rejects the relay's own secret is `unavailable`: it judged no client.
+#[tokio::test]
+async fn a_wrong_auth_secret_is_counted_as_unavailable() {
+	let server = moq_auth::serve::Server::new(moq_auth::serve::Policy::default())
+		.unwrap()
+		.with_secret("right")
+		.unwrap();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+		.await
+		.expect("auth listener");
+	let address = listener.local_addr().expect("auth address");
+	let mut tasks = tokio::task::JoinSet::new();
+	tasks.spawn(async move { server.serve(listener).await });
+
+	let dir = tempfile::tempdir().expect("tempdir");
+	let mut config = config(dir.path(), false);
+	config.auth.url = Some(format!("http://relay:wrong@{address}/").parse().unwrap());
+	let relay = start(config).await;
+
+	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
+	assert_eq!(relay.refused("unavailable").await, 1);
+	assert_eq!(relay.refused("refused").await, 0);
+	relay.stop().await;
+}
+
 /// A refusal creates the root stats group even when no session was ever admitted.
 #[tokio::test]
 async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metrics() {

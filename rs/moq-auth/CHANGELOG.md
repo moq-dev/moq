@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A 401 with a `WWW-Authenticate: Basic` challenge rejects the relay's own secret, so `Client` reports `Unavailable` and live leases last until `expires`. `serve::Server` sends that challenge for a missing or wrong secret. A 401 without it still refuses.
 - `Client` ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`: requests carry a credential, so they go straight to the configured auth URL rather than through a proxy that could read or answer them.
 
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.2...moq-auth-v0.22.3) - 2026-12-13

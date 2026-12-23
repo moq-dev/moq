@@ -209,7 +209,7 @@ async fn a_token_is_its_own_grant() {
 	assert_eq!(grant.root, None);
 }
 
-/// The relay reads the 401 as a refusal, so only this server's log names the wrong secret.
+/// The relay reads the challenge as an outage, and this server's log names the wrong secret.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn a_wrong_secret_warns_without_logging_it() {
@@ -223,10 +223,11 @@ async fn a_wrong_secret_warns_without_logging_it() {
 
 	for (userinfo, presented) in [("", false), ("relay:the-wrong-secret@", true)] {
 		let client = Client::new(format!("http://{userinfo}{addr}/").parse().unwrap(), None).unwrap();
-		client
+		let err = client
 			.connect(with_token(request("/demo"), "the-token"))
 			.await
 			.unwrap_err();
+		assert!(matches!(err, crate::Error::Unavailable(_)), "{err}");
 		logs_assert(|lines| {
 			let mut warnings = lines
 				.iter()
@@ -269,14 +270,19 @@ async fn the_secret_guards_the_route() {
 		("relay:hunter2%3Ax@", true),
 		(":hunter2%3Ax@", true),
 	] {
-		let status = http
+		let response = http
 			.post(format!("http://{userinfo}{addr}/"))
 			.json(&request("/demo"))
 			.send()
 			.await
-			.unwrap()
-			.status();
-		assert_eq!(status == StatusCode::UNAUTHORIZED, !admitted, "{userinfo}");
+			.unwrap();
+		assert_eq!(response.status() == StatusCode::UNAUTHORIZED, !admitted, "{userinfo}");
+		let challenge = response.headers().get(reqwest::header::WWW_AUTHENTICATE);
+		assert_eq!(
+			challenge.map(|value| value.as_bytes()),
+			(!admitted).then_some(&b"Basic"[..]),
+			"{userinfo}"
+		);
 	}
 
 	// The relay's client sends the secret from its URL's userinfo.

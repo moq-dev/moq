@@ -391,12 +391,18 @@ impl Http {
 
 impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
-	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
+	/// included, is an outage the caller decides about. So is a 401 with a `Basic` challenge,
+	/// which rejects this client's own secret rather than the session's credential. A JSON refusal carries its reason and
 	/// verified attribution; other bodies refuse without attribution, as `forbidden` on a 403
 	/// and `refused` on a 401.
 	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 		let response = self.post(request).send().await.map_err(http_unavailable)?;
 		let status = response.status();
+		if status == reqwest::StatusCode::UNAUTHORIZED && challenges_basic(response.headers()) {
+			return Err(Failure::Unavailable(format!(
+				"auth server answered {status} with a Basic challenge; check the secret in the auth URL"
+			)));
+		}
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
 			let body = reply(response).await.ok().flatten().unwrap_or_default();
 			return Err(Failure::Refused(refused(status, &body)));
@@ -413,6 +419,27 @@ impl Server for Http {
 		let response = self.post(request).send().await?;
 		check(response.status()).map_err(Into::into)
 	}
+}
+
+/// Whether any `WWW-Authenticate` challenge names the `Basic` scheme. A header may list several
+/// challenges, separated by commas that also separate and appear quoted within their parameters.
+fn challenges_basic(headers: &reqwest::header::HeaderMap) -> bool {
+	headers.get_all(reqwest::header::WWW_AUTHENTICATE).iter().any(|value| {
+		let (mut quoted, mut escaped) = (false, false);
+		value
+			.as_bytes()
+			.split(|&byte| {
+				match byte {
+					_ if escaped => escaped = false,
+					b'\\' if quoted => escaped = true,
+					b'"' => quoted = !quoted,
+					_ => {}
+				}
+				byte == b',' && !quoted
+			})
+			.filter_map(|item| item.trim_ascii().split(u8::is_ascii_whitespace).next())
+			.any(|scheme| scheme.eq_ignore_ascii_case(b"Basic"))
+	})
 }
 
 /// Read a 401 or 403 body: the whole refusal, else its reason alone when its attribution
@@ -1244,6 +1271,40 @@ mod tests {
 			matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
 			"{err}"
 		);
+	}
+
+	/// A 401 rejects the relay's own secret only when it carries a `Basic` challenge.
+	#[tokio::test]
+	async fn only_a_basic_challenge_makes_a_401_an_outage() {
+		for (challenges, outage) in [
+			(&["Basic"][..], true),
+			(&["basic"], true),
+			(&[r#"Basic realm="auth""#], true),
+			(
+				&[r#"Bearer realm="a, b", error="invalid_token", BASIC realm="auth""#],
+				true,
+			),
+			(&["Bearer", "Basic"], true),
+			(&[], false),
+			(&["Bearer"], false),
+			(&["Basically"], false),
+			(&[r#"Bearer realm="a, Basic b""#], false),
+			(&[r#"Bearer realm="a\", Basic b""#], false),
+		] {
+			// A refusal in the body does not outweigh the challenge.
+			let server = server(Log::default(), move |_| {
+				challenges.iter().fold(
+					ResponseTemplate::new(401).set_body_json(Refusal::default()),
+					|response, challenge| response.append_header("WWW-Authenticate", *challenge),
+				)
+			})
+			.await;
+			let err = client(&server).connect(request()).await.unwrap_err();
+			match outage {
+				true => assert!(matches!(err, Error::Unavailable(_)), "{challenges:?}: {err}"),
+				false => assert!(matches!(err, Error::Refused(_)), "{challenges:?}: {err}"),
+			}
+		}
 	}
 
 	/// A reply of exactly `MAX_REPLY` bytes admits; one byte more is an unreadable grant, or a

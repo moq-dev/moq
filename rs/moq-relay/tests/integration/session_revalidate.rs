@@ -25,6 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 enum Answer {
 	Grant(Box<Grant>),
 	Status(u16),
+	/// A 401 that rejects the relay's own secret, as `moq auth serve` answers a wrong one.
+	WrongSecret,
 }
 
 #[derive(Clone)]
@@ -115,6 +117,11 @@ impl Script {
 		match answer {
 			Answer::Grant(grant) => Json(*grant).into_response(),
 			Answer::Status(code) => StatusCode::from_u16(code).unwrap().into_response(),
+			Answer::WrongSecret => (
+				StatusCode::UNAUTHORIZED,
+				[(axum::http::header::WWW_AUTHENTICATE, "Basic")],
+			)
+				.into_response(),
 		}
 	}
 
@@ -330,6 +337,35 @@ async fn push_by_id_refuses_inside_the_cadence() {
 
 	assert_eq!(script.end_of(&id).await, moq_auth::lease::Reason::Refused);
 	assert_eq!(script.ends().len(), 1);
+}
+
+/// A re-check that rejects the relay's own secret says nothing about the client, so its session
+/// lives on. Re-checks go out one at a time: a second proves the first reply ended nothing.
+#[tokio::test]
+async fn a_wrong_secret_keeps_the_session() {
+	let _clock = crate::manual();
+	let script = Script::new(grant());
+	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
+	let session = connect(fixture.path("/room"), "127.0.0.1:0").await;
+	let id = listed(&fixture, 1).await.sessions[0].id.clone();
+
+	script.on_revalidate(Answer::WrongSecret);
+	for asked in 1..=2 {
+		fixture.revalidate(&format!("?id={id}")).await;
+		script
+			.until("a re-check or an end", |script| {
+				script.revalidate_ids().len() >= asked || !script.ends().is_empty()
+			})
+			.await;
+		assert!(
+			script.ends().is_empty(),
+			"the relay ended the session: {:?}",
+			script.events()
+		);
+	}
+
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	assert_eq!(script.end_of(&id).await, "closed".into());
 }
 
 /// A path prefix and a CIDR each match the right subset of three sessions.
