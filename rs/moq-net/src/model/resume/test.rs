@@ -10918,6 +10918,7 @@ fn mirrored_tallies_match_a_walk() {
 
 /// An ordered reader of a route that dies once it delivered group 0, part of 1 if `cut`, and all
 /// of 2, having read 0.
+#[cfg(feature = "async")]
 fn died_above_a_lost_group(routes: &Producer, max_delay: Duration, cut: bool) -> (track::Producer, track::Ordered) {
 	let logical = logical(routes);
 	let a = received_copy();
