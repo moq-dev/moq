@@ -627,7 +627,8 @@ impl Connection {
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
-	/// for twice the interval, and live again on the next packet heard. QUIC also asks for an ACK
+	/// for twice the interval, taken from our own idle timeout alone so a peer advertising a
+	/// shorter one can't hasten it, and live again on the next packet heard. QUIC also asks for an ACK
 	/// at least once per interval, on one of its own when it only receives, and turns stale once
 	/// two intervals pass with sends unacknowledged, until the peer acknowledges something sent
 	/// since. Only the idle timeout closes a quiet connection.

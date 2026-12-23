@@ -2029,7 +2029,7 @@ impl<R: Route> Conn<R> {
 				Timer::Idle => unreachable!("handled ahead of the paths"),
 				Timer::Close => self.drain(),
 				Timer::Stale => {
-					if let Some(interval) = self.probe_interval() {
+					if let Some(interval) = self.stale_interval() {
 						match self.liveness.stale_deadline(interval) {
 							// Only ACK progress moves the timer, so it may fire early
 							Some(at) if at > now => self.timers.set(Timer::Stale, at),
@@ -3190,12 +3190,12 @@ impl<R: Route> Conn<R> {
 			self.liveness.heard = self.liveness.heard.max(now);
 			self.paths[path].route.on_heard(now);
 			if self.liveness.is_stale()
-				&& let Some(interval) = self.probe_interval()
+				&& let Some(interval) = self.stale_interval()
 				&& self.liveness.on_heard(now, interval)
 			{
 				debug!("peer is live again");
 				self.streams.waits.wake_stale();
-				self.arm_stale(interval);
+				self.arm_stale();
 			}
 			// Only a packet on the path itself keeps it from idling out
 			if let Some(conn) = R::many(self) {
@@ -3289,7 +3289,28 @@ impl<R: Route> Conn<R> {
 	/// The interval to probe an unheard peer at, once established: the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout (see [`transport::ping_interval`])
+	///
+	/// The peer can only shorten it: never longer than [`Self::stale_interval`], or a healthy idle
+	/// peer would turn stale before its probe.
 	fn probe_interval(&self) -> Option<Duration> {
+		let interval = self.interval_within(self.idle_timeout)?;
+		match self.config.idle_timeout {
+			// The negotiated timeout is no longer than ours, so neither is the interval
+			Some(_) => Some(interval),
+			None => self.stale_interval().map(|stale| interval.min(stale)),
+		}
+	}
+
+	/// The interval the peer turns stale after twice of, once established: what
+	/// [`Self::probe_interval`] would be if the peer advertised no idle timeout
+	///
+	/// A peer advertising a short one is probed sooner, but doesn't decide when it counts as stale.
+	fn stale_interval(&self) -> Option<Duration> {
+		self.interval_within(self.config.idle_timeout)
+	}
+
+	/// The interval to probe at under `idle_timeout`
+	fn interval_within(&self, idle_timeout: Option<Duration>) -> Option<Duration> {
 		match self.state.phase() {
 			Phase::Established => {
 				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
@@ -3298,9 +3319,7 @@ impl<R: Route> Conn<R> {
 				// pairing a tiny idle timeout with a far larger max_ack_delay can time out between our
 				// probes. Left as is: only a peer that sends nothing itself is hit, it closes only its own
 				// connection, and RFC 9000 section 10.1.2 leaves keep-alive to the end that wants it.
-				let idle_timeout = self
-					.idle_timeout
-					.map(|timeout| cmp::max(timeout, 3 * self.max_pto(SpaceId::Data)));
+				let idle_timeout = idle_timeout.map(|timeout| cmp::max(timeout, 3 * self.max_pto(SpaceId::Data)));
 				Some(transport::ping_interval(self.ping_interval, idle_timeout))
 			}
 			_ => None,
@@ -3359,11 +3378,14 @@ impl<R: Route> Conn<R> {
 				}
 			}
 		}
-		self.arm_stale(interval);
+		self.arm_stale();
 	}
 
-	fn arm_stale(&mut self, interval: Duration) {
-		match self.liveness.stale_deadline(interval) {
+	fn arm_stale(&mut self) {
+		let deadline = self
+			.stale_interval()
+			.and_then(|interval| self.liveness.stale_deadline(interval));
+		match deadline {
 			Some(at) => self.timers.set(Timer::Stale, at),
 			_ => self.timers.stop(Timer::Stale),
 		}

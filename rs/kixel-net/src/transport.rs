@@ -364,7 +364,8 @@ pub enum LimitsError {
 /// [`Stale`](Self::Stale) once unheard for twice the interval. QUIC also asks for an ACK at least
 /// once per interval, however much it hears, and reports `Stale` after two intervals with sends
 /// unacknowledged, so a cut either way shows within three intervals. Only the idle timeout closes a
-/// quiet peer.
+/// quiet peer. A peer's shorter idle timeout speeds up probing, never `Stale`, which counts the
+/// interval our own settings give.
 ///
 /// Evidence about the whole session, never one track: a quiet track on a live session stays
 /// live.

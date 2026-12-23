@@ -388,7 +388,8 @@ pub struct Config {
 	/// timeouts on QUIC or a second on QMux (3s against the 10s default), so changing the idle
 	/// timeout needs no matching change here. The peer counts as stale once unheard for
 	/// twice the interval, or on QUIC once it leaves sends unacknowledged that long, of which
-	/// even an idle or receive-only session makes one per interval.
+	/// even an idle or receive-only session makes one per interval. A peer's shorter idle timeout
+	/// speeds up probing but not staleness, which follows our own settings.
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner
 	/// that a peer went quiet. A value at or above half the idle timeout leaves no stale window

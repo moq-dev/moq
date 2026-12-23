@@ -58,6 +58,9 @@ pub struct Limits {
 	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
+	///
+	/// A peer advertising a shorter idle timeout than ours is probed sooner but turns stale no sooner.
+	/// Where we set none, one advertising a long timeout is probed no later than at the default's.
 	pub ping_interval: Option<Duration>,
 }
 

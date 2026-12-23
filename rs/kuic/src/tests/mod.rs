@@ -3034,8 +3034,8 @@ fn keep_alive_explicit_cap_and_default() {
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 }
 
-/// A peer advertising the largest idle timeout the wire carries derives a keep-alive too far
-/// out to schedule, which must not panic.
+/// The largest idle timeout the wire carries derives a keep-alive too far out to schedule for the
+/// end that sets it, which must not panic it or a peer without one.
 #[test]
 fn keep_alive_derived_from_a_huge_peer_idle_timeout() {
 	let _guard = subscribe();

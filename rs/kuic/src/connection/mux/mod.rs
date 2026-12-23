@@ -997,7 +997,8 @@ impl Connection {
 			false => None,
 		};
 		let probing = self.config.version.uses_records();
-		self.timer.established(idle, self.config.rtt_interval, probing, now);
+		self.timer
+			.established(idle, self.config.idle_timeout, self.config.rtt_interval, probing, now);
 		self.peer = Some(peer);
 		self.streams.waits.connected();
 		Ok(())

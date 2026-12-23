@@ -1182,3 +1182,65 @@ fn sender_rides_out_bufferbloat_and_bursts() {
 	assert!(queue.max_delay > STALE && queue.dropped > 0, "{queue:?}");
 	assert_eq!(woken.wakes(), 0);
 }
+
+/// A peer advertising a shorter idle timeout is probed sooner but doesn't turn stale sooner, whether
+/// it goes silent or only stops acknowledging: that follows our own idle timeout or PING interval
+#[test]
+fn a_short_peer_idle_timeout_doesnt_decide_staleness() {
+	let _guard = subscribe();
+	const SHORT: Duration = Duration::from_secs(5);
+	for one_way in [false, true] {
+		for (idle, ping_interval, expect_stale) in [
+			(Some(IDLE), None, false),
+			(None, None, false),
+			(Some(IDLE), Some(2 * SHORT), false),
+			(Some(IDLE), Some(PROBE), true),
+		] {
+			let case = format!("one-way {one_way}, idle {idle:?}, ping {ping_interval:?}");
+			let mut server_config = server_config();
+			server_config.transport.idle_timeout = Some(SHORT);
+			server_config.transport.limits.ping_interval = Some(PROBE);
+			let mut client_config = client_config();
+			client_config.transport.idle_timeout = idle;
+			client_config.transport.limits.ping_interval = ping_interval;
+			let mut pair = Pair::new(Default::default(), server_config);
+			let (client, _) = pair.connect_with(client_config);
+			pair.drive();
+
+			let before = pings(&mut pair, client);
+			pair.to_server = collapsed();
+			if !one_way {
+				pair.to_client = collapsed();
+			}
+			let cut = pair.time;
+			let mut stale = None;
+			run(&mut pair, cut.saturating_add(3 * SHORT), |pair, at| {
+				let conn = pair.client_conn_mut(client);
+				if !conn.is_closed() && conn.is_stale() {
+					stale.get_or_insert(at - cut);
+				}
+			});
+			assert!(pair.client_conn_mut(client).is_closed(), "{case}");
+			assert!(pings(&mut pair, client) > before, "never probed: {case}");
+			assert_eq!(stale.is_some(), expect_stale, "stale after {stale:?}: {case}");
+			assert!(stale.is_none_or(|after| after <= STALE + PROBE), "{stale:?}: {case}");
+		}
+	}
+}
+
+/// Without an idle timeout of our own, a peer advertising a long one can't put our probes off past
+/// the stale deadline, so an idle peer that answers stays live
+#[test]
+fn a_long_peer_idle_timeout_doesnt_put_off_probes() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	server_config.transport.idle_timeout = Some(20 * IDLE);
+	let mut client_config = client_config();
+	client_config.transport.idle_timeout = None;
+	let mut pair = Pair::new(Default::default(), server_config);
+	let (client, _) = pair.connect_with(client_config);
+	let end = pair.time.saturating_add(10 * IDLE);
+	run(&mut pair, end, |pair, _| {
+		assert!(!pair.client_conn_mut(client).is_stale());
+	});
+}

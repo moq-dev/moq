@@ -830,7 +830,7 @@ fn a_handled_deadline_moves_later_or_closes() {
 	let ms = Duration::from_millis;
 	let start = Instant::now();
 	let mut timer = Timer::new(None, None, start);
-	timer.established(Some(ms(30_000)), Some(ms(1_000)), true, start);
+	timer.established(Some(ms(30_000)), Some(ms(30_000)), Some(ms(1_000)), true, start);
 	timer.set_backpressured(true);
 
 	let mut sent = false;
@@ -1015,6 +1015,67 @@ fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
 		u128::from(pings) <= ms(10_000).as_nanos() / min_gap.as_nanos(),
 		"{pings} pings in 10 s"
 	);
+}
+
+/// A peer advertising a shorter idle timeout is probed sooner but doesn't turn stale sooner: that
+/// follows our own idle timeout or PING interval
+#[test]
+fn a_short_peer_idle_timeout_doesnt_decide_staleness() {
+	let ms = Duration::from_millis;
+	for (idle, ping_interval, stale_after) in [
+		(Some(ms(30_000)), None, None),
+		(None, None, None),
+		(Some(ms(30_000)), Some(ms(10_000)), None),
+		(Some(ms(30_000)), Some(ms(1_000)), Some(ms(2_000))),
+	] {
+		let mut ours = Config {
+			idle_timeout: idle,
+			rtt_interval: None,
+			..config(Version::QMux02)
+		};
+		ours.limits.ping_interval = ping_interval;
+		let short = Config {
+			idle_timeout: Some(ms(5_000)),
+			..ours.clone()
+		};
+		let mut pair = Pair::with(short, ours);
+		pair.drive();
+
+		// The client goes silent, so only the 5 s it advertised closes the session.
+		let (silent, before) = (pair.now, pair.server.next_ping);
+		let mut stale = None;
+		while !pair.server.is_closed() {
+			pair.advance(ms(50));
+			while pair.server.transmit(pair.now).is_some() {}
+			if pair.server.is_stale() {
+				stale.get_or_insert(pair.now - silent);
+			}
+			assert!(pair.now - silent <= ms(7_000), "still open past the idle timeout");
+		}
+		assert_eq!(stale, stale_after, "idle {idle:?}, ping {ping_interval:?}");
+		assert!(pair.server.next_ping > before, "never probed");
+	}
+}
+
+/// Without an idle timeout of our own, a peer advertising a long one can't put our probes off past
+/// the stale deadline, so an idle peer that answers stays live
+#[test]
+fn a_long_peer_idle_timeout_doesnt_put_off_probes() {
+	let ours = Config {
+		idle_timeout: None,
+		rtt_interval: None,
+		..config(Version::QMux02)
+	};
+	let long = Config {
+		idle_timeout: Some(Duration::from_secs(600)),
+		..ours.clone()
+	};
+	let mut pair = Pair::with(long, ours);
+	for _ in 0..200 {
+		pair.advance(Duration::from_secs(1));
+		pair.drive();
+		assert!(!pair.server.is_stale() && !pair.client.is_stale());
+	}
 }
 
 /// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
