@@ -105,6 +105,46 @@ async fn a_reference_beyond_the_grant_logs_its_path() {
 	http.abort();
 }
 
+/// A viewer plays the catalog's own rendition when the better one is beyond the grant, or is
+/// referenced from a broadcast nothing announces.
+#[tokio::test]
+async fn an_unreachable_reference_falls_back() {
+	kio::clock::host_time(); // real sockets
+	for announced in [true, false] {
+		let origin = moq_tokio::origin::spawn();
+		let (source, low, mut catalog) = publish(&origin).await;
+		let better = |catalog: &mut moq_mux::catalog::hang::Catalog| {
+			let (track, mut config) = catalog.audio.renditions.pop_first().unwrap();
+			config.track = Some(track);
+			config.bitrate = Some(1_000_000);
+			catalog.audio.renditions.insert("better".into(), config);
+		};
+		catalog.mutate(better, None).unwrap();
+		let mut own = crate::codec::opus::Bridge::new(low.broadcast().clone(), catalog.clone(), 48_000, 2).unwrap();
+		assert_eq!(catalog.snapshot().audio.renditions.len(), 2);
+		let mut live = Live::new(&mut own);
+		live.push(NEW_PACKET);
+		let references = match announced {
+			true => scoped(&origin, "live"),
+			false => origin.consume(),
+		};
+		let _source = match announced {
+			true => Some(source),
+			false => {
+				kill(source);
+				None
+			}
+		};
+		let (address, http) = serve_low(&origin, references).await;
+
+		let url = format!("http://{address}/live/low").parse().unwrap();
+		let (viewer, mut played) = raw_view(url).await;
+		assert_eq!(live.play(NEW_PACKET, &mut played).await, NEW_PACKET);
+		viewer.abort();
+		http.abort();
+	}
+}
+
 #[tokio::test]
 async fn references_need_the_subscribers_root() {
 	let origin = moq_tokio::origin::spawn();

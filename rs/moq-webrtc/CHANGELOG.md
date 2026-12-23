@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- WHEP and WHIP-push egress plays the best reachable catalog rendition: one whose referenced broadcast is refused, unannounced or offline, or whose track fails or ends, yields to the next at once, and a better one coming online takes the line at a keyframe.
 - A WHIP offer over 256 audio and video sections is refused with `Error::InvalidSdp` (HTTP 400) before a session starts, as its catalog could list no more tracks.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.3...moq-webrtc-v0.22.4) - 2026-12-13

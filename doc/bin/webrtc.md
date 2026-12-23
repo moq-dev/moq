@@ -21,7 +21,7 @@ moq --connect https://relay.example.com/anon --broadcast cam.hang export webrtc 
 
 Endpoints serve at `http://host:8080/<broadcast>` (put a TLS proxy in front for HTTPS clients; pass `--cors-origin` for cross-origin browsers). Its catalog may play tracks from any broadcast the `moq` session can read, without serving those over HTTP.
 
-- **Codecs**: Opus, H.264, H.265, VP8, VP9, and AV1 in both directions. WHEP picks the best enabled compatible rendition and switches automatically if it disables.
+- **Codecs**: Opus, H.264, H.265, VP8, VP9, and AV1 in both directions. WHEP plays the best enabled compatible rendition whose broadcast is reachable, falls back when it goes away, and switches up at a keyframe when a better one arrives.
 - **Networking**: all sessions share one UDP port (`--udp-bind`, OS-picked by default). Behind NAT, set `--public-addr <ip:port>` to advertise the forwarded address.
 - **FFmpeg WHIP ingest** (FFmpeg 8+):
 
