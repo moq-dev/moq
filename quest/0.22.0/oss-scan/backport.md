@@ -16,6 +16,7 @@ Skip whatever an on-demand [cut](/quest/0.22.0/release/cut.md) from `main` has a
 - The equality check in `Routed::reconcile` from [#12410](https://github.com/moq-dev/moq/pull/12410) (ANT-2026-O5RUA5DU).
 - [#13208](https://github.com/moq-dev/moq/pull/13208) (a kept `kio::Waiter` registers once per list).
 - The lock order in `Demand::drop` from [#12733](https://github.com/moq-dev/moq/pull/12733), without the rest of that PR (ANT-2026-N6WFDVH9).
+- [#13210](https://github.com/moq-dev/moq/pull/13210) (GSO and ECN halt only when they caused the failure), whose `rs/kuic-sock` hunks apply as they are (ANT-2026-JKDO3O16).
 - [#13209](https://github.com/moq-dev/moq/pull/13209) (one idle deadline for the mux timer, ANT-2026-UU6M60QT).
 
 Keep the published API (`just api-diff` with `--deny`), and say nothing in the PR about what a peer could do.
@@ -27,10 +28,10 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-61LJBDSQ.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-73SRRU8C.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-O5RUA5DU.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-N6WFDVH9.
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-JKDO3O16.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-W2PPZGPW.
 ```
 
 ## Required
 
 - [WebTransport accept](/quest/0/oss-scan/webtransport-accept.md)
-- [GSO latch](/quest/0.22.0/oss-scan/gso-latch.md)
