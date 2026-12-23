@@ -24,9 +24,9 @@ export interface TailOptions {
 export type Verdict = "skip" | "drop" | "old";
 
 /**
- * How many runs of each {@link Verdict} a subscription remembers. Past it the lowest is forgotten
- * rather than folded into another, since a fold would claim a verdict on groups the publisher
- * never named. A forgotten one is only judged again. Mirrors the Rust `tail::MAX_NAMED`.
+ * How many runs of each {@link Verdict} a subscription remembers. Past it the one said
+ * longest ago is forgotten rather than folded into another, since a fold would claim a verdict on
+ * groups the publisher never named. A forgotten one is only judged again. Mirrors the Rust `tail::MAX_NAMED`.
  */
 export const MAX_NAMED = 1024;
 
@@ -45,6 +45,13 @@ export interface Counted {
 	 */
 	readonly stalled: Promise<void>;
 }
+
+// Groups a verdict was given on, with when it was last added to.
+interface SaidRun extends Run {
+	said: number;
+}
+
+const sameSaid = (a: SaidRun, b: SaidRun) => a.said === b.said;
 
 // A stream the end is held open for.
 interface Held {
@@ -87,10 +94,11 @@ export class Tail {
 	// The verdicts the publisher gave, so one repeated costs no reader anything. Kept apart by kind,
 	// so one never erases that another was said.
 	readonly #named = {
-		skip: new Runs<Run>(() => true),
-		drop: new Runs<Run>(() => true),
-		old: new Runs<Run>(() => true),
+		skip: new Runs<SaidRun>(sameSaid),
+		drop: new Runs<SaidRun>(sameSaid),
+		old: new Runs<SaidRun>(sameSaid),
 	};
+	#nextSaid = 0;
 	// Groups whose stream arrived and has not ended, read or waiting unread.
 	readonly #carrying = new Set<bigint>();
 	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
@@ -120,7 +128,10 @@ export class Tail {
 		// The runs walked merge into one, so each is walked once however often it is named.
 		const fresh = runGaps(runs.overlapping(start, end), start, end);
 		if (fresh.length === 0) return fresh;
-		runs.set(start, end, { start, end });
+		const touching = runs.overlapping(start - 1n, end + 1n);
+		const from = min(start, touching[0]?.start ?? start);
+		const to = max(end, touching[touching.length - 1]?.end ?? end);
+		runs.set(from, to, { start: from, end: to, said: this.#nextSaid++ });
 		this.#trim(runs);
 		return fresh;
 	}
@@ -133,8 +144,11 @@ export class Tail {
 		}
 	}
 
-	#trim(runs: Runs<Run>): void {
-		while (runs.size > MAX_NAMED) runs.set(runs.all[0].start, runs.all[0].end);
+	#trim(runs: Runs<SaidRun>): void {
+		while (runs.size > MAX_NAMED) {
+			const oldest = runs.all.reduce((oldest, run) => (run.said < oldest.said ? run : oldest));
+			runs.set(oldest.start, oldest.end);
+		}
 	}
 
 	/**

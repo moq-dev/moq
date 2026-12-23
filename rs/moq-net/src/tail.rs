@@ -27,7 +27,7 @@ use crate::{
 	group,
 	ledger::{Ledger, RUN_OVERHEAD},
 	track,
-	util::WindowSet,
+	util::WindowMap,
 };
 
 /// What the publisher said of groups it will not deliver on this subscription. Final there, so
@@ -43,38 +43,36 @@ pub(crate) enum Verdict {
 }
 
 /// How many runs of each [`Verdict`] a subscription remembers, as many final ones as a track
-/// keeps. Past it the lowest is forgotten rather than folded into another, since a fold would
-/// claim a verdict on groups the publisher never named. A forgotten one is only judged again.
+/// keeps. Past it the one said longest ago is forgotten rather than folded into another, since a
+/// fold would claim a verdict on groups the publisher never named. A forgotten one is only judged
+/// again.
 pub(crate) const MAX_NAMED: usize = 1024;
 
-/// The groups each [`Verdict`] was given on, at most [`MAX_NAMED`] runs of each. Kept apart, so
-/// one never erases that another was said.
+/// The groups each [`Verdict`] was given on. Kept apart, so one never erases that another was said.
 #[derive(Default)]
 struct Named {
-	skip: WindowSet,
-	drop: WindowSet,
-	old: WindowSet,
+	skip: Said,
+	drop: Said,
+	old: Said,
 }
 
 impl Named {
-	fn said(&self, verdict: Verdict) -> &WindowSet {
+	fn said(&mut self, verdict: Verdict) -> &mut Said {
 		match verdict {
-			Verdict::Skip => &self.skip,
-			Verdict::Drop => &self.drop,
-			Verdict::Old => &self.old,
-		}
-	}
-
-	/// Say `verdict` of `groups`. The runs it touches merge into one, so each is walked once
-	/// however often `groups` is named.
-	fn insert(&mut self, groups: Range<u64>, verdict: Verdict) {
-		let said = match verdict {
 			Verdict::Skip => &mut self.skip,
 			Verdict::Drop => &mut self.drop,
 			Verdict::Old => &mut self.old,
+		}
+	}
+
+	/// The parts of `groups` that `verdict` was not given on.
+	fn unsaid(&self, groups: &Range<u64>, verdict: Verdict) -> Vec<Range<u64>> {
+		let said = match verdict {
+			Verdict::Skip => &self.skip,
+			Verdict::Drop => &self.drop,
+			Verdict::Old => &self.old,
 		};
-		said.insert(groups);
-		Self::trim(said);
+		said.runs.gaps(groups).collect()
 	}
 
 	/// Forget what was said of `key`: a stream for it arrived since, so a verdict on it is news.
@@ -84,15 +82,38 @@ impl Named {
 			return;
 		}
 		for said in [&mut self.skip, &mut self.drop, &mut self.old] {
-			said.remove(run.clone());
-			Self::trim(said);
+			said.runs.remove(run.clone());
+			said.trim();
 		}
 	}
+}
 
-	fn trim(said: &mut WindowSet) {
-		while said.len() > MAX_NAMED {
-			let lowest = said.iter().next().expect("over the bound").clone();
-			said.remove(lowest);
+/// At most [`MAX_NAMED`] runs of groups, each with when it was last added to.
+#[derive(Default)]
+struct Said {
+	runs: WindowMap<u64>,
+	next: u64,
+}
+
+impl Said {
+	/// Add `groups`. The runs it touches merge into one, so each is walked once however often
+	/// `groups` is named.
+	fn insert(&mut self, groups: Range<u64>) {
+		let touching = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
+		let joined = (self.runs.overlapping(&touching)).fold(groups, |joined, (run, _)| {
+			joined.start.min(run.start)..joined.end.max(run.end)
+		});
+		self.runs.insert(joined, self.next);
+		self.next += 1;
+		self.trim();
+	}
+
+	fn trim(&mut self) {
+		while self.runs.len() > MAX_NAMED {
+			let oldest = self.runs.iter().min_by_key(|(_, said)| **said);
+			let (oldest, _) = oldest.expect("over the bound");
+			let oldest = oldest.clone();
+			self.runs.remove(oldest);
 		}
 	}
 }
@@ -107,10 +128,10 @@ pub(crate) fn name(tail: &kio::Producer<Tail>, groups: Range<u64>, verdict: Verd
 	let Ok(mut state) = tail.write() else {
 		return vec![groups];
 	};
-	let fresh: Vec<_> = state.named.said(verdict).gaps(&groups).collect();
+	let fresh = state.named.unsaid(&groups, verdict);
 	// Read before anything is written, which flags the state modified.
 	if !fresh.is_empty() {
-		state.named.insert(groups, verdict);
+		state.named.said(verdict).insert(groups);
 	}
 	fresh
 }
@@ -382,6 +403,11 @@ impl Tail {
 	/// group on a subscription, so another is a duplicate whatever becomes of the first.
 	pub fn carries(&self, key: u64) -> bool {
 		self.carrying.contains(&key)
+	}
+
+	/// Count a stream refused before it was read, as every stream the publisher opens is.
+	pub fn refuse(&mut self) {
+		self.streams += 1;
 	}
 
 	/// Whether a data stream whose header arrived is still being read.

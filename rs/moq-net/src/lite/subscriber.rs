@@ -528,12 +528,13 @@ impl TrackEntry {
 	/// Refuse a stream whose group this subscription already carries, which waits for nothing: the
 	/// publisher opens one per group on a subscription. Another subscription's stream for the
 	/// group, such as a recovery's or another route's, may still take it over (see [`Duplicate`]).
-	fn refuse_duplicate(&self, hdr: &lite::Group, now: crate::clock::Instant) -> Result<(), Error> {
+	fn refuse_duplicate(&self, hdr: &lite::Group) -> Result<(), Error> {
 		if !self.tail.read().carries(hdr.key) {
 			return Ok(());
 		}
-		// Counted all the same, as every stream the publisher opens is.
-		drop(Reading::open(&self.tail, None, now));
+		if let Ok(mut tail) = self.tail.write() {
+			tail.refuse();
+		}
 		Err(Error::Duplicate)
 	}
 
@@ -1800,22 +1801,29 @@ impl GroupRecv {
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
-		if let Some(entry) = self.subscriber.subscribes.lock().get(&hdr.subscribe) {
-			entry.refuse_duplicate(&hdr, self.subscriber.runtime.now())?;
-		}
-		// Only the stream carrying the group answers for its span.
-		self.unspanned = Some((hdr.subscribe, hdr.key));
+		// What a ready subscription opened, under the same guard that found the group not carried.
+		let mut opened: Option<Result<Open, Error>> = None;
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
 		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
 			let mut subs = self.subscriber.subscribes.lock();
-			match subs.get_mut(&hdr.subscribe) {
+			let entry = subs.get_mut(&hdr.subscribe);
+			if let Some(entry) = &entry {
+				entry.refuse_duplicate(&hdr)?;
+			}
+			// Only the stream carrying the group answers for its span.
+			self.unspanned = Some((hdr.subscribe, hdr.key));
+			match entry {
 				Some(entry) if !entry.is_ready() => {
 					self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
 					self.reader.set_priority(crate::priority::RECV_PARKED);
 					Some(entry.park(&hdr, self.subscriber.runtime.now()))
 				}
-				_ => None,
+				Some(entry) => {
+					opened = Some(entry.open(&hdr, self.subscriber.version, self.subscriber.runtime.now()));
+					None
+				}
+				None => None,
 			}
 		};
 		// Closed once the subscription went, which the lookup below reports.
@@ -1839,17 +1847,15 @@ impl GroupRecv {
 		}
 		accepted?;
 
-		let open = {
+		if let Some((_, ticket)) = &parked {
 			let mut subs = self.subscriber.subscribes.lock();
-			let entry = subs
-				.get_mut(&hdr.subscribe)
-				.ok_or(Error::Stream(crate::StreamError::Cancel))?;
-			match &parked {
-				Some((_, ticket)) => entry.unpark(*ticket),
-				None => entry.open(&hdr, self.subscriber.version, self.subscriber.runtime.now()),
-			}
-		};
-		let mut open: Option<Open> = Some(open?);
+			opened = subs.get_mut(&hdr.subscribe).map(|entry| entry.unpark(*ticket));
+		}
+		let mut open: Option<Open> = Some(
+			opened
+				.take()
+				.unwrap_or(Err(Error::Stream(crate::StreamError::Cancel)))?,
+		);
 		if matches!(open, Some(Open::Duplicate(_))) {
 			self.reader.set_priority(crate::priority::RECV_PARKED);
 		}

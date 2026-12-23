@@ -486,4 +486,10 @@ test("a tail names each verdict's groups once", () => {
 		expect(tail.name(key, key + 1n, "skip")).toHaveLength(1);
 	}
 	for (const key of [11n, BigInt(10 + 3 * runs - 2)]) expect(tail.name(key, key + 1n, "skip")).toHaveLength(1);
+	// Lower groups named after all those are remembered: the run said longest ago goes first.
+	for (const key of [1000n, 2000n]) expect(tail.name(key, key + 2n, "drop")).toHaveLength(1);
+	for (let run = 0; run < MAX_NAMED - 2; run++) tail.name(BigInt(10_000 + 2 * run), BigInt(10_001 + 2 * run), "drop");
+	for (const key of [0n, 4n]) expect(tail.name(100n + key, 102n + key, "drop")).toHaveLength(1);
+	for (const key of [0n, 4n]) expect(tail.name(100n + key, 102n + key, "drop")).toEqual([]);
+	expect(tail.name(1000n, 1002n, "drop")).toHaveLength(1);
 });

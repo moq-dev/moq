@@ -77,6 +77,7 @@ impl Readers {
 					kio::clock::sim::yield_now().await;
 				}
 			}
+			kio::clock::sim::yield_now().await;
 		}
 		self.wakes.take();
 	}
@@ -201,6 +202,41 @@ async fn a_first_verdict_counts_after_any_number_of_runs() {
 			assert!(parked.wakes.take() > 0, "{kind:?}: group {key} is news to a reader");
 			parked.park().await;
 		}
+	}
+}
+
+/// Whatever runs came before it, wherever they lie, a verdict is remembered once given: lower
+/// groups named after as many runs above them as are remembered repeat for nothing too.
+#[kio::test]
+async fn a_repeat_below_every_remembered_run_wakes_no_reader() {
+	for kind in [Kind::Skip, Kind::Drop, Kind::Old] {
+		let (serve, mut serving, _tail, _broadcast) = lite07_serving(BUDGET).await;
+		let track = serving.serving.clone();
+		for key in 0..64 {
+			cache(&track, 2 * key);
+		}
+		let mut parked = Readers::new(&track, 4).await;
+		for run in 0..tail::MAX_NAMED as u64 + 1 {
+			let key = 1000 + 2 * run;
+			serving.apply_response(&serve, verdict(kind, key..key + 1)).unwrap();
+			if run % 16 == 0 {
+				parked.park().await;
+			}
+		}
+		let lower = [0..64, 65..128];
+		for groups in lower.clone() {
+			serving.apply_response(&serve, verdict(kind, groups)).unwrap();
+		}
+		parked.park().await;
+		track::Producer::take_walked();
+		for groups in lower.into_iter().cycle().take(REPEATS) {
+			serving.apply_response(&serve, verdict(kind, groups)).unwrap();
+		}
+		assert_eq!(
+			(parked.wakes.take(), track::Producer::take_walked()),
+			(0, 0),
+			"{kind:?}"
+		);
 	}
 }
 

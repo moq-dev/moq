@@ -3046,6 +3046,14 @@ export class Producer {
 		return undefined;
 	}
 
+	// The cached groups starting in `[start, end)`, at the cost of those alone.
+	#cachedIn(start: bigint, end: bigint): [bigint, CachedGroup][] {
+		return this.#keys.slice(keyIndex(this.#keys, start), keyIndex(this.#keys, end)).flatMap((key) => {
+			const entry = this.#cached.get(key);
+			return entry ? [[key, entry]] : [];
+		});
+	}
+
 	// Record `[start, end)` given up as `hole` says, returning the runs recorded. A skip is final
 	// and the most authoritative verdict, so a drop never replaces one. An upstream drop (`open`)
 	// also ends the groups still arriving in it with its error, so their readers settle now
@@ -3078,13 +3086,9 @@ export class Producer {
 		const arriving: GroupProducer[] = [];
 		if (open && hole.reason !== "skip") {
 			// Only the cached groups the drop newly names.
-			const named = runs.flatMap((run) =>
-				this.#keys.slice(keyIndex(this.#keys, run.start), keyIndex(this.#keys, run.end)),
-			);
-			for (const key of named) {
-				const entry = this.#cached.get(key);
-				const closed = entry?.group.closed.peek();
-				if (!entry || closed instanceof Error) continue;
+			for (const [key, entry] of runs.flatMap((run) => this.#cachedIn(run.start, run.end))) {
+				const closed = entry.group.closed.peek();
+				if (closed instanceof Error) continue;
 				// A final drop ends a group still arriving, but one that finished here stays whole, as a
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a
@@ -3115,8 +3119,8 @@ export class Producer {
 	// `Producer::drop_received`.
 	#lose(start: bigint, end: bigint): void {
 		if (start >= end || this.#state.closed.peek() !== undefined) return;
-		for (const [key, entry] of this.#cached) {
-			if (key < start || key >= end || entry.fetched) continue;
+		for (const [, entry] of this.#cachedIn(start, end)) {
+			if (entry.fetched) continue;
 			if (entry.group.closed.peek() === undefined)
 				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
 		}
@@ -4321,8 +4325,7 @@ export class Producer {
 		if (this.#state.closed.peek() !== undefined) return [];
 		const cached: Run[] = [];
 		const superseded: CachedGroup[] = [];
-		for (const [key, entry] of this.#cached) {
-			if (key < start || key >= end) continue;
+		for (const [key, entry] of this.#cachedIn(start, end)) {
 			// This port marks no copy closed at a transport bound, so any clean close is a finish.
 			if (supersede && entry.group.closed.peek() !== null) superseded.push(entry);
 			else insertRun(cached, key, key + 1n);
