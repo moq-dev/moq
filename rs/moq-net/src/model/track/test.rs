@@ -21663,6 +21663,72 @@ fn an_unfit_verdict_goes_with_its_last_reader() {
 	assert!(fill.unfit().is_empty(), "nobody reads group 9 now");
 }
 
+/// A group whose source gives up every copy a fill answers is asked again once, then given up
+/// by the reader that asked, whether or not it saw the copy first; a reader joining later
+/// still asks for it, and a copy that lands reaches it.
+#[test]
+#[cfg(feature = "async")]
+fn an_answer_its_source_keeps_giving_up_is_asked_again_once() {
+	let waiter = kio::Waiter::noop();
+	for seen in [false, true] {
+		let (mut producer, _pool) = pooled_producer(u64::MAX - 1);
+		let requests = producer.requests();
+		producer.start_at(1).unwrap();
+		write_group(&producer, 1);
+		// From group 0, which a time start names whatever is held, so nothing is looked up first.
+		let subscribe = || {
+			let window = replay().with_ranges([Range::groups(0..)]).ordered(Order::Descending);
+			let mut subscriber = producer.subscribe(window);
+			drain_groups(&mut subscriber);
+			subscriber
+		};
+		let next_fill = || match requests.poll_requested_fill(&waiter) {
+			Poll::Ready(Ok(fill)) => fill,
+			_ => None,
+		};
+		// The source's copy lands, which answers the fill.
+		let land = |fill: &FillGroups| {
+			assert_eq!(fill.next_run(), Some(0..1));
+			let group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			assert_eq!(fill.next_run(), None, "answered by the cache");
+			group
+		};
+
+		let mut subscriber = subscribe();
+		let mut asked = 0;
+		let given_up = loop {
+			let fill = next_fill().unwrap_or_else(|| panic!("seen {seen}: neither asked nor told after {asked}"));
+			asked += 1;
+			assert!(asked < 10, "seen {seen}: asked without end");
+			let group = land(&fill);
+			// A reader stalled on what it reads now takes nothing, but still hears the answer.
+			if seen {
+				assert!(subscriber.poll_drop(&waiter).is_pending());
+			}
+			group
+				.handle()
+				.abort_received(Error::Stream(StreamError::TimestampMismatch))
+				.unwrap();
+			// Its session lets go of a fill it answered.
+			drop(fill);
+			if let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
+				break run;
+			}
+		};
+		assert_eq!((asked, given_up), (2, 0..1), "seen {seen}");
+		assert!(next_fill().is_none(), "seen {seen}: given up for good");
+
+		let mut later = subscribe();
+		let fill = next_fill().expect("a later reader asks for itself");
+		let mut group = land(&fill);
+		group
+			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		assert_eq!(drain_groups(&mut later), [0], "seen {seen}");
+	}
+}
+
 /// The live groups the pool evicts are kept for readers to ask again, billed to the pool
 /// like the arrivals: a pool with no room beside its live edges sheds them oldest first,
 /// so a feed whose every group it evicts keeps only what one write's debt leaves.

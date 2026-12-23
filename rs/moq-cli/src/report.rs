@@ -36,33 +36,30 @@ const DRAIN: Duration = Duration::from_secs(5);
 
 /// Which way the reported media crosses the connection, which picks its rate estimate.
 #[derive(Clone, Copy)]
-enum Direction<'a> {
+enum Direction {
 	/// The connection publishing the media.
 	Send,
-	/// The receive estimate held only while the report has a reader.
-	Receive(Option<&'a moq_net::bandwidth::Consumer>),
+	Receive,
 }
 
 /// The connection's transport measurements now, or none without a dialed connection or while
 /// it reconnects. A publisher also reports the bytes sent, which its readers need to
 /// grade the counters; a viewer's grade never reads its own uplink, and a reconnect would reset it
 /// for nothing.
-fn transport(connection: Option<&Monitor>, direction: Direction<'_>) -> hang::stats::Transport {
+fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats::Transport {
 	let mut transport = hang::stats::Transport::default();
 	if let Some(stats) = connection.and_then(Monitor::stats) {
 		let rate = match direction {
 			Direction::Send => stats.estimated_send_rate,
-			// A receive estimate costs PROBE traffic, so callers only provide it for solicited echo.
-			Direction::Receive(receive) => receive.and_then(moq_net::bandwidth::Consumer::peek),
+			// A receive estimate costs PROBE traffic, which an export does not request just to report.
+			Direction::Receive => None,
 		};
 		transport.rtt = stats.rtt;
 		transport.rate = rate.map(moq_net::bandwidth::Rate::as_bps);
-		// The session is driven on this runtime's clock, which stamped the sample.
-		transport.age = Some(kio::clock::Instant::now().saturating_duration_since(stats.at));
-		// Preserve diagnostic counters in both directions. The publisher's
-		// echo policy ignores loss on the viewer's feedback uplink.
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
+		// The session is driven on this runtime's clock, which stamped the sample.
+		transport.age = Some(kio::clock::Instant::now().saturating_duration_since(stats.at));
 		if matches!(direction, Direction::Send) {
 			transport.sent_bytes = stats.bytes_sent;
 		}
@@ -170,8 +167,6 @@ pub struct EchoTarget {
 	pub connection: Option<Monitor>,
 	/// The session's grant once it settles, which warns of feedback it leaves out.
 	pub grant: Option<Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>>>,
-	/// A passive handle used to acquire a receive estimate while the feedback track is wanted.
-	pub recv_bandwidth: Option<moq_net::bandwidth::Weak>,
 }
 
 /// The [`EchoTarget::grant`] of a dialed `connection` presenting `tokens`.
@@ -191,9 +186,6 @@ struct Feedback {
 	// Held for the route: dropping it retracts the announcement.
 	_broadcast: moq_net::origin::Route,
 	tracks: Writer<hang::echo::Snapshot<ts::stats::Report>>,
-	// Held while the feedback track is wanted, keeping receive PROBE sampling alive between writes.
-	receive: Option<moq_net::bandwidth::Consumer>,
-	demand: moq_net::track::Demand,
 }
 
 /// An export's solicited feedback: once its catalog carries an `echo` section, a
@@ -232,25 +224,9 @@ impl Echo {
 		self.sections.clone()
 	}
 
-	async fn demand_changed(&mut self) -> anyhow::Result<()> {
-		if let Some(feedback) = &mut self.feedback {
-			let wanted = feedback.demand.wanted_changed().await?;
-			feedback.receive = if wanted {
-				self.target
-					.recv_bandwidth
-					.as_ref()
-					.map(moq_net::bandwidth::Weak::consume)
-			} else {
-				None
-			};
-		} else {
-			std::future::pending::<()>().await;
-		}
-		Ok(())
-	}
-
 	/// Follow the catalog's `echo` section and write a snapshot every interval, for as long as the
 	/// export runs beside it.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub async fn run(&mut self) -> Infallible {
 		let mut catalog = match self.source.catalog::<()>(self.format).await {
 			Ok(catalog) => Some(catalog),
@@ -266,13 +242,6 @@ impl Echo {
 				grant = settled(&mut settling) => {
 					self.grant = Some(grant);
 					self.warn_uncovered();
-				},
-				change = self.demand_changed() => match change {
-					Ok(()) => {},
-					Err(err) => {
-						tracing::debug!(%err, "feedback demand ended");
-						self.retire();
-					}
 				},
 				update = next(&mut catalog) => match update {
 					Ok(Some(update)) => self.reconcile(update.echo.as_ref()),
@@ -290,6 +259,7 @@ impl Echo {
 	}
 
 	/// Publish at the path `echo` resolves to, retracting a broadcast at any other.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub(crate) fn reconcile(&mut self, echo: Option<&hang::catalog::Echo>) {
 		let target = echo.and_then(|echo| {
 			let prefix = self.source.resolve_reference(Some(&echo.path));
@@ -342,9 +312,7 @@ impl Echo {
 		Ok(Feedback {
 			path: path.clone(),
 			_broadcast: broadcast,
-			demand: tracks.demand().context("feedback track closed")?,
 			tracks,
-			receive: None,
 		})
 	}
 
@@ -352,14 +320,8 @@ impl Echo {
 		let Some(feedback) = &mut self.feedback else {
 			return;
 		};
-		if !feedback.demand.wanted() {
-			return;
-		}
 		let mut snapshot = hang::echo::Snapshot::default();
-		snapshot.transport = transport(
-			self.target.connection.as_ref(),
-			Direction::Receive(feedback.receive.as_ref()),
-		);
+		snapshot.transport = transport(self.target.connection.as_ref(), Direction::Receive);
 		snapshot.transport.uptime = Some(self.started.elapsed());
 		snapshot.renditions = self.source.stats();
 		snapshot.ext = self.sections.get();
@@ -546,6 +508,7 @@ pub async fn print_echo(
 }
 
 /// [`print_echo`] to any writer.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 async fn write_echo(
 	origin: moq_net::origin::Consumer,
 	prefix: String,

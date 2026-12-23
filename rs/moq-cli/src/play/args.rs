@@ -55,6 +55,8 @@ pub enum Render {
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Args {
 	/// Publish viewer feedback under this name when the watched catalog solicits it.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 	/// Catalog format, detected from the broadcast suffix when omitted.

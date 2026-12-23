@@ -87,13 +87,11 @@ test("a screen share publishes only while joined", async () => {
 });
 
 test("screen capture stays enabled while prompting and resets after a live share ends", async () => {
-	const { local, bandwidth, screen, broadcasts } = setup();
+	const { local, bandwidth, screen } = setup();
 	try {
 		await flush();
 		expect(encoders).toHaveLength(6);
-		expect(broadcasts.camera.bandwidth).toBe(bandwidth);
-		expect(broadcasts.screen.bandwidth).toBe(bandwidth);
-		expect(encoders.every((props) => props.bandwidth === undefined)).toBe(true);
+		expect(encoders.every((props) => props.bandwidth === bandwidth)).toBe(true);
 		local.screen.enabled.set(true);
 		screen.out.state.set({ kind: "prompting" });
 		await flush();

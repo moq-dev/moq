@@ -1218,6 +1218,15 @@ class Reader implements ResumeSource {
 	}
 
 	/**
+	 * Whether a start raised from `time` still needs a backfill under `resumed` to place it.
+	 * {@link #backfillGaps} asks by this and {@link #fillOwes} keeps by it, so a backfill is asked
+	 * once and kept until it answers.
+	 */
+	#owesStart(time: bigint, resumed: bigint, delivered: Delivered): boolean {
+		return !delivered.judged(time, resumed);
+	}
+
+	/**
 	 * Place each unsettled {@link #window} range where a copy resolved it, on its own: one whose
 	 * start still waits leaves the rest placed, so a publisher names their starts. Mirrors the Rust
 	 * `Reader::resolve`.
@@ -1561,7 +1570,7 @@ class Reader implements ResumeSource {
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
 			for (const time of raisedAt.values()) {
-				if (!delivered.judged(time, resumed)) start = start === undefined ? time : min(start, time);
+				if (this.#owesStart(time, resumed, delivered)) start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
 			return;
@@ -1577,7 +1586,7 @@ class Reader implements ResumeSource {
 		const placed: (Resolved | undefined)[] = [];
 		const ranges = this.#ranges();
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && !delivered.judged(time, resumed)) {
+			if (resumed !== undefined && this.#owesStart(time, resumed, delivered)) {
 				owed.push(time);
 				continue;
 			}
@@ -2835,11 +2844,17 @@ class Reader implements ResumeSource {
 		const serving = this.#copies.at(-1);
 		const resumed = serving && !serving.replaced ? resumePoint(serving) : undefined;
 		const until = min(end, resumed ?? 0n);
-		// Placement is owed even when the live feed starts above the whole backfill
-		// and the fold hid every gap. Mirrors Copy::places_folded.
-		if (copy.backfill && copy.floor !== undefined && copy.sub.closed.peek() === undefined) {
+		// Placement is owed even when no group can land on the live feed, which may start above the
+		// whole backfill, or be left of a range read or skipped whole. A closed copy places nothing
+		// more.
+		if (
+			copy.backfill &&
+			copy.floor !== undefined &&
+			resumed !== undefined &&
+			copy.sub.closed.peek() === undefined
+		) {
 			for (const time of this.#raised().values()) {
-				if (copy.floor <= time && delivered.hasUnjudged(time, until)) return "wait";
+				if (copy.floor <= time && this.#owesStart(time, resumed, delivered)) return "wait";
 			}
 		}
 		if (start >= until) return undefined;

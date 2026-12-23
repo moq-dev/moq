@@ -782,6 +782,25 @@ impl TrackState {
 		self.skipped(key) || c.production.retired_skips.contains(&key)
 	}
 
+	/// The exclusive end of the skipped run [`Self::refuse_skipped`] refuses `key` for, if any.
+	fn refused_end(&self, key: u64) -> Option<u64> {
+		let retired = || self.data.production.retired_skips.get(&key).map(|run| run.end);
+		self.skip_end(key).or_else(retired)
+	}
+
+	/// The lowest start at or past `start` that an append takes, wherever the track ends: past
+	/// every group and earlier append, outside the span below, and never skipped.
+	pub(super) fn next_start(&self, start: u64) -> u64 {
+		let start = start
+			.max(self.next_key())
+			.max(self.data.production.appended.unwrap_or(0));
+		let mut start = start.max(self.cache.spans().neighbors(start).floor());
+		while let Some(end) = self.refused_end(start) {
+			start = end;
+		}
+		start
+	}
+
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
 	pub(super) fn skipped(&self, key: u64) -> bool {
 		self.data.drops.map.get(&key).is_some_and(|hole| *hole == Hole::Skip)
@@ -1508,7 +1527,8 @@ impl TrackState {
 
 	/// Remove an aborted slot: like an evicted group, it leaves nothing behind, and one given
 	/// up for now is lost to the cache as an evicted one is, so the readers that judged it
-	/// cached judge it again.
+	/// cached judge it again. Each fill that asked for it keeps that its source failed it, so
+	/// its readers do not ask the source for it forever.
 	pub(super) fn reclaim_aborted(&mut self, key: u64) {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
@@ -1535,6 +1555,7 @@ impl TrackState {
 			if landed {
 				self.data.eviction.evictions += 1;
 			}
+			self.data.fills.read().cut(key);
 		}
 	}
 

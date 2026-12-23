@@ -2363,6 +2363,82 @@ test("a wider reader recovers a code-less reset after the GROUP header", async (
 	}
 });
 
+// The publisher resets group 1 whenever it serves it, each time while the reader is busy with a newer
+// group, so nothing takes the copy before its reset. The reader asks again once and reads on, and a
+// group reset once arrives by its recovery. Mirrors the Rust integration tests in `group_reset.rs`.
+test.each([
+	["plain", 1],
+	["plain", Number.POSITIVE_INFINITY],
+	["routed", 1],
+	["routed", Number.POSITIVE_INFINITY],
+] as const)(
+	"lite-07: a group its publisher keeps resetting is recovered once (%s, %d resets)",
+	async (kind, resets) => {
+		const clock = manual();
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const source = subscriber.consume(Path.from("room"));
+		const front = new Front();
+		front.serve(source);
+		const track = (kind === "routed" ? front.consumer : source).track("video").subscribe({ ranges: [{}] });
+		let served = 0;
+		const serve = async (subscribe: bigint, key: bigint) => {
+			const stream = handStream(version);
+			if (key === 1n && served++ < resets) stream.reset(StreamCode.TimestampMismatch);
+			else {
+				stream.write(await liteFrame(new Uint8Array([Number(key)])));
+				stream.finish();
+			}
+			await subscriber.runGroup(new Group({ subscribe, key }), stream.reader);
+		};
+		const got: bigint[] = [];
+		const read = async () => {
+			const group = await track.recvGroup();
+			if (group) got.push(group.start);
+		};
+		try {
+			await answerTrackInfo(await opened(0), version, 1000);
+			const live = await opened(1);
+			await live.reading;
+			await respond(live, version, [{ start: answer(version, 0n) }]);
+			for (const key of [0n, 1n, 2n]) await serve(0n, key);
+			await read();
+			await read();
+
+			// Rounds in which a repeated recovery would go out and be reset again.
+			let seen = streams.length;
+			const recoveries: FakeStream[] = [];
+			for (let round = 0; round < 10; round++) {
+				const reading = read();
+				await drainReactions();
+				await clock.advance(Duration.millis(100));
+				await drainReactions();
+				await serve(0n, BigInt(3 + round));
+				await reading;
+				for (; seen < streams.length; seen++) {
+					const recovery = streams[seen];
+					recoveries.push(recovery);
+					const sent = new Reader(recovery.outbound, undefined, version);
+					expect(await sent.u53()).toBe(StreamId.Subscribe);
+					const ask = await Subscribe.decode(sent, version);
+					await respond(recovery, version, [{ start: answer(version, 1n) }]);
+					await serve(ask.id, 1n);
+					recovery.inbound.close();
+				}
+			}
+			expect(recoveries).toHaveLength(1);
+			expect(served).toBe(2);
+			expect(got.includes(1n)).toBe(resets === 1);
+		} finally {
+			track.close();
+			front.consumer.close();
+			source.close();
+			subscriber.close();
+		}
+	},
+);
+
 // Lite-07: a fetch's Group Stream reset to make room competes for the same cap. When Firefox drops
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one

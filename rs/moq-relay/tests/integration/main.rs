@@ -14,6 +14,7 @@ mod auth_lifetime;
 mod bitrate_caps;
 #[cfg(feature = "test-support")]
 mod cache_pins;
+mod certificate_chain;
 mod cluster_close;
 #[cfg(feature = "test-support")]
 mod cluster_drain;

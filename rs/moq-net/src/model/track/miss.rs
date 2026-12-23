@@ -17,6 +17,10 @@
 //! live edges hold past its capacity, nothing is held, so an answer evicted before the reader
 //! took it is given up rather than fetched again forever.
 //!
+//! A group its source gave up, as a peer resetting its stream does, was never the cache's to
+//! keep, and the source may give it up every time. So a reader asks for one a fill answered
+//! again only once, then gives it up.
+//!
 //! A start is no promise, since a group below it may still arrive late. A hole under it is
 //! asked at once, but a refusal is final only once the ledger gives up on it too; until
 //! then the live feed may still deliver it. Under a received copy's start, only what the
@@ -43,6 +47,17 @@ use super::{Drift, Error, Hole, Order, Position, TrackState, Walk};
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
 type JudgedAt = (u64, u64, Option<u64>, Option<u64>, Option<u64>, super::FeedStart, u64);
+
+/// Everything [`TrackState::awaited`] reads: the span it looks over, empty when nothing is
+/// awaited, and the revisions of what the subscription feeds, the drops, and the runs the feed
+/// dropped for itself. Equal ones build the same set, so a change to any input must move this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AwaitedAt {
+	span: ops::Range<u64>,
+	fed: u64,
+	drops: u64,
+	lost: u64,
+}
 
 /// A window whose ranges all end: where, and whether it is a fetch.
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +123,9 @@ pub(super) struct Misses {
 	/// only that group for the reader, so any other asked now is lost again before the reader
 	/// gets to it, and a reader that stops taking would ask for it without end.
 	lapsed: RangeSet<u64>,
+	/// The part of `wanted` and `filled` whose source gave up a copy a fill answered: asked
+	/// again once, so the next one given up is final (see [`Self::lapse`]).
+	cut: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
 	/// The span of what `filled` took in since `take_added` last asked, which a ranked
@@ -150,9 +168,11 @@ pub(super) struct Misses {
 	/// The [`Forgotten`] revision this reader judged again up to.
 	forgotten: u64,
 	/// The groups the last probe's bound reached that a subscription still feeds, above the
-	/// newest group: awaited from the feed rather than missed (see
-	/// [`TrackState::bounded_misses`]).
-	awaited: RangeSet<u64>,
+	/// newest group: awaited from the feed rather than missed (see [`TrackState::awaited`]).
+	/// Shared, so a probe reads it without copying its runs.
+	awaited: Arc<RangeSet<u64>>,
+	/// What [`Self::awaited`] was built from. A probe that sees the same keeps it.
+	awaited_at: AwaitedAt,
 	/// Whether the reader is a fetch, as of the last probe: only a fetch asks for the groups no
 	/// subscription feeds, since a subscriber's own ranges feed it once the upstream catches up.
 	fetch: bool,
@@ -323,6 +343,24 @@ impl Stale {
 			}
 		}
 		run.start..low
+	}
+}
+
+/// Groups a fill answered that were gone before the reader took them, and why.
+#[derive(Default)]
+struct Gone {
+	lost: RangeSet<u64>,
+	/// The part a debt evicted with no room to hold it again.
+	unfit: RangeSet<u64>,
+	/// The part whose source gave the copy up.
+	cut: RangeSet<u64>,
+}
+
+impl Gone {
+	fn extend(&mut self, other: Self) {
+		self.lost.extend(other.lost);
+		self.unfit.extend(other.unfit);
+		self.cut.extend(other.cut);
 	}
 }
 
@@ -555,6 +593,7 @@ impl Misses {
 				self.filled.remove(&key);
 			}
 			self.unwant(run.clone());
+			self.cut.remove(run.clone());
 		}
 		self.release(lost);
 	}
@@ -651,11 +690,11 @@ impl Misses {
 			self.filled.remove(&key);
 			let mut gone = RangeSet::new();
 			gone.insert(key..key + 1);
-			let unfit = self.unfit(&gone);
-			self.release(&gone);
+			let gone = self.gone_from_fills(gone);
+			self.release(&gone.lost);
 			match state.data.lookup.contains_key(&key) {
 				true => self.give_up(key..key + 1, given_up),
-				false => self.lapse(state, gone, unfit, given_up),
+				false => self.lapse(state, gone, given_up),
 			}
 		}
 	}
@@ -667,6 +706,9 @@ impl Misses {
 			.into_iter()
 			.map(|key| key..key + 1)
 			.collect();
+		for run in filled.iter() {
+			self.cut.remove(run.clone());
+		}
 		self.release(&filled);
 		self.pick_up();
 	}
@@ -698,6 +740,7 @@ impl Misses {
 			let mut lost = RangeSet::new();
 			lost.insert(key..key + 1);
 			self.release(&lost);
+			self.cut.remove(key..key + 1);
 		}
 	}
 
@@ -812,6 +855,7 @@ impl Misses {
 			if lowest < from {
 				self.filled = self.filled.split_off(&from);
 				self.unwant(0..from);
+				self.cut.remove(0..from);
 				let mut below = RangeSet::new();
 				below.insert(0..from);
 				self.release(&below);
@@ -836,7 +880,7 @@ impl Misses {
 		}
 		self.wanted = kept;
 		self.expiry = None;
-		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed] {
+		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed, &mut self.cut] {
 			*owed = owed.iter().flat_map(|run| clip(run.clone(), from, admitted)).collect();
 		}
 		// By everything held, not just what is unanswered: a filled group not taken yet is
@@ -863,8 +907,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
 		let mut retry = RangeSet::new();
-		let mut evicted_all = RangeSet::new();
-		let mut unfit = RangeSet::new();
+		let mut gone = Gone::default();
 		self.answered
 			.tasks
 			.lock()
@@ -960,8 +1003,7 @@ impl Misses {
 								taken.remove(key..key + 1);
 							}
 						}
-						unfit.extend(self.unfit(&evicted));
-						evicted_all.extend(evicted);
+						gone.extend(self.gone_from_fills(evicted));
 						// Seen cached, though judging may not run again before it is evicted.
 						if let Some(inbox) = &self.inbox {
 							inbox.saw(state.data.cached);
@@ -1001,8 +1043,8 @@ impl Misses {
 				state.cache.watch_wall(at, waiter);
 			}
 		}
-		if !evicted_all.is_empty() {
-			self.lapse(&state.read(), evicted_all, unfit, given_up);
+		if !gone.lost.is_empty() {
+			self.lapse(&state.read(), gone, given_up);
 		}
 		match retry.is_empty() {
 			true => retry,
@@ -1010,26 +1052,28 @@ impl Misses {
 		}
 	}
 
-	/// The keys of `lost` that a fill this reader joined held when a debt evicted them, with
-	/// no room to hold them again: read from the joins still holding them, so before they let
-	/// go.
-	fn unfit(&self, lost: &RangeSet<u64>) -> RangeSet<u64> {
-		let mut unfit = RangeSet::new();
+	/// `lost`, with why the fills this reader joined say each key went: read from the joins still
+	/// holding them, so before they let go.
+	fn gone_from_fills(&self, lost: RangeSet<u64>) -> Gone {
+		let mut gone = Gone::default();
 		for run in lost.iter() {
 			for (held, id) in self.holders.overlapping(run) {
 				let piece = held.start.max(run.start)..held.end.min(run.end);
 				let join = self.joins.get(id).expect("a holder names a join");
-				unfit.extend(join.outcome().read().unfit(&piece).iter().cloned());
+				let outcome = join.outcome().read();
+				gone.unfit.extend(outcome.unfit(&piece).iter().cloned());
+				gone.cut.extend(outcome.cut(&piece).iter().cloned());
 			}
 		}
-		unfit
+		gone.lost = lost;
+		gone
 	}
 
 	/// What of `lost`, evicted before this reader took it, to ask again: what a fill could
 	/// hold this time, so it reaches the reader. The rest is given up: writing it puts the
 	/// pool past its capacity, and the debt that write runs up evicts it again, forever. That
 	/// is `unfit`, what its fills held when a debt evicted it with no room to hold it again
-	/// (see [`Self::unfit`]), and what [`TrackState::unholdable`] says of the rest.
+	/// (see [`Gone::unfit`]), and what [`TrackState::unholdable`] says of the rest.
 	fn holdable(
 		&mut self,
 		state: &TrackState,
@@ -1052,10 +1096,29 @@ impl Misses {
 	/// reader's order (see [`Self::front_lapsed`]), when a fill holds it until the reader takes
 	/// it. Asked now, behind other owed groups, nothing holds it, so a reader that stops taking
 	/// would have the source serve it again every time the cache lets it go.
-	fn lapse(&mut self, state: &TrackState, lost: RangeSet<u64>, unfit: RangeSet<u64>, given_up: &mut GivenUp) {
+	///
+	/// What its source gave up rather than the cache is asked again once: the source may give it
+	/// up every time, so a copy given up again is the last this reader asks for.
+	fn lapse(&mut self, state: &TrackState, gone: Gone, given_up: &mut GivenUp) {
+		let Gone {
+			mut lost,
+			mut unfit,
+			cut,
+		} = gone;
+		for run in cut.iter() {
+			for again in self.cut.overlapping(run) {
+				unfit.insert(again.start.max(run.start)..again.end.min(run.end));
+			}
+		}
+		for run in unfit.iter() {
+			lost.remove(run.clone());
+		}
 		for run in self.holdable(state, lost, unfit, given_up).iter() {
 			self.want(run.clone());
 			self.lapsed.insert(run.clone());
+			for cut in cut.overlapping(run) {
+				self.cut.insert(cut.start.max(run.start)..cut.end.min(run.end));
+			}
 		}
 	}
 
@@ -1205,7 +1268,7 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
-		let (bound, awaited) = state.bounded_misses(bound);
+		let (bound, awaited_at) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A fetch still judges the
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
@@ -1250,16 +1313,29 @@ impl Misses {
 		// forces the next probe to judge whole.
 		let refed = self.fetch && self.fed_revision != state.data.upstream.fed_revision;
 		self.fed_revision = state.data.upstream.fed_revision;
-		let reawait = refed || self.awaited != awaited;
-		if reawait {
-			self.awaited = awaited.clone();
+		// Built again only once something it reads moved: walking the runs in its span costs
+		// every one of them.
+		let mut reawait = refed;
+		if self.awaited_at != awaited_at {
+			let awaited = state.awaited(&awaited_at.span);
+			self.awaited_at = awaited_at;
+			if *self.awaited != awaited {
+				self.awaited = Arc::new(awaited);
+				reawait = true;
+			}
 		}
+		debug_assert_eq!(
+			*self.awaited,
+			state.awaited(&self.awaited_at.span),
+			"what is awaited changed under the same revisions"
+		);
+		let awaited = self.awaited.clone();
 		let awaited_empty = awaited.is_empty();
 		let has_unresolved = unresolved.is_some();
 		let mut target = move |span: RangeInclusive<u64>| {
 			let fed = *span.start()..span.end().saturating_add(1);
 			let mut set = target(span);
-			for run in awaited.iter() {
+			for run in awaited.overlapping(&fed) {
 				set.remove(run.start..=run.end - 1);
 			}
 			for run in unresolved
@@ -1588,13 +1664,13 @@ impl Misses {
 				answered.insert(key..key + 1);
 			}
 		}
-		let unfit = self.unfit(&answered);
-		self.release(&answered);
-		for run in answered.iter() {
+		let answered = self.gone_from_fills(answered);
+		self.release(&answered.lost);
+		for run in answered.lost.iter() {
 			refills.remove(run.clone());
 		}
 		candidates.extend(refills);
-		self.lapse(state, answered, unfit, given_up);
+		self.lapse(state, answered, given_up);
 		self.ledger_revision = ledger.revision();
 		self.drops_revision = drops.revision();
 		self.budget = Some(drift.budget.clone());
@@ -2567,6 +2643,7 @@ impl Misses {
 	/// again unless a budget wider than it, or terms that no longer settle it, take it back.
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
 		self.given_up.insert(groups.clone());
+		self.cut.remove(groups.clone());
 		if !self.skipped.is_empty() {
 			self.skipped.remove(groups.clone());
 		}
@@ -2642,6 +2719,7 @@ impl Misses {
 		}
 		self.given_up.insert(groups.clone());
 		self.skipped.insert(groups.clone());
+		self.cut.remove(groups.clone());
 		self.stale.remove(groups.clone());
 		given_up.push((groups, Hole::Skip));
 	}
@@ -2819,29 +2897,30 @@ impl TrackState {
 	}
 
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far
-	/// the feed got, and the groups below it a subscription still feeds above the newest
-	/// group, awaited instead. A copy's holes in the history it reached that no subscription
-	/// feeds are such misses; a key past that history may yet be produced, which the
-	/// subscription the read asks for delivers (see [`TrackState::reached`]). A received copy
+	/// the feed got, and what decides the groups below it a subscription still feeds above the
+	/// newest group, awaited instead (see [`Self::awaited`]). Costs no run of any of them. A
+	/// copy's holes in the history it reached that no subscription feeds are such misses; a
+	/// key past that history may yet be produced, which the subscription the read asks for
+	/// delivers (see [`TrackState::reached`]). A received copy
 	/// no subscription feeds yet that reached nothing, such as a cold relay's, holds no such
 	/// history until it ends. While a subscription feeds the copy, only a fetch judges by its ranges: a
 	/// subscriber's own ranges feed it once the upstream catches up. A track's own publisher
 	/// whose fills serve history answers a fetch's every hole, past its live edge too.
-	pub(super) fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, RangeSet<u64>) {
-		let mut awaited = RangeSet::new();
+	fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, AwaitedAt) {
+		let none = AwaitedAt::default();
 		let Some(bound) = bound else {
-			return (None, awaited);
+			return (None, none);
 		};
 		let fed = match &self.data.upstream.fed {
 			// No group may exist at or past the edge a drop froze or the declared end, so the
 			// history owed stops there however far the read reaches.
 			super::Fed::All if bound.fetch && self.fills_fetches() => {
 				let end = self.limit_key().map_or(bound.end, |limit| bound.end.min(limit));
-				return (end.checked_sub(1), awaited);
+				return (end.checked_sub(1), none);
 			}
-			super::Fed::All => return (None, awaited),
+			super::Fed::All => return (None, none),
 			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
-			super::Fed::Groups(_) => return (None, awaited),
+			super::Fed::Groups(_) => return (None, none),
 		};
 		// A copy no subscription feeds yet that reached nothing holds no history: its session
 		// subscribes for the read, as `reached` says, unless nothing would arrive on it.
@@ -2852,20 +2931,40 @@ impl TrackState {
 		};
 		let end = bound.end.min(reached);
 		let from = self.data.newest_produced.map_or(0, |newest| newest.saturating_add(1));
-		if from < end {
-			for run in fed.overlapping(&(from..end)) {
-				awaited.insert(run.start.max(from)..run.end.min(end));
-			}
-			// A run the subscription gave up never arrives on it, so a fetch judges it rather
-			// than wait: a stale verdict it does not settle on is asked again.
-			for (dropped, _) in self.data.drops.map.overlapping(&(from..end)) {
-				awaited.remove(dropped.clone());
-			}
-			for (dropped, _) in self.data.eviction.lost.dropped.overlapping(&(from..end)) {
-				awaited.remove(dropped.clone());
-			}
+		if from >= end {
+			return (end.checked_sub(1), none);
 		}
+		let awaited = AwaitedAt {
+			span: from..end,
+			fed: self.data.upstream.fed_revision,
+			drops: self.data.drops.revision,
+			lost: self.data.eviction.lost.revision,
+		};
 		(end.checked_sub(1), awaited)
+	}
+
+	/// The groups in `span` a subscription's ranges still feed, which an [`AwaitedAt`] tells
+	/// whether to look up again. Costs every run in `span`.
+	fn awaited(&self, span: &ops::Range<u64>) -> RangeSet<u64> {
+		let mut awaited = RangeSet::new();
+		let super::Fed::Groups(fed) = &self.data.upstream.fed else {
+			return awaited;
+		};
+		if span.is_empty() {
+			return awaited;
+		}
+		for run in fed.overlapping(span) {
+			awaited.insert(run.start.max(span.start)..run.end.min(span.end));
+		}
+		// A run the subscription gave up never arrives on it, so a fetch judges it rather
+		// than wait: a stale verdict it does not settle on is asked again.
+		for (dropped, _) in self.data.drops.map.overlapping(span) {
+			awaited.remove(dropped.clone());
+		}
+		for (dropped, _) in self.data.eviction.lost.dropped.overlapping(span) {
+			awaited.remove(dropped.clone());
+		}
+		awaited
 	}
 
 	/// Whether holes are judged misses immediately without waiting for the live feed: when
@@ -3037,6 +3136,9 @@ pub(super) struct Lost {
 	// Every entry still within the grace, one re-arrived since included until it expires,
 	// which bounds this by the entries in a grace.
 	order: VecDeque<(crate::clock::Instant, ops::Range<u64>)>,
+	/// Bumped whenever the keys in `dropped` change, so a reader awaiting groups from the feed
+	/// looks them up again only then.
+	revision: u64,
 }
 
 /// One group [`Lost`] holds.
@@ -3072,6 +3174,7 @@ impl Lost {
 			return;
 		}
 		self.dropped.insert(run.clone(), now);
+		self.revision += 1;
 		self.order.push_back((now, run));
 	}
 
@@ -3079,6 +3182,7 @@ impl Lost {
 	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
 	pub fn forget_dropped(&mut self) {
 		self.dropped.clear();
+		self.revision += 1;
 	}
 
 	/// Forget every run the feed dropped from `from` on, past the track's end, where nothing
@@ -3086,6 +3190,7 @@ impl Lost {
 	pub fn forget_dropped_from(&mut self, from: u64) {
 		if from < u64::MAX {
 			self.dropped.remove(from..u64::MAX);
+			self.revision += 1;
 		}
 	}
 
@@ -3097,7 +3202,11 @@ impl Lost {
 	/// The cache holds `key` again.
 	pub fn cached(&mut self, key: u64) {
 		self.keys.remove(&key);
-		self.dropped.remove(key..key + 1);
+		// Every group arriving lands here, mostly one the feed never dropped.
+		if self.dropped.contains_key(&key) {
+			self.dropped.remove(key..key + 1);
+			self.revision += 1;
+		}
 	}
 
 	/// Forget what was lost a full `grace` ago.
@@ -3133,6 +3242,7 @@ impl Lost {
 			.collect();
 		for stale in stale {
 			self.dropped.remove(stale);
+			self.revision += 1;
 		}
 	}
 
@@ -3236,7 +3346,12 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 /// settled those keys, so never asks a fill for them again.
 impl Beside for Misses {
 	fn runs(&self) -> u64 {
-		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len() + self.lapsed.len()) as u64
+		(self.given_up.len()
+			+ self.skipped.len()
+			+ self.stale.len()
+			+ self.unasked.len()
+			+ self.lapsed.len()
+			+ self.cut.len()) as u64
 	}
 
 	fn given_up_end(&self, key: u64) -> Option<u64> {
@@ -3310,6 +3425,119 @@ impl Beside for Misses {
 			self.given_up.remove(folded.clone());
 			self.skipped.remove(folded.clone());
 			self.stale.remove(folded);
+		}
+	}
+}
+
+/// What fragments the awaited groups of a [`MissBench`].
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissRuns {
+	/// Groups the publisher skipped.
+	Skipped,
+	/// Groups the feeding subscription dropped for itself alone.
+	Dropped,
+	/// Groups the feeding subscription's ranges leave out.
+	Unfed,
+}
+
+/// Fetches parked on groups a subscription still feeds, for the `track` bench: `runs` keys the
+/// feed settled split what they await into as many pieces, so a probe that walks the pieces
+/// shows as a slope over them. Times the miss probe alone, not the read around it.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct MissBench {
+	producer: super::Producer,
+	readers: Vec<super::Subscriber>,
+	/// The pieces, and how many skips have landed since they were built.
+	runs: u64,
+	landed: u64,
+	waiter: kio::Waiter,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl MissBench {
+	/// The keys each piece spans: one settled at first, one for [`Self::skip`] to settle.
+	const STRIDE: u64 = 4;
+
+	pub(crate) fn new(readers: usize, runs: u64, kind: MissRuns) -> Self {
+		use super::{Fed, Range, Start};
+		let info = Arc::new(crate::broadcast::Info::default());
+		let producer = super::Producer::new(info, "bench", super::Info::timed());
+		producer.received();
+		let mut first = producer.create_empty(crate::group::Info { start: 0 }).expect("open");
+		first
+			.write_frame(crate::frame::Frame::new(crate::Timestamp::ZERO, &b"x"[..]))
+			.expect("open");
+		first.finish().expect("open");
+		let end = runs * Self::STRIDE + 1;
+		producer.report_largest(Position::group(end), false);
+		let settled = (0..runs).map(|run| run * Self::STRIDE + 1).map(|key| key..key + 1);
+		let mut fed: RangeSet<u64> = std::iter::once(0..end).collect();
+		if kind == MissRuns::Unfed {
+			settled.clone().for_each(|run| fed.remove(run));
+		}
+		producer.set_fed(Fed::Groups(fed));
+		for run in settled {
+			match kind {
+				MissRuns::Skipped => producer.skip_groups(run),
+				MissRuns::Dropped => producer.drop_received(run, Vec::new()),
+				MissRuns::Unfed => {}
+			}
+		}
+		let fetch = super::Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..super::Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(end - 1),
+				..Default::default()
+			}])
+		};
+		let mut bench = Self {
+			readers: (0..readers).map(|_| producer.subscribe(fetch.clone())).collect(),
+			producer,
+			runs,
+			landed: 0,
+			waiter: kio::Waiter::noop(),
+		};
+		for reader in &mut bench.readers {
+			let read = reader.poll_group(false, &bench.waiter);
+			assert!(
+				matches!(read, Poll::Ready(Ok(Some(group))) if group.start == 0),
+				"the first group is cached"
+			);
+			assert!(
+				reader.poll_group(false, &bench.waiter).is_pending(),
+				"the feed owes groups"
+			);
+		}
+		bench
+	}
+
+	/// Run every reader's miss probe with nothing changed since its last.
+	pub(crate) fn probe(&mut self) {
+		for reader in &mut self.readers {
+			let super::Inner::Plain(cursor) = &mut reader.inner else {
+				unreachable!("a track read directly");
+			};
+			let from = cursor.floor();
+			cursor.probe(from, false, &self.waiter);
+			assert!(cursor.misses.as_ref().is_some_and(|misses| !misses.awaited.is_empty()));
+		}
+	}
+
+	/// Skip one more awaited group, and have every reader's miss probe take it in.
+	pub(crate) fn skip(&mut self) {
+		let key = self.landed * Self::STRIDE + 3;
+		self.producer.skip_groups(key..key + 1);
+		self.landed += 1;
+		self.probe();
+	}
+
+	/// Rebuild once the skips landed grow the pieces by a sixteenth.
+	pub(crate) fn hold(&mut self) {
+		if self.landed >= (self.runs / 16).max(1) {
+			*self = Self::new(self.readers.len(), self.runs, MissRuns::Skipped);
 		}
 	}
 }

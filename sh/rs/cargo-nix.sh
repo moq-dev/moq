@@ -2,7 +2,7 @@
 # Regenerate rs/Cargo.nix, the per-crate Nix build plan (nix/crates.nix), from
 # Cargo.lock and the workspace manifests.
 #
-# --check  fail instead when the committed plan is stale.
+# --check  fail instead when the committed plan or a git source hash is stale.
 # --land   regenerate rs/Cargo.nix alone, for `quest land` (quest.toml's
 #          [land.generated]): fail when Cargo.lock, rs/crate-hashes.json, or
 #          the Hakari workspace-hack would change, since those carry upgrade
@@ -49,17 +49,20 @@ if [[ "$mode" == land ]]; then
     fi
 fi
 
-plan=rs/Cargo.nix
-hashes=rs/crate-hashes.json
-if [[ "$mode" != fix ]]; then
-    # Scratch copies, so a failed pass leaves the tree as it was. The plan sits
-    # beside rs/Cargo.nix, so its relative crate paths match; both are ignored
-    # (.gitignore), so no parallel lane's formatter lists them.
-    mkdir -p .tmp
-    plan=$(mktemp rs/.Cargo-check.XXXXXX.nix)
-    hashes=$(mktemp .tmp/crate-hashes.XXXXXX.json)
-    trap 'rm -f "$plan" "$hashes"' EXIT
+# Scratch copies, so a failed pass leaves the tree as it was. The plan sits
+# beside rs/Cargo.nix, so its relative crate paths match; both are ignored
+# (.gitignore), so no parallel lane's formatter lists them.
+mkdir -p .tmp
+trap 'rm -f "${plan:-}" "${hashes:-}"' EXIT
+plan=$(mktemp rs/.Cargo-check.XXXXXX.nix)
+hashes=$(mktemp .tmp/crate-hashes.XXXXXX.json)
+if [[ "$mode" == land ]]; then
     cp rs/crate-hashes.json "$hashes"
+else
+    # crate2nix never refetches a source whose URL, or crate name and version,
+    # already has a hash, so a new revision would keep the old one. Start empty
+    # to fetch every git source.
+    printf '{}' >"$hashes"
 fi
 
 # Quiet unless it fails: it warns about every crate the uniffi fork shadows.
@@ -68,19 +71,22 @@ if ! log=$("$crate2nix" generate -f Cargo.toml -o "$plan" -h "$hashes" 2>&1); th
     exit 1
 fi
 nixfmt "$plan"
-[[ "$mode" == fix ]] && exit 0
 # The header records the command, which names the scratch paths.
 sed -i "2s|$plan|rs/Cargo.nix|; 2s|$hashes|rs/crate-hashes.json|" "$plan"
 
-if ! diff -q rs/crate-hashes.json "$hashes" >/dev/null; then
+if [[ "$mode" != fix ]] && ! diff -q rs/crate-hashes.json "$hashes" >/dev/null; then
     if [[ "$mode" == land ]]; then
         echo "error: rs/crate-hashes.json would change; run \`just rs cargo-nix\` and verify the new git revision" >&2
     else
-        echo "error: rs/Cargo.nix is stale for Cargo.lock and the manifests; run \`just rs cargo-nix\`" >&2
+        echo "error: rs/crate-hashes.json does not match the git sources in Cargo.lock; run \`just rs cargo-nix\`" >&2
     fi
     exit 1
 fi
 case "$mode" in
+    fix)
+        cat "$plan" >rs/Cargo.nix
+        cat "$hashes" >rs/crate-hashes.json
+        ;;
     check)
         if ! diff -q rs/Cargo.nix "$plan" >/dev/null; then
             echo "error: rs/Cargo.nix is stale for Cargo.lock and the manifests; run \`just rs cargo-nix\`" >&2

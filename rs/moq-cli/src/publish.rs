@@ -795,6 +795,7 @@ impl Publish {
 	/// Solicit viewer feedback under `echo` in the catalog.
 	///
 	/// Call it before the importer declares its tracks, so the section rides the first catalog.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub fn with_echo(mut self, echo: hang::catalog::Echo) -> anyhow::Result<Self> {
 		match &mut self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog) {
@@ -1181,12 +1182,14 @@ struct Publication {
 struct Sections {
 	/// The connection `--report` measures, when the import reports.
 	report: Option<Option<moq_tokio::connection::Monitor>>,
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	echo: Option<hang::catalog::Echo>,
 }
 
 impl Sections {
 	/// Set these sections on the identity `republish` just opened, before it declares a track so
 	/// they ride its first catalog, returning its report.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn apply(&self, republish: &ts::Republish) -> anyhow::Result<Option<crate::report::Stats>> {
 		if let Some(echo) = &self.echo {
 			republish
@@ -2602,6 +2605,7 @@ pub(crate) mod tests {
 	/// A solicitation waits for the input's tracks rather than publishing a catalog, which
 	/// would announce a stdin import before it can serve anything.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_rides_the_first_catalog() {
 		let (publish, consumer) = ts_stdin();
 		let echo = hang::catalog::Echo::new(moq_net::path::Relative::new("viewers").unwrap());
@@ -3567,6 +3571,7 @@ pub(crate) mod tests {
 	/// catalog reuses the first identity's mux rate, so an export of it needn't wait on a fresh
 	/// measurement window.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn a_clock_step_republishes_under_a_new_identity() {
 		// 5 s of H.264 and AAC at a constant 400 kb/s, its clock on PID 0x100.
 		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");

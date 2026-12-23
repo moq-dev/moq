@@ -71,3 +71,5 @@ Turn on publisher reports and viewer feedback to measure glass-to-glass health i
 
 - **CLI**: publish with `--report --echo-path viewers`, then inspect live grades with `moq ... export health` and `moq ... export echo` ([CLI reports](/bin/cli#reports-and-feedback)).
 - **Browser**: set `stats` and `echo-path="viewers"` on `<moq-publish>`, set `echo="<viewer-id>"` on `<moq-watch>`, or read `player.feedback()` locally ([Stats](/concept/stats#media-reports)).
+
+`.echo` feedback is deprecated: 0.23.0 replaces it with `feedback` over `LISTEN`/`PUBLISH`.

@@ -16,7 +16,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan` in [moq-dev/moq#10845](https://git
 - **mDNS follow-up note (2026-12-10, maintainer, `/quest-plan` feature audit):** keep `moq-tokio`'s `mdns` in place for now; consider moving `mdns` to `kixel.ai` when `kixel-net` splits out into its own repo.
 
 Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/moq-dev/moq/issues/12656), with Neon advice):
-- ✅ Split the semver-additive Rust MVP (auth grants across `kixel-net`/`moq-auth`/`@moq/auth`, `kixel-00-wip` wire + draft, `Service::Stream` unicast forwarding with action-stream verdicts and provenance, and opt-in MoQ-over-`kixel-00-wip` behind default-off `[kixel]` config at the transport boundary) into [0.22.x/kixel-net](/quest/0.22.x/kixel-net/README.md), keeping `@kixel/net` JS, `Service::Datagram`, U2 equal-cost stream balancing, `moq-lite-08-wip` + default flip, and `drop-moq-cluster` here in `0.23` (rejected: parking all `kixel-net` wire work in `0.23`).
+- ✅ Split the semver-additive Rust MVP (auth grants across `kixel-net`/`moq-auth`/`@moq/auth`, `kixel-00-wip` wire + draft, `Service::Stream` unicast forwarding with action-stream verdicts and dialer metadata, and opt-in MoQ-over-`kixel-00-wip` behind default-off `[kixel]` config at the transport boundary) into [0.22.x/kixel-net](/quest/0.22.x/kixel-net/README.md), keeping `@kixel/net` JS, `Service::Datagram`, U2 equal-cost stream balancing, `moq-lite-08-wip` + default flip, and `drop-moq-cluster` here in `0.23` (rejected: parking all `kixel-net` wire work in `0.23`).
 
 ## Related
 

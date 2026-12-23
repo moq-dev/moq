@@ -1389,7 +1389,7 @@ impl Reader {
 		// supply another one. Keep its recovery lease without polling its empty range.
 		// A backfill must first place its time start, even below the local floor.
 		let spent = copy.end().is_some_and(|end| {
-			delivered.covers(self.groups.0..end) && !copy.places_folded(&self.window, delivered, end)
+			delivered.covers(self.groups.0..end) && !copy.places_raised(&self.window, delivered, end)
 		});
 		// A copy that ran out cleanly still takes a group in flight below its end while the
 		// read stays open, as a cursor still reading it would.

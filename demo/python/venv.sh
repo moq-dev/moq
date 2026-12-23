@@ -18,7 +18,8 @@ venv="$demo/.venv"
 # another version and fail somewhere unrelated. python.sh does the same.
 export PYTHONPATH=
 
-uv venv --allow-existing --python 3.12 "$venv"
+# The dev shell limits uv to its own Python, which is newer than 3.12.
+UV_PYTHON_PREFERENCE=managed uv venv --allow-existing --python 3.12 "$venv"
 
 # Install the worker and its dependencies.
 uv pip install --python "$venv/bin/python" --quiet -e "$demo"
