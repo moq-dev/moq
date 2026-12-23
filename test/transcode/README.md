@@ -1,6 +1,6 @@
 # Broadcast transcode test
 
-Plays a 20 second clip live into a real ingest, through `moq transcode` and out of a
+Plays a 28 second clip live into a real ingest, through `moq transcode` and out of a
 real gateway, then grades the output with FFmpeg or Chromium.
 
 ```bash
@@ -27,6 +27,7 @@ Each clip flashes white and beeps for the first 100 ms of every second.
 - for `interlaced`, no woven fields: the clip's bars only scroll sideways, so rows of a
   progressive picture match. To see the check fail, add `--deinterlace off` to the row.
 
-[`whep-sync.ts`](../interop/clients/js/whep-sync.ts) grades WHEP inside Chromium and allows up to
-246 ms behind, because Chromium plays WHEP sound up to 181 ms late with or without a transcoder
-([issue](https://github.com/moq-dev/moq/issues/13137)). It catches a wrong clock, not that lag.
+[`whep-sync.ts`](../interop/clients/js/whep-sync.ts) grades WHEP inside Chromium against the same
+limits after 14 seconds. Chromium starts with the sound late and takes ten seconds or so to bring
+the picture in line, so until then it allows 246 ms. It plays into Chromium's null audio output,
+since a real device's latency delays the sound alone, and runs after the other rows, which would slow it.

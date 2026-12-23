@@ -304,6 +304,17 @@ opt-level = 3
 [profile.dev.package.rubato]
 opt-level = 3
 
+# Same for the audio codecs `moq transcode` runs live: unoptimized they took a fifth of a core
+# for one stream, so a busy host delayed the sound that `just test transcode rtmp-whep` times.
+[profile.dev.package.kodecs-opus]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
 # Same for zlib-rs, whose deflate/inflate hot loops use SIMD intrinsics: unoptimized,
 # the 32 MiB compressed-group shedding tests spend 15+ s inside deflate/inflate.
 [profile.dev.package.zlib-rs]

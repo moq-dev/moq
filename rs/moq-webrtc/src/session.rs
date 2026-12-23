@@ -28,6 +28,12 @@ use crate::{Error, Result, codec};
 /// [`rtc_config_with_codecs`].
 const EGRESS_SEND_BUFFER_VIDEO: usize = 3000;
 
+/// How often egress sends an audio sender report, matching str0m's video default.
+///
+/// A receiver plays audio and video in sync only once it holds two reports of each, and
+/// str0m's audio default of 5 s leaves a viewer's sound late for its first ten seconds.
+const EGRESS_AUDIO_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How often a capped ingest repeats its REMB, as libwebrtc does, so a lost one costs
 /// at most this long, and an encoder that drifted up is pulled back.
 const REMB_INTERVAL: Duration = Duration::from_secs(1);
@@ -1003,7 +1009,8 @@ pub fn rtc_config_with_codecs(codecs: &[str0m::format::Codec]) -> str0m::RtcConf
 	// group stays recoverable instead of aging out after ~1000 packets.
 	let mut config = rtc_config()
 		.clear_codecs()
-		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO);
+		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO)
+		.set_rtcp_report_interval_audio(EGRESS_AUDIO_REPORT_INTERVAL);
 	for c in codecs {
 		config = match c {
 			Codec::Opus => config.enable_opus(true, false),
