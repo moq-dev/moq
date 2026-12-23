@@ -25596,6 +25596,73 @@ fn a_stale_run_settles_once_the_open_range_reaches_it() {
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((5..6, Hole::stale(budget))));
 }
 
+/// A run asked of a fill before the track's stale drop settles it is no longer owed once the
+/// drop is reported: the fill's late answer is not handed out after it.
+#[test]
+#[cfg(feature = "async")]
+fn a_reported_stale_run_is_not_filled_later() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let budget = Duration::from_millis(500);
+	let first = Range {
+		start: Start::within(budget),
+		end: Some(5),
+		..Default::default()
+	};
+	let open = Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max: Some(budget),
+	});
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([first, open]));
+	producer.give_up(5..6, Hole::stale(budget));
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_drop(&noop).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the unsettled run is asked of a fill");
+	};
+	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
+	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
+	write_filled(fill.accept(5, None), 5);
+	drop(fill);
+	assert!(!drain_groups(&mut reader).contains(&5), "5 was reported dropped");
+}
+
+/// Growing only the window can settle a drop that landed before, so the fill asked under the
+/// narrower one is withdrawn as the drop is reported.
+#[test]
+#[cfg(feature = "async")]
+fn a_stale_run_a_wider_window_settles_is_not_filled_later() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let budget = Duration::from_millis(500);
+	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
+	producer.give_up(5..6, Hole::stale(budget));
+	let window = |end: Option<u64>| {
+		Subscription::default().with_ranges([Range {
+			start: Start::Live {
+				min: Some(budget),
+				max: Some(budget),
+			},
+			end,
+			..Default::default()
+		}])
+	};
+	let mut reader = producer.subscribe(window(Some(5)));
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_drop(&noop).is_pending(), "nothing above 5 is read");
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the unsettled run is asked of a fill");
+	};
+	reader.update(window(None)).unwrap();
+	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
+	// In order, so no skip lands that has the reader look at its drops again.
+	for key in 0..=5 {
+		write_filled(fill.accept(key, None), key);
+	}
+	drop(fill);
+	assert!(!drain_groups(&mut reader).contains(&5), "5 was reported dropped");
+}
+
 /// Expanding the local cap reveals a drop with no track write. An unchanged poll
 /// by another task must also arm that task for the next drop.
 #[test]

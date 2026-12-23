@@ -30,4 +30,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/moq#12879](https://github.com/moq-dev/moq/pull/12879) - also edits `rs/moq-net/benches/session/mod.rs`
-- [Assert reader key-set agreement after Misses::chase](/quest/0.22.0/reader-key-set-invariant.md) - also touches `rs/moq-net/src/model/track/miss.rs`

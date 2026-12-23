@@ -339,7 +339,8 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	assert!(misses.refused.contains(&2));
+	assert!(misses.given_up.contains(&2), "the drop is the verdict now");
+	assert!(!misses.refused.contains(&2), "and replaces the refusal");
 	let revision = state.data.production.arrivals.changes().revision();
 	drop(state);
 	track
@@ -371,6 +372,43 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		"the live cached incarnation is no longer refused"
 	);
 	assert!(given_up.is_empty(), "a live recreation is never given up");
+}
+
+/// A group the reader finds cached before it hears its own fill answered it is still
+/// acknowledged, so the fill goes on to its next group.
+#[test]
+#[cfg(feature = "async")]
+fn an_answer_found_cached_first_still_paces_its_fill() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let track = broadcast.create_track("early", crate::track::Info::default()).unwrap();
+	let requests = track.requests();
+	let state = track.state.consume();
+	let fills = state.read().data.fills.clone();
+	let noop = kio::Waiter::noop();
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	misses.ask(
+		&state,
+		&fills,
+		&RangeSet::from_iter(std::iter::once(4..6)),
+		&Asking {
+			priority: 0,
+			order: Order::Ascending,
+			max_age: Duration::MAX,
+		},
+		&mut given_up,
+	);
+	misses.resolve(&state, &mut given_up, &noop);
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
+		panic!("the queued fill");
+	};
+	fill.accept(5, None).unwrap().unwrap().finish().unwrap();
+	assert!(fill.poll_paced(&noop).is_pending(), "no reader saw it yet");
+	misses.refill(5);
+	misses.resolve(&state, &mut given_up, &noop);
+	misses.pick_up();
+	assert!(fill.poll_paced(&noop).is_ready(), "the reader saw it");
+	misses.assert_agreement();
 }
 
 #[kio::test]

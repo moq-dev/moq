@@ -3921,6 +3921,8 @@ impl Cursor {
 		let misses = self.misses.get_or_insert_with(Box::default);
 		let mut runs = Vec::new();
 		for run in given_up {
+			// Evicted while its head was out, the group may be asked again as a miss.
+			misses.lose(&RangeSet::from_iter([run.clone()]));
 			misses.give_up(run, &mut runs);
 		}
 		// A head the cursor found missing belonged to a group that existed.

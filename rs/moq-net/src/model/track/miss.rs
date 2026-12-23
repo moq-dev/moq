@@ -128,6 +128,10 @@ pub(super) struct Misses {
 	cut: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
+	/// The part of `filled` another fill cached while this reader still asked its own, which
+	/// the reader holds: its own answer is acknowledged once it lands (see [`Self::pick_up`]),
+	/// or that fill would wait on this reader to see it.
+	early: RangeSet<u64>,
 	/// The span of what `filled` took in since `take_added` last asked, which a ranked
 	/// read has yet to judge.
 	added: Option<ops::RangeInclusive<u64>>,
@@ -179,6 +183,9 @@ pub(super) struct Misses {
 	/// The `TrackState::fed_revision` a fetch last judged under: a group the feed stops covering
 	/// is no longer one to wait for.
 	fed_revision: u64,
+	/// The runs the chases since the last [`Self::assert_agreement`] paid to look at.
+	#[cfg(debug_assertions)]
+	unchecked: usize,
 }
 
 /// Reuse the last fill scan until its track, terms, groups, or earliest deadline change.
@@ -584,9 +591,9 @@ impl Misses {
 		wanted.max(self.filled.last().copied())
 	}
 
-	/// Forget `lost`, which the reader no longer reads: its fills no longer owe it those
-	/// groups.
-	fn lose(&mut self, lost: &RangeSet<u64>) {
+	/// Forget `lost`, which the reader no longer reads or has a verdict on: its fills no
+	/// longer owe it those groups.
+	pub(super) fn lose(&mut self, lost: &RangeSet<u64>) {
 		for run in lost.iter() {
 			let filled: Vec<u64> = self.filled.range(run.clone()).copied().collect();
 			for key in filled {
@@ -714,8 +721,17 @@ impl Misses {
 		self.fill(key..=key);
 	}
 
-	/// Take `keys`, held in the cache, as answered.
+	/// Take `keys`, held in the cache, as answered, whichever fill cached them: this reader's
+	/// own no longer owes them, though it holds them until they are taken.
 	fn fill(&mut self, keys: ops::RangeInclusive<u64>) {
+		let run = *keys.start()..keys.end().saturating_add(1);
+		if self.wanted.overlaps(&run) {
+			for asked in self.asked.overlapping(&run) {
+				self.early.insert(asked.start.max(run.start)..asked.end.min(run.end));
+			}
+			self.unwant(run.clone());
+		}
+		self.refused.remove(run);
 		self.filled.extend(keys.clone());
 		self.added = Some(match self.added.take() {
 			Some(added) => (*added.start()).min(*keys.start())..=(*added.end()).max(*keys.end()),
@@ -769,6 +785,7 @@ impl Misses {
 	/// this reader, and drop each join left holding nothing.
 	fn release(&mut self, lost: &RangeSet<u64>) {
 		for run in lost.iter() {
+			self.early.remove(run.clone());
 			while let Some((held, &id)) = self.holders.overlapping(run).next() {
 				// Only this piece: a join split by an earlier release has other pieces in
 				// `lost`, and each must still find the join when its turn comes.
@@ -916,6 +933,37 @@ impl Misses {
 				ids.next();
 				continue;
 			};
+			let early: RangeSet<u64> = join
+				.held()
+				.iter()
+				.flat_map(|held| {
+					self.early
+						.overlapping(held)
+						.map(move |run| run.start.max(held.start)..run.end.min(held.end))
+				})
+				.collect();
+			if !early.is_empty() {
+				let answered = join.outcome().poll(parked, |outcome| {
+					let answered = outcome.within(&early);
+					match answered.is_empty() {
+						true => Poll::Pending,
+						false => Poll::Ready(answered),
+					}
+				});
+				let answered: RangeSet<u64> = match answered {
+					Poll::Ready(Ok(answers)) => answers.into_iter().map(|(groups, _)| groups).collect(),
+					Poll::Ready(Err(_)) => early,
+					Poll::Pending => RangeSet::new(),
+				};
+				if !answered.is_empty() {
+					for run in answered.iter() {
+						self.early.remove(run.clone());
+					}
+					self.picked.entry(id).or_default().extend(answered);
+					// Looked at again, which parks on the rest.
+					continue;
+				}
+			}
 			let wanted: RangeSet<u64> = join
 				.held()
 				.iter()
@@ -1579,31 +1627,23 @@ impl Misses {
 			true => drops.revision(),
 			false => self.drops_revision,
 		};
+		let mut landed = Vec::new();
 		for changed in drops.since(from) {
 			for run in self.deferred.overlapping(changed.clone()) {
 				candidates.insert(run);
 			}
 			// A drop or skip landing on the track settles in-flight fills for the keys it
 			// covers under this reader's budget, so the reader withdraws them at once.
-			let mut settled = Vec::new();
 			for run in self.wanted.overlapping(&changed) {
-				let wanted = run.start.max(changed.start)..run.end.min(changed.end);
-				for (drop_run, hole) in state.data.drops.map.overlapping(&wanted) {
-					let part = drop_run.start.max(wanted.start)..drop_run.end.min(wanted.end);
-					if !part.is_empty() && drift.settles(part.start, hole) {
-						settled.push(part);
-					}
-				}
+				landed.push(run.start.max(changed.start)..run.end.min(changed.end));
 			}
-			if !settled.is_empty() {
-				let mut lost = RangeSet::new();
-				for part in settled {
-					self.adopt_drops(state, part.clone(), drift);
-					self.unwant(part.clone());
-					lost.insert(part);
-				}
-				self.release(&lost);
-			}
+		}
+		// A window that moved may settle a drop that landed before it, though neither changed.
+		if !state.data.drops.map.is_empty() && self.at.is_some_and(|previous| previous.1 != at.1) {
+			landed = self.wanted.iter().cloned().collect();
+		}
+		for run in landed {
+			self.adopt_drops(state, run, drift);
 		}
 		// What it judged cached and the track evicted since, before this reader took it, is a
 		// miss now.
@@ -1697,8 +1737,12 @@ impl Misses {
 			// reaches it: this reader takes it as filled, as it would its own fill's answer,
 			// even while the live feed may still deliver the group, so a warm cache serves
 			// what a cold one fills. A live copy landing later is the same group handed out.
+			// What it gave up stays given up, since it may have been reported already.
 			for held in backfill(state, run.clone()).iter().filter(|held| !held.is_empty()) {
-				self.fill(held.start..=held.end - 1);
+				let open: Vec<_> = self.given_up.gaps(held).collect();
+				for held in open {
+					self.fill(held.start..=held.end - 1);
+				}
 			}
 			for hole in holes(state, run.clone()).into_iter().flat_map(|hole| taken.gaps(hole)) {
 				self.adopt_drops(state, hole.clone(), drift);
@@ -2500,6 +2544,82 @@ impl Misses {
 		if !self.is_waiting() {
 			self.expiry = None;
 		}
+		#[cfg(debug_assertions)]
+		self.check_agreement();
+	}
+
+	/// Run [`Self::assert_agreement`], which costs every run held: after each chase while there
+	/// are few, and otherwise once the chases since the last one add up to its cost, so a reader
+	/// owed thousands of runs is not slowed quadratically.
+	#[cfg(debug_assertions)]
+	fn check_agreement(&mut self) {
+		/// How many runs each chase pays to look at.
+		const PAID: usize = 64;
+		let runs = self.wanted.len()
+			+ self.filled.len()
+			+ self.refused.len()
+			+ self.given_up.len()
+			+ self.stale.len()
+			+ self.holders.len();
+		self.unchecked = self.unchecked.saturating_add(PAID);
+		if self.unchecked >= runs {
+			self.unchecked = 0;
+			self.assert_agreement();
+		}
+	}
+
+	/// Panic unless the key sets agree. Each key is in at most one of `asked`, `unasked`,
+	/// `lapsed`, `filled`, `refused`, and `given_up`; the first three make up `wanted`, and
+	/// `skipped` and `stale` are disjoint parts of `given_up`. A join holds every asked key,
+	/// and otherwise only filled ones not taken yet.
+	#[cfg(debug_assertions)]
+	fn assert_agreement(&self) {
+		let filled: RangeSet<u64> = self.filled.iter().map(|&key| key..key + 1).collect();
+		let stale: RangeSet<u64> = self.stale.iter().map(|(run, _)| run.clone()).collect();
+		let held: RangeSet<u64> = self.holders.iter().map(|(run, _)| run.clone()).collect();
+
+		let disjoint = |sets: &[(&str, &RangeSet<u64>)]| {
+			let mut seen = RangeSet::new();
+			for (name, set) in sets {
+				for run in set.iter() {
+					assert!(!seen.overlaps(run), "{name} {run:?} is in another set too: {sets:?}");
+				}
+				seen.extend(set.iter().cloned());
+			}
+			seen
+		};
+		let within = |name: &str, part: &RangeSet<u64>, whole: &RangeSet<u64>| {
+			for run in part.iter() {
+				assert!(whole.gaps(run).next().is_none(), "{name}: {run:?} is outside {whole:?}");
+			}
+		};
+
+		let owed = disjoint(&[
+			("asked", &self.asked),
+			("unasked", &self.unasked),
+			("lapsed", &self.lapsed),
+		]);
+		assert_eq!(owed, self.wanted, "wanted is what is asked, unasked, or lapsed");
+		disjoint(&[
+			("wanted", &self.wanted),
+			("filled", &filled),
+			("refused", &self.refused),
+			("given_up", &self.given_up),
+		]);
+		let verdicts = disjoint(&[("skipped", &self.skipped), ("stale", &stale)]);
+		within("a verdict is given up", &verdicts, &self.given_up);
+
+		within("a join holds what is asked", &self.asked, &held);
+		let mut due = filled;
+		due.extend(self.asked.iter().cloned());
+		within("a join holds only what is asked or filled", &held, &due);
+		within("an early answer is held", &self.early, &held);
+		let ids: BTreeSet<u64> = self.holders.iter().map(|(_, &id)| id).collect();
+		assert!(
+			ids.iter().eq(self.joins.keys()),
+			"each join holds a key, and each holder names one"
+		);
+		assert!(ids.iter().eq(self.parked.keys()), "each join is parked on");
 	}
 
 	/// Give up the asked runs past the allowance, farthest from the front in the reader's order
@@ -2638,6 +2758,7 @@ impl Misses {
 	/// again unless a budget wider than it, or terms that no longer settle it, take it back.
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
 		self.given_up.insert(groups.clone());
+		self.refused.remove(groups.clone());
 		self.cut.remove(groups.clone());
 		if !self.skipped.is_empty() {
 			self.skipped.remove(groups.clone());
@@ -2689,18 +2810,30 @@ impl Misses {
 	/// Adopt the track's verdicts that settle `hole` so reclaiming them cannot reopen
 	/// what this reader already gave up. The drop poll reports them from the track,
 	/// so a reporting reader cannot count adoption alone as a report when folding.
+	/// The verdict withdraws any fill still asked, whose late answer would otherwise be
+	/// handed out after the drop.
 	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
 		let mut adopted = false;
+		let mut settled = RangeSet::new();
 		for (run, gone) in state.data.drops.map.overlapping(&hole) {
 			let run = run.start.max(hole.start)..run.end.min(hole.end);
-			if !run.is_empty() && drift.settles(run.start, gone) {
+			if run.is_empty() {
+				continue;
+			}
+			// Clipped to what settles, as the drop scan reports it.
+			if let Some(start) = super::settled_from(&drift.budget, &drift.coverage, &run, gone) {
+				let run = start..run.end;
 				let stale = gone.stale_budget().map(|budget| Stale {
 					budget,
 					adopted: Some(gone.stale_cap()),
 				});
-				self.hold_verdict(run, stale);
+				self.hold_verdict(run.clone(), stale);
+				settled.insert(run);
 				adopted |= stale.is_some();
 			}
+		}
+		if !settled.is_empty() {
+			self.lose(&settled);
 		}
 		if adopted {
 			self.adopted_under = Some((drift.budget.clone(), drift.coverage.clone()));
