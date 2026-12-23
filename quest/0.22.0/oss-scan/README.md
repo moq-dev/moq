@@ -6,7 +6,7 @@ The patch-safe findings of the 2026-12-15 security scan (`moq-20261215-012`) are
 
 ## Plan
 
-Each quest names the scan findings it closes. Quests that link a private advisory follow the same rule as the [urgent fixes](/quest/0/oss-scan/README.md): the PR describes the rule being enforced, never what a peer could do without it.
+Each quest names the scan findings it closes. A quest that links a private advisory has one more rule: its PR describes the rule being enforced, never what a peer could do without it.
 
 Quests are independent unless they say otherwise. Four of them share `rs/kuic/src/connection/streams/state.rs`, and conflict least in this order: control queue, stream slots, datagram schedule, quiesce.
 

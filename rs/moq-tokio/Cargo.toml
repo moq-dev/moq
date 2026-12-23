@@ -64,7 +64,7 @@ mdns-sd = { workspace = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
-moq-net = { workspace = true, features = ["_loopback", "async"] }
+moq-net = { workspace = true, features = ["_loopback", "_web", "async"] }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true }
