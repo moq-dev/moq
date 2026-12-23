@@ -46,6 +46,10 @@ Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends 
 
 `backend="auto"` uses WebGPU (zero-copy `VideoFrame` import with proper sRGB/Display P3 color handling) where available and falls back to Canvas2D otherwise. Lost GPU contexts recover automatically.
 
+## Autoplay
+
+Browsers block audible autoplay until the viewer interacts with the page. Unmuted video plays silently meanwhile, and `<moq-watch-ui>` shows a "Tap for sound" button. The first tap or key press anywhere on the page starts the audio.
+
 ## Decoder errors
 
 A failed video decoder restarts at the next keyframe. If it fails again, automatic quality moves to another rendition, while a pinned one (`target.name`) stays selected. Once nothing is left to try, `el.video.out.error` is set and `<moq-watch-ui>` shows a Retry button. An audio decoder error is final until another source or rendition is selected.

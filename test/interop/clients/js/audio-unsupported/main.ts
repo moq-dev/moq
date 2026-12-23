@@ -33,7 +33,7 @@ const watch = {
 	connection,
 	out: { connection: new Signals.Signal(connection) },
 	controls: { paused: new Signals.Signal(true) },
-	audio: { source: audio, in: { enabled: new Signals.Signal(false) } },
+	audio: { source: audio, in: { enabled: new Signals.Signal(false) }, blocked: new Signals.Signal(false) },
 	video: { source: video, out: { stalled: new Signals.Signal(false), error: new Signals.Signal(undefined) } },
 	broadcast: { out: { status: new Signals.Signal("live"), error: new Signals.Signal(undefined) } },
 } as unknown as MoqWatch;

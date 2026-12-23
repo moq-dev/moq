@@ -38,10 +38,12 @@ const { Decoder } = await import("./decoder.ts");
 let contexts: FakeContext[] = [];
 // The output latency each context built reports, in seconds.
 let outputLatency = 0;
+// Whether the browser lets a context start. A `resume()` before then stays pending, as Chrome's does.
+let autoplay = true;
 let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
-	state: AudioContextState = "running";
+	state: AudioContextState = autoplay ? "running" : "suspended";
 	currentTime = 0;
 	readonly baseLatency = 0;
 	readonly outputLatency = outputLatency;
@@ -67,6 +69,7 @@ class FakeContext extends EventTarget {
 	};
 	resume = async () => {
 		this.calls.resume++;
+		if (!autoplay) return new Promise<void>(() => {});
 		this.#transition("running");
 	};
 	close = async () => {
@@ -220,6 +223,7 @@ beforeEach(() => {
 	audioChunks = [];
 	contexts = [];
 	outputLatency = 0;
+	autoplay = true;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
 	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -447,6 +451,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		decoding,
 		context: decoder.out.context,
 		stalled: () => decoder.out.stalled.peek(),
+		blocked: () => decoder.blocked.peek(),
 		ended: () => decoder.out.ended.peek(),
 		stats: () => decoder.out.stats.peek(),
 		timestamp: () => decoder.out.timestamp.peek(),
@@ -1142,6 +1147,58 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.track()).toBe("audio");
 			await playback.play(6);
 			expect(playback.subscriptions()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("reports blocked audio only while it wants to play, until a gesture unlocks it", async () => {
+		autoplay = false;
+		const playback = await play(Duration.millis(100));
+		try {
+			await waitFor(playback.blocked, Boolean);
+			// The ring is still stalled: only what the UI makes of it changes.
+			expect(playback.stalled()).toBe(true);
+
+			// A mute or pause, instant playout, and an absent rendition each want no sound.
+			playback.decoding.set(false);
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.decoding.set(true);
+			await waitFor(playback.blocked, Boolean);
+			playback.delay.set("instant");
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.delay.set(Duration.millis(100));
+			await waitFor(playback.blocked, Boolean);
+			playback.remove();
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.restore();
+			await waitFor(playback.blocked, Boolean);
+
+			// A gesture the browser still refuses changes nothing.
+			document.dispatchEvent(new Event("pointerdown"));
+			await yieldNow();
+			expect(playback.blocked()).toBe(true);
+
+			autoplay = true;
+			document.dispatchEvent(new Event("pointerup"));
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			expect(contexts[0].state).toBe("running");
+			// Running dry from here is a real stall.
+			expect(playback.stalled()).toBe(true);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("does not report failed audio as blocked", async () => {
+		autoplay = false;
+		const playback = await play(Duration.millis(100));
+		try {
+			await waitFor(playback.blocked, Boolean);
+			codecErrors[0](new DOMException("bad audio", "EncodingError"));
+			await waitFor(playback.error, Boolean);
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			expect(contexts[0].state).toBe("suspended");
 		} finally {
 			playback.close();
 		}

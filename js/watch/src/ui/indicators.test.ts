@@ -22,6 +22,7 @@ test("a video failure replaces the spinner and live badge with a notice", () => 
 		paused: false,
 		videoStalled: true,
 		audioStalled: false,
+		audioBlocked: false,
 	} as const;
 	expect(indicators(input)).toMatchObject({ badge: { variant: "live" }, buffering: true, failed: undefined });
 
@@ -40,6 +41,35 @@ test("a video failure replaces the spinner and live badge with a notice", () => 
 	});
 	expect(indicators({ ...input, videoError, connectionError: new Error("gone") }).failed).toBeUndefined();
 	expect(indicators({ ...input, videoError, connection: "disconnected" }).badge?.text).toBe("Disconnected");
+});
+
+test("blocked audio prompts for a gesture instead of buffering", () => {
+	const input = {
+		url: new URL("https://relay.test/"),
+		connection: "connected",
+		broadcast: "live",
+		paused: false,
+		videoStalled: false,
+		audioStalled: true,
+		audioBlocked: true,
+	} as const;
+	expect(indicators(input)).toMatchObject({ badge: { variant: "live" }, buffering: false, audioBlocked: true });
+	// Audio that may play but ran dry is buffering, and so is video whatever audio does.
+	expect(indicators({ ...input, audioBlocked: false })).toMatchObject({ buffering: true, audioBlocked: false });
+	expect(indicators({ ...input, videoStalled: true })).toMatchObject({ buffering: true, audioBlocked: true });
+
+	// A gesture brings no sound to a player with nothing to play.
+	for (const patch of [
+		{ paused: true },
+		{ broadcast: "connecting" },
+		{ broadcast: "offline" },
+		{ broadcast: "unsupported" },
+		{ broadcast: "error", broadcastError: new Error("unauthorized") },
+		{ connectionError: new Error("gone") },
+		{ codec: { kind: "audio" as const, names: ["x-refused"] } },
+	] satisfies Partial<Parameters<typeof indicators>[0]>[]) {
+		expect(indicators({ ...input, ...patch }).audioBlocked).toBe(false);
+	}
 });
 
 // A lent connection swapped in while the broadcast stays put must still move the notices.

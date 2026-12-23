@@ -19,6 +19,7 @@ import { hiddenIndicator } from "./components/hidden-indicator.ts";
 import { offlineIndicator } from "./components/offline-indicator.ts";
 import { refusedIndicator } from "./components/refused-indicator.ts";
 import { settingsPanel } from "./components/settings-panel.ts";
+import { tapForSound } from "./components/tap-for-sound.ts";
 import { unsupportedIndicator } from "./components/unsupported-indicator.ts";
 import { observeIndicators } from "./indicators.ts";
 import type { Tab, UiState } from "./state.ts";
@@ -83,7 +84,7 @@ export default class MoqWatchUi extends HTMLElement {
 		// The slotted <moq-watch> (canvas/video) sits at the base of the stack.
 		player.appendChild(DOM.create("slot"));
 
-		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / failed / hidden notices.
+		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / failed / hidden notices + sound prompt.
 		const center = DOM.create("div", { className: "center" });
 		center.append(
 			centerPlay(effect, watch),
@@ -93,6 +94,7 @@ export default class MoqWatchUi extends HTMLElement {
 			unsupportedIndicator(effect, state.indicators),
 			failedIndicator(effect, watch, state.indicators),
 			hiddenIndicator(effect, watch),
+			tapForSound(effect, watch, state.indicators),
 		);
 
 		// Top scrim keeps the bottom bar legible and hosts ambient gradient.

@@ -29,7 +29,7 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 			out: { error: new Signal(undefined) },
 			source: { pending: new Signal(false), out: { ...video, config: new Signal(undefined) } },
 		},
-		audio: { in: { enabled: new Signal(false) }, source: { pending, out: audio } },
+		audio: { in: { enabled: new Signal(false) }, blocked: new Signal(false), source: { pending, out: audio } },
 	} as unknown as MoqWatch;
 
 	const effect = new Effect();

@@ -3,6 +3,7 @@ import { worklet } from "@moq/common/vite-plugin-worklet";
 import type MoqWatch from "@moq/watch/element";
 import type { Locator } from "playwright";
 import { createServer } from "vite";
+import type { Report } from "./audio-blocked/main";
 import { launch, open, pause, waitFor } from "./harness";
 
 test("pause activates its button when a canvas intercepts pointer input", async () => {
@@ -65,6 +66,59 @@ for (const stall of ["audio", "video"]) {
 		}
 	}, 30_000);
 }
+
+test("blocked autoplay plays video behind a sound prompt until a tap", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/audio-blocked`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		page.setDefaultTimeout(10_000);
+		const errors: string[] = [];
+		page.on("pageerror", (error) => errors.push(error.message));
+		// The page logs its state, since reading it through Playwright grants the user activation withheld here.
+		const until = async (predicate: (report: Report) => boolean): Promise<Report> => {
+			let found: Report | undefined;
+			await page.waitForEvent("console", (message) => {
+				const text = message.text();
+				if (!text.startsWith("report ")) return false;
+				const report: Report = JSON.parse(text.slice("report ".length));
+				if (!predicate(report)) return false;
+				found = report;
+				return true;
+			});
+			if (!found) throw new Error("no report");
+			return found;
+		};
+		await page.goto(server.resolvedUrls?.local[0] ?? "", { waitUntil: "commit" });
+
+		const first = await until((report) => report.video > 0 && !report.spinner && !!report.prompt);
+		expect(first).toMatchObject({ context: "suspended", stalled: true });
+		// Longer than a stall takes to raise the spinner.
+		let spun = false;
+		const later = await until((report) => {
+			spun ||= report.spinner;
+			return report.video > first.video + 1_000;
+		});
+		expect(spun).toBe(false);
+		expect(later.context).toBe("suspended");
+		if (!later.prompt) throw new Error("the sound prompt went away without a tap");
+
+		await page.mouse.click(later.prompt.x, later.prompt.y);
+		const unlocked = await until((report) => report.context === "running" && !report.stalled && !report.spinner);
+		expect(unlocked.prompt).toBeUndefined();
+		await until((report) => report.audio > unlocked.audio + 200);
+		expect(errors).toEqual([]);
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
 
 test("watch mute and volume are independent in either attribute or property order", async () => {
 	const server = await createServer({
