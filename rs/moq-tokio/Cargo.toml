@@ -108,6 +108,8 @@ kio = { path = "../kio", features = ["manual", "sim"] }
 klaw = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
 log = "0.4"
+# Every input of the reconnect model, for the joint lifecycle checks.
+moq-net = { path = "../moq-net", default-features = false, features = ["_model"] }
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }

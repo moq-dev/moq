@@ -20529,6 +20529,10 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_model" = [
+            "async"
+            "test-support"
+          ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20546,6 +20550,7 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_model"
           "_relay"
           "async"
           "default"
@@ -21902,6 +21907,12 @@ rec {
           {
             name = "log";
             packageId = "log";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            usesDefaultFeatures = false;
+            features = [ "_model" ];
           }
           {
             name = "moq-shaper";

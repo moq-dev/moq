@@ -50,6 +50,12 @@ pub enum Event {
 	CloseBeforeWatcher(usize),
 	/// The predecessor has no active requests.
 	Idle,
+	/// The live session holds its peer's initial announcements.
+	#[cfg(feature = "_model")]
+	Synced,
+	/// The caller asked for a handover, such as to present renewed tokens.
+	#[cfg(feature = "_model")]
+	Handover,
 	/// The live session reached the healthy threshold.
 	Healthy,
 	/// The dial or probe reached its deadline.
@@ -104,6 +110,7 @@ struct Link {
 	accepted: bool,
 	notice: Notice,
 	idle: bool,
+	synced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -163,6 +170,11 @@ impl Sessions<usize> for World {
 	}
 	fn idle(&self, id: &usize, _: &kio::Waiter) -> bool {
 		self.links[*id].idle
+	}
+	fn synced(&self, id: &usize, _: &kio::Waiter) -> bool {
+		// A closed session released its announcements undelivered, which reads the same.
+		let link = self.links[*id];
+		link.synced || matches!(link.life, Life::PeerClosed | Life::WatcherPending)
 	}
 	fn drain(&mut self, id: &usize) {
 		assert!(!self.committed, "probe committed before draining {id}");
@@ -314,6 +326,18 @@ impl Model {
 		self.core.predecessor.as_ref().map(|p| p.session)
 	}
 
+	/// The predecessor whose handover is running out, rather than waiting for a successor.
+	pub fn expiring(&self) -> Option<usize> {
+		(self.core.predecessor.as_ref())
+			.filter(|p| p.cap.due().is_some())
+			.map(|p| p.session)
+	}
+
+	/// When the predecessor's handover ends, as [`Reconnect::predecessor`] reports it.
+	pub fn deadline(&self) -> Option<Instant> {
+		self.core.predecessor.as_ref().map(|p| p.cap.at())
+	}
+
 	/// A young session the restarting process must close before redial.
 	pub fn waiting_for_close(&self) -> Option<usize> {
 		match &self.core.phase {
@@ -395,13 +419,32 @@ impl Model {
 		if timeout.is_some_and(|at| at > now()) {
 			out.push(Event::Timeout);
 		}
+		// Peer links never ask, and one held already absorbs the next.
+		#[cfg(feature = "_model")]
+		if self.core.io.mode != Mode::Direct
+			&& !self.core.requested
+			&& matches!(
+				self.core.phase,
+				Phase::Live(_) | Phase::Dialing(_) | Phase::Signing { .. }
+			) {
+			out.push(Event::Handover);
+		}
 		if let Some(pred) = &self.core.predecessor {
-			let link = &self.core.io.links[pred.session];
-			if pred.deadline > now() {
+			if pred.cap.due().is_some_and(|at| at > now()) {
 				out.push(Event::Retire);
 			}
-			if link.life == Life::Open && !link.idle {
-				out.push(Event::Idle);
+			// Read only while a successor serves, so either arriving sooner looks the same.
+			if let Some(live) = self.live()
+				&& live.stage.established()
+				&& !pred.closing
+			{
+				if self.core.io.links[pred.session].life == Life::Open && !self.core.io.links[pred.session].idle {
+					out.push(Event::Idle);
+				}
+				#[cfg(feature = "_model")]
+				if self.core.io.links[live.session].life == Life::Open && !self.core.io.links[live.session].synced {
+					out.push(Event::Synced);
+				}
 			}
 		}
 		for (id, link) in self.core.io.links.iter().enumerate() {
@@ -435,10 +478,26 @@ impl Model {
 		let core = &mut self.core;
 		core.redirects.reset();
 		core.retry.last = None;
+		core.retry.delay = core.config.backoff.initial;
+		if let Phase::Backoff { until, .. } = &mut core.phase
+			&& *until > now()
+		{
+			*until = now().saturating_add(core.retry.delay);
+		}
+		// A stopped cap's instant is only reported, and starting it sets a new one.
+		if let Some(Cap::Ours { at, running: false }) = core.predecessor.as_mut().map(|p| &mut p.cap) {
+			*at = now().saturating_add(core.config.goaway.handover);
+		}
+		// Whether a predecessor carries nothing or its successor has synced is read only while
+		// that successor serves, until the graceful close starts.
+		let serving = matches!(&core.phase, Phase::Live(live) if live.stage.established());
+		let closing = core.predecessor.as_ref().is_some_and(|p| p.closing);
 		for (id, link) in core.io.links.iter_mut().enumerate() {
 			if core.predecessor.as_ref().is_some_and(|p| p.session == id) {
 				link.silent = false;
 				link.accepted = false;
+				link.synced = false;
+				link.idle &= serving && !closing;
 			} else if !matches!(&core.phase, Phase::Live(live) if live.session == id)
 				&& matches!(link.life, Life::PeerClosed | Life::WatcherPending)
 				&& !matches!(core.phase, Phase::Done)
@@ -447,6 +506,9 @@ impl Model {
 			}
 		}
 		if let Phase::Live(live) = &mut core.phase {
+			if core.predecessor.is_none() || !serving || closing {
+				core.io.links[live.session].synced = false;
+			}
 			if live.stage.established() {
 				let link = &mut core.io.links[live.session];
 				link.silent = false;
@@ -499,7 +561,16 @@ impl Model {
 			Event::Close(id) => core.io.links[id].life = Life::PeerClosed,
 			Event::CloseBeforeWatcher(id) => core.io.links[id].life = Life::WatcherPending,
 			Event::Idle => core.io.links[core.predecessor.as_ref().unwrap().session].idle = true,
-			Event::Retire => core.predecessor.as_mut().unwrap().deadline = now(),
+			#[cfg(feature = "_model")]
+			Event::Synced => {
+				let Phase::Live(live) = &core.phase else { unreachable!() };
+				core.io.links[live.session].synced = true;
+			}
+			#[cfg(feature = "_model")]
+			Event::Handover => core.handover(),
+			Event::Retire => match &mut core.predecessor.as_mut().unwrap().cap {
+				Cap::Peer(at) | Cap::Ours { at, .. } => *at = now(),
+			},
 			_ => match &mut core.phase {
 				Phase::Backoff { until, .. } => *until = now(),
 				Phase::Signing { pending, .. } if matches!(event, Event::Sign(_)) => {
@@ -538,6 +609,7 @@ impl Model {
 	fn poll(&mut self) -> Option<Write> {
 		let live = self.live().map(|l| (l.session, l.since));
 		let pred = self.predecessor();
+		let closing = self.core.predecessor.as_ref().is_some_and(|p| p.closing);
 		let core = &mut self.core;
 		// A pending redirect on a draining fallback wins over a signature or dial
 		// on the next policy turn without a live session, if the peer survives it.
@@ -558,6 +630,13 @@ impl Model {
 				self.misdial |= endpoint(&core.targets[0]) != uri;
 			}
 			core.io.links[p.session].notice = Notice::Handled;
+		}
+		if !closing && core.predecessor.as_ref().is_some_and(|p| p.closing) {
+			let successor = live.map(|(id, _)| core.io.links[id]);
+			assert!(
+				successor.is_some_and(|link| link.synced && matches!(link.life, Life::Open)),
+				"IdleClose"
+			);
 		}
 		if let Phase::Signing { pending, .. } = &core.phase {
 			self.misdial |= pending.target != self.target;
@@ -593,8 +672,17 @@ impl Model {
 				None
 			}
 			Step::Wait(at) => {
-				if let Some(p) = &core.predecessor {
-					assert!(at.is_some_and(|at| at <= p.deadline), "missed handover deadline");
+				if let Some(due) = core.predecessor.as_ref().and_then(|p| p.cap.due()) {
+					assert!(at.is_some_and(|at| at <= due), "missed handover deadline");
+				}
+				if core.predecessor.is_none()
+					&& core.requested
+					&& let Phase::Live(live) = &core.phase
+				{
+					assert!(
+						!live.stage.established() || matches!(live.stage, Stage::Handoff),
+						"HandoverLost"
+					);
 				}
 				None
 			}
@@ -612,7 +700,7 @@ impl Model {
 			Step::Publish(change) => Some(match change {
 				Change::Migrating => {
 					let p = core.predecessor.as_ref().unwrap();
-					Write::Migrating(p.session, p.deadline)
+					Write::Migrating(p.session, p.cap.at())
 				}
 				Change::Retired => Write::Retired,
 				Change::Offline(err) => {

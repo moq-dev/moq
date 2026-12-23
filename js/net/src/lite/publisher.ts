@@ -60,6 +60,7 @@ import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
+import type { Count } from "../util/count.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
@@ -1020,6 +1021,11 @@ export class Publisher {
 	#answer?: Answer;
 	#answering?: Promise<void>;
 
+	// What the session carries, and our hold there once we announced a broadcast: nothing says when
+	// a session replacing this one has announced it too.
+	#work?: Count;
+	#announced?: Dispose;
+
 	// TRACK_INFO is immutable per track, so resolve it from the application once
 	// (via a throwaway subscribe whose info() resolves when the app calls accept)
 	// and reuse it for every later TRACK request of the same track. Keyed by the
@@ -1057,8 +1063,10 @@ export class Publisher {
 		publish?: OriginConsumer,
 		auth?: { grant: Getter<Grant | undefined>; ready: Promise<void> },
 		audience?: Audience,
+		work?: Count,
 	) {
 		this.#quic = quic;
+		this.#work = work;
 		this.#audience = audience;
 		this.#grant = auth?.grant;
 		this.#gate = new Gate(auth?.grant);
@@ -1077,6 +1085,7 @@ export class Publisher {
 				ready: this.#ready,
 				closing: this.#withdrawal.closing,
 				stream: AnnounceStream.of(quic, version),
+				announced: () => this.#announce(),
 			});
 		}
 
@@ -1111,6 +1120,10 @@ export class Publisher {
 		// The session is ending under it, or its Announce Stream broke, which closes it: its close
 		// says why.
 		this.#answering.catch((err: unknown) => console.debug("announce stream failed:", err));
+	}
+
+	#announce(): void {
+		this.#announced ??= this.#work?.hold();
 	}
 
 	/**
@@ -1158,6 +1171,7 @@ export class Publisher {
 
 		const announce = async (suffix: Path.Valid, route: WireRoute) => {
 			console.debug(`announce: broadcast=${suffix} active=true identity=${route.identity}`);
+			this.#announce();
 			if (hasAnnounceId(this.version)) announceIds.set(suffix, nextAnnounceId++);
 			await encodeAnnounceBroadcast(
 				stream.writer,
@@ -1260,6 +1274,7 @@ export class Publisher {
 				case Version.DRAFT_02: {
 					for (const suffix of active.keys()) {
 						console.debug(`announce: broadcast=${suffix} active=true`);
+						this.#announce();
 					}
 					const init = new AnnounceInit([...active.keys()]);
 					await init.encode(stream.writer, this.version);

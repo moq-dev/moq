@@ -1422,6 +1422,18 @@ mod tests {
 			.await
 			.expect("a GOAWAY before the close");
 		assert_eq!(goaway.uri(), "", "the GOAWAY points back at this relay");
+		// The client's route ranks last here, so readers prefer the session replacing this one,
+		// but it stays: the session keeps its grant while draining.
+		let reranked = routes.next().await.expect("the route is reranked");
+		assert_eq!(
+			reranked.kind,
+			moq_net::origin::RouteKind::Update,
+			"the session lost its grant while draining"
+		);
+		assert!(
+			reranked.announce.route.draining(),
+			"the route does not drain: {reranked:?}"
+		);
 		assert!(
 			settles_pending(routes.next()).await,
 			"the session lost its grant while draining"

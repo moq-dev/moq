@@ -273,6 +273,8 @@ pub struct Session {
 	credential: Option<auth::Credential>,
 	/// The subscriptions and fetches the protocol tasks carry.
 	work: Work,
+	/// How many announce snapshots the subscriber has yet to land; see [`Self::poll_synced`].
+	synced: kio::Consumer<usize>,
 	/// What [`Stats::datagrams_unrouted`] reads.
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// The peer's liveness, on a transport that probes it.
@@ -589,7 +591,9 @@ impl Session {
 	/// Drain the peer gracefully: send this session's single GOAWAY.
 	///
 	/// The graceful counterpart to [`abort`](Self::abort). Await
-	/// [`closed`](Self::closed) afterwards to observe the peer leaving.
+	/// [`closed`](Self::closed) afterwards to observe the peer leaving. The session's
+	/// routes then rank as draining here too, as after the peer's GOAWAY (see
+	/// [`draining`](Self::draining)), so readers move to a replacement's routes as they land.
 	///
 	/// Only a [`Goaway`](goaway::Goaway) carrying a [`timeout`](goaway::Goaway::timeout)
 	/// schedules a close of our own, so without one this waits for a peer that may
@@ -614,6 +618,14 @@ impl Session {
 	/// nothing left to drain, which is no error.
 	pub fn goaway(&self, goaway: goaway::Goaway) -> Result<(), Error> {
 		self.goaway.send(goaway)
+	}
+
+	/// Leave this session for a successor to the same peer: it drains at both ends as after
+	/// [`goaway`](Self::goaway), but between two relays on moq-lite 07 no GOAWAY is sent, since the
+	/// peer would tell the mesh that this whole relay drains. The routes this side offers on the
+	/// session are offered as draining instead.
+	pub(crate) fn leave(&self) -> Result<(), Error> {
+		self.goaway.leave()
 	}
 
 	/// Observe a GOAWAY from the peer, telling us to migrate elsewhere.
@@ -650,6 +662,28 @@ impl Session {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		self.work.poll_idle_changed(waiter, idle)
+	}
+
+	/// Ready once the session has delivered the initial announcements of every prefix it
+	/// asked its peer about, and pending again while it asks about a new one, or a grant shows
+	/// more of one.
+	///
+	/// On a version with AUTH, never before the peer first had every token presented answered.
+	/// Ready then while it asks about nothing, as a session with no subscribe origin, and once the
+	/// session and every snapshot it took are released, delivered or not. A version that marks no
+	/// end to the initial set (moq-lite-03/04, and moq-transport without MoQ Active Count) never is
+	/// once it asked, nor is a session that failed or whose peer finished announcing first, so a
+	/// session it replaces lasts its whole handover. A session replacing another serves the same
+	/// routes once this is ready, so the old one can close.
+	pub(crate) fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.synced.poll(waiter, |count| match **count {
+			0 => Poll::Ready(()),
+			_ => Poll::Pending,
+		}) {
+			// Closed once the session and every snapshot it took are gone.
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Whether the peer still hears us and is heard, as far as the transport can tell, or
@@ -853,6 +887,8 @@ pub(super) struct Handles {
 	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// Direct unannounced broadcast handle served by the subscriber driver.
 	pub direct: Direct,
+	/// How many announce snapshots the subscriber has yet to land.
+	pub synced: kio::Consumer<usize>,
 }
 
 impl Session {
@@ -877,6 +913,7 @@ impl Session {
 			peer_implementation,
 			datagrams_unrouted,
 			direct,
+			synced,
 		} = handles;
 		let goaway = Arc::new(goaway);
 		auth.drain_with(goaway.clone());
@@ -962,6 +999,7 @@ impl Session {
 			link: auth.clone(),
 			credential,
 			work,
+			synced,
 			datagrams_unrouted,
 			liveness: session_liveness,
 			direct: Arc::new(direct),

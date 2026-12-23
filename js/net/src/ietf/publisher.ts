@@ -54,6 +54,7 @@ import {
 import { raceAborted, untilAborted } from "../util/abort.ts";
 import { toNumber } from "../util/bigint.ts";
 import { nextChange } from "../util/change.ts";
+import type { Count } from "../util/count.ts";
 import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, saturatingSub } from "../util/key.ts";
@@ -424,6 +425,9 @@ export class Publisher {
 	// told on request. On draft-16 and later {@link runSubscribeNamespace} also carries
 	// every match: a NAMESPACE is discovery, not a second route.
 	#advertised: Getter<Advertisements | undefined>;
+	// What the session carries, and this side's hold there once it announced a namespace.
+	#work?: Count;
+	#announced?: Dispose;
 	// Paths where an idle draft-18+ advertisement ended without an update, so the announce
 	// loop re-offers it instead of holding a request the peer dropped.
 	#lapsed = new Signal(new Set<Path.Valid>());
@@ -463,6 +467,7 @@ export class Publisher {
 		grant = new Signal<Grant | undefined>(undefined),
 		auth,
 		audience,
+		work,
 	}: {
 		/** The WebTransport session, for uni streams. */
 		quic: WebTransport;
@@ -484,8 +489,11 @@ export class Publisher {
 		auth?: Carrier;
 		/** The connection this session serves for, whose allocator counts its subscriptions. */
 		audience?: Audience;
+		/** What the session carries, which announcing a namespace joins for as long as it lasts. */
+		work?: Count;
 	}) {
 		this.#quic = quic;
+		this.#work = work;
 		this.#audience = audience;
 		this.#datagramWriter = DatagramStream.datagramWriter(quic);
 		this.#grant = grant;
@@ -2524,6 +2532,8 @@ export class Publisher {
 					if (this.#pending(key, ns.refused)) ns.pending.add(key);
 					continue;
 				}
+				// Nothing says when a session replacing this one has announced it too.
+				this.#announced ??= this.#work?.hold();
 				answer = await target.advertise(key, snap);
 			}
 			// `offered` pairs with `refused`, so a held or withdrawn path leaves nothing behind.
