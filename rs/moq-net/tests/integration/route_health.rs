@@ -836,6 +836,31 @@ async fn a_standby_lasts_while_a_payload_subscription_does() {
 	assert_eq!(diamond.on_m2(), 0, "the standby outlived its readers");
 }
 
+/// `E` closes its standby on `M2` once `M2` drains, since the subscription would keep that
+/// session from going idle until its deadline.
+#[kio::test]
+async fn a_standby_leaves_a_draining_route() {
+	let diamond = Diamond::new().await;
+	let mut rx = read(
+		subscribe(
+			&diamond.e,
+			track::Subscription::default().with_max(Duration::from_secs(2)),
+		)
+		.await,
+	);
+	settle().await;
+	assert_eq!(diamond.on_m2(), 1, "no standby on M2");
+	diamond.m2_e.server.goaway(moq_net::goaway::Goaway::new()).unwrap();
+	settle().await;
+	assert_eq!(diamond.on_m2(), 0, "the standby stayed on the draining route");
+	let mut seen = BTreeMap::new();
+	drain(&mut rx, &mut seen);
+	seen.clear();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	drain(&mut rx, &mut seen);
+	assert!(!seen.is_empty(), "the reader stopped with its standby");
+}
+
 /// A subscription whose first query `M1` never answers moves to `M2` once a frame the standby
 /// reported is a budget late, though the track never had a copy to compare against.
 #[kio::test]

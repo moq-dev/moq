@@ -26,6 +26,8 @@ use crate::auth;
 
 /// Dynamic cluster peer-list configuration.
 pub mod api;
+#[cfg(target_os = "linux")]
+pub(crate) mod beside;
 mod key;
 pub mod listen;
 

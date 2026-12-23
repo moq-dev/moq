@@ -56,6 +56,9 @@ pub(super) struct Candidate {
 	/// through its debounce once its session closes (see [`Front::waiting`]) and updates
 	/// in place on route moves, so an `Unroutable` answer strands even when minted.
 	pub claim: bool,
+	/// Whether the route drains ([`RouteInfo::draining`](crate::origin::RouteInfo::draining)),
+	/// so no standby watches it: the subscription would hold up the relay leaving.
+	pub draining: bool,
 }
 
 /// Why an upstream request through a route did not produce a source.
@@ -643,6 +646,9 @@ impl Front {
 		self.superseded = superseded;
 		self.moves += 1;
 		let serving_route = self.serving.map(|(_, serving)| serving.route);
+		if let Some(best) = &best {
+			self.refresh_draining(best);
+		}
 		match best {
 			// The serving route is still the best one. The table moved, which is the
 			// evidence a track it lost waits for: ask it again, as for a track that waited
@@ -1270,15 +1276,26 @@ impl Front {
 		}
 	}
 
+	/// Take whether `route` drains now, if it is the serving route or the one being asked: each
+	/// was copied from the table when selected, and may start draining since.
+	fn refresh_draining(&mut self, route: &Candidate) {
+		let serving = self.serving.as_mut().map(|(_, serving)| serving);
+		for held in serving.into_iter().chain(self.upstream.as_mut()) {
+			if held.route == route.route {
+				held.draining = route.draining;
+			}
+		}
+	}
+
 	/// The route `track` keeps a standby on: the best route of the identity other than the one
-	/// it reads, past those whose source refused it, moved on once per [`Event::Quiet`]. A
-	/// track that moved off the serving route watches it like any other. A route it moved off
-	/// comes last, never excluded: comparison alone keeps the track where it is while the route
-	/// it reads delivers, and a track whose new route stalls too can still move back. Only a
-	/// read payload track has one, while a serving source stands: a metadata reader never
-	/// branches into standbys of its own. The driver subscribes the standby only while the
-	/// track has a payload subscription, so a relay whose only reader of the track is a
-	/// downstream standby, which holds the track for its info alone, subscribes none.
+	/// it reads, past those that drain or whose source refused it, moved on once per
+	/// [`Event::Quiet`]. A track that moved off the serving route watches it like any other. A
+	/// route it moved off comes last, never excluded: comparison alone keeps the track where it
+	/// is while the route it reads delivers, and a track whose new route stalls too can still
+	/// move back. Only a read payload track has one, while a serving source stands: a metadata
+	/// reader never branches into standbys of its own. The driver subscribes the standby only
+	/// while the track has a payload subscription, so a relay whose only reader of the track is
+	/// a downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
 		let candidates = self.standby_routes(name, track);
 		let index = usize::try_from(track.turn).unwrap_or(usize::MAX) % candidates.len().max(1);
@@ -1290,12 +1307,14 @@ impl Front {
 		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
 			return Vec::new();
 		}
-		let Some(serving) = self.serving_route() else {
+		let Some((_, serving)) = &self.serving else {
 			return Vec::new();
 		};
-		let reading = track.detour.unwrap_or(serving);
+		let reading = track.detour.unwrap_or(serving.route);
 		let (fresh, demoted): (Vec<u64>, Vec<u64>) = std::iter::once(serving)
-			.chain((self.alternates.iter().map(|candidate| candidate.route)).filter(|route| *route != serving))
+			.chain((self.alternates.iter()).filter(|candidate| candidate.route != serving.route))
+			.filter(|candidate| !candidate.draining)
+			.map(|candidate| candidate.route)
 			.filter(|route| *route != reading && !track.shunned.contains(route))
 			.filter(|route| self.held_alternates.get(route) != Some(&Alternate::Spent))
 			.partition(|route| !track.demoted.contains(route));
@@ -1344,6 +1363,9 @@ impl Front {
 	/// go, its detours returning to the serving source, and a route no longer standing is no
 	/// longer demoted nor shunned.
 	fn set_alternates(&mut self, routes: Vec<Candidate>, actions: &mut Vec<Action>) {
+		for route in &routes {
+			self.refresh_draining(route);
+		}
 		self.alternates = routes;
 		let standing: BTreeSet<u64> = (self.alternates.iter().map(|candidate| candidate.route))
 			.chain(self.serving_route())
@@ -1790,6 +1812,7 @@ impl StandbyBench {
 			local: false,
 			carried: true,
 			claim: false,
+			draining: false,
 		};
 		let mut front = Front::new(Duration::from_secs(30)).with_standby(true);
 		front.step(Event::Selected {

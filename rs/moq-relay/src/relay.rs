@@ -713,7 +713,7 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
-			handoff,
+			mut handoff,
 			alone,
 			..
 		} = self;
@@ -727,6 +727,14 @@ impl Relay {
 			admissions.is_none(),
 			"no --auth-url or --auth-public configured; nobody can authenticate (an embedder decides by taking Relay::admissions)"
 		);
+
+		// As early as it can be, so the routes of the relay this one replaces are here by
+		// the time a cluster peer moves over from it.
+		if let Some(handoff) = handoff.as_mut()
+			&& shutdown.deadline().is_none()
+		{
+			handoff.link(&cluster);
+		}
 
 		// Validate the cluster and bind its LAN advertisement before claiming to be
 		// ready: the `cluster.run()` below is first polled after the notify, so a bad
@@ -932,11 +940,13 @@ impl Relay {
 		let handoff = {
 			let drain = shutdown_trigger.clone();
 			let window = shutdown.drain_timeout;
+			let cluster = cluster.clone();
 			async move {
 				let Some(handoff) = handoff else {
 					return std::future::pending().await;
 				};
 				let events = crate::handoff::Events {
+					cluster,
 					handed: handed_tx,
 					alone,
 					drain,

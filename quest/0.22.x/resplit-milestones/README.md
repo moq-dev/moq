@@ -41,7 +41,7 @@ Classify each quest by **release compatibility** first (per
      backport ports.
 3. **`0.22.x`** (patch-safe additive: no public API break and no wire change):
    - Additive features that downstream consumers wait on (`transcribe`,
-     `cluster-routing`, `relay-handoff-routes`,
+     `cluster-routing`,
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      archive finish/handoff, `layers`, `quic-path-return`,
      `tls-any-client-cert`, `qos`, `stats`,

@@ -217,7 +217,7 @@ On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster lin
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Requires QUIC workers (the Linux default, tokio or `io_uring`, not `[runtime] workers = "shared"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. An upgrade never waits on or fails for that link: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires QUIC workers (the Linux default, tokio or `io_uring`, not `[runtime] workers = "shared"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]

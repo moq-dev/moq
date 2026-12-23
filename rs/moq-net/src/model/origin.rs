@@ -6806,6 +6806,7 @@ fn candidate(entry: &RouteEntry) -> Candidate {
 		local: entry.local,
 		carried: !entry.identity.is_minted(),
 		claim: entry.node.is_some(),
+		draining: entry.draining,
 	}
 }
 

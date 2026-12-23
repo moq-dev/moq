@@ -14,11 +14,20 @@
 //! peer that redials (see [`moq_tokio::Restart::Handoff`]) reaches the new relay, so the
 //! drain no longer waits on inbound peers.
 //!
-//! The two relays share the node's identity for the length of the drain. Each
+//! A session that ignores its GOAWAY stays on the old relay after those peers left it,
+//! so the two relays link as cluster peers until the old one exits, and routes cross
+//! between them as between any two nodes. The new relay opens the link before it serves,
+//! so it has usually learned the old one's routes by the time a peer reaches it, but it
+//! never waits for them: a wedged predecessor must not hold up its replacement. The link
+//! closes once the old relay's accepted sessions have left and nothing reads through it.
+//!
+//! The two relays share the node's stats name for the length of the drain, and nothing
+//! else: each routes under its own Relay ID, which is what lets routes cross. Each
 //! serves its own sessions on its own origin, so a session is counted and named by
 //! the one that holds it. The new relay holds its stats broadcast back until the old
 //! one exits, so the node's broadcast has one identity at a time and the old one's
-//! last counters are read before the new one replaces it.
+//! last counters are read before the new one replaces it. The link leaves the old one's
+//! stats out: a collector reading them through it would hold the drain to its deadline.
 //!
 //! A relay with a predecessor still serving beside it refuses a successor: the
 //! group has room for two generations. Either relay exiting leaves the other's
@@ -32,10 +41,11 @@
 //! hello, then one byte per batch of at most
 #![cfg_attr(target_os = "linux", doc = "[`kuic_sock::fd::MAX`] descriptors,")]
 #![cfg_attr(not(target_os = "linux"), doc = "`kuic_sock::fd::MAX` descriptors,")]
-//! each batch attached to its byte, in the order the hello lists them. The new relay
-//! answers with one byte once it serves, and both hold the connection open: its end
-//! is how each learns the other exited. Both check that the peer runs as the same
-//! user.
+//! each batch attached to its byte, in the order the hello lists them. When the hello
+//! says so, one more byte follows with one end of a socket pair to run the link over;
+//! a relay from before the link never reads it. The new relay answers with one byte
+//! once it serves, and both hold the connection open: its end is how each learns the
+//! other exited. Both check that the peer runs as the same user.
 
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
@@ -107,6 +117,10 @@ const VERSION: u32 = 1;
 const TOOK: u8 = b'T';
 
 #[cfg(target_os = "linux")]
+/// The byte the successor's end of the link rides on, after every [`BATCH`].
+const LINK: u8 = b'L';
+
+#[cfg(target_os = "linux")]
 /// The byte each batch of descriptors rides on.
 const BATCH: u8 = b'F';
 
@@ -118,6 +132,10 @@ struct Hello {
 	/// Why the old relay will not hand off, in place of sockets.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	refused: Option<String>,
+	/// Whether a [`LINK`] follows the sockets, without a descriptor if it could not be sent. Not from a relay that predates the link, or
+	/// that could not open one.
+	#[serde(default)]
+	link: bool,
 	#[serde(default)]
 	sockets: Vec<Entry>,
 }
@@ -158,6 +176,8 @@ struct Group {
 	expect(dead_code, reason = "off Linux no Handoff exists to read them")
 )]
 pub(crate) struct Events {
+	/// Linked with a successor while this relay drains.
+	pub cluster: crate::cluster::Cluster,
 	/// Set once a successor took over: stop accepting and drain.
 	pub handed: tokio::sync::watch::Sender<bool>,
 	/// Dropped once no predecessor serves beside this relay.
@@ -194,8 +214,17 @@ mod imp {
 	use kuic_sock::shard;
 	use tokio::io::Interest;
 	use tokio::net::UnixStream;
+	use tokio::task::JoinSet;
 
-	use super::{BATCH, Config, Entry, Events, Hello, Role, TOOK, VERSION, serves};
+	use super::{BATCH, Config, Entry, Events, Hello, LINK, Role, TOOK, VERSION, serves};
+	use crate::cluster::{Cluster, beside::Beside};
+
+	/// The connection to the relay this one replaces.
+	struct Predecessor {
+		stream: UnixStream,
+		/// This relay's end of the link, until [`Handoff::link`] runs it.
+		link: Option<UnixStream>,
+	}
 
 	/// The sockets a starting relay binds or takes over, and the copies it keeps to
 	/// hand on in turn. Disabled without `handoff.socket`, when every method returns
@@ -209,8 +238,7 @@ mod imp {
 		exports: Vec<(Entry, Vec<OwnedFd>)>,
 		/// Steers this relay's generation of the QUIC group.
 		steering: Option<shard::Steering>,
-		/// The connection to the relay this one replaces.
-		predecessor: Option<UnixStream>,
+		predecessor: Option<Predecessor>,
 	}
 
 	impl Sockets {
@@ -248,9 +276,17 @@ mod imp {
 			};
 			same_user(&stream).context("refusing the relay at the handoff socket")?;
 
-			let (hello, fds) = receive(&stream)
+			let (hello, fds, link) = receive(&stream)
 				.await
 				.with_context(|| format!("failed to take over from the relay at {}", path.display()))?;
+			let link = match link {
+				Some(link) => {
+					let link = std::os::unix::net::UnixStream::from(link);
+					link.set_nonblocking(true)?;
+					Some(UnixStream::from_std(link).context("failed to take the handoff link")?)
+				}
+				None => None,
+			};
 			let mut fds = fds.into_iter();
 			for entry in hello.sockets {
 				let taken = fds.by_ref().take(entry.fds).collect();
@@ -261,7 +297,7 @@ mod imp {
 				sockets = ?sockets.inherited.keys().collect::<Vec<_>>(),
 				"taking over from the relay already serving"
 			);
-			sockets.predecessor = Some(stream);
+			sockets.predecessor = Some(Predecessor { stream, link });
 			Ok(sockets)
 		}
 
@@ -459,6 +495,7 @@ mod imp {
 				exports: self.exports,
 				steering: self.steering,
 				predecessor: self.predecessor,
+				links: JoinSet::new(),
 			}))
 		}
 	}
@@ -485,10 +522,27 @@ mod imp {
 		control: std::os::unix::net::UnixListener,
 		exports: Vec<(Entry, Vec<OwnedFd>)>,
 		steering: Option<shard::Steering>,
-		predecessor: Option<UnixStream>,
+		predecessor: Option<Predecessor>,
+		/// The links to the relays beside this one, which end with it.
+		links: JoinSet<()>,
 	}
 
 	impl Handoff {
+		/// Link this relay's cluster with the relay it replaces, so routes cross between
+		/// the two until that one exits. Returns without waiting for the link, and does
+		/// nothing without a predecessor that sent one.
+		pub(crate) fn link(&mut self, cluster: &Cluster) {
+			let Some(predecessor) = &mut self.predecessor else {
+				return;
+			};
+			match predecessor.link.take() {
+				Some(link) => spawn_link(&mut self.links, cluster, link, Beside::Predecessor),
+				None => tracing::warn!(
+					"the relay this one replaces sent no handoff link; sessions that stay on it may lose the cluster"
+				),
+			}
+		}
+
 		/// Take every new QUIC handshake from the relay this one replaces, while it
 		/// keeps the connections it holds. A no-op without one.
 		pub(crate) fn steer_here(&self) -> anyhow::Result<()> {
@@ -506,7 +560,7 @@ mod imp {
 				return;
 			};
 			// A predecessor gone already is noticed as the connection's end.
-			match send(predecessor, &[TOOK], &[]).await {
+			match send(&predecessor.stream, &[TOOK], &[]).await {
 				Ok(()) => tracing::info!(
 					"serving beside the relay this one replaces; it will drain once its stream listeners stop"
 				),
@@ -524,8 +578,9 @@ mod imp {
 
 		/// Serve successors and watch the relay this one replaces, for as long as
 		/// this relay runs. Only an error returns.
-		pub(crate) async fn run(self, events: Events) -> anyhow::Result<std::convert::Infallible> {
+		pub(crate) async fn run(mut self, events: Events) -> anyhow::Result<std::convert::Infallible> {
 			let Events {
+				cluster,
 				handed,
 				mut alone,
 				drain,
@@ -536,7 +591,8 @@ mod imp {
 			let mut takeover: Option<kio::clock::Instant> = None;
 			let control = tokio::net::UnixListener::from_std(self.control.try_clone()?)
 				.context("failed to serve the handoff socket")?;
-			let mut predecessor = self.predecessor.as_ref();
+			let mut links = std::mem::take(&mut self.links);
+			let mut predecessor = self.predecessor.as_ref().map(|predecessor| &predecessor.stream);
 			if predecessor.is_none() {
 				alone.take();
 			}
@@ -570,6 +626,11 @@ mod imp {
 							tracing::warn!(%err, "failed to take new handshakes back");
 						}
 					}
+					Some(ended) = links.join_next() => {
+						if let Err(err) = ended {
+							tracing::error!(%err, "handoff link stopped");
+						}
+					}
 					accepted = control.accept(), if successor.is_none() => {
 						let stream = match accepted {
 							Ok((stream, _)) => stream,
@@ -578,7 +639,7 @@ mod imp {
 								continue;
 							}
 						};
-						match self.offer(&stream, predecessor.is_some()).await {
+						match self.offer(&stream, predecessor.is_some(), &cluster, &mut links).await {
 							Ok(()) => {
 								successor = Some(stream);
 								handed.send_replace(true);
@@ -600,8 +661,15 @@ mod imp {
 			}
 		}
 
-		/// Hand every socket to the relay on `stream`, and wait until it serves.
-		async fn offer(&self, stream: &UnixStream, beside: bool) -> anyhow::Result<()> {
+		/// Hand every socket to the relay on `stream`, and wait until it serves, linking
+		/// `cluster` with it meanwhile.
+		async fn offer(
+			&self,
+			stream: &UnixStream,
+			beside: bool,
+			cluster: &Cluster,
+			links: &mut JoinSet<()>,
+		) -> anyhow::Result<()> {
 			same_user(stream)?;
 			let mut hello = Hello {
 				version: VERSION,
@@ -616,6 +684,13 @@ mod imp {
 				anyhow::bail!("refused: still serving beside the relay this one replaced");
 			}
 
+			// A relay out of descriptors can still hand its sockets on, only without the link.
+			let link = UnixStream::pair()
+				.inspect_err(
+					|err| tracing::warn!(%err, "failed to open the handoff link; sessions that stay here may lose the cluster"),
+				)
+				.ok();
+			hello.link = link.is_some();
 			hello.sockets = self.exports.iter().map(|(entry, _)| entry.clone()).collect();
 			let body = serde_json::to_vec(&hello)?;
 			send(stream, &frame(&body), &[]).await?;
@@ -629,20 +704,35 @@ mod imp {
 			}
 			tracing::info!(sockets = fds.len(), "handed every socket to the relay taking over");
 
-			let mut byte = Vec::new();
-			let mut unexpected = Vec::new();
-			match recv(stream, &mut byte, &mut unexpected).await? {
-				0 => anyhow::bail!("it exited before serving"),
-				_ if byte.first() == Some(&TOOK) => {}
-				_ => anyhow::bail!("it answered {byte:?}"),
+			if let Some((ours, theirs)) = link {
+				match send(stream, &[LINK], &[theirs.as_fd()]).await {
+					Ok(()) => spawn_link(links, cluster, ours, Beside::Successor),
+					// Such as too many descriptors in flight. The successor still waits for the byte.
+					Err(err) => {
+						tracing::warn!(%err, "failed to send the handoff link; sessions that stay here may lose the cluster");
+						send(stream, &[LINK], &[]).await?;
+					}
+				}
 			}
+
+			let mut answer = Vec::new();
+			anyhow::ensure!(
+				recv(stream, &mut answer, &mut Vec::new()).await? > 0,
+				"it exited before serving"
+			);
+			anyhow::ensure!(answer == [TOOK], "it answered {answer:?}");
 			tracing::info!("the relay that took over serves; draining");
 			Ok(())
 		}
 	}
 
+	/// Run the link with the relay `beside` this one on a task of `links`.
+	fn spawn_link(links: &mut JoinSet<()>, cluster: &Cluster, stream: UnixStream, beside: Beside) {
+		links.spawn(crate::task::boxed(cluster.clone().link_beside(stream, beside)));
+	}
+
 	/// Prefix `body` with its big-endian length.
-	fn frame(body: &[u8]) -> Vec<u8> {
+	pub(super) fn frame(body: &[u8]) -> Vec<u8> {
 		let mut framed = u32::try_from(body.len())
 			.expect("a hello fits u32")
 			.to_be_bytes()
@@ -651,8 +741,8 @@ mod imp {
 		framed
 	}
 
-	/// Read a [`Hello`] and every descriptor it lists.
-	async fn receive(stream: &UnixStream) -> anyhow::Result<(Hello, Vec<OwnedFd>)> {
+	/// Read a [`Hello`], every descriptor it lists, and the link's if one came.
+	pub(super) async fn receive(stream: &UnixStream) -> anyhow::Result<(Hello, Vec<OwnedFd>, Option<OwnedFd>)> {
 		let mut data = Vec::new();
 		let mut fds = Vec::new();
 		let hello = loop {
@@ -675,21 +765,26 @@ mod imp {
 			anyhow::bail!("it refused: {refused}");
 		}
 
-		let total: usize = hello.sockets.iter().map(|entry| entry.fds).sum();
-		let batches = total.div_ceil(kuic_sock::fd::MAX);
-		while data.len() < batches || fds.len() < total {
+		let sockets: usize = hello.sockets.iter().map(|entry| entry.fds).sum();
+		// Descriptors arrive with the byte they ride on, so every byte read is every one sent.
+		let batches = sockets.div_ceil(kuic_sock::fd::MAX) + usize::from(hello.link);
+		while data.len() < batches {
 			anyhow::ensure!(
 				recv(stream, &mut data, &mut fds).await? > 0,
-				"it closed the connection with {} of {total} sockets sent",
+				"it closed the connection with {} of {sockets} sockets sent",
 				fds.len()
 			);
 		}
-		anyhow::ensure!(fds.len() == total, "it sent {} sockets, not {total}", fds.len());
-		Ok((hello, fds))
+		let link = match hello.link && fds.len() > sockets {
+			true => fds.pop(),
+			false => None,
+		};
+		anyhow::ensure!(fds.len() == sockets, "it sent {} sockets, not {sockets}", fds.len());
+		Ok((hello, fds, link))
 	}
 
 	/// Send all of `data`, with `fds` riding on its first byte.
-	async fn send(stream: &UnixStream, mut data: &[u8], mut fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+	pub(super) async fn send(stream: &UnixStream, mut data: &[u8], mut fds: &[BorrowedFd<'_>]) -> io::Result<()> {
 		while !data.is_empty() {
 			stream.writable().await?;
 			match stream.try_io(Interest::WRITABLE, || kuic_sock::fd::send(stream.as_fd(), data, fds)) {
@@ -723,7 +818,6 @@ mod imp {
 		}
 	}
 
-	/// Resolve once the relay on `stream` is gone; never without one.
 	/// The next SIGUSR2; never without the handler.
 	async fn signaled(signal: Option<&mut tokio::signal::unix::Signal>) -> Option<()> {
 		match signal {
@@ -740,6 +834,7 @@ mod imp {
 		}
 	}
 
+	/// Resolve once the relay on `stream` is gone; never without one.
 	async fn closed(stream: Option<&UnixStream>) {
 		let Some(stream) = stream else {
 			return std::future::pending().await;
@@ -818,6 +913,10 @@ mod imp {
 	pub(crate) enum Handoff {}
 
 	impl Handoff {
+		pub(crate) fn link(&mut self, _cluster: &crate::cluster::Cluster) {
+			match *self {}
+		}
+
 		pub(crate) fn steer_here(&self) -> anyhow::Result<()> {
 			match *self {}
 		}
@@ -848,5 +947,44 @@ mod tests {
 		assert!(serves(held, "127.0.0.1:0".parse().unwrap()));
 		assert!(!serves(held, "127.0.0.1:443".parse().unwrap()));
 		assert!(!serves(held, "[::]:4443".parse().unwrap()));
+	}
+
+	/// A relay from before the link sends none, so its successor waits for none.
+	#[test]
+	fn a_hello_from_before_the_link_offers_none() {
+		let hello: Hello = serde_json::from_str(r#"{"version":1,"sockets":[]}"#).unwrap();
+		assert_eq!(hello.version, VERSION);
+		assert!(!hello.link);
+	}
+
+	/// A link whose descriptor could not be sent costs only the link: the sockets still arrive.
+	#[tokio::test]
+	async fn a_link_that_could_not_be_sent_leaves_the_sockets() {
+		use std::os::fd::AsFd;
+		for sent in [true, false] {
+			let (old, new) = tokio::net::UnixStream::pair().unwrap();
+			let (socket, link) = std::os::unix::net::UnixStream::pair().unwrap();
+			let hello = Hello {
+				version: VERSION,
+				link: true,
+				sockets: vec![Entry {
+					role: Role::Control,
+					addr: None,
+					path: None,
+					group: None,
+					fds: 1,
+				}],
+				..Default::default()
+			};
+			let body = serde_json::to_vec(&hello).unwrap();
+			imp::send(&old, &imp::frame(&body), &[]).await.unwrap();
+			imp::send(&old, &[BATCH], &[socket.as_fd()]).await.unwrap();
+			let link = [link.as_fd()];
+			imp::send(&old, &[LINK], if sent { &link } else { &[] }).await.unwrap();
+
+			let (_, sockets, link) = imp::receive(&new).await.unwrap();
+			assert_eq!(sockets.len(), 1);
+			assert_eq!(link.is_some(), sent);
+		}
 	}
 }

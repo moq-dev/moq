@@ -560,7 +560,12 @@ impl Observer {
 		if let Err(err) = session.goaway(goaway) {
 			tracing::warn!(%err, "failed to drain dialed link");
 		}
+		self.close_idle(session, deadline).await;
+	}
 
+	/// Close a link's `session` once every accepted session has left and it carries
+	/// nothing, or abort it at `deadline`.
+	async fn close_idle(&self, session: &moq_net::Session, deadline: Instant) {
 		// An accepted session counted while the link is still read holds it again, so the
 		// close starts only with none open. One counted once the close has started is left
 		// to its own GOAWAY.
@@ -665,6 +670,16 @@ impl Serving {
 		self.shutdown.drain_link(link, counted).await;
 	}
 
+	/// When this drain ends, and its count as draining until the guard drops.
+	fn start_drain(&self) -> (Instant, Option<Draining>) {
+		let deadline = self
+			.shutdown
+			.deadline()
+			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
+		let counted = matches!(self.count, Count::Open | Count::Ending(_));
+		(deadline, counted.then(|| self.shutdown.draining(deadline, self.role)))
+	}
+
 	/// Count the link once, even while a replacement is still handshaking
 	/// and the predecessor carries all the readers.
 	pub(crate) async fn drain_dialed(
@@ -677,12 +692,7 @@ impl Serving {
 		if live.is_none() && predecessor.is_none() {
 			return;
 		}
-		let deadline = self
-			.shutdown
-			.deadline()
-			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
-		let _draining =
-			matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline, self.role));
+		let (deadline, _draining) = self.start_drain();
 		tokio::join!(
 			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
 			OptionFuture::from(predecessor.map(|(old, until)| async move {
@@ -705,6 +715,16 @@ impl Serving {
 				}
 			})),
 		);
+	}
+
+	/// Drain the link to the relay serving beside this one across a handoff, as
+	/// [`drain_dialed`](Self::drain_dialed) does a neighbour's, but with no GOAWAY: that
+	/// would rank the other relay's routes as draining here too, level with those of the
+	/// peers leaving, when this relay's readers are to move onto them.
+	#[cfg(target_os = "linux")]
+	pub(crate) async fn drain_beside(&self, session: &moq_net::Session) {
+		let (deadline, _draining) = self.start_drain();
+		self.shutdown.close_idle(session, deadline).await;
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.
