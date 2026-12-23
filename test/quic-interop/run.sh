@@ -124,7 +124,8 @@ stop_runner() {
 trap 'stop_runner; harness_finish 130; exit 130' INT
 trap 'stop_runner; harness_finish 143; exit 143' TERM
 
-uv venv --quiet --python 3.12 "$HARNESS_RUN/venv"
+# The dev shell limits uv to its own Python, which is newer than 3.12.
+UV_PYTHON_PREFERENCE=managed uv venv --quiet --python 3.12 "$HARNESS_RUN/venv"
 uv pip install --quiet --python "$HARNESS_RUN/venv" -r "$DIR/requirements.txt"
 # A .pth line loads the fix: a sitecustomize would lose to the one Ubuntu's Python ships.
 purelib=$("$HARNESS_RUN/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')

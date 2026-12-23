@@ -51,7 +51,8 @@ class Rust(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name) / "repo"
-        shutil.copytree(ROOT / "sh/api-diff", self.repo / "sh/api-diff")
+        # Tests running beside this one import from here, so Python's cache files come and go.
+        shutil.copytree(ROOT / "sh/api-diff", self.repo / "sh/api-diff", ignore=shutil.ignore_patterns("__pycache__"))
         for script in ("sh/jq.sh", "sh/rs/lock-seeds.py"):
             write(self.repo / script, (ROOT / script).read_text())
 

@@ -615,10 +615,65 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06])("%s: a fill's recovery", (ve
 	});
 });
 
-// A group a fill asked for is recovered on its own, so a SUBSCRIBE_OLD naming it records no drop
-// a reader settles on meanwhile, while the rest of the run is recorded. Mirrors the Rust
-// `ServeLoop::apply_response`.
-test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", async () => {
+// Recording the OLD for a group a fill asked for is what lets a wider reader ask for it: once the
+// reader that filled it leaves, its recovery goes too, and only the record says the feed owes
+// nothing. Mirrors the Rust `an_old_group_a_fill_asked_for_is_still_owed_a_wider_reader`.
+test.each([true, false])(
+	"lite-07 a wider reader asks for what a left fill's OLD named (waits first %s)",
+	async (first) => {
+		using clock = manual();
+		const version = Version.DRAFT_07;
+		const budget = Duration.millis(1000);
+		const { subscriber, track, reader, respond, update, accept } = await subscribed(version, budget, { end: 10n });
+		await respond({ start: answer(version, 0n) });
+		for (const key of [0n, 3n]) {
+			const group = groupStream(subscriber, key);
+			group.write(`${key}.0`);
+			group.finish();
+			await group.handled;
+		}
+
+		const leaving = new AbortController();
+		const fetching = track.fetchGroup(1n, { signal: leaving.signal }).catch((err: unknown) => err);
+		const asked = update();
+		expect(await settlesWithin(asked, clock, Duration.ZERO)).toBe(true);
+		await asked;
+
+		const join = async () => {
+			const wider = track.subscribe({ ranges: [{ start: 0n, end: 3n }] }).ordered();
+			expect(await readAll(await wider.nextGroup())).toEqual(["0.0"]);
+			return wider;
+		};
+		const early = first ? await join() : undefined;
+		await respond({ old: new SubscribeOld({ start: 1n, end: 3n, maxAge: budget.asMillis() }) });
+		expect(await accept()).toBeDefined();
+		leaving.abort();
+		await fetching;
+		await settle();
+		const wider = early ?? (await join());
+		const next = wider.nextGroup();
+
+		const opening = accept();
+		expect(await settlesWithin(opening, clock, Duration.ZERO)).toBe(true);
+		const recovery = await opening;
+		if (!recovery) throw new Error("the wider reader never asked");
+		expect(await recovery.reader.u53()).toBe(StreamId.Subscribe);
+		const ask = await Subscribe.decode(recovery.reader, version);
+		await encodeSubscribeResponse(recovery.writer, { start: answer(version, 1n) }, version);
+		const arriving = groupStream(subscriber, 1n, ask.id);
+		arriving.write("1.0");
+		arriving.finish();
+		await arriving.handled;
+		expect(await readAll(await next)).toEqual(["1.0"]);
+		wider.close();
+		reader.close();
+		subscriber.close();
+	},
+);
+
+// A SUBSCRIBE_OLD settles a reader no wider than the budget it names, even on a group another
+// reader's fill asked for, while that fill still waits for its own recovery.
+test("lite-07 SUBSCRIBE_OLD settles a narrow reader, not the fetch that asked for the group", async () => {
 	using clock = manual();
 	const version = Version.DRAFT_07;
 	const budget = Duration.millis(1000);
@@ -639,8 +694,7 @@ test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", as
 
 	await respond({ old: new SubscribeOld({ start: 1n, end: 3n, maxAge: budget.asMillis() }) });
 	await settle();
-	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
-	expect(hooks.nextSettledDrop(reader, 2n, 3n)).toMatchObject({ start: 2n, end: 3n });
+	expect(hooks.nextSettledDrop(reader, 1n, 3n)).toMatchObject({ start: 1n, end: 3n });
 
 	// START and OLD may arrive in separate reads. Only the latter names the refusal.
 	const recovery = await accept();

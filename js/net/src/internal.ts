@@ -1035,6 +1035,8 @@ export interface ResumeSource {
 	lowestHeld(from: bigint, below: bigint, servable: boolean): Held | undefined;
 	/** The serving copy's newest actual object, including metadata retained past cache eviction. */
 	objectLargest(): Position | undefined;
+	/** How far the serving copy was written; see `hooks.written`. */
+	written(): Position | undefined;
 	/** The serving copy's largest location now, and whether it can still advance. */
 	peekLargest(): { largest?: Position; ended: boolean };
 	/** Whether `position` is the serving copy's largest and its group ended there. */
@@ -1106,6 +1108,11 @@ export interface FillStarts {
 /** The first group an exclusive track end excludes whole: one past the last group that may exist. */
 export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
+}
+
+/** Whether `a` is past `b`. */
+export function after(a: Position, b: Position): boolean {
+	return a.group > b.group || (a.group === b.group && a.frame > b.frame);
 }
 
 /** What a copy owes of a run of one group's frames. Mirrors the Rust `Debt`. */
@@ -1595,6 +1602,11 @@ interface Hooks {
 	lowestHeld: (subscriber: Subscriber, from: bigint, below: bigint, servable: boolean) => Held | undefined;
 	/** The newest actual object received or reported upstream, independent of cache retention. */
 	objectLargest: (subscriber: Subscriber) => Position | undefined;
+	/**
+	 * How far a subscriber's track was written, rather than reported: its newest group, at the count
+	 * of frames it reached, whatever the cache still holds. Mirrors the Rust `track::Consumer::written`.
+	 */
+	written: (subscriber: Subscriber) => Position | undefined;
 	/** Call `fn` with a group's frame count now and on every change; assigned by `group.ts`. */
 	groupProgress: (group: GroupProducer, fn: (total: number) => void) => Dispose;
 	/**

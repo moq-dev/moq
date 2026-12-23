@@ -4595,10 +4595,12 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 }
 
 /// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
-/// this route cannot prove the track's end, so another one is asked, and the session stays up.
+/// only this subscription forgot, so the same route may still serve the rest on a fresh one, and
+/// the session stays up. Not `Unroutable`, which would leave the readers waiting for a route
+/// change that a relay with one route never sees.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Stream(crate::StreamError::Unroutable)
+	Error::Stream(crate::StreamError::Cancel)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -7521,24 +7523,18 @@ impl ServeLoop {
 			}
 			// Lite-07 judged it stale, recorded under the max age the drop names it judged under.
 			// A reader no wider settles on it; a wider one asks for the group on a request of its
-			// own, since this subscription never delivers it. A key already skipped stays skipped,
-			// and one whose group arrived keeps it. A group a fill asked for is recovered on its
-			// own, so the copy does not record it given up meanwhile.
+			// own, since this subscription never delivers it. That holds for a group a fill asked for
+			// too: its recovery ends with that fill's readers, and left unrecorded it would look owed
+			// by the live feed to the readers after them. A key already skipped stays skipped, and one
+			// whose group arrived keeps it.
 			lite::SubscribeResponse::Old(old) => {
 				let groups = old.groups.clone();
 				for groups in tail::name(&active.tail, groups, Verdict::Old) {
 					if let Ok(mut tail) = active.tail.write() {
 						tail.account(groups.clone(), serve.subscriber.runtime.now());
 					}
-					let mut given = rangemap::RangeSet::new();
-					given.insert(groups.clone());
-					for asked in active.fill_groups.overlapping(&groups) {
-						given.remove(asked.clone());
-					}
-					for given in given.iter() {
-						self.serving
-							.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
-					}
+					self.serving
+						.give_up(groups.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
 					self.range_fills.refuse(groups, Refusal::Stale);
 				}
 			}

@@ -427,11 +427,11 @@
         "rust-overlay": "rust-overlay_7"
       },
       "locked": {
-        "lastModified": 1797567775,
-        "narHash": "sha256-OIlOnuiYSkASGF365KQEvQeh33Wt0Go4UDkK65PN5QQ=",
+        "lastModified": 1797974196,
+        "narHash": "sha256-ob6ryZ8TgW7Kc2UD6TZYXHOMDkv5mYvB+BuJsSa1EQ8=",
         "owner": "kixel-ai",
         "repo": "swole",
-        "rev": "dc67ef933194382d70d72ed3d4ba84b798dde203",
+        "rev": "0cc50d407c662049f350a50a5abe9fd65b2dbdea",
         "type": "github"
       },
       "original": {
