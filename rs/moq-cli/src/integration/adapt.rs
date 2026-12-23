@@ -324,20 +324,21 @@ impl Frames {
 		kio::clock::timeout(timeout, reading).await.is_ok()
 	}
 
-	/// The [`mean`] frame size once `settled` accepts one measured from now on, or the last
-	/// one measured if none is within [`TIMEOUT`].
-	async fn settle(&mut self, settled: impl Fn(usize) -> bool) -> Option<usize> {
+	/// The [`mean`] frame size once `settled` accepts one measured from now on, or as an error the
+	/// last one measured if none is within [`TIMEOUT`].
+	async fn settle(&mut self, settled: impl Fn(usize) -> bool) -> Result<usize, Option<usize>> {
 		let start = Instant::now();
 		let mut last = None;
-		self.until(TIMEOUT, |frames, now| {
-			let at = now.saturating_duration_since(start);
-			if at >= WINDOW {
-				last = mean(frames, start, at);
-			}
-			last.is_some_and(&settled)
-		})
-		.await;
-		last
+		let accepted = self
+			.until(TIMEOUT, |frames, now| {
+				let at = now.saturating_duration_since(start);
+				if at >= WINDOW {
+					last = mean(frames, start, at);
+				}
+				last.is_some_and(&settled)
+			})
+			.await;
+		last.filter(|_| accepted).ok_or(last)
 	}
 }
 
@@ -461,29 +462,27 @@ async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: View
 	let mut slow_audio = slow.audio().await;
 	// Long enough for the slow session's estimate to find the bottleneck.
 	kio::clock::sleep(SETTLE).await;
-	let alone = video.settle(|size| size > full).await;
-	assert!(slow_audio.arrivals.try_recv().is_ok(), "the slow viewer heard nothing");
+	// Stops at the first stage to fail, so the report comes before nextest's time limit.
+	let stages = async {
+		let alone = (video.settle(|size| size > full).await)
+			.map_err(|last| format!("a viewer of the audio alone slowed the video to {last:?}"))?;
+		if slow_audio.arrivals.try_recv().is_err() {
+			return Err("the slow viewer heard nothing".to_string());
+		}
 
-	let slow_video = slow.video().await;
-	let shared = video.settle(|size| alone.is_some_and(|alone| size * 2 < alone)).await;
-	drop((slow_audio, slow_video, slow));
-	let left = video.settle(|size| size > full).await;
-
+		let slow_video = slow.video().await;
+		(video.settle(|size| size * 2 < alone).await)
+			.map_err(|last| format!("the encoder never lowered for both viewers: from {alone} to {last:?}"))?;
+		drop((slow_audio, slow_video, slow));
+		(video.settle(|size| size > full).await)
+			.map_err(|last| format!("the encoder never recovered: {last:?} of {alone}"))?;
+		Ok(())
+	};
+	let stages = stages.await;
 	let published = publisher.stop().await;
-	let report = format!("mean frame bytes: alone {alone:?}, shared {shared:?}, left {left:?}\n{published}");
-	println!("{report}");
-	assert!(
-		alone.is_some_and(|alone| alone > full),
-		"a viewer of the audio alone slowed the video: {report}"
-	);
-	assert!(
-		shared.zip(alone).is_some_and(|(shared, alone)| shared * 2 < alone),
-		"the encoder never lowered for both viewers: {report}"
-	);
-	assert!(
-		left.is_some_and(|left| left > full),
-		"the encoder never recovered: {report}"
-	);
+	if let Err(failed) = stages {
+		panic!("mean frame bytes, {full} being full: {failed}\n{published}");
+	}
 }
 
 #[test]
