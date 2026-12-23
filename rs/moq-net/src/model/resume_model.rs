@@ -1469,6 +1469,34 @@ fn a_route_yet_to_send_a_group_owes_what_the_dead_one_lost() {
 	}
 }
 
+/// The replacing route gives the lost group up before its feed sends one, so the reader waits no
+/// more: it reports the gap and hands out the whole one above.
+#[test]
+fn a_group_the_next_route_gives_up_holds_nothing_above_it() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 2);
+		unread().await;
+		model.join(0, HISTORY).await.unwrap();
+		model.write(0, 2, 0, usize::MAX);
+		model.settle().await.unwrap();
+		model.up(0, 0);
+		model.settle().await.unwrap();
+		model.write(0, 2, 1, 1);
+		model.write(0, 2, 2, usize::MAX);
+		model.down(0, 2);
+		let standby = model.identities[0].routes[0].as_mut().unwrap();
+		standby.track.start_resolved(2).unwrap();
+		standby.track.give_up(1..2, track::Hole::Drop);
+		standby.given_up.insert(1);
+		for _ in 0..3 {
+			unread().await;
+			model.poll(0).unwrap();
+		}
+		assert_eq!(model.readers[0].as_ref().unwrap().handed, [0, 2]);
+	});
+}
+
 /// With no route left to ask, what the last one held whole still goes out before its error.
 #[test]
 fn the_last_route_to_die_hands_out_what_it_holds() {

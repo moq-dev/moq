@@ -1195,21 +1195,32 @@ impl Reader {
 		open
 	}
 
-	/// Whether the serving route died with a group from `floor` below `key` that the reader is
+	/// Whether the serving route died with a group from `floor` below `first` that the reader is
 	/// still owed within its budget: the route replacing it is asked for that group, so an
-	/// ordered read waits for the switch rather than pass it. Parks `waiter` until the budget
-	/// gives the group up; the caller parks on the route.
-	fn died_owing_below(&mut self, floor: u64, key: u64, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
+	/// ordered read waits for the switch rather than pass it. Judged on the dead copy and on the
+	/// one offering `first`, since the dead one may hold nothing newer. Parks `waiter` until the
+	/// budget gives the group up; the caller parks on the route.
+	fn died_owing_below(&mut self, floor: u64, first: &Candidate, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
 		let died = (self.copies.last()).is_some_and(|copy| !copy.replaced && copy_failed(&copy.track));
 		if !died || self.route.end().is_some() {
 			return false;
 		}
 		let (start, cap) = self.groups;
-		let open = self.open_in(floor.max(start)..key.min(cap.unwrap_or(u64::MAX)), delivered, waiter);
+		let below = floor.max(start)..first.key().min(cap.unwrap_or(u64::MAX));
+		let open = self.open_in(below, delivered, waiter);
 		let budget = self.budget();
 		let serving = self.serving();
-		(open.iter().flat_map(|gap| budget.runs(gap.clone())))
-			.any(|(run, budget)| !serving.stale(run.start, budget, waiter))
+		let offering = Serving {
+			track: (self.copies.iter())
+				.find(|copy| Arc::ptr_eq(&copy.lease, &first.lease))
+				.map(|copy| &copy.track),
+			..serving
+		};
+		// By its newest key, since an older one may be past the budget alone.
+		(open.iter().flat_map(|gap| budget.runs(gap.clone()))).any(|(run, budget)| {
+			let key = run.end - 1;
+			!serving.stale(key, budget, waiter) && !offering.stale(key, budget, waiter)
+		})
 	}
 
 	/// Whether a fill in `waiting`, each one whose read waits on its route this pass,
@@ -1617,7 +1628,7 @@ impl Reader {
 				if !resumed && self.resumed.is_some() && self.window().floor().is_some() {
 					return None;
 				}
-				if self.died_owing_below(floor, first.key(), delivered, waiter) {
+				if self.died_owing_below(floor, &first, delivered, waiter) {
 					self.withheld = Some(first.key());
 					return Some(Poll::Pending);
 				}

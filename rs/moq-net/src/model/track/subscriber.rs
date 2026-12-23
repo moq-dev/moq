@@ -669,11 +669,7 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
-		// The time it reads from is not placed yet, so nothing here is asked of a fill.
-		if !state.outcome.is_released()
-			&& cursor.filter.refused.is_none()
-			&& (cursor.filter.window.unresolved_in(..groups.end).next()).is_some()
-		{
+		if cursor.awaits_time(&state, groups.end, waiter) {
 			return true;
 		}
 		// The read parked before the groups it holds from `reached` on, on a key the caller may
@@ -1088,10 +1084,11 @@ impl Subscriber {
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
 			})
 		};
-		// The arrival walk never reaches a group a fill brought.
-		let reached = || {
-			(cursor.reached.filter(|key| eligible(*key)))
-				.is_some_and(|key| state.data.lookup.get(&key).is_some_and(Slot::serves_end))
+		// A group a fill brought never arrives, so only a key-order walk reaches it.
+		let ahead = || {
+			cursor.key_order
+				&& (state.walk(floor.max(cursor.next_key), unread.end, &cursor.filter.window))
+					.any(|slot| eligible(slot.group.start))
 		};
 		state.readable()
 			&& (state.arrivals_from(cursor.index).any(|entry| {
@@ -1101,7 +1098,7 @@ impl Subscriber {
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
-			}) || owed() || reached())
+			}) || owed() || ahead())
 	}
 
 	/// The keys that landed on this copy since the last call, below `below`.

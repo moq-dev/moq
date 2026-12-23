@@ -2700,43 +2700,10 @@ impl Cursor {
 		if self.filter.window.is_settled() || self.filter.window.unresolved_in(times.clone()).next().is_none() {
 			return Poll::Ready(false);
 		}
-		let window = &self.filter.window;
 		let waited = std::cell::RefCell::new(Vec::new());
 		let closed = self
 			.poll(waiter, |state| {
-				waited.borrow_mut().clear();
-				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
-				let grace = state.arrival_grace();
-				for time in window.unresolved_in(floor..times.end) {
-					if state.answered_empty(time) {
-						continue;
-					}
-					// A verdict or drift can rule out later arrivals, but cannot place a time
-					// past an unread group we already hold. Only the last start by it can match.
-					if let Some((&key, slot)) = state.data.lookup.range(floor..=time).next_back()
-						&& slot.serves_end()
-					{
-						let end = slot.end().or_else(|| state.key_after(key));
-						if end.is_none_or(|end| end > time) && window.may_hold(key, end) {
-							waited.borrow_mut().push(time);
-							continue;
-						}
-					}
-					if state.data.upstream.anchors.received() {
-						let keys = floor..time.saturating_add(1);
-						let Some(folds) = state.unaccounted(keys, drift, grace, self.misses.as_deref()) else {
-							continue;
-						};
-						if let Some(folds) = folds {
-							state.cache.watch_wall(folds, waiter);
-						}
-					}
-					if state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter) {
-						continue;
-					}
-					waited.borrow_mut().push(time);
-				}
+				*waited.borrow_mut() = self.waiting_times(state, times.clone(), drift, waiter);
 				Poll::<Result<()>>::Pending
 			})
 			.is_ready();
@@ -2754,6 +2721,63 @@ impl Cursor {
 			return Poll::Ready(true);
 		}
 		Poll::Pending
+	}
+
+	/// The time starts in `times` a read from `times.start` waits on, as [`Self::poll_time_start`]
+	/// describes. Parks `waiter` on the grace or the budget giving one up.
+	fn waiting_times(
+		&self,
+		state: &TrackState,
+		times: ops::Range<u64>,
+		drift: &Drift,
+		waiter: &kio::Waiter,
+	) -> Vec<u64> {
+		let window = &self.filter.window;
+		// An unjudgeable old gap cannot hold a finite read, as for an owed group.
+		let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
+		let grace = state.arrival_grace();
+		let mut waited = Vec::new();
+		for time in window.unresolved_in(floor..times.end) {
+			if state.answered_empty(time) {
+				continue;
+			}
+			// A verdict or drift can rule out later arrivals, but cannot place a time
+			// past an unread group we already hold. Only the last start by it can match.
+			if let Some((&key, slot)) = state.data.lookup.range(floor..=time).next_back()
+				&& slot.serves_end()
+			{
+				let end = slot.end().or_else(|| state.key_after(key));
+				if end.is_none_or(|end| end > time) && window.may_hold(key, end) {
+					waited.push(time);
+					continue;
+				}
+			}
+			if state.data.upstream.anchors.received() {
+				let keys = floor..time.saturating_add(1);
+				let Some(folds) = state.unaccounted(keys, drift, grace, self.misses.as_deref()) else {
+					continue;
+				};
+				if let Some(folds) = folds {
+					state.cache.watch_wall(folds, waiter);
+				}
+			}
+			if state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter) {
+				continue;
+			}
+			waited.push(time);
+		}
+		waited
+	}
+
+	/// Whether an ordered read here waits on a time start below `end`, which is not placed yet, so
+	/// no group it covers is asked of a fill.
+	pub(super) fn awaits_time(&self, state: &TrackState, end: u64, waiter: &kio::Waiter) -> bool {
+		if self.filter.refused.is_some() || state.outcome.is_released() || self.filter.window.is_settled() {
+			return false;
+		}
+		let from = self.next_key.max(self.floor());
+		let drift = self.drift(state, &self.servable, self.filter.window.budget());
+		from < end && !self.waiting_times(state, from..end, &drift, waiter).is_empty()
 	}
 
 	/// Pending while a time start below `end` holds a gap there as [`Self::poll_time_start`]
