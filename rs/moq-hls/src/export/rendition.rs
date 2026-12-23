@@ -727,6 +727,8 @@ pub struct Rendition {
 	clock: Option<Clock>,
 	/// This rendition's window over its segments.
 	live: Arc<segments::Producer>,
+	/// The max age of its media track, once its info is known; `None` before, or without one.
+	max_age: Mutex<Option<Duration>>,
 	/// What every rendition of the broadcast shares: discontinuity counts and the run.
 	fanout: Arc<renditions::Fanout>,
 	/// Follows the media track's groups into [`live`](Self::live); ends when the rendition drops.
@@ -1099,6 +1101,7 @@ impl Rendition {
 			part_target: part_target(interval, config.framerate),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
+			max_age: Mutex::default(),
 			fanout,
 			watcher: Mutex::default(),
 			claim: kio::Producer::default(),
@@ -1156,6 +1159,7 @@ impl Rendition {
 			),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
+			max_age: Mutex::default(),
 			fanout,
 			watcher: Mutex::default(),
 			claim: kio::Producer::default(),
@@ -1324,9 +1328,10 @@ impl Rendition {
 
 	/// The predecessors' rows listed ahead of `own`, oldest first, each with its identity.
 	///
-	/// They are trimmed as one window with `own`, as if one identity had listed them all. Rows
-	/// before a jump in the numbering are dropped, as a skip clears one identity's window. A
-	/// predecessor none of whose rows is left is released once it can list no other.
+	/// They are trimmed as one window with `own`, as if one identity had listed them all, and up to
+	/// the last whose media its own track may expire. Rows before a jump in the numbering are
+	/// dropped, as a skip clears one identity's window. A predecessor none of whose rows is left is
+	/// released once it can list no other.
 	fn inherited(&self, own: &[segments::Row]) -> Vec<(Arc<Rendition>, segments::Row)> {
 		let lineage = self.lineage();
 		if lineage.is_empty() {
@@ -1354,7 +1359,16 @@ impl Rendition {
 		let numbers: Vec<_> = rows.iter().map(|(_, row)| row.segment).collect();
 		let mut trimmed = broken(&numbers, inherited);
 		rows.drain(..trimmed);
-		let window = self.fanout.window;
+		// Another track may serve its rows for less long than those before them.
+		let expired = rows
+			.back()
+			.and_then(|(_, newest)| {
+				rows.iter().take(rows.len() - 1).rposition(|(rendition, row)| {
+					let expiry = rendition.as_ref().and_then(|rendition| rendition.expiry());
+					expiry.is_some_and(|expiry| expiry.passes(row, newest))
+				})
+			})
+			.map_or(0, |last| trimmed + last + 1);
 		while trimmed < inherited {
 			let rest = match rows.get(1) {
 				Some((_, second)) => rows
@@ -1365,7 +1379,7 @@ impl Rendition {
 					.saturating_sub(super::span(second.pts)),
 				None => Duration::ZERO,
 			};
-			if !segments::evicts(window, rows.len(), rest) {
+			if trimmed >= expired && !segments::evicts(self.fanout.window, rows.len(), rest) {
 				break;
 			}
 			rows.pop_front();
@@ -1391,6 +1405,15 @@ impl Rendition {
 			self.lineage_mut().release(&released);
 		}
 		rows
+	}
+
+	/// When its track stops serving what it lists, if ever.
+	fn expiry(&self) -> Option<segments::Expiry> {
+		let max_age = *self.max_age.lock().expect("max age lock poisoned");
+		max_age.map(|max_age| segments::Expiry {
+			max_age,
+			segment: self.segment,
+		})
 	}
 
 	/// Advertise `target_duration` seconds as `EXT-X-TARGETDURATION`: the one this rendition's
@@ -1454,7 +1477,17 @@ impl Rendition {
 	/// List a burst of segments under one write lock, unless the bound sibling ended.
 	fn push_all(&self, rows: Vec<segments::Row>) {
 		if !rows.is_empty() && self.media.admits(&self.live) {
-			self.live.push_all(rows, self.fanout.window);
+			let shortened = self.live.shortened();
+			self.live.push_all(rows, self.fanout.window, self.expiry());
+			if !shortened && self.live.shortened() {
+				tracing::warn!(
+					rendition = %self.name,
+					window = ?self.fanout.window,
+					max_age = ?self.expiry().map(|expiry| expiry.max_age),
+					segments = self.live.window().segments.len(),
+					"the track's max age can't serve the whole playlist window; listing fewer segments"
+				);
+			}
 			// Release the predecessors this push slid out, even with nobody rendering.
 			if !self.lineage().is_empty() {
 				self.inherited(&self.live.window().segments);
@@ -2069,7 +2102,14 @@ impl Rendition {
 			})
 			// A zero-duration segment cannot be requested by DASH timing.
 			.filter(|(_, d)| *d > 0)
-			.collect();
+			.collect::<Vec<_>>();
+		let depth = match self.live.shortened() {
+			// It lists less than the window for good, so only what it lists may be sought.
+			true => segments.last().map_or(Duration::ZERO, |(t, d)| {
+				Duration::from_millis(t + d - segments[0].0).min(self.fanout.window)
+			}),
+			false => self.fanout.window,
+		};
 		let (framerate, sample_rate, channel_count) = match &self.config {
 			Config::Video(_) => (self.metadata().framerate, None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
@@ -2090,6 +2130,7 @@ impl Rendition {
 			timescale: TIMESCALE,
 			segments,
 			ended,
+			depth,
 			tag,
 			init: init.hash.clone(),
 			generation: run.generation.clone(),
@@ -4223,6 +4264,7 @@ impl WatchMedia {
 						}));
 					};
 					let info = ready!(track.info().into_inner().poll_ok(waiter))?;
+					*rendition.max_age.lock().expect("max age lock poisoned") = info.max_age;
 					self.source = Some(GroupTrack {
 						broadcast: broadcast.clone(),
 						track: track.clone().unmetered(),

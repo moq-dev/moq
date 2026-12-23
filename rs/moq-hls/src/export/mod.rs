@@ -196,9 +196,10 @@ impl<'a> IntoIterator for &'a Sources {
 pub struct Config {
 	/// Minimum duration of media listed in each rendition's playlist window. Older segments are
 	/// evicted once the remaining ones still cover this span. Past 256 segments they are evicted
-	/// however short they are. Keep it within the media's max age and the publisher's own cache
-	/// retention, since a segment is fetched from there when it is first requested. It also caps
-	/// segment `Cache-Control: max-age`.
+	/// however short they are. A track whose max age can't serve that much lists less, so no listed
+	/// segment expires, while a recording still keeps this much. Keep it within the publisher's own
+	/// cache retention, since a segment is fetched from there when it is first requested. It also
+	/// caps segment `Cache-Control: max-age`.
 	///
 	/// A durable archive gets the same window: a live playlist stays bounded however much its store
 	/// retains.
@@ -759,12 +760,18 @@ impl Broadcaster {
 			}
 		}
 
+		// Every representation shares one depth, so advertise what the shortest live one still lists.
+		let window = representations()
+			.filter(|rep| !rep.ended && !rep.segments.is_empty())
+			.map(|rep| rep.depth)
+			.min()
+			.unwrap_or_else(|| self.renditions.window());
 		let body = mpd::render_manifest(
 			&mpd::Manifest {
 				identity: self.token.clone(),
 				availability_start,
 				publish: self.clock.wall(),
-				window: self.renditions.window(),
+				window,
 				finished,
 				video,
 				audio,
@@ -1058,6 +1065,7 @@ mod tests {
 	mod parts;
 	mod sparse;
 	mod stalled;
+	mod window;
 
 	use moq_net::frame::Frame;
 	/// Create a group whose first frame is `frame`, in the legacy hang framing.

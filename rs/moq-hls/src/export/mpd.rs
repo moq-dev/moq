@@ -55,6 +55,9 @@ pub(crate) struct Representation {
 	/// Whether this rendition's window has ended (the broadcast finished). Not rendered;
 	/// [`Manifest`] callers use it to pick static vs dynamic.
 	pub ended: bool,
+	/// How far back its live timeline stays available. Not rendered; [`Manifest`] callers use it to
+	/// pick [`Manifest::window`].
+	pub depth: Duration,
 	/// The init segment's content hash (`init.{init}.mp4`).
 	pub init: String,
 	/// The [`tag`](super::segments::tag) of the record track numbering the segments.
@@ -72,7 +75,7 @@ pub(crate) struct Manifest {
 	pub availability_start: Option<Wall>,
 	/// When this render happened (`MPD@publishTime`, dynamic only).
 	pub publish: Wall,
-	/// The playlist window (`MPD@timeShiftBufferDepth`, dynamic only).
+	/// The shortest depth of the live representations (`MPD@timeShiftBufferDepth`, dynamic only).
 	pub window: Duration,
 	/// The broadcast ended: render a `static` presentation instead of a `dynamic` one.
 	pub finished: bool,
@@ -317,6 +320,7 @@ mod tests {
 			timescale: 1000,
 			segments,
 			ended,
+			depth: Duration::from_secs(16),
 			init: "0123abcd".into(),
 			tag: "ab12cd34".into(),
 			generation: None,
@@ -343,6 +347,7 @@ mod tests {
 			timescale: 1000,
 			segments,
 			ended,
+			depth: Duration::from_secs(16),
 			init: "4567cdef".into(),
 			tag: "ab12cd34".into(),
 			generation: None,

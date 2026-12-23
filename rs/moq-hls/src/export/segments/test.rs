@@ -74,7 +74,7 @@ fn push_all_commits_post_pause_gap_burst_atomically() {
 		for round in 0..32u64 {
 			let first = base + round * (MAX_SEGMENTS as u64 + 1_000);
 			let burst = (first..first + MAX_SEGMENTS as u64).map(|seg| gap_row(seg, seg * 2_000, 2_000));
-			live.push_all(burst, window);
+			live.push_all(burst, window, None);
 		}
 		base += 31 * (MAX_SEGMENTS as u64 + 1_000);
 		done.store(true, Ordering::Release);

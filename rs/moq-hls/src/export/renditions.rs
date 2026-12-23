@@ -243,8 +243,7 @@ impl kio::Task for Unmetered {
 pub(crate) struct Fanout {
 	pub(super) lazy: bool,
 	pub(super) named: bool,
-	/// The playlist window duration every rendition's window is trimmed to (see
-	/// [`Config::window`](super::Config::window)).
+	/// The window recordings keep and playlists list, as far as their track's max age serves it (see [`Config::window`](super::Config::window)).
 	pub(super) window: Duration,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
@@ -300,7 +299,7 @@ impl Producer {
 		self.fanout.clone()
 	}
 
-	/// The playlist window duration every rendition's window is trimmed to.
+	/// The configured window (see [`Config::window`](super::Config::window)).
 	pub fn window(&self) -> Duration {
 		self.fanout.window
 	}
