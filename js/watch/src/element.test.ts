@@ -75,6 +75,22 @@ test("only an explicit DVR mode starts in history", () => {
 	expect(() => parseMode("")).toThrow("mode");
 });
 
+test("speed defaults to one and rejects non-positive or non-finite values", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	try {
+		expect(el.speed).toBe(1);
+		for (const value of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => (el.speed = value)).toThrow("speed");
+		}
+		el.speed = 2;
+		expect(el.speed).toBe(2);
+	} finally {
+		el.close();
+	}
+});
+
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");

@@ -270,8 +270,13 @@ export class Decoder {
 	// Which subscription the ring's buffered samples came from. See #runDecoder.
 	#handover = new Handover();
 
-	// The broadcast identity the ring's timeline belongs to. See #runDecoder.
-	#stream?: Moq.Broadcast.Consumer["closed"];
+	// The broadcast the ring's timeline belongs to, and the `closed` of the handle that read it. See
+	// #runDecoder.
+	#stream?: {
+		path: Moq.Path.Valid;
+		identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+		closed: Moq.Broadcast.Consumer["closed"];
+	};
 
 	#signals = new Effect();
 	#phase = new Signal<Phase>({ kind: "stopped" });
@@ -721,28 +726,29 @@ export class Decoder {
 			current.key.id === track &&
 			current.identity === key &&
 			current.order === order &&
-			this.#stream === active.closed
+			this.#stream?.closed === active.closed
 		)
 			return;
 		// A seek leaves everything the ring holds behind.
 		const moved = !!current?.refill !== dvr || current?.origin !== origin;
 		if (current && moved) this.reset();
-		if (this.#stream !== active.closed || current?.order !== order || moved) this.#stopActive();
+		if (this.#stream?.closed !== active.closed || current?.order !== order || moved) this.#stopActive();
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
-		// Every handle to one identity shares `closed`, so it identifies the identity where the
-		// handle itself does not.
-		if (this.#stream !== undefined && this.#stream !== active.closed) {
+		// A handle released while stopped comes back as another one of the same identity.
+		const stream = { path: active.path, identity: active.identity ?? active.closed, closed: active.closed };
+		const previous = this.#stream;
+		this.#stream = stream;
+		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
 			this.sync.reset();
 			this.reset();
-		} else if (this.#stream !== undefined && phase.kind === "stopped") {
+		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
 			this.reset();
 		}
-		this.#stream = active.closed;
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
