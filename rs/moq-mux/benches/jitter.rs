@@ -1,5 +1,5 @@
-//! The jitter buffer's clock steering swept over track count and how many floors the rate
-//! window holds.
+//! The jitter buffer swept over track count and a second dimension: how many floors the rate
+//! window holds, or how many frames each track has queued.
 //!
 //! Run with `cargo bench -p moq-mux --bench jitter`.
 use std::fmt;
@@ -200,6 +200,75 @@ fn jitter_admission(case: Case) -> usize {
 		}
 		read
 	})
+}
+
+/// How many frames [`jitter_jump`] pushes.
+const LAGGING: u64 = 64;
+
+/// How many 20 ms frames [`frame`] puts in a group.
+const GROUP: u64 = 5;
+
+fn frame(at: kio::clock::Instant, decode: u64, restart: u64) -> jitter::Arrival<()> {
+	jitter::Arrival {
+		arrived: at,
+		read: at,
+		deadline_floor: None,
+		decode: Timestamp::from_millis(decode).unwrap().try_into().unwrap(),
+		restart,
+		sync: decode.is_multiple_of(GROUP * 20),
+		leading: false,
+		bytes: 0,
+		delivered: Default::default(),
+		item: (),
+	}
+}
+
+/// Every track but track 0 has crossed a timestamp jump, with `n` frames queued past it.
+fn jumped(case: Case) -> jitter::Buffer<u16, ()> {
+	let Case { tracks, n: frames } = case;
+	RUNTIME.block_on(async {
+		let delay = Duration::from_millis(500);
+		let mut buffer = jitter::Buffer::new(delay);
+		buffer.expect(0..=tracks);
+		let start = kio::clock::now();
+		for track in 0..=tracks {
+			buffer.push(track, frame(start, 0, 0)).unwrap();
+		}
+		tokio::time::advance(delay).await;
+		while buffer.poll_next(&kio::Waiter::noop()).is_ready() {}
+		let now = kio::clock::now();
+		// The first group chooses the clock past the jump, and the rest queue on it.
+		for queued in [0..GROUP + 1, GROUP + 1..frames] {
+			for track in 1..=tracks {
+				for next in queued.clone() {
+					let push = buffer.push(track, frame(now, 100_000 + next * 20, 1)).unwrap();
+					assert_eq!(push, jitter::Push::Queued);
+				}
+			}
+			assert!(buffer.poll_next(&kio::Waiter::noop()).is_pending());
+		}
+		assert_eq!(buffer.dropped() + buffer.trimmed(), 0);
+		buffer
+	})
+}
+
+/// The track that has not reached the jump yet sends on, still on the clock before it.
+#[bench(args = cases([16, 256, 1_024]), setup = jumped)]
+fn jitter_jump(mut buffer: jitter::Buffer<u16, ()>) -> jitter::Buffer<u16, ()> {
+	RUNTIME.block_on(async {
+		let now = kio::clock::now();
+		for next in 0..LAGGING {
+			let push = buffer.push(0, frame(now, 300 + next, 0)).unwrap();
+			assert_eq!(push, jitter::Push::Queued);
+		}
+		let decode = Timestamp::from_millis(300).unwrap().try_into().unwrap();
+		let due = buffer.projected(&0, 0, decode);
+		assert!(
+			due.is_some() && due == buffer.at(0, decode),
+			"left the clock before the jump"
+		);
+	});
+	buffer
 }
 
 fn main() {
