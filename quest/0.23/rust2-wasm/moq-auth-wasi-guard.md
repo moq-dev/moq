@@ -13,14 +13,14 @@ Decided 2026-12-21 (maintainer, `/quest-import` of [#12796](https://github.com/m
 
 ### Context
 
-[moq-dev/moq#12760](https://github.com/moq-dev/moq/pull/12760) added the `wasm32-wasip1` guard for the other six Phase 1 browser crates (`qmux`, `moq-stats`, `moq-net`, `hang`, `moq-json`, `moq-msf`) in `sh/rs/select.sh:439` and `sh/rs/cross-lint.sh:60-81`, leaving `moq-auth` out because `jsonwebtoken` (`Cargo.toml:114`, `rs/moq-auth/Cargo.toml:44`, resolved to `12.0.0` in `Cargo.lock:3496-3510`) pulls `js-sys` unconditionally on `wasm32`, which trips `sh/rs/cross-lint.sh`'s browser-binding exclusion check.
+[moq-dev/moq#12760](https://github.com/moq-dev/moq/pull/12760) added the `wasm32-wasip1` guard for the other six Phase 1 browser crates (`qmux`, `moq-stats`, `moq-net`, `hang`, `moq-json`, `moq-msf`) as `sh/rs/cross-lint.sh --wasm`, which Nightly's Features job runs as `just rs wasm`, leaving `moq-auth` out because `jsonwebtoken` (`Cargo.toml:114`, `rs/moq-auth/Cargo.toml:44`, resolved to `12.0.0` in `Cargo.lock:3496-3510`) pulls `js-sys` unconditionally on `wasm32`, which trips `sh/rs/cross-lint.sh`'s browser-binding exclusion check.
 
 ### Steps
 
 1. Once a `jsonwebtoken` release excluding `target_os = "wasi"` from its `js-sys` dependency ships on crates.io, bump `jsonwebtoken` in `Cargo.toml` / `Cargo.lock` (refreshing `rs/workspace-hack/Cargo.toml` via `cargo hakari generate` and `rs/Cargo.nix` via `just rs cargo-nix` as needed).
-2. Add `moq-auth` to the `wasm=(...)` crate list in `sh/rs/select.sh:439` and include `moq-auth` in the `modes+=(async)` case in `sh/rs/cross-lint.sh:66-69`.
+2. In `sh/rs/cross-lint.sh`'s `--wasm` branch, add `moq-auth` to the default crate list and to the `modes+=(async)` case.
 3. Fix any `wasm32-wasip1` Clippy or dependency issues in `rs/moq-auth` under both `--no-default-features` and `--no-default-features --features async`.
-4. Verify `sh/rs/cross-lint.sh --wasm moq-auth` and `just ci` pass.
+4. Verify `just rs wasm` and `just ci` pass.
 
 Public API: none. Wire: none.
 

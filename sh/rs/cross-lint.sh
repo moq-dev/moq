@@ -14,7 +14,11 @@
 # natively, but never run clippy on them, so a lint in platform-gated test or
 # bench code goes unchecked.
 #
-# Usage: sh/rs/cross-lint.sh --wasm PACKAGE...
+# `--wasm` instead proves the browser crates build for wasm32-wasip1 free of
+# browser bindings and native I/O. Its serial builds share nothing with the
+# gate's, so Nightly's Features runs it (`just rs wasm`), not the merge queue.
+#
+# Usage: sh/rs/cross-lint.sh --wasm [PACKAGE...]
 #        sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
@@ -60,6 +64,7 @@ clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUST
 
 if [[ "${1:-}" == --wasm ]]; then
     shift
+    if (($# == 0)); then set -- qmux moq-stats moq-net hang moq-json moq-msf; fi
     # Select by path to disambiguate the older qmux used by interop tests.
     for package in "$@"; do
         modes=(minimal)

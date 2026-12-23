@@ -6,6 +6,9 @@
 # large for one job splits across several.
 # CHECK_FAIL_FAST=1 stops every lane at the first failed module, for the land
 # gate, which ejects a failing batch either way and gains nothing from the rest.
+# CHECK_PARALLEL_RUST=1 gives each Rust module that builds in a Cargo target
+# directory of its own a lane of its own (see parallel=). It is for a many-core
+# runner: elsewhere, concurrent Cargo builds oversubscribe the cores.
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
@@ -94,6 +97,8 @@ fi
 #   lane=NAME       Modules that share mutable state run in one lane, in module
 #                   order; every other module is a lane of its own, and lanes
 #                   run concurrently.
+#   parallel=NAME   Its lane instead under CHECK_PARALLEL_RUST=1. Modules that
+#                   build in one Cargo target directory must share a lane.
 #   alone           Its lane runs with no other lane beside it, so it waits for
 #                   the rest.
 #   fix             `just fix` runs it too; check and ci run every module.
@@ -128,6 +133,7 @@ module() {
             tools=*) tools[$name]=${option#tools=} ;;
             compiles=*) for each in ${option#compiles=}; do compiles[$each]+=" $name"; done ;;
             lane=*) lane[$name]=${option#lane=} ;;
+            parallel=*) [[ -z "${CHECK_PARALLEL_RUST:-}" ]] || lane[$name]=${option#parallel=} ;;
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
@@ -167,16 +173,23 @@ module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bi
 module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
-module rs_snippets '^(rs/|doc/.*\.md$|doc/lib/snippets/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$)' \
+# A crate change can break a fence too, but selecting every rs/ diff cost the
+# queue a minute each; Nightly's `just gate` catches that drift.
+module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$)' \
     tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
 # lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
 # lane=rust after rs so concurrent Cargo builds do not oversubscribe cores. The
 # flake pins its toolchain and the zig that compiles its build scripts' C, so a
-# change there lints the whole workspace (see sh/rs/select.sh).
+# change there lints the whole workspace (see sh/rs/select.sh). Nightly's
+# Features lints the browser crates for WASI (`just rs wasm`).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
-    tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
+    tools='cargo jq nix zig python3' compiles=check lane=rust parallel=rs_cross strict memo
+# The Send-depth proofs of the selected crates that spawn or nest deep futures,
+# on the nightly compiler the flake pins (see sh/rs/send-depth.sh).
+module rs_send_depth "${scope[rs]%)}|flake\.(nix|lock)$)" \
+    tools='cargo jq nix python3' compiles=check lane=rust parallel=rs_send_depth strict memo
 # Standalone manifests can live outside the Rust workspace selection.
 module standalone_locks '(^|/)Cargo\.(toml|lock)$' tools='cargo cc' compiles='check fix' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
@@ -243,45 +256,18 @@ module bench '^bench/' \
 # in-tree moq wrapper, so its changes run them too.
 module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
-# The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
-# rs/, narrowed after the tool check to the crates it path-depends on, so their
-# API changes compile it while other rs/ changes skip it.
-module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|rs/)' \
-    tools='cargo jq' compiles='check fix' lane=rust fix memo
-# The relay-free producer and its transitive checkout dependencies.
-module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
-    tools='cargo jq' compiles='check fix' lane=rust fix memo
+# The CARLA demo's GPU bridge and the relay-free producer, each a Cargo workspace
+# of its own that path-depends on rs/ crates. A crate change does not select
+# them: their builds share nothing with the workspace's and mbx cannot store
+# them, so each cost the queue over a minute on nearly every rs/ diff. Nightly's
+# `just gate` checks both against rs/.
+module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$)' \
+    tools='cargo' compiles='check fix' lane=rust parallel=carla_bridge fix memo
+module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$))' \
+    tools='cargo' compiles='check fix' lane=rust parallel=relay_free fix memo
 # Run the browser smoke when the demo itself changes; nightly runs it against all packages.
 module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
-    tools='cargo bun uv' lane=rust compiles=check
-# Standalone demo workspaces use only their own path dependencies and the
-# transitive non-dev path dependencies of those crates. Replace the trailing
-# rs/ alternative in each demo selector with those dependency roots.
-demo_scope() {
-    local pattern=$1 manifest=$2 crates
-    # shellcheck source-path=SCRIPTDIR source=jq.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jq.sh"
-    crates=$(
-        {
-            cargo metadata --no-deps --format-version 1 --manifest-path "$manifest"
-            cargo metadata --no-deps --format-version 1
-        } | jq --binary -rs '
-            def path: gsub("\\\\"; "/");
-            (.[1].workspace_root | path + "/") as $root
-            | (.[1].packages | map({
-                key: (.manifest_path | path | rtrimstr("/Cargo.toml")),
-                value: [.dependencies[] | select(.kind != "dev") | .path // empty | path]
-            }) | from_entries) as $deps
-            | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
-            [.[0].packages[].dependencies[] | .path // empty | path] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
-            tr '\n' '|'
-    )
-    [[ -n "$crates" ]] || {
-        echo "error: found no rs/ crates for $manifest" >&2
-        exit 1
-    }
-    echo "${pattern%rs/)}(${crates%|})/)"
-}
+    tools='cargo bun uv' lane=rust parallel=relay_free compiles=check
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
 # flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
@@ -420,19 +406,6 @@ for module in "${modules[@]}"; do
         command -v "$tool" >/dev/null 2>&1 || absent+=("$tool")
     done
     if ((${#absent[@]} == 0)); then
-        # A query keeps every rs/ path: any rs/ change already selects rs,
-        # which reports the same need and Rust cache.
-        if [[ -z "$all" ]]; then
-            case "$module" in
-                carla_bridge) manifest=demo/carla/bridge/Cargo.toml ;;
-                relay_free_rust) manifest=demo/relay-free/Cargo.toml ;;
-                *) manifest= ;;
-            esac
-            if [[ -n "$manifest" ]]; then
-                pattern=$(demo_scope "$pattern" "$manifest")
-                grep -qE "$pattern" "$selecting" || continue
-            fi
-        fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
         missing+=("${absent[@]}")
@@ -594,6 +567,7 @@ step() {
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_snippets) run python3 doc/lib/snippets/check.py rust ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
+        check:rs_send_depth) run just rs send-depth-changed "$rs_list" ;;
         check:relay_free_rust) run just relay-free rust-check ;;
         check:relay_free_smoke) run just relay-free smoke ;;
         check:carla_bridge) run just carla bridge-check ;;

@@ -447,7 +447,6 @@ paths = [
     "sh/dispatch-query.test.py",
     "quest.toml",
     "sh/dispatch.sh",
-    "sh/jq.sh",
     "sh/changed.sh",
     "sh/ls-files.sh",
     "sh/flake-inputs.py",

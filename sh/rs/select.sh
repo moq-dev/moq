@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Run `just rs check|check-test|lint|fix|test` on the crates a diff touches,
 # plus their dependents. `platform` is the Windows and macOS compile on those
-# hosts, and `cross` lints for both from any host.
+# hosts, `cross` lints for both from any host, and `send-depth` proves the
+# selected crates that sh/rs/send-depth.sh covers.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by. A
@@ -13,7 +14,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -21,8 +22,12 @@ cd "$(git rev-parse --show-toplevel)"
 
 # Print `ALL`, nothing (no crate affected), or cargo package ids.
 select_packages() {
-    # The flake pins the cross toolchain and zig.
-    if [[ "$action" == cross && -f "$list" ]] && grep -qE '^flake\.(nix|lock)$' "$list"; then
+    # The flake pins the cross toolchain, zig, and send-depth's nightly.
+    if [[ "$action" =~ ^(cross|send-depth)$ && -f "$list" ]] && grep -qE '^flake\.(nix|lock)$' "$list"; then
+        echo ALL
+        return
+    fi
+    if [[ "$action" == send-depth && -f "$list" ]] && grep -qx 'sh/rs/send-depth\.sh' "$list"; then
         echo ALL
         return
     fi
@@ -103,9 +108,7 @@ select_packages() {
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"
         [[ -z "$lock_seeds" ]] || printf '%s\n' "$lock_seeds"
-        # Both checks run when moq-net is selected.
-        sed -nE 's#^sh/rs/(send-depth|net-tree)\.sh$#moq-net#p' "$list"
-        # So is its proof that kuic's receive loop drops no decoded frame whole.
+        # The proof that kuic's receive loop drops no decoded frame whole runs with kuic.
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
@@ -314,8 +317,10 @@ fi
 case "$action" in
     check | check-test | lint)
         fail=0
-        # The isolated feature builds (`just rs features`) stay out of the
-        # gate; the Features workflow runs them nightly.
+        # The isolated feature builds stay out of the gate, `no-async`,
+        # `net-fuzz`, and `media-defaults` among them: each recompiles moq-net or
+        # the media crates in a shape nothing else shares. The Features workflow
+        # runs them nightly (`just rs features`), and queue-build.yml on `release`.
         just rs "$action" "${flags[@]}" || fail=1
         # Lint benches and examples in check mode (no codegen or linking) by
         # naming their targets explicitly, so Cargo does not re-check every
@@ -330,35 +335,18 @@ case "$action" in
                 just rs lint-targets "${target_flags[@]}" || fail=1
             fi
         fi
-        # Heavy isolated compiles run under CI_STRICT (`just ci` and the merge
-        # queue), matching `cargo doc`, so local `just check` stays lean and
-        # runs sequentially without concurrent Cargo oversubscription.
-        # The test build enables device features, which can hide unused items
-        # in the default-feature test cfg. Keep this compile isolated from the
-        # selected dependents, whose features would unify capture back in.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-video|moq-audio)'; then
-            just rs media-defaults || fail=1
-        fi
         # Device code behind the off-by-default `capture` feature. check-test
         # lints it through the test build, as for the default features.
         if [[ "$fail" -eq 0 && "$action" != lint ]] && wants '(moq-video|moq-audio)'; then
             if [[ "$action" == check-test ]]; then just rs capture-test || fail=1; else just rs capture || fail=1; fi
         fi
-        # moq-net without `async`, which every other build unifies back in
-        # (rs/justfile keeps its `cargo doc` half behind CI_STRICT).
-        if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
-        # moq-net's `fuzz` module without the `test-support` other builds unify in.
-        if [[ "$fail" -eq 0 && -n "${CI_STRICT:-}" ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
         # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
         # property that its dependencies can change too (a field gaining drop glue).
+        # Under CI_STRICT (`just ci` and the merge queue), like `cargo doc`, so a
+        # local `just check` stays lean.
         # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
         if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             just rs frame-drop || fail=1
-        fi
-        # The Send checks run on nightly in its own target dir
-        # (target/send-depth); keep it sequential so it never overlaps cargo doc.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay|moq-hls|moq-watch|moq-ffi|moq-audio)'; then
-            just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
@@ -434,15 +422,19 @@ case "$action" in
             KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
         fi
         ;;
-    platform | cross)
-        # Select WASI before filtering out crates without native platform code.
-        wasm=(qmux moq-stats moq-net hang moq-json moq-msf)
-        if [[ "$action" != cross ]] || ! wants "$(
-            IFS='|'
-            echo "${wasm[*]}"
-        )"; then
-            wasm=()
+    send-depth)
+        # The crates sh/rs/send-depth.sh proves; select.test.py keeps the two lists equal.
+        crates=()
+        for crate in moq-net moq-tokio moq-relay moq-hls moq-watch moq-ffi moq-audio; do
+            if wants "$crate"; then crates+=("$crate"); fi
+        done
+        if ((${#crates[@]} == 0)); then
+            echo "rs: no spawned futures affected; skipping."
+            exit 0
         fi
+        just rs send-depth "${crates[@]}"
+        ;;
+    platform | cross)
         # A local cross lint covers only the selected crates that name a
         # platform, where a macOS- or Windows-only error can hide. `just ci`
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
@@ -465,10 +457,6 @@ case "$action" in
             packages=${kept[*]-}
             names=$(id_names <<<"$packages")
             echo "rs: cross-linting the crates that name a platform: ${names:-none}"
-        fi
-        # The browser crates build for wasm32-wasip1 free of browser bindings and native I/O.
-        if ((${#wasm[@]})); then
-            sh/rs/cross-lint.sh --wasm "${wasm[@]}"
         fi
         # moq-gst links GStreamer via pkg-config, which neither the runners nor
         # a cross build have.
