@@ -6,7 +6,7 @@ import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
 import type { Order, Position, Range, Start } from "../track.ts";
 import { toNumber } from "../util/bigint.ts";
-import { UNBOUNDED } from "../util/key.ts";
+import { RESERVED, UNBOUNDED } from "../util/key.ts";
 import { lengthLeadingOnes, parts, split } from "../util/varint.ts";
 import {
 	withPolicy as atPolicy,
@@ -393,6 +393,9 @@ async function encodeSpan(
  * start resolves to the group containing it. An older wire means its start as the first group
  * starting at or after it, which the publisher's floor keeps (see `cursorFloor`), and its span with
  * no start takes `legacy` (see {@link legacyStart}).
+ *
+ * No group has the {@link RESERVED} key, so a range placed there is empty and one stopping partway
+ * through it stops before it: the model holds only keys a group can have.
  */
 export function requestedRanges(
 	msg: Span & { ranges?: WireRange[]; priority?: number; order?: Order },
@@ -401,6 +404,7 @@ export function requestedRanges(
 	if (msg.ranges) return msg.ranges.map(requestedRange);
 	// A wire before lite-07 carries one priority and order, which every range takes.
 	const policy = { priority: msg.priority ?? 0, order: msg.order ?? "descending" } as const;
+	if (msg.startGroup === RESERVED) return [atPolicy({ ...EMPTY }, policy)];
 	const range: Range = {};
 	const max = legacyMax(legacy);
 	// One max age bounds a named start too: a live join placed there (see {@link requestedPlaced}).
@@ -442,14 +446,21 @@ function legacyMax(legacy: Start | undefined): ClockDuration | undefined {
 export function requestedPlaced(msg: Span & { ranges?: WireRange[] }, legacy?: Start): Map<number, bigint> {
 	const placed = new Map<number, bigint>();
 	if (!msg.ranges) {
-		if (msg.startGroup !== undefined && legacyMax(legacy) !== undefined) placed.set(0, msg.startGroup);
+		if (msg.startGroup !== undefined && msg.startGroup !== RESERVED && legacyMax(legacy) !== undefined)
+			placed.set(0, msg.startGroup);
 		return placed;
 	}
 	for (const [index, range] of msg.ranges.entries()) {
-		const at = range.start?.joined?.absolute ?? range.start?.absolute;
+		const at = placedAt(range);
 		if (at !== undefined) placed.set(index, at);
 	}
 	return placed;
+}
+
+/** The exact group one lite-07 range starts at, undefined for one that names none or is empty. */
+export function placedAt(range: WireRange): bigint | undefined {
+	if (isEmpty(requestedRange(range))) return undefined;
+	return range.start?.joined?.absolute ?? range.start?.absolute;
 }
 
 /** The model range one lite-07 range asks for; see {@link requestedRanges}. */
@@ -459,7 +470,8 @@ export function requestedRange(range: WireRange): Range {
 	const start = range.start?.absolute;
 	const end = range.end && endGroup(range.end);
 	if (frameEmpty(range)) return atPolicy({ ...EMPTY }, policy);
-	if (end === 0n) return atPolicy({ ...EMPTY }, policy);
+	if (end === 0n || (range.start?.joined?.absolute ?? start ?? range.start?.time) === RESERVED)
+		return atPolicy({ ...EMPTY }, policy);
 	const out: Range = {};
 	const live = range.start?.live;
 	const joined = range.start?.joined;
@@ -580,11 +592,11 @@ export function rangeBounds(range: WireRange): [bigint | undefined, bigint | und
 
 /**
  * The exclusive group an absolute end stops before, `undefined` for a time: past its group when
- * it stops partway through it.
+ * it stops partway through it, unless that is the {@link RESERVED} key no group has.
  */
 function endGroup(end: WireAnchor): bigint | undefined {
 	if (end.absolute === undefined) return undefined;
-	return end.frame ? end.absolute + 1n : end.absolute;
+	return end.frame && end.absolute !== RESERVED ? end.absolute + 1n : end.absolute;
 }
 
 /**

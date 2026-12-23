@@ -11,6 +11,7 @@ const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 import { Signal } from "@moq/signals";
 import { playoutDelay, target } from "./audio/latency.ts";
 import { CAP } from "./audio/stretch.ts";
+import { defined } from "./defined.test-util.ts";
 import { type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
@@ -198,6 +199,82 @@ describe("wait", () => {
 			expect(audio.presentable(Duration.secs(4))).toBe(true);
 		} finally {
 			audio.close();
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("changes historical speed without moving the playhead", async () => {
+		const speed = new Signal(1);
+		const sync = new Sync({ mode: "dvr", speed });
+		const video = sync.track({
+			target: new Signal(Duration.millis(50)),
+			startup: new Signal({ start: Duration.secs(0), end: Duration.secs(2) }),
+		});
+		try {
+			video.received(Duration.ZERO);
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.ZERO);
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(1));
+			speed.set(2);
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(1));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(3));
+			speed.set(0.5);
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(3));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.millis(3500));
+			speed.set(1);
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.millis(3500));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.millis(4500));
+		} finally {
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("presents history when the playhead reaches it at every speed, through a pause", async () => {
+		const speed = new Signal(1);
+		const sync = new Sync({ mode: "dvr", speed });
+		const video = sync.track({
+			target: new Signal(Duration.millis(300)),
+			startup: new Signal({ start: Duration.ZERO, end: Duration.secs(2) }),
+		});
+		try {
+			video.received(Duration.ZERO);
+			await clock.advance(Duration.ZERO);
+			// The playhead a frame a second ahead presented at.
+			const next = async () => {
+				const due = defined(sync.now()).add(Duration.secs(1));
+				let presented: number | undefined;
+				void video.wait(due).then(() => {
+					presented = sync.now()?.asMillis();
+				});
+				for (let i = 0; i < 250 && presented === undefined; i++) await clock.advance(Duration.millis(10));
+				return defined(presented) - due.asMillis();
+			};
+			for (const rate of [1, 2, 0.5, 4, 1]) {
+				speed.set(rate);
+				await clock.advance(Duration.ZERO);
+				expect(Math.abs(await next())).toBeLessThanOrEqual(10 * rate);
+				const held = sync.now();
+				sync.pause(true);
+				await clock.advance(Duration.secs(3));
+				expect(sync.now()).toEqual(held);
+				sync.pause(false);
+				expect(sync.now()).toEqual(held);
+			}
+			// Audio reads its target from the reference and the whole delay again.
+			const at = nowMs() - defined(sync.out.reference.peek()) - sync.out.delay.peek().asMillis();
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
+			expect(sync.position()).toBe(at);
+			expect(sync.now()?.asMillis()).toBeCloseTo(at, 3);
+		} finally {
 			video.close();
 			sync.close();
 		}

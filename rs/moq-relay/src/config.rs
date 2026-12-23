@@ -478,6 +478,7 @@ struct Programmatic {
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	acme_tls_alpn01: bool,
+	reset_label: Option<String>,
 	listen_implementation: Option<String>,
 	connect_implementation: Option<String>,
 	healthy: Option<moq_tokio::cli::Duration>,
@@ -508,6 +509,7 @@ impl Programmatic {
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
 			acme_tls_alpn01: config.web.https.acme_tls_alpn01,
+			reset_label: config.listen.reset.label.clone(),
 			listen_implementation: config.listen.implementation.clone(),
 			connect_implementation: config.connect.implementation.clone(),
 			healthy: config.connect.backoff.healthy,
@@ -539,6 +541,7 @@ impl Programmatic {
 		config.connect.tls.identity = self.connect_identity;
 		config.listen.tls.reload = self.listen_reload;
 		config.connect.tls.reload = self.connect_reload;
+		config.listen.reset.label = self.reset_label;
 		config.listen.implementation = self.listen_implementation;
 		config.connect.implementation = self.connect_implementation;
 		config.connect.backoff.healthy = self.healthy;
@@ -880,6 +883,7 @@ mod tests {
 			"MOQ_LIMITS_PEER_ANNOUNCES",
 			"MOQ_LIMITS_CLIENT_TRACKS",
 			"MOQ_LIMITS_PEER_TRACKS",
+			"MOQ_LIMITS_CLIENT_RANGES",
 			"MOQ_LIMITS_CLIENT_LIVE_EDGES",
 			"MOQ_LIMITS_PEER_LIVE_EDGES",
 		])
@@ -896,6 +900,8 @@ mod tests {
 		// Listed tracks keep their own defaults, apart from `announces`.
 		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
 		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 100000);
+		assert_eq!(config.limits.client.resolve().unwrap().ranges, Some(1000));
+		assert_eq!(config.limits.peer.resolve().unwrap().ranges, None);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, Some(256 << 20));
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, None);
@@ -904,6 +910,7 @@ mod tests {
 			path.clone().into(),
 			"--limits-client-announces=0".into(),
 			"--limits-peer-tracks=5".into(),
+			"--limits-client-ranges=3".into(),
 			"--limits-client-live-edges=none".into(),
 			"--limits-peer-live-edges=1024".into(),
 		])
@@ -912,6 +919,7 @@ mod tests {
 		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
 		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
 		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 5);
+		assert_eq!(config.limits.client.resolve().unwrap().ranges, Some(3));
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, None);
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, Some(1024));
 		// The released zero for no bound fails loudly rather than shedding every live edge.
@@ -1940,6 +1948,7 @@ max_streams = 64
 		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
 		let mut config = parsed.config;
 		config.listen.implementation = Some("listener/1".into());
+		config.listen.reset.label = Some("edge".into());
 		config.stats.registry.tracks = true;
 		config.connect.implementation = Some("dialer/2".into());
 		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
@@ -1963,6 +1972,7 @@ max_streams = 64
 		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
 		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
 		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert_eq!(kept.listen.reset.label.as_deref(), Some("edge"));
 		assert!(kept.stats.registry.tracks);
 		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
 		assert_eq!(

@@ -60,6 +60,7 @@ import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
+import type { Count } from "../util/count.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
@@ -84,6 +85,7 @@ import {
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
+	placedAt,
 	policyOf,
 	positionFrames,
 	positionStops,
@@ -122,6 +124,7 @@ import {
 	hasSkip,
 	hasTrackStream,
 	keepsSubscribeOpen,
+	metaFormat,
 	resolvesStart,
 	Version,
 	waitsForSubscriberFin,
@@ -143,8 +146,8 @@ function zigzag(delta: bigint): bigint {
 
 // The track a SUBSCRIBE reads: a metadata subscription reads the copy kept apart for it where the
 // broadcast keeps one, so no payload crosses a hop for it.
-function subscribed(front: broadcast.Consumer, msg: Subscribe): track.Consumer {
-	return msg.meta ? trackMetaOf(msg.track, front) : front.track(msg.track);
+function subscribed(front: broadcast.Consumer, msg: Subscribe, version: Version): track.Consumer {
+	return msg.meta ? trackMetaOf(msg.track, front, metaFormat(version) === "sizes") : front.track(msg.track);
 }
 
 /**
@@ -159,19 +162,22 @@ export function frameHeader(
 	version: StreamVersion,
 	delta: bigint | undefined,
 	inflated: number | undefined,
-	size: number,
+	size: number | undefined,
 	lengthFirst: boolean,
 	implicit: boolean,
 ) {
 	const parts: Uint8Array[] = [];
-	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
+	if (lengthFirst) parts.push(encodeVarint(size === undefined ? 1 : size + 1, version));
 	if (delta !== undefined) {
 		// Lite-07 carries unsigned deltas and places frame 0 at the group's start.
 		if (lengthFirst && (delta < 0n || (implicit && delta !== 0n))) throw new TimestampMismatch();
 		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
-	if (!lengthFirst) parts.push(encodeVarint(size, version));
+	if (!lengthFirst) {
+		if (size === undefined) throw new Error("missing frame length");
+		parts.push(encodeVarint(size, version));
+	}
 	return concat(parts);
 }
 
@@ -1015,6 +1021,11 @@ export class Publisher {
 	#answer?: Answer;
 	#answering?: Promise<void>;
 
+	// What the session carries, and our hold there once we announced a broadcast: nothing says when
+	// a session replacing this one has announced it too.
+	#work?: Count;
+	#announced?: Dispose;
+
 	// TRACK_INFO is immutable per track, so resolve it from the application once
 	// (via a throwaway subscribe whose info() resolves when the app calls accept)
 	// and reuse it for every later TRACK request of the same track. Keyed by the
@@ -1052,8 +1063,10 @@ export class Publisher {
 		publish?: OriginConsumer,
 		auth?: { grant: Getter<Grant | undefined>; ready: Promise<void> },
 		audience?: Audience,
+		work?: Count,
 	) {
 		this.#quic = quic;
+		this.#work = work;
 		this.#audience = audience;
 		this.#grant = auth?.grant;
 		this.#gate = new Gate(auth?.grant);
@@ -1072,6 +1085,7 @@ export class Publisher {
 				ready: this.#ready,
 				closing: this.#withdrawal.closing,
 				stream: AnnounceStream.of(quic, version),
+				announced: () => this.#announce(),
 			});
 		}
 
@@ -1106,6 +1120,10 @@ export class Publisher {
 		// The session is ending under it, or its Announce Stream broke, which closes it: its close
 		// says why.
 		this.#answering.catch((err: unknown) => console.debug("announce stream failed:", err));
+	}
+
+	#announce(): void {
+		this.#announced ??= this.#work?.hold();
 	}
 
 	/**
@@ -1153,6 +1171,7 @@ export class Publisher {
 
 		const announce = async (suffix: Path.Valid, route: WireRoute) => {
 			console.debug(`announce: broadcast=${suffix} active=true identity=${route.identity}`);
+			this.#announce();
 			if (hasAnnounceId(this.version)) announceIds.set(suffix, nextAnnounceId++);
 			await encodeAnnounceBroadcast(
 				stream.writer,
@@ -1255,6 +1274,7 @@ export class Publisher {
 				case Version.DRAFT_02: {
 					for (const suffix of active.keys()) {
 						console.debug(`announce: broadcast=${suffix} active=true`);
+						this.#announce();
 					}
 					const init = new AnnounceInit([...active.keys()]);
 					await init.encode(stream.writer, this.version);
@@ -1408,7 +1428,7 @@ export class Publisher {
 			return;
 		}
 
-		const consumer = subscribed(front, msg);
+		const consumer = subscribed(front, msg, this.version);
 		// The live joins already placed, which start where they were placed.
 		const absent = legacyStart(this.version, msg.maxDelay);
 		const placed = requestedPlaced(msg, absent);
@@ -1654,7 +1674,7 @@ export class Publisher {
 					// A placed join or exact-group Position range stays placed where it was.
 					const placed = new Map<bigint, bigint>();
 					for (const [id, range] of [...replaced, ...added]) {
-						const at = range.start?.joined?.absolute ?? range.start?.absolute;
+						const at = placedAt(range);
 						if (at !== undefined) placed.set(id, at);
 					}
 					for (const id of retired) exact.delete(id);
@@ -2019,10 +2039,6 @@ export class Publisher {
 		// Lite-07: the ranges no SUBSCRIBE_START answered yet, by Range ID, each as it was asked.
 		const unstarted = new Map<bigint, Asked>();
 		// Lite-07: placed Range IDs still to check against cached whole spans (mirrors Rust `TrackRun::skip_spanned`).
-		const placedStart = (range: WireRange): bigint | undefined => {
-			if (isEmpty(requestedRange(range))) return undefined;
-			return range.start?.joined?.absolute ?? range.start?.absolute;
-		};
 		const spannedPending = new Set<bigint>();
 		const spannedCovered = new Set<bigint>();
 		const spannedOpen = new Set<Getter<unknown>>();
@@ -2031,7 +2047,7 @@ export class Publisher {
 				const range = controls.range(id);
 				if (range) {
 					unstarted.set(id, asked(range));
-					if (placedStart(range) !== undefined) spannedPending.add(id);
+					if (placedAt(range) !== undefined) spannedPending.add(id);
 				}
 			}
 		}
@@ -2602,7 +2618,7 @@ export class Publisher {
 					done.push(id);
 					continue;
 				}
-				const at = placedStart(range);
+				const at = placedAt(range);
 				if (at === undefined) {
 					done.push(id);
 					continue;
@@ -2708,7 +2724,7 @@ export class Publisher {
 								}
 								for (const [id, range] of control.applied.added) {
 									unstarted.set(id, asked(range));
-									if (placedStart(range) !== undefined) spannedPending.add(id);
+									if (placedAt(range) !== undefined) spannedPending.add(id);
 								}
 								for (const id of spannedCovered) spannedPending.add(id);
 								spannedCovered.clear();
@@ -3621,6 +3637,7 @@ export class Publisher {
 		} = options;
 		// The header names the requested position, so a copy missing it must be refused.
 		const msg = new GroupMessage({ subscribe: sub, key: group.start, frameStart: startFrame });
+		const timing = options.meta && metaFormat(this.version) === "times";
 		// The subscription's budget, or an eviction of what is left to read, may give up on the
 		// group mid-write, which abandons the stream. A group already given up never starts the write.
 		const write = async (op: () => Promise<unknown>) => {
@@ -3707,7 +3724,8 @@ export class Publisher {
 					// as the gap it is.
 					// The read skips the frames below the start itself, so the group's own frame count says
 					// whether it got there, whatever a copy that shed its prefix still holds.
-					if (!reached && group.frameCount < startFrame)
+					// Lite-08 metadata may omit any suffix, so a short copy there still ends the group.
+					if (!reached && group.frameCount < startFrame && !timing)
 						throw new Error(`group ended before frame ${startFrame}`);
 					whole = true;
 					break;
@@ -3736,7 +3754,14 @@ export class Publisher {
 				}
 
 				const header = options.meta
-					? frameHeader(stream.version, delta, undefined, read.inflated ?? readSize(read), true, implicit)
+					? frameHeader(
+							stream.version,
+							delta,
+							undefined,
+							timing ? undefined : (read.inflated ?? readSize(read)),
+							true,
+							implicit,
+						)
 					: frameHeader(
 							stream.version,
 							delta,
@@ -3758,7 +3783,8 @@ export class Publisher {
 
 			// Lite-07 ends a finished group with GROUP_END, after one frame at least on a stream from
 			// frame 0, since a group starts at its first frame.
-			const end = hasGroupEnd(this.version) && whole && !(implicit && startFrame === 0) ? group.end : undefined;
+			const end =
+				hasGroupEnd(this.version) && whole && (!implicit || startFrame !== 0 || timing) ? group.end : undefined;
 			if (end !== undefined) {
 				options.ended?.(end);
 				spanEnd = end;

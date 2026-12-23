@@ -222,6 +222,16 @@ impl MoqJsonSnapshotProducer {
 		Ok(this)
 	}
 
+	/// `timestamp`, or the first tick after everything the track holds when a new group could not
+	/// start there, as [`MoqTrackProducer::at_or_after`] returns.
+	///
+	/// Any update may open a group, so one stamped from a clock asks this first.
+	pub fn at_or_after(&self, timestamp: MoqTimestamp) -> Result<MoqTimestamp, MoqError> {
+		let timestamp = timestamp.try_into()?;
+		let guard = self.inner.lock().unwrap();
+		Ok(guard.as_ref().ok_or(MoqError::Closed)?.at_or_after(timestamp)?.into())
+	}
+
 	/// Publish a new value, encoded as a snapshot or delta automatically. `value` is a JSON
 	/// document. A no-op if unchanged from the previous update.
 	/// `timestamp` is on the broadcast clock, which
@@ -656,6 +666,16 @@ impl MoqJsonWindowProducer {
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
 		Ok(this)
+	}
+
+	/// `timestamp`, or the first tick after everything the track holds when a new group could not
+	/// start there, as [`MoqTrackProducer::at_or_after`] returns.
+	///
+	/// Any edit may open a group, so one stamped from a clock asks this first.
+	pub fn at_or_after(&self, timestamp: MoqTimestamp) -> Result<MoqTimestamp, MoqError> {
+		let timestamp = timestamp.try_into()?;
+		let guard = self.inner.lock().unwrap();
+		Ok(guard.as_ref().ok_or(MoqError::Closed)?.at_or_after(timestamp)?.into())
 	}
 
 	/// Append one record to the back of the window. `value` is a JSON document.

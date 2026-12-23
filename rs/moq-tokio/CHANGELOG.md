@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
+- `Log` writes each event to stderr as exactly one line. A `\n` or `\r` in a message, field, or span field, such as a peer's broadcast path or reason phrase, is now escaped instead of starting a forged log line.
 
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
 

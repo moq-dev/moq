@@ -836,6 +836,96 @@ async fn mount_is_read_only() {
 	let _cam = project.route("cam", RouteOptions::default()).unwrap();
 }
 
+/// A claim serves its own subtree less the handle's mounts, whether whole or exact.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_claim_serves_no_path_inside_a_mount() {
+	for exact in [false, true] {
+		let producer = origin(1).produce();
+		let mounted = match exact {
+			true => producer.mount_exact("p1/.svc", ".svc/p1"),
+			false => producer.mount("p1/.svc", ".svc/p1"),
+		};
+		let project = mounted.unwrap().scope("p1", &Prefixes::all()).unwrap();
+		let server = project.claim("", RouteOptions::default()).unwrap();
+
+		let consumer = producer.consume();
+		for path in ["p1/.svc", "p1/.svc/foo"] {
+			let refused = consumer.request(path, None).now_or_never().expect("refused at once");
+			assert!(
+				matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))),
+				"{path}, exact: {exact}"
+			);
+		}
+		// A reader rooted at the mount point is shown no route there either.
+		let inside = consumer.scope("p1/.svc", &Prefixes::all()).unwrap();
+		inside.covering().routes().assert_next_wait();
+
+		// Only whole segments: a sibling sharing the mount point's text is the claim's own.
+		for path in ["p1/cam", "p1/.svcs"] {
+			let pending = consumer.request(path, None);
+			let request = queued(&server).await;
+			assert_eq!(request.path().as_str(), path);
+			request.serve(broadcast::Info::new().produce());
+			pending.await.expect("resolves outside the mount");
+		}
+	}
+}
+
+/// Whatever limits a handle, a claim it makes serves exactly the paths beneath the claim that
+/// the handle could publish itself.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_claim_serves_what_its_handle_publishes() {
+	let names = ["a", "b", ".c"];
+	let mut paths: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+	for depth in 1..3 {
+		let deeper: Vec<_> = (paths.iter())
+			.filter(|path| path.split('/').count() == depth)
+			.flat_map(|path| names.map(|name| format!("{path}/{name}")))
+			.collect();
+		paths.extend(deeper);
+	}
+
+	// Each limit alone and with every other, the mount above, at, or beneath the claims.
+	for limits in 0..16 {
+		for point in ["a", "a/b", "a/b/.c"] {
+			let producer = origin(1).produce();
+			let mut handle = producer.clone();
+			if limits & 1 != 0 {
+				handle = handle.mount(point, "target").unwrap();
+			}
+			if limits & 2 != 0 {
+				handle = handle.mount_exact("b/a", "target").unwrap();
+			}
+			if limits & 4 != 0 {
+				handle = handle.exclude("a/.c").unwrap();
+			}
+			if limits & 8 != 0 {
+				handle = handle.exclude_hidden("a/b").unwrap();
+			}
+			for claim in ["", "a", "a/b"] {
+				let Ok(_server) = handle.claim(claim, RouteOptions::default()) else {
+					continue;
+				};
+				let consumer = producer.consume();
+				let covering = Path::new(claim).unwrap();
+				for path in paths
+					.iter()
+					.filter(|path| Path::new(path).unwrap().has_prefix(&covering))
+				{
+					let served = consumer.request(path.as_str(), None).now_or_never().is_none();
+					let published = handle.route(path.as_str(), RouteOptions::hidden()).is_ok();
+					assert_eq!(
+						served, published,
+						"limits {limits:#b} at {point}, claim {claim:?}, {path}"
+					);
+				}
+			}
+		}
+	}
+}
+
 /// A mount reaches only what the handle already reaches, and mounts never nest.
 #[kio::test]
 async fn mount_never_widens_a_scope() {
@@ -9005,6 +9095,44 @@ async fn remote_front() -> (Producer, Claim, broadcast::Producer, track::Produce
 	(producer, server, upstream, old, subscription)
 }
 
+/// The only route keeps cancelling its copy of the track after replaying the group the last one
+/// delivered, as a subscription that loses the proof for its groups every time does. A replay is
+/// no progress, so the route is asked once more and the track ends rather than being asked forever.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_route_that_keeps_cancelling_a_replay_ends_the_track() {
+	let (_producer, _server, upstream, old, mut subscription) = remote_front().await;
+	let mut handler = upstream.requests();
+	old.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+
+	let ended = next_group(&mut subscription);
+	let serve = async {
+		let mut asked = 0;
+		while let Ok(request) = kio::clock::timeout(Duration::from_secs(1), handler.requested_track()).await {
+			asked += 1;
+			assert!(asked < 10, "the route is asked forever");
+			let copy = request.expect("request").accept(crate::track::Info::timed());
+			let mut group = copy.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			// Let the front read from the copy before it dies.
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			copy.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		}
+		asked
+	};
+	let (ended, asked) = futures::join!(ended, serve);
+	assert!(
+		matches!(ended, Err(Error::Stream(crate::StreamError::Cancel))),
+		"the track ends with the loss"
+	);
+	assert_eq!(asked, 1);
+}
+
 /// A local newcomer takes over while its answer for "video" is pending, so the track
 /// drains the incumbent. The reader leaves: the incumbent's copy is dropped at once,
 /// like any unread track's, not held until the linger.
@@ -10562,7 +10690,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		epoch: u64::from(seed[1] % 3),
 		prefix: prefix.clone(),
 		below: 0,
-		excluded: Arc::from([]),
+		unserved: Arc::from([]),
 		hidden: Arc::from([]),
 		exact: Exact::default(),
 		alone: false,
@@ -10732,7 +10860,7 @@ proptest::proptest! {
 				epoch: 0,
 				prefix: prefix.clone(),
 				below: 0,
-				excluded: match seed[4] / 3 % 4 {
+				unserved: match seed[4] / 3 % 4 {
 					0 => Arc::from([Path::from_static("a/b/c/private")]),
 					1 => Arc::from([Path::from_static(".stats")]),
 					_ => Arc::from([]),
@@ -12452,7 +12580,7 @@ fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
 		_ => Link::Peer,
 	};
 	// Some producers may not serve the root, or only beneath it.
-	entry.excluded = match place / 48 {
+	entry.unserved = match place / 48 {
 		0 => Arc::from([Path::from_static("a/b")]),
 		1 => Arc::from([Path::from_static("a/b/c")]),
 		_ => Arc::from([]),

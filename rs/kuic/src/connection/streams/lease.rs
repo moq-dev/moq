@@ -29,7 +29,7 @@ mod test;
 /// before, besides what it took and has not released.
 #[derive(Debug, Default)]
 pub(super) struct Leased {
-	chunks: VecDeque<Bytes>,
+	chunks: Chunks,
 	/// Bytes in `chunks`.
 	len: u64,
 	/// Bytes out in a [`Lease`], until it is handed back.
@@ -65,6 +65,86 @@ fn unlooked(unread: u64, lease: &Leased) -> bool {
 	(unread > 0 && (!lease.filled || lease.want.is_some())) || lease.ready || lease.out
 }
 
+/// Leased bytes in order, one buffer per chunk, and how much of the first buffer was read.
+#[derive(Debug, Default)]
+struct Chunks {
+	queue: VecDeque<Bytes>,
+	/// Bytes read off the front chunk, whose buffer still holds them.
+	spent: usize,
+}
+
+impl Chunks {
+	fn iter(&self) -> impl Iterator<Item = &[u8]> {
+		self.queue.iter().map(|chunk| &chunk[..])
+	}
+
+	/// Take up to `max` leading bytes without copying, stopping at a chunk boundary.
+	fn take(&mut self, max: usize) -> Option<Bytes> {
+		let front = self.queue.front_mut()?;
+		if front.len() > max {
+			self.spent += max;
+			return Some(front.split_to(max));
+		}
+		self.spent = 0;
+		self.queue.pop_front()
+	}
+
+	/// Drop the `n` leading bytes, which must be there.
+	fn advance(&mut self, mut n: usize) {
+		while n > 0 {
+			let front = self.queue.front_mut().expect("advanced past the leased bytes");
+			if front.len() > n {
+				front.advance(n);
+				self.spent += n;
+				break;
+			}
+			n -= front.len();
+			self.queue.pop_front();
+			self.spent = 0;
+		}
+	}
+
+	/// Copy the front chunk out of its buffer once more than half of that was read, so what is
+	/// left pins at most twice its own size. Each copy moves fewer bytes than were read since
+	/// the last, so a chunk read in small pieces is copied less than once over.
+	fn trim(&mut self) {
+		if let Some(front) = self.queue.front_mut()
+			&& front.len() < self.spent
+		{
+			// Not `Bytes::copy_from_slice`, whose second caller here would move it out of line for
+			// every received DATAGRAM frame.
+			*front = BytesMut::from(&front[..]).freeze();
+			self.spent = 0;
+		}
+	}
+
+	/// Append `read`, `len` bytes in all, as one new buffer that absorbs each smaller
+	/// predecessor.
+	fn extend(&mut self, read: &[Bytes], len: usize) {
+		let (mut start, mut size) = (self.queue.len(), len);
+		while start > 0 && self.queue[start - 1].len() <= size {
+			start -= 1;
+			size += self.queue[start].len();
+		}
+		let mut buf = BytesMut::with_capacity(size);
+		for chunk in self.queue.drain(start..) {
+			buf.extend_from_slice(&chunk);
+		}
+		for chunk in read {
+			buf.extend_from_slice(chunk);
+		}
+		if start == 0 {
+			self.spent = 0;
+		}
+		self.queue.push_back(buf.freeze());
+	}
+
+	fn clear(&mut self) {
+		self.queue.clear();
+		self.spent = 0;
+	}
+}
+
 #[derive(Debug, Clone, Copy)]
 enum End {
 	Fin,
@@ -87,20 +167,14 @@ impl Leased {
 	/// The leased bytes not out in a [`Lease`], one contiguous chunk at a time.
 	#[cfg(test)]
 	pub(super) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.chunks.iter().map(|chunk| &chunk[..])
+		self.chunks.iter()
 	}
 
 	/// Hand out up to `max` leading bytes without copying, stopping at a chunk boundary, as a
 	/// [`Lease`] read of them does.
 	#[cfg(test)]
 	fn take(&mut self, max: usize) -> Bytes {
-		let Some(front) = self.chunks.front_mut() else {
-			return Bytes::new();
-		};
-		let chunk = match front.len() > max {
-			true => front.split_to(max),
-			false => self.chunks.pop_front().expect("front exists"),
-		};
+		let chunk = self.chunks.take(max).unwrap_or_default();
 		self.len -= chunk.len() as u64;
 		chunk
 	}
@@ -136,19 +210,7 @@ impl Leased {
 		if len == 0 {
 			return;
 		}
-		let (mut start, mut size) = (self.chunks.len(), len);
-		while start > 0 && self.chunks[start - 1].len() <= size {
-			start -= 1;
-			size += self.chunks[start].len();
-		}
-		let mut buf = BytesMut::with_capacity(size);
-		for chunk in self.chunks.drain(start..) {
-			buf.extend_from_slice(&chunk);
-		}
-		for chunk in read {
-			buf.extend_from_slice(chunk);
-		}
-		self.chunks.push_back(buf.freeze());
+		self.chunks.extend(read, len);
 		self.len += len as u64;
 		self.held += len as u64;
 	}
@@ -228,7 +290,7 @@ pub struct Lease {
 	/// The stream and connection it came from, the only ones that take it back.
 	id: StreamId,
 	tag: ConnectionTag,
-	chunks: VecDeque<Bytes>,
+	chunks: Chunks,
 	/// Bytes in `chunks`.
 	len: usize,
 	fin: bool,
@@ -257,7 +319,7 @@ impl Lease {
 
 	/// The bytes not yet read, in order, one contiguous chunk at a time.
 	pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.chunks.iter().map(|chunk| &chunk[..])
+		self.chunks.iter()
 	}
 }
 
@@ -267,37 +329,24 @@ impl Buf for Lease {
 	}
 
 	fn chunk(&self) -> &[u8] {
-		self.chunks.front().map_or(&[], |chunk| &chunk[..])
+		self.chunks.iter().next().unwrap_or_default()
 	}
 
 	fn advance(&mut self, n: usize) {
 		assert!(n <= self.len, "advanced {n} past {} leased bytes", self.len);
 		self.len -= n;
-		let mut left = n;
-		while left > 0 {
-			let front = self.chunks.front_mut().expect("counted above");
-			if front.len() > left {
-				front.advance(left);
-				break;
-			}
-			left -= front.len();
-			self.chunks.pop_front();
-		}
+		self.chunks.advance(n);
 	}
 
 	/// Without copying when the bytes lie within one chunk.
 	fn copy_to_bytes(&mut self, n: usize) -> Bytes {
-		let Some(front) = self.chunks.front_mut().filter(|front| front.len() >= n) else {
+		if self.chunk().len() < n {
 			let mut bytes = BytesMut::with_capacity(n);
 			bytes.put(self.take(n));
 			return bytes.freeze();
-		};
-		let chunk = match front.len() > n {
-			true => front.split_to(n),
-			false => self.chunks.pop_front().expect("front exists"),
-		};
+		}
 		self.len -= n;
-		chunk
+		self.chunks.take(n).unwrap_or_default()
 	}
 }
 
@@ -557,8 +606,9 @@ impl Stream<'_> {
 			return false;
 		}
 		// An out lease holds eviction off, and nothing fills a lease while it is out.
-		debug_assert!(!recv.reader.is_evicted() && state.chunks.is_empty());
+		debug_assert!(!recv.reader.is_evicted() && state.chunks.queue.is_empty());
 		state.chunks = lease.chunks;
+		state.chunks.trim();
 		state.len = lease.len as u64;
 		state.lent = 0;
 		// Before the grant the bytes taken queue, which the driver builds from this window.

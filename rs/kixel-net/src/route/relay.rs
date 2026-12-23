@@ -729,6 +729,10 @@ struct Peer<I, A> {
 	draining: bool,
 	/// Its transport reports it stale, until it is live again.
 	stale: bool,
+	/// This node is leaving the session: every route over it, either way, ranks as draining.
+	/// That says nothing about either node, so neither is named draining to the mesh. Lasts,
+	/// unlike `stale`, which the neighbour being heard again clears.
+	leaving: bool,
 	/// Its first marker arrived: what it sends now answers what this node asked.
 	answering: bool,
 	/// What it answers of what this node asked it for, each with whether its initial set
@@ -807,9 +811,9 @@ impl<I: Ord + Clone, A> Peer<I, A> {
 }
 
 impl<I, A> Peer<I, A> {
-	/// Whether what it gives ranks as draining here: it sent GOAWAY, or it is stale.
+	/// Whether what it gives ranks as draining here: it sent GOAWAY, this node is leaving, or it is stale.
 	fn demoted(&self) -> bool {
-		self.draining || self.stale
+		self.draining || self.stale || self.leaving
 	}
 
 	fn routing(&self) -> Option<NodeName> {
@@ -1261,6 +1265,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				tag,
 				draining: false,
 				stale: false,
+				leaving: false,
 				answering: false,
 				asked: BTreeMap::new(),
 				asking: VecDeque::new(),
@@ -1479,6 +1484,31 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			return;
 		}
 		state.stale = stale;
+		self.rerank(peer);
+	}
+
+	/// This node is leaving its session with `peer`: every route and claim `peer` gave ranks as
+	/// draining here, and every route this node offers over that session is offered as draining,
+	/// so readers at both ends move to a successor's routes as they land. Unlike a GOAWAY it
+	/// names no node draining: both are healthy, and a successor session ranks as usual.
+	pub fn leave(&mut self, peer: N) {
+		let Some(state) = self.peers.get_mut(&peer) else {
+			return;
+		};
+		if state.leaving {
+			return;
+		}
+		state.leaving = true;
+		let sent: Vec<NodeName> = state.sent.keys().copied().collect();
+		for origin in sent {
+			self.advertise_to(origin, peer);
+		}
+		self.rerank(peer);
+	}
+
+	/// What `peer` offers and gave changed rank here.
+	fn rerank(&mut self, peer: N) {
+		let state = &self.peers[&peer];
 		let origins: Vec<NodeName> = state.offers.iter().copied().collect();
 		let broadcasts: Vec<Broadcast<I>> = state.broadcasts().collect();
 		for origin in origins {
@@ -2138,19 +2168,23 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	fn offer_for(&self, origin: NodeName, peer: N) -> Option<Offer> {
 		let to = self.peers.get(&peer)?;
 		let to_id = to.routing()?;
-		if self.is_self(origin) {
+		let mut offer = if self.is_self(origin) {
 			// Nothing routes to an identity that announces nothing.
 			if !self.revs.contains_key(&origin) {
 				return None;
 			}
-			return Offer::own(self.me, origin, to.port.upstream);
-		}
-		let best = self.best.get(&origin)?;
-		// Never back over the session it came on.
-		if best.via == peer {
-			return None;
-		}
-		(best.offer).onward(self.me, self.peers[&best.via].session, to_id, to.port.upstream)
+			Offer::own(self.me, origin, to.port.upstream)?
+		} else {
+			let best = self.best.get(&origin)?;
+			// Never back over the session it came on.
+			if best.via == peer {
+				return None;
+			}
+			(best.offer).onward(self.me, self.peers[&best.via].session, to_id, to.port.upstream)?
+		};
+		// The session is being left, so the neighbour ranks every route over it last too.
+		offer.draining |= to.leaving;
+		Some(offer)
 	}
 
 	/// Tell every routing neighbour of each route that changed, and a neighbour that newly

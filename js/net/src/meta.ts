@@ -3,10 +3,10 @@
  * Rust `meta` module.
  *
  * A metadata subscription is a subscription of its own beside any payload subscription to the
- * same track, with its mode fixed for its life. Where the hop carries the mode (moq-lite-07), it
- * travels upstream as a metadata subscription and no payload crosses that hop for it. Over an
- * older version it rides the track's payload subscription and drops the payload, so it never
- * downloads the payload twice.
+ * same track, with its mode fixed for its life. `Broadcast.Consumer.meta` reads each frame's
+ * timestamp and exact plain length, and `Broadcast.Consumer.timestamps` its timestamp alone.
+ * Lite-07 carries both and lite-08 only timestamps. Where the upstream cannot supply the
+ * requested metadata, the reader shares the payload copy and drops its bytes.
  *
  * A reader that wants the payload after all opens a payload subscription from the group it reached
  * and reads on from its first missing frame (`Group.Consumer.readFrameIndex` with `from`): nothing
@@ -16,25 +16,27 @@
  */
 
 import type { Instant } from "@moq/clock";
+import { StreamCode, StreamError } from "./error.ts";
 import type * as frame from "./frame.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { readSize } from "./payload.ts";
 import type * as track from "./track.ts";
 
-let makeConsumer: (track: track.Consumer) => Consumer;
-let makeSubscriber: (inner: track.Subscriber) => Subscriber;
-let makeOrdered: (inner: track.Ordered) => Ordered;
-let makeGroup: (inner: GroupConsumer) => Group;
+let makeConsumer: (track: track.Consumer, sized: boolean) => Consumer;
+let makeSubscriber: (inner: track.Subscriber, sized: boolean) => Subscriber;
+let makeOrdered: (inner: track.Ordered, sized: boolean) => Ordered;
+let makeGroup: (inner: GroupConsumer, sized: boolean) => Group;
 
-/** A metadata handle to `track`, which must resolve the copy a metadata reader takes. @internal */
-export function consumerOf(track: track.Consumer): Consumer {
-	return makeConsumer(track);
+/** A metadata handle to `track`, which must resolve the copy a reader of sizes (or not) takes. @internal */
+export function consumerOf(track: track.Consumer, sized: boolean): Consumer {
+	return makeConsumer(track, sized);
 }
 
 /**
- * A lazy handle to a track's metadata, from `Broadcast.Consumer.meta`. Like `Track.Consumer`,
- * holding it requests nothing: only a {@link subscribe} made from it is demand.
+ * A lazy handle to a track's metadata, from `Broadcast.Consumer.meta` or
+ * `Broadcast.Consumer.timestamps`. Like `Track.Consumer`, holding it requests nothing: only a
+ * {@link subscribe} made from it is demand.
  *
  * @public
  */
@@ -43,14 +45,16 @@ export class Consumer {
 	readonly name: string;
 
 	#track: track.Consumer;
+	#sized: boolean;
 
-	private constructor(track: track.Consumer) {
+	private constructor(track: track.Consumer, sized: boolean) {
 		this.name = track.name;
 		this.#track = track;
+		this.#sized = sized;
 	}
 
 	static {
-		makeConsumer = (track) => new Consumer(track);
+		makeConsumer = (track, sized) => new Consumer(track, sized);
 	}
 
 	/**
@@ -58,7 +62,7 @@ export class Consumer {
 	 * `Track.Consumer.subscribe` does, each frame as its header alone.
 	 */
 	subscribe(options?: track.Subscription): Subscriber {
-		return makeSubscriber(this.#track.subscribe(options));
+		return makeSubscriber(this.#track.subscribe(options), this.#sized);
 	}
 }
 
@@ -69,13 +73,15 @@ export class Consumer {
  */
 export class Subscriber {
 	#inner: track.Subscriber;
+	#sized: boolean;
 
-	private constructor(inner: track.Subscriber) {
+	private constructor(inner: track.Subscriber, sized: boolean) {
 		this.#inner = inner;
+		this.#sized = sized;
 	}
 
 	static {
-		makeSubscriber = (inner) => new Subscriber(inner);
+		makeSubscriber = (inner, sized) => new Subscriber(inner, sized);
 	}
 
 	/** The track's publisher properties, once the subscription is established. */
@@ -91,7 +97,7 @@ export class Subscriber {
 	/** Receive the next group, as `Track.Subscriber.recvGroup` does. */
 	async recvGroup(): Promise<Group | undefined> {
 		const group = await this.#inner.recvGroup();
-		return group ? makeGroup(group) : undefined;
+		return group ? makeGroup(group, this.#sized) : undefined;
 	}
 
 	/** Replace this subscription's options; see `Track.Subscriber.update`. */
@@ -104,7 +110,7 @@ export class Subscriber {
 	 * does, handing the subscription to the returned {@link Ordered}.
 	 */
 	ordered(): Ordered {
-		return makeOrdered(this.#inner.ordered());
+		return makeOrdered(this.#inner.ordered(), this.#sized);
 	}
 
 	/** Close the subscription (optionally with an error). Idempotent. */
@@ -145,19 +151,21 @@ export type Item =
  */
 export class Ordered {
 	#inner: track.Ordered;
+	#sized: boolean;
 
-	private constructor(inner: track.Ordered) {
+	private constructor(inner: track.Ordered, sized: boolean) {
 		this.#inner = inner;
+		this.#sized = sized;
 	}
 
 	static {
-		makeOrdered = (inner) => new Ordered(inner);
+		makeOrdered = (inner, sized) => new Ordered(inner, sized);
 	}
 
 	/** The next group in key order, passing over gaps as `Track.Ordered.nextGroup` does. */
 	async nextGroup(): Promise<Group | undefined> {
 		const group = await this.#inner.nextGroup();
-		return group && makeGroup(group);
+		return group && makeGroup(group, this.#sized);
 	}
 
 	/** Whether the publisher declared the entire range [start, end) skipped. */
@@ -174,13 +182,21 @@ export class Ordered {
 	async nextItem(): Promise<Item | undefined> {
 		const item = await this.#inner.nextItem();
 		if (item?.kind !== "group") return item;
-		return { kind: "group", group: makeGroup(item.group) };
+		return { kind: "group", group: makeGroup(item.group, this.#sized) };
 	}
 
 	/** Close the subscription (optionally with an error). Idempotent. */
 	close(abort?: Error): void {
 		this.#inner.close(abort);
 	}
+}
+
+/** A frame timestamp and its exact plain byte length when known. @public */
+export interface Frame {
+	/** The frame timestamp in the track timescale. */
+	timestamp: frame.Info["timestamp"];
+	/** An empty payload has size zero. An absent length means only timing is known. */
+	size: number | undefined;
 }
 
 /**
@@ -193,17 +209,19 @@ export class Group {
 	readonly start: bigint;
 
 	#inner: GroupConsumer;
+	#sized: boolean;
 	// Starts at the copy's first frame, which a group joined mid-way places past 0.
 	#index: number;
 
-	private constructor(inner: GroupConsumer) {
+	private constructor(inner: GroupConsumer, sized: boolean) {
 		this.start = inner.start;
 		this.#inner = inner;
+		this.#sized = sized;
 		this.#index = hooks.groupIndex(inner);
 	}
 
 	static {
-		makeGroup = (inner) => new Group(inner);
+		makeGroup = (inner, sized) => new Group(inner, sized);
 	}
 
 	/** The index of the next frame this reader returns. */
@@ -224,14 +242,29 @@ export class Group {
 
 	/**
 	 * The next frame's header: its timestamp and declared plain size, without its payload, or
-	 * undefined once the group ends. A real empty frame reads as size 0.
+	 * undefined once the group ends. A real empty frame reads as size 0. A group from
+	 * `Broadcast.Consumer.timestamps` rejects with `NotSupported`, as its publisher may not know
+	 * sizes: read it with {@link nextFrame}.
 	 */
 	async nextHeader(): Promise<frame.Info | undefined> {
+		// Refused whatever this copy holds, so a reader never works on one peer's version alone.
+		if (!this.#sized) throw new StreamError(StreamCode.NotSupported);
+		const frame = await this.nextFrame();
+		if (!frame) return undefined;
+		if (frame.size === undefined) throw new StreamError(StreamCode.NotSupported);
+		return { size: frame.size, timestamp: frame.timestamp };
+	}
+
+	/** Read the next timestamp and plain size when known, or undefined at group end. */
+	async nextFrame(): Promise<Frame | undefined> {
 		// A stored read carries each frame's plain size beside it, so it never inflates a frame.
 		const read = await hooks.readGroupFrame(this.#inner, true, 0, true);
 		if (!read) return undefined;
 		this.#index = read.index + 1;
-		return { size: read.inflated ?? readSize(read), timestamp: read.frame.timestamp };
+		return {
+			size: read.timestampsOnly ? undefined : (read.inflated ?? readSize(read)),
+			timestamp: read.frame.timestamp,
+		};
 	}
 
 	/** Release this reader, like dropping a Rust consumer. Idempotent. */

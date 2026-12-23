@@ -6,6 +6,7 @@ import { ended, revision } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
 import { ConnectTimeout, error, reason } from "../error.ts";
 import * as Path from "../path.ts";
+import { untilAborted } from "../util/abort.ts";
 import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
@@ -42,10 +43,23 @@ const PROBE_INITIAL = Duration.secs(10);
 /** The longest wait between WebTransport probes, before jitter. */
 const PROBE_MAX = Duration.secs(300);
 
+/** What the live session's race settles with once `handover()` asks for a successor. */
+const HANDOVER = Symbol("handover");
+
 type Live = { connection: Opened; connected: Instant };
 
-/** A session the peer sent GOAWAY on, and the redirect its peer named while a replacement serves. */
-type Draining = { connection: Opened; next?: URL };
+/**
+ * A session the peer sent GOAWAY on or we left, and the redirect its peer named while a
+ * replacement serves.
+ */
+type Draining = {
+	connection: Opened;
+	next?: URL;
+	// Runs the handover window while a replacement serves, set only on a session we left.
+	window?: { start(): void; stop(): void };
+	// Stops waiting for it to carry nothing and its replacement to sync.
+	unsettle?: () => void;
+};
 
 /**
  * What starts a stopped sequence again: the page coming back (or {@link Reload.retry}) after a failed
@@ -395,8 +409,9 @@ export class Reload {
 	// The configured href the redirect was assigned for.
 	#redirectHref: string | undefined;
 
-	// A session the peer sent GOAWAY on, serving its groups in flight while the replacement
-	// dials. Retired when it closes, at its handover cap, or when the sequence ends.
+	// A session the peer sent GOAWAY on or we left, serving its groups in flight while the
+	// replacement dials. Retired when it closes, at its handover cap, once it carries nothing and
+	// its replacement has synced, or when the sequence ends.
 	#draining: Draining | undefined;
 
 	// Sessions this loop ended that are still draining, each until its close settles.
@@ -431,6 +446,11 @@ export class Reload {
 	#tick = new Signal(0);
 	// Wakes a pending retry backoff timer early (e.g. on browser `online` or becoming visible).
 	#wake: (() => void) | undefined;
+
+	// Set by `handover()` until the live session hands over; see there.
+	#handover = new Signal(false);
+	// Bumped as each predecessor retires, which a handover held for it waits on.
+	#retired = new Signal(0);
 
 	// True after the browser freezes or hides the page until it visibly resumes.
 	#suspended = new Signal(false);
@@ -689,6 +709,9 @@ export class Reload {
 					let connection: Opened;
 					const reusing = reached;
 					reached = undefined;
+					// A dial signing now takes the latest tokens: it is the successor any handover
+					// asked so far wanted, as Rust's `dial` has it. Calls during it still queue.
+					if (!reusing) this.#handover.set(false);
 					try {
 						// A probe's dial already holds the tokens it signed.
 						const signed = reusing
@@ -765,8 +788,14 @@ export class Reload {
 						if (signal.aborted) return;
 					}
 					if (this.#established(live)) {
-						// The replacement serves now; a predecessor keeps draining its groups in flight.
+						// The replacement serves now; a predecessor keeps draining its groups in flight,
+						// from here for its handover window if we left it ourselves.
 						this.#serve(connection);
+						const draining = this.#draining;
+						if (draining) {
+							draining.window?.start();
+							this.#retireSynced(draining, connection);
+						}
 						this.#failure.set(undefined);
 					}
 					this.#setDialing(false);
@@ -784,29 +813,38 @@ export class Reload {
 					const unleave = wireOf(connection).onPeerLeaving((clean) => {
 						if (clean) finished.resolve(Finished);
 					});
+					const asked = this.#asked(probing.signal);
 					const first = await effect
-						.race([connection.closed, connection.draining, probe, finished.promise])
+						.race([connection.closed, connection.draining, probe, finished.promise, asked])
 						.finally(() => {
 							probing.abort();
 							unleave();
 						});
-					// The peer's GOAWAY wins over a probe that got through, or an Announce Stream it
-					// finished, in the same turn, so its redirect is never lost.
+					// The peer's GOAWAY wins over a probe that got through, an Announce Stream it
+					// finished, or a handover asked for, in the same turn, so its redirect is never lost.
 					const drain = connection.draining.peek();
-					const raced =
-						(first instanceof Reached || first === Finished) && drain !== undefined ? drain : first;
+					const yields = first instanceof Reached || first === Finished || first === HANDOVER;
+					const raced = yields && drain !== undefined ? drain : first;
 					// A probe the race did not take still holds an open WebTransport session.
 					void probe.then((left) => {
 						if (left !== raced) left.transport.close();
 					});
 					if (raced === undefined) return;
 					let ended: Goaway | Error | null;
+					let handing = false;
 					if (raced instanceof Reached) {
 						// Leaving the fallback is a GOAWAY of our own: the session drains as the
 						// predecessor while the replacement finishes its handshake over the probe.
 						console.info("WebTransport reachable again; leaving the WebSocket fallback");
 						wireOf(connection).leave();
 						reached = raced;
+						ended = { uri: "" };
+					} else if (raced === HANDOVER) {
+						// So is a handover, whose replacement dials afresh.
+						console.info("handing the session over");
+						this.#handover.set(false);
+						wireOf(connection).leave();
+						handing = true;
 						ended = { uri: "" };
 					} else if (raced === Finished) {
 						console.info("peer finished announcing; reconnecting");
@@ -831,7 +869,10 @@ export class Reload {
 						this.#redirects.reset();
 						current = undefined;
 						// A predecessor still draining serves again, so this is no outage.
-						if (this.established.peek() === connection) this.#serve(this.#draining?.connection);
+						if (this.established.peek() === connection) {
+							this.#draining?.window?.stop();
+							this.#serve(this.#draining?.connection);
+						}
 						this.#applyPending();
 						this.#retry(effect, live, ended ?? undefined);
 						return;
@@ -843,15 +884,21 @@ export class Reload {
 					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
 					const at = dialed(dialing, connection.transport, socket);
 					const before = this.#redirect.peek();
-					if (!this.#migrate(connection, at, ended)) {
+					if (!this.#migrate(connection, at, ended, reached !== undefined || handing)) {
 						reached?.transport.close();
 						return;
 					}
 					// Moving off the fallback is no peer's redirect or restart, and the probe
 					// backoff already paces it, so its replacement dials at once. A fallback that
 					// served past the healthy bar still earns the healthy reset.
-					if (reached) {
+					if (reached || handing) {
 						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned), href);
+						if (handing && !this.#healthy(connected)) {
+							// Handing over again and again cannot spin the dials: leaving a session
+							// younger than the healthy bar waits out the backoff first.
+							this.#restart(effect);
+							return;
+						}
 						this.#recover(live);
 						continue;
 					}
@@ -954,6 +1001,8 @@ export class Reload {
 		try {
 			for (let delay = PROBE_INITIAL; ; delay = delay.mul(2).min(PROBE_MAX)) {
 				await sleep(delay.mul(0.5 + Math.random() / 2), { signal });
+				// Leaving this session would cut short one still draining, so it finishes first.
+				while (this.#draining) await untilAborted(this.#retired.changed(), signal);
 				let signed: Signed;
 				try {
 					// The serving session is fine, so the probe reports no failure.
@@ -987,7 +1036,7 @@ export class Reload {
 	 * to go next and leave the old session serving until it drains. Returns false when the
 	 * redirect is refused, which ends the sequence rather than redialing.
 	 */
-	#migrate(connection: Opened, dialing: URL, drain: Goaway): boolean {
+	#migrate(connection: Opened, dialing: URL, drain: Goaway, ours = false): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
 		const pinned = pinnedTransport(connection.transport, this.#pinned);
 
@@ -1010,16 +1059,22 @@ export class Reload {
 			this.#redirectHref = this.#sequence?.href;
 		}
 
-		console.info("GOAWAY received; migrating");
+		if (!ours) console.info("GOAWAY received; migrating");
 		// A newer GOAWAY retires an older predecessor rather than serving from two.
 		this.#endDraining();
 		const draining: Draining = { connection };
 		this.#draining = draining;
-		// The handover window caps the session's close even once the loop retired it.
-		const disarm = after(handover(this.#goaway.handover, drain.timeout), () => {
-			if (this.#retire(draining)) console.warn("old session did not drain in time; closing");
-			connection.abort();
-		});
+		// The handover window caps the session's close even once the loop retired it. A session we
+		// left has no peer deadline, so its window runs only while a replacement serves.
+		let disarm = () => {};
+		const start = () => {
+			disarm = after(handover(this.#goaway.handover, drain.timeout), () => {
+				if (this.#retire(draining)) console.warn("old session did not drain in time; closing");
+				connection.abort();
+			});
+		};
+		if (ours) draining.window = { start, stop: () => disarm() };
+		else start();
 		void connection.closed.then(() => {
 			disarm();
 			this.#retire(draining);
@@ -1028,11 +1083,11 @@ export class Reload {
 	}
 
 	/**
-	 * Follow a redirect the peer of `connection`, a fallback session we left for a probe that
-	 * got through, sends while it drains: whenever nothing else serves, the next dial goes where
-	 * the peer named, and a dial still headed for the leaving peer starts over. A restart in
-	 * place or a refused redirect is ignored, since we are already leaving. No loop scoring:
-	 * only a probe that got through leads here, and the probe's backoff paces those.
+	 * Follow a redirect the peer of `connection`, a session we left, sends while it drains:
+	 * whenever nothing else serves, the next dial goes where the peer named, and a dial still
+	 * headed for the leaving peer starts over. A restart in place or a refused redirect is
+	 * ignored, since we are already leaving. No loop scoring:
+	 * the probe's backoff or the handover's pacing paces the sessions we leave.
 	 */
 	#follow(connection: Opened, dialing: URL, pinned: boolean, href: string): void {
 		void connection.draining.then((drain) => {
@@ -1055,13 +1110,13 @@ export class Reload {
 	}
 
 	/**
-	 * Follow the draining fallback's redirect once that session is the one serving, which a
+	 * Follow the redirect of a session we left once that session is the one serving, which a
 	 * replacement that closes hands back to.
 	 */
 	#applyPending(): void {
 		const draining = this.#draining;
 		if (!draining?.next || this.established.peek() !== draining.connection) return;
-		console.info("draining fallback peer redirected; following");
+		console.info("draining predecessor's peer redirected; following");
 		this.#redirect.set(draining.next);
 		draining.next = undefined;
 		this.#redirectHref = this.#sequence?.href;
@@ -1135,10 +1190,39 @@ export class Reload {
 		this.status.set(this.established.peek() ? "connected" : this.#dialing ? "connecting" : "disconnected");
 	}
 
+	/**
+	 * End `draining` once it carries nothing and `successor`, which serves now, has delivered its
+	 * initial announcements: every reader has moved, and nothing unsubscribed reads as ended. Its
+	 * handover window still bounds the wait, and is all that ends one which announced a broadcast
+	 * (quest/0.22.x/handover-outbound-announce-sync.md).
+	 */
+	#retireSynced(draining: Draining, successor: Opened): void {
+		draining.unsettle?.();
+		const check = () => {
+			// A successor that closed hands serving back, so only one still serving retires it. Its
+			// close settles before the reconnect loop hands serving back, so it is read too.
+			if (this.#draining !== draining || this.established.peek() !== successor) return;
+			if (successor.closed.peek() !== undefined) return;
+			if (!wireOf(draining.connection).work.zero.peek() || !wireOf(successor).announcing.zero.peek()) return;
+			console.debug("old session carries nothing and its replacement has synced; closing");
+			this.#endDraining();
+		};
+		const stops = [
+			wireOf(draining.connection).work.zero.subscribe(check),
+			wireOf(successor).announcing.zero.subscribe(check),
+		];
+		draining.unsettle = () => {
+			for (const stop of stops) stop();
+		};
+		check();
+	}
+
 	/** Stop serving from `draining` if it still does, returning whether it did. */
 	#retire(draining: Draining): boolean {
 		if (this.#draining !== draining) return false;
 		this.#draining = undefined;
+		draining.unsettle?.();
+		this.#retired.update((count) => count + 1);
 		// If nothing replaced it yet, nothing is serving.
 		if (this.established.peek() === draining.connection) this.#serve(undefined);
 		return true;
@@ -1301,6 +1385,46 @@ export class Reload {
 		this.#deadline = undefined;
 		this.#redirects.reset();
 		this.#endDraining();
+		// The sequence's first dial signs fresh tokens, which a handover asked for would.
+		this.#handover.set(false);
+	}
+
+	/**
+	 * Move to a fresh session without a gap, such as to present renewed tokens: the live session
+	 * serves on as the predecessor while a successor dials. A call during a dial hands over once
+	 * that dial's session serves, one while a predecessor drains once it is gone, and calls
+	 * coalesce until then. With neither a session serving nor a dial under way, the next dial
+	 * takes the latest tokens anyway, so it does nothing. Mirrors Rust's `Reconnect::handover`.
+	 *
+	 * @internal
+	 */
+	// quest/m3/connection-credential-switch.md calls it.
+	// fallow-ignore-next-line unused-class-member
+	handover(): void {
+		if (this.#closed.peek() !== undefined) return;
+		if (!this.#dialing && !this.established.peek()) return;
+		this.#handover.set(true);
+	}
+
+	// Settles with HANDOVER once `handover()` asks, or never once `signal` aborts.
+	// A predecessor still draining holds the call until it is gone, rather than being cut short
+	// with readers yet to move, as Rust's `Reconnect::handover` does.
+	#asked(signal: AbortSignal): Promise<typeof HANDOVER> {
+		return new Promise((resolve) => {
+			if (signal.aborted) return;
+			const check = () => {
+				if (this.#handover.peek() && !this.#draining) resolve(HANDOVER);
+			};
+			const stops = [this.#handover.subscribe(check), this.#retired.subscribe(check)];
+			signal.addEventListener(
+				"abort",
+				() => {
+					for (const stop of stops) stop();
+				},
+				{ once: true },
+			);
+			check();
+		});
 	}
 
 	/**

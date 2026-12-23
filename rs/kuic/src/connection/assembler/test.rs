@@ -334,6 +334,12 @@ fn assert_sorted(x: &Assembler) {
 			return;
 		}
 	};
+	assert_eq!(chunks(x).buffered, data.iter().map(|b| b.bytes.len()).sum::<usize>());
+	assert_eq!(
+		chunks(x).allocated,
+		data.iter().map(|b| b.allocation_size).sum::<usize>()
+	);
+	assert!(data.iter().all(|b| b.bytes.len() <= b.allocation_size));
 	for i in 1..data.len() {
 		assert!(
 			data[i - 1] <= data[i],
@@ -500,10 +506,157 @@ fn truncate_clamps_end() {
 	assert_eq!(x.read(usize::MAX), None);
 }
 
+/// Every other byte of the first `2 * n`, so none merge
+fn gapped_chunks(n: u64) -> Assembler {
+	let mut x = Assembler::new();
+	for i in 0..n {
+		x.insert(i * 2, Bytes::from_static(b"a"), 1);
+	}
+	assert_eq!(chunks(&x).data.len() as u64, n);
+	x
+}
+
+#[test]
+fn clear_releases_the_chunk_list() {
+	let mut x = gapped_chunks(1000);
+	x.clear();
+	assert_eq!(footprint(&x), 0);
+}
+
+#[test]
+fn truncate_releases_the_chunk_list() {
+	let mut x = gapped_chunks(1000);
+	x.truncate(3);
+	assert_sorted(&x);
+	assert_eq!(footprint(&x), 2 + 2 * size_of::<Buffer>());
+	assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"a")));
+	x.truncate(0);
+	assert_eq!(footprint(&x), 0);
+}
+
+#[test]
+fn read_releases_the_chunk_list() {
+	let mut x = gapped_chunks(1000);
+	for i in 0..1000 {
+		x.insert(i * 2 + 1, Bytes::from_static(b"b"), 1);
+	}
+	while x.read(usize::MAX).is_some() {}
+	assert_eq!(x.bytes_read, 2000);
+	assert!(chunks(&x).data.capacity() <= SPARE_CHUNKS);
+}
+
+/// A stream read as it arrives reuses one chunk list
+#[test]
+fn read_in_order_keeps_the_chunk_list() {
+	let mut x = Assembler::new();
+	let mut capacity = None;
+	for burst in 0..10 {
+		for i in 0..SPARE_CHUNKS as u64 {
+			x.insert(burst * SPARE_CHUNKS as u64 + i, Bytes::from_static(b"a"), 1);
+		}
+		while x.read(usize::MAX).is_some() {}
+		let kept = chunks(&x).data.capacity();
+		assert_eq!(*capacity.get_or_insert(kept), kept);
+	}
+}
+
+#[test]
+fn truncate_releases_the_cut_bytes() {
+	let data = Bytes::from(vec![b'a'; 10_000]);
+	let mut x = Assembler::new();
+	x.insert(1, data.clone(), data.len());
+	// Most of the allocation is still in use
+	x.truncate(9_001);
+	assert!(!data.is_unique());
+	assert_eq!(chunks(&x).allocated, 10_000);
+	x.truncate(101);
+	assert!(data.is_unique());
+	assert_sorted(&x);
+	assert_eq!(chunks(&x).allocated, 100);
+}
+
+/// Cutting a chunk a little at a time still releases it, whether or not compaction runs between
+#[test]
+fn gradual_truncation_releases_the_cut_bytes() {
+	for compact in [false, true] {
+		let data = Bytes::from(vec![b'a'; 100_000]);
+		let mut x = Assembler::new();
+		x.insert(1, data.clone(), data.len());
+		let mut end = 100_000;
+		while end > 200 {
+			end -= end / 10;
+			x.truncate(end);
+			if compact {
+				chunks_mut(&mut x).defragment(0);
+			}
+			assert_sorted(&x);
+			assert!(chunks(&x).allocated as u64 <= end * 6 / 5);
+		}
+		assert!(data.is_unique());
+	}
+}
+
+/// Dropping the bytes that justified over-allocation compacts what is left
+#[test]
+fn truncate_compacts_what_it_leaves() {
+	let mut x = Assembler::new();
+	for i in 0..100 {
+		x.insert(1 + i * 2, Bytes::from_static(b"a"), 1000);
+		x.insert(1000 + i * 1000, Bytes::from(vec![b'b'; 1000]), 1000);
+	}
+	assert_eq!(chunks(&x).allocated, 200_000);
+	x.truncate(1000);
+	assert_sorted(&x);
+	assert_eq!((chunks(&x).buffered, chunks(&x).allocated), (100, 100));
+}
+
+/// Reading the bytes that justified over-allocation compacts what is left
+#[test]
+fn read_compacts_what_it_leaves() {
+	let mut x = Assembler::new();
+	x.insert(0, Bytes::from(vec![b'a'; 100_000]), 100_000);
+	for i in 0..100 {
+		x.insert(100_001 + i * 2, Bytes::from_static(b"b"), 1000);
+	}
+	assert_eq!(chunks(&x).allocated, 200_000);
+	assert_eq!(x.read(usize::MAX).unwrap().len(), 100_000);
+	assert_eq!(x.read(usize::MAX), None);
+	assert_sorted(&x);
+	assert_eq!((chunks(&x).buffered, chunks(&x).allocated), (100, 100));
+}
+
+/// Compaction gives each run its own allocation, so a chunk kept in place holds only its bytes
+#[test]
+fn compacted_runs_share_no_allocation() {
+	let mut x = Assembler::new();
+	x.insert(1, Bytes::from(vec![b'a'; 200]), 1000);
+	x.insert(301, Bytes::from(vec![b'b'; 200]), 1000);
+	chunks_mut(&mut x).defragment(0);
+	assert_sorted(&x);
+	assert_eq!(chunks(&x).data.len(), 2);
+	assert!(chunks(&x).data.iter().all(|chunk| chunk.bytes.is_unique()));
+}
+
+/// A chunk that compaction trims below good use of its allocation is copied by the next one
+#[test]
+fn compaction_copies_a_trimmed_chunk() {
+	let data = Bytes::from(vec![b'a'; 1000]);
+	let mut x = Assembler::new();
+	x.insert(1000, data.clone(), data.len());
+	chunks_mut(&mut x).defragment(0);
+	assert!(!data.is_unique());
+	// Overlaps all but the last 200 bytes
+	x.insert(800, Bytes::from(vec![b'a'; 1000]), 1000);
+	chunks_mut(&mut x).defragment(0);
+	assert!(data.is_unique());
+	assert_sorted(&x);
+	assert_eq!(chunks(&x).buffered, 1200);
+}
+
 /// Bytes held for buffered data and its bookkeeping
 fn footprint(x: &Assembler) -> usize {
 	match &x.store {
-		Store::Chunks(chunks) => chunks.allocated + chunks.data.len() * size_of::<Buffer>(),
+		Store::Chunks(chunks) => chunks.allocated + chunks.data.capacity() * size_of::<Buffer>(),
 		Store::Dense(dense) => dense.bytes.capacity() + dense.present.capacity() * size_of::<u64>(),
 	}
 }

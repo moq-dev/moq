@@ -4,7 +4,7 @@ use std::{
 	pin::Pin,
 	sync::{
 		Arc, OnceLock, Weak,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicU32, AtomicU64, Ordering, fence},
 	},
 	task::{Context, Poll, Waker},
 };
@@ -38,9 +38,10 @@ pub struct Waiter {
 	// and cleared all at once.
 	parked: [AtomicU64; PARKED],
 
-	// A registration found no free slot in `parked`, so a list may hold this waiter
-	// unrecorded and a later registration there would stack a duplicate.
-	lost: AtomicBool,
+	// A bit by serial for each list registered on without a record, or whose record another
+	// list took. Such a list may hold this waiter unrecorded, so registering there has to
+	// look. Zero while every registration is recorded.
+	lost: AtomicU32,
 
 	// Made by [`Self::noop`]: nothing would ever see its wake, so it registers nothing and a
 	// channel parks it nowhere.
@@ -57,7 +58,7 @@ impl Waiter {
 			waker,
 			shared: OnceLock::new(),
 			parked: Default::default(),
-			lost: AtomicBool::new(false),
+			lost: AtomicU32::new(0),
 			noop: false,
 		}
 	}
@@ -82,8 +83,8 @@ impl Waiter {
 	/// Register this waiter with a [`WaiterList`] for future notification.
 	///
 	/// Delegates to [`WaiterList::register`], a no-op while the list still holds it.
-	/// Only the first 16 lists at once are remembered: a waiter kept across polls
-	/// that also sits on more appends a duplicate to those extras on every call.
+	/// Only 16 lists are remembered, dropped ones included. A waiter kept across polls
+	/// past that may search a list for itself, so it is still never added twice.
 	pub fn register(&self, list: &mut WaiterList) {
 		list.register(self);
 	}
@@ -104,12 +105,13 @@ impl Waiter {
 		self.shared.get_or_init(|| Arc::new(self.waker.clone()))
 	}
 
-	/// Record a registration under `tag`, or report one already recorded there.
+	/// Record a registration on `list`, or report one already there.
 	///
-	/// Returns whether the list needs an entry: false only when a record proves it
-	/// still holds this waiter. A record of an older round of the same list is
-	/// replaced, since the drain that ended that round took the entry with it.
-	fn record(&self, tag: u64) -> bool {
+	/// Returns whether the list needs an entry: false only when a record or its
+	/// entries prove it still holds this waiter. A record of an older round of the
+	/// same list is replaced, since the drain that ended that round took the entry with it.
+	fn record(&self, list: &WaiterList) -> bool {
+		let tag = list.tag;
 		let serial = tag >> ROUND_BITS;
 		for slot in &self.parked {
 			let old = slot.load(Ordering::Relaxed);
@@ -119,7 +121,8 @@ impl Waiter {
 			// A record of the same list in an older round is stale: the drain that ended
 			// that round took the entry, and only this list's lock writes its serial.
 			if old >> ROUND_BITS == serial {
-				slot.store(tag, Ordering::Relaxed);
+				// Release, to carry what `search` released in this slot before.
+				slot.store(tag, Ordering::Release);
 				return true;
 			}
 			// The first empty slot ends the records. Claimed, not stored: another thread
@@ -132,8 +135,35 @@ impl Waiter {
 				return true;
 			}
 		}
-		self.lost.store(true, Ordering::Relaxed);
-		true
+		self.record_lost(list)
+	}
+
+	/// [`record`](Self::record) with every slot taken by another list. Out of line, as is
+	/// [`search`](Self::search), so neither costs a recorded list anything.
+	#[cold]
+	#[inline(never)]
+	fn record_lost(&self, list: &WaiterList) -> bool {
+		// Pairs with the release in `search`: a list whose record was taken finds its bit.
+		fence(Ordering::Acquire);
+		let bit = lost_bit(list.tag);
+		self.lost.fetch_or(bit, Ordering::Relaxed) & bit == 0 || !self.search(list)
+	}
+
+	/// Whether `list` holds this waiter, for one with no record of it and no free slot. Takes
+	/// over a slot, so the next registration there need not search.
+	///
+	/// Another thread may be here for another list. A race between the two can only lose a
+	/// record, never invent one, and a lost one has its bit set.
+	#[cold]
+	#[inline(never)]
+	fn search(&self, list: &WaiterList) -> bool {
+		let slot = &self.parked[(list.tag >> ROUND_BITS) as usize % PARKED];
+		let old = slot.load(Ordering::Relaxed);
+		self.lost.fetch_or(lost_bit(old), Ordering::Relaxed);
+		let _ = slot.compare_exchange(old, list.tag, Ordering::Release, Ordering::Relaxed);
+
+		let shared = Arc::as_ptr(self.shared());
+		list.entries.iter().any(|entry| std::ptr::eq(entry.as_ptr(), shared))
 	}
 
 	/// Whether a registration under `tag` is recorded, which proves the list carrying
@@ -156,9 +186,9 @@ impl Waiter {
 	}
 
 	/// Whether every list holding this waiter is recorded, so registering it again
-	/// cannot stack a duplicate.
+	/// needs no search.
 	fn reusable(&self) -> bool {
-		if !self.lost.load(Ordering::Relaxed) {
+		if self.lost.load(Ordering::Relaxed) == 0 {
 			return true;
 		}
 		if self.shared.get().is_some_and(|shared| Arc::weak_count(shared) > 0) {
@@ -168,7 +198,7 @@ impl Waiter {
 		for slot in &self.parked {
 			slot.store(0, Ordering::Relaxed);
 		}
-		self.lost.store(false, Ordering::Relaxed);
+		self.lost.store(0, Ordering::Relaxed);
 		true
 	}
 
@@ -206,8 +236,9 @@ impl Clone for Waiter {
 		Self {
 			waker: self.waker.clone(),
 			shared: OnceLock::from(shared),
-			parked: std::array::from_fn(|i| AtomicU64::new(self.parked[i].load(Ordering::Relaxed))),
-			lost: AtomicBool::new(self.lost.load(Ordering::Relaxed)),
+			// Acquire, so the bit of a record taken before this is copied below.
+			parked: std::array::from_fn(|i| AtomicU64::new(self.parked[i].load(Ordering::Acquire))),
+			lost: AtomicU32::new(self.lost.load(Ordering::Relaxed)),
 			noop: self.noop,
 		}
 	}
@@ -232,6 +263,11 @@ pub struct WaiterList {
 /// Low bits of a list tag that count drains. A wrap takes a fresh serial instead,
 /// so no tag is ever reused.
 const ROUND_BITS: u32 = 16;
+
+/// The bit of [`Waiter::lost`] for the list carrying `tag`.
+fn lost_bit(tag: u64) -> u32 {
+	1 << ((tag >> ROUND_BITS) as u32 % u32::BITS)
+}
 
 /// A serial for a list tag, unique for the life of the process. Handed out in
 /// per-thread blocks so lists created on many threads don't share a cache line.
@@ -271,7 +307,8 @@ impl WaiterList {
 	///
 	/// The list's tag changes on every drain and the waiter records the tag it
 	/// joined under, so a matching record proves the entry is still here and a
-	/// waiter kept across polls re-registers for free.
+	/// waiter kept across polls re-registers for free. One out of records searches
+	/// the entries instead, so it is never added twice.
 	///
 	/// Each call probes at most two slots at the rotating cursor and reuses
 	/// a dead one in place. The cursor advances on each live probe so the
@@ -285,7 +322,7 @@ impl WaiterList {
 		if self.tag == 0 {
 			self.tag = serial();
 		}
-		if !waiter.record(self.tag) {
+		if !waiter.record(self) {
 			return;
 		}
 
@@ -512,9 +549,8 @@ impl Park {
 	/// park allocates nothing even when one list woke it and others still hold it:
 	/// registering again on those is a no-op (see [`WaiterList::register`]). It is
 	/// retired for a fresh one when the task changed, or when it parked on more lists
-	/// than it can record while some still hold it, since re-registering there could
-	/// stack duplicates a list never collects: it reclaims a slot only once its `Arc`
-	/// dies.
+	/// than it can record while some still hold it, since re-registering there would
+	/// search each list for it.
 	///
 	/// A reused waiter keeps the registrations its next poll does not renew, so a
 	/// list it has moved on from may wake it once more, spuriously.

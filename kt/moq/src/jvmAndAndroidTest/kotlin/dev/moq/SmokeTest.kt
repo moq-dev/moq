@@ -736,6 +736,33 @@ class SmokeTest {
         }
     }
 
+    /** A repeated clock reading lands past what the track holds, through the JSON producers too. */
+    @Test
+    fun `atOrAfter moves a clock stamp`() {
+        BroadcastProducer().use { broadcast ->
+            val at = Timestamp(5uL, 1_000uL)
+            val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
+
+            val raw = broadcast.publishTrack("raw", info)
+            assertEquals(at, raw.atOrAfter(at))
+            raw.appendGroup(Frame(byteArrayOf(1), at)).finishAt(20uL)
+            assertEquals(Timestamp(20uL, 1_000uL), raw.atOrAfter(at))
+
+            val window = WindowProducer(broadcast.publishTrack("window", info), WindowConfig())
+            window.push("1", at)
+            assertEquals(Timestamp(6uL, 1_000uL), window.atOrAfter(at))
+
+            val snapshot =
+                SnapshotProducer(
+                    broadcast,
+                    broadcast.publishTrack("snapshot", info),
+                    SnapshotConfig(),
+                )
+            snapshot.update("1", at)
+            assertEquals(Timestamp(6uL, 1_000uL), snapshot.atOrAfter(at))
+        }
+    }
+
     @Test
     fun `catalog handle closes with its broadcast`() {
         val broadcast = BroadcastProducer()

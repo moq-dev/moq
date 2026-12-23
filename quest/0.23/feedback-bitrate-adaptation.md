@@ -47,4 +47,3 @@ Public API: additive `Allocator::capped`, `Bandwidth.Allocator.capped`, `Connect
 ## Related
 
 - [Dynamic Allocator::lowest membership for listeners in moq-net and moq-cli](/quest/0.22.x/dynamic-allocator-lowest.md) - complementary listener-side dynamic `Allocator::lowest` that `Allocator::capped` composes with
-- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - reverted the `0.22` `.echo` adaptation prototype that this quest re-introduces over `LISTEN`/`PUBLISH`

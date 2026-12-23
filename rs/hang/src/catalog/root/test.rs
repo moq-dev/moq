@@ -1215,6 +1215,7 @@ fn an_entry_extension_version_is_refused() {
 /// `without_ext` clears only the extension: every other field, including those a decoder fills,
 /// survives the copy.
 #[test]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn without_ext_keeps_every_other_field() {
 	let mut catalog = Catalog::<serde_json::Map<String, serde_json::Value>> {
 		echo: Some(crate::catalog::Echo::new(moq_net::path::Relative::new("echo").unwrap())),

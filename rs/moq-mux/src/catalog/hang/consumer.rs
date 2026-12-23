@@ -205,6 +205,7 @@ mod test {
 		publish_catalog_served(published).await
 	}
 
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn soliciting(reference: &str) -> Catalog {
 		let (mut catalog, _) = catalog_payload("here");
 		catalog.echo = Some(hang::catalog::Echo::new(
@@ -214,6 +215,7 @@ mod test {
 	}
 
 	#[tokio::test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_prefix_is_checked_before_the_native_reader_yields() {
 		for reference in ["viewers", "../viewers", ""] {
 			assert!(publish_catalog(soliciting(reference)).unwrap().unwrap().echo.is_some());
@@ -228,6 +230,7 @@ mod test {
 	}
 
 	#[tokio::test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_prefix_is_checked_against_the_dynamic_served_path() {
 		assert!(
 			publish_catalog_served(soliciting("../viewers"))

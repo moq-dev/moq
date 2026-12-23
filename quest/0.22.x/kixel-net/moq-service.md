@@ -20,6 +20,7 @@ Steps:
 - Add end-to-end integration tests verifying:
   - A unified `kixel-00-wip` link carrying simultaneous MoQ multicast fan-out and slow bulk unicast `stream` transfers (verifying zero media-cache eviction and independent grant enforcement).
   - Mixed `moq-lite-07` <-> `kixel-00-wip` relay bridging and multi-hop failover sharing one `kixel_net::route::Node`, plus `moq-transport` edge interop across a `kixel-00-wip` hop.
+  - A broadcast's `Identity`, and each arriving group's start, frame order, and payloads, being the same on every relay, which a signing or encryption layer above MoQ relies on. Paths and timestamps may change, and a relay may skip groups.
   - Default `moq-relay` config (with `[kixel]` disabled) continuing to advertise and dial `moq-lite-07` unchanged.
 - Run `just check`, `just drafts check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all`.
 

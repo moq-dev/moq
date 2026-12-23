@@ -1,5 +1,5 @@
 import { Duration, type Instant, now, sleep, wall, yieldNow } from "@moq/clock";
-import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
+import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
@@ -947,6 +947,12 @@ export class AuthSession {
 		if (!presented || presented.ended || presented.withdrawn) return undefined;
 		return presented.token;
 	}
+
+	/** Whether the peer answered every token presented here, which a session that closed first never says. */
+	readonly answered: Getter<boolean> = new Derived(
+		[this.#setupPending, this.#pending],
+		(setup, tokens) => setup === 0 && tokens === 0 && !this.isClosed,
+	);
 
 	/** Bumps whenever one of this session's tokens ends, so a request carrying it drops it. */
 	get ended(): Getter<number> {

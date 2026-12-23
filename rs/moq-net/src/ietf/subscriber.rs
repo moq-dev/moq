@@ -1218,7 +1218,7 @@ pub(super) struct Subscriber {
 	state: Lock<crate::util::SendCell<State>>,
 	tasks: Tasks,
 	version: Version,
-	// Set once the peer sends a GOAWAY, or while it is stale; this session's routes then
+	// Set once either side sends a GOAWAY, or while the peer is stale; this session's routes then
 	// rank below every available route (draining), so a replacement session outranks it.
 	// Requests keep opening, deliberately past draft-22 section 9.2's SHOULD NOT: refusing
 	// them would fail requests that land before the replacement is up.
@@ -1679,6 +1679,11 @@ impl Subscriber {
 
 					// MoQ Active Count says how many NAMESPACE messages make up the initial set.
 					// Without it, the answer is the best boundary there is.
+					if count.is_none()
+						&& let Some(snapshot) = snapshot.take()
+					{
+						snapshot.land_unmarked();
+					}
 					let initial = count.unwrap_or(0);
 					if initial == 0 {
 						*snapshot = None;
@@ -2004,7 +2009,12 @@ impl NamespaceSubscription {
 						self.this
 							.poll_subscribe_namespace(request, phase, snapshot, &self.live, waiter)
 					);
-					*snapshot = None;
+					match (&res, snapshot.take()) {
+						// This side ended it, so nothing waits on its answer.
+						(Ok(namespaces::Ended::Local), snapshot) => drop(snapshot),
+						(_, Some(snapshot)) => snapshot.land_unmarked(),
+						(_, None) => {}
+					}
 
 					// The stream owns every advertisement it carried, so release them however it
 					// ends: a clean close, a decode error, the peer resetting it, or the session

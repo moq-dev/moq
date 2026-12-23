@@ -14,6 +14,7 @@ struct Feedback {
 
 /// Discovery, live feedback, and final TS counters share a paused clock and in-memory origin.
 #[tokio::test(start_paused = true)]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 async fn export_echo_reports_where_the_import_solicits() {
 	let (expected, _) = written(CLIP);
 	let origin = moq_tokio::origin::spawn();
@@ -59,7 +60,6 @@ async fn export_echo_reports_where_the_import_solicits() {
 		name: "alice".parse().unwrap(),
 		connection: None,
 		grant: None,
-		recv_bandwidth: None,
 	};
 	let mut echo = Echo::new(target, subscribe.source().clone(), CatalogFormat::Hang);
 	let source = subscribe.source().clone();
@@ -229,73 +229,4 @@ fn assert_advancing(first: &ts::stats::Snapshot, last: &ts::stats::Snapshot) {
 		let before = first.get(&pid).copied().unwrap_or(0);
 		assert!(before < units, "PID {pid}: {before} access units, then {units}");
 	}
-}
-
-#[tokio::test(start_paused = true)]
-async fn receive_estimate_follows_demand_between_report_ticks() {
-	let origin = moq_tokio::origin::spawn();
-	let route = origin
-		.route("room/live", moq_net::origin::RouteOptions::hidden())
-		.unwrap();
-	let mut catalog = moq_mux::catalog::hang::Catalog::<()>::default();
-	catalog.echo = Some(hang::catalog::Echo::new(
-		moq_net::path::Relative::new("viewers").unwrap(),
-	));
-	let mut producer = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
-	producer
-		.mutate(
-			|value: &mut moq_mux::catalog::hang::Catalog<()>| value.echo = catalog.echo,
-			None,
-		)
-		.unwrap();
-	route.announce().unwrap();
-	let reader = origin.consume();
-	let broadcast = reader
-		.follow("room/live", None)
-		.unwrap()
-		.available()
-		.await
-		.unwrap()
-		.unwrap();
-	let receive = moq_net::bandwidth::Producer::new();
-	let mut demand = receive.demand();
-	let target = EchoTarget {
-		origin: origin.clone(),
-		name: "alice".parse().unwrap(),
-		connection: None,
-		grant: None,
-		recv_bandwidth: Some(receive.weak()),
-	};
-	let mut echo = Echo::new(
-		target,
-		moq_mux::Source::new(reader.clone(), broadcast),
-		CatalogFormat::Hang,
-	);
-	let task = tokio::spawn(async move { echo.run().await });
-	let report = kio::clock::timeout(
-		INTERVAL,
-		reader.follow("room/viewers/alice.echo", None).unwrap().available(),
-	)
-	.await
-	.expect("no echo announced")
-	.unwrap()
-	.unwrap();
-	assert!(!demand.wanted_changed().await.unwrap());
-	let start = kio::clock::now();
-	let subscription = report.track(hang::echo::TRACK).unwrap().subscribe(None).await.unwrap();
-	assert!(
-		kio::clock::timeout(INTERVAL, demand.wanted_changed())
-			.await
-			.expect("estimate never requested")
-			.unwrap()
-	);
-	drop(subscription);
-	assert!(
-		!kio::clock::timeout(INTERVAL, demand.wanted_changed())
-			.await
-			.expect("estimate still held")
-			.unwrap()
-	);
-	assert_eq!(start.elapsed(), Duration::ZERO);
-	task.abort();
 }

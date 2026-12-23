@@ -18,6 +18,8 @@ mod declared;
 pub use declared::ReorderError;
 pub(crate) mod decode;
 #[cfg(test)]
+mod decode_test;
+#[cfg(test)]
 mod end_test;
 mod group;
 mod input;
@@ -42,6 +44,7 @@ pub mod loc;
 pub mod mkv;
 pub mod mp4;
 pub mod raw;
+pub(crate) mod rotation;
 pub mod ts;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};

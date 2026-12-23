@@ -337,7 +337,9 @@ pub struct Peer {
 	/// Empty from a relay that predates it: read that as the leaf alone.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub chain: Vec<String>,
-	/// The certificate's notAfter.
+	/// When the [`chain`](Self::chain) ends: the earliest `notAfter` on it, except its
+	/// root's, which the relay trusts whatever its dates. The relay admits nothing on the
+	/// certificate from then on. A relay that predates this reports the leaf's `notAfter`.
 	#[serde_as(as = "Option<kio::clock::serde::UnixSeconds>")]
 	pub expires: Option<Wall>,
 	/// The issuer's distinguished name.

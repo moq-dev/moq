@@ -92,7 +92,7 @@ export interface Broadcast {
 	 * The operations a metadata reader resolves names through, each name's metadata copy, where the
 	 * handle keeps those apart from the payload copies; undefined elsewhere. See {@link metaWireOf}.
 	 */
-	meta?(): Broadcast | undefined;
+	meta?(requireSizes?: boolean): Broadcast | undefined;
 }
 
 /** Receives one change to the watched prefixes: `prefix` is now (or no longer) wanted. */
@@ -247,6 +247,17 @@ export interface Established {
 	 * synchronously before those routes end, or at once if it already left.
 	 */
 	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
+	/**
+	 * What closing the session would cut short: the subscriptions and fetches it carries, in either
+	 * direction, and this side's announcements, for good once it made any.
+	 */
+	readonly work: import("./util/count.ts").Count;
+	/**
+	 * The announce requests whose initial set the session has yet to deliver, for as long as they
+	 * last on a version that never says it did, and on lite-07 the tokens presented at setup until
+	 * the peer answers them all, since an answer may show more.
+	 */
+	readonly announcing: import("./util/count.ts").Count;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.
@@ -306,17 +317,22 @@ export function trackOf(name: string, source: broadcast.Producer | broadcast.Con
 
 /**
  * The view a metadata reader resolves names through: the metadata copies where the handle keeps
- * them apart (a lite-07 session's broadcast, or an origin front), and otherwise the payload
- * copies, whose headers it takes. Mirrors the Rust `broadcast::Consumer::track_meta`.
+ * them apart (a lite-07 session's broadcast, or an origin front) and they carry the sizes it
+ * requires, and otherwise the payload copies, whose headers it takes. Mirrors the Rust
+ * `broadcast::Consumer::metadata`.
  */
-export function metaWireOf(source: broadcast.Producer | broadcast.Consumer): Broadcast {
+export function metaWireOf(source: broadcast.Producer | broadcast.Consumer, requireSizes: boolean): Broadcast {
 	const view = wireOf(source);
-	return view.meta?.() ?? view;
+	return view.meta?.(requireSizes) ?? view;
 }
 
 /** {@link trackOf} for a metadata reader, resolving the copy {@link metaWireOf} picks. */
-export function trackMetaOf(name: string, source: broadcast.Producer | broadcast.Consumer): track.Consumer {
+export function trackMetaOf(
+	name: string,
+	source: broadcast.Producer | broadcast.Consumer,
+	requireSizes: boolean,
+): track.Consumer {
 	if (!makeTrack) throw new Error("track module is not loaded");
 	checkName(name);
-	return makeTrack(name, metaWireOf(source));
+	return makeTrack(name, metaWireOf(source, requireSizes));
 }

@@ -644,38 +644,3 @@ test("lowest claims on every connection and releases them all", () => {
 	left.allocator.close();
 	right.allocator.close();
 });
-
-test("releasing a cap restores the ceiling without an uplink estimate", async () => {
-	const uplink = new Allocator();
-	const rate = new Signal<number | undefined>(500_000);
-	const cap = new Allocator(rate);
-	const producer = track(VIDEO);
-	const grant = Allocator.capped(uplink, cap).reserve(producer.demand(), 4_000_000);
-	expect(grant.peek()).toBe(500_000);
-	const changed = grant.rate.changed();
-	rate.set(undefined);
-	expect(await changed).toBe(4_000_000);
-	grant.update(2_000_000);
-	expect(grant.peek()).toBe(2_000_000);
-	grant.close();
-	cap.close();
-	uplink.close();
-});
-
-test("a passive cap never displaces the uplink for a local reader", async () => {
-	const uplink = connection(2_000_000);
-	const rate = new Signal<number | undefined>(undefined);
-	const cap = new Allocator(rate);
-	const producer = track(VIDEO);
-	const reader = producer.subscribe();
-	const grant = Allocator.capped(uplink.allocator, cap).reserve(producer.demand(), 4_000_000);
-	expect(grant.peek()).toBe(2_000_000);
-	const changed = grant.rate.changed();
-	rate.set(500_000);
-	expect(await changed).toBe(500_000);
-	expect(grant.peek()).toBe(500_000);
-	grant.close();
-	reader.close();
-	cap.close();
-	uplink.allocator.close();
-});

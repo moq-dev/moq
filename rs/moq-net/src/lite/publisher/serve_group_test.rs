@@ -62,6 +62,213 @@ fn bounds_convert_to_whole_groups() {
 	);
 }
 
+/// Every published moq-lite version, and the next.
+const VERSIONS: [Version; 7] = [
+	Version::Lite01,
+	Version::Lite02,
+	Version::Lite03,
+	Version::Lite04,
+	Version::Lite05,
+	Version::Lite06,
+	Version::Lite07,
+];
+
+/// A range from frame `frame` of the reserved group key, placed as a live join when `joined`.
+fn reserved_range(frame: u64, joined: bool, end: Option<lite::Anchor>) -> lite::Range {
+	let at = track::Position { group: RESERVED, frame };
+	lite::Range {
+		start: Some(match joined {
+			true => lite::Anchor::Joined { at, max: None },
+			false => lite::Anchor::Absolute(at),
+		}),
+		end,
+		..lite::Range::OPEN
+	}
+}
+
+/// No group has the reserved key, so a range placed there is empty and the model never holds the
+/// key, while a range with no end still follows the live edge.
+#[test]
+fn a_range_at_the_reserved_key_is_empty() {
+	let ends = [
+		None,
+		Some(lite::Anchor::Absolute(track::Position {
+			group: RESERVED,
+			frame: 5,
+		})),
+		Some(lite::Anchor::Time(RESERVED)),
+	];
+	for end in ends {
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(RESERVED)),
+			..reserved_range(0, false, end)
+		};
+		let bounds = Bounds::new(&[range], None);
+		assert_eq!(bounds.ranges, [crate::track::Range::EMPTY], "{end:?}");
+		assert_eq!(bounds.open.contains(&0), end.is_none(), "{end:?}");
+	}
+	for version in VERSIONS {
+		for max in [None, Some(Duration::from_secs(1))] {
+			let legacy = Bounds::legacy(version, max);
+			for (frame, joined) in [(0, false), (3, false), (0, true), (3, true)] {
+				for end in ends {
+					let bounds = Bounds::new(&[reserved_range(frame, joined, end)], legacy);
+					let case = format!("{version} {max:?} {frame} {joined} {end:?}");
+					assert_eq!(bounds.ranges, [crate::track::Range::EMPTY], "{case}");
+					assert!(bounds.groups().placed.is_empty(), "{case}");
+					assert_eq!(bounds.frames, Frames::default(), "{case}");
+					assert_eq!(bounds.open.contains(&0), end.is_none(), "{case}");
+				}
+			}
+		}
+	}
+
+	// Stopping partway through the reserved group is stopping before it.
+	let until = |frame| {
+		let end = Some(lite::Anchor::Absolute(track::Position { group: RESERVED, frame }));
+		Bounds::new(
+			&[lite::Range {
+				end,
+				..lite::Range::OPEN
+			}],
+			None,
+		)
+	};
+	assert_eq!(until(5).ranges, until(0).ranges);
+	assert_eq!(until(5).frames, Frames::default());
+	assert_eq!(until(5).groups().end(), Some(RESERVED));
+}
+
+/// A run serving `track` as a SUBSCRIBE for `ranges` on `version` does.
+fn run_ranges(
+	version: Version,
+	session: SinkSession,
+	track: &track::Producer,
+	ranges: &[lite::Range],
+) -> (TrackRun, Writer<crate::transport::boxed::SendStream, Version>, Log) {
+	let bounds = Bounds::new(ranges, Bounds::legacy(version, None));
+	let (run, writer, log) = lite_run(version, session, track.subscribe(bounds.groups()));
+	(
+		TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings)),
+		writer,
+		log,
+	)
+}
+
+/// A subscription at the reserved key delivers no group and stays open until the track ends, and
+/// neither the track's demand nor its other viewer sees it.
+#[kio::test]
+async fn a_viewer_at_the_reserved_key_waits_for_the_end() {
+	for version in VERSIONS {
+		let mut track = track_producer("test");
+		let mut viewer = track.subscribe(track::Subscription::from(track::Start::Oldest));
+		let demand = track.subscription();
+		let session = Log::default();
+		let (mut run, mut writer, log) = run_ranges(
+			version,
+			SinkSession::new(session.clone()),
+			&track,
+			&[reserved_range(0, false, None)],
+		);
+		run.set_peer_fin();
+		assert_eq!(
+			track.subscription().map(|sub| (sub.ranges, sub.placed)),
+			demand.map(|sub| (sub.ranges, sub.placed)),
+			"{version}"
+		);
+
+		write_group(&mut track, 1, 1);
+		settle_run(&mut run, &mut writer).await;
+		write_group(&mut track, 2, 2);
+		settle_run(&mut run, &mut writer).await;
+		if version.has_ranges() {
+			assert!(
+				matches!(
+					responses(&mut writer, &log).await.as_slice(),
+					[lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: None,
+						largest: lite::Edge::Largest(_),
+					})]
+				),
+				"{version}"
+			);
+		}
+		assert!(
+			kio::wait(|waiter| run.poll(&mut writer, waiter))
+				.now_or_never()
+				.is_none(),
+			"{version}: open while the track is"
+		);
+
+		let _finished = track.finish().unwrap();
+		kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
+		assert_eq!(group_headers(&session, version), [] as [u64; 0], "{version}");
+		for key in [2, 1] {
+			assert_eq!(viewer.recv_group().await.unwrap().unwrap().start, key, "{version}");
+		}
+		assert!(viewer.recv_group().await.unwrap().is_none(), "{version}");
+	}
+}
+
+/// A range at the reserved key has no end, so its answer names the live edge: a copy that does
+/// not know it yet waits, whether the SUBSCRIBE carried the range or an update added it, and
+/// other ranges are answered and served all the same.
+#[kio::test]
+async fn lite07_a_range_at_the_reserved_key_is_answered_with_the_edge() {
+	let reserved = reserved_range(0, false, None);
+	let bounded = lite::Range::span(Some(1), 0, Some(2), None);
+	for (carried, added) in [
+		(vec![reserved], vec![]),
+		(vec![reserved, bounded], vec![]),
+		(vec![bounded], vec![reserved]),
+	] {
+		let case = format!("{} carried", carried.len());
+		let mut track = track_producer("test");
+		track.received();
+		track.await_edge();
+		track.set_live(None, None, Some(1)).unwrap();
+		write_group(&mut track, 1, 1);
+		write_group(&mut track, 2, 2);
+		let session = Log::default();
+		let (mut run, mut writer, log) =
+			run_ranges(Version::Lite07, SinkSession::new(session.clone()), &track, &carried);
+		settle_run(&mut run, &mut writer).await;
+		let live: Vec<_> = (0..).zip(carried.iter().copied()).collect();
+		run.update(lite07_add(&run, &live, live.len() as u64, &added));
+		settle_run(&mut run, &mut writer).await;
+
+		let id = u64::from(!added.is_empty());
+		let answer = |sent: &[lite::SubscribeResponse]| {
+			(sent.iter()).find_map(|msg| match msg {
+				lite::SubscribeResponse::Start(start) if start.id == id => Some(start.clone()),
+				_ => None,
+			})
+		};
+		let sent = responses(&mut writer, &log).await;
+		assert_eq!(answer(&sent), None, "{case}: the edge is unknown");
+		assert!(track.subscription().unwrap().feed, "{case}: the edge is asked for");
+
+		track.answer_edge();
+		settle_run(&mut run, &mut writer).await;
+		let sent = responses(&mut writer, &log).await;
+		let start = answer(&sent).expect(&case);
+		assert_eq!(start.start, None, "{case}");
+		assert!(matches!(start.largest, lite::Edge::Largest(_)), "{case}: {start:?}");
+		if carried.len() + added.len() > 1 {
+			assert_eq!(group_headers(&session, Version::Lite07), [1, 2], "{case}");
+			assert!(starts(&sent).contains(&(1 - id, Some(1))), "{case}: {sent:?}");
+		}
+
+		let mut retire = lite07_add(&run, &[], 2, &[]);
+		if let lite::Applied::Edit { retired, .. } = &mut retire.ranges {
+			*retired = vec![id];
+		}
+		run.update(retire);
+		assert!(!track.subscription().unwrap().feed, "{case}: retired");
+	}
+}
+
 /// A placed live join starts at its position, frames included, with no lag to place it by,
 /// and stays a live join under its max age.
 #[test]
@@ -550,7 +757,7 @@ async fn lite07_meta_serves_each_frame_header_alone() {
 		assert!(bytes.ends_with(tail), "{compression:?}: {bytes:?}");
 		let info = crate::track::Info::timed().with_compression(compression);
 		assert_eq!(
-			ingest_meta_group(&bytes, info),
+			ingest_meta_group(&bytes, info, Version::Lite07),
 			(0, vec![300, 0, 5], vec![0, 1, 2], Some(3)),
 			"{compression:?}: the ingest reads it back"
 		);
@@ -589,7 +796,11 @@ fn read_meta_group(bytes: &[u8]) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
 /// A metadata Group Stream read through the subscriber's ingest into a metadata copy of a
 /// track with `info`: the group's key, each frame's declared size and timestamp, and the End
 /// its GROUP_END names.
-fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
+fn ingest_meta_group(
+	bytes: &[u8],
+	info: crate::track::Info,
+	version: Version,
+) -> (u64, Vec<u64>, Vec<u64>, Option<u64>) {
 	use crate::coding::Decode;
 
 	/// The rest of the stream in one read, then its FIN.
@@ -606,13 +817,17 @@ fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, 
 		fn stop(&mut self, _: u32) {}
 	}
 
-	let version = Version::Lite07;
 	let mut r = crate::coding::Decoder::new(bytes, version.into());
 	assert_eq!(r.varint().unwrap(), 0, "a group stream");
 	let header = lite::Group::decode(&mut r, version).unwrap();
 	let rest = bytes::Bytes::copy_from_slice(r.rest());
 	let mut reader = crate::coding::Reader::new(crate::transport::poll::Buffered::new(Once(Some(rest))), version);
-	let track = track::Producer::new_meta(Arc::new(broadcast::Info::default()), "test", info.clone());
+	let track = track::Producer::create(
+		Arc::new(broadcast::Info::default()),
+		"test".into(),
+		info.clone(),
+		version.meta_format(),
+	);
 	let producer = track.create_empty(group::Info { start: header.key }).unwrap();
 	let mut consumer = producer.consume();
 	let mut group = crate::recv::Group::new(producer);
@@ -638,7 +853,7 @@ fn ingest_meta_group(bytes: &[u8], info: crate::track::Info) -> (u64, Vec<u64>, 
 	let (mut sizes, mut times) = (Vec::new(), Vec::new());
 	while let std::task::Poll::Ready(Ok(Some(object))) = consumer.poll_read_object(&waiter) {
 		assert!(object.frame.payload.is_empty(), "a metadata frame holds no payload");
-		sizes.push(object.inflated.expect("a metadata frame declares its size"));
+		sizes.extend(object.inflated);
 		times.push(object.frame.timestamp.as_millis().unwrap() as u64);
 	}
 	(header.key, sizes, times, end)
@@ -709,7 +924,7 @@ fn metadata_ingest_waits_for_its_reader() {
 /// publisher's, and Rust a JS publisher's answer to a Rust-encoded metadata SUBSCRIBE.
 #[kio::test]
 #[ignore = "requires Bun; run by just test interop"]
-async fn lite07_meta_interop() {
+async fn lite_meta_interop() {
 	#[derive(serde::Deserialize)]
 	struct Read {
 		key: String,
@@ -717,64 +932,72 @@ async fn lite07_meta_interop() {
 		times: Vec<String>,
 		end: Option<String>,
 	}
-	for compression in [crate::track::Compression::None, crate::track::Compression::Deflate] {
-		let log = Log::default();
-		let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
-		subscription.meta = true;
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed().with_compression(compression),
-		);
-		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
-			.unwrap();
-		group.finish_at(3).unwrap();
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		subscription
-			.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
-			.await
-			.unwrap();
-		let (bytes, _) = first_stream(&log);
-		let input = serde_json::json!({ "mode": "read", "bytes": bytes });
-		let read: Read = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
-		assert_eq!(read.key, "0");
-		assert_eq!(read.sizes, [300, 0, 5], "{compression:?}");
-		assert_eq!(read.times, ["0", "1", "2"], "{compression:?}");
-		assert_eq!(read.end.as_deref(), Some("3"), "{compression:?}");
+	for version in [Version::Lite07, Version::Lite08] {
+		let expected = if version == Version::Lite07 {
+			vec![300, 0, 5]
+		} else {
+			vec![]
+		};
+		for compression in [crate::track::Compression::None, crate::track::Compression::Deflate] {
+			let log = Log::default();
+			let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
+			subscription.version = version;
+			subscription.meta = true;
+			let track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed().with_compression(compression),
+			);
+			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
+				.unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
+				.unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
+				.unwrap();
+			group.finish_at(3).unwrap();
+			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+			subscription
+				.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
+				.await
+				.unwrap();
+			let (bytes, _) = first_stream(&log);
+			let input = serde_json::json!({ "mode": "read","timesOnly":version==Version::Lite08, "bytes": bytes });
+			let read: Read = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
+			assert_eq!(read.key, "0");
+			assert_eq!(read.sizes, expected, "{compression:?}");
+			assert_eq!(read.times, ["0", "1", "2"], "{compression:?}");
+			assert_eq!(read.end.as_deref(), Some("3"), "{compression:?}");
 
-		let subscribe = lite::Subscribe {
-			id: 0,
-			broadcast: crate::Path::from_static("room"),
-			identity: None,
-			node: None,
-			track: "video".into(),
-			priority: 0,
-			max_delay: None,
-			ranges: vec![lite::Range::OPEN],
-			order: crate::track::Order::Descending,
-			meta: true,
-		};
-		let bytes = subscribe.encode_bytes(Version::Lite07).unwrap();
-		let info = crate::track::Info::timed().with_compression(compression);
-		let compression = match compression {
-			crate::track::Compression::None => serde_json::Value::Null,
-			crate::track::Compression::Deflate => "deflate".into(),
-		};
-		let input = serde_json::json!({ "mode": "serve", "bytes": bytes.to_vec(), "compression": compression });
-		let served: Vec<u8> = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
-		assert_eq!(
-			ingest_meta_group(&served, info),
-			(0, vec![300, 0, 5], vec![0, 1, 2], Some(3)),
-			"{compression}"
-		);
+			let subscribe = lite::Subscribe {
+				id: 0,
+				broadcast: crate::Path::from_static("room"),
+				identity: None,
+				node: None,
+				track: "video".into(),
+				priority: 0,
+				max_delay: None,
+				ranges: vec![lite::Range::OPEN],
+				order: crate::track::Order::Descending,
+				meta: true,
+			};
+			let bytes = subscribe.encode_bytes(version).unwrap();
+			let info = crate::track::Info::timed().with_compression(compression);
+			let compression = match compression {
+				crate::track::Compression::None => serde_json::Value::Null,
+				crate::track::Compression::Deflate => "deflate".into(),
+			};
+			let input = serde_json::json!({ "mode": "serve","timesOnly":version==Version::Lite08, "bytes": bytes.to_vec(), "compression": compression });
+			let served: Vec<u8> = serde_json::from_slice(&crate::test_interop::bun("meta", input)).unwrap();
+			assert_eq!(
+				ingest_meta_group(&served, info, version),
+				(0, expected.clone(), vec![0, 1, 2], Some(3)),
+				"{compression}"
+			);
+		}
 	}
 }
 
@@ -1802,7 +2025,7 @@ fn asked(run: &mut TrackRun, ranges: &[crate::track::Range]) {
 	run.answer = Answer::new(run.ctx.version);
 	if let Some(answer) = run.answer.ranges() {
 		for (id, range) in (0..).zip(ranges) {
-			answer.ask(id, Unstarted::new(range, false));
+			answer.ask(id, Unstarted::new(range, false, range.end.is_none()));
 		}
 	}
 	run.unpinned = Unpinned::default();

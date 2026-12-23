@@ -64,7 +64,7 @@ fn adopted_heads_keep_the_highest_pts_beside_the_tail() {
 			.map(|ms| Entry::plain(Frame::new(Timestamp::from_millis(ms).unwrap(), Bytes::new()).into(), 0))
 			.collect(),
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	for tail in [None, Some(20), Some(120)] {
 		let mut group = Info { start: 0 }.produce();
@@ -198,7 +198,12 @@ fn object_fields_follow_their_frames_through_every_read() {
 fn metadata_headers_keep_their_object_fields() {
 	let pool = cache::Pool::unbounded();
 	let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-	let mut group = Producer::new_meta(Info::from(0u64), track::Info::default(), cache);
+	let mut group = Producer::new_meta(
+		Info::from(0u64),
+		track::Info::default(),
+		cache,
+		crate::meta::Format::Sizes,
+	);
 	group
 		.set_wire(Wire {
 			sparse: false,
@@ -1125,7 +1130,7 @@ fn an_open_frame_reserves_its_remainder_from_adoption() {
 			0,
 		)],
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	adopter.adopt_head(&head);
 	assert_eq!(
@@ -1153,7 +1158,7 @@ fn an_adopted_head_counts_its_slots() {
 		first_object: true,
 		entries: vec![entry; count],
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	adopter.adopt_head(&head);
 	assert_eq!(adopter.state.read().offset, count, "the head's slots do not fit");
@@ -1185,7 +1190,7 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 			},
 		],
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	let wire = Wire {
 		sparse: false,
@@ -1268,7 +1273,7 @@ fn an_adopted_head_below_a_terminal_object_is_the_last_data() {
 			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(), 0),
 		],
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	let pool = cache::Pool::unbounded();
 	let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
@@ -3116,7 +3121,7 @@ fn shedding_an_adopted_head_frees_its_slots() {
 		first_object: true,
 		entries: vec![entry; 64],
 		compressed: false,
-		meta: false,
+		meta: None,
 	};
 	let before = adopter.state.read().charge.size();
 	adopter.adopt_head(&head);
@@ -3740,7 +3745,12 @@ fn batch_limits_and_empty_writes_leave_the_cursor_alone() {
 	));
 	assert!(out.is_empty());
 
-	let mut meta = Producer::new_meta(Info { start: 0 }, track::Info::timed(), Default::default());
+	let mut meta = Producer::new_meta(
+		Info { start: 0 },
+		track::Info::timed(),
+		Default::default(),
+		crate::meta::Format::Sizes,
+	);
 	for frames in [&[][..], std::slice::from_ref(&frame)] {
 		assert!(matches!(
 			meta.write_batch(frames),

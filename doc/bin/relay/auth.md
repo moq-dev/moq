@@ -175,6 +175,8 @@ publish = []
 subscribe = []
 ```
 
+The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
+
 ## Auth server
 
 `moq auth serve` is the ready-to-run reference auth server:

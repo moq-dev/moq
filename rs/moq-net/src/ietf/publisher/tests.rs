@@ -2716,3 +2716,41 @@ fn fetch_payload_coalesces_its_length_and_flushes_empty_objects() {
 		}
 	}
 }
+
+/// A request waiting on its stream is on each wait list at most once, however often it wakes.
+#[kio::test]
+async fn a_waiting_namespace_request_registers_once() {
+	let version = Version::Draft22;
+	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_read_wakes();
+	let transport = crate::driver::Transport::new(session.clone());
+	let woken = Arc::new(Woken::default());
+	let suffix = crate::Path::from_static("cam");
+	let mut requests = HashMap::from([(
+		suffix.clone(),
+		NamespaceRequest {
+			path: suffix.clone(),
+			stream: Stream::open(&transport, version).await.unwrap(),
+			messages: super::super::request_stream::Messages::new(transport.clone()),
+			answer: None,
+			auth: None,
+			accepted: false,
+			queued: false,
+			pending: Some(NamespacePending::Writing { _auth: None }),
+			waker: woken.waker(suffix.clone()),
+			park: kio::Park::default(),
+		},
+	)]);
+	let mut inflight = VecDeque::new();
+	let now = crate::clock::Instant::now();
+	let waiter = kio::Waiter::noop();
+	let mut poll = || Publisher::poll_answer(&mut requests, &mut inflight, &woken, now, &waiter).is_pending();
+
+	woken.suffixes.lock().unwrap().push(suffix);
+	assert!(poll());
+	let message = [&[ietf::RequestOk::ID as u8, 0, 100][..], &[0; 29]].concat();
+	for (wake, byte) in message.into_iter().enumerate() {
+		session.push(&[byte]);
+		assert_eq!(woken.suffixes.lock().unwrap().len(), 1, "wake {wake}");
+		assert!(poll());
+	}
+}

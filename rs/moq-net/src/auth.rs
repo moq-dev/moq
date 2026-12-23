@@ -1583,12 +1583,22 @@ impl Link {
 	/// Resolve once every token the session presented at setup has its first
 	/// reply, so enforcement never waits on a token the app added later.
 	pub(crate) fn poll_setup_answered(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.poll_replied(|slot| slot.setup, waiter)
+	}
+
+	/// Resolve once every token the session presents has its first reply, so whatever they grant is
+	/// known.
+	pub(crate) fn poll_answered(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.poll_replied(|_| true, waiter)
+	}
+
+	fn poll_replied(&self, among: impl Fn(&Slot) -> bool, waiter: &kio::Waiter) -> Poll<()> {
 		let id = self.id();
 		let _ = ready_or!(self.state().poll(waiter, |state| {
 			let pending = state
 				.links
 				.get(&id)
-				.is_some_and(|link| link.slots.values().any(|slot| slot.setup && !slot.phase.answered()));
+				.is_some_and(|link| link.slots.values().any(|slot| among(slot) && !slot.phase.answered()));
 			match pending {
 				true => Poll::Pending,
 				false => Poll::Ready(()),

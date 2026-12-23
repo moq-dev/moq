@@ -173,6 +173,11 @@ pub(in crate::model) struct Neighbors {
 }
 
 impl Neighbors {
+	/// The lowest start the group may take, past the span below it.
+	pub(in crate::model) fn floor(&self) -> u64 {
+		self.floor.unwrap_or(0)
+	}
+
 	/// Refuse a `start` inside the span below or at or past the start above with
 	/// [`StreamError::TimestampMismatch`], or say how the group holds it: starts strictly
 	/// increase, and none lands inside a lower group's span.

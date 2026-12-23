@@ -4512,6 +4512,7 @@ dependencies = [
  "mp4-atom",
  "object_store",
  "percent-encoding",
+ "proptest",
  "rand 0.10.5",
  "reqwest",
  "rind",
@@ -8332,7 +8333,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swole"
 version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
+source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
 dependencies = [
  "inventory",
  "swole-macros",
@@ -8341,7 +8342,7 @@ dependencies = [
 [[package]]
 name = "swole-macros"
 version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
+source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
 dependencies = [
  "proc-macro2",
  "quote",

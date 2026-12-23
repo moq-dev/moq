@@ -162,7 +162,7 @@ pub enum Error {
 	#[error("QUIC-LB connection IDs cannot be combined with per-core workers")]
 	ShardWithQuicLb,
 
-	/// The stateless reset secret file could not be read or does not hold 64 hexadecimal characters.
+	/// The stateless reset secret could not be read or derived for the listener's role.
 	#[error("invalid stateless reset secret")]
 	ResetSecret(#[source] crate::secret::Error),
 
@@ -1004,8 +1004,7 @@ impl Server {
 		endpoint_config.grease_quic_bit = false;
 		// It also keys the default connection ID generator. The ones below validate a
 		// predecessor's IDs without it.
-		if let Some(secret) = &config.reset.secret {
-			let secret = crate::secret::Secret::read(secret).map_err(Error::ResetSecret)?;
+		if let Some(secret) = config.reset.read(&provider).map_err(Error::ResetSecret)? {
 			endpoint_config.reset_secret = Some(*secret.as_bytes());
 		}
 
@@ -1237,12 +1236,15 @@ pub(crate) fn accept(
 				// the response consumes it.
 				let conn = conn.into_half_rtt();
 				tracing::Span::current().record("id", conn.stable_id());
-				let request = web::Request::accept(conn)
-					.await
-					.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+				// The certificate chain is judged once, as the handshake completes.
+				let identity = async {
+					conn.established().await.ok()?;
+					conn.peer_identity().map(|chain| tls.peer(chain))
+				};
+				let (request, identity) = futures::join!(web::Request::accept(conn.clone()), identity);
+				let request = request.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
 				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 				let url = Some(request.request().url.clone());
-				let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 				// The authority the client put in its CONNECT URL.
 				let authority = request
 					.request()

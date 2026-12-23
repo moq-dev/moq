@@ -1001,11 +1001,27 @@ pub type ScriptedRecv = poll::Buffered<Script>;
 
 /// The plain reads of a [`ScriptedRecv`].
 pub struct Script {
-	wake: Option<kio::Shared<()>>,
+	wake: Option<Wakes>,
 	script: Arc<Mutex<Vec<u8>>>,
 	/// How the peer's send side ends once the script runs out; `None` parks.
 	close: Arc<Mutex<Option<Close>>>,
 	log: Log,
+}
+
+/// Who to wake as a script changes. Each wake leaves a new list behind, as a transport that
+/// frees the list a wake emptied does.
+#[derive(Clone, Default)]
+struct Wakes(Arc<Mutex<kio::WaiterList>>);
+
+impl Wakes {
+	fn register(&self, waiter: &kio::Waiter) {
+		waiter.register(&mut self.0.lock().unwrap());
+	}
+
+	fn wake(&self) {
+		let mut list = std::mem::take(&mut *self.0.lock().unwrap());
+		list.wake();
+	}
 }
 
 /// How a scripted peer closes its send side. See [`ScriptedSession::close`].
@@ -1025,7 +1041,7 @@ impl poll::Chunks for Script {
 
 	fn poll_read_chunk(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
 		if let Some(wake) = &self.wake {
-			let _ = wake.poll(waiter, |_| Poll::Pending);
+			wake.register(waiter);
 		}
 		let chunk: bytes::Bytes = {
 			let mut script = self.script.lock().unwrap();
@@ -1061,7 +1077,7 @@ impl poll::Chunks for Script {
 	/// too. Other closes wait for the script to drain, as a reset after the bytes would.
 	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
 		if let Some(wake) = &self.wake {
-			let _ = wake.poll(waiter, |_| Poll::Pending);
+			wake.register(waiter);
 		}
 		match *self.close.lock().unwrap() {
 			Some(Close::Evicted) => Poll::Ready(SinkError {
@@ -1084,7 +1100,7 @@ pub struct ScriptedSession {
 	pub log: Log,
 	max_datagram_size: usize,
 	/// Optional notifications for tests that drive per-stream readiness queues.
-	wake: Option<kio::Shared<()>>,
+	wake: Option<Wakes>,
 	stats: SinkStats,
 	/// Shared with every stream, like `script`. See [`Self::close`].
 	close: Arc<Mutex<Option<Close>>>,
@@ -1255,7 +1271,7 @@ impl ScriptedSession {
 
 	/// Wake readers when the script changes or the peer ends its send side.
 	pub fn with_read_wakes(mut self) -> Self {
-		self.wake = Some(kio::Shared::new(()));
+		self.wake = Some(Wakes::default());
 		self
 	}
 
@@ -1274,7 +1290,7 @@ impl ScriptedSession {
 	pub fn push(&self, bytes: &[u8]) {
 		self.script.lock().unwrap().extend_from_slice(bytes);
 		if let Some(wake) = &self.wake {
-			*wake.lock() = ();
+			wake.wake();
 		}
 	}
 
@@ -1283,7 +1299,7 @@ impl ScriptedSession {
 	pub fn close(&self, close: Close) {
 		*self.close.lock().unwrap() = Some(close);
 		if let Some(wake) = &self.wake {
-			*wake.lock() = ();
+			wake.wake();
 		}
 	}
 

@@ -7,7 +7,7 @@ description: "The generic live pub/sub layer: broadcasts, tracks, groups, frames
 
 `moq-lite` is the live pub/sub protocol at the core of MoQ. It is a small, forward-compatible subset of IETF [moq-transport](/concept/standard), simple enough to implement in an afternoon while interoperating with third-party relays such as [Cloudflare](https://moq.dev/blog/first-cdn). The wire spec is [draft-lcurley-moq-lite](/draft/moq-lite).
 
-Clients negotiate `moq-lite-07` by default and fall back to older versions or `moq-transport` (drafts 18–22) automatically.
+Clients negotiate `moq-lite-07` by default and fall back to older versions or `moq-transport` (drafts 18–22) automatically. `moq-lite-08-wip` is a work in progress, used only where both peers name it: its wire can change between builds, so pin it only between peers built from the same source.
 
 ## Terminology
 
@@ -45,7 +45,7 @@ See [Identity and recovery](/concept/identity) for the full contract.
 
 ### Multiple CDNs
 
-An application can connect to multiple relays or CDNs at once under one origin and rank them with a per-link priority (`with_priority` in Rust, `withPriority` in JS; higher wins, default `0`). Traffic prefers the highest-priority healthy route and fails over seamlessly when routes share a publisher identity (`moq-lite-07`).
+An application can connect to multiple relays or CDNs at once under one origin and rank them with a per-link priority (`with_priority` in Rust, `withPriority` in JS; higher wins, default `0`). Traffic prefers the highest-priority healthy route and fails over seamlessly when routes share a publisher identity (`moq-lite-07` and newer).
 
 ### Hidden broadcasts
 
@@ -89,7 +89,7 @@ A few other subscription behaviors to know:
 
 - **Publisher max age**: publishers set how long superseded groups stay fresh (`max_age`). Authored tracks default to `0` (live edge only); media tracks default to 30 seconds so late joiners and [HLS](/bin/hls) can fetch recent segments. The newest group never expires while the track is live.
 - **Timed vs untimed tracks**: a track either declares a timescale (every frame carries a timestamp; groups are keyed by their first frame's timestamp) or is untimed (groups are keyed by rising numbers).
-- **Metadata subscriptions**: `broadcast.meta(name)` delivers group/frame headers (timestamps and sizes) without payloads, useful for monitoring or standby failover without paying for media bytes.
+- **Metadata subscriptions**: `broadcast.timestamps(name)` delivers group and frame timing without payloads, useful for monitoring or standby failover without paying for media bytes. `broadcast.meta(name)` adds each frame's exact size, which only `moq-lite-07` carries: other versions download the payload to learn it, and versions before 07 do so for timing too. On `moq-lite-08-wip` a group may time only some of its frames, so never infer the frame count from metadata.
 - **Compressed tracks**: publishers can enable per-group DEFLATE compression on repetitive tracks like JSON; relays forward compressed bytes or inflate once for older peers. See [Compressed tracks](/concept/compression).
 
 ### Refresh

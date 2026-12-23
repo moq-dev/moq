@@ -112,7 +112,7 @@ export type EncoderInput = {
 	capture: Getter<Capture | undefined>;
 
 	/**
-	 * Overrides the broadcast's bandwidth allocator. While a subscriber is attached, audio reserves
+	 * The connection's bandwidth allocator. While a subscriber is attached, audio reserves
 	 * its configured bitrate so video's share is honest, and ignores the grant (Opus is a
 	 * fixed rate today).
 	 */
@@ -350,6 +350,9 @@ export class Encoder {
 	// config is coming until one reruns.
 	#failures = new Signal(0);
 
+	/** @internal Whether the encoder failed, or its settings can't resolve until an input changes. */
+	readonly failed: Computed<boolean>;
+
 	/**
 	 * @internal Whether the catalog config resolved, or can't until something outside the encoder
 	 * changes: a failed encoder or capture, invalid codec settings, or a capture waiting on the page's
@@ -393,9 +396,11 @@ export class Encoder {
 			effect.proxy(this.#out.root, capture.out.root);
 		});
 
+		this.failed = this.#signals.computed(
+			(effect) => effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0,
+		);
 		this.settled = this.#signals.computed((effect) => {
-			if (effect.get(this.#out.catalog) !== undefined) return true;
-			if (effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0) return true;
+			if (effect.get(this.#out.catalog) !== undefined || effect.get(this.failed)) return true;
 			const capture = effect.get(this.in.capture);
 			return capture !== undefined && !!effect.get(capture.blocked);
 		});
@@ -665,8 +670,7 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled) && !effect.get(this.muted);
 			const track = effect.get(rendition.track);
-			const allocator =
-				effect.get(this.in.bandwidth) ?? (broadcast.out.bandwidth && effect.get(broadcast.out.bandwidth));
+			const allocator = effect.get(this.in.bandwidth);
 			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
 
 			const demanded = track.demand().wanted;

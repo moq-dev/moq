@@ -301,10 +301,12 @@ export class TimestampMismatch extends Stream {
 	constructor(options?: {
 		/** The error that led to this one, if any. */
 		cause?: unknown;
+		/** What was refused, and what to do instead. @internal */
+		message?: string;
 	}) {
 		super(StreamCode.TimestampMismatch, {
-			...options,
 			message: "frame timestamp doesn't fit its track",
+			...options,
 		});
 		this.name = "TimestampMismatch";
 	}
