@@ -162,7 +162,7 @@ pub enum Error {
 	#[error("QUIC-LB connection IDs cannot be combined with per-core workers")]
 	ShardWithQuicLb,
 
-	/// The stateless reset secret file could not be read or does not hold 64 hexadecimal characters.
+	/// The stateless reset secret could not be read or derived for the listener's role.
 	#[error("invalid stateless reset secret")]
 	ResetSecret(#[source] crate::secret::Error),
 
@@ -1004,8 +1004,7 @@ impl Server {
 		endpoint_config.grease_quic_bit = false;
 		// It also keys the default connection ID generator. The ones below validate a
 		// predecessor's IDs without it.
-		if let Some(secret) = &config.reset.secret {
-			let secret = crate::secret::Secret::read(secret).map_err(Error::ResetSecret)?;
+		if let Some(secret) = config.reset.read(&provider).map_err(Error::ResetSecret)? {
 			endpoint_config.reset_secret = Some(*secret.as_bytes());
 		}
 

@@ -21,6 +21,10 @@ pub enum Error {
 		"the secret must be the path of a file holding it, not the key itself (`openssl rand -hex 32 > secret.key`)"
 	)]
 	Inline,
+
+	/// The crypto provider has no TLS 1.3 SHA-256 suite to derive a role's secret with.
+	#[error("deriving a secret needs SHA-256, which the crypto provider lacks")]
+	NoSha256,
 }
 
 /// A random 32-byte secret.
@@ -45,6 +49,16 @@ impl Secret {
 			true => Error::Inline,
 			false => Error::Invalid(path.to_path_buf()),
 		})?;
+		Ok(Self(secret))
+	}
+
+	/// The secret for one `label`ed role, which reveals neither this one nor another role's.
+	pub(crate) fn derive(&self, provider: &crate::crypto::Provider, label: &str) -> Result<Self, Error> {
+		let sha = crate::crypto::sha(provider).map_err(|_| Error::NoSha256)?;
+		let mut secret = [0; 32];
+		sha.extract(&self.0)
+			.expand_slice(&[b"moq-tokio secret role ", label.as_bytes()], &mut secret)
+			.expect("32 bytes fit HKDF-SHA256");
 		Ok(Self(secret))
 	}
 

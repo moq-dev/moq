@@ -478,6 +478,7 @@ struct Programmatic {
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	acme_tls_alpn01: bool,
+	reset_label: Option<String>,
 	listen_implementation: Option<String>,
 	connect_implementation: Option<String>,
 	healthy: Option<moq_tokio::cli::Duration>,
@@ -508,6 +509,7 @@ impl Programmatic {
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
 			acme_tls_alpn01: config.web.https.acme_tls_alpn01,
+			reset_label: config.listen.reset.label.clone(),
 			listen_implementation: config.listen.implementation.clone(),
 			connect_implementation: config.connect.implementation.clone(),
 			healthy: config.connect.backoff.healthy,
@@ -539,6 +541,7 @@ impl Programmatic {
 		config.connect.tls.identity = self.connect_identity;
 		config.listen.tls.reload = self.listen_reload;
 		config.connect.tls.reload = self.connect_reload;
+		config.listen.reset.label = self.reset_label;
 		config.listen.implementation = self.listen_implementation;
 		config.connect.implementation = self.connect_implementation;
 		config.connect.backoff.healthy = self.healthy;
@@ -1945,6 +1948,7 @@ max_streams = 64
 		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
 		let mut config = parsed.config;
 		config.listen.implementation = Some("listener/1".into());
+		config.listen.reset.label = Some("edge".into());
 		config.stats.registry.tracks = true;
 		config.connect.implementation = Some("dialer/2".into());
 		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
@@ -1968,6 +1972,7 @@ max_streams = 64
 		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
 		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
 		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert_eq!(kept.listen.reset.label.as_deref(), Some("edge"));
 		assert!(kept.stats.registry.tracks);
 		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
 		assert_eq!(
