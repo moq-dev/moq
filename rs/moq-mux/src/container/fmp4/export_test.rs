@@ -3830,3 +3830,181 @@ async fn mdhd_states_the_catalog_language() {
 		assert_eq!(language(&init), written, "{source:?}");
 	}
 }
+
+/// The `pasp` of an init segment's video track.
+fn pasp(init: &Bytes) -> Option<(u32, u32)> {
+	let mut codec = video_codec(init);
+	let (_, pasp) = super::visual_pasp(&mut codec).expect("a video sample entry");
+	pasp.as_ref().map(|pasp| (pasp.h_spacing, pasp.v_spacing))
+}
+
+fn set_aspect(config: &mut hang::catalog::VideoConfig, aspect: Option<(u32, u32)>) {
+	(config.display_aspect_width, config.display_aspect_height) = aspect.unzip();
+}
+
+/// Every codec's sample entry states the catalog's display aspect as a reduced `pasp`, and none for
+/// square samples.
+#[test]
+fn pasp_states_the_catalog_aspect_for_every_codec() {
+	use hang::catalog::{AV1, H264, H265, VP9, VideoCodec, VideoConfig};
+
+	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap();
+	let mut hvcc = BytesMut::new();
+	mp4_atom::Atom::encode_body(&mp4_atom::Hvcc::new(), &mut hvcc).unwrap();
+	let hvcc = hvcc.freeze();
+	let h264 = |in_band| {
+		VideoCodec::from(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band,
+		})
+	};
+	let h265 = |in_band| {
+		VideoCodec::from(H265 {
+			in_band,
+			profile_space: 0,
+			profile_idc: 1,
+			profile_compatibility_flags: [0x60, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 93,
+			constraint_flags: [0; 6],
+		})
+	};
+	for (codec, description) in [
+		(h264(false), Some(&avcc)),
+		(h264(true), Some(&avcc)),
+		(h265(false), Some(&hvcc)),
+		(h265(true), Some(&hvcc)),
+		(AV1::default().into(), None),
+		(VideoCodec::VP8, None),
+		(VP9::default().into(), None),
+	] {
+		for (aspect, written) in [
+			(Some((20, 11)), Some((16, 11))),
+			(Some((40, 22)), Some((16, 11))),
+			// The coded 720x576 itself, in any terms, has square samples.
+			(Some((5, 4)), None),
+			(Some((720, 576)), None),
+			(Some((0, 11)), None),
+			(Some((20, 0)), None),
+			(None, None),
+		] {
+			let mut config = VideoConfig::new(codec.clone());
+			(config.coded_width, config.coded_height) = (Some(720), Some(576));
+			config.description = description.cloned();
+			set_aspect(&mut config, aspect);
+			let trak = super::synthesize_video_trak(1, 90_000, &config, description.map(|d| d.as_ref())).unwrap();
+			let init = super::encode_init(None, vec![trak], Vec::new()).unwrap();
+			assert_eq!(pasp(&init), written, "{codec:?} {aspect:?}");
+		}
+	}
+}
+
+/// The exporter and the muxer write the catalog's display aspect, into a passed-through init only
+/// where it has no `pasp` of its own.
+#[tokio::test(start_paused = true)]
+async fn pasp_fills_an_init_without_one() {
+	use hang::catalog::{Container, VP9, VideoConfig};
+
+	// Whether the rendition is CMAF, the aspect its init was made with, the catalog's, and what is written.
+	for (cmaf, source, aspect, written) in [
+		(false, None, Some((20, 11)), Some((16, 11))),
+		(false, None, Some((5, 4)), None),
+		(true, None, Some((20, 11)), Some((16, 11))),
+		(true, None, Some((5, 4)), None),
+		(true, None, None, None),
+		(true, Some((16, 9)), Some((20, 11)), Some((64, 45))),
+		(true, Some((16, 9)), None, Some((64, 45))),
+	] {
+		let mut config = VideoConfig::new(VP9::default());
+		(config.coded_width, config.coded_height) = (Some(720), Some(576));
+		if cmaf {
+			set_aspect(&mut config, source);
+			let trak = super::synthesize_video_trak(1, 90_000, &config, None).unwrap();
+			config.container = Container::Cmaf {
+				init: super::encode_init(None, vec![trak], Vec::new()).unwrap(),
+			};
+		}
+		set_aspect(&mut config, aspect);
+
+		let muxed = super::Muxer::video(&config).unwrap().init().unwrap().unwrap();
+		assert_eq!(pasp(&muxed), written, "muxer: {cmaf} {source:?} {aspect:?}");
+
+		let live = Live::new(".video", |catalog, name| {
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
+		});
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+		let init = chunk_now(&mut exporter).await.init().expect("the init comes first");
+		assert_eq!(pasp(&init), written, "export: {cmaf} {source:?} {aspect:?}");
+	}
+}
+
+/// A move to a track with another display aspect continues the recording, and a finished MP4 states
+/// the last one, which its import reads back.
+#[tokio::test(start_paused = true)]
+async fn a_moved_rendition_may_change_its_display_aspect() {
+	use crate::container::test_util::{Moving, marked_frame, marks};
+
+	let delay = crate::container::Delay::default().with_max(RECORDING_MAX_DELAY);
+	// The import takes an avc1 picture's size from its SPS, so the catalog declares that one.
+	let sps = crate::codec::h264::Sps::parse(SPS).unwrap();
+	let mut moving = Moving::new();
+	let point = |moving: &mut Moving, track, aspect| {
+		let mut config = Moving::config(track, None, SPS);
+		(config.coded_width, config.coded_height) = (Some(sps.coded_width), Some(sps.coded_height));
+		set_aspect(&mut config, Some(aspect));
+		let mut catalog = moving.catalog.modify(None).unwrap();
+		catalog.video.renditions.insert(Moving::RENDITION.to_string(), config);
+	};
+	point(&mut moving, "a", (16, 9));
+	let mut fmp4 =
+		crate::container::fmp4::Export::new(moving.source().await, moving.catalog_stream().await).with_delay(delay);
+	let mut mp4 =
+		crate::container::mp4::Export::new(moving.source().await, moving.catalog_stream().await).with_delay(delay);
+	let mut file = Vec::new();
+	macro_rules! record {
+		() => {
+			while let Ok(next) = kio::clock::timeout(std::time::Duration::from_millis(1), mp4.next()).await {
+				match next.expect("export failed") {
+					Some(data) => file.extend_from_slice(&data),
+					None => break,
+				}
+			}
+		};
+	}
+
+	for i in 0..30 {
+		moving.a.write(marked_frame(i, 0xa1)).unwrap();
+	}
+	let init = chunk_now(&mut fmp4).await.init().expect("init");
+	assert_eq!(pasp(&init), Some((16, 9)), "the SPS is square");
+	let mut fragments = drain_now(&mut fmp4).await;
+	record!();
+
+	point(&mut moving, "b", (2, 1));
+	fragments.extend(drain_now(&mut fmp4).await);
+	record!();
+	for i in 30..90 {
+		moving.b.write(marked_frame(i, 0xb1)).unwrap();
+		fragments.extend(drain_now(&mut fmp4).await);
+		record!();
+	}
+	assert!(
+		fragments.iter().any(|fragment| marks(&fragment.data).contains(&0xb1)),
+		"the moved track continues"
+	);
+
+	mp4.finish(&[]).unwrap().unwrap().write_to(&mut file).unwrap();
+	assert!(marks(&file).contains(&0xb1), "the moved track continues");
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+	let mut import = crate::container::mp4::Import::new(broadcast, catalog.reserve());
+	import.decode(&file).unwrap();
+	let snapshot = catalog.snapshot();
+	let config = snapshot.video.renditions.values().next().expect("a video rendition");
+	assert_eq!(
+		config.display_aspect_width.zip(config.display_aspect_height),
+		Some((2, 1))
+	);
+}
