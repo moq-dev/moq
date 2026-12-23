@@ -108,6 +108,8 @@ paths = [
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo/",
+    # `ts-recovery`.
+    "rs/justfile",
     # Exactly the workspace crates run.sh builds; sh/gh/ts-paths.py fails the gate on drift.
     "rs/hang/",
     "rs/kio/",

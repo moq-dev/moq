@@ -62,9 +62,9 @@ def main() -> None:
     )
     built = built_dirs(tree, json.loads(cargo("metadata", "--locked", "--no-deps", "--format-version", "1")))
 
-    # Every crate path, even one whose crate is gone; the rest are the harness's own inputs.
+    # Every crate directory, even one whose crate is gone; the rest are the harness's own inputs.
     paths = tomllib.loads(SUITES.read_text())["suites"]["ts"]["paths"]
-    declared = {path.rstrip("/") for path in paths if path.startswith("rs/")}
+    declared = {path.rstrip("/") for path in paths if path.startswith("rs/") and path.endswith("/")}
 
     missing, extra = sorted(built - declared), sorted(declared - built)
     for path in missing:
