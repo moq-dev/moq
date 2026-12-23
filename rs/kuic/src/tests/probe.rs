@@ -1429,6 +1429,38 @@ fn probe_held_by_the_window_is_not_cwnd_limited() {
 	assert_eq!(limited.load(Ordering::Relaxed), 0);
 }
 
+/// A controller that always probes but reports no estimate gives an attempt nothing to raise, so it
+/// stalls as any other, rather than padding an idle connection for good
+#[test]
+fn probe_without_an_estimate_ends_once_idle() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.latency = Duration::from_millis(5);
+	let mut config = client_config();
+	config.transport.congestion = Arc::new(Cluster::new(false));
+	let (client_ch, _) = pair.connect_with(config);
+	pair.client_conn_mut(client_ch).set_probe_target(TARGET);
+	let id = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, id).write(&mut &[0; 1400][..]).unwrap();
+
+	let mut probes_after = |span: Duration| {
+		let end = pair.time.saturating_add(span);
+		while pair.time < end {
+			pair.drive_client();
+			pair.drive_server();
+			let wakeups = [pair.client.next_wakeup(), pair.server.next_wakeup(), Some(end)];
+			pair.time = pair.time.max(wakeups.into_iter().flatten().min().unwrap());
+		}
+		pair.client_conn_mut(client_ch).stats().path.sent_bandwidth_probes
+	};
+	let attempt = probes_after(Duration::from_secs(1));
+	assert!(attempt > 0, "nothing probed");
+	assert_eq!(probes_after(Duration::from_secs(5)), attempt, "still probing while idle");
+}
+
 /// A probe packet opened by an ACK whose receive timestamps fill the room left, as a peer that
 /// takes many timestamps gets after many ACK-only packets, still holds a duplicate
 #[test]

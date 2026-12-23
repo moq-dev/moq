@@ -226,7 +226,9 @@ impl BandwidthProbe {
 					let round = u128::from(rounds.delivered.saturating_sub(delivered)) * 1_000_000_000;
 					let explained = u128::from(attempt.estimate + attempt.estimate / OUTRAN) * (now - since).as_nanos();
 					// In a row: a round of a packet or two reads flat by rounding alone
-					attempt.flat = if round <= explained { attempt.flat + 1 } else { 0 };
+					// Without an estimate there is none to outrun, nor to raise
+					let outran = attempt.estimate > 0 && round > explained;
+					attempt.flat = if outran { 0 } else { attempt.flat + 1 };
 					attempt.round = rounds.next;
 					attempt.began = (now, rounds.delivered);
 				}
