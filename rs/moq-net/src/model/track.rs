@@ -1179,4 +1179,6 @@ use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};
 
 #[cfg(test)]
+mod at_or_after_tests;
+#[cfg(test)]
 mod test;

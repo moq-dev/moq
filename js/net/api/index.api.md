@@ -925,6 +925,7 @@ export namespace Track {
 		appendGroup(frame: Group.Frame): Group.Producer;
 		appendHeader(info: Frame.Info): Group.Producer;
 		appendMetadata(start: Time.Timestamp): Group.Producer;
+		atOrAfter(timestamp: Time.Timestamp): Time.Timestamp;
 		close(): void;
 		get closed(): GetPromise<Error | null>;
 		demand(): Track.Demand;

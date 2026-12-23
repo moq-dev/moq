@@ -43,6 +43,30 @@ async def test_raw_timestamps_are_exact():
     broadcast.close()
 
 
+def test_at_or_after_moves_a_clock_stamp():
+    """A repeated clock reading lands past what the track holds, through the JSON producers too."""
+    broadcast = moq.BroadcastProducer()
+    at = moq.Timestamp(5, 1_000)
+    info = moq.TrackInfo(timescale=1_000)
+
+    raw = broadcast.publish_track("raw", info)
+    assert raw.at_or_after(at) == at
+    raw.append_group(b"x", at).finish_at(20)
+    assert raw.at_or_after(at) == moq.Timestamp(20, 1_000)
+
+    snapshot = moq.json.SnapshotProducer(broadcast, broadcast.publish_track("snapshot", info))
+    snapshot.update({"n": 1}, at)
+    assert snapshot.at_or_after(at) == moq.Timestamp(6, 1_000)
+
+    window = moq.json.WindowProducer(broadcast.publish_track("window", info))
+    window.push({"n": 1}, at)
+    assert window.at_or_after(at) == moq.Timestamp(6, 1_000)
+
+    with pytest.raises(moq.Error.Protocol):
+        broadcast.publish_track("untimed").at_or_after(at)
+    broadcast.close()
+
+
 def test_timedelta_conversions():
     assert moq.Timestamp.from_timedelta(timedelta(seconds=1, microseconds=5)) == moq.Timestamp(1_000_005, 1_000_000)
     with pytest.raises(ValueError):

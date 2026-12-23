@@ -782,6 +782,25 @@ impl TrackState {
 		self.skipped(key) || c.production.retired_skips.contains(&key)
 	}
 
+	/// The exclusive end of the skipped run [`Self::refuse_skipped`] refuses `key` for, if any.
+	fn refused_end(&self, key: u64) -> Option<u64> {
+		let retired = || self.data.production.retired_skips.get(&key).map(|run| run.end);
+		self.skip_end(key).or_else(retired)
+	}
+
+	/// The lowest start at or past `start` that an append takes, wherever the track ends: past
+	/// every group and earlier append, outside the span below, and never skipped.
+	pub(super) fn next_start(&self, start: u64) -> u64 {
+		let start = start
+			.max(self.next_key())
+			.max(self.data.production.appended.unwrap_or(0));
+		let mut start = start.max(self.cache.spans().neighbors(start).floor());
+		while let Some(end) = self.refused_end(start) {
+			start = end;
+		}
+		start
+	}
+
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
 	pub(super) fn skipped(&self, key: u64) -> bool {
 		self.data.drops.map.get(&key).is_some_and(|hole| *hole == Hole::Skip)

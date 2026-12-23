@@ -487,8 +487,8 @@ impl<E: CatalogExt> Tracks<E> {
 					.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 			}
 		}
-		let (_, at) = crate::start::next(&self.hang_track, at)?;
-		Ok(crate::start::next(&self.msf_track, at)?.1)
+		let at = self.hang_track.at_or_after(at)?;
+		Ok(self.msf_track.at_or_after(at)?)
 	}
 
 	/// Emit the catalog to hang and MSF, stamped `at` or else [`next`](Self::next) on `clock`. Neither writes a
@@ -2539,6 +2539,37 @@ mod test {
 		assert_eq!(last.unwrap(), expected);
 		assert!(expected.audio.renditions.contains_key("audio0"));
 		assert!(expected.video.renditions.contains_key("video0"));
+	}
+
+	/// A clock reading between the newest group's start and its latest frame, as one behind media
+	/// written ahead of it is, would be refused as a start, so it moves past that frame.
+	#[test]
+	fn a_clock_reading_passes_the_newest_groups_latest_frame() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
+		let net = broadcast
+			.create_track("video0", catalog.track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+		let mut video = catalog.video(net, wire, h264_config()).unwrap();
+		let now = catalog.timestamp(None).unwrap().as_micros().unwrap() as u64;
+		let write = |video: &mut crate::container::Producer<_, _>, micros, keyframe| {
+			let timestamp = moq_net::Timestamp::from_micros(micros).unwrap();
+			video.write(crate::container::Frame {
+				timestamp,
+				decode: None,
+				duration: None,
+				payload: Bytes::from_static(b"frame"),
+				keyframe,
+			})
+		};
+		write(&mut video, now, true).unwrap();
+		write(&mut video, now + 5_000_000, false).unwrap();
+
+		let next = video.timestamp(None).unwrap().as_micros().unwrap() as u64;
+		assert!(next > now + 5_000_000, "{next} is inside the group from {now}");
+		write(&mut video, next, true).unwrap();
 	}
 
 	/// An untimed edit stamps under the lock, so it never publishes behind a stamped one that went

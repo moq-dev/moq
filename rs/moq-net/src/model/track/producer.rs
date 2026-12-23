@@ -583,6 +583,53 @@ impl Producer {
 		self.writer().create_group_at(group, start, Some(budget), 0..0)
 	}
 
+	/// `timestamp`, or the first tick after everything this track holds when the next append
+	/// would refuse it, for a caller stamping groups from a clock.
+	///
+	/// Two reads of a clock can land in one tick of the track's
+	/// [`timescale`](Info::timescale), and a clock can step back, while every group has to start
+	/// past the frames of the one before it, at or past its declared end
+	/// ([`group::Producer::finish_at`]), and past every start already skipped. A timestamp that
+	/// fits comes back unchanged. One that is moved comes back in the track's timescale, and the
+	/// first move on a track logs a warning: a track that writes faster than it ticks needs a finer
+	/// timescale.
+	///
+	/// Hands out a time without reserving it, so writers sharing the track agree on an order
+	/// themselves. A track that ended refuses every append, whatever this returns.
+	///
+	/// An untimed track, whose keys are names rather than times, is refused with
+	/// [`StreamError::TimestampMismatch`], as is a timestamp [`Info::rescale`] refuses.
+	///
+	/// ```
+	/// # fn publish(track: &moq_net::track::Producer, payload: &'static [u8]) -> moq_net::Result<()> {
+	/// let now = track.at_or_after(moq_net::Timestamp::now())?;
+	/// let group = track.append_group(moq_net::frame::Frame::new(now, payload))?;
+	/// # drop(group);
+	/// # Ok(())
+	/// # }
+	/// ```
+	pub fn at_or_after(&self, timestamp: Timestamp) -> Result<Timestamp> {
+		let start = self.info.rescale(timestamp)?;
+		let scale = start.scale().ok_or(Error::Stream(StreamError::TimestampMismatch))?;
+		let next = self.state.read().next_start(start.value());
+		if next == start.value() {
+			return Ok(timestamp);
+		}
+		let moved = Timestamp::new(next, scale).map_err(|_| Error::Stream(StreamError::TimestampMismatch))?;
+		if self.alive.moved.swap(true, Ordering::Relaxed) {
+			tracing::debug!(track = %self.name, %scale, ?timestamp, ?moved, "moved a timestamp past the newest group");
+		} else {
+			tracing::warn!(
+				track = %self.name,
+				%scale,
+				?timestamp,
+				?moved,
+				"moved a timestamp past the newest group: the track's timescale is too coarse for how often it writes, or its clock stepped back"
+			);
+		}
+		Ok(moved)
+	}
+
 	/// Create the next group, after every group this track holds, whose first frame is `frame`,
 	/// whose timestamp is where the group starts.
 	///
@@ -599,6 +646,7 @@ impl Producer {
 	/// group before it or inside that group's finished span ([`group::Producer::finish_at`]) is
 	/// [`StreamError::TimestampMismatch`], like a rewound frame (a skipped start is
 	/// [`Error::Skipped`]), refused before the append skips or records anything.
+	/// [`Self::at_or_after`] moves a clock's timestamp past them.
 	///
 	/// The same broadcast, track, and group start must always name the same content.
 	/// Keep starts moving forward for new content or use a fresh track name or broadcast
@@ -2092,6 +2140,9 @@ pub(super) struct Alive {
 	// guard drops while a reader still wants it. A track created upfront never is.
 	pub(super) renewable: AtomicBool,
 
+	// Set once `Producer::at_or_after` moved a timestamp, which it warns of only the first time.
+	pub(super) moved: AtomicBool,
+
 	// The broadcast's listing of a track its producer created, withdrawn once the track
 	// leaves the table: on abort, or when this guard drops.
 	pub(super) listed: kio::Lock<Option<broadcast::Unlist>>,
@@ -2107,6 +2158,7 @@ impl Alive {
 			stats: Default::default(),
 			home: OnceLock::new(),
 			renewable: Default::default(),
+			moved: Default::default(),
 			listed: kio::Lock::new(None),
 		})
 	}

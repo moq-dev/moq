@@ -32,7 +32,3 @@ Public API: breaking for `moq-net` callers matching `Error::Stream(StreamError::
 ## Closes
 
 - [#12934](https://github.com/moq-dev/moq/issues/12934)
-
-## Related
-
-- [Publish a helper that moves a clock timestamp past the newest group](/quest/0.22.x/append-at-or-after.md) - adds `at_or_after` in `0.22.x` without breaking `0.22` error matching

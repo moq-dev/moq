@@ -61,6 +61,15 @@ impl<T> Producer<T> {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		take(&self.inner).state.demand()
 	}
+
+	/// `timestamp`, or the first tick after everything the track holds when a new group could not
+	/// start there: see [`moq_net::track::Producer::at_or_after`].
+	///
+	/// Any update may open a group, so one stamped from a clock asks this first. Errors once this
+	/// producer finished or failed.
+	pub fn at_or_after(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
+		take(&self.inner).state.active()?.at_or_after(timestamp)
+	}
 }
 
 impl<T: Serialize> Producer<T> {

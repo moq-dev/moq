@@ -54,7 +54,7 @@ export class Producer {
 	send(text: string): void {
 		if (!text) return;
 		this.expire();
-		this.#producer.push(text, Json.next(this.#track, Time.Timestamp.now()));
+		this.#producer.push(text, this.#track.atOrAfter(Time.Timestamp.now()));
 		this.#expires.update((expires) => [...expires, now().saturatingAdd(HISTORY)]);
 	}
 
@@ -64,7 +64,7 @@ export class Producer {
 		const expires = this.#expires.peek();
 		const count = expired(expires, at);
 		if (!count) return;
-		this.#producer.pop(count, Json.next(this.#track, Time.Timestamp.now()));
+		this.#producer.pop(count, this.#track.atOrAfter(Time.Timestamp.now()));
 		this.#expires.set(expires.slice(count));
 	}
 

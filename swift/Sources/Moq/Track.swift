@@ -263,6 +263,14 @@ public final class TrackProducer: Sendable {
         TrackRequests(try ffi.requests())
     }
 
+    /// `timestamp`, or the first tick after everything the track holds when a new group can't
+    /// start there, for groups stamped from a clock, which can be read twice in one tick or step
+    /// back. The first move logs a warning: a track that writes faster than it ticks needs a finer
+    /// timescale. Throws on a scale-less track, whose keys aren't times.
+    public func atOrAfter(_ timestamp: Timestamp) throws -> Timestamp {
+        try ffi.atOrAfter(timestamp: timestamp)
+    }
+
     /// Append the next group with its first frame, returning a producer for the rest. The group
     /// starts at the frame's `timestamp`, converted to the track's timescale; on a scale-less
     /// track it is `Timestamp.unscaled(key)` at the group's key. A start at or before a group

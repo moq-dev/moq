@@ -73,7 +73,7 @@ signals.run((effect) => {
     });
 
     const meta = new Json.Snapshot.Producer<Meta>({ track });
-    meta.update(current, Moq.Time.Timestamp.now());
+    meta.update(current, track.atOrAfter(Moq.Time.Timestamp.now()));
 });
 ```
 
