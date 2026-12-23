@@ -1139,7 +1139,8 @@ impl I420 {
 	/// PipeWire capture paths, and by the VAAPI decoder.
 	#[cfg(any(
 		target_os = "windows",
-		all(target_os = "linux", any(feature = "pipewire", feature = "vaapi"))
+		all(target_os = "linux", any(feature = "pipewire", feature = "vaapi")),
+		all(target_os = "linux", feature = "nvidia", test)
 	))]
 	pub(crate) fn from_nv12(nv12: &[u8], size: Size) -> Result<Self, Error> {
 		size.validate("NV12 frame")?;
@@ -1266,7 +1267,8 @@ pub(crate) fn interleave_uv(u: &[u8], v: &[u8], uv: &mut [u8]) {
 /// [`interleave_uv`].
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi"))
+	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi")),
+	all(target_os = "linux", feature = "nvidia", test)
 ))]
 pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
 	for (pair, (u, v)) in uv.as_chunks::<2>().0.iter().zip(u.iter_mut().zip(v)) {

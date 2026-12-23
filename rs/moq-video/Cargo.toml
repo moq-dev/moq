@@ -53,7 +53,7 @@ capture = [
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
 # feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
-# libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
+# libloading probe for NVDEC's) and one code path: NVDEC hands NVENC a
 # CUDA frame to encode in place, so splitting them saves no build and costs the
 # zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
 # this on still links GPU-less and starts driverless, falling back to the next
@@ -238,8 +238,8 @@ ash = { workspace = true, optional = true }
 # portal futures resolve under any runtime, tokio included.
 ashpd = { version = "0.13", optional = true, default-features = false, features = ["async-io", "screencast", "camera"] }
 # The NVIDIA codecs, behind the default-on `nvidia` feature. Everything is
-# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs's fork of
-# nvidia-video-codec-sdk) loads libnvidia-encode. So the binary
+# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs) loads
+# libnvidia-encode and libnvcuvid. So the binary
 # links on a GPU-less builder and still starts on machines without the NVIDIA
 # driver, falling back to the next encoder (see backend::open). `cuda-12020` pins
 # the CUDA API version so the build needs no CUDA toolkit.
@@ -267,9 +267,8 @@ kodecs-vaapi = { workspace = true, optional = true }
 # codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
 # an honest error instead of treating tiled memory as rows.
 libc = { workspace = true }
-# Probe for the NVIDIA driver libraries before calling cudarc / the NVENC SDK,
-# which panic if their library is absent. Lets a GPU-less host fall back to the
-# next encoder instead of crashing.
+# Probe for libcuda before NVDEC calls cudarc, which panics if it is absent.
+# Lets a GPU-less host fall back to the next decoder instead of crashing.
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }

@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg, result};
 
 use super::pool::{self, Pool};
-use super::{I420, cuda_vulkan, vulkan};
+use super::{I420, cuda_vulkan, interleave_uv, vulkan};
 use crate::{Color, Error, Size};
 
 /// The NV12 box-filter resize kernels, vendored as PTX (see nv12_resize.cu)
@@ -107,6 +107,16 @@ fn kernels(ctx: &Arc<CudaContext>) -> Result<Arc<Kernels>, String> {
 	Ok(kernels)
 }
 
+/// The CUDA devices this process sees, or an error without the driver, where
+/// `CudaContext::device_count` panics.
+pub(crate) fn device_count() -> Result<i32, Error> {
+	// SAFETY: this only loads the CUDA driver, whose initializers are safe to run.
+	if !unsafe { cudarc::driver::sys::is_culib_present() } {
+		return Err(Error::codec(anyhow::anyhow!("CUDA driver library not found (libcuda)")));
+	}
+	CudaContext::device_count().map_err(|e| Error::codec(anyhow::anyhow!("CUDA enumerate: {e:?}")))
+}
+
 /// The CUDA ordinal of the device behind `device`'s render node, matched by PCI
 /// address, or `None` when it names no render node.
 ///
@@ -118,9 +128,8 @@ pub(crate) fn ordinal(device: &crate::Device) -> Result<Option<usize>, Error> {
 	};
 	let pci = crate::device::Pci::of(node)?;
 	let cuda = |e: result::DriverError| Error::codec(anyhow::anyhow!("CUDA enumerate: {e:?}"));
-	let count = CudaContext::device_count().map_err(cuda)?;
 	let mut devices = Vec::new();
-	for ordinal in 0..count {
+	for ordinal in 0..device_count()? {
 		let physical = result::device::get(ordinal).map_err(cuda)?;
 		let attribute = |attribute| {
 			// SAFETY: `physical` came from `device::get` just above.
@@ -217,10 +226,10 @@ impl Frames {
 }
 
 /// A GPU NV12 frame in CUDA device memory: NVDEC's or a `Converter`'s
-/// output and NVENC's zero-copy input. One buffer holds both planes at a
-/// shared row `pitch`: `height` luma rows, then `height / 2` interleaved-UV
-/// rows. Cloning bumps refcounts (no pixel copy), which keeps decode -> encode
-/// on the GPU; an encoder holds a clone until it has read the frame.
+/// output, which NVENC copies or scales into its own input. One buffer holds
+/// both planes at a shared row `pitch`: `height` luma rows, then `height / 2`
+/// interleaved-UV rows. Cloning bumps refcounts (no pixel copy), which keeps
+/// decode -> encode on the GPU.
 ///
 /// Both codecs use the device's primary CUDA context (`CudaContext::new`
 /// retains it), so a frame decoded by NVDEC is directly addressable by NVENC.
@@ -338,8 +347,8 @@ impl Frame {
 		self.color
 	}
 
-	/// The raw device pointer, for FFI (the NVDEC copy destination, the
-	/// NVENC resource registration). Valid while `self` is alive.
+	/// The raw device pointer, for FFI (the NVDEC copy destination). Valid while
+	/// `self` is alive.
 	pub(crate) fn device_ptr(&self) -> u64 {
 		self.buf.ptr
 	}
@@ -402,21 +411,16 @@ impl Frame {
 			))
 		})?;
 		let dst = Self::pooled(reservation, size, aligned_pitch(size.width)?, self.color)?;
-		self.scale_into(&dst, &self.buf.ctx.default_stream())?;
-		Ok(dst)
-	}
-
-	/// Copy into `dst`, the same size, on `stream` and wait for it. The copy
-	/// engine needs no PTX, unlike [`scale_into`](Self::scale_into).
-	fn copy_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
-		let dst = Destination {
+		let memory = Destination {
 			ptr: dst.buf.ptr,
 			len: dst.buf.len,
 			pitch: dst.pitch,
 		};
+		let kernels = dst.buf.scaler.get(&dst.buf.ctx)?;
 		// SAFETY: `dst` is a live pool allocation on this frame's device that no
-		// one else uses yet, and `stream` is borrowed for the whole call.
-		unsafe { self.copy_to_device(dst, stream.cu_stream().cast()) }
+		// one else uses yet.
+		unsafe { self.scale_into(memory, size, kernels, &self.buf.ctx.default_stream()) }?;
+		Ok(dst)
 	}
 
 	/// The CUDA ordinal, in this process, of the device holding the frame.
@@ -484,12 +488,23 @@ impl Frame {
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA copy sync: {e:?}")))
 	}
 
-	/// Scale this frame into `dst` with the box-filter kernels on `stream`, a
-	/// stream of this frame's device, and wait for them.
-	fn scale_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
-		// The destination pool belongs to the resizing producer or the NVENC target.
-		let kernels = dst.buf.scaler.get(&dst.buf.ctx)?;
-		let (width, height) = (dst.width, dst.height);
+	/// Scale this frame to `size` (both dimensions even) into `dst` with `kernels`
+	/// on `stream`, and wait for them.
+	///
+	/// # Safety
+	///
+	/// `dst.ptr` must point to `dst.len` writable bytes on this frame's device that
+	/// nothing else uses during the call, and `kernels` and `stream` must belong to
+	/// that device.
+	unsafe fn scale_into(
+		&self,
+		dst: Destination,
+		size: Size,
+		kernels: &Kernels,
+		stream: &Arc<CudaStream>,
+	) -> Result<(), Error> {
+		dst.check(size)?;
+		let Size { width, height } = size;
 		let pitch = dst.pitch;
 
 		let block = (16u32, 16, 1);
@@ -498,9 +513,9 @@ impl Frame {
 
 		// Luma plane: one thread per destination pixel.
 		//
-		// SAFETY: both buffers are live NV12 allocations of pitch * height *
-		// 3 / 2 bytes, and the kernels bound every access by the dimensions
-		// passed alongside the pointers.
+		// SAFETY: this frame is a live NV12 allocation of pitch * height * 3 / 2
+		// bytes, `check` found the caller's `dst` to hold as much, and the kernels
+		// bound every access by the dimensions passed alongside the pointers.
 		unsafe {
 			stream
 				.launch_builder(&kernels.luma)
@@ -508,7 +523,7 @@ impl Frame {
 				.arg(&self.pitch)
 				.arg(&self.width)
 				.arg(&self.height)
-				.arg(&dst.buf.ptr)
+				.arg(&dst.ptr)
 				.arg(&pitch)
 				.arg(&width)
 				.arg(&height)
@@ -523,7 +538,7 @@ impl Frame {
 		// Chroma plane: one thread per destination UV pair, offset past the
 		// luma rows in both buffers.
 		let src_uv = self.buf.ptr + u64::from(self.pitch) * u64::from(self.height);
-		let dst_uv = dst.buf.ptr + u64::from(pitch) * u64::from(height);
+		let dst_uv = dst.ptr + u64::from(pitch) * u64::from(height);
 		let (src_pw, src_ph) = (self.width / 2, self.height / 2);
 		let (dst_pw, dst_ph) = (width / 2, height / 2);
 		// SAFETY: as above; the UV offsets stay inside the same allocations.
@@ -721,19 +736,20 @@ impl Slot {
 	}
 }
 
-/// One NV12 buffer that frames are copied or scaled into, for a consumer that reads it
-/// in place: an NVENC session registers it once and encodes every frame from
-/// it. Scaling runs on the target's own stream, so it never waits on other
-/// work in the process.
+/// One NV12 buffer that frames are written into for NVENC, which registers its
+/// memory once and encodes every frame from it. Copies and scaling run on the
+/// target's own stream, so they never wait on other work in the process.
 pub(crate) struct Target {
-	frame: Frame,
+	buffer: kodecs_nvenc::cuda::Buffer,
+	ctx: Arc<CudaContext>,
 	stream: Arc<CudaStream>,
+	scaler: Scaler,
 }
 
 impl std::fmt::Debug for Target {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Target")
-			.field("frame", &self.frame)
+			.field("buffer", &self.buffer)
 			.finish_non_exhaustive()
 	}
 }
@@ -742,37 +758,67 @@ impl Target {
 	/// Allocate a `size` (both dimensions even) buffer on `ctx`'s device.
 	pub(crate) fn new(ctx: &Arc<CudaContext>, size: Size) -> Result<Self, Error> {
 		size.validate("CUDA target")?;
-		let frame = Frames::new(ctx).alloc(size, aligned_pitch(size.width)?)?;
+		let buffer = kodecs_nvenc::cuda::Buffer::new(ctx, kodecs_nvenc::cuda::Size::new(size.width, size.height))
+			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA target: {e}")))?;
 		let stream = ctx
 			.new_stream()
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA stream: {e:?}")))?;
-		Ok(Self { frame, stream })
+		Ok(Self {
+			buffer,
+			ctx: ctx.clone(),
+			stream,
+			scaler: Scaler::default(),
+		})
 	}
 
-	/// The buffer, uninitialized until the first [`fill`](Self::fill).
-	pub(crate) fn frame(&self) -> &Frame {
-		&self.frame
+	/// The buffer, uninitialized until the first [`fill`](Self::fill) or
+	/// [`upload`](Self::upload).
+	pub(crate) fn buffer(&self) -> &kodecs_nvenc::cuda::Buffer {
+		&self.buffer
+	}
+
+	/// Copy `src`, which must be the target's size, in from the CPU and wait for it.
+	pub(crate) fn upload(&mut self, src: &I420) -> Result<(), Error> {
+		let mut nv12 = vec![0u8; src.y().len() + src.u().len() + src.v().len()];
+		let (luma, chroma) = nv12.split_at_mut(src.y().len());
+		luma.copy_from_slice(src.y());
+		interleave_uv(src.u(), src.v(), chroma);
+		self.buffer
+			.upload(&nv12)
+			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA upload: {e}")))
 	}
 
 	/// Copy or scale `src` into the buffer and wait for it, so the consumer may
 	/// read the buffer next. A copy needs no kernel; scaling fails without
 	/// touching the CPU when the driver refuses the kernels (see [`Scaler::available`]).
 	/// Either fails when `src` lives on another device.
+	///
+	/// Never fill a target again after a failed encode of it: the driver may
+	/// still be reading, so drop it instead.
 	pub(crate) fn fill(&mut self, src: &Frame) -> Result<(), Error> {
-		if src.buf.ctx.ordinal() != self.frame.buf.ctx.ordinal() {
+		if src.buf.ctx.ordinal() != self.ctx.ordinal() {
 			return Err(Error::Unsupported(format!(
 				"CUDA frame on device {} cannot be scaled on device {}",
 				src.buf.ctx.ordinal(),
-				self.frame.buf.ctx.ordinal()
+				self.ctx.ordinal()
 			)));
 		}
-		if src.size() == self.frame.size() {
-			src.copy_into(&self.frame, &self.stream)?;
+		let size = Size::new(self.buffer.width(), self.buffer.height());
+		let dst = Destination {
+			ptr: self.buffer.address(),
+			len: nv12_len(size.height, self.buffer.pitch())?,
+			pitch: self.buffer.pitch(),
+		};
+		if src.size() == size {
+			// SAFETY: `dst` is the whole of `buffer`, NV12 memory of `size` on the
+			// device `src` shares. `&mut self` excludes other users, and the stream
+			// is `ctx`'s and borrowed for the whole call.
+			unsafe { src.copy_to_device(dst, self.stream.cu_stream().cast()) }
 		} else {
-			src.scale_into(&self.frame, &self.stream)?;
+			let kernels = self.scaler.get(&self.ctx)?;
+			// SAFETY: as above, and the kernels are loaded in `ctx`.
+			unsafe { src.scale_into(dst, size, kernels, &self.stream) }
 		}
-		self.frame.color = src.color;
-		Ok(())
 	}
 }
 

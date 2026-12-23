@@ -159,7 +159,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	// At the same size the fill is a copy, which must be exact.
 	let mut same = Target::new(&ctx, size).expect("CUDA target");
 	same.fill(&converted).expect("GPU copy");
-	let copied = same.frame().download_i420().unwrap();
+	let copied = download(&same);
 	assert!(
 		copied.y() == actual.y() && copied.u() == actual.u() && copied.v() == actual.v(),
 		"a same-size fill changed the samples"
@@ -168,10 +168,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 	let mut target = Target::new(&ctx, sd).expect("CUDA target");
 	target.fill(&converted).expect("GPU resize");
-	let scaled = target.frame().clone();
-	assert_eq!(scaled.size(), sd);
-	assert_eq!(scaled.color(), Some(color));
-	let actual = scaled.download_i420().unwrap();
+	let actual = download(&target);
 	let expected_sd = expected.resize(sd).unwrap();
 	eprintln!(
 		"resize mae y={} u={} v={}",
@@ -209,7 +206,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	drop(third.convert(&frame).expect("convert into a reused buffer"));
 	eprintln!("pool bound held at capacity 3");
 
-	drop((converted, second, scaled, target, frame));
+	drop((converted, second, target, frame));
 	let slot = completion.wait().await.expect("completion worker stopped");
 	drop(slot);
 
@@ -686,6 +683,12 @@ fn cuda_resize_matches_cpu() {
 	assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 	assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+}
+
+/// The picture in `target`, read back to the CPU.
+fn download(target: &Target) -> I420 {
+	let buffer = target.buffer();
+	I420::from_nv12(&buffer.download().unwrap(), Size::new(buffer.width(), buffer.height())).unwrap()
 }
 
 fn gray_frame(pool: &Frames) -> Frame {

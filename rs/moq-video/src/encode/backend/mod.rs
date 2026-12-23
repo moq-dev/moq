@@ -175,7 +175,7 @@ pub(crate) trait Backend {
 #[cfg(any(
 	apple,
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
 	feature = "kodecs-h264-encode",
 	test
 ))]
@@ -195,7 +195,7 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
 	feature = "kodecs-h264-encode",
 	test
 ))]
@@ -223,7 +223,7 @@ fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
 /// and on nothing else.
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
 	feature = "kodecs-h264-encode",
 	test
 ))]
@@ -332,7 +332,7 @@ struct Candidate {
 }
 
 /// The [`Candidate::below`] of a backend that cannot read its driver's minimum:
-/// `kodecs-nvenc` has no call for NVENC's, VideoToolbox reports none for a
+/// `kodecs-nvenc` names NVENC's only in its refusal, VideoToolbox reports none for a
 /// compression session, and Vulkan Video pads a small picture up to it.
 fn unknown_minimum(_: &Config) -> Option<Minimum> {
 	None

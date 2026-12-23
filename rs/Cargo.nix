@@ -15727,9 +15727,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2021";
-        sha256 = "1008w10j4bw3wdnfp4a8qgip5jllbn5sk7j7b119p80jsx8lf5x6";
+        sha256 = "029kkj88m6najdgv0px6dnlraanqzajxqh30dwvj9zmcz2hv6sdh";
         libName = "kodecs_nvenc";
         dependencies = [
           {
