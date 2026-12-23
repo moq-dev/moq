@@ -205,7 +205,10 @@ impl<const N: usize> Credit<N> {
 					lease.lent = len.into();
 				} else if len > 0 {
 					lease.len = len.into();
-					lease.chunks.push_back(Bytes::from_static(&[0; 8][..len as usize]));
+					lease
+						.chunks
+						.queue
+						.push_back(Bytes::from_static(&[0; 8][..len as usize]));
 				}
 				lease.end = (g.filled == c.len).then_some(End::Fin);
 				lease.want = g.want.then_some(1);
@@ -401,7 +404,10 @@ impl<const N: usize> Credit<N> {
 					id,
 					tag: stream.state.tag,
 					len,
-					chunks: VecDeque::from([Bytes::from_static(&[0; 8][..len])]),
+					chunks: Chunks {
+						queue: VecDeque::from([Bytes::from_static(&[0; 8][..len])]),
+						spent: 0,
+					},
 					fin: g.filled == c.len,
 					window: None,
 				};
