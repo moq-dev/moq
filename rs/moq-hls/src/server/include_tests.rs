@@ -49,7 +49,7 @@ fn announce(origin: &moq_net::origin::Producer, path: &str, identity: &Identity)
 	let track = publication
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
-	let catalog = moq_json::snapshot::Producer::new(track, Default::default());
+	let catalog = moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	let video = publication
 		.create_track("same", hang::container::track_info(1))
 		.unwrap();
@@ -142,7 +142,10 @@ async fn the_first_master_waits_for_the_included_catalog_without_demanding_media
 
 	let mut first = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
 	assert!(futures::poll!(&mut first).is_pending());
-	child.catalog.update(&catalog(), Timestamp::ZERO).unwrap();
+	child
+		.catalog
+		.update(&catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
 	let start = kio::clock::now();
 	let (status, body) = first.await;
 	assert!(start.elapsed() < READY_TIMEOUT);
@@ -235,7 +238,7 @@ async fn a_denied_include_does_not_cut_short_the_wait_for_the_parents_interval()
 	assert!(futures::poll!(&mut first).is_pending());
 	frames(&parent.video, 0);
 	value.sync.interval = Some(Duration::from_secs(2));
-	parent.catalog.update(&value, Timestamp::ZERO).unwrap();
+	parent.catalog.update(&value, Timestamp::from_secs(1).unwrap()).unwrap();
 	let start = kio::clock::now();
 	let (status, body) = first.await;
 	assert!(start.elapsed() < READY_TIMEOUT);
@@ -317,7 +320,10 @@ async fn an_idle_predecessor_does_not_strand_a_requested_reconfigure() {
 	let video = value.video.renditions.get_mut("same").unwrap();
 	video.track = Some("next".into());
 	video.coded_width = Some(640);
-	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	include
+		.catalog
+		.update(&value, Timestamp::from_secs(1).unwrap())
+		.unwrap();
 	master(&server, "RESOLUTION=640x240", true).await;
 	// The new response lists the predecessor's retained rows while waiting for its
 	// last pending segment. Its body keeps the replacement requested past that idle window.
@@ -447,7 +453,10 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 	let video = value.video.renditions.get_mut("same").unwrap();
 	video.track = Some("next".into());
 	video.coded_width = Some(640);
-	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	include
+		.catalog
+		.update(&value, Timestamp::from_secs(1).unwrap())
+		.unwrap();
 	master(&server, "RESOLUTION=640x240", true).await;
 	let _video = include.video.finish().unwrap();
 	let held = server
@@ -1137,7 +1146,10 @@ async fn master_refreshes_included_audio_metadata_without_replacing_the_renditio
 	let audio = value.audio.renditions.get_mut("sound").unwrap();
 	audio.label = Some("Français".into());
 	audio.lang = Some("fr\"\n#INJECT".into());
-	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	include
+		.catalog
+		.update(&value, Timestamp::from_secs(1).unwrap())
+		.unwrap();
 	let listed = master(&server, "Français", true).await;
 	assert!(
 		listed.contains(r#"AUTOSELECT=YES,LANGUAGE="fr%22%0A#INJECT""#),
@@ -1336,7 +1348,10 @@ async fn a_pending_include_leaves_the_fallback_unpinned() {
 	let own = broadcaster.rendition(crate::export::Kind::Video, "same").unwrap();
 	assert_eq!(own.target_duration(), 4, "2s segments");
 
-	child.catalog.update(&catalog(), Timestamp::ZERO).unwrap();
+	child
+		.catalog
+		.update(&catalog(), Timestamp::from_secs(1).unwrap())
+		.unwrap();
 	let at = crate::export::Include {
 		id: "rung/a".into(),
 		token: crate::export::token(&ladder).to_string(),

@@ -12,6 +12,13 @@ use super::hang::{Catalog, CatalogExt, Extra};
 /// Reports whether the extension lists a track of its own.
 type ExtTracks<E> = Box<dyn Fn(&mut E) -> bool + Send + Sync>;
 
+/// The most JSON either catalog may take, in bytes, since every reader refuses more.
+pub(super) const MAX_BYTES: usize = 1024 * 1024;
+
+/// The most video, audio, text, and thumbnail renditions a catalog may list, since every reader
+/// refuses more.
+pub(super) const MAX_RENDITIONS: usize = 256;
+
 /// Everything a catalog producer shares with its clones, under one lock.
 ///
 /// One lock rather than one per concern. A name check only means anything if the catalog can't
@@ -65,12 +72,80 @@ struct State<E: CatalogExt> {
 	/// What the MSF catalog declares.
 	msf: Msf,
 
+	/// No less than the larger catalog's JSON, in bytes, or `None` after an edit nothing measured.
+	/// Each [write](Guard::write) adds its own entry, so declaring N renditions doesn't serialize the
+	/// whole catalog N times.
+	bytes: Option<usize>,
+
 	/// The video rotation an imported file declared, while the catalog still holds it: the next
 	/// file replaces it, where one the caller set stays for a file that declares none.
 	imported_rotation: Option<f64>,
 }
 
+/// How many bytes `value` takes as JSON.
+fn json_len(value: &impl serde::Serialize) -> crate::Result<usize> {
+	struct Count(usize);
+
+	impl std::io::Write for Count {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0 += bytes.len();
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	let mut count = Count(0);
+	serde_json::to_writer(&mut count, value).map_err(moq_json::Error::from)?;
+	Ok(count.0)
+}
+
+/// [`json_len`], refusing a value over [`MAX_BYTES`].
+fn check_len(value: &impl serde::Serialize) -> crate::Result<usize> {
+	match json_len(value)? {
+		len if len > MAX_BYTES => Err(hang::Error::TooLarge(MAX_BYTES).into()),
+		len => Ok(len),
+	}
+}
+
 impl<E: CatalogExt> State<E> {
+	/// Refuse a catalog readers would, in either format, recording the size of one they accept.
+	fn check(&mut self) -> crate::Result<()> {
+		self.catalog.check_renditions()?;
+		let hang = check_len(&self.catalog)?;
+		let base = &self.outputs.open()?.msf_track.broadcast().path;
+		let (msf, _) = self.msf.serialize(&self.catalog, base)?;
+		self.bytes = Some(hang.max(msf.len()));
+		Ok(())
+	}
+
+	/// Refuse a catalog every hang reader would before it reaches one, measuring it only after an edit
+	/// nothing measured. Rendering the MSF catalog checks that one.
+	fn acceptable(&self) -> crate::Result<()> {
+		self.catalog.check_renditions()?;
+		if self.bytes.is_none() {
+			check_len(&self.catalog)?;
+		}
+		Ok(())
+	}
+
+	/// How many media renditions hold a name or are listed.
+	fn renditions(&self) -> usize {
+		let unlisted = media_sections().into_iter().flat_map(|section| {
+			self.owned
+				.range((section, String::new())..)
+				.take_while(move |((ty, _), _)| *ty == section)
+				.filter(|(_, listed)| !**listed)
+		});
+		self.catalog.video.renditions.len()
+			+ self.catalog.audio.renditions.len()
+			+ self.catalog.text.renditions.len()
+			+ self.catalog.thumbnail.renditions.len()
+			+ unlisted.count()
+	}
+
 	/// Drop open tracks after `err`, and flag it for readers opened later.
 	fn fail(&mut self, err: crate::Error) {
 		self.outputs.fail(err);
@@ -116,10 +191,10 @@ impl<E: CatalogExt> State<E> {
 			}
 			Gate::Unreserved | Gate::Published => None,
 		};
-		let emitted = self
-			.outputs
-			.open_mut()
-			.and_then(|tracks| tracks.emit(&self.catalog, &mut self.msf, &self.clock, at));
+		let emitted = self.acceptable().and_then(|()| {
+			let tracks = self.outputs.open_mut()?;
+			tracks.emit(&self.catalog, &mut self.msf, &self.clock, at)
+		});
 		match emitted {
 			Ok(()) => {
 				self.gate = Gate::Published;
@@ -145,6 +220,7 @@ impl<E: CatalogExt> State<E> {
 			&& self.catalog.sync.interval.is_none()
 		{
 			self.catalog.sync.interval = Some(interval);
+			self.bytes = None;
 		}
 	}
 
@@ -186,7 +262,7 @@ struct Msf {
 	/// The whole-multiplex track, whose MSFTS fields do not belong to the Hang catalog.
 	mpeg2ts: Option<moq_msf::Track>,
 	/// The estimates each MSF track was first declared with, by namespace and name.
-	declared: HashMap<(Option<String>, String), Declared>,
+	declared: Declarations,
 	/// The last MSF catalog written, so an identical one isn't written again.
 	last: Option<String>,
 }
@@ -197,6 +273,20 @@ impl Msf {
 	/// Nothing is recorded until [`commit`](Self::commit): a publish that fails before the MSF
 	/// group finishes must leave a retry to write the same catalog again.
 	fn render<E: CatalogExt>(&self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<Rendered>> {
+		let (json, declared) = self.serialize(catalog, base)?;
+		if self.last.as_ref() == Some(&json) {
+			return Ok(None);
+		}
+		Ok(Some(Rendered { json, declared }))
+	}
+
+	/// The MSF catalog for `catalog`, and the declarations it makes. Refuses one over the limits
+	/// [`moq_msf`] reads.
+	fn serialize<E: CatalogExt>(
+		&self,
+		catalog: &Catalog<E>,
+		base: &moq_net::Path,
+	) -> crate::Result<(String, Declarations)> {
 		let mut msf = to_msf(catalog, base);
 		msf.tracks.extend(self.mpeg2ts.iter().cloned());
 		// Rebuilt from the listed tracks, so a removed track's declaration goes with it.
@@ -211,10 +301,7 @@ impl Msf {
 		// The MSF catalog is derived from our own types, so a serialize failure means an extension
 		// broke the shape; report it like any other JSON failure rather than panicking.
 		let json = msf.to_json().map_err(moq_json::Error::from)?;
-		if self.last.as_ref() == Some(&json) {
-			return Ok(None);
-		}
-		Ok(Some(Rendered { json, declared }))
+		Ok((json, declared))
 	}
 
 	/// Record a [rendered](Self::render) catalog as the one on the wire.
@@ -224,11 +311,14 @@ impl Msf {
 	}
 }
 
+/// The estimates each MSF track was first declared with, by namespace and name.
+type Declarations = HashMap<(Option<String>, String), Declared>;
+
 /// An MSF catalog [rendered](Msf::render) but not yet on the wire.
 struct Rendered {
 	json: String,
 	/// The declarations it makes, which become [`Msf::declared`] once it is written.
-	declared: HashMap<(Option<String>, String), Declared>,
+	declared: Declarations,
 }
 
 /// The estimated fields an MSF track was first declared with.
@@ -343,6 +433,22 @@ impl<E: CatalogExt> std::task::Wake for Expire<E> {
 		}
 		flush(&current);
 	}
+}
+
+/// The sections whose entries are renditions, rather than data tracks or an application's own.
+fn media_sections() -> [std::any::TypeId; 4] {
+	use std::any::TypeId;
+	[
+		TypeId::of::<hang::catalog::VideoConfig>(),
+		TypeId::of::<hang::catalog::AudioConfig>(),
+		TypeId::of::<hang::catalog::TextConfig>(),
+		TypeId::of::<hang::catalog::ThumbnailConfig>(),
+	]
+}
+
+/// Whether `C`'s section is a [media](media_sections) one.
+fn is_media<C: 'static>() -> bool {
+	media_sections().contains(&std::any::TypeId::of::<C>())
 }
 
 /// The key a rendition name is held under: its section (the config type) plus the name.
@@ -500,8 +606,6 @@ impl<E: CatalogExt> Tracks<E> {
 		clock: &crate::Clock,
 		at: Option<moq_net::Timestamp>,
 	) -> crate::Result<()> {
-		// Every consumer refuses a catalog that fails this, so refuse it before it reaches one.
-		catalog.check_renditions()?;
 		// The media timeline, so the catalog in effect at a media timestamp is the one stamped at or
 		// before it, whichever thread or runtime publishes. Each catalog starts a group on both
 		// tracks.
@@ -815,6 +919,7 @@ impl<E: CatalogExt> Producer<E> {
 				joins: 0,
 				revisions: Default::default(),
 				msf: Msf::default(),
+				bytes: None,
 				imported_rotation: None,
 			})
 		});
@@ -872,16 +977,13 @@ impl<E: CatalogExt> Producer<E> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
 		guard.hold = Some(kio::hold());
-		// The gate can defer emission and its validation. Refuse invalid renditions while the caller
+		// The gate can defer emission and its validation. Refuse an invalid catalog while the caller
 		// can still correct this edit.
 		let checked = match guard.state.gate {
-			Gate::Buffering { .. } => guard.check_renditions(),
+			Gate::Buffering { .. } => guard.state.check(),
 			Gate::Unreserved | Gate::Published => Ok(()),
 		};
-		checked
-			.map_err(Into::into)
-			.and_then(|()| guard.publish())
-			.inspect_err(|_| guard.restore())
+		checked.and_then(|()| guard.publish()).inspect_err(|_| guard.restore())
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes stamped at `timestamp`.
@@ -1045,7 +1147,10 @@ impl<E: CatalogExt> Producer<E> {
 			match wall {
 				// A placement can precede every track. It stages no publish, so the catalog first
 				// goes out listing them rather than carrying a clock alone.
-				Some(_) => guard.state.catalog.sync.clock = advertised,
+				Some(_) => {
+					guard.state.catalog.sync.clock = advertised;
+					guard.state.bytes = None;
+				}
 				None => guard.sync.clock = advertised,
 			}
 			super::Offset::default()
@@ -1180,11 +1285,18 @@ impl<E: CatalogExt> Producer<E> {
 	/// a lazily-configured importer (H.264 before its first SPS) has no catalog entry yet, and
 	/// without the name being held an outside write would land in the gap, be overwritten by
 	/// [`set`](super::Rendition::set), and then be deleted by the rendition's `Drop`.
-	pub(super) fn acquire<C: super::RenditionConfig<E>>(&self, name: &str) -> crate::Result<()> {
+	///
+	/// Errors too if the catalog would list more renditions than readers accept once every name is
+	/// published. A `successor` takes over a rendition already counted.
+	pub(super) fn acquire<C: super::RenditionConfig<E>>(&self, name: &str, successor: bool) -> crate::Result<()> {
 		let mut state = take(&self.current);
 		let key = owner_key::<C>(name);
 		if C::get_mut(&mut state.catalog, name).is_some() || state.owned.contains_key(&key) {
 			return Err(hang::Error::Duplicate(name.to_string()).into());
+		}
+		let limit = MAX_RENDITIONS + usize::from(successor);
+		if is_media::<C>() && state.renditions() >= limit {
+			return Err(hang::Error::TooManyRenditions(MAX_RENDITIONS).into());
 		}
 		state.owned.insert(key, false);
 		Ok(())
@@ -1577,6 +1689,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	fn catalog_mut(&mut self) -> &mut Catalog<E> {
 		self.save();
 		self.updated = true;
+		self.state.bytes = None;
 		&mut self.state.catalog
 	}
 
@@ -1591,6 +1704,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	fn restore(&mut self) {
 		if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
 			self.state.catalog = *before;
+			self.state.bytes = None;
 			self.updated = false;
 		}
 	}
@@ -1598,6 +1712,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
 	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
 		self.state.msf.mpeg2ts = track;
+		self.state.bytes = None;
 		self.updated = true;
 	}
 
@@ -1606,10 +1721,30 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// Consumes the guard, so the subsequent drop publishes nothing. A no-op if the catalog was never
 	/// mutated, and still withheld while a [`Reserved`](super::Reserved) gates the initial snapshot.
 	/// Unlike a drop, a failure here leaves the tracks open: the caller has the error and decides
-	/// what to do with it, such as undoing the offending edit and committing again.
+	/// what to do with it, such as undoing the offending edit and committing again. A withheld edit
+	/// over the limits readers accept fails here too, not at the publish it would have joined.
 	pub fn commit(mut self) -> crate::Result<()> {
 		self.hold.get_or_insert_with(kio::hold);
+		if self.updated && self.state.bytes.is_none() && matches!(self.state.gate, Gate::Buffering { .. }) {
+			// The caller has the error, so dropping the guard has nothing left to report.
+			self.state.check().inspect_err(|_| self.updated = false)?;
+		}
 		self.publish()
+	}
+
+	/// [`commit`](Self::commit), putting back the config a [write](Self::write) replaced if the
+	/// publish fails: its track is still being written, so it stays listed.
+	pub(super) fn commit_or_restore<C: super::RenditionConfig<E>>(
+		mut self,
+		replaced: Option<(&str, C)>,
+	) -> crate::Result<()> {
+		self.hold.get_or_insert_with(kio::hold);
+		self.publish().inspect_err(|_| {
+			if let Some((name, config)) = replaced {
+				config.insert(&mut self.state.catalog, name);
+				self.state.bytes = None;
+			}
+		})
 	}
 
 	/// Stamp this publish at `timestamp`, refused with
@@ -1673,6 +1808,57 @@ impl<E: CatalogExt> Guard<'_, E> {
 		}
 		self.state.clock = clock;
 		Ok(())
+	}
+
+	/// Write `config` under `name`, refusing it with the catalog unchanged if it redefines the
+	/// rendition's identity, won't serialize, or takes the catalog past the size readers accept, so
+	/// the reserved snapshot never retains a bad edit.
+	///
+	/// It takes the place of the `replaces` entry, whose config is returned.
+	///
+	/// The entry is checked in a catalog holding only it and the extension: the media and data
+	/// sections serialize each entry on its own, and the rest was checked when it was written, so
+	/// cloning or serializing them would make declaring N renditions cost N². The extension is kept
+	/// whole because its serializer may depend on its combined entries.
+	pub(super) fn write<C: super::RenditionConfig<E>>(
+		&mut self,
+		name: &str,
+		config: C,
+		replaces: Option<&str>,
+	) -> crate::Result<Option<C>> {
+		let state = &mut *self.state;
+		let mut alone = Catalog::default();
+		alone.ext = state.catalog.ext.clone();
+		config.clone().insert(&mut alone, name);
+		super::tracks::check_identity(&state.catalog, &alone, name)?;
+		let base = &state.outputs.open()?.msf_track.broadcast().path;
+		let added = check_len(&alone)?.max(json_len(&to_msf(&alone, base))?);
+
+		let previous = C::get_mut(&mut state.catalog, name).cloned();
+		let replaced = replaces.and_then(|name| C::get_mut(&mut state.catalog, name).cloned());
+		if let Some(name) = replaces {
+			C::remove(&mut state.catalog, name);
+		}
+		config.insert(&mut state.catalog, name);
+
+		// The entry alone takes at least what it adds, so only a sum past the limit needs the whole
+		// catalog measured.
+		state.bytes = state.bytes.map(|bytes| bytes + added);
+		if state.bytes.is_none_or(|bytes| bytes > MAX_BYTES)
+			&& let Err(err) = state.check()
+		{
+			state.bytes = None;
+			C::remove(&mut state.catalog, name);
+			if let Some(previous) = previous {
+				previous.insert(&mut state.catalog, name);
+			}
+			if let (Some(name), Some(replaced)) = (replaces, replaced) {
+				replaced.insert(&mut state.catalog, name);
+			}
+			return Err(err);
+		}
+		self.updated = true;
+		Ok(replaced)
 	}
 
 	/// Publish a mutated catalog once, clearing the flag so it isn't published again.
@@ -1789,6 +1975,7 @@ impl Guard<'_, Extra> {
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
 		self.save();
 		self.state.catalog.ext.set(name, value)?;
+		self.state.bytes = None;
 		self.updated = true;
 		Ok(())
 	}
@@ -2664,17 +2851,13 @@ mod test {
 		for handle in [&mut catalog, &mut copy] {
 			assert!(matches!(
 				handle.modify(handle.next_timestamp()),
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
-					moq_net::StreamError::FrameTooLarge
-				))))
+				Err(crate::Error::Hang(hang::Error::TooLarge(MAX_BYTES)))
 			));
 			assert!(matches!(handle.consume(), Err(moq_net::Error::Dropped)));
 		}
 		assert!(matches!(
 			copy.finish(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::FrameTooLarge
-			))))
+			Err(crate::Error::Hang(hang::Error::TooLarge(MAX_BYTES)))
 		));
 	}
 
@@ -2813,7 +2996,8 @@ mod test {
 		guard
 			.set_section("big", "x".repeat(crate::jitter::MAX_BYTES + 1).into())
 			.unwrap();
-		guard.commit().unwrap();
+		// Dropped, since a commit would refuse the edit now.
+		drop(guard);
 		assert!(wake.woken.lock().unwrap().is_empty(), "buffered, so nothing published");
 
 		drop(reserved);
@@ -2870,9 +3054,7 @@ mod test {
 		guard.binary.insert("blob", binary).unwrap();
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::FrameTooLarge
-			))))
+			Err(crate::Error::Hang(hang::Error::TooLarge(MAX_BYTES)))
 		));
 		assert_eq!(msf_sent(&catalog), None);
 
@@ -2899,9 +3081,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::FrameTooLarge
-			))))
+			Err(crate::Error::Hang(hang::Error::TooLarge(MAX_BYTES)))
 		));
 
 		// The caller got the error, so the tracks stay usable once the catalog fits again.

@@ -227,7 +227,8 @@ fn build(case: Case, live: bool) -> Fixture {
 	let track = broadcast
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
-	let mut publisher = moq_json::snapshot::Producer::new(track, Default::default());
+	let mut publisher =
+		moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	publisher.update(&catalog, Timestamp::ZERO).unwrap();
 	let origin = moq_tokio::origin::spawn();
 	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());

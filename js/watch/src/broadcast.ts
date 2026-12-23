@@ -342,10 +342,9 @@ type Timeline = (
 
 const hangTimeline: Timeline = (scope, sub) => {
 	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
+		...Catalog.SNAPSHOT,
 		// The snapshot consumer would join live. History reads the window it is handed.
 		track: { subscribe: () => sub },
-		schema: Catalog.RootSchema,
-		priority: Catalog.PRIORITY.catalog,
 	});
 	scope.cleanup(() => consumer.close());
 	return () => consumer.next();
@@ -438,9 +437,8 @@ async function* readHistory(
 // Read the newest hang catalog snapshot each time, at `origin` when the timeline has one.
 async function* readLatest(scope: Effect, track: Moq.Track.Consumer, origin?: Origin): Reads {
 	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
+		...Catalog.SNAPSHOT,
 		track,
-		schema: Catalog.RootSchema,
-		priority: Catalog.PRIORITY.catalog,
 	});
 	scope.cleanup(() => consumer.close());
 	for (;;) {
@@ -849,8 +847,8 @@ export class Broadcast {
 			this.#finished.set(false);
 		});
 
-		// The hang catalog is reconstructed from snapshots (and future deltas) via @moq/json, which reads
-		// it compressed or not; MSF stays on its own one-blob-per-group fetch.
+		// The hang catalog is one snapshot per group, read via @moq/json compressed or not; MSF stays on
+		// its own one-blob-per-group fetch.
 		const track = broadcast.track(format === "hang" ? Catalog.TRACK : "catalog");
 		const latest = (scope: Effect, origin?: Origin) =>
 			format === "hang" ? readLatest(scope, track, origin) : readMsf(scope, track, name, origin);

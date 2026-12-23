@@ -408,25 +408,8 @@ fn fill_measured(mut declared: Estimate, measured: &Estimate) -> Estimate {
 	declared
 }
 
-/// Write `config` under `name`, refusing it before any change if it redefines the rendition's
-/// identity or won't serialize, so the reserved snapshot never retains a bad edit.
-///
-/// The entry is checked in a catalog holding only it and the extension: the media and data sections
-/// serialize each entry on its own, and the rest was checked when it was written, so cloning or
-/// serializing them would make declaring N renditions cost N². The extension is kept whole because
-/// its serializer may depend on its combined entries.
-fn write<E: CatalogExt, C: RenditionConfig<E>>(catalog: &mut Catalog<E>, name: &str, config: C) -> crate::Result<()> {
-	let mut alone = Catalog::default();
-	alone.ext = catalog.ext.clone();
-	config.clone().insert(&mut alone, name);
-	check_identity(catalog, &alone, name)?;
-	serde_json::to_writer(std::io::sink(), &alone).map_err(moq_json::Error::from)?;
-	config.insert(catalog, name);
-	Ok(())
-}
-
 /// Refuse an in-place change to the fields that determine the track identity of `name`.
-fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name: &str) -> crate::Result<()> {
+pub(super) fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name: &str) -> crate::Result<()> {
 	if let (Some(previous), Some(next)) = (previous.video.renditions.get(name), next.video.renditions.get(name))
 		&& !previous.same_identity(next)
 	{
@@ -646,6 +629,8 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	/// Whether a config has been published, so a lazily-configured importer (e.g. H.264 before its
 	/// SPS) holds the handle without a catalog entry, and drops without a spurious removal.
 	present: bool,
+	/// The rendition this one takes the catalog entry of when its config is first set.
+	replaces: Option<String>,
 	/// Whether the initial publish waits for this rendition's measurement.
 	wait: Wait,
 	/// What that measurement supplied, kept across reconfiguration.
@@ -681,7 +666,8 @@ pub(crate) type AudioTrack<E = ()> = Rendition<E, hang::catalog::AudioConfig>;
 /// A single text (caption/subtitle) track's catalog rendition. See [`Rendition`].
 impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	/// The successor of this rendition's track, under a newly minted name, for a decoder identity
-	/// change. `interval` carries the longest group the old track declared or measured.
+	/// change. Setting its config takes this rendition out of the catalog in the same edit, so a full
+	/// catalog has room for it. `interval` carries the longest group the old track declared or measured.
 	pub(crate) fn fresh(
 		&self,
 		container: super::hang::Wire,
@@ -689,28 +675,39 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		interval: Option<std::time::Duration>,
 	) -> crate::Result<crate::container::Producer<super::hang::Wire, C>> {
 		let track = self.catalog.fresh_track(&self.name, info);
-		let rendition = self.catalog.rendition(track.name())?;
+		let rendition = Self::owned(
+			self.catalog.clone(),
+			None,
+			track.name().to_string(),
+			Some(self.name.clone()),
+		)?;
 		self.catalog.media(track, container, rendition, None, interval)
 	}
 
 	fn new(reserved: Reserved<E>, name: String) -> crate::Result<Self> {
-		Self::owned(reserved.producer(), Some(reserved), name)
+		Self::owned(reserved.producer(), Some(reserved), name, None)
 	}
 
 	pub(super) fn live(catalog: Producer<E>, name: String) -> crate::Result<Self> {
-		Self::owned(catalog, None, name)
+		Self::owned(catalog, None, name, None)
 	}
 
-	fn owned(catalog: Producer<E>, gate: Option<Reserved<E>>, name: String) -> crate::Result<Self> {
+	fn owned(
+		catalog: Producer<E>,
+		gate: Option<Reserved<E>>,
+		name: String,
+		replaces: Option<String>,
+	) -> crate::Result<Self> {
 		// Take the name now, not at `set`: a lazily-configured importer (H.264 before its first SPS)
 		// has no catalog entry until much later, and the name has to be ours for that whole window.
-		catalog.acquire::<C>(&name)?;
+		catalog.acquire::<C>(&name, replaces.is_some())?;
 
 		Ok(Self {
 			catalog,
 			gate,
 			name,
 			present: false,
+			replaces,
 			wait: Wait::Off,
 			measured: Estimate::default(),
 			_config: PhantomData,
@@ -753,7 +750,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		config.set_estimate(estimate);
 		{
 			let mut guard = self.catalog.edit()?;
-			write(&mut guard, &self.name, config)?;
+			let replaced = guard.write(&self.name, config, self.replaces.as_deref())?;
 			self.present = true;
 			guard.list::<C>(&self.name);
 			if listing && Self::timed() {
@@ -766,8 +763,9 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 					Some(_) => Wait::Counting { from: Duration::ZERO },
 				};
 			}
-			guard.commit()?;
+			guard.commit_or_restore(self.replaces.as_deref().zip(replaced))?;
 		}
+		self.replaces = None;
 		self.gate = None;
 		Ok(())
 	}
@@ -896,7 +894,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		}
 		Self::check_decrease(&self.config()?.estimate(), &config.estimate())?;
 		let mut guard = self.catalog.edit()?;
-		write(&mut guard, &self.name, config)?;
+		guard.write(&self.name, config, None)?;
 		Ok(guard)
 	}
 }

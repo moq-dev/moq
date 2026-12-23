@@ -16,10 +16,9 @@ use crate::Result;
 pub struct Config {
 	/// Maximum bytes in a frame or the compact JSON of the reconstructed value.
 	///
-	/// Unset, the group budget is the only bound: a group holds at most
-	/// 32 MiB, compressed or not, so the
-	/// reconstructed value costs no more than that. Set it to hold a smaller document, at the cost
-	/// of re-measuring the value after every delta. A [`Consumer`] skips a group that exceeds it,
+	/// Unset, only the transport's own frame limit applies, so a group of deltas can grow the value
+	/// without bound. Set it when the publisher isn't trusted, at the cost of re-measuring the value
+	/// after every delta. A [`Consumer`] skips a group that exceeds it,
 	/// like any frame that fails to decode, logging a warning.
 	pub max_size: Option<usize>,
 

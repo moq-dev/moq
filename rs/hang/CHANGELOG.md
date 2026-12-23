@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Error::TooLarge`, `Error::TooManyRenditions`, and `Error::TooManyIncludes`: reading or writing a catalog refuses one over 1 MiB of JSON, 256 video, audio, text, and thumbnail renditions, or 256 includes, and `catalog::Consumer` reads one snapshot per group.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/hang-v0.22.2...hang-v0.22.3) - 2026-12-13
 
 ### Other

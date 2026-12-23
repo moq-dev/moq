@@ -32,6 +32,8 @@ export class Consumer<T> {
 	#track: Moq.Track.Ordered;
 	#decoder: Decoder<T>;
 	#priority: number;
+	#snapshotOnly: boolean;
+	#check?: (frame: Uint8Array) => void;
 
 	#group?: Moq.Group.Consumer;
 	#framesRead = 0;
@@ -41,6 +43,8 @@ export class Consumer<T> {
 
 	constructor(config: Consumer.Config<T>) {
 		this.#priority = config.priority ?? 0;
+		this.#snapshotOnly = config.snapshotOnly ?? false;
+		this.#check = config.check;
 		this.#track = config.track
 			.subscribe({
 				ranges: [
@@ -170,7 +174,10 @@ export class Consumer<T> {
 			}
 
 			if (!this.#apply(group, frame.payload)) continue;
-			if (skip) {
+			if (this.#snapshotOnly) {
+				group.close();
+				this.#group = undefined;
+			} else if (skip) {
 				// Apply the rest of the backlog but yield only the head. A group that fails here is
 				// a gap too: yield what it held, and the next read resyncs from the next group.
 				let applied = true;
@@ -211,6 +218,7 @@ export class Consumer<T> {
 	// leaves nothing to apply the rest of its group to, so the group is dropped and the read resyncs
 	// from the next group's snapshot; returns false when that happened.
 	#apply(group: Moq.Group.Consumer, payload: Uint8Array): boolean {
+		this.#check?.(payload);
 		try {
 			if (this.#framesRead === 0) {
 				this.#decoder.snapshot(payload);
@@ -257,5 +265,9 @@ export namespace Consumer {
 		 * yields it.
 		 */
 		delay?: Duration;
+		/** Read each group's snapshot and nothing after it. Defaults to `false`. @internal */
+		snapshotOnly?: boolean;
+		/** Throws to refuse a frame before it is parsed, which rejects the read. @internal */
+		check?: (frame: Uint8Array) => void;
 	};
 }

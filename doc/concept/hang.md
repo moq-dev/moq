@@ -11,6 +11,8 @@ description: "The media layer: a WebCodecs-shaped catalog, timestamped container
 
 `catalog.json` is a compressed track listing renditions and their decoder configurations. It updates live as tracks appear, change bitrate/size, or turn off.
 
+A catalog holds at most 1 MiB of JSON and 256 video, audio, text, and thumbnail renditions. Publishers refuse the rendition that would pass either limit, and readers refuse a catalog over it. An `include` isn't a rendition: a catalog lists at most 256 of them, and each one's broadcast has a catalog with limits of its own.
+
 ```json
 {
   "video": {

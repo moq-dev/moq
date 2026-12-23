@@ -2,6 +2,9 @@ import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { CatalogSchema, decode, encode } from "./catalog.ts";
 
+// The limits every hang and MSF catalog implementation shares.
+const LIMITS = await Bun.file(new URL("../../../rs/hang/fixtures/catalog-limits.json", import.meta.url)).json();
+
 function encodeJson(value: unknown): Uint8Array {
 	return new TextEncoder().encode(JSON.stringify(value));
 }
@@ -377,8 +380,8 @@ test("refuses malformed Unicode in catalogs", () => {
 	expect(() => decode(new Uint8Array([...prefix, 0xff, 0x22, 0x7d]))).toThrow();
 });
 
-test("refuses a catalog over 32 MiB before parsing it", () => {
-	const limit = 32 * 1024 * 1024;
+test("refuses a catalog over 1 MiB before parsing it", () => {
+	const limit = LIMITS.bytes;
 	const prefix = new TextEncoder().encode('{"version":"draft-01","tracks":[]}');
 	const raw = new Uint8Array(limit + 1).fill(0x20);
 	raw.set(prefix);
@@ -397,37 +400,37 @@ function track(name: string, fields: Record<string, unknown> = {}): Record<strin
 test("refuses resolved initData over 32 MiB before resolving references", () => {
 	// A missing reference first proves the size check precedes resolution.
 	const tracks = [track("missing", { initRef: "absent" })];
-	for (let i = 0; i < 17; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
+	for (let i = 0; i < 65; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
 	const raw = encodeJson({
 		version: "draft-01",
 		tracks,
-		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(2 * 1024 * 1024) }],
+		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(512 * 1024) }],
 	});
 	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
 });
 
 test("counts inline and referenced initData toward the resolved limit", () => {
-	const tracks = [track("inline", { initData: "B".repeat(1024 * 1024) })];
-	for (let i = 0; i < 16; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
+	const tracks = [track("inline", { initData: "B".repeat(1024) })];
+	for (let i = 0; i < 64; i++) tracks.push(track(`v${i}`, { initRef: "shared" }));
 	const raw = encodeJson({
 		version: "draft-01",
 		tracks,
-		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(2 * 1024 * 1024) }],
+		initDataList: [{ id: "shared", type: "inline", data: "A".repeat(512 * 1024) }],
 	});
 	expect(() => decode(raw)).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
 });
 
 test("accepts resolved initData of exactly 32 MiB, counting matching inline data once", () => {
-	const payload = "A".repeat(LIMIT / 64);
-	const tracks = Array.from({ length: 64 }, (_, i) => track(`v${i}`, { initRef: "shared" }));
+	const payload = "A".repeat(LIMIT / 128);
+	const tracks = Array.from({ length: 128 }, (_, i) => track(`v${i}`, { initRef: "shared" }));
 	tracks[0].initData = payload;
 	const catalog = decode(
 		encodeJson({ version: "draft-01", tracks, initDataList: [{ id: "shared", type: "inline", data: payload }] }),
 	);
-	expect(catalog.tracks).toHaveLength(64);
+	expect(catalog.tracks).toHaveLength(128);
 	expect(catalog.tracks.every((t) => t.initData === payload)).toBe(true);
 	// One UTF-8 byte more, from a two-byte character, crosses the limit: UTF-16 units would not.
-	tracks[0] = track("v0", { initData: `${"A".repeat(LIMIT / 64 - 1)}\u00e9` });
+	tracks[0] = track("v0", { initData: `${"A".repeat(LIMIT / 128 - 1)}\u00e9` });
 	expect(() =>
 		decode(
 			encodeJson({
@@ -448,29 +451,54 @@ test("accepts more than 64 tracks and initData entries within the byte limits", 
 });
 
 test("encode refuses a catalog decode would refuse for its size", () => {
-	// Deduplicated on the wire, but 17 tracks resolve to 34 MiB.
-	const shared = "A".repeat(2 * 1024 * 1024);
-	const tracks = Array.from({ length: 17 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: shared }));
+	// Deduplicated on the wire, but 65 tracks resolve to over 32 MiB.
+	const shared = "A".repeat(512 * 1024);
+	const tracks = Array.from({ length: 65 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: shared }));
 	expect(() => encode({ tracks })).toThrow(`MSF catalog exceeds ${LIMIT} resolved initData bytes`);
-	expect(() => encode({ tracks: [], ext: { pad: "A".repeat(LIMIT) } })).toThrow(
-		`MSF catalog exceeds ${LIMIT} serialized bytes`,
+	expect(() => encode({ tracks: [], ext: { pad: "A".repeat(LIMITS.bytes) } })).toThrow(
+		`MSF catalog exceeds ${LIMITS.bytes} serialized bytes`,
 	);
 	// Exactly at the resolved limit still encodes, and decodes back.
-	const payload = "A".repeat(LIMIT / 64);
-	const full = Array.from({ length: 64 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: payload }));
-	expect(decode(encode({ tracks: full })).tracks).toHaveLength(64);
+	const payload = "A".repeat(LIMIT / 128);
+	const full = Array.from({ length: 128 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData: payload }));
+	expect(decode(encode({ tracks: full })).tracks).toHaveLength(128);
 });
 
 test("counts initData as the UTF-8 bytes it encodes to", () => {
 	// Two-, three-, and four-byte characters.
 	for (const tail of ["\u00e9", "\u20ac", "\u{1f600}"]) {
 		const bytes = new TextEncoder().encode(tail).byteLength;
-		// Two tracks share the payload, so it resolves to exactly the limit.
-		const exact = `${"A".repeat(LIMIT / 2 - bytes)}${tail}`;
-		const tracks = (initData: string) => ["a", "b"].map((name) => ({ name, packaging: "loc", initData }));
-		expect(decode(encode({ tracks: tracks(exact) })).tracks).toHaveLength(2);
+		// The tracks share the payload, so it resolves to exactly the limit.
+		const exact = `${"A".repeat(LIMIT / 64 - bytes)}${tail}`;
+		const tracks = (initData: string) =>
+			Array.from({ length: 64 }, (_, i) => ({ name: `v${i}`, packaging: "loc", initData }));
+		expect(decode(encode({ tracks: tracks(exact) })).tracks).toHaveLength(64);
 		expect(() => encode({ tracks: tracks(`A${exact}`) })).toThrow(
 			`MSF catalog exceeds ${LIMIT} resolved initData bytes`,
 		);
 	}
+});
+
+test("reads and writes a catalog up to the byte limit", () => {
+	const catalog = (pad: number) => ({ tracks: [], ext: { pad: "x".repeat(pad) } });
+	const base = encode(catalog(0)).byteLength;
+	const raw = encode(catalog(LIMITS.bytes - base));
+	expect(raw.byteLength).toBe(LIMITS.bytes);
+	expect(decode(raw).ext?.pad).toHaveLength(LIMITS.bytes - base);
+	expect(() => encode(catalog(LIMITS.bytes - base + 1))).toThrow(`exceeds ${LIMITS.bytes} serialized bytes`);
+});
+
+test("reads and writes 256 renditions", () => {
+	const video = (i: number) => ({ name: `v${i}`, packaging: "loc", role: "video", isLive: true });
+	// Neither a timeline nor the multiplex the renditions came from is another rendition.
+	const others = [
+		{ name: "timeline", packaging: "mediatimeline", isLive: true },
+		{ name: "ts", packaging: "mpeg2ts", role: "video", isLive: true },
+	];
+	const tracks = [...Array.from({ length: LIMITS.renditions }, (_, i) => video(i)), ...others];
+	expect(decode(encode({ tracks })).tracks).toHaveLength(tracks.length);
+	const over = { tracks: [...tracks, video(LIMITS.renditions)] };
+	const message = `MSF catalog lists more than ${LIMITS.renditions} renditions`;
+	expect(() => encode(over)).toThrow(message);
+	expect(() => decode(encodeJson({ version: "draft-01", ...over }))).toThrow(message);
 });

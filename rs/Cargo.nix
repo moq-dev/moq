@@ -11950,6 +11950,10 @@ rec {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
         ];
         devDependencies = [
           {
@@ -11977,10 +11981,6 @@ rec {
               "macros"
               "fs"
             ];
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
           }
           {
             name = "url";

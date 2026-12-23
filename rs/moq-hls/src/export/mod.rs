@@ -1405,8 +1405,10 @@ mod tests {
 			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.unwrap();
 		let _video = broadcast.broadcast().create_track("video0", timed()).unwrap();
-		let mut catalog =
-			moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(track, Default::default());
+		let mut catalog = moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(
+			track,
+			moq_json::snapshot::Config::default().with_deltas(false),
+		);
 		let mut value = moq_mux::catalog::hang::Catalog::default();
 		catalog.update(&value, moq_net::Timestamp::ZERO).unwrap();
 		settle().await;
@@ -1450,8 +1452,10 @@ mod tests {
 			.broadcast()
 			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.unwrap();
-		let mut catalog =
-			moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(track, Default::default());
+		let mut catalog = moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(
+			track,
+			moq_json::snapshot::Config::default().with_deltas(false),
+		);
 		let names = ["video0", "video1", "video2"];
 		let _media = names.map(|name| broadcast.broadcast().create_track(name, timed()).unwrap());
 		let mut value = moq_mux::catalog::hang::Catalog::default();

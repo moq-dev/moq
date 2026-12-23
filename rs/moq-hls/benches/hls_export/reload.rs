@@ -80,7 +80,8 @@ fn ladder(case: Case) -> Ladder {
 	let track = broadcast
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
-	let mut publisher = moq_json::snapshot::Producer::new(track, Default::default());
+	let mut publisher =
+		moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	publisher.update(&catalog, Timestamp::ZERO).unwrap();
 	let server = Server::new(origin.consume(), Default::default());
 	for route in &routes {

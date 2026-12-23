@@ -6,7 +6,7 @@ The remaining findings of the 2026-12-15 security scan (`moq-20261215-012`), whi
 
 ## Plan
 
-Each quest names the scan findings it closes, and they are independent unless they say otherwise. Start with [catalog limits](/quest/0.22.x/oss-scan/catalog-limits.md), which bounds the input of several others. The remaining non-GHSA hardening quests moved to `0.24` in the 2026-12-22 release audit.
+Each quest names the scan findings it closes, and they are independent unless they say otherwise. The remaining non-GHSA hardening quests moved to `0.24` in the 2026-12-22 release audit.
 
 Declined findings (decided 2026-12-22, maintainer, 0.22 release audit):
 - `ANT-2026-1YO2GG55` (deleted `close-reason.md`): log noise only; newline and control escaping landed in [#13349](https://github.com/moq-dev/moq/pull/13349).

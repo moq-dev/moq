@@ -2317,6 +2317,27 @@ mod tests {
 		(import, ids)
 	}
 
+	/// A codec config that fits a `moov` can still be more than a catalog carries.
+	#[test]
+	fn a_codec_config_over_the_catalog_limit_is_refused() {
+		use mp4_atom::Decode;
+		let mut data = include_bytes!("test_data/bbb.mp4").as_slice();
+		mp4_atom::Ftyp::decode(&mut data).unwrap();
+		let mut moov = Moov::decode(&mut data).unwrap();
+		for trak in &mut moov.trak {
+			for codec in &mut trak.mdia.minf.stbl.stsd.codecs {
+				if let mp4_atom::Codec::Avc1(avc1) = codec {
+					avc1.avcc.picture_parameter_sets = vec![vec![0x68; 60_000]; 9];
+				}
+			}
+		}
+		let err = importer().init(moov).unwrap_err();
+		assert!(
+			matches!(err, crate::Error::Hang(hang::Error::TooLarge(1048576))),
+			"{err:?}"
+		);
+	}
+
 	// Only the headers are supplied. The declared mdat may never finish.
 	fn media_header(id: u32, decode_time: u64, offsets: &[usize], size: u32, len: Option<usize>) -> Vec<u8> {
 		media_header_lasting(id, decode_time, 1024, offsets, size, len)
