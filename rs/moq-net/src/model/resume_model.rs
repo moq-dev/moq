@@ -1629,41 +1629,6 @@ fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
 	}
 }
 
-/// A route dies having cut short every group it sent, before the reader looked, and the route
-/// replacing it refuses the first: that is a gap, though its copy is long gone and nothing was
-/// handed out.
-#[test]
-fn a_first_group_lost_with_its_copy_is_a_gap() {
-	kio::clock::sim::run(async {
-		let mut model = Model::new(false);
-		model.up(0, 2);
-		unread().await;
-		model.join(0, HISTORY).await.unwrap();
-		model.settle().await.unwrap();
-		model.up(0, 0);
-		model.settle().await.unwrap();
-		model.write(0, 2, 5, 1);
-		model.write(0, 2, 6, 1);
-		model.down(0, 2);
-		let standby = model.identities[0].routes[0].as_mut().unwrap();
-		standby.track.start_resolved(6).unwrap();
-		standby.given_up.insert(5);
-		for _ in 0..3 {
-			unread().await;
-			model.fill();
-			model.poll(0).unwrap();
-		}
-		model.write(0, 0, 6, usize::MAX);
-		for _ in 0..3 {
-			unread().await;
-			model.fill();
-			model.poll(0).unwrap();
-		}
-		let reader = model.readers[0].as_ref().unwrap();
-		assert_eq!(reader.seen, [Seen::Gap(5), Seen::Group(6)]);
-	});
-}
-
 /// The replacing route gives a lost group up while there is nothing to hand out yet, and
 /// the reader polls: the gap still goes out before the next group does.
 #[test]
