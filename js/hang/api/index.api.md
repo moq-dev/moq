@@ -11,7 +11,6 @@ import { Group } from "@moq/net";
 import { Identity } from "@moq/net";
 import { Instant } from "@moq/clock";
 import { Path } from "@moq/net";
-import { Time } from "@moq/net";
 import { Track } from "@moq/net";
 import { U53 } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
@@ -235,13 +234,9 @@ export namespace Stats {
 
 export namespace Thumbnail {
 	export class Consumer {
-		constructor(track: Track.Consumer, range?: Thumbnail.Range);
+		constructor(track: Track.Consumer, range?: Track.Range);
 		close(): void;
 		next(): Promise<Group.Frame | undefined>;
 	}
-	export type Range = {
-		end?: Time.Timestamp;
-		start: Time.Timestamp;
-	};
 }
 ```

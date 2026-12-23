@@ -25,12 +25,8 @@ RERUN="$(harness_env AQ_PROFILE RELAY_BIN)just test audio-quality$(harness_argv 
 
 ALL_PROFILES=(near-zero mild wide bursty step congestion fixed-250)
 # Audio beside a video ladder through an impaired downlink, shaped by the profiles under profiles/.
-# Run on their own (`--av`): they play longer than the tone rows.
-AV_PROFILES=(av-steady av-bloat av-staircase av-wifi)
-# The native player plays into files, which hold one rung, so it plays the control and the collapse,
-# not the climb. The middle rung: av-bloat's 450 kbit/s cannot carry it, so the queue does fill.
-NATIVE_AV_PROFILES=(av-steady av-bloat)
-NATIVE_AV_HEIGHT=360
+# Run on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
+AV_PROFILES=(av-bloat av-staircase av-wifi)
 ALL_RUNTIMES=(chromium native)
 ALL_CODECS=(opus aac)
 
@@ -300,21 +296,19 @@ for profile in "${PROFILES[@]}"; do
     fi
     for codec in "${CODECS[@]}"; do
         for runtime in "${RUNTIMES[@]}"; do
-            [[ "$runtime" == native ]] && is_av "$profile" &&
-                [[ " ${NATIVE_AV_PROFILES[*]} " != *" $profile "* ]] && continue
+            # The native player plays no video, so it has no A/V row.
+            [[ "$runtime" == native ]] && is_av "$profile" && continue
             ROWS+=("$runtime-$codec-$(rate_of "$codec")-$profile")
         done
     done
 done
 
-# Which rows need which player: the page and Playwright, or the native build and a null sink. A native
-# A/V row plays into files, which any build of the CLI writes.
+# Which rows need which player: the page and Playwright, or the native build and a null sink.
 BROWSER=0
 NATIVE=0
 for tag in "${ROWS[@]}"; do
     case "$tag" in
         chromium-*) BROWSER=1 ;;
-        native-*-av-*) ;;
         native-*) NATIVE=1 ;;
     esac
 done
@@ -547,18 +541,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             [[ "$profile" != bluetooth ]] || listen+=(--mute "6000,2000" --bluetooth 250)
         fi
         status=0
-        if [[ "$tag" == native-*-av-* ]]; then
-            harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" bun "$CLIENT/native-av.ts" \
-                --moq "$MOQ" \
-                --url "https://127.0.0.1:$SHAPER_PORT" \
-                --relay "$RELAY_URL" \
-                --height "$NATIVE_AV_HEIGHT" \
-                --broadcast "$(broadcast_of "$codec" "$profile")" \
-                --delay "$(delay_of "$profile")" \
-                --duration "$DURATION" \
-                --tag "$tag" \
-                --out "$HARNESS_RUN"
-        elif [[ "$tag" == native-* ]]; then
+        if [[ "$tag" == native-* ]]; then
             # A null sink per row, so no row inherits another's device state.
             harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" \
                 python3 "$AQ_DIR/../lib/pulse.py" --dir "$HARNESS_RUN/pulse-$tag" -- \

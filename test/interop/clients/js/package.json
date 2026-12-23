@@ -7,7 +7,6 @@
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
-		"@moq/browser": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/json": "workspace:*",

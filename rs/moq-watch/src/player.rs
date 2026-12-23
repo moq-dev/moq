@@ -410,7 +410,7 @@ impl Player {
 	}
 
 	/// Play test streams with an immediate decoder accepting arbitrary video payloads.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn test(
 		origin: moq_net::origin::Consumer,
 		path: moq_net::Path,
@@ -664,7 +664,7 @@ impl Drop for Driver {
 	}
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 pub(crate) mod fakes;
 
 #[cfg(test)]

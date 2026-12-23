@@ -96,23 +96,6 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 	}
 });
 
-test("historical speed stops audio downloads except at one", async () => {
-	const mode = new Signal<"live" | "dvr">("dvr");
-	const speed = new Signal(1);
-	const player = new Player({ mode, speed, video: { visible: "never" } });
-	try {
-		await waitFor(player.audio.in.enabled, (value) => value === true);
-		speed.set(2);
-		await waitFor(player.audio.in.enabled, (value) => value === false);
-		speed.set(0.5);
-		await waitFor(player.audio.in.enabled, (value) => value === false);
-		speed.set(1);
-		await waitFor(player.audio.in.enabled, (value) => value === true);
-	} finally {
-		player.close();
-	}
-});
-
 test("a paused player without a canvas stops downloading after its first paced frame", async () => {
 	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
 	const ready = Promise.withResolvers<VideoDecoderInit>();

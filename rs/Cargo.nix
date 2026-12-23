@@ -18971,7 +18971,7 @@ rec {
             name = "moq-watch";
             packageId = "moq-watch";
             usesDefaultFeatures = false;
-            features = [ "test-support" ];
+            features = [ "_test" ];
           }
           {
             name = "mp4-atom";
@@ -23128,12 +23128,12 @@ rec {
           "vpx" = [ "moq-video/vpx" ];
         };
         resolvedDefaultFeatures = [
+          "_test"
           "default"
           "mediacodec"
           "nvidia"
           "openh264"
           "speaker"
-          "test-support"
           "v4l2"
           "vaapi"
           "vpx"

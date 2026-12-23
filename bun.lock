@@ -448,7 +448,6 @@
     "test/interop/clients/js": {
       "name": "@moq/interop-browser",
       "dependencies": {
-        "@moq/browser": "workspace:*",
         "@moq/clock": "workspace:*",
         "@moq/hang": "workspace:*",
         "@moq/json": "workspace:*",

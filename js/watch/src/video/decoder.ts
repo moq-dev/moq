@@ -1,9 +1,10 @@
-import { Duration, type Instant, now, type Wall } from "@moq/clock";
+import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
 import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
+import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
 import {
@@ -18,7 +19,6 @@ import {
 } from "../media.ts";
 import type { Sync, Track, TrackDelay } from "../sync.ts";
 import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
-import { demuxer, loadDemuxer } from "./format.ts";
 import { Meter } from "./meter.ts";
 import { caughtUp, renditionDelay, switchDelay } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
@@ -26,9 +26,6 @@ import type { Source } from "./source.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
-
-// How long fast playback has to catch up before it counts as unsustainable.
-const SUSTAINED = Duration.secs(1);
 
 // Maximum decoded VideoFrames parked awaiting presentation plus chunks queued in the codec.
 // Leaves remaining playout delay or lookahead encoded so a high shared delay (e.g. audio NetEQ +
@@ -225,8 +222,6 @@ export class Decoder {
 	// A routed stream can return through a new session after its old handle closes.
 	// Standalone broadcasts have no route identity, but their clones share closed.
 	#stream?: Stream;
-	// The size video was last shown at, when the catalog names none.
-	#size?: { width: number; height: number };
 	// The newest picture shown, kept as history after the canvas clears. `holder` is the rendition that
 	// showed it while it is still on screen.
 	#picture?: { stream: Stream; timestamp: Duration; holder?: Rendition };
@@ -243,18 +238,6 @@ export class Decoder {
 	 * holding a selection judges nothing, since it may still play once enabled. @internal
 	 */
 	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
-
-	readonly #still = new Signal(false);
-	/** Whether the current picture is a catalog still, which is upright already. @internal */
-	readonly still: Getter<boolean> = this.#still;
-	readonly #strained = new Signal<string | undefined>(undefined);
-	/**
-	 * The rendition whose pictures keep falling further behind a playhead faster than normal, for want
-	 * of bandwidth or decode rate, until the speed changes. @internal
-	 */
-	readonly strained: Getter<string | undefined> = this.#strained;
-	// The first late picture of the current run of them: when it showed, and how late.
-	#late?: { rendition: Rendition; at: Instant; by: Duration };
 
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
@@ -274,54 +257,6 @@ export class Decoder {
 		this.#picture = { stream: rendition.stream, timestamp, holder: rendition };
 		this.#frames.publish(frame);
 		this.#out.paced.set(true);
-		this.#strain(rendition, timestamp);
-	}
-
-	// Judge whether fast playback is sustainable by its pictures: one later than counts as buffering is
-	// only a hiccup, unless they are no less late a second on.
-	#strain(rendition: Rendition, timestamp: Duration): void {
-		const speed = this.sync.speed.peek();
-		const playhead = speed > 1 ? this.sync.now() : undefined;
-		const by = playhead?.saturatingSub(timestamp).div(speed);
-		if (this.sync.mode.peek() !== "dvr" || !by?.gt(BUFFERING)) {
-			this.#late = undefined;
-			return;
-		}
-		const at = now();
-		const first = this.#late;
-		if (first?.rendition === rendition) {
-			if (at.since(first.at).lt(SUSTAINED)) return;
-			if (by.ge(first.by)) this.#strained.set(rendition.track);
-		}
-		this.#late = { rendition, at, by };
-	}
-
-	/** The timestamp of the last picture shown on the current timeline. @internal */
-	shown(): Duration | undefined {
-		const picture = this.#picture;
-		return picture && this.#stream && sameStream(picture.stream, this.#stream) ? picture.timestamp : undefined;
-	}
-
-	/**
-	 * Show `frame`, which this takes over, in place of video while disabled, so playback resumes from
-	 * it. `still` marks a catalog still rather than a picture of a video rendition. @internal
-	 */
-	show(frame: VideoFrame, still: boolean): void {
-		if (this.in.enabled.peek() || !this.#stream) {
-			frame.close();
-			return;
-		}
-		const timestamp = Duration.micros(frame.timestamp);
-		this.#picture = { stream: this.#stream, timestamp };
-		this.#frames.publish(frame);
-		this.#out.paced.set(true);
-		this.#out.timestamp.set(timestamp);
-		this.#out.interlaced.set(!still && (this.source.lightest.peek()?.playback.decoder.interlaced ?? false));
-		this.#still.set(still);
-		this.#out.frame.update((prev) => {
-			prev?.close();
-			return frame;
-		});
 	}
 
 	#clearCurrentFrame(): void {
@@ -376,13 +311,6 @@ export class Decoder {
 		this.#signals.run(this.#runEnded.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
 		this.#signals.run(this.#runExhausted.bind(this));
-		this.#signals.run((effect) => {
-			effect.get(this.sync.speed);
-			effect.cleanup(() => {
-				this.#late = undefined;
-				this.#strained.set(undefined);
-			});
-		});
 	}
 
 	// A seek or a mode change reads other media, which may decode where the last didn't.
@@ -685,7 +613,6 @@ export class Decoder {
 			this.#picture = { stream: active.stream, timestamp, holder: active };
 			this.#out.timestamp.set(timestamp);
 			this.#out.interlaced.set(active.config.interlaced);
-			this.#still.set(false);
 			this.#out.frame.update((prev) => {
 				prev?.close();
 				return frame.clone();
@@ -737,10 +664,10 @@ export class Decoder {
 		const frame = effect.get(this.#out.frame);
 		if (!frame) return;
 
-		const size = { width: frame.displayWidth, height: frame.displayHeight };
-		// A small still stretches over the video it stands in for.
-		if (!effect.get(this.#still)) this.#size = rotateDimensions(size, catalog.rotation);
-		effect.set(this.#out.display, this.#size ?? size);
+		effect.set(
+			this.#out.display,
+			rotateDimensions({ width: frame.displayWidth, height: frame.displayHeight }, catalog.rotation),
+		);
 	}
 
 	#runBuffering(effect: Effect): void {
@@ -1207,7 +1134,14 @@ class Rendition {
 	}
 
 	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
-		const { format, description } = demuxer(this.config);
+		const format =
+			this.config.container.kind === "loc"
+				? new Container.Loc.Format("video")
+				: this.config.container.kind === "raw"
+					? new Container.Raw.Format(this.config)
+					: this.config.container.kind === "cts"
+						? new Container.Cts.Format(this.config)
+						: new Container.Legacy.Format(this.config);
 		const consumer = this.#consume(effect, sub, format);
 
 		// Combine network jitter buffer with decode buffer
@@ -1220,17 +1154,24 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = description;
+		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(open());
 		this.#pump(effect, consumer, open);
 	}
 
 	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
+		const container = this.config.container;
+		if (container.kind !== "cmaf") return;
+
 		const abort = effect.abort;
-		const { format, description } = await loadDemuxer(this.config);
+		const Cmaf = await import("@moq/hang/cmaf");
 		if (abort.aborted) return;
 
-		const consumer = this.#consume(effect, sub, format);
+		const initSegment = base64ToBytes(container.init);
+		const init = Cmaf.decodeInitSegment(initSegment);
+		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
+
+		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
 
 		// Combine network jitter buffer with decode buffer
 		effect.run((inner) => {

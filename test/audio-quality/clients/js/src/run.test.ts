@@ -35,7 +35,7 @@ test("the nightly matrix includes every profile whose path changes", () => {
 	}
 });
 
-test("the A/V rows play in the browser, and the control and the collapse natively, beyond each profile's last rate change", () => {
+test("the A/V rows play in the browser only, beyond each profile's last rate change", () => {
 	const listed = Bun.spawnSync([
 		"bash",
 		script,
@@ -48,14 +48,8 @@ test("the A/V rows play in the browser, and the control and the collapse nativel
 	]);
 	expect(listed.exitCode).toBe(0);
 	expect(listed.stdout.toString().trim().split("\n")).toEqual([
-		"chromium-opus-48000-av-steady",
-		"native-opus-48000-av-steady",
-		"chromium-aac-44100-av-steady",
-		"native-aac-44100-av-steady",
 		"chromium-opus-48000-av-bloat",
-		"native-opus-48000-av-bloat",
 		"chromium-aac-44100-av-bloat",
-		"native-aac-44100-av-bloat",
 		"chromium-opus-48000-av-staircase",
 		"chromium-aac-44100-av-staircase",
 		"chromium-opus-48000-av-wifi",

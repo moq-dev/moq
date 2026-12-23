@@ -17,8 +17,6 @@
 		"whip-whep.ts",
 		"open-gop.browser.ts",
 		"priming.browser.ts",
-		"playout.browser.ts",
-		"playout",
 		"open-gop",
 		"capture-channel-count.browser.ts",
 		"buffering",

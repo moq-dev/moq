@@ -44,7 +44,6 @@ describe("Renderer", () => {
 				frame: new Signal<VideoFrame | undefined>(frame),
 				interlaced: new Signal(false),
 			},
-			still: new Signal(false),
 			source: { out: { catalog } },
 		} as unknown as Decoder;
 		const renderer = new Renderer({ decoder, canvas, visible: "never", backend: "2d" });
@@ -102,7 +101,6 @@ describe("Renderer", () => {
 				frame: new Signal<VideoFrame | undefined>(undefined),
 				interlaced: new Signal(false),
 			},
-			still: new Signal(false),
 			source: { out: { catalog: new Signal(undefined) } },
 		} as unknown as Decoder;
 		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
@@ -138,7 +136,6 @@ describe("Renderer", () => {
 				frame: new Signal<VideoFrame | undefined>(undefined),
 				interlaced: new Signal(false),
 			},
-			still: new Signal(false),
 			source: { out: { catalog: new Signal(undefined) } },
 		} as unknown as Decoder;
 		const canvas = new Offscreen() as unknown as OffscreenCanvas;
