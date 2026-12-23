@@ -20,6 +20,7 @@ import {
 	ProtocolViolation,
 	peerEnded,
 	SessionCode,
+	SessionError,
 	StreamCode,
 	sessionCause,
 } from "../error.ts";
@@ -299,14 +300,20 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		// Lite-07: a send on this endpoint's Announce Stream failed while the session lives. On
-		// native WebTransport, a peer that stopped it with no code of its own is leaving, as a
-		// server closing the session stops it before its close arrives: the peer's routes end, and
-		// the session's close says why. Otherwise what this endpoint said is lost and the session
-		// cannot go on, as rs/moq-net closes it.
+		// Lite-07: this endpoint's Announce Stream broke while the session lives, so what it said is
+		// lost and the session cannot go on, as rs/moq-net closes it.
 		if (hasRoutes(version)) {
-			void AnnounceStream.of(quic, version).broken.then((err) => {
+			void AnnounceStream.of(quic, version).broken.then((why) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
+				if (why.kind === "stalled") {
+					const reason = "announce stream stalled";
+					quic.close({ closeCode: SessionCode.Timeout, reason });
+					return this.#fail(new SessionError(SessionCode.Timeout, { reason }));
+				}
+				const { err } = why;
+				// On native WebTransport, a peer that stopped the stream with no code of its own is leaving,
+				// as a server closing the session stops it before its close arrives: the peer's routes
+				// end, and the session's close says why.
 				if (peerEnded(quic, err)) return this.#announceFinished(false);
 				// Not a clean close: the peer learns that what this endpoint said was lost.
 				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });

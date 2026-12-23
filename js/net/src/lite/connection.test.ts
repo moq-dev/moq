@@ -1316,6 +1316,49 @@ test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 an
 	}
 });
 
+// Only a peer that takes nothing for 10 seconds while messages wait is cut off: an idle stream has
+// no deadline, and each message taken starts it over.
+test("a moq-lite-07 session closes once its Announce Stream stalls", async () => {
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07);
+	using clock = manual();
+	const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
+	let closed: WebTransportCloseInfo | undefined;
+	void pair.server.closed.then((info) => {
+		closed = info;
+	});
+	try {
+		const stream = AnnounceStream.of(pair.client, version);
+		await stream.send({ status: "ok" });
+		const unis = pair.server.incomingUnidirectionalStreams.getReader();
+		let peer: ReadableStreamDefaultReader<Uint8Array>;
+		do {
+			peer = defined((await unis.read()).value).getReader();
+		} while (defined((await peer.read()).value)[0] !== DataType.Announce);
+
+		// Every message was taken, so nothing waits.
+		await clock.advance(Duration.secs(60));
+		expect(closed).toBeUndefined();
+
+		// More than the transport buffers for a peer that stopped reading.
+		const sent = stream.send(...Array.from({ length: 1000 }, () => ({ status: "ok" }) as const));
+		sent.catch(() => {});
+		await clock.advance(Duration.millis(9_999));
+		expect(closed).toBeUndefined();
+
+		// The peer takes one message, which starts the deadline over.
+		await peer.read();
+		await clock.advance(Duration.millis(9_999));
+		expect(closed).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		expect(closed).toEqual({ closeCode: SessionCode.Timeout, reason: "announce stream stalled" });
+		expect(connection.closed.peek()).toMatchObject({ code: SessionCode.Timeout });
+		await expect(sent).rejects.toThrow();
+	} finally {
+		connection.abort();
+	}
+});
+
 // Lite-07 has no bidirectional Announce stream: its type is one the version does not know,
 // which resets the stream and keeps the session.
 test("a bidirectional stream of the Announce type is unknown to moq-lite-07", async () => {
