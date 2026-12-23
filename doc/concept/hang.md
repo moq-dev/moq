@@ -40,7 +40,7 @@ Key catalog features:
 - **Disabled renditions**: `enabled: false` signals a paused/unavailable rendition so players skip it without dropping its entry.
 - **Cross-broadcast references & `include`**: a rendition or root `include` map can point to a relative broadcast path (for example, a transcoder ladder referencing the source's original rendition without duplicating bytes). A player opens each included broadcast's catalog up front, but subscribes to its media only when a rendition is selected.
 - **Sync (`sync.interval` & `sync.clock`)**: `sync.interval` declares the broadcast's longest GOP so [HLS/DASH export](/bin/hls) can align segments across renditions. Pass your encoder's GOP as a hint and Rust publishers declare it in the first catalog instead of measuring it. `sync.clock` maps PTS zero to wall time so independent sibling broadcasts (such as multi-camera setups) can align on one clock.
-- **Timing hints (`jitter`, `delay`)**: how much media a rendition writes behind a frame's timestamp, and how far it trails the others, both in milliseconds. Players buffer at least this much. Publishers declare them only when the encoder or caller supplies them, never from measurement.
+- **Timing hints (`jitter`, `delay`)**: how much media a rendition writes behind a frame's timestamp, and how far it trails the others, both in milliseconds. Players buffer at least this much. Publishers declare them only when the encoder, ingested stream, or caller supplies them, not from measurement unless an importer [opts in](/lib/rs/moq-mux).
 - **Color & spatial metadata**: video renditions can carry HDR color info (`color`) and VR projection/stereo metadata (`projection`, `stereo`); audio can declare `"layout": "ambisonic"`.
 - **Media reports (`stats`, `echo`)**: optional catalog hooks for publisher stats and viewer feedback; see [Stats](/concept/stats#media-reports).
 - **Custom extensions**: the catalog root is extensible: add your own namespaced section (such as `com.example.meta`) and readers ignore unknown keys.
@@ -48,7 +48,7 @@ Key catalog features:
 ## Text and thumbnails
 
 - **Text (`text`)**: captions, subtitles, and live transcripts live on separate tracks (`vtt`, `ttml`, `utf8`, `transcript`, or `cea608`) with `lang` and `role`, so viewers download only the language they enable.
-- **Thumbnails (`thumbnail`)**: periodic preview images (`image/jpeg`, `image/png`) where each group holds one complete image, allowing grid previews without subscribing to full video.
+- **Thumbnails (`thumbnail`)**: periodic preview images (`image/jpeg`, `image/png`) where each group holds one complete image, allowing grid previews without subscribing to full video. `hang::thumbnail::Consumer` (Rust) and `Thumbnail.Consumer` (`@moq/hang`) join at the latest still, or read the stills covering a time range oldest first. Live previews keep only the newest, so fall back to video when a range is empty. `@moq/watch`'s `Thumbnail.Reader` exposes the live still as a `Blob`.
 
 ## Data tracks
 

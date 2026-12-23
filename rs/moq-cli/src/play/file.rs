@@ -15,7 +15,7 @@ use anyhow::Context;
 use kio::clock::{Instant, Wall};
 use serde::Serialize;
 
-use super::{Feedback, Start, over};
+use super::{Feedback, Start};
 use crate::{wav, y4m};
 
 /// Microseconds since the Unix epoch.
@@ -143,15 +143,37 @@ pub(super) async fn run(
 	start: Start,
 	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
-	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
+	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-	let (video, audio, metrics) = (
-		start.args.output_video.clone(),
-		start.args.output_audio.clone(),
-		start.args.metrics.clone(),
-	);
+	let outputs = Outputs {
+		video: start.args.output_video.clone(),
+		audio: start.args.output_audio.clone(),
+		metrics: start.args.metrics.clone(),
+	};
 	let format = moq_watch::audio::Format::default();
 	let player = start.player(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(format))?;
+	record(player, outputs, monitor, feedback, network).await
+}
+
+/// The files to write, each `None` unless asked for.
+#[derive(Default)]
+struct Outputs {
+	video: Option<PathBuf>,
+	audio: Option<PathBuf>,
+	metrics: Option<PathBuf>,
+}
+
+/// Write what `player` plays to `outputs` until it ends, failing once they are finished if it
+/// was cut short.
+async fn record(
+	player: moq_watch::Player,
+	outputs: Outputs,
+	monitor: Option<moq_tokio::connection::Monitor>,
+	feedback: &mut Feedback,
+	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	let Outputs { video, audio, metrics } = outputs;
+	let format = moq_watch::audio::Format::default();
 	let mut frames = video.is_some().then(|| player.frames());
 	let (mut pcm, audio) = match (&audio, player.pcm()) {
 		(Some(path), Some(pcm)) => {
@@ -195,11 +217,8 @@ pub(super) async fn run(
 		manifest.version = Some(version.to_string());
 	}
 	// Ending the player ends its queues once they are read, so the files get everything it
-	// had decoded.
-	let drained = match result {
-		Ok(()) => presenting.drain().await,
-		Err(_) => Ok(()),
-	};
+	// had decoded, even when it failed.
+	presenting.drain().await;
 	drop(presenting);
 	network.shutdown().await;
 	let (writers, written) = writing.await.context("the file writer panicked")?;
@@ -208,7 +227,7 @@ pub(super) async fn run(
 		.await
 		.context("the file writer panicked")?;
 	// The writer's own error says why a write was refused.
-	written.and(result).and(drained).and(finished)
+	written.and(result).and(finished)
 }
 
 /// The player and what it hands the writer thread.
@@ -222,7 +241,8 @@ struct Presenting {
 }
 
 impl Presenting {
-	/// Play until the broadcast finishes, playback fails, or a signal stops it.
+	/// Play until the broadcast finishes, playback fails, or a signal stops it. A broadcast that
+	/// finished after a track was cut short is a failure too.
 	async fn run(
 		&mut self,
 		manifest: &mut Manifest,
@@ -250,8 +270,8 @@ impl Presenting {
 					feedback.follow(&status);
 					describe(manifest, player);
 					*rate = rate.or_else(|| framerate(player));
-					if let Some(result) = over(&status) {
-						break result;
+					if status.is_over() {
+						break ended(player);
 					}
 					match status {
 						moq_watch::Status::Online(online) if identity.as_ref() != Some(&online) => {
@@ -262,7 +282,7 @@ impl Presenting {
 							identity = Some(online);
 						}
 						// The identity that finished has played out what it sent.
-						moq_watch::Status::Offline if finished => break Ok(()),
+						moq_watch::Status::Offline if finished => break ended(player),
 						_ => {}
 					}
 				}
@@ -270,7 +290,7 @@ impl Presenting {
 					finishing = None;
 					finished = done.unwrap_or(false);
 					if finished && matches!(player.status(), moq_watch::Status::Offline) {
-						break Ok(());
+						break ended(player);
 					}
 				}
 				frame = async { frames.as_mut().expect("guarded").next().await }, if frames.is_some() => match frame {
@@ -281,7 +301,7 @@ impl Presenting {
 							break Ok(());
 						}
 					}
-					None => break Ok(()),
+					None => break ended(player),
 				},
 				block = async { pcm.as_mut().expect("guarded").read().await }, if pcm.is_some() => {
 					if let Some(block) = block && writes.send(Queued::Block(block)).await.is_err() {
@@ -293,7 +313,8 @@ impl Presenting {
 						Some(Ok(result)) => result.context("MoQ transport failed"),
 						Some(Err(error)) => Err(error).context("MoQ transport task failed"),
 						None => Ok(()),
-					};
+					}
+					.and_then(|()| ended(player));
 				},
 				() = signals.recv() => break Ok(()),
 			}
@@ -306,7 +327,7 @@ impl Presenting {
 	}
 
 	/// End the player, and hand over everything it still had queued.
-	async fn drain(&mut self) -> anyhow::Result<()> {
+	async fn drain(&mut self) {
 		drop(self.player.take());
 		if let Some(frames) = &mut self.frames {
 			while let Some(frame) = frames.next().await {
@@ -318,18 +339,28 @@ impl Presenting {
 					.await
 					.is_err()
 				{
-					return Ok(());
+					return;
 				}
 			}
 		}
 		if let Some(pcm) = &mut self.pcm {
 			while let Some(block) = pcm.read().await {
 				if self.writes.send(Queued::Block(block)).await.is_err() {
-					return Ok(());
+					return;
 				}
 			}
 		}
-		Ok(())
+	}
+}
+
+/// How playback ended: an error if it failed, or if the last publisher it played was cut short.
+fn ended(player: &moq_watch::Player) -> anyhow::Result<()> {
+	if let moq_watch::Status::Failed(err) = player.status() {
+		return Err(err.into());
+	}
+	match player.failure() {
+		Some(reason) => Err(anyhow::anyhow!(reason).context("playback was cut short")),
+		None => Ok(()),
 	}
 }
 

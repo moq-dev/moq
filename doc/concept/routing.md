@@ -11,7 +11,7 @@ One routing model covers CDN tiers, local relays federating out to a CDN, and ap
 
 - **Forwarding nodes vs endpoints.** Relays (`proxy` enabled) exchange routes to each other's random Node IDs, so losing a peer drops every route through it in one step. Browsers and normal client applications leave `proxy` off and never act as transit.
 - **Priority beats cost.** Each link has a **priority** (`-128..127`, default `0`) and a **cost** (`>= 1`, default `1`). A route's priority is the lowest priority of any link along it; its cost is the sum of link costs. Priority always wins over cost, so lower a fallback link's priority to keep it idle until needed.
-- **Draining and failure.** A peer that sends `GOAWAY` or goes quiet for two PING intervals has its routes ranked below healthy alternatives while existing sessions finish or fail over. That cannot detect stalled video while audio or control traffic keeps the session alive: for that, enable [`cluster.standby`](/bin/relay/cluster#failure-detection) on the relay that can choose another path. Only the stalled track moves, resuming at its first missing frame, and it stays on the working route.
+- **Draining and failure.** A peer that sends `GOAWAY` or goes quiet (on QUIC, also stops acknowledging) for two PING intervals has its routes ranked below healthy alternatives while existing sessions finish or fail over. That cannot detect stalled video while audio or control traffic keeps the session alive: for that, enable [`cluster.standby`](/bin/relay/cluster#failure-detection) on the relay that can choose another path. Only the stalled track moves, resuming at its first missing frame, and it stays on the working route.
 
 ## Upstream links
 

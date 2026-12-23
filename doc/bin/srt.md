@@ -27,5 +27,6 @@ moq --connect https://relay.example.com/anon --broadcast event.hang \
 
 - `export srt` uses the larger of `--latency` (default `500ms`) and the receiver's requested latency for its release delay (remuxing requires at least `1s`).
 - Each SRT ingest connection publishes under a fresh [identity](/concept/moq-lite#publisher-identities), replacing a stale connection cleanly. Use `--follow` and `--stitch` on `export srt` to follow publisher returns or replacements on the same connection.
+- An encoder that shuts its connection down finishes the broadcast; one that goes silent aborts it after SRT's 5 s idle timeout.
 
 Embed SRT in Rust with [`moq-srt`](https://docs.rs/moq-srt).

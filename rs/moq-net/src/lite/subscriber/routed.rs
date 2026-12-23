@@ -1132,8 +1132,8 @@ impl Routed {
 		self.stream.goaway();
 	}
 
-	/// The peer went unheard for twice its PING interval, or was heard again: what
-	/// it gave ranks below everything else while it is stale.
+	/// The peer turned stale, or live again: what it gave ranks below everything else
+	/// while it is stale.
 	pub(in crate::lite) fn stale(&mut self, stale: bool) {
 		self.stream.stale(stale);
 	}

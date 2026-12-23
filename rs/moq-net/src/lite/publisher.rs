@@ -3,9 +3,11 @@ use crate::path::Rejoin as _;
 use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
+#[cfg(test)]
+use crate::SessionError;
 use crate::model::record::Report;
 use crate::model::track::{Hole, SourceStart};
-use crate::{SessionError, datagram, frame, group, origin, track};
+use crate::{datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
@@ -63,8 +65,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
-	/// outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, do we report a
+	/// publication outside our grant.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
@@ -276,8 +278,8 @@ pub(super) struct Publisher {
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
-	/// Aborts the session on a publication outside our grant (dialing side only, and not on
-	/// a cluster link), boxed because a server holds none and its state is most of this
+	/// Reports a publication outside our grant (dialing side only, and not on a cluster
+	/// link), boxed because a server holds none and its state is most of this
 	/// struct.
 	enforce: Option<Box<Enforce>>,
 }
@@ -764,9 +766,8 @@ impl AuthServe {
 	}
 }
 
-/// Aborts the session when our origin announces a broadcast our grant does not
-/// cover, instead of leaving it to wait for a subscription that never comes. See
-/// [`crate::auth::Enforce`].
+/// Logs each broadcast our grant does not cover. The announce paths withhold it until a
+/// later grant covers it. See [`crate::auth::Enforce`].
 #[derive(Default)]
 struct Enforce {
 	check: crate::auth::Enforce,
@@ -783,19 +784,10 @@ impl Enforce {
 				self.announced.insert(origin.untagged().routes())
 			}
 		};
-		let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) else {
-			return Poll::Ready(Ok(()));
-		};
-		tracing::error!(
-			broadcast = %crate::path::Rooted(shared.origin.root(), &path),
-			"publishing outside our grant; closing the session"
-		);
-		let err = Error::Stream(StreamError::Unauthorized);
-		shared.session.clone().close(
-			crate::lite::error::to_session_code(&SessionError::from(&err)),
-			&crate::auth::unauthorized_reason(&path),
-		);
-		Poll::Ready(Err(err))
+		while let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) {
+			tracing::error!(broadcast = %crate::path::Rooted(shared.origin.root(), &path), "publishing outside our grant");
+		}
+		Poll::Ready(Ok(()))
 	}
 }
 
@@ -2229,7 +2221,7 @@ impl Request for TrackInfoServe {
 		broadcast: crate::broadcast::Consumer,
 	) -> Result<Self, Error> {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
-		match broadcast.lookup(track, false) {
+		match broadcast.lookup(track, None) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
 			Err(unserved) => Ok(Self::Datagrams(Legacy::datagrams(legacy, unserved.into())?)),
 		}
@@ -2474,7 +2466,7 @@ impl Request for SubscribeServe {
 			Legacy::new(shared.version, &broadcast, track).map(|legacy| legacy.adopting(&shared.held_datagrams));
 		// A metadata subscription reads the copy apart for it where the broadcast keeps one,
 		// so payload crosses no hop for it.
-		let track = match broadcast.lookup(track, msg.meta) {
+		let track = match broadcast.lookup(track, shared.version.meta_format().filter(|_| msg.meta)) {
 			Ok(track) => track,
 			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
@@ -3246,9 +3238,12 @@ impl SubscribeServe {
 
 /// Answers a lite-05/06 FETCH stream: one group, or a slice of its frames, streamed in
 /// order and closed with a bare FIN.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+#[cfg_attr(
+	not(all(target_pointer_width = "32", feature = "unsafe")),
+	expect(
+		clippy::large_enum_variant,
+		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
+	)
 )]
 enum FetchServe {
 	/// Waiting for the fetched group, from the cache or upstream.
@@ -3539,7 +3534,10 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	};
 	// Lite-07 leads with the size plus one, leaving 0 for GROUP_END.
 	let length_first = version.has_length_first();
-	if length_first {
+	if !payload && version.meta_format() == Some(crate::meta::Format::Times) {
+		// FRAME, distinct from GROUP_END even on untimed tracks and frame zero.
+		writer.buffer_varint(1)?;
+	} else if length_first {
 		let length = size
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
@@ -4476,7 +4474,7 @@ enum Answer {
 
 /// A lite-05/06 subscription's one SUBSCRIBE_START.
 #[cfg_attr(
-	not(target_arch = "wasm32"),
+	not(any(target_arch = "wasm32", feature = "unsafe")),
 	expect(
 		clippy::large_enum_variant,
 		reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
@@ -7569,6 +7567,7 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	writer: &mut Writer<W, Version>,
 	version: Version,
 	records: bool,
+	meta: bool,
 	group: &group::Consumer,
 	clock: &lite::Clock,
 ) -> Result<Option<u64>, Error> {
@@ -7578,8 +7577,8 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	let Some(end) = group.end().filter(|_| group.index() >= group.frame_count() as u64) else {
 		return Ok(None);
 	};
-	// A stream from frame 0 ends after one frame at least: a group starts at its first frame.
-	if group.index() == 0 {
+	// Only lite-08 metadata may omit the entire frame prefix.
+	if group.index() == 0 && !(meta && version.meta_format() == Some(crate::meta::Format::Times)) {
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
@@ -8077,6 +8076,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {
@@ -8149,6 +8149,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {

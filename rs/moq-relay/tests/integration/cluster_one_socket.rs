@@ -74,9 +74,10 @@ async fn dials_from_the_listener(mut config: Config) {
 }
 
 #[tokio::test]
-async fn a_relay_dials_and_redials_from_its_listener() {
+async fn a_shared_relay_dials_and_redials_from_its_listener() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let config = relay_config(dir.path(), "127.0.0.1:0".parse().unwrap(), Vec::new());
+	let mut config = relay_config(dir.path(), "127.0.0.1:0".parse().unwrap(), Vec::new());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	dials_from_the_listener(config).await;
 }
 

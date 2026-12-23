@@ -1066,6 +1066,25 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 	assert_eq!(names, ["video/720p", "video/720p-h265", "video/1080p-h265"]);
 }
 
+/// An AV1 rung is named after its codec, and one in the source's codec is no fallback.
+#[test]
+fn an_av1_source_ranks_its_own_codec_first() {
+	use moq_video::encode::Codec::{Av1, H265};
+	let ladder = Ladder::new([
+		rung(480, 1_000_000, Some(Av1), None),
+		rung(480, 1_100_000, Some(H265), None),
+	])
+	.unwrap();
+	let mut input = source(1920, 1080, None);
+	input.codec = VideoCodec::AV1(AV1::default());
+	let resolved = resolve_rungs_with_fallback(&ladder, Deinterlace::Auto, true, "video", &input).unwrap();
+	let rungs: Vec<_> = resolved
+		.iter()
+		.map(|rung| (rung.name.as_str(), rung.fallback))
+		.collect();
+	assert_eq!(rungs, [("video/480p-av1", false), ("video/480p-h265", true)]);
+}
+
 /// The smallest whole divisor that brings the source within the cap, and the exact rate it
 /// leaves; a source already within it is left alone.
 #[test]

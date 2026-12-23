@@ -14,6 +14,7 @@ import type MoqWatch from "../element.ts";
 import { bufferingIndicator } from "./components/buffering-indicator.ts";
 import { centerPlay } from "./components/center-play.ts";
 import { controlBar } from "./components/control-bar.ts";
+import { failedIndicator } from "./components/failed-indicator.ts";
 import { hiddenIndicator } from "./components/hidden-indicator.ts";
 import { offlineIndicator } from "./components/offline-indicator.ts";
 import { refusedIndicator } from "./components/refused-indicator.ts";
@@ -82,14 +83,15 @@ export default class MoqWatchUi extends HTMLElement {
 		// The slotted <moq-watch> (canvas/video) sits at the base of the stack.
 		player.appendChild(DOM.create("slot"));
 
-		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / hidden notices.
+		// Center affordances: play prompt + buffering spinner + offline / refused / unsupported / failed / hidden notices.
 		const center = DOM.create("div", { className: "center" });
 		center.append(
 			centerPlay(effect, watch),
 			bufferingIndicator(effect, state.indicators),
 			offlineIndicator(effect, state.indicators),
-			refusedIndicator(effect, state.indicators),
+			refusedIndicator(effect, watch, state.indicators),
 			unsupportedIndicator(effect, state.indicators),
+			failedIndicator(effect, watch, state.indicators),
 			hiddenIndicator(effect, watch),
 		);
 

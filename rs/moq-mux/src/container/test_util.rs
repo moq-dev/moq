@@ -97,6 +97,10 @@ impl Live {
 		})
 	}
 
+	pub(crate) fn consumer(&self) -> moq_net::broadcast::Consumer {
+		self.consumer.clone()
+	}
+
 	pub(crate) async fn source(&self) -> crate::Source {
 		crate::source::announced(&self.consumer).await
 	}

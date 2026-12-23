@@ -47,8 +47,14 @@ type Live = { connection: Opened; connected: Instant };
 /** A session the peer sent GOAWAY on, and the redirect its peer named while a replacement serves. */
 type Draining = { connection: Opened; next?: URL };
 
+/**
+ * What starts a stopped sequence again: the page coming back (or {@link Reload.retry}) after a failed
+ * first connection, only {@link Reload.retry}, or nothing short of a new URL or a re-enable.
+ */
+type Recovery = "page" | "manual" | "never";
+
 /** A retry sequence for a configured href, still dialing or given up. */
-type Sequence = { state: "running" | "gaveUp"; href: string };
+type Sequence = { state: "running"; href: string } | { state: "stopped"; href: string; recovery: Recovery };
 
 /** A dial's signed tokens and the connect timeout they left it, or the app's refusal. */
 type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Answer, { refused: Error }>;
@@ -286,8 +292,9 @@ export class Reload {
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
 	 * Set when the first attempt for a URL fails, or when the retry window
-	 * expires. Cleared when the URL is cleared, the loop is disabled, or a new URL
-	 * starts another sequence, not on a page hide/show. Transient drops
+	 * expires. Cleared when the URL is cleared, the loop is disabled, a new URL
+	 * starts another sequence, or {@link retry} dials again, which a browser page coming back
+	 * online or into view does once after a failed first attempt. Transient drops
 	 * that are still being retried leave this empty.
 	 */
 	readonly error: Getter<Error | undefined>;
@@ -511,7 +518,12 @@ export class Reload {
 		const doc = globalThis.document;
 		if (typeof win !== "undefined" && typeof doc !== "undefined") {
 			this.#suspension.event(win, "pagehide", () => this.#suspended.set(true));
-			this.#suspension.event(win, "pageshow", () => this.#suspended.set(false));
+			this.#suspension.event(win, "pageshow", () => {
+				// The first load is no return. A restored page also turns visible, which retries too.
+				if (!this.#suspended.peek()) return;
+				this.#suspended.set(false);
+				this.#returned();
+			});
 			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
 			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
 			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
@@ -522,6 +534,7 @@ export class Reload {
 				if (doc.hidden) return;
 				this.#suspended.set(false);
 				this.#wake?.();
+				this.#returned();
 			};
 			this.#suspension.event(doc, "resume", resume);
 			this.#suspension.event(doc, "visibilitychange", resume);
@@ -535,6 +548,7 @@ export class Reload {
 				} else {
 					this.#redial();
 				}
+				this.#returned();
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
@@ -622,7 +636,7 @@ export class Reload {
 		// Hide/freeze pauses an in-flight sequence without recovering from give-up.
 		const suspended = effect.get(this.#suspended);
 		if (suspended) {
-			this.#resetSequence(this.#sequence?.state === "gaveUp" ? this.#sequence : undefined);
+			this.#resetSequence(this.#sequence?.state === "stopped" ? this.#sequence : undefined);
 			return;
 		}
 		const url = new URL(href);
@@ -633,7 +647,7 @@ export class Reload {
 			// hide/show resumes the same URL, so it keeps the assignment.
 			if (this.#redirectHref !== href) this.#redirect.set(undefined);
 			this.#error.set(undefined);
-		} else if (this.#sequence.state === "gaveUp") {
+		} else if (this.#sequence.state === "stopped") {
 			return;
 		}
 
@@ -688,7 +702,7 @@ export class Reload {
 						if ("refused" in signed) {
 							this.#setDialing(false);
 							console.warn("dial refused by its signer, not retrying:", signed.refused);
-							this.#giveUp(signed.refused);
+							this.#giveUp(signed.refused, "manual");
 							return;
 						}
 						// A probe's dial signed its own set too, which `answered()` judges from here.
@@ -810,7 +824,7 @@ export class Reload {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
-							this.#giveUp(ended ?? new Error("connection closed"));
+							this.#giveUp(ended ?? new Error("connection closed"), "page");
 							return;
 						}
 						console.warn(`connection closed, reconnecting: ${ended ? reason(ended) : "no error"}`);
@@ -880,7 +894,8 @@ export class Reload {
 				// An ended auth handle refuses every later session, so no retry can recover.
 				const closed = ended(this.auth);
 				if (closed) {
-					this.#giveUp(closed);
+					console.warn("auth ended, not retrying:", closed);
+					this.#giveUp(closed, "never");
 					return;
 				}
 
@@ -889,7 +904,7 @@ export class Reload {
 				const action = afterDial(this.#establishedHref === href, redirectFailed);
 				if (action === "stop") {
 					console.warn("connection failed, not retrying:", err);
-					this.#giveUp(error(err));
+					this.#giveUp(error(err), "page");
 					return;
 				}
 
@@ -985,7 +1000,7 @@ export class Reload {
 			console.warn("GOAWAY redirect refused:", err);
 			this.#end(connection);
 			this.#serve(undefined);
-			this.#giveUp(error(err));
+			this.#giveUp(error(err), "never");
 			return false;
 		}
 
@@ -1227,7 +1242,7 @@ export class Reload {
 		const failure = cause === undefined ? new Error("reconnect timed out") : error(cause);
 		const giveUp = () => {
 			console.warn("reconnect timed out");
-			this.#giveUp(failure);
+			this.#giveUp(failure, "manual");
 		};
 		const left = deadline === null ? undefined : deadline.since(at);
 		if (left?.isZero()) {
@@ -1246,11 +1261,36 @@ export class Reload {
 		else this.#waitOut(effect, wait, dial);
 	}
 
-	#giveUp(cause: Error): void {
+	#giveUp(cause: Error, recovery: Recovery): void {
 		this.#verdict.gaveUp(cause);
 		this.#error.set(cause);
 		const sequence = this.#sequence;
-		this.#resetSequence(sequence && { state: "gaveUp", href: sequence.href });
+		this.#resetSequence(sequence && { state: "stopped", href: sequence.href, recovery });
+	}
+
+	/**
+	 * Dial now instead of staying stopped on {@link error} or waiting out the backoff, with a fresh
+	 * retry window. A no-op while connected, dialing, suspended, disabled or closed, without a URL,
+	 * and after an ended {@link auth} or a refused GOAWAY redirect.
+	 */
+	retry(): void {
+		if (this.#closed.peek() !== undefined || this.#suspended.peek() || ended(this.auth)) return;
+		if (!this.enabled.peek() || !this.url.peek() || this.established.peek()) return;
+		const sequence = this.#sequence;
+		// A running sequence with no backoff to cut short is dialing, or about to.
+		if (!sequence || (sequence.state === "running" ? !this.#wake : sequence.recovery === "never")) return;
+		this.#error.set(undefined);
+		this.#sequence = { state: "running", href: sequence.href };
+		this.#delay = undefined;
+		this.#deadline = undefined;
+		this.#wake = undefined;
+		this.#tick.update((prev) => prev + 1);
+	}
+
+	// The page came back online or into view: a failed first connection gets one more attempt.
+	#returned(): void {
+		if (globalThis.document.hidden) return;
+		if (this.#sequence?.state === "stopped" && this.#sequence.recovery === "page") this.retry();
 	}
 
 	// End the current retry sequence, leaving `next` in its place.

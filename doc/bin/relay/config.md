@@ -12,7 +12,7 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
-# version = ["moq-lite-07"]          # Restrict accepted protocol versions.
+# version = ["moq-lite-07"]          # Restrict accepted protocol versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake + auth deadline ("none" waits forever).
 
 [listen.tls]
@@ -90,11 +90,11 @@ Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQU
 
 ## \[runtime]
 
-On Linux, QUIC can run on single-threaded `SO_REUSEPORT` workers so each connection stays on one thread:
+On Linux, QUIC runs on single-threaded `SO_REUSEPORT` workers by default, one per core, so each connection stays on one thread. `"shared"` handles connections on a shared worker pool instead. It is the default off Linux, for a relay with no QUIC listener, and with a `[listen.lb] id` (QUIC-LB), which refuses a worker count.
 
 ```toml
 [runtime]
-workers = "shared"                   # "shared" (default), "auto" (one per core), or an integer count.
+workers = "auto"                     # "auto" (one per core, the default on Linux), an integer count, or "shared".
 pin = false                          # Pin each worker to a CPU core (enable only on dedicated relay hosts).
 io_uring = false                     # Experimental Linux 6.12+ io_uring workers.
 ```
@@ -103,15 +103,14 @@ io_uring = false                     # Experimental Linux 6.12+ io_uring workers
 
 ```toml
 [web.http]
-listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, ws:// fallback.
+listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, /ready, ws:// fallback.
 
 [web.https]
 listen = "[::]:443"                  # HTTPS, wss:// fallback, and tls:// cluster links.
-cert = "cert.pem"
-key = "key.pem"
+# Uses the [listen.tls] certificate and key unless you set both here.
 
 [internal]
-listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /ready, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
 ```
 
 See [HTTP endpoints](/bin/relay/http).
@@ -146,9 +145,9 @@ url = "https://api.example.com/peers"                # Live JSON peer list (HTTP
 
 [cluster.listen]                                     # Dedicated mTLS-only QUIC port for cluster peers.
 bind = "[::]:4443"
-cert = ["cluster.pem"]
+cert = ["cluster.pem"]                               # Omit both cert and key to reuse the [listen.tls] pair.
 key = ["cluster.key"]
-root = ["cluster-ca.pem"]
+root = ["cluster-ca.pem"]                            # Required. Only this CA admits cluster peers.
 
 [cluster.lan]                                        # Automatic mDNS peer discovery on a LAN.
 enabled = true
@@ -205,11 +204,11 @@ See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/
 drain_timeout = "10s"                # Top-level key (--drain-timeout / MOQ_DRAIN_TIMEOUT).
 ```
 
-On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. A second signal exits immediately.
+On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately.
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Requires `[runtime] workers` (tokio or `io_uring`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Requires QUIC workers (the Linux default, tokio or `io_uring`, not `[runtime] workers = "shared"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]

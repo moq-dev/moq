@@ -83,7 +83,8 @@ pub struct ResolvedRung {
 	/// The ladder's configured short side in pixels.
 	pub short_side: u32,
 
-	/// Even coded dimensions in pixels, before display rotation.
+	/// Even coded dimensions in pixels, before display rotation. An AV1 encoder can settle a few
+	/// pixels below them, at a size its GPU codes; the catalog carries what it coded.
 	pub size: moq_video::Size,
 
 	/// The configured maximum bitrate.
@@ -267,7 +268,10 @@ impl Ladder {
 		let (name, source, _) = crate::catalog::candidates(video).next()?;
 		let rungs =
 			crate::catalog::resolve_configured(self, crate::Deinterlace::Auto, options.codec_fallback, name, source)
-				.ok()?;
+				.ok()?
+				.into_iter()
+				.filter_map(|(configured, rung)| Some((configured, rung.ok()?)))
+				.collect();
 		Some((name, rungs))
 	}
 }

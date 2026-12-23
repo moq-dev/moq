@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+- `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
+- `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.3...moq-cli-v0.22.4) - 2026-12-13
 

@@ -130,6 +130,32 @@ fn an_owed_frame_lags_after_the_budget() {
 	assert_eq!(fixture.at(10_000), Poll::Pending, "a lag is reported once");
 }
 
+/// A timing publisher may finish a group without listing a frame, yet the group has a first one.
+#[test]
+fn a_group_finished_without_frames_owes_its_first() {
+	let mut fixture = Fixture::new(4);
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.serve_timestamps();
+	let mut requests = broadcast.requests();
+	let feed = (broadcast.consume())
+		.lookup("video", Some(meta::Format::Times))
+		.map_err(broadcast::Unserved::error)
+		.unwrap();
+	fixture.standby = Standby::new(Ok(Some(feed)), BUDGET, 4, &fixture.timers);
+	assert_eq!(fixture.at(0), Poll::Pending);
+	let request = match requests.poll_requested_track(&kio::Waiter::noop()) {
+		Poll::Ready(request) => request.unwrap(),
+		Poll::Pending => panic!("the standby asked for no timing"),
+	};
+	let track = request.accept(track::Info::timed());
+	let group = track.append_metadata(Timestamp::from_millis(0).unwrap()).unwrap();
+	assert_eq!(fixture.at(0), Poll::Pending);
+	group.finish_at(10).unwrap();
+	assert_eq!(fixture.at(100), Poll::Pending);
+	assert_eq!(fixture.at(2_099), Poll::Pending);
+	assert_eq!(fixture.at(2_100), Poll::Ready(Verdict::Lagged));
+}
+
 /// The last metadata report can arrive after the faster route dropped the group.
 #[test]
 fn a_gap_between_stale_and_new_reports_keeps_the_stall() {

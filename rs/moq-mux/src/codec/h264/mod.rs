@@ -295,6 +295,7 @@ impl Vui {
 
 	fn apply(&self, config: &mut hang::catalog::VideoConfig) {
 		config.framerate = self.framerate();
+		config.bitrate = self.hrd.and_then(|hrd| hrd.bitrate());
 		let display_aspect = match (config.coded_width, config.coded_height, self.sample_aspect) {
 			(Some(width), Some(height), Some(sample)) => crate::codec::video::display_aspect(width, height, sample),
 			_ => None,
@@ -307,6 +308,14 @@ impl Vui {
 			.depth
 			.filter(|depth| self.frame_only && *depth <= crate::codec::video::max_reorder(config))
 			.and_then(|depth| u8::try_from(depth).ok());
+		// The period is a whole frame's whether or not its fields are coded apart, as is the depth.
+		config.jitter = self
+			.depth
+			.filter(|depth| *depth <= crate::codec::video::max_reorder(config))
+			.and_then(|depth| {
+				let period = self.period;
+				crate::codec::video::Reorder { depth, period }.jitter()
+			});
 	}
 }
 

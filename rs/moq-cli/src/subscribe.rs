@@ -496,12 +496,12 @@ impl Unsent {
 /// ([`Unsent::send`]): tokio's own readiness would refuse a send until its reactor first saw the
 /// socket writable. It is not connected, so a receiver not listening yet, which answers with
 /// ICMP, costs no later send.
-fn rtp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+fn rtp_socket(addr: std::net::SocketAddr) -> anyhow::Result<std::net::UdpSocket> {
 	let local: std::net::SocketAddr = match addr {
 		std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
 		std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
 	};
-	let socket = std::net::UdpSocket::bind(local)?;
+	let socket = std::net::UdpSocket::bind(local).with_context(|| format!("failed to bind RTP socket at {local}"))?;
 	socket.set_nonblocking(true)?;
 	Ok(socket)
 }

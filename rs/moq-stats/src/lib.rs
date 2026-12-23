@@ -205,8 +205,9 @@ pub struct Bucket {
 	/// Sessions connected under the bucket's stats labels this epoch.
 	pub sessions: Presence,
 	/// Each live broadcast path's [`Usage`], from its first moved counter until
-	/// the relay drops its counters. A side that never moved is left off the
-	/// wire and reads as zero.
+	/// the relay drops its counters, counting on when the path returns by the next
+	/// frame and from zero after a frame without it. A side that never moved is
+	/// left off the wire and reads as zero.
 	pub paths: BTreeMap<String, Usage>,
 	/// Each live stats label's [`Presence`], while a session or request holds
 	/// it and on the drain its last one ends.

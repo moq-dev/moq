@@ -35,7 +35,12 @@ impl Writer<'_> {
 	/// starts the group at its key: refused before the group exists, so a refused frame leaves
 	/// no group behind. That includes a start inside a neighbor's span, which frame 0 checks
 	/// again as it lands.
-	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<Timestamp> {
+	pub(super) fn first_frame(
+		&self,
+		timestamp: Timestamp,
+		size: u64,
+		meta: Option<crate::meta::Format>,
+	) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
@@ -55,7 +60,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, None)?;
 		let group = self.create_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})?;
@@ -63,7 +68,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn claim_group(&self, mut frame: frame::Frame) -> Result<Option<group::Producer>> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, None)?;
 		match self.claim_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})? {
@@ -73,7 +78,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.size, false)?;
+		let timestamp = self.first_frame(frame.timestamp, frame.size, None)?;
 		let group = self.create_unopened(group::Info {
 			start: timestamp.value(),
 		})?;
@@ -110,8 +115,14 @@ impl Writer<'_> {
 	/// stream (a moq-transport Prior Group ID Gap), so one that saw the group first would
 	/// leave its reader waiting on keys that never come.
 	#[cfg(feature = "async")]
-	pub(super) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
-		let received = self.create_group_inner(group, Admit::Received(start), passed)?;
+	pub(super) fn create_group_at(
+		&self,
+		group: group::Info,
+		start: u64,
+		fill: Option<Duration>,
+		passed: ops::Range<u64>,
+	) -> Result<Received> {
+		let received = self.create_group_inner(group, Admit::Received { start, fill }, passed)?;
 		Ok(received.expect("a received copy is refused or held, never passed over"))
 	}
 
@@ -176,7 +187,7 @@ impl Writer<'_> {
 			Admit::Replace => (0, None),
 			Admit::Claim if state.holding_group(info.start, 0).is_some() => return Ok(None),
 			Admit::Claim => (0, None),
-			Admit::Received(start) => {
+			Admit::Received { start, .. } => {
 				if let Some(holding) = state.holding_group(info.start, start) {
 					if holding.is_settled() {
 						return Err(Error::Duplicate);
@@ -203,8 +214,11 @@ impl Writer<'_> {
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
 		// An upstream subscription can also answer fills outside the ranges feeding the copy.
-		let live = !matches!(admit, Admit::Received(_)) || state.data.upstream.fed.covers(info.start);
+		let live = !matches!(admit, Admit::Received { .. }) || state.data.upstream.fed.covers(info.start);
 		let mut group = state.new_group(info, track, live);
+		if let Admit::Received { fill: Some(budget), .. } = admit {
+			group.mark_filled(budget);
+		}
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -445,16 +459,21 @@ impl Producer {
 		name: impl Into<Arc<str>>,
 		info: impl Into<Option<Info>>,
 	) -> Self {
-		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), false)
+		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), None)
 	}
 
 	/// [`Self::new`] for a metadata copy, which a test reads a metadata Group Stream into.
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn new_meta(broadcast: Arc<broadcast::Info>, name: impl Into<Arc<str>>, info: Info) -> Self {
-		Self::create(broadcast, name.into(), info, true)
+		Self::create(broadcast, name.into(), info, Some(crate::meta::Format::Sizes))
 	}
 
-	pub(super) fn create(broadcast: Arc<broadcast::Info>, name: Arc<str>, info: Info, meta: bool) -> Self {
+	pub(crate) fn create(
+		broadcast: Arc<broadcast::Info>,
+		name: Arc<str>,
+		info: Info,
+		meta: Option<crate::meta::Format>,
+	) -> Self {
 		let state = TrackState::spawn(broadcast.clone(), meta);
 		state.write().ok().expect("a new track is open").publish(info.clone());
 		let alive = Alive::new(name.clone(), state.clone());
@@ -554,7 +573,14 @@ impl Producer {
 	/// [`Writer::create_group_at`].
 	#[cfg(feature = "async")]
 	pub(crate) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
-		self.writer().create_group_at(group, start, passed)
+		self.writer().create_group_at(group, start, None, passed)
+	}
+
+	/// [`Self::create_group_at`] for a copy that answers a fill on a subscription of its own,
+	/// asked under `budget`, `Duration::MAX` for none.
+	#[cfg(feature = "async")]
+	pub(crate) fn fill_group_at(&self, group: group::Info, start: u64, budget: Duration) -> Result<Received> {
+		self.writer().create_group_at(group, start, Some(budget), 0..0)
 	}
 
 	/// Create the next group, after every group this track holds, whose first frame is `frame`,
@@ -581,7 +607,7 @@ impl Producer {
 	/// This includes first frames committed through [`Self::append_frame`]. Rewinds are
 	/// reported once per publication. Release builds keep no such history.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, false)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, None)?;
 		frame.timestamp = timestamp;
 		#[cfg(debug_assertions)]
 		let reuse = self.state.read().reuse.get().cloned();
@@ -599,14 +625,27 @@ impl Producer {
 	/// frame's header. The timestamp and plain byte length must match the payload frame.
 	/// Write subsequent headers with [`group::Producer::write_header`].
 	pub fn append_header(&self, header: frame::Info) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(header.timestamp, header.size, true)?;
+		let (group, timestamp) = self.append_first(header.timestamp, header.size, Some(crate::meta::Format::Sizes))?;
 		open_header(group, frame::Info { timestamp, ..header })
+	}
+
+	/// Open a metadata group at its payload group's start. Write only the prefix
+	/// of frame timestamps known to match the payload, the first at `start`, possibly none, then
+	/// [finish at the payload group's end](group::Producer::finish_at).
+	/// See [`broadcast::Producer::serve_timestamps`].
+	pub fn append_metadata(&self, start: Timestamp) -> Result<group::Producer> {
+		let state = self.modify()?;
+		if state.meta != Some(crate::meta::Format::Times) {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let start = self.info.rescale(start)?;
+		Ok(self.append_locked(state, start.value(), Some(start))?.keyed())
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, false)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, None)?;
 		// It ends the group itself when it refuses the frame.
 		let frame = group.create_frame(frame::Info { timestamp, ..frame })?;
 		#[cfg(debug_assertions)]
@@ -615,7 +654,12 @@ impl Producer {
 	}
 
 	/// Validate the first frame and reserve its group with one track lock.
-	fn append_first(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<(group::Producer, Timestamp)> {
+	fn append_first(
+		&self,
+		timestamp: Timestamp,
+		size: u64,
+		meta: Option<crate::meta::Format>,
+	) -> Result<(group::Producer, Timestamp)> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
@@ -670,7 +714,7 @@ impl Producer {
 			&& let Err(err) = state.cache.spans().neighbors(start).admit(start)
 		{
 			// Only payload frames feed the ingress meter.
-			if !state.meta {
+			if state.meta.is_none() {
 				state
 					.data
 					.ingress
@@ -996,7 +1040,7 @@ impl Producer {
 	/// the live join `min` behind the live edge through `end`: at group `start`, or `None` for
 	/// nothing to deliver, asked under at most `budget`. It replaces that range's earlier
 	/// answer, and places every reader of that join that began waiting before now, within the
-	/// budget. Returns the tick it was recorded at.
+	/// budget, waking only the readers whose join still waits. Returns the tick it was recorded at.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_join(
 		&self,
@@ -1009,39 +1053,25 @@ impl Producer {
 		// Ticked first: a range added once the tick moved takes no answer recorded at it, and
 		// asks again.
 		let tick = demand::answered();
-		let Ok(mut state) = self.modify() else {
+		// Read, never written: writing the track wakes every reader of it.
+		let state = self.state.read();
+		if state.is_closed() {
 			return tick;
-		};
-		state
-			.data
-			.upstream
-			.join_answers
-			.entry((min, end))
-			.or_default()
-			.insert(id, JoinAnswer { start, budget, tick });
-		// A reader's join waiting on the upstream's answer places now.
-		state.data.upstream.placing += 1;
+		}
+		let answers = state.data.upstream.join_answers.clone();
+		drop(state);
+		let mut waiting = answers.lock().record(id, min, end, JoinAnswer { start, budget, tick });
+		waiting.wake();
 		tick
 	}
 
 	/// Forget the answers of the ranges `keep` rejects, by Range ID and the live join each
 	/// answered: no live range asks that join under that ID any more, so its answer is no
-	/// subscriber's to judge.
+	/// subscriber's to judge. Wakes nobody.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retain_joins(&self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
-		let stale = |state: &TrackState| {
-			(state.data.upstream.join_answers.iter())
-				.any(|(&(min, end), answers)| answers.keys().any(|&id| !keep(id, min, end)))
-		};
-		if !stale(&self.state.read()) {
-			return;
-		}
-		if let Ok(mut state) = self.modify() {
-			state.data.upstream.join_answers.retain(|&(min, end), answers| {
-				answers.retain(|&id, _| keep(id, min, end));
-				!answers.is_empty()
-			});
-		}
+		let answers = self.state.read().data.upstream.join_answers.clone();
+		answers.lock().retain(keep);
 	}
 
 	/// Have this received copy's readers start a time anchor at the group starting there,
@@ -1907,11 +1937,20 @@ impl Requests {
 	/// Its first header follows [`Producer::append_header`]'s rules.
 	pub fn create_header(&self, header: frame::Info) -> Result<group::Producer> {
 		let writer = self.writer()?;
-		let timestamp = writer.first_frame(header.timestamp, header.size, true)?;
+		let timestamp = writer.first_frame(header.timestamp, header.size, Some(crate::meta::Format::Sizes))?;
 		let group = writer.create_unopened(group::Info {
 			start: timestamp.value(),
 		})?;
 		open_header(group, frame::Info { timestamp, ..header })
+	}
+
+	/// Open a metadata group at any start without skipping earlier history.
+	/// It otherwise follows [`Producer::append_metadata`]'s rules.
+	pub fn create_metadata(&self, start: Timestamp) -> Result<group::Producer> {
+		let writer = self.writer()?;
+		let start = writer.first_frame(start, 0, Some(crate::meta::Format::Times))?;
+		let group = writer.create_unopened(group::Info { start: start.value() })?;
+		Ok(group.keyed())
 	}
 
 	/// [`Self::create_group`], unless another live group already holds the start: then
@@ -2501,7 +2540,7 @@ impl EdgesBench {
 		// What an edge of one frame bills, measured on a session that never sheds.
 		let probe = Self::session(Some(u64::MAX));
 		let (_edge, edge) = (Self::quiet(&probe, "probe", &frame), probe.edges.used());
-		let slots = 2 * kio::log::Writer::<group::Entry>::SEGMENT_HEAP as u64;
+		let slots = 2 * group::SEGMENT_HEAP;
 		let room = edge + 2 * frame.len() as u64 + slots;
 		let broadcast = Self::session(Some(edge * quiet as u64 + room));
 		let quiet = (0..quiet)

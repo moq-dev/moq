@@ -671,6 +671,8 @@ export interface GroupSpans {
 
 /** A package-internal frame read as the group stores it. */
 export interface ReadGroupFrame {
+	/** A metadata frame with no declared byte length. */
+	timestampsOnly?: boolean;
 	/** The frame's index within the group. */
 	index: number;
 	/** The frame, holding its DEFLATE slice on a compressed read. */
@@ -1034,6 +1036,8 @@ export interface ResumeSource {
 	lowestHeld(from: bigint, below: bigint, servable: boolean): Held | undefined;
 	/** The serving copy's newest actual object, including metadata retained past cache eviction. */
 	objectLargest(): Position | undefined;
+	/** How far the serving copy was written; see `hooks.written`. */
+	written(): Position | undefined;
 	/** The serving copy's largest location now, and whether it can still advance. */
 	peekLargest(): { largest?: Position; ended: boolean };
 	/** Whether `position` is the serving copy's largest and its group ended there. */
@@ -1105,6 +1109,11 @@ export interface FillStarts {
 /** The first group an exclusive track end excludes whole: one past the last group that may exist. */
 export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
+}
+
+/** Whether `a` is past `b`. */
+export function after(a: Position, b: Position): boolean {
+	return a.group > b.group || (a.group === b.group && a.frame > b.frame);
 }
 
 /** What a copy owes of a run of one group's frames. Mirrors the Rust `Debt`. */
@@ -1212,13 +1221,15 @@ interface Hooks {
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
 	producedRuns: (producer: Producer) => number;
+	/** How many exact fill-drop records a track retains. Tests only. */
+	fillDropRuns: (producer: Producer) => number;
 	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
 	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
 	 * Make a new track a metadata copy, before it holds any group: each group it creates holds
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.
 	 */
-	metaTrack: (producer: Producer) => void;
+	metaTrack: (producer: Producer, format?: "sizes" | "times") => void;
 	/**
 	 * Settles once the producer is released (closed or aborted), unlike its public `closed`,
 	 * which also settles on a reached end while the producer keeps serving. Assigned by `track.ts`.
@@ -1354,7 +1365,7 @@ interface Hooks {
 	 * Create a received group at its wire offset before publishing it to readers; `fill` marks one a
 	 * fill's subscription answered, which the feed never promised. Assigned by `track.ts`.
 	 */
-	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: boolean }) => GroupProducer;
+	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: number }) => GroupProducer;
 	/**
 	 * Hold the copy of `key` still arriving, if one is, for a duplicate to wait on: until
 	 * released, that copy's failure leaves its readers open for the duplicate to continue. Assigned
@@ -1519,6 +1530,8 @@ interface Hooks {
 	dropRequest: (request: Request) => void;
 	/** The producer owned by a queued request. */
 	queuedRequestProducer: (request: Request) => Producer;
+	/** Call `fn` as `demand().wanted` changes, in the same turn; one listener per producer. Assigned by `track.ts`. */
+	onTrackWanted: (producer: Producer, fn: (wanted: boolean) => void) => void;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
 	holdTrack: (producer: Producer) => () => void;
 	/** The publisher priority from a demanded track's committed {@link Info}; assigned by `track.ts`. */
@@ -1591,6 +1604,11 @@ interface Hooks {
 	lowestHeld: (subscriber: Subscriber, from: bigint, below: bigint, servable: boolean) => Held | undefined;
 	/** The newest actual object received or reported upstream, independent of cache retention. */
 	objectLargest: (subscriber: Subscriber) => Position | undefined;
+	/**
+	 * How far a subscriber's track was written, rather than reported: its newest group, at the count
+	 * of frames it reached, whatever the cache still holds. Mirrors the Rust `track::Consumer::written`.
+	 */
+	written: (subscriber: Subscriber) => Position | undefined;
 	/** Call `fn` with a group's frame count now and on every change; assigned by `group.ts`. */
 	groupProgress: (group: GroupProducer, fn: (total: number) => void) => Dispose;
 	/**
@@ -1909,8 +1927,12 @@ interface Hooks {
 	 * asked, undefined while none asked one. Mirrors the Rust `track::Consumer::judged_under`.
 	 */
 	judgedUnder: (subscriber: Subscriber) => number | undefined;
-	/** Whether the cached group was delivered by a fill request. */
-	filled: (subscriber: Subscriber, key: bigint) => boolean;
+	/**
+	 * The budget in milliseconds of the fill that delivered this copy, infinite for one that asked
+	 * under none, or false for the live feed's: what a too-old verdict on it answers. Undefined if no
+	 * track took it. Mirrors the Rust `group::Consumer::filled`.
+	 */
+	groupFilled: (group: GroupConsumer) => number | false | undefined;
 	/** The max age carried by the copy's OLD drop for `key`, if any. */
 	staleDrop: (subscriber: Subscriber, key: bigint) => number | undefined;
 	/**
@@ -2010,19 +2032,21 @@ interface Hooks {
 	 * which {@link writeGroupHeader} writes, and refuses a payload. It stores no compressed stream,
 	 * whatever its track declares. Assigned by `group.ts`.
 	 */
-	metaGroup: (group: GroupProducer) => void;
+	metaGroup: (group: GroupProducer, format?: "sizes" | "times") => void;
 	/** Whether a group is a metadata copy; see {@link metaGroup}. Assigned by `group.ts`. */
-	groupMeta: (group: GroupProducer) => boolean;
+	groupMeta: (group: GroupProducer) => "sizes" | "times" | undefined;
 	/**
 	 * Write the header of a frame of `size` plain bytes at `timestamp` into a metadata copy, as a
 	 * metadata subscription delivers it: an empty payload, which readers get with `size` as its
 	 * declared plain size. Throws on a payload group. Assigned by `group.ts`.
 	 */
-	writeGroupHeader: (group: GroupProducer, timestamp: Timestamp, size: number) => void;
+	writeGroupHeader: (group: GroupProducer, timestamp: Timestamp, size: number | undefined) => void;
 	/** Payload footprint including a shared inflated copy, for measurements. */
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
 	chargeGroup: (group: GroupProducer, charge: Charge | undefined) => void;
+	/** Record what delivers a copy a track takes; see {@link groupFilled}. */
+	markFilled: (group: GroupProducer, filled: number | false) => void;
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
@@ -2173,7 +2197,7 @@ interface Hooks {
 	 * session asking upstream with a metadata subscription. Mirrors the Rust `serve_meta`; assigned
 	 * by `broadcast.ts`.
 	 */
-	serveMeta: (broadcast: BroadcastConsumer) => void;
+	serveMeta: (broadcast: BroadcastConsumer, format?: "sizes" | "times") => void;
 	/** Transfer a metadata-opened request to its session's producer lifetime. */
 	keepRequest: (request: Request) => void;
 	/** Observe the peer's reset without waiting for routed delivery recovery. */

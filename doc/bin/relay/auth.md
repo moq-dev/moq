@@ -34,6 +34,21 @@ url = "http://127.0.0.1:4440/"
 
 Remote auth URLs must use `https://` (loopback allows `http://`, local sockets allow `unix://`). Set `auth.root` to trust a private CA.
 
+### Tunnel rights
+
+A grant can also set `dial` and `accept`, prefix lists for opening and accepting 1:1 tunnels:
+
+```json
+{ "dial": ["svc"], "accept": ["alice/shell"] }
+```
+
+The relay holds and revalidates these, but MoQ sessions carry no tunnels yet, so they change nothing a session can do today.
+
+- `publish`, `subscribe`, `dial`, and `accept` never imply each other. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
+- `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.
+- Relays up to 0.22.4 do not know these fields: 0.22 releases refuse a grant naming one, and older ones ignore it. Send them only when the request's `relay` names a release that has them.
+- Only an auth server or an embedded decider can grant these, not JWT claims, key scopes, or `--auth-public`.
+
 ### Push
 
 Trigger immediate revalidation on a relay without waiting for the scheduled cadence. Change what your auth server answers first: this only makes the relay ask again, so an unchanged answer changes nothing.
@@ -54,8 +69,8 @@ With `moq auth serve`, generate a key pair, sign short-lived JWTs on your backen
 # Generate an asymmetric key pair (HMAC, RSA, ECDSA, and EdDSA all supported)
 moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
 
-# Mint a token: publish under rooms/123/alice, subscribe to anything in rooms/123 (default 1h TTL)
-moq auth sign --key private.jwk --root rooms/123 --publish alice --subscribe '' > alice.jwt
+# Mint a token: publish rooms/123/alice.hang, subscribe to anything in rooms/123 (default 1h TTL)
+moq auth sign --key private.jwk --root rooms/123 --publish alice.hang --subscribe '' > alice.jwt
 
 # Verify locally
 moq auth verify --key public.jwk --in alice.jwt
@@ -65,6 +80,8 @@ moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set key
 ```
 
 Pass the token via `--connect-token <token>` (or `tokens: [token]` in JS / bindings) so it rides `SETUP`, or via `?jwt=<token>` in the URL. While a client also offers versions before `moq-lite-07` (the default), the first token goes in the URL query too, where a proxy can log it. Offer only `moq-lite-07` to avoid that, such as with `--connect-version moq-lite-07`. To limit what a leaked signing key can mint, scope it at generation with `--publish` or `--subscribe`, such as `moq auth generate --root rooms/123 --publish '' --subscribe ''`. `--root` alone scopes nothing.
+
+A broadcast outside the publish grant is withheld while the session stays up. On `moq-lite-07` (the default), where a client learns its grant, it also logs an error naming the broadcast, `moq import` and `moq transcode` exit non-zero for an uncovered explicit publish, and optional `--echo` feedback logs a warning and keeps `moq play` or `moq export` running.
 
 ### In-band renewal
 

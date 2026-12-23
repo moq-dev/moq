@@ -1,0 +1,122 @@
+name: kuic landing count
+
+# The public-async group must allowlist this workflow at refs/heads/main
+# (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix), or its count waits
+# for a runner until GitHub expires it after 24 hours. The public pool is
+# reserved for merge queue builds.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - rs/kuic/**
+      - rs/kio/**
+      - rs/kongest/**
+      - rs/moq-crypto/**
+      - rs/workspace-hack/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - flake.lock
+      - flake.nix
+      - sh/rs/instructions.*
+      - bench/kuic.*
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    if: github.repository == 'moq-dev/moq' && github.ref_protected && !github.event.deleted
+    runs-on: [self-hosted, public-async]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: false
+      - name: Clean the checkout
+        run: >-
+          git clean -ffdx
+          -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle
+          -e /demo/carla/bridge/target -e /target
+      - name: Count against the squash commit's parent
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kuic"
+          overall=0
+          landings=$(nix develop --command just kuic-landing affected "$BEFORE" "$GITHUB_SHA")
+          for landing in $landings; do
+            git checkout --detach "$landing"
+            status=0
+            nix develop --command just bench-kuic count --base "$(git rev-parse HEAD^)" \
+              --landing-report "$RUNNER_TEMP/kuic/$landing.json" || status=$?
+            # The counter exits 1 on a measured miss. The reporter applies PR allowances.
+            (( status <= 1 )) || overall=1
+          done
+          exit "$overall"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: kuic-count
+          path: ${{ runner.temp }}/kuic
+          if-no-files-found: ignore
+          overwrite: true
+
+  report:
+    needs: count
+    # A cancelled run measured nothing, so it reports nothing and can be rerun.
+    if: ${{ !cancelled() && needs.count.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: bot
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with:
+          name: kuic-count
+          path: ${{ runner.temp }}/kuic
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        id: token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-issues: write
+      - name: Report risen rows and judge controls
+        id: report
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BEFORE: ${{ github.event.before }}
+        # The self-hosted job supplies only counts. This job picks the landings
+        # and runs the pushed head's reporter for each.
+        run: |
+          overall=0
+          landings=$(just kuic-landing affected "$BEFORE" "$GITHUB_SHA")
+          for landing in $landings; do
+            # Quest verifies the artifact SHA against the push head.
+            args=()
+            if [[ "$landing" == "$GITHUB_SHA" ]]; then
+              echo "measured_head=true" >> "$GITHUB_OUTPUT"
+              args=(--quest-report "$RUNNER_TEMP/result.json")
+            fi
+            just kuic-landing report "$RUNNER_TEMP/kuic/$landing.json" --commit "$landing" "${args[@]}" || overall=1
+          done
+          exit "$overall"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && steps.report.outputs.measured_head == 'true'
+        with:
+          name: kuic-landing
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          overwrite: true

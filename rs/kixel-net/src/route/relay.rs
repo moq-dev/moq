@@ -727,7 +727,7 @@ struct Peer<I, A> {
 	tag: Option<u64>,
 	/// It sent GOAWAY.
 	draining: bool,
-	/// It went unheard for twice its PING interval, until it is heard again.
+	/// Its transport reports it stale, until it is live again.
 	stale: bool,
 	/// Its first marker arrived: what it sends now answers what this node asked.
 	answering: bool,
@@ -1468,10 +1468,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.done();
 	}
 
-	/// `peer` went unheard for twice its PING interval when `stale`, or was heard
-	/// again. While stale, every route through it ranks as draining, here and at every node
+	/// `peer`'s transport reports it `stale`, or live again. While stale, every route through it ranks as draining, here and at every node
 	/// this node's routes reach, and so does every claim it gave. Unlike a GOAWAY it names
-	/// nothing draining to the mesh, so being heard again restores every route at once.
+	/// nothing draining to the mesh, so being live again restores every route at once.
 	pub fn stale(&mut self, peer: N, stale: bool) {
 		let Some(state) = self.peers.get_mut(&peer) else {
 			return;
@@ -2921,7 +2920,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					.map(|(&peer, claim)| {
 						self.visit();
 						// A claim from a neighbour that sent GOAWAY, or is stale, is draining from here
-						// on. Applied here rather than kept on the claim, so being heard again
+						// on. Applied here rather than kept on the claim, so being live again
 						// restores it without waiting for the neighbour to announce it again.
 						let mut claim = claim.clone();
 						claim.draining |= self.peers.get(&peer).is_some_and(Peer::demoted);

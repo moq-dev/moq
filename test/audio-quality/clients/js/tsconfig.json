@@ -9,6 +9,7 @@
 		"ptt.ts",
 		"ptt-analyze.ts",
 		"native.ts",
+		"native-av.ts",
 		"grade.ts",
 		"listen.ts",
 		"record.ts",

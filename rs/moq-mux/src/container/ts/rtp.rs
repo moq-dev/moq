@@ -27,6 +27,10 @@
 //! back by the same amount on every leg, so the pair still merges, and a receiver resyncs as
 //! after any jump (RFC 3550 A.1). [`Packetizer::steps_back`] counts them.
 //!
+//! The packets a stitched [`Release`](super::Release) adds to declare its seam all come ahead of
+//! the replacement's first PCR, where no packet has a place yet, so they are withheld and the leg
+//! numbers the replacement as one that joined it directly.
+//!
 //! The 33-bit PCR wraps every 26.5 hours. Each anchoring counts the wraps from the wall clock,
 //! which every leg reads alike when NTP keeps them within a minute, so legs that anchored on
 //! either side of a wrap still agree. Between anchorings a leg carries the count PCR to PCR, so

@@ -470,6 +470,28 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 	);
 }
 
+/// A live session's transport counters are listed on its entry, and never as `/metrics` series.
+#[tokio::test]
+async fn a_live_session_lists_its_transport_stats() {
+	let _clock = crate::manual();
+	let script = Script::new(grant());
+	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
+	let _session = connect(fixture.path("/room"), "127.0.0.1:0").await;
+	let id = listed(&fixture, 1).await.sessions[0].id.clone();
+
+	// It registers before SETUP finishes, so yield until it is established.
+	while fixture.sessions.list(&Filter::default())[0].stats.is_none() {
+		tokio::task::yield_now().await;
+	}
+	let (_, list) = fixture.list("").await;
+	assert!(list.sessions[0].stats.is_some(), "{list:?}");
+
+	let metrics = fixture.internal.join("metrics").unwrap();
+	let body = reqwest::get(metrics).await.unwrap().text().await.unwrap();
+	assert!(body.contains("\nmoq_relay_build_info{version=\""), "{body}");
+	assert!(!body.contains(&id), "{body}");
+}
+
 /// Unknown fields and a `query` filter are refused; no match is 200 with an
 /// empty list.
 #[tokio::test]

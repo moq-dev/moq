@@ -756,10 +756,10 @@ package-gst *args:
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
 
-# Count the deterministic benches' instructions under stock Valgrind with swole
+# Count the deterministic benches' instructions under SwoleSim, swole's simulator
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
-# `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
-# instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
+# `just rs instructions compare <base>` for each bench's change since a commit, `just rs
+# instructions inspect <benchmark> [<base>]` for where its cost is, or `just rs instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
 # benchmarks it names; bench/README.md has the rest.
 [positional-arguments]
 instructions *args:

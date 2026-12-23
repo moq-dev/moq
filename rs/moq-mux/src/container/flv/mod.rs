@@ -22,6 +22,7 @@
 
 mod export;
 mod import;
+mod metadata;
 
 pub use export::*;
 pub use import::*;
@@ -93,6 +94,8 @@ pub enum Error {
 mod export_test;
 #[cfg(test)]
 mod import_test;
+#[cfg(test)]
+mod metadata_test;
 
 /// FLV tag type: audio.
 const TAG_AUDIO: u8 = 8;

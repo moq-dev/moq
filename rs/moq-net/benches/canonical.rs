@@ -1,6 +1,5 @@
 //! Cost of canonical cache sizing and final frame-storage cleanup.
-//! Each case retains real frame owners; cleanup includes their weak-record removals,
-//! without reporting deferred log retirement as completed physical storage cleanup.
+//! Each case retains real frame owners; cleanup includes their weak-record removals.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench canonical`.
 

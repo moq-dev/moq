@@ -30,6 +30,7 @@ use crate::catalog;
 /// PAT's do, and each program follows its PMT to the PID the latest PAT names. One a later PAT
 /// drops is retired: its tracks finish and its broadcast is unannounced, while the other
 /// programs carry on. A program that returns publishes a new stream, under a new identity.
+/// A PAT listing more than 253 programs, as many as fit one section, is refused.
 ///
 /// The multiplex is parsed once: framing, continuity, the PAT and the SI sections are shared,
 /// and each program reads only the packets on the PIDs its PAT entry and PMT claim. A packet on a
@@ -90,6 +91,12 @@ pub struct Programs {
 	/// The packets on PIDs no program reads.
 	unclaimed: Unclaimed,
 }
+
+/// The most programs a PAT may list: as many 4-byte entries as fit one section of the 1,021
+/// bytes ISO/IEC 13818-1 allows after its length, beside 9 bytes of header and CRC. A table may
+/// span 256 sections, and each program it lists costs time and memory for as long as it is
+/// listed, however little of the input is its own.
+const PROGRAM_LIMIT: usize = (1021 - 9) / 4;
 
 /// `PMT_error_2`: a PMT recurs at least every 0.5 s of program clock.
 const PMT_LIMIT: u64 = super::passthrough::PCR_HZ / 2;
@@ -509,8 +516,9 @@ impl Programs {
 	/// no longer lists, move each waiting one to the PMT PID it names or drop it, and wait for
 	/// the PMT of each it adds. A started program follows its own PMT PID.
 	///
-	/// Fails on a PAT naming another transport stream while a program runs, as each program's
-	/// importer would, and when a retired program cannot finish.
+	/// Fails on a PAT listing more than [`PROGRAM_LIMIT`] programs, on one naming another
+	/// transport stream while a program runs, as each program's importer would, and when a
+	/// retired program cannot finish.
 	fn follow(&mut self, pat: &psi::Pat) -> Result<()> {
 		// Another version may carry the same table.
 		if self.pat.as_ref() == Some(pat) {
@@ -531,6 +539,11 @@ impl Programs {
 				listed.entry(entry.program_number).or_insert(entry.pmt_pid.as_u16());
 			}
 		}
+		ensure_supported!(
+			listed.len() <= PROGRAM_LIMIT,
+			"the PAT lists {} programs, more than the {PROGRAM_LIMIT} one section holds",
+			listed.len()
+		);
 		if self.pat.is_none() && listed.is_empty() {
 			return Ok(());
 		}
@@ -861,8 +874,8 @@ impl Programs {
 	}
 
 	/// Move program `index` in [`Self::readers`] to the PIDs it claims now, and settle who
-	/// counts each PID in each way it reads it now or did, given its counts `before` the packet
-	/// that moved them, if that was a PMT.
+	/// counts each PID in each way it reads it now or did, given its counts `before` it followed
+	/// the PMTs that moved them, if any did.
 	fn reclaim(&mut self, index: usize, before: Option<&Before>) {
 		// A handover may bring an older interval into another program's health checks.
 		self.due = health::Due::NOW;
@@ -888,10 +901,10 @@ impl Programs {
 
 	/// Move `read`'s count to the program [`counter`] picks, if not the one counting it now. The
 	/// next counts on from its reading now, and the last counts up to its reading now, but for
-	/// program `index`, which read the packet that moved the count: its reading `before` it
-	/// stands where it starts counting, so what that packet counted on the way to the PID counts,
-	/// and where it stops in favour of a program carrying the PID, which holds the tail its
-	/// route's end flushed.
+	/// program `index`, which followed the PMTs that moved the count: its reading `before` them
+	/// stands where it starts counting, so what following them counted on the way to the PID
+	/// counts, and where it stops in favour of a program carrying the PID, which holds the tail
+	/// its route's end flushed.
 	fn settle(&mut self, read: (u16, Checks), index: usize, before: Option<&Before>) {
 		let tally = self.tallies.entry(read).or_default();
 		let current = tally.owner.as_ref().map(|&(owner, _)| owner);
@@ -1928,6 +1941,61 @@ mod test {
 		assert_eq!(programs.programs.len(), 1, "a refused PAT retires nothing");
 	}
 
+	/// A PAT may list 253 programs besides its network PID and repeated numbers. One listing
+	/// another is refused each time it comes, before it starts, moves or retires any.
+	#[test]
+	fn a_pat_listing_too_many_programs_is_refused() {
+		let _clock = crate::clock::mock();
+		let mut programs = Programs::new(
+			crate::source::produce_origin(),
+			moq_net::Path::from_static("event.hang"),
+			catalog::Config::default(),
+		);
+		let mut steps = Steps::new();
+		steps.step(&mut programs, &[(1, 0x100), (2, 0x200)]);
+
+		// The first PAT also drops program 1 and moves program 2, and each spans two sections.
+		let mut send = |version: u8, listed: &[(u16, u16)]| {
+			let sections: Vec<_> = listed.chunks(200).collect();
+			for (number, entries) in sections.iter().enumerate() {
+				let body: Vec<u8> = (entries.iter())
+					.flat_map(|&(program, pid)| [program.to_be_bytes(), (0xe000 | pid).to_be_bytes()])
+					.flatten()
+					.collect();
+				let last = sections.len() as u8 - 1;
+				let section = psi::section(psi::PAT_TABLE_ID, 1, version, number as u8, last, &body);
+				steps.mux.section(0, &section);
+			}
+			let result = programs.decode_at(&std::mem::take(&mut steps.mux.out), None);
+			let running: Vec<_> = programs.programs.iter().map(|program| program.number).collect();
+			(
+				result,
+				running,
+				programs.waiting.values().map(HashMap::len).sum::<usize>(),
+			)
+		};
+		let over: Vec<(u16, u16)> = (2..=255).map(|number| (number, 0x300)).collect();
+		for _ in 0..2 {
+			let (result, running, waiting) = send(1, &over);
+			let err = result.unwrap_err();
+			assert!(
+				matches!(&err, Error::Unsupported(msg) if msg.contains("254 programs")),
+				"{err}"
+			);
+			assert_eq!((running, waiting), (vec![1, 2], 0), "a refused PAT changes nothing");
+		}
+
+		let mut most = vec![(0, 0x10), (2, 0x300), (2, 0x400)];
+		most.extend(&over[1..253]);
+		let (result, running, waiting) = send(2, &most);
+		result.unwrap();
+		assert_eq!(
+			(running, waiting),
+			(vec![2], 252),
+			"every program at the limit is followed"
+		);
+	}
+
 	/// A dropped program that cannot finish refuses the multiplex, as at the end of the input,
 	/// and stays listed, so dropping the importer leaves its catalog unfinished rather than
 	/// finished.
@@ -2162,7 +2230,7 @@ mod test {
 		assert_eq!(arrived[1] - sent[1], secs(20).as_micros(), "program 2");
 	}
 
-	/// A PAT naming a thousand programs starts only the two whose PMTs the input carries, even
+	/// A PAT naming 253 programs starts only the two whose PMTs the input carries, even
 	/// where an undescribed program shares a described one's PMT PID.
 	#[tokio::test(start_paused = true)]
 	async fn only_programs_a_pmt_describes_publish() {
@@ -2176,22 +2244,14 @@ mod test {
 		let pmt_pid = |program: u16| 0x0100 + program / 2;
 		let mut cc = 0;
 		let mut data = Vec::new();
-		for section in 0..4u8 {
-			let entries: Vec<u8> = (1..=250)
-				.map(|n| u16::from(section) * 250 + n)
-				.flat_map(|n| {
-					let pid = pmt_pid(n);
-					[(n >> 8) as u8, n as u8, 0xe0 | (pid >> 8) as u8, pid as u8]
-				})
-				.collect();
-			data.extend(psi_packets(
-				0,
-				&mut cc,
-				&[],
-				&psi::section(0x00, 1, 0, section, 3, &entries),
-			));
-		}
-		for (program, pid, fills) in [(7u16, 0x0061, [0xAA, 0xBB]), (900, 0x0071, [0xCC, 0xDD])] {
+		let entries: Vec<u8> = (1..=253)
+			.flat_map(|n| {
+				let pid = pmt_pid(n);
+				[(n >> 8) as u8, n as u8, 0xe0 | (pid >> 8) as u8, pid as u8]
+			})
+			.collect();
+		data.extend(psi_packets(0, &mut cc, &[], &psi::section(0x00, 1, 0, 0, 0, &entries)));
+		for (program, pid, fills) in [(7u16, 0x0061, [0xAA, 0xBB]), (200, 0x0071, [0xCC, 0xDD])] {
 			let pmt = pmt_section(program, 0, &[(MP2, pid, &[])]);
 			data.extend(psi_packets(pmt_pid(program), &mut 0, &[], &pmt));
 			data.extend(mp2_pes(pid, 0, 90_000, fills));
@@ -2201,9 +2261,9 @@ mod test {
 		let programs = &finished.programs;
 
 		let started: Vec<_> = programs.programs.iter().map(|program| program.number).collect();
-		assert_eq!(started, [7, 900]);
+		assert_eq!(started, [7, 200]);
 		assert_eq!(renditions(&origin, "event/7.hang").await, 1);
-		assert_eq!(renditions(&origin, "event/900.hang").await, 1);
+		assert_eq!(renditions(&origin, "event/200.hang").await, 1);
 	}
 
 	/// A later PAT moves a waiting program to its new PMT PID and drops one it no longer lists,

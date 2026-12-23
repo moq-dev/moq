@@ -114,8 +114,8 @@ Remote API URLs require HTTPS and do not follow redirects.
 ## Failure detection
 
 - **Clean close / GOAWAY**: routes demote immediately on `GOAWAY` (such as during a [handoff](/bin/relay/config#handoff) or drain).
-- **Silent peer crash**: routes demote to draining after 2 PING intervals of silence and the session closes at `quic.idle_timeout` (10s default). Set `[limits.peer.quic] ping_interval = "500ms"` to fail over faster on peer links.
-- **Stalled route or silent publisher (`standby`)**: opt in with `[cluster] standby = true` (`--cluster-standby`) to watch a second route per active track via header-only metadata subscriptions. If the primary route stalls or the winning publisher stops sending frames while another advances, the relay switches automatically.
+- **Silent peer crash or one-way cut**: routes demote to draining after 2 PING intervals of silence (on QUIC, also of not acknowledging the relay, so within 3 of a cut either way) and the session closes at `quic.idle_timeout` (10s default). Set `[limits.peer.quic] ping_interval = "500ms"` to fail over faster on peer links.
+- **Stalled route or silent publisher (`standby`)**: opt in with `[cluster] standby = true` (`--cluster-standby`) to watch a second route per active track via metadata subscriptions, over `moq-lite-07` or newer. If the primary route stalls or the winning publisher stops sending frames while another advances, the relay switches automatically.
 
 ## Authentication
 

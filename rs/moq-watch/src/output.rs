@@ -26,6 +26,8 @@ pub(crate) enum Event {
 	Online(Arc<moq_mux::Source>),
 	/// The identity playing went away; the player waits for the next one.
 	Offline,
+	/// Why the identity that last played was cut short, or `None` while it wasn't.
+	Failure(Option<String>),
 	/// The newest catalog snapshot of the identity playing.
 	Catalog(Box<moq_mux::catalog::hang::Catalog>),
 	/// What a half plays, or `None` once it plays none.

@@ -187,6 +187,20 @@ impl Reorder {
 	/// holds more than 16 frames (H.264 A.3.1, HEVC A.4.2).
 	pub(crate) const MAX_DEPTH: u32 = 16;
 
+	/// The longest a picture waits to be presented once decoded: the depth in picture periods. `None`
+	/// when nothing reorders, or no fixed rate says how long a picture lasts.
+	pub(crate) fn jitter(self) -> Option<std::time::Duration> {
+		let (units, scale) = self.period?;
+		if self.depth == 0 || self.depth > Self::MAX_DEPTH || units == 0 || scale == 0 {
+			return None;
+		}
+		// Rounded up, since a consumer sizes its buffer from it.
+		let nanos = (u128::from(self.depth) * u128::from(units) * 1_000_000_000).div_ceil(u128::from(scale));
+		let jitter = std::time::Duration::from_nanos(u64::try_from(nanos).ok()?);
+		// Longer than any decode clock holds a frame, so a bogus period, not a buffer to ask for.
+		(jitter <= crate::container::decode::MAX_REORDER_SPAN).then_some(jitter)
+	}
+
 	/// The minimum decode delay and lookahead in 90 kHz ticks.
 	pub(crate) fn timing(self, framerate: Option<f64>) -> (u64, u64) {
 		let period = match self.period {
@@ -340,6 +354,13 @@ pub(crate) struct Hrd {
 	pub cpb_size: u64,
 }
 
+impl Hrd {
+	/// The maximum bitrate it declares, or `None` past the 2^53 - 1 a catalog carries.
+	pub fn bitrate(&self) -> Option<u64> {
+		(self.bit_rate < 1 << 53).then_some(self.bit_rate)
+	}
+}
+
 /// The catalog-publishing state a video importer overlays onto every config it resolves.
 ///
 /// Holds the caller's hint and the last config published (to dedupe re-publishes). Not generic
@@ -382,6 +403,12 @@ impl Catalog {
 			Some(config) => self.publish(track, config),
 			None => Ok(()),
 		}
+	}
+
+	/// Replace the rates the hint states, for every later publish.
+	pub(crate) fn hint_rates(&mut self, framerate: Option<f64>, bitrate: Option<u64>) {
+		self.hint.framerate = framerate;
+		self.hint.bitrate = bitrate;
 	}
 
 	/// The config the hint alone resolves to, for importers that publish the catalog before parsing
@@ -427,6 +454,7 @@ impl Catalog {
 				_ => config.reorder = Some(declared),
 			}
 		}
+		self.jitter(track, &mut config);
 		if self.last.as_ref() == Some(&config) {
 			return Ok(());
 		}
@@ -434,6 +462,24 @@ impl Catalog {
 		track.reconfigure(config.clone())?;
 		self.last = Some(config);
 		Ok(())
+	}
+
+	/// Settle the `jitter` of a config about to be published: the reordering its `reorder` allows at a
+	/// `framerate` only the hint knew, and never less than the track already advertises, which a
+	/// consumer may have sized its buffer from.
+	fn jitter(&self, track: &Track, config: &mut hang::catalog::VideoConfig) {
+		if let (Some(depth), Some(framerate)) = (config.reorder.filter(|depth| *depth > 0), config.framerate)
+			&& let Ok(jitter) = std::time::Duration::try_from_secs_f64(f64::from(depth) / framerate)
+			&& !jitter.is_zero()
+			&& jitter <= crate::container::decode::MAX_REORDER_SPAN
+		{
+			config.jitter = config.jitter.max(Some(jitter));
+		}
+		if let Ok(published) = track.config()
+			&& published.same_identity(config)
+		{
+			config.jitter = config.jitter.max(published.jitter);
+		}
 	}
 
 	/// Overlay the HDR metadata a keyframe carried in band, republishing the last config if it changed.
@@ -511,6 +557,39 @@ mod tests {
 
 	use super::*;
 	use crate::container::Frame;
+
+	/// A hint supplies the frame rate an SPS leaves out, and its own jitter only raises the reordering.
+	#[test]
+	fn a_hinted_framerate_times_the_declared_reorder() {
+		let _clock = crate::clock::mock();
+		let ms = std::time::Duration::from_millis;
+		for (framerate, jitter, expected) in [
+			(Some(50.0), None, Some(ms(40))),
+			(Some(50.0), Some(ms(10)), Some(ms(40))),
+			(Some(50.0), Some(ms(90)), Some(ms(90))),
+			(None, None, None),
+			// Longer than any decoder holds a frame: a bogus rate, not a buffer to ask for.
+			(Some(0.001), None, None),
+		] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+			let raw = broadcast
+				.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+				.unwrap();
+			let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+			let mut track = catalog.video(raw, wire, None).unwrap();
+			let mut config =
+				hang::catalog::VideoConfig::new("avc3.64001f".parse::<hang::catalog::VideoCodec>().unwrap());
+			config.reorder = Some(2);
+			let hint = VideoHint {
+				framerate,
+				jitter,
+				..Default::default()
+			};
+			Catalog::new(hint).publish(&mut track, config).unwrap();
+			assert_eq!(catalog.snapshot().video.renditions["video"].jitter, expected);
+		}
+	}
 
 	#[test]
 	fn decoder_changes_mint_fresh_names_but_size_and_estimates_stay_in_place() {

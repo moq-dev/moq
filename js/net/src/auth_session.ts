@@ -3,7 +3,7 @@ import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "
 import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
-import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
+import { error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
@@ -1341,8 +1341,8 @@ export class AuthSession {
 }
 
 /**
- * Close the session when our origin publishes a broadcast our grant does not cover,
- * instead of leaving it to wait for a subscription that never comes.
+ * Log an error naming each broadcast our origin publishes that our grant does not cover. The
+ * announcement paths withhold it until a later grant covers it, and the session stays up.
  *
  * Starts once the tokens the session presented at setup are answered, then checks each
  * broadcast when it first appears. A grant that later shrinks withdraws what it no longer
@@ -1375,8 +1375,9 @@ export async function enforceGrant({
 	const ended = new AbortController();
 	void closed.then(() => ended.abort());
 
-	// Every broadcast admitted so far that is still published.
-	const live = new Set<Path.Valid>();
+	// Every broadcast admitted or reported so far that is still published. Each is judged once: the
+	// publisher announces and withdraws it as the grant changes, with nothing more to report.
+	const judged = new Set<Path.Valid>();
 	const cursor = new RouteCursor();
 	for (;;) {
 		// After the first answer only new advertisements need judging. A pending
@@ -1400,18 +1401,18 @@ export async function enforceGrant({
 		if (current) {
 			const paths = cursor.read(table);
 			if (!paths) {
-				for (const path of live) if (!table.has(path)) live.delete(path);
+				for (const path of judged) if (!table.has(path)) judged.delete(path);
 			}
 			// The tally mutates in place while ready waits. Admit every covered sibling
 			// against the same grant before yielding to a possible revocation.
 			const pending: Path.Valid[] = [];
 			for (const path of paths ?? table.keys()) {
 				if (!table.has(path)) {
-					live.delete(path);
+					judged.delete(path);
 					continue;
 				}
-				if (live.has(path)) continue;
-				if (current.matches(path)) live.add(path);
+				if (judged.has(path)) continue;
+				if (current.matches(path)) judged.add(path);
 				else pending.push(path);
 			}
 			for (const path of pending) {
@@ -1429,17 +1430,9 @@ export async function enforceGrant({
 				}
 				// A broadcast withdrawn during the wait is no longer ours to judge.
 				if (!advertised.peek()?.has(path)) continue;
-				if (members(grant, "publish")?.matches(path)) {
-					live.add(path);
-					continue;
-				}
-				console.error(`publishing outside our grant; closing the session: broadcast=${path}`);
-				quic.close({
-					closeCode: SessionCode.Unauthorized,
-					reason: closeReason(`unauthorized: ${path}`),
-				});
-				dispose();
-				return;
+				judged.add(path);
+				if (members(grant, "publish")?.matches(path)) continue;
+				console.error(`publishing outside our grant: broadcast=${path}`);
 			}
 		}
 

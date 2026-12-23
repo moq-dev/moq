@@ -1,4 +1,4 @@
-import { type Dispose, type Getter, Signal } from "@moq/signals";
+import { Derived, type Dispose, type Getter, Signal } from "@moq/signals";
 import { watchVia } from "./watch.ts";
 
 type Listener<T> = (value: T) => void;
@@ -59,6 +59,22 @@ export class Observed<T> extends Signal<T> {
 			dispose();
 			release();
 		};
+	}
+}
+
+/** A {@link Derived} of a primitive, whose listeners hear only a value unlike the last they saw. */
+export class Distinct<
+	const S extends readonly Getter<unknown>[],
+	T extends string | number | bigint | boolean | undefined,
+> extends Derived<S, T> {
+	// Derived's `changed` and `watch` listen through this.
+	override subscribe(fn: Listener<T>): Dispose {
+		let seen = this.peek();
+		return super.subscribe((value) => {
+			if (value === seen) return;
+			seen = value;
+			fn(value);
+		});
 	}
 }
 

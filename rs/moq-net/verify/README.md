@@ -36,6 +36,20 @@ then check the cache before retrying. The model supplies the peer and cache. The
 tests cover the boundary, including wake delivery, registration, cancellation, listing
 streams under the lock and returning displaced groups unread.
 
+## Stale-copy recovery
+
+A copy's too-old (`OLD`) verdict ends a reader's group only when the reader's own request upstream would be answered the same. Run it after changing `Recover`, how a route's asked budgets or `OLD` drops are recorded, or how a fill lands.
+
+```sh
+quest gate just rs test -p moq-net --lib --features async -E 'test(stale_model) | test(judging_model)'
+```
+
+- [`stale_model`](../src/model/resume/test/stale_model.rs) replays every history of one group across two routes on the real tracks, fills and reader, for a reader no wider than any budget its route asked, a wider one, and a wider one whose live copy lacks its head. `AnswersAsUpstream` is the rule above, `AsksOnlyWhenWider` spends no request a verdict already answered, `BoundedRequests` asks the serving route alone and at most twice, and `NoStrandedRead` leaves no read waiting on nothing. Its header lists what is left out.
+- `every_fault_breaks_its_rule` records what broken code would have: verdicts that always or never stand, the last budget asked in place of the narrowest, and live deliveries passing for fills or the reverse.
+- [`judging_model`](../src/lite/subscriber/tests/judging_model.rs) drives a session's demand and checks that the copy records the narrowest live join ever asked, which `stale_model` takes as given.
+
+After adding an event or a field the reader can observe, add `.max_depth(4).audit()` to the search once: it panics if the state key merges histories that go on to differ.
+
 ## Reading a failure
 
 A counterexample is a path through the model, not yet a bug. Replay it on the code with the skill's helpers. If the code does not follow the path, decide which side is wrong: fix a model that misdescribes the code, and keep a model that states the intended behavior, reporting the gap in the code. If it does, report the path and the rule in the code's words. Do not weaken a rule, add a constraint, or shrink the bounds until the check passes.

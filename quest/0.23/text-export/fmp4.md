@@ -19,6 +19,15 @@ A completed held cue must advance the writer's settled position and emit at
 `FrameEnd` without waiting for another text frame. Add the fMP4 regression for
 a held cue ending at a `Cut` boundary supplied by the core contract.
 
+Bound the output one cue can produce, however long it lasts or however many cues
+overlap it (ANT-2026-UTXZ3S31).
+
+Include in the commit message and the PR description:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-UTXZ3S31.
+```
+
 ## Required
 
 - [Restore shared text export core](/quest/0.23/text-export/core.md)

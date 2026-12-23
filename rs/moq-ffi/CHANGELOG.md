@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `MoqVideoProducer::write` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - `MoqTrackRequests::requested_fill` no longer returns `None` when its track closes: the handler goes on serving the groups below where the track ended until the broadcast closes, or until a reader still on the track renews it. Call `cancel` to stop it sooner.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.3...moq-ffi-v0.22.4) - 2026-12-13

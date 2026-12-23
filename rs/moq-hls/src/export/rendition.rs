@@ -2,6 +2,8 @@
 //! demand.
 
 mod index;
+#[cfg(feature = "server")]
+mod parts;
 
 use kio::clock::Wall;
 use std::collections::HashMap;
@@ -421,7 +423,12 @@ impl Media {
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
-	fn poll_group_track(&self, binding: &moq_mux::Binding, waiter: &kio::Waiter) -> Poll<Result<Option<GroupTrack>>> {
+	fn poll_group_track(
+		&self,
+		binding: &moq_mux::Binding,
+		waiter: &kio::Waiter,
+		unmetered: bool,
+	) -> Poll<Result<Option<GroupTrack>>> {
 		let Some((broadcast, track)) = ready!(self.poll_track_or_refusal(binding, waiter))? else {
 			return Poll::Ready(Ok(None));
 		};
@@ -432,7 +439,7 @@ impl Media {
 		};
 		Poll::Ready(Ok(Some(GroupTrack {
 			broadcast,
-			track,
+			track: if unmetered { track.unmetered() } else { track },
 			timed,
 		})))
 	}
@@ -485,6 +492,21 @@ fn target_duration(length: Duration) -> u64 {
 	(twice.as_secs() + u64::from(twice.subsec_nanos() > 0)).max(1)
 }
 
+/// Round a decode step up to the next whole frame. Without a known frame cadence
+/// (including variable-duration audio packets), the first cut fixes the target.
+fn part_target(interval: Duration, rate: Option<f64>) -> Arc<std::sync::OnceLock<Duration>> {
+	let target = std::sync::OnceLock::new();
+	if let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.) {
+		let step = grid::part_step(grid::segment_length(interval)).as_secs_f64();
+		let parts = (step * rate).ceil().max(1.0);
+		let duration_secs = ((parts + 1.0) / rate).min(parts / rate / 0.9);
+		if let Ok(duration) = Duration::try_from_secs_f64(duration_secs) {
+			let _ = target.set(duration);
+		}
+	}
+	Arc::new(target)
+}
+
 /// Refuse a container whose groups have no defined place on the segment grid.
 ///
 /// A CTS group could land by its successor's decode time or by a decoded frame's presentation
@@ -513,6 +535,7 @@ pub(crate) struct Handoff {
 	next: u64,
 	/// Its `EXT-X-TARGETDURATION`, which a replacement serving the same playlist URI keeps.
 	target_duration: u64,
+	part_target: Arc<std::sync::OnceLock<Duration>>,
 	/// The retired identity, while it lists or still waits to list a segment: the replacement
 	/// keeps listing those (see [`Rendition::after`]).
 	previous: Option<Arc<Rendition>>,
@@ -640,6 +663,8 @@ pub struct Rendition {
 	/// The segment length the grid numbers this rendition's segments on (see
 	/// [`grid::segment_length`]).
 	segment: Duration,
+	/// Fixed `EXT-X-PART-INF:PART-TARGET` for this playlist URI.
+	part_target: Arc<std::sync::OnceLock<Duration>>,
 	/// The [tag](segments::tag) of the media track numbered on [`interval`](Self::interval)'s
 	/// grid and muxed under this config, in every segment URL.
 	tag: Arc<str>,
@@ -687,6 +712,10 @@ pub struct Rendition {
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
+	/// The media watcher has placed the first live largest group for this reset.
+	caught_up: Mutex<Option<u64>>,
+	#[cfg(feature = "server")]
+	parts: kio::Producer<Arc<parts::Index>>,
 }
 
 /// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
@@ -696,9 +725,11 @@ type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 #[derive(Default)]
 struct Watcher {
 	media: Option<Owner>,
+	parts: Option<Owner>,
 	idle: Option<Owner>,
 	#[cfg(feature = "server")]
 	requests: usize,
+
 	stopped: bool,
 }
 
@@ -741,7 +772,7 @@ impl Drop for Built {
 	}
 }
 
-/// Keeps lazy media demanded for the whole response, including its first encode.
+/// Keeps the part index and lazy media demanded for the whole response, including its first encode.
 #[cfg(feature = "server")]
 pub(crate) struct Demand(Option<Arc<Rendition>>);
 
@@ -749,6 +780,7 @@ pub(crate) struct Demand(Option<Arc<Rendition>>);
 impl Drop for Demand {
 	fn drop(&mut self) {
 		let Some(rendition) = self.0.take() else { return };
+		let window = rendition.fanout.window();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		watcher.requests -= 1;
 		if watcher.requests != 0 || watcher.stopped {
@@ -761,9 +793,7 @@ impl Drop for Demand {
 		// eviction happens only as a later segment is listed. Start at completion, so an encode or
 		// slow fetch never expires mid-request.
 		let target = Duration::from_secs(rendition.target_duration());
-		let duration = target
-			.saturating_mul(3)
-			.max(rendition.fanout.window().saturating_add(target));
+		let duration = target.saturating_mul(3).max(window.saturating_add(target));
 		watcher.idle = Some(rendition.fanout.spawn(Idle {
 			rendition: Arc::downgrade(&rendition),
 			duration,
@@ -772,7 +802,7 @@ impl Drop for Demand {
 	}
 }
 
-/// Releases a lazy rendition's media once it went `duration` without a request.
+/// Releases the index and any lazy media once the rendition went `duration` without a request.
 #[cfg(feature = "server")]
 struct Idle {
 	rendition: Weak<Rendition>,
@@ -792,13 +822,23 @@ impl kio::Task for Idle {
 		let Some(rendition) = self.rendition.upgrade() else {
 			return Poll::Ready(());
 		};
+		// Released below, but dropped after the claim: closing a predecessor's would nest the two.
+		let _lineage = rendition.lineage();
 		let mut claim = rendition.claim();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		// A finished window keeps listing what it listed, inherited predecessor rows included,
 		// and keeps its track pin: reads of its retained groups go through it, since a closed
 		// sibling refuses any later lookup. Its finished watcher stays too, so no request follows
 		// the ended track again.
-		if watcher.requests != 0 || rendition.live.finished() {
+		if watcher.requests != 0 {
+			return Poll::Ready(());
+		}
+		watcher.parts.take();
+		if rendition.live.finished() {
+			return Poll::Ready(());
+		}
+		*rendition.parts.write_any() = Arc::default();
+		if !rendition.media.lazy {
 			return Poll::Ready(());
 		}
 		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
@@ -897,8 +937,7 @@ impl Rendition {
 		}
 	}
 
-	/// The deterministic LL-HLS part step. Audio cuts on group boundaries up to this step, while
-	/// video and other renditions cut on this step alone.
+	/// The deterministic LL-HLS part step shared by audio, video, and other renditions.
 	fn part_step(&self) -> Duration {
 		grid::part_step(self.segment)
 	}
@@ -1012,6 +1051,7 @@ impl Rendition {
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
+			part_target: part_target(interval, config.framerate),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
@@ -1023,6 +1063,9 @@ impl Rendition {
 			building: Building::default(),
 			build: Mutex::new(None),
 			cuts: Mutex::default(),
+			caught_up: Mutex::default(),
+			#[cfg(feature = "server")]
+			parts: kio::Producer::default(),
 		})
 	}
 
@@ -1057,6 +1100,15 @@ impl Rendition {
 			probes: AtomicU64::new(0),
 			interval,
 			segment: grid::segment_length(interval),
+			part_target: part_target(
+				interval,
+				match &config.codec {
+					hang::catalog::AudioCodec::AAC(codec) => {
+						Some(f64::from(config.sample_rate) / if codec.profile >= 5 { 2048.0 } else { 1024.0 })
+					}
+					_ => None,
+				},
+			),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			fanout,
@@ -1068,6 +1120,9 @@ impl Rendition {
 			building: Building::default(),
 			build: Mutex::new(None),
 			cuts: Mutex::default(),
+			caught_up: Mutex::default(),
+			#[cfg(feature = "server")]
+			parts: kio::Producer::default(),
 		})
 	}
 
@@ -1077,6 +1132,15 @@ impl Rendition {
 		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
 	}
 
+	fn mark_caught_up(&self, resets: u64) {
+		*self.caught_up.lock().expect("caught-up lock poisoned") = Some(resets);
+	}
+
+	#[cfg(feature = "server")]
+	fn caught_up(&self, resets: u64) -> bool {
+		*self.caught_up.lock().expect("caught-up lock poisoned") == Some(resets)
+	}
+
 	#[cfg(feature = "server")]
 	pub(crate) fn is_lazy(&self) -> bool {
 		self.media.lazy
@@ -1084,14 +1148,25 @@ impl Rendition {
 
 	#[cfg(feature = "server")]
 	pub(crate) fn demand(self: &Arc<Self>) -> Demand {
-		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
-		if !self.media.lazy {
+		self.request(false)
+	}
+
+	/// Playlist demand owns one part cursor per recent segment across all viewers.
+	#[cfg(feature = "server")]
+	pub(crate) fn request(self: &Arc<Self>, playlist: bool) -> Demand {
+		if !self.media.lazy && !playlist {
 			return Demand(None);
 		}
+		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
 		watcher.idle.take();
 		watcher.requests += 1;
-		if watcher.media.is_none() && !watcher.stopped {
-			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+		if !watcher.stopped {
+			if self.media.lazy && watcher.media.is_none() {
+				watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+			}
+			if playlist && watcher.parts.is_none() && !self.live.finished() {
+				watcher.parts = Some(self.fanout.spawn(parts::Watch::new(self)));
+			}
 		}
 		Demand(Some(self.clone()))
 	}
@@ -1111,6 +1186,7 @@ impl Rendition {
 		};
 		// The playlist URI stays the same, so it keeps its target duration (RFC 8216 6.2.1).
 		self.target_duration = handoff.target_duration;
+		self.part_target = handoff.part_target.clone();
 		let start = handoff.next;
 		self.claim = kio::Producer::new(Claim {
 			start,
@@ -1155,6 +1231,7 @@ impl Rendition {
 		Handoff {
 			next,
 			target_duration: self.target_duration,
+			part_target: self.part_target.clone(),
 			previous: match lists {
 				true => Some(self.clone()),
 				false => self.previous(),
@@ -1340,6 +1417,10 @@ impl Rendition {
 		// never start its own.
 		self.build.lock().expect("build lock poisoned").take();
 		self.live.clear();
+		#[cfg(feature = "server")]
+		{
+			*self.parts.write_any() = Arc::default();
+		}
 		// Its predecessors' rows are the previous run's too.
 		*self.previous.lock().expect("previous lock poisoned") = None;
 		let mut run = self.run_mut();
@@ -1388,6 +1469,7 @@ impl Rendition {
 		watcher.stopped = true;
 		watcher.idle.take();
 		watcher.media.take();
+		watcher.parts.take();
 		self.live.cut();
 	}
 
@@ -1478,13 +1560,44 @@ impl Rendition {
 
 	/// [`media_playlist`](Self::media_playlist) and the sources from the same window snapshot.
 	pub(crate) fn media_playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
+		self.render_playlist(query, None)
+	}
+
+	pub(crate) fn render_playlist(
+		&self,
+		query: Option<&str>,
+		hold_back: Option<Duration>,
+	) -> Result<Option<(String, Sources)>> {
 		if self.is_minted() {
 			return Ok(None);
 		}
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
-		let (snapshot, sources) = self.snapshot_as(run.generation.clone())?;
-		if snapshot.segments.is_empty() && !snapshot.finished {
+		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), hold_back.is_some())?;
+		snapshot.hold_back = hold_back;
+		if hold_back.is_none() {
+			// A recorder and the synchronous library API never start or advertise HTTP reloads.
+			snapshot.part_target = None;
+			snapshot.open = None;
+		}
+		if snapshot.part_target.is_none() {
+			snapshot.open = None;
+		}
+		if snapshot.open.is_none() && !snapshot.finished {
+			while snapshot
+				.segments
+				.last()
+				.is_some_and(|segment| segment.gap && segment.duration.is_zero())
+			{
+				snapshot.segments.pop();
+			}
+		}
+		// A live playlist must contain a complete segment before exposing its open parts.
+		// Players that do not load parts otherwise receive a 200 playlist with no EXTINF.
+		if hold_back.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
+			return Ok(None);
+		}
+		if snapshot.segments.is_empty() && snapshot.open.is_none() && !snapshot.finished {
 			return Ok(None);
 		}
 		// A predecessor's segment maps its own init, `""` while that is not built.
@@ -1493,7 +1606,17 @@ impl Rendition {
 		}
 		// Nothing maps this identity's init until it lists a segment of its own, and an inline
 		// codec builds it only from that segment.
-		let mapped = snapshot.segments.is_empty() || snapshot.segments.iter().any(|s| s.map.is_none());
+		// Keep serving complete inherited rows while a replacement's first own init is building.
+		// The open row will return with its own map once that init is cached.
+		if snapshot.segments.iter().any(|segment| segment.map.is_some())
+			&& snapshot.open.as_ref().is_some_and(|open| open.map.is_none())
+			&& self.built_init(&run).is_none()
+		{
+			snapshot.open = None;
+		}
+		let mapped = snapshot.segments.is_empty()
+			|| snapshot.segments.iter().any(|s| s.map.is_none())
+			|| snapshot.open.as_ref().is_some_and(|open| open.map.is_none());
 		let init = match mapped {
 			true => match self.built_init(&run) {
 				Some(init) => init.hash.clone(),
@@ -1518,8 +1641,16 @@ impl Rendition {
 
 	/// [`playlist`](Self::playlist) and the sources from the rendered window.
 	pub(crate) async fn playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
+		self.load_playlist(query, None).await
+	}
+
+	pub(crate) async fn load_playlist(
+		&self,
+		query: Option<&str>,
+		hold_back: Option<Duration>,
+	) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
-		kio::wait(|waiter| playlist.poll(self, waiter, query)).await
+		kio::wait(|waiter| playlist.poll(self, waiter, query, hold_back)).await
 	}
 
 	/// Snapshot the media playlist from the current window.
@@ -1531,28 +1662,32 @@ impl Rendition {
 	/// Snapshot the media playlist, or the error its rendition failed with.
 	#[cfg(test)]
 	pub(crate) fn try_snapshot(&self) -> Result<Snapshot> {
-		self.snapshot_as(self.generation()).map(|(snapshot, _)| snapshot)
+		self.snapshot_as(self.generation(), false).map(|(snapshot, _)| snapshot)
 	}
 
 	/// Snapshot the media playlist from the current window, labeled `generation`.
-	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<(Snapshot, Sources)> {
+	fn snapshot_as(&self, generation: Option<Arc<str>>, ll: bool) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
 		let mut window = self.live.window();
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
 		let finished = window.ended;
+		#[cfg(feature = "server")]
+		let has_open = ll && window.open.is_some();
+		#[cfg(not(feature = "server"))]
+		let has_open = false;
 		let inherited = self.playlist_rows(&mut window.segments);
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
 			rows[0].0.add_sources(&mut sources);
 		}
-		if !window.segments.is_empty() || (finished && inherited.is_empty()) {
+		if !window.segments.is_empty() || (finished && inherited.is_empty()) || has_open {
 			self.add_sources(&mut sources);
 		}
 		Ok((
-			self.snapshot_from_window(inherited, window, finished, generation),
+			self.snapshot_from_window(inherited, window, finished, generation, ll),
 			sources,
 		))
 	}
@@ -1593,7 +1728,7 @@ impl Rendition {
 		self.fanout.failure().is_none() && (self.is_minted() || self.check().is_err())
 	}
 
-	pub(super) fn add_sources(&self, sources: &mut Sources) {
+	pub(crate) fn add_sources(&self, sources: &mut Sources) {
 		let binding = self.media.source();
 		// Lazy includes name the catalog by an opaque ID in the URL. A cache needs its
 		// path too. Before media resolves, the catalog alone can supply an init.
@@ -1642,8 +1777,8 @@ impl Rendition {
 	/// Apply the same live edge to init loading, source attribution and rendering.
 	fn playlist_rows(&self, own: &mut Vec<segments::Row>) -> Vec<(Arc<Rendition>, segments::Row)> {
 		let mut inherited = self.inherited(own);
-		// hls.js loads the last entry even when it has no duration. Publish covered
-		// slots only with the media that follows, even across a track replacement.
+		// hls.js loads the last entry even when it has no duration. Keep covered slots out of the
+		// rendered rows until the following segment lists.
 		let covered = |row: &segments::Row| row.stop && row.duration.is_zero();
 		while own.last().is_some_and(covered) {
 			own.pop();
@@ -1666,6 +1801,7 @@ impl Rendition {
 		window: segments::Window,
 		finished: bool,
 		generation: Option<Arc<str>>,
+		ll: bool,
 	) -> Snapshot {
 		let media_sequence = inherited.first().map_or(window.sequence, |(_, row)| row.segment);
 		let discontinuity_sequence = inherited
@@ -1680,7 +1816,75 @@ impl Rendition {
 			})
 			.chain(window.segments.iter().map(|row| (None, row)));
 		let mut previous = None;
+		#[cfg(feature = "server")]
+		let index = self.parts.read().clone();
+		#[cfg(feature = "server")]
+		let index = if index.resets == window.resets {
+			index
+		} else {
+			Arc::default()
+		};
+		#[cfg(feature = "server")]
+		let mut rows: Vec<_> = rows.collect();
+		#[cfg(not(feature = "server"))]
+		let rows: Vec<_> = rows.collect();
+		#[cfg(not(feature = "server"))]
+		let _ = ll;
+		// Do not publish a completed segment before its CMAF parts have finished cutting. A
+		// subsequent playlist cannot add PART tags after the parent URI has appeared.
+		#[cfg(feature = "server")]
+		let mut popped = None;
+		#[cfg(feature = "server")]
+		if ll && !finished {
+			while let Some((map, row)) = rows.last() {
+				if map.is_none() && row.stop && row.duration.is_zero() {
+					let cutting = rows[..rows.len() - 1]
+						.iter()
+						.rev()
+						.find(|(_, previous)| !previous.stop)
+						.is_some_and(|(_, previous)| {
+							index.is_listed_cutting(&generation, &previous.tag, previous.segment, &previous.groups)
+						});
+					if cutting {
+						rows.pop();
+						continue;
+					}
+				}
+				if map.is_none()
+					&& !row.stop && index.is_listed_cutting(&generation, &row.tag, row.segment, &row.groups)
+				{
+					popped = rows.pop();
+					continue;
+				}
+				break;
+			}
+		}
+		#[cfg(feature = "server")]
+		let open_after = rows
+			.iter()
+			.rev()
+			.map(|(_, row)| row.segment)
+			.zip(window.open.as_ref().map(|open| open.segment))
+			.find(|(last, open)| last.checked_add(1) == Some(*open));
+		#[cfg(feature = "server")]
+		let popped_open = popped.as_ref().and_then(|(map, row)| {
+			(!finished
+				&& rows
+					.last()
+					.is_none_or(|(_, previous)| previous.segment.checked_add(1) == Some(row.segment)))
+			.then(|| {
+				(
+					map.clone(),
+					(*row).clone(),
+					rows.last()
+						.is_some_and(|(_, previous)| previous.discontinuity != row.discontinuity),
+				)
+			})
+		});
+		#[cfg(feature = "server")]
+		let previous_tag = rows.last().map(|(_, row)| row.tag.clone());
 		let segments = rows
+			.into_iter()
 			.map(|(map, s)| {
 				let discontinuity = previous.replace(s.discontinuity).is_some_and(|p| p != s.discontinuity);
 				Segment {
@@ -1691,9 +1895,42 @@ impl Rendition {
 					gap: s.stop,
 					discontinuity,
 					program_date_time: self.wall_clock(s.media),
+					#[cfg(feature = "server")]
+					parts: index.get(&generation, &s.tag, s.segment, &s.groups, true),
+					#[cfg(not(feature = "server"))]
+					parts: Vec::new(),
 				}
 			})
 			.collect();
+		#[cfg(feature = "server")]
+		let open = if let Some((map, row, discontinuity)) = popped_open {
+			(!index.is_unavailable(&generation, &row.tag, row.segment, &row.groups)).then(|| {
+				super::playlist::OpenSegment {
+					segment: row.segment,
+					tag: row.tag.to_string(),
+					map,
+					discontinuity,
+					parts: index.get(&generation, &row.tag, row.segment, &row.groups, false),
+				}
+			})
+		} else {
+			window
+				.open
+				.filter(|open| {
+					!finished
+						&& open_after.is_some_and(|(_, candidate)| candidate == open.segment)
+						&& !index.is_unavailable(&generation, &open.tag, open.segment, &open.groups)
+				})
+				.map(|open| super::playlist::OpenSegment {
+					segment: open.segment,
+					tag: open.tag.to_string(),
+					map: None,
+					discontinuity: previous_tag
+						.as_ref()
+						.is_some_and(|previous| previous.as_ref() != open.tag.as_ref()),
+					parts: index.get(&generation, &open.tag, open.segment, &open.groups, false),
+				})
+		};
 		Snapshot {
 			target_duration: self.target_duration,
 			media_sequence,
@@ -1701,6 +1938,12 @@ impl Rendition {
 			segments,
 			finished,
 			generation,
+			part_target: self.part_target.get().copied(),
+			hold_back: None,
+			#[cfg(feature = "server")]
+			open,
+			#[cfg(not(feature = "server"))]
+			open: None,
 		}
 	}
 
@@ -1967,7 +2210,7 @@ impl Rendition {
 
 	/// [`segment`](Self::segment) and the source of the groups muxed into it.
 	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
-		let Some(mut parts) = self.share(id, true)? else {
+		let Some(mut parts) = self.share(id, true, true)? else {
 			return Ok(None);
 		};
 		// The cut ends unavailable if a generation change while fetching swapped the rows.
@@ -1988,12 +2231,23 @@ impl Rendition {
 	/// be served: a group is gone, or the segment was cut short or never listed. A segment cut short
 	/// by a reconfigure still serves the parts cut before its cut under its original URL.
 	pub fn parts(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
-		self.share(id, false)
+		self.share(id, false, true)
+	}
+
+	/// Parts the background indexer cuts without sharing its unmetered fetch with a client.
+	#[cfg(feature = "server")]
+	pub(crate) fn parts_unmetered(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
+		self.share(id, false, false)
 	}
 
 	/// The shared cut of the segment `id` names, owned by whichever identity in this one's lineage
 	/// serves it; with `listed`, only a segment the window lists.
-	pub(crate) fn share(self: &Arc<Self>, id: &segments::Id, listed: bool) -> Result<Option<segments::Parts>> {
+	pub(crate) fn share(
+		self: &Arc<Self>,
+		id: &segments::Id,
+		listed: bool,
+		shared: bool,
+	) -> Result<Option<segments::Parts>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
@@ -2007,9 +2261,14 @@ impl Rendition {
 		let Some(fetch) = owner.fetch_own(id, listed)? else {
 			return Ok(None);
 		};
+		let fetch = if shared { fetch } else { fetch.unmetered() };
 		let listed = fetch.listed();
 		// Each request authorized and matched the run above.
-		Ok(Some(segments::Parts::new(owner.coalesce(id, fetch), listed)))
+		let cut = match shared {
+			true => owner.coalesce(id, fetch),
+			false => Arc::new(Cut::new(owner.clone(), fetch, id.generation.as_deref().map(Arc::from))),
+		};
+		Ok(Some(segments::Parts::new(cut, listed)))
 	}
 
 	/// [`parts`](Self::parts) and the source of the groups cut into them.
@@ -2018,7 +2277,7 @@ impl Rendition {
 		self: &Arc<Self>,
 		id: &segments::Id,
 	) -> Result<Option<(segments::Parts, Sources)>> {
-		Ok(self.share(id, false)?.map(|parts| {
+		Ok(self.share(id, false, true)?.map(|parts| {
 			let sources = parts.owner().sources();
 			(parts, sources)
 		}))
@@ -2112,6 +2371,7 @@ impl Rendition {
 pub(crate) struct Fetch {
 	plan: Plan,
 	state: Fetching,
+	unmetered: bool,
 	/// Set when only sizing the row: each frame is counted and dropped as it is read, never
 	/// decoded or kept for a part.
 	sizing: Option<Size>,
@@ -2277,9 +2537,15 @@ impl Fetch {
 		Self {
 			plan,
 			state: Fetching::Start,
+			unmetered: false,
 			sizing: None,
 			parts: Vec::new(),
 		}
+	}
+
+	pub(crate) fn unmetered(mut self) -> Self {
+		self.unmetered = true;
+		self
 	}
 
 	/// The segment numbered `segment` and still open on the track tagged `tag`, its groups so far.
@@ -2529,7 +2795,8 @@ impl Fetch {
 				Fetching::Track { binding, epoch } => {
 					#[cfg(feature = "_bench")]
 					ready!(crate::bench::poll_range(waiter));
-					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter))? else {
+					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter, self.unmetered))?
+					else {
 						return Poll::Ready(Ok(Reached::Missing));
 					};
 					let groups = plan.groups();
@@ -2563,6 +2830,7 @@ impl Fetch {
 					};
 				}
 				Fetching::Groups {
+					epoch,
 					source,
 					muxer,
 					cut,
@@ -2624,6 +2892,11 @@ impl Fetch {
 						None => match ready!(read.poll_parts(waiter, muxer, cut, broadcast))? {
 							Ok(Some(parts)) => {
 								self.parts.extend(parts);
+								// Inline-codec metadata arrives with the first keyframe group. Cache it
+								// as soon as a part is cut so reloads wait on the same map rendering uses.
+								if let Some(bytes) = muxer.init()? {
+									rendition.cache_init(*epoch, bytes);
+								}
 								return Poll::Ready(Ok(Reached::Cut));
 							}
 							Ok(None) => None,
@@ -2879,8 +3152,9 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
+		hold_back: Option<Duration>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
-		let result = ready!(self.poll_state(rendition, waiter, query));
+		let result = ready!(self.poll_state(rendition, waiter, query, hold_back));
 		*self = Self::Done;
 		Poll::Ready(result)
 	}
@@ -2890,6 +3164,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
+		hold_back: Option<Duration>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
 		loop {
 			match self {
@@ -2911,10 +3186,10 @@ impl Playlist {
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
-					let mut own = rendition.live.window().segments;
-					let mut inherited = rendition.playlist_rows(&mut own);
+					let mut window = rendition.live.window();
+					let mut inherited = rendition.playlist_rows(&mut window.segments);
 					inherited.dedup_by(|(a, _), (b, _)| Arc::ptr_eq(a, b));
-					let mapped = !own.is_empty() || inherited.is_empty();
+					let mapped = !window.segments.is_empty() || inherited.is_empty();
 					// Loaded in reverse, popping the oldest first.
 					let inherited = inherited.into_iter().rev().map(|(rendition, _)| rendition).collect();
 					*self = Self::Inits {
@@ -2932,7 +3207,7 @@ impl Playlist {
 						Some(previous) => &**previous,
 						None if *mapped => rendition,
 						None => {
-							let rendered = rendition.media_playlist_with_sources(query)?;
+							let rendered = rendition.render_playlist(query, hold_back)?;
 							if rendered.is_some() {
 								return Poll::Ready(Ok(rendered));
 							}
@@ -2947,14 +3222,14 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.media_playlist_with_sources(query));
+						return Poll::Ready(rendition.render_playlist(query, hold_back));
 					}
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {
 						return Poll::Ready(Ok(None));
 					}
-					return Poll::Ready(rendition.media_playlist_with_sources(query));
+					return Poll::Ready(rendition.render_playlist(query, hold_back));
 				}
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("polled a finished playlist render"),
@@ -3028,7 +3303,7 @@ impl Rendition {
 	/// Start fetching the segment `id` names without awaiting it, as a request still under way
 	/// does, or `None` when nothing would be fetched.
 	pub(crate) fn start_segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
-		self.share(id, true)
+		self.share(id, true, true)
 	}
 
 	/// Fetch the listed segment numbered `segment`.
@@ -3105,6 +3380,10 @@ struct WatchMedia {
 	held: Option<(Arc<Media>, Arc<moq_mux::Binding>)>,
 	groups: Option<index::Reader>,
 	source: Option<GroupTrack>,
+	largest: Option<u64>,
+	source_done: bool,
+	reset: Option<u64>,
+	caught_up: Option<u64>,
 	step: Step,
 }
 
@@ -3539,6 +3818,15 @@ impl Follow {
 		if self.pending_gap.is_some() {
 			return None;
 		}
+		if let (Some(covered), Some(start)) = (claim.covered, self.grid.open_start())
+			&& let Some(delta) = covered
+				.checked_sub(start)
+				.ok()
+				.and_then(|timestamp| Duration::try_from(timestamp).ok())
+			&& delta > rendition.segment / grid::SLACK
+		{
+			return None;
+		}
 		if segment < claim.start || !whole {
 			return None;
 		}
@@ -3601,6 +3889,9 @@ impl Follow {
 		let Some(rendition) = rendition.upgrade() else {
 			return Some(Ok(()));
 		};
+		// Listing may release a predecessor whose rows slid out. Its last reference drops after the
+		// claim below, since closing its own claim would nest the two.
+		let _lineage = rendition.lineage();
 		// Held while listing, so a retire sees exactly what this identity lists.
 		let mut claim = rendition.claim();
 		// Retired, a group past the last it had read is the replacement's: this identity lists
@@ -3754,13 +4045,51 @@ impl WatchMedia {
 			held: None,
 			groups: None,
 			source: None,
+			largest: None,
+			source_done: false,
+			reset: None,
+			caught_up: None,
 			step: Step::Start,
+		}
+	}
+
+	fn mark_caught_up(&mut self, start: u64) {
+		let Some(follow) = self.follow.as_ref() else {
+			return;
+		};
+		if follow.last_group != Some(start) || !self.largest.is_some_and(|largest| start >= largest) {
+			return;
+		}
+		if let Some(rendition) = self.rendition.upgrade() {
+			let reset = rendition.live.resets();
+			if self.caught_up != Some(reset) {
+				self.caught_up = Some(reset);
+				rendition.mark_caught_up(reset);
+			}
 		}
 	}
 
 	fn poll_watch(&mut self, waiter: &kio::Waiter) -> Poll<Result<WatchEnd>> {
 		let ended = |done: Result<()>| done.map(|()| WatchEnd::Ended);
 		loop {
+			if let Some(rendition) = self.rendition.upgrade() {
+				let reset = rendition.live.resets();
+				if self.reset != Some(reset) {
+					self.reset = Some(reset);
+					self.largest = None;
+					self.source_done = false;
+					self.caught_up = None;
+				}
+			}
+			if !self.source_done
+				&& let Some(source) = self.source.as_mut()
+			{
+				match source.track.poll_largest(waiter) {
+					Poll::Ready(Some(position)) => self.largest = Some(position.group),
+					Poll::Ready(None) => self.source_done = true,
+					Poll::Pending => {}
+				}
+			}
 			if poll_retired(&self.claim, waiter).is_ready() {
 				return Poll::Ready(Ok(WatchEnd::Ended));
 			}
@@ -3845,6 +4174,9 @@ impl WatchMedia {
 					}
 					let groups = self.groups.as_mut().expect("subscribed above");
 					follow.try_prove_pending(&self.rendition, groups, waiter);
+					// Before moq-lite-07, a drop names skipped keys and lost groups alike, so on the
+					// untimed copy it leaves, a hole that can't be recovered is no evidence of loss.
+					let timed = self.source.as_ref().is_none_or(|source| source.timed);
 					let note_unproven =
 						|follow: &mut Follow, span: &Span, groups: &index::Reader, hole: std::ops::Range<u64>| {
 							let rem = follow.clip_group_end(hole);
@@ -3853,7 +4185,7 @@ impl WatchMedia {
 							}
 							if span.is_skipped(rem.clone()) {
 								follow.record_recovered_skip(&self.rendition, groups, rem);
-							} else if !groups.is_skipped(rem.clone()) {
+							} else if timed && !groups.is_skipped(rem.clone()) {
 								follow.record_unproven(&self.rendition, rem);
 							}
 						};
@@ -3976,7 +4308,12 @@ impl WatchMedia {
 							if skipped {
 								continue;
 							}
-							let rem = follow.clip_group_end(range);
+							let mut rem = follow.clip_group_end(range);
+							// A group that lands below the last one read, such as a join's backlog,
+							// is reported once it is too late to place.
+							if let Some(last) = follow.last_group {
+								rem.start = rem.start.max(last.saturating_add(1));
+							}
 							if rem.is_empty() || groups.is_skipped(rem.clone()) {
 								continue;
 							}
@@ -4024,6 +4361,7 @@ impl WatchMedia {
 					};
 				}
 				Step::First(group, recovery) => {
+					let start = group.start();
 					let first = match group {
 						index::Group::Payload(group) => match ready!(group.poll_read_frame(waiter)) {
 							Ok(frame) => frame.and_then(|frame| {
@@ -4060,7 +4398,9 @@ impl WatchMedia {
 					if let Some(recovery) = recovery {
 						self.step = Step::Recover(recovery);
 					}
-					if let Some(done) = follow.first(&self.rendition, group, first) {
+					let done = follow.first(&self.rendition, group, first);
+					self.mark_caught_up(start);
+					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}
 				}
@@ -4099,9 +4439,11 @@ impl WatchMedia {
 					}
 					let group = index::Group::Headers(group.clone(), *format);
 					self.step = Step::Next;
+					let start = group.start();
 					if let Some(done) = follow.first(&self.rendition, group, first) {
 						return Poll::Ready(ended(done));
 					}
+					self.mark_caught_up(start);
 				}
 				Step::Marker(probe, group, format, header) => {
 					let err = match probe {
@@ -4116,8 +4458,10 @@ impl WatchMedia {
 							Ok(frame) => {
 								let first =
 									frame.and_then(|frame| first_frame(&follow.container, payload.start, frame, None));
+								let start = payload.start;
 								let done = follow.first(&self.rendition, index::Group::Payload(payload.clone()), first);
 								self.step = Step::Next;
+								self.mark_caught_up(start);
 								if let Some(done) = done {
 									return Poll::Ready(ended(done));
 								}
@@ -4255,8 +4599,7 @@ impl Reach {
 
 	/// The newest sample's pts, which places a pending group once it passes the next line.
 	fn newest(&self) -> Option<moq_net::Timestamp> {
-		let newest = self.stamps.iter().max()?;
-		moq_net::Timestamp::from_nanos(u64::try_from(*newest).ok()?).ok()
+		self.stamps.iter().max().copied().map(super::timestamp)
 	}
 
 	/// Where the last sample starts, which places the group on the grid, and where the content
@@ -4275,7 +4618,6 @@ impl Reach {
 		}
 		self.stamps.sort_unstable();
 		self.stamps.dedup();
-		let timestamp = |nanos: u128| moq_net::Timestamp::from_nanos(u64::try_from(nanos).ok()?).ok();
 		let Some(&newest) = self.stamps.last() else {
 			return (None, None);
 		};
@@ -4290,7 +4632,7 @@ impl Reach {
 			.ends
 			.filter(|end| *end > newest)
 			.or_else(|| step.map(|step| newest + step));
-		(timestamp(newest), end.and_then(timestamp))
+		(Some(super::timestamp(newest)), end.map(super::timestamp))
 	}
 }
 
@@ -4507,7 +4849,7 @@ impl InitRead {
 	fn poll(&mut self, waiter: &kio::Waiter, media: &Media, binding: &moq_mux::Binding) -> Poll<Result<Option<Bytes>>> {
 		let track = match &self.track {
 			Some(track) => track,
-			None => match ready!(media.poll_group_track(binding, waiter))? {
+			None => match ready!(media.poll_group_track(binding, waiter, false))? {
 				Some(track) => self.track.insert(track),
 				None => return Poll::Ready(Ok(None)),
 			},

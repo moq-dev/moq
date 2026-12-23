@@ -425,7 +425,8 @@ pub(super) enum Admit {
 	Claim,
 	/// A received copy from this frame: refused once the holder settled, else held on it.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	Received(u64),
+	/// `fill` is the budget of the fill it answers, `None` for the live feed's.
+	Received { start: u64, fill: Option<Duration> },
 }
 
 /// Where a received copy of a group goes.

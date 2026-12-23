@@ -179,10 +179,11 @@ impl GoingAway {
 }
 
 /// Whether a session's routes rank as draining: the peer sent a GOAWAY, which lasts, or it
-/// went unheard for twice its PING interval, which clears once it is heard again.
+/// transport reports it stale ([`crate::transport::Liveness`]), which clears
+/// once it is live again.
 ///
 /// A stale peer is demoted the way a draining one is, never closed: it still serves when
-/// nothing else does, and recovers its rank the moment it is heard.
+/// nothing else does, and recovers its rank the moment it is live again.
 #[derive(Clone)]
 pub struct Draining {
 	/// Underlying peer GOAWAY flag and wakeup channel.

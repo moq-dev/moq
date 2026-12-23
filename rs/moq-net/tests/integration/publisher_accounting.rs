@@ -63,6 +63,8 @@ enum Step {
 	Ignore,
 	/// Keep a `Requests` handle that creates every fill's groups.
 	Serve,
+	/// Have a reader ask for these keys alone and learn that they are not found.
+	Ask(u64, u64),
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
 	/// Have the publisher's pool pay what pressure owes now, as a resize to its own capacity
@@ -133,13 +135,27 @@ impl Publisher {
 			match step {
 				// A pool polled on schedule keeps an idle group up to twice its window.
 				Step::Expire => kio::clock::sleep(2 * EXPIRY + SETTLE).await,
+				Step::Ask(start, end) => self.ask(*start, *end).await,
 				step => self.apply(*step).unwrap_or_else(|err| panic!("{step:?}: {err}")),
 			}
 		}
 	}
 
-	/// Take one step, or the error the publisher refused it with. [`Step::Expire`] waits
-	/// nothing out here.
+	async fn ask(&self, start: u64, end: u64) {
+		let subscription = Subscription::default()
+			.with_ranges([keys(start..end)])
+			.with_max(Duration::from_secs(3600))
+			.ordered(Order::Ascending);
+		let mut reader = (self.producer.as_ref().expect("an open producer"))
+			.subscribe(subscription)
+			.ordered();
+		let item = kio::clock::timeout(TIMEOUT, reader.next_item()).await;
+		let item = item.expect("the fill is answered").unwrap().expect("a gap");
+		assert_eq!(describe(&item), format!("gap {start}..{end} not found"));
+	}
+
+	/// Take one step, or the error the publisher refused it with. [`Step::Expire`] and
+	/// [`Step::Ask`] wait nothing out here.
 	fn apply(&mut self, step: Step) -> moq_net::Result<()> {
 		match step {
 			Step::Create(key) => {
@@ -193,7 +209,7 @@ impl Publisher {
 				let pool = &self.producer.as_ref().ok_or(moq_net::Error::Closed)?.broadcast().pool;
 				pool.resize(pool.capacity());
 			}
-			Step::Expire => {}
+			Step::Expire | Step::Ask(..) => {}
 		}
 		Ok(())
 	}
@@ -1194,6 +1210,38 @@ async fn a_live_join_ignores_fresh_expired_groups() {
 		}),
 	})
 	.await;
+}
+
+/// Separate fill drops the pool forgot stay not found once an append passes them, while the keys
+/// between them, which no reader asked for, are skipped. A track keeps 64 such drops: one more
+/// joins them all into a single span, whose keys are all not found.
+#[kio::test]
+async fn an_append_skips_between_fill_drops_the_pool_forgot() {
+	for (drops, joined) in [(2, false), (64, false), (65, true)] {
+		let mut before = vec![Step::Create(1000), Step::Drop];
+		before.extend((1..=drops).map(|n| Step::Ask(3 * n, 3 * n + 1)));
+		before.extend([Step::Expire, Step::Append(2000)]);
+		let mut early: Vec<_> = match joined {
+			true => vec![format!("gap 3..{} not found", 3 * drops + 1)],
+			false => (1..=drops)
+				.map(|n| format!("gap {}..{} not found", 3 * n, 3 * n + 1))
+				.collect(),
+		};
+		early.extend(["group 1000".to_string(), "group 2000".to_string()]);
+		let early: Vec<_> = early.iter().map(String::as_str).collect();
+		check(Case {
+			name: "separate fill drops",
+			pool: expiring,
+			time: None,
+			until: None,
+			before: &before,
+			after: &[Step::Finish],
+			early: &early,
+			ordered: &[&early[..], &["end"]].concat(),
+			join: None,
+		})
+		.await;
+	}
 }
 
 /// A pool whose groups expire once nobody touched them for [`EXPIRY`].

@@ -287,6 +287,12 @@ impl Observer {
 		self.rx.borrow().map(|window| window.deadline)
 	}
 
+	/// Whether this drain has started, or on a relay with a
+	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
+	pub(crate) fn is_draining(&self) -> bool {
+		self.deadline().is_some() || self.clients().deadline().is_some()
+	}
+
 	/// Count a session until the returned guard drops, so the drain waits for it to
 	/// leave and report its end. Hand the guard to [`supervise`](crate::supervise).
 	///

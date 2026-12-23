@@ -214,6 +214,8 @@ pub struct Stats {
 #[derive(Default)]
 pub(crate) struct State {
 	pub(crate) status: Status,
+	/// Why the identity that last played was cut short.
+	pub(crate) failure: Option<String>,
 	pub(crate) catalog: Option<Arc<moq_mux::catalog::hang::Catalog>>,
 	pub(crate) stats: Stats,
 	/// Bumped on every change to the above.
@@ -293,6 +295,7 @@ impl Shared {
 				}
 				state.forget();
 			}),
+			Event::Failure(failure) => self.update(|state| state.failure = failure),
 			Event::Catalog(catalog) => self.update(|state| state.catalog = Some(Arc::new(*catalog))),
 			Event::Rendition { kind, playing } => self.update(|state| match kind {
 				Kind::Video => state.stats.video = playing,
@@ -498,6 +501,14 @@ impl Player {
 		self.shared.state.read().status.clone()
 	}
 
+	/// Why the publisher that last played was cut short, or `None` if it wasn't: a track failed
+	/// before its end, or one half's renditions all failed before their first frame. Another
+	/// publisher playing clears it. The [`status`](Self::status) stays [`Status::Offline`] after
+	/// one, as the player waits for the next publisher.
+	pub fn failure(&self) -> Option<String> {
+		self.shared.state.read().failure.clone()
+	}
+
 	/// The newest catalog of the publisher playing, as published, before [`Config::select`].
 	pub fn catalog(&self) -> Option<Arc<moq_mux::catalog::hang::Catalog>> {
 		self.shared.state.read().catalog.clone()
@@ -508,7 +519,8 @@ impl Player {
 		self.shared.state.read().stats.clone()
 	}
 
-	/// Resolves once the [`status`](Self::status), [`catalog`](Self::catalog), or
+	/// Resolves once the [`status`](Self::status), [`failure`](Self::failure),
+	/// [`catalog`](Self::catalog), or
 	/// [`stats`](Self::stats) changed since the last time it did.
 	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<()> {

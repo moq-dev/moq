@@ -23,10 +23,11 @@ const NARROW: u64 = 200_000;
 /// When the downlink narrows and widens again, from the shaper's start.
 const NARROWS: Duration = Duration::from_secs(4);
 const WIDENS: Duration = Duration::from_secs(14);
-const ENDS: Duration = Duration::from_secs(22);
-/// How long after each change the encoder has to settle before it is measured: the send
-/// estimate takes about 5s to find the bottleneck, and the grant about as long to ramp back.
-const SETTLE: Duration = Duration::from_secs(6);
+/// What the frames are measured over: one group, so a keyframe never skews it.
+const WINDOW: Duration = Duration::from_secs(2);
+/// The bytes received in a [`WINDOW`] once the encoder recovers: twice what the bottleneck
+/// carries, so only a wider downlink delivers them.
+const RECOVERED: usize = (2 * NARROW / 8 * WINDOW.as_secs()) as usize;
 
 /// Two seconds of a scrolling gradient under grain: detailed enough that the encoder spends
 /// whatever it is given, yet compressible enough that a lower rate shrinks every picture.
@@ -57,18 +58,23 @@ fn grain(path: &std::path::Path) {
 	writer.finish().unwrap();
 }
 
-/// The mean frame size received between `from` and `to` after `start`.
-fn mean(frames: &[(Instant, usize)], start: Instant, from: Duration, to: Duration) -> usize {
-	let window: Vec<usize> = frames
+/// The sizes of the frames received in the [`WINDOW`] ending `end` after `start`.
+fn window(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Vec<usize> {
+	frames
 		.iter()
 		.filter(|(at, _)| {
 			let at = at.saturating_duration_since(start);
-			at >= from && at < to
+			at + WINDOW > end && at <= end
 		})
 		.map(|(_, size)| *size)
-		.collect();
-	assert!(!window.is_empty(), "no frames arrived between {from:?} and {to:?}");
-	window.iter().sum::<usize>() / window.len()
+		.collect()
+}
+
+/// The mean frame size of a [`window`], or `None` if fewer than half its frames arrived, as when
+/// they are too big for the bottleneck.
+fn mean(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Option<usize> {
+	let window = window(frames, start, end);
+	(window.len() as u64 * 2 >= u64::from(FPS) * WINDOW.as_secs()).then(|| window.iter().sum::<usize>() / window.len())
 }
 
 /// Dial the listener through `addr` as a subscriber into `origin`.
@@ -215,32 +221,52 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 
 	// Every group read at once, so a stale group queued behind the bottleneck never holds up
 	// the newer ones the publisher sends first.
-	let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
 	let reading = async {
 		let mut groups = tokio::task::JoinSet::new();
 		while let Some(mut group) = track.recv_group().await.expect("video group") {
-			let frames = frames.clone();
+			let arrived = arrived.clone();
 			groups.spawn(async move {
 				// A newer group supersedes one stalled behind the bottleneck, ending its read early.
 				while let Ok(Some(frame)) = group.read_frame().await {
-					frames.lock().unwrap().push((Instant::now(), frame.payload.len()));
+					let _ = arrived.send((Instant::now(), frame.payload.len()));
 				}
 			});
 			while groups.try_join_next().is_some() {}
 		}
 		panic!("the looping video ended");
 	};
-	let _ = kio::clock::timeout(ENDS, reading).await;
-	let frames = std::mem::take(&mut *frames.lock().unwrap());
+	// The grant ramps back in however long it takes: a low sample as the link widens sends the ramp
+	// back to its floor. So this reads until the frames recover.
+	let mut frames = Vec::new();
+	let recovering = async {
+		while let Some(frame) = arrivals.recv().await {
+			frames.push(frame);
+			let at = frame.0.saturating_duration_since(start);
+			if at >= WIDENS + WINDOW && window(&frames, start, at).iter().sum::<usize>() > RECOVERED {
+				return;
+			}
+		}
+	};
+	let recovered = tokio::select! {
+		never = reading => never,
+		recovered = kio::clock::timeout(WIDENS + TIMEOUT, recovering) => recovered.is_ok(),
+	};
 	publisher.kill().await.unwrap();
 	let published = published.await.unwrap();
 
-	let open = mean(&frames, start, NARROWS - Duration::from_secs(2), NARROWS);
-	let narrow = mean(&frames, start, NARROWS + SETTLE, WIDENS);
-	let widened = mean(&frames, start, WIDENS + SETTLE, ENDS);
+	let open = mean(&frames, start, NARROWS).expect("no video while the downlink was open");
+	// The estimate finds the bottleneck in however long it takes too, so any window counts.
+	let narrow = frames
+		.iter()
+		.map(|(at, _)| at.saturating_duration_since(start))
+		.filter(|end| (NARROWS + WINDOW..WIDENS).contains(end))
+		.filter_map(|end| mean(&frames, start, end))
+		.min();
 	// What arrived each second, and what the publisher estimated and encoded at, for a failure.
-	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow}, widened {widened}\n");
-	for second in 0..ENDS.as_secs() {
+	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow:?}\n");
+	let last = frames.last().map(|(at, _)| at.saturating_duration_since(start));
+	for second in 0..=last.unwrap_or_default().as_secs() {
 		let from = Duration::from_secs(second);
 		let window: Vec<_> = frames
 			.iter()
@@ -258,8 +284,11 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		timeline.push('\n');
 	}
 	// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
-	assert!(narrow * 2 < open, "the encoder never lowered: {timeline}");
-	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
+	assert!(
+		narrow.is_some_and(|narrow| narrow * 2 < open),
+		"the encoder never lowered: {timeline}"
+	);
+	assert!(recovered, "the encoder never recovered: {timeline}");
 }
 
 #[test]

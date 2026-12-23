@@ -137,7 +137,6 @@ import {
 	hasGroupEnd,
 	hasIdentity,
 	hasLengthFirst,
-	hasMeta,
 	hasOrder,
 	hasProbeRtt,
 	hasRanges,
@@ -150,6 +149,7 @@ import {
 	hasTrackStream,
 	hasTracks,
 	keepsSubscribeOpen,
+	metaFormat,
 	resolvesStart,
 	updateSupported,
 	Version,
@@ -297,6 +297,8 @@ interface SubscribeEntry {
 	// A recovery's own subscription. A time probe holds its group until it can place the reader
 	// that wants it.
 	filling?: "range" | "probe";
+	// The budget in milliseconds that recovery asks under, infinite for none.
+	fillBudget?: number;
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -2729,6 +2731,11 @@ export class Subscriber {
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
 			filling: "time" in asked ? "probe" : "range",
+			// Only lite-07 carries one, and no probe does.
+			fillBudget:
+				"time" in asked || !hasRanges(this.version)
+					? Number.POSITIVE_INFINITY
+					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
@@ -3236,8 +3243,8 @@ export class Subscriber {
 			try {
 				await this.#settleTail(entry);
 			} catch (err: unknown) {
-				// The tail lost its proof: this route cannot prove the track's end, so the track ends
-				// with the error for another to resume, as the Rust subscriber gives it back.
+				// The tail lost its proof: this subscription cannot prove the track's end, so the copy ends
+				// with the error for a fresh one to resume, as the Rust subscriber gives it back.
 				const e = error(err);
 				hooks.abortTrack(entry.track, e);
 				stream.abort(e);
@@ -3278,12 +3285,14 @@ export class Subscriber {
 	// quiet for it: a browser can lose a stream's reset.
 	//
 	// A lite-07 tail that forgot runs it still owes can never settle, so it throws
-	// {@link StreamCode.Unroutable} instead.
+	// {@link StreamCode.Cancel} instead: only this subscription forgot, so the same route may still
+	// serve the rest on a fresh one. {@link StreamCode.Unroutable} would leave the readers waiting for
+	// a route change that a relay with one route never sees. Mirrors the Rust `lost_proof`.
 	async #settleTail(entry: SubscribeEntry): Promise<void> {
 		const { tail, track } = entry;
 		await tail.drain(() => this.#covered(entry) || this.#lost(entry), hooks.trackReleased(track));
 		if (this.#lost(entry)) {
-			throw new StreamError(StreamCode.Unroutable, { message: "subscription tail forgot runs it still owes" });
+			throw new StreamError(StreamCode.Cancel, { message: "subscription tail forgot runs it still owes" });
 		}
 	}
 
@@ -3894,7 +3903,7 @@ export class Subscriber {
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling !== undefined,
+				fill: entry.fillBudget,
 			});
 			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
 				entry.writers ??= new Set();
@@ -4346,7 +4355,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 	constructor(subscriber: Subscriber, path: Path.Valid, consumed: Consumed, state?: never) {
 		super(state);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
-		if (hasMeta(subscriber.version)) hooks.serveMeta(this);
+		const format = metaFormat(subscriber.version);
+		if (format) hooks.serveMeta(this, format);
 		const baseFetchGroup = wireOf(this).fetchGroup;
 		overrideBroadcastWire(this, {
 			// Only lite-07 keeps a name's stream and datagram tracks apart.

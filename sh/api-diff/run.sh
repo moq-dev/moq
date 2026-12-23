@@ -3,10 +3,11 @@
 # crates through cargo-semver-checks against crates.io, `@moq/*` packages
 # through their committed API reports against ones rendered from the source of
 # `release` (or API_DIFF_BASE), and the FFI interfaces (`moq.h` and moq-ffi's UniFFI
-# surface) as headers against the released archives. Writes
-# target/api-diff/report.md and prints it.
+# surface) as headers against the released archives. `floors` holds each package's
+# minimum Python, Rust, or JS engine to that same base (sh/api-diff/floors.py), where
+# a raised one is a break. Writes target/api-diff/report.md and prints it.
 #
-# usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi]...
+# usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi|floors]...
 #
 # --since-minor includes additions since the last breaking cut, including new surfaces.
 # --changed=BASE diffs only the surfaces the branch's diff since BASE can change
@@ -27,7 +28,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi]..."
+usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi|floors]..."
 minor=
 cut=
 deny=
@@ -38,14 +39,14 @@ for arg in "$@"; do
         --since-minor) cut=1 ;;
         --deny) deny=1 ;;
         --changed=?*) changed=${arg#--changed=} ;;
-        rust | js | ffi) backends+=("$arg") ;;
+        rust | js | ffi | floors) backends+=("$arg") ;;
         *)
             echo "$usage" >&2
             exit 2
             ;;
     esac
 done
-((${#backends[@]})) || backends=(rust js ffi)
+((${#backends[@]})) || backends=(rust js ffi floors)
 
 cd "$(git rev-parse --show-toplevel)"
 root=$PWD
@@ -81,6 +82,14 @@ fi
 # Whether a scoped run covers this backend's surface `name`.
 wanted() {
     [[ -z "$changed" || -v "scoped[$1 $2]" ]]
+}
+
+# The backends that read the baseline's source need its commit.
+require_base() {
+    git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
+        echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
+        exit 1
+    }
 }
 
 summary=$out/summary.md
@@ -443,10 +452,7 @@ semver_body() {
 # a change to the renderer never reads as a change to the API. `just check`
 # checks the committed reports against the code on every PR.
 js() {
-    git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
-        echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
-        exit 1
-    }
+    require_base
     local manifest dir name file entry surface key cache staged
     # The baseline depends only on the base's source and this checkout's renderer and its
     # install, so a persistent runner keeps one per pair and renders again only when either
@@ -531,6 +537,21 @@ ffi() {
     done <"$out/ffi/surfaces.tsv"
 }
 
+# Each published package's minimum runtime or toolchain; one row when none moved.
+floors() {
+    require_base
+    # Captured first, since a process substitution's failure would not stop the run.
+    local moved surface baseline result
+    moved=$(python3 sh/api-diff/floors.py "$base")
+    if [[ -z "$moved" ]]; then
+        row "runtime floors" "$base" unchanged
+        return
+    fi
+    while IFS=$'\t' read -r surface baseline result; do
+        row "$surface" "$baseline" "$result"
+    done <<<"$moved"
+}
+
 for backend in "${backends[@]}"; do
     echo "api-diff: $backend" >&2
     "$backend"
@@ -568,6 +589,6 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 if [[ -n "$deny" ]] && grep -q '| break |$' "$summary"; then
-    echo "api-diff: a published API changed; backports must keep it" >&2
+    echo "api-diff: a published API or runtime floor changed incompatibly; backports must keep it" >&2
     exit 1
 fi

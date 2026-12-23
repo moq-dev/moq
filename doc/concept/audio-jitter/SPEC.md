@@ -629,7 +629,7 @@ and speaker. The output latency is the most the device reported over the last
 
 | | Placed at | `output` |
 | --- | --- | --- |
-| Browser | `getOutputTimestamp()`, the context time sounding at a page instant, against which the clock is paired at the greatest offset, falling 0.1 ms a report | `baseLatency` plus the peak `outputLatency` |
+| Browser | `getOutputTimestamp()`, the context time sounding at a page instant, no later than `outputLatency` behind `currentTime` since Safari's timestamp leaves that latency out, against which the clock is paired at the greatest offset, falling 0.1 ms a report | `baseLatency` plus the peak `outputLatency` |
 | Native | the callback's playback timestamp | the host's reported delay plus one device period |
 
 A fixed browser delay is still taken literally, and a fixed native delay is
@@ -641,19 +641,17 @@ The **target** has no separate rise or fall limiter. Subscriptions, buffer
 sizes and the speaker clock use it immediately. A newly unmuted output needs
 its full lead even when video has been playing closer to live.
 
-During automatic browser playback, video absorbs a rise of up to 500 ms by
-playing at 90% speed until it reaches the target while audio is still cold.
-Once audio is established, video takes any increase in device latency immediately
-because the ring renders further ahead. The remaining rise can ease only within
-the ring's stretch bound (including lookahead unless stretch is zero), up to
-500 ms. Each change counts from
-the delay already reached, even if the previous target was higher. This trades
-a brief lead over newly joined audio for continuous motion. A fall eases the same
-way at 110% speed, within the same bounds, so the frames parked for the old delay
-play out in turn instead of all at once. Larger moves, startup, a new timeline
-and explicit delay changes take effect immediately. Native parity for this
-pacing and same-path handoff belongs in `moq_mux::sync` alongside
-[`moq_audio::playout`](https://doc.moq.dev/lib/rs/moq-audio).
+In automatic playback, both native and browser video slow to 90% speed to
+absorb a rise of up to 500 ms. On a cold Bluetooth join the picture briefly
+leads the new audio while it builds up that delay. Once audio is sounding,
+video takes any increase in device latency immediately because the ring
+renders further ahead. The remaining rise can ease only within the ring's
+stretch bound (including lookahead unless stretch is zero), up to 500 ms.
+A second rise starts from the delay already reached.
+
+Native video takes a fall immediately. Browser video speeds up to 110% within
+the same bounds so queued frames play out in turn. Larger moves, startup,
+a new timeline and explicit delay changes take effect immediately.
 
 The asymmetry a playout target needs falls out of the shape rather than being
 dialled in. An underrun is an audible glitch and excess buffer is latency nobody

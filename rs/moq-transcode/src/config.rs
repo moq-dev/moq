@@ -10,12 +10,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::Ladder;
 
 /// An audio target offered for each language and label in the source catalog.
-/// AAC requires a platform encoder on macOS or Windows. Linux supports Opus and uncompressed
-/// PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
+/// AAC uses the platform encoder on macOS and Windows, and a pure-Rust one elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioRung {
-	/// Output codec. AAC requires a platform encoder.
+	/// Output codec.
 	pub codec: moq_audio::encode::Codec,
 	/// Target bits per second, or the encoder's default.
 	pub bitrate: Option<moq_net::bandwidth::Rate>,
@@ -103,8 +102,8 @@ pub struct Config {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Decoder {
-	/// The decoder implementation. The default prefers hardware and falls back to OpenH264 when
-	/// enabled (H.264 only; H.265 sources need a hardware decoder).
+	/// The decoder implementation. The default prefers hardware and falls back to
+	/// software (H.264 only; H.265 sources need a hardware decoder).
 	pub backend: moq_video::decode::Backend,
 
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
@@ -122,7 +121,7 @@ pub struct Decoder {
 #[non_exhaustive]
 pub struct Encoder {
 	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
-	/// macOS, Media Foundation on Windows) and falls back to OpenH264 when enabled.
+	/// macOS, Media Foundation on Windows) and falls back to software for H.264.
 	pub backend: moq_video::encode::Backend,
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).

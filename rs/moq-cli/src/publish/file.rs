@@ -182,8 +182,8 @@ impl Video {
 		config.device = crate::device(&args.vaapi_device, &args.v4l2_encoder);
 		let mut options = moq_video::encode::Options::new(config);
 		options.bandwidth = bandwidth;
-		// The captured size keeps the recent past. The smallest scaled rendition encodes only
-		// while watched; rungs above it encode what is written while funded (moq-dev/moq#12782).
+		// Published alone, the file keeps the recent past. In a ladder every rung, the file's own
+		// size included, encodes only while watched.
 		options.retain = args.video == Mode::On;
 		let mut renditions = args.renditions.clone();
 		renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
@@ -368,3 +368,6 @@ impl Speaker {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

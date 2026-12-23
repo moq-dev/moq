@@ -1169,6 +1169,21 @@ struct BucketTier {
 	/// This drain's ending rows, folded into `ended` once published.
 	#[serde(skip)]
 	ending: Vec<(Path, Presence)>,
+	/// Each listed path's lifetimes that closed on an earlier drain, while a later
+	/// one keeps the path listed: a reader sees no gap between them, so the row
+	/// must not start over.
+	#[serde(skip)]
+	ended_paths: HashMap<Path, ClosedPath>,
+	/// This drain's closing path rows, folded into `ended_paths` once published.
+	#[serde(skip)]
+	ending_paths: Vec<(Path, ClosedPath)>,
+}
+
+/// What a path's closed lifetimes counted, as its row carries it.
+#[derive(Default)]
+struct ClosedPath {
+	publisher: Traffic,
+	subscriber: Traffic,
 }
 
 /// One path's entry on a bucket track; serializes as a [`Usage`](crate::Usage)
@@ -1241,17 +1256,24 @@ impl BucketTrack {
 			add(&mut tier.folded);
 		}
 		if publisher || subscriber {
+			let row = ClosedPath {
+				publisher: path_row(entry.publisher),
+				subscriber: path_row(entry.subscriber),
+			};
 			tier.paths.entries.push((
 				entry.path.clone(),
 				PathUsage {
-					publisher: publisher.then_some(path_row(entry.publisher)),
-					subscriber: subscriber.then_some(path_row(entry.subscriber)),
+					publisher: publisher.then_some(row.publisher),
+					subscriber: subscriber.then_some(row.subscriber),
 					announced: crate::Announced {
 						publisher: entry.announced.publisher.map(unix_millis),
 						subscriber: entry.announced.subscriber.map(unix_millis),
 					},
 				},
 			));
+			if entry.closed {
+				tier.ending_paths.push((entry.path.clone(), row));
+			}
 		}
 	}
 
@@ -1299,7 +1321,13 @@ impl BucketTrack {
 			});
 			// A label's ended rows count while it stays listed, and leave with it.
 			let BucketTier {
-				labels, ended, ending, ..
+				paths,
+				labels,
+				ended,
+				ending,
+				ended_paths,
+				ending_paths,
+				..
 			} = tier;
 			ended.retain(|label, _| labels.entries.binary_search_by(|row| row.0.cmp(label)).is_ok());
 			for (label, presence) in &mut labels.entries {
@@ -1309,6 +1337,26 @@ impl BucketTrack {
 			}
 			for (label, presence) in ending.drain(..) {
 				ended.entry(label).or_default().add(presence);
+			}
+			// Likewise a path's closed lifetimes, until the first drain without it. A side
+			// that counted in one stays listed as long as the path does (see `SlotState`).
+			ended_paths.retain(|path, closed| {
+				let Ok(index) = paths.entries.binary_search_by(|row| row.0.cmp(path)) else {
+					return false;
+				};
+				let row = &mut paths.entries[index].1;
+				if let Some(publisher) = &mut row.publisher {
+					publisher.add(closed.publisher);
+				}
+				if let Some(subscriber) = &mut row.subscriber {
+					subscriber.add(closed.subscriber);
+				}
+				true
+			});
+			for (path, row) in ending_paths.drain(..) {
+				let closed = ended_paths.entry(path).or_default();
+				closed.publisher.add(row.publisher);
+				closed.subscriber.add(row.subscriber);
 			}
 		}
 		if let Err(err) = self.snapshot.update(&self.body, stamp) {
@@ -1766,6 +1814,8 @@ pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 
 #[cfg(test)]
 mod tests {
+	mod path_lifetime;
+
 	/// The group budget every stats track has under test, small enough that a test
 	/// overflows it with a handful of paths.
 	pub(super) const MAX_GROUP_BYTES: u64 = 64 * 1024;

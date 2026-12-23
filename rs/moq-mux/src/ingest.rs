@@ -2,8 +2,12 @@
 
 use std::{task::Poll, time::Duration};
 
+/// `moq_net::session::Limits::default().live_edges`, which only exists with moq-net's `async`
+/// feature; a test holds the two equal.
+const LIVE_EDGES: u64 = 256 << 20;
+
 /// How a gateway publishes what it ingests: the media tracks' max age, the allocator they
-/// claim on, and how long a cleanly ended broadcast stays up.
+/// claim on, what their newest groups may hold, and how long a cleanly ended broadcast stays up.
 ///
 /// RTMP, SRT, RTSP, and WebRTC each take one per ingest, so the same knobs mean the same thing
 /// across them.
@@ -24,6 +28,20 @@ pub struct Ingest {
 	/// co-resident encoder targets what is left. Defaults to unlimited; see
 	/// [`catalog::Config::with_bandwidth`](crate::catalog::Config::with_bandwidth).
 	pub bandwidth: moq_net::bandwidth::Allocator,
+
+	/// Bytes the newest group of every track one publisher sends may hold in all, plus the frame
+	/// being written. Defaults to 256 MiB, a native session's `session::Limits::live_edges`.
+	///
+	/// Each publisher a gateway accepts or dials gets a budget of its own, so clones share the
+	/// limit's value and never its bytes. A publisher past it loses its own cached frames, never
+	/// another's, and keeps publishing. A pool with a floor
+	/// ([`cache::Config::with_floor`](moq_net::cache::Config::with_floor)) bills the publisher's
+	/// floors here too, and gives up their protection first.
+	///
+	/// `None` keeps whatever budget the caller's origin handle already has, such as one several
+	/// publishers share through
+	/// [`origin::Producer::with_live_edges`](moq_net::origin::Producer::with_live_edges).
+	pub live_edges: Option<u64>,
 
 	/// How long a broadcast whose source ended cleanly stays up, so a subscriber that
 	/// arrives after the end still gets the tail. Defaults to [`Linger::DEFAULT`](crate::Linger::DEFAULT);
@@ -54,6 +72,7 @@ impl Default for Ingest {
 			echo: None,
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
+			live_edges: Some(LIVE_EDGES),
 			linger: crate::Linger::DEFAULT,
 			stop: Stop::default(),
 		}

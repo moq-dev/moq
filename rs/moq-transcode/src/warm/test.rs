@@ -49,7 +49,7 @@ async fn a_churning_ladder_leaves_only_its_last_encoders_to_open() {
 
 	let sink = Sink::open(&opening.config).await.unwrap();
 	assert!(
-		overtaken.opened(sink, opening.color).is_err(),
+		overtaken.opened(sink, opening.color).is_some(),
 		"a retired rung kept an encoder"
 	);
 	for slot in &ladder {
@@ -69,7 +69,7 @@ async fn retired_encoders_close_before_others_open() {
 	let (old, new) = (Slot::new(), Slot::new());
 	assert!(old.begin());
 	let sink = Sink::open(&encoder().config).await.unwrap();
-	assert!(old.opened(sink, color()).is_ok());
+	assert!(old.opened(sink, color()).is_none());
 
 	warmer.encoders([(new.clone(), encoder())]);
 	warmer.retire(&old);
@@ -92,10 +92,10 @@ async fn a_session_ahead_of_the_warmer_opens_its_own() {
 
 	// What the session leaves is there for the next one, until the rung retires.
 	let sink = Sink::open(&encoder().config).await.unwrap();
-	assert!(slot.park(sink, color()).is_ok());
+	assert!(slot.park(sink, color()).is_none());
 	let (sink, _) = slot.claim().await.expect("the parked encoder");
 	warmer.retire(&slot);
-	assert!(slot.park(sink, color()).is_err(), "a retired rung kept an encoder");
+	assert!(slot.park(sink, color()).is_some(), "a retired rung kept an encoder");
 	assert!(slot.claim().await.is_none());
 }
 

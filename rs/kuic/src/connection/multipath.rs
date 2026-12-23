@@ -2029,8 +2029,7 @@ impl Conn<One> {
 			idle_timeout,
 			ping_interval,
 			keep_alive_jitter,
-			stale,
-			heard,
+			liveness,
 			mut timers,
 			authentication_failures,
 			early_1rtt,
@@ -2094,7 +2093,7 @@ impl Conn<One> {
 				local_ip,
 				pacing: timers.get(Timer::Pacing),
 				peer: PeerValidation::Validated,
-				..ManyPath::new(heard)
+				..ManyPath::new(liveness.heard)
 			},
 		};
 		timers.stop(Timer::Pacing);
@@ -2139,8 +2138,7 @@ impl Conn<One> {
 			idle_timeout,
 			ping_interval,
 			keep_alive_jitter,
-			stale,
-			heard,
+			liveness,
 			timers,
 			authentication_failures,
 			early_1rtt,

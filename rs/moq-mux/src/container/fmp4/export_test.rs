@@ -3766,3 +3766,67 @@ async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::c
 	}
 	let _finished = import.finish().unwrap();
 }
+
+/// The `mdhd` language states the catalog's, or else a passed-through source's own, and `und`
+/// rather than the zero that reads as English.
+#[tokio::test(start_paused = true)]
+async fn mdhd_states_the_catalog_language() {
+	use hang::catalog::{AudioCodec, AudioConfig, Container, VideoCodec, VideoConfig};
+
+	fn language(init: &Bytes) -> String {
+		let mut cursor = Cursor::new(init.as_ref());
+		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
+			if let mp4_atom::Any::Moov(moov) = atom {
+				return moov.trak[0].mdia.mdhd.language.clone();
+			}
+		}
+		panic!("no moov");
+	}
+	let cmaf = |mut trak: mp4_atom::Trak, language: &str| {
+		trak.mdia.mdhd.language = language.into();
+		Container::Cmaf {
+			init: super::encode_init(None, vec![trak], Vec::new()).unwrap(),
+		}
+	};
+
+	// The source's `mdhd` when the rendition is CMAF, the catalog's `lang`, and what is written.
+	for (source, lang, written) in [
+		(None, Some("en"), "eng"),
+		(None, Some("es"), "spa"),
+		(None, Some("es-419"), "spa"),
+		(None, None, "und"),
+		(Some("ger"), Some("es-419"), "spa"),
+		(Some("ger"), None, "ger"),
+		(Some("und"), None, "und"),
+		(Some(""), None, "und"),
+		(Some(""), Some("fr"), "fra"),
+		(Some("eng"), Some("x-dub"), "und"),
+	] {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		if let Some(source) = source {
+			config.container = cmaf(super::synthesize_audio_trak(1, 48_000, &config).unwrap(), source);
+		}
+		config.lang = lang.map(str::to_owned);
+
+		let muxed = super::Muxer::audio(&config).unwrap().init().unwrap().unwrap();
+		assert_eq!(language(&muxed), written, "muxer: {source:?} {lang:?}");
+
+		let live = Live::new(".audio", |catalog, name| {
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
+		});
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+		let init = chunk_now(&mut exporter).await.init().expect("the init comes first");
+		assert_eq!(language(&init), written, "export: {source:?} {lang:?}");
+	}
+
+	// Video has no catalog language.
+	for (source, written) in [(None, "und"), (Some(""), "und"), (Some("jpn"), "jpn")] {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		(config.coded_width, config.coded_height) = (Some(320), Some(240));
+		if let Some(source) = source {
+			config.container = cmaf(super::synthesize_video_trak(1, 90_000, &config, None).unwrap(), source);
+		}
+		let init = super::Muxer::video(&config).unwrap().init().unwrap().unwrap();
+		assert_eq!(language(&init), written, "{source:?}");
+	}
+}

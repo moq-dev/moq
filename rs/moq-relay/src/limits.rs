@@ -189,7 +189,8 @@ pub struct Quic {
 	)]
 	pub send_window: std::num::NonZeroU64,
 	/// How long a peer link may go unheard before a PING probes it, in place of `[quic]`'s; the
-	/// link counts as stale, and its routes drain, once unheard for twice it. Unset (the
+	/// link counts as stale, and its routes drain, once unheard, or on QUIC not acknowledging, for
+	/// twice it. Unset (the
 	/// default) keeps `[quic]`'s cadence.
 	#[usage(
 		long = "limits-peer-quic-ping-interval",

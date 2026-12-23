@@ -1,8 +1,14 @@
 import { afterAll, expect, mock, onTestFinished, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
+import { accept } from "../../net/src/connection/index.ts";
+import * as Lite from "../../net/src/lite/index.ts";
+import { createMockTransportPair } from "../../net/src/mock.ts";
+import { refusedIndicator } from "./ui/components/refused-indicator.ts";
+import { fake, stubDocument } from "./ui/dom.test-util.ts";
+import { observeIndicators } from "./ui/indicators.ts";
 
 // Stand-ins for the DOM globals the element touches: the base class, the registry it writes to,
 // and, once constructed, the observers it attaches and the nodes it creates.
@@ -166,5 +172,61 @@ test("one lent connection drives several elements, and closing one leaves it to 
 	} finally {
 		a.close();
 		b.close();
+	}
+});
+
+test("the notice's Retry button redials the connection in use, the element's own or a lent one", async () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const settle = () => clock.advance(Duration.ZERO);
+	const { default: MoqWatch } = await import("./element.ts");
+	const { Connection } = await import("@moq/net");
+	const { Effect } = await import("@moq/signals");
+	const url = new URL("https://retry.test/");
+	let up = false;
+	const dials: string[] = [];
+	using _transport = stubGlobals({
+		WebSocket: undefined,
+		WebTransport: function StubWebTransport(target: string | URL) {
+			dials.push(new URL(target).pathname);
+			const pair = createMockTransportPair(Lite.ALPN_06);
+			if (up) void accept({ transport: pair.server, url });
+			else pair.server.close({ closeCode: 0, reason: "unreachable" });
+			return pair.client;
+		},
+	});
+	using _document = stubDocument();
+
+	const el = new MoqWatch();
+	const lent = new Connection({ url: new URL("/lent", url), share: false });
+	const effect = new Effect();
+	try {
+		const notice = fake(refusedIndicator(effect, el, observeIndicators(effect, el)));
+		el.url = new URL("/own", url).href;
+		el.connectedCallback();
+		for (const path of ["/own", "/lent"]) {
+			up = false;
+			if (path === "/lent") el.connection = lent;
+			await settle();
+			expect(notice.shown("span")?.textContent).toBe("Could not connect");
+			dials.length = 0;
+
+			// Still down: one attempt, and the notice returns.
+			notice.shown("button")?.dispatchEvent(new Event("click"));
+			await settle();
+			expect(dials).toEqual([path]);
+			expect(notice.shown("button")).toBeDefined();
+
+			up = true;
+			notice.shown("button")?.dispatchEvent(new Event("click"));
+			await settle();
+			expect(dials).toEqual([path, path]);
+			expect(el.connection.status.peek()).toBe("connected");
+			expect(notice.style.display).toBe("none");
+		}
+	} finally {
+		effect.close();
+		el.close();
+		lent.close();
 	}
 });
