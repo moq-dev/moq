@@ -15,18 +15,22 @@ fn a_mis_shaped_text_section_refuses_the_catalog() {
 	assert_eq!(serde_json::to_string(&catalog).unwrap(), r#"{"scte35":{"spliceId":7}}"#);
 }
 
-/// A publisher from before `sync` writes its clock at the root or under `media`: those keys are
-/// dropped rather than refusing the catalog, and are never written back.
+/// A publisher from before `sync` writes its clock at the root or under `media`, and may carry a
+/// root `archive`: those keys are dropped rather than refusing the catalog, and are never written
+/// back.
 #[test]
 fn an_older_clock_is_dropped() {
 	for older in [
 		r#""clock":{"wall":1000,"timescale":1000000}"#,
 		r#""media":{"clock":{"wall":1000},"join":{"interval":2000}}"#,
+		// What the `moq` CLI 0.14.20 writes.
+		r#""archive":{"track":"timeline.z","timescale":1000}"#,
 	] {
 		let json = format!(r#"{{{older},"audio":{{"renditions":{{}}}},"scte35":{{"spliceId":7}}}}"#);
 		let catalog = serde_json::from_str::<Catalog<Extra>>(&json).expect(older);
 		assert_eq!(catalog.ext.get("clock"), None);
 		assert_eq!(catalog.ext.get("media"), None);
+		assert_eq!(catalog.ext.get("archive"), None);
 		assert_eq!(catalog.sync, Default::default(), "an older clock is not read as sync's");
 		assert_eq!(serde_json::to_string(&catalog).unwrap(), r#"{"scte35":{"spliceId":7}}"#);
 	}
@@ -67,17 +71,17 @@ fn set_refuses_reserved_names() {
 	assert_eq!(extra.len(), 1);
 }
 
-/// Removing a section, or an older clock on decode, leaves the others where they were, so a
+/// Removing a section, or a retired one on decode, leaves the others where they were, so a
 /// republished catalog keeps its text.
 #[test]
 fn removing_keeps_the_order() {
-	let json = r#"{"zeta":1,"clock":{"wall":1},"alpha":2,"media":{},"mid":3,"beta":4}"#;
+	let json = r#"{"zeta":1,"clock":{"wall":1},"alpha":2,"media":{},"mid":3,"archive":{"track":"timeline.z","timescale":1000},"beta":4}"#;
 	let mut extra: Extra = serde_json::from_str(json).unwrap();
 	let names = |extra: &Extra| extra.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
 	let before = names(&extra);
 	assert_eq!(before.len(), 4);
 	let decoded: Extra = serde_json::from_str(r#"{"zeta":1,"alpha":2,"mid":3,"beta":4}"#).unwrap();
-	assert_eq!(before, names(&decoded), "dropping the older clock moved a section");
+	assert_eq!(before, names(&decoded), "dropping a retired section moved a section");
 
 	let first = extra.get(&before[0]).cloned();
 	assert!(first.is_some());
