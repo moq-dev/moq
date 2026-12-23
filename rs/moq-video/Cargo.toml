@@ -349,6 +349,8 @@ klaw = { workspace = true }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }
+# `fuzz::ProbeTarget`, to disable a rung from its own grant as a probing session would.
+moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }

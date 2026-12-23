@@ -173,8 +173,9 @@ Public entry points:
   frames; given the next lower rendition as `Options::lower`, it is a simulcast
   rung that stops encoding while the grant cannot fund it and resumes on a
   keyframe. While nobody watches, it closes its encoder unless
-  `Options::retain` keeps a rendition with no lower one encoding. `finish()`
-  drains the encoder and returns a `Finished` that keeps the track published.
+  `Options::retain` keeps it encoding, which a rung does only while its grant
+  funds it. `finish()` drains the encoder and returns a `Finished` that keeps
+  the track published.
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 

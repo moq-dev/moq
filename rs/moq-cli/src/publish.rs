@@ -68,7 +68,8 @@ pub struct EncodeArgs {
 
 	/// Also publish a smaller rendition as `video/NAME`, scaled from each frame to
 	/// SCALE of its pixels (0.25 is half the width and height). Repeatable. Each one encodes only
-	/// while watched, and under congestion the smallest keeps playing while larger ones pause.
+	/// while watched, or from startup for `import raw` without `--demand`. Under congestion the
+	/// smallest keeps playing while larger ones pause.
 	#[usage(long = "rendition", value_name = "NAME=SCALE")]
 	pub renditions: Vec<moq_video::encode::Rendition>,
 

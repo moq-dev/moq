@@ -37,8 +37,9 @@
 //!     following the connection's bandwidth grant between frames when
 //!     `encode::Options::bandwidth` carries the connection's allocator (the
 //!     default holds the configured bitrate). While nobody subscribes, a
-//!     rendition with no `encode::Options::lower` drops writes and closes its
-//!     encoder. The next viewer starts a fresh group on a keyframe.
+//!     rendition drops writes and closes its encoder, unless
+//!     `encode::Options::retain` keeps its recent past for late viewers. The
+//!     next viewer starts a fresh group on a keyframe.
 //!   - [`encode::Encoder`] encodes without publishing, and
 //!     [`encode::Publisher`] publishes frames you encoded yourself.
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to

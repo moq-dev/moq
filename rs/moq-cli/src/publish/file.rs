@@ -184,8 +184,7 @@ impl Video {
 		config.device = crate::device(&args.encode.vaapi_device, &args.encode.v4l2_encoder);
 		let mut options = moq_video::encode::Options::new(config);
 		options.bandwidth = bandwidth;
-		// Published alone, the file keeps the recent past unless `--demand` is set. In a ladder
-		// every rung, the file's own size included, encodes only while watched.
+		// Every rendition keeps the recent past unless `--demand` is set.
 		options.retain = !args.demand;
 		let mut renditions = args.encode.renditions.clone();
 		renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
@@ -214,7 +213,6 @@ impl Video {
 			if let Some(rendition) = rendition {
 				rung.config = rendition.config(&options.config)?;
 				rung.track = Some(rendition.track());
-				rung.retain = false;
 			}
 			rung.lower = producers.last().map(moq_video::encode::Producer::rung);
 			let producer = moq_video::encode::Producer::new(broadcast, catalog.clone(), rung)

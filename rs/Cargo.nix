@@ -22906,6 +22906,11 @@ rec {
             packageId = "libc";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "pollster";
             packageId = "pollster";
           }

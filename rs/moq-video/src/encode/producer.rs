@@ -44,14 +44,15 @@ pub struct Options {
 	/// renditions keep their share, and it resumes on a keyframe once the grant recovers. It takes
 	/// the track priority one below the lower rendition's, so the allocator fills that one first.
 	/// Needs a [`bandwidth`](Self::bandwidth) to follow, and a ceiling above the lower one's.
-	/// While nobody watches it, it closes its encoder but still follows the grant, so the catalog
-	/// keeps saying whether the connection could fund it.
+	/// While nobody watches it, it still follows the grant, so the catalog keeps saying whether the
+	/// connection could fund it, but closes its encoder unless it [retains](Self::retain).
 	pub lower: Option<Rung>,
 	/// Encode frames written while nobody watches, so a late viewer or fetch finds the recent
 	/// past in the track's cache, as an always-on capture does.
 	///
 	/// Off by default: an unwatched rendition drops what is written and closes its encoder until
-	/// the next viewer. One with a [`lower`](Self::lower) rendition ignores this and always does.
+	/// the next viewer. One with a [`lower`](Self::lower) rendition still follows its grant while
+	/// retaining, so it keeps nothing written while the connection cannot fund it.
 	pub retain: bool,
 }
 
@@ -118,8 +119,8 @@ enum Encoding {
 ///
 /// While nobody watches, writes close the encoder and leave the rendition advertised, unless it
 /// [retains](Options::retain) the recent past. The first write with a viewer reopens on a keyframe
-/// at the current grant. An unwatched [simulcast rung](Options::lower) keeps following its share
-/// without an encoder, so one disabled under congestion is advertised again once it is funded.
+/// at the current grant. An unwatched [simulcast rung](Options::lower) keeps following its share,
+/// so one disabled under congestion is advertised again once it is funded.
 ///
 /// The `async` methods are not cancel-safe, as [`Sink`]'s are not: a cancelled one leaves the
 /// encoder refusing every later call, so drop the producer instead.
@@ -421,7 +422,7 @@ impl Producer {
 	/// Takes the frame as anything that can become an [`Arc`], like [`Sink::encode`], so a
 	/// source fanning one frame out to a ladder hands each rung a clone of the handle.
 	pub async fn write(&mut self, frame: impl Into<Arc<Frame>>) -> Result<(), Error> {
-		if self.retain && self.lower.is_none() {
+		if self.retain {
 			return self.write_captured(frame.into()).await;
 		}
 		if !self.demand.wanted() {
@@ -455,8 +456,11 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Capture selects its own frames, retaining the always-on source's recent past even
-	/// without viewers. Only that retained history is encoded at the ceiling.
+	/// Encode whether or not anyone watches, for a [retained](Options::retain) rendition and for
+	/// a capture, which selects its own frames.
+	///
+	/// History nobody watches is encoded at the ceiling, except a simulcast rung's: its share
+	/// decides whether it encodes at all, so it follows the grant throughout.
 	pub(super) async fn write_captured(&mut self, frame: Arc<Frame>) -> Result<(), Error> {
 		if self.lower.is_none() && !self.demand.wanted() {
 			if std::mem::take(&mut self.watched) {
