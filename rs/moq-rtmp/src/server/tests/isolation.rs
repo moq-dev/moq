@@ -5,7 +5,7 @@ use super::*;
 const PEER: &str = "127.0.0.1:1935";
 
 /// A client's pending publish and the client's end of its connection.
-async fn pending() -> (Publish<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+pub(super) async fn pending() -> (Publish<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
 	let (mut client, server) = tokio::io::duplex(64 * 1024);
 	let request = tokio::select! {
 		request = Request::handshake(server, PEER.parse().unwrap()) => request.unwrap(),
@@ -41,7 +41,7 @@ async fn protect(
 }
 
 /// AAC whose timestamps restart partway, which the import refuses.
-fn rewind() -> Vec<Relayed> {
+pub(super) fn rewind() -> Vec<Relayed> {
 	[
 		(0, &[0xaf, 0, 0x12, 0x10][..]),
 		(0, &[0xaf, 1, 0]),
@@ -78,7 +78,7 @@ async fn a_hangup_before_open_resolves_closed() {
 #[tokio::test(start_paused = true)]
 async fn open_yields_what_closed_read() {
 	let (mut publish, mut client) = pending().await;
-	client.write_all(&crate::metadata::cue_point_packet()).await.unwrap();
+	client.write_all(&peer::data(&peer::cue_point())).await.unwrap();
 	let watched = kio::clock::timeout(Duration::from_secs(1), publish.closed()).await;
 	assert!(watched.is_err(), "the client is still there: {watched:?}");
 
@@ -93,7 +93,7 @@ async fn open_yields_what_closed_read() {
 #[tokio::test(start_paused = true)]
 async fn forward_relays_what_closed_read() {
 	let (mut publish, mut client) = pending().await;
-	client.write_all(&crate::metadata::cue_point_packet()).await.unwrap();
+	client.write_all(&peer::data(&peer::cue_point())).await.unwrap();
 	let watched = kio::clock::timeout(Duration::from_secs(1), publish.closed()).await;
 	assert!(watched.is_err(), "the client is still there: {watched:?}");
 

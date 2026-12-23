@@ -1,5 +1,4 @@
 use kodecs_rtmp::amf0::{Amf0Value, Values};
-use kodecs_rtmp::sessions::StreamMetadata;
 
 /// The rates an `onMetaData` states, all the FLV importer reads: it takes the rest from the sequence
 /// headers.
@@ -22,17 +21,6 @@ impl Rates {
 			video,
 			audio,
 		})
-	}
-
-	/// The rates of a description the client session read, which rounds the bitrates down to whole
-	/// kilobits and saturates one too large.
-	pub(crate) fn of(metadata: &StreamMetadata) -> Option<Self> {
-		let bitrate = |kbps: Option<u32>| kbps.filter(|kbps| *kbps < u32::MAX).map(f64::from);
-		Self::new(
-			metadata.video_frame_rate.map(f64::from),
-			bitrate(metadata.video_bitrate_kbps),
-			bitrate(metadata.audio_bitrate_kbps),
-		)
 	}
 
 	/// The FLV script tag body stating them.
@@ -105,22 +93,6 @@ impl Drop for Dropped {
 			tracing::warn!(path = %self.path, count = self.count, "RTMP metadata discard summary");
 		}
 	}
-}
-
-/// An `onCuePoint` AMF0 data message on stream 1, as an encoder serializes it.
-#[cfg(test)]
-pub(crate) fn cue_point_packet() -> Vec<u8> {
-	let message = kodecs_rtmp::messages::RtmpMessage::Amf0Data {
-		values: vec![
-			Amf0Value::Utf8String("onCuePoint".into()),
-			Amf0Value::Object([("name".to_string(), Amf0Value::Utf8String("ad".into()))].into()),
-		],
-	};
-	let payload = message
-		.into_message_payload(kodecs_rtmp::time::RtmpTimestamp::new(0), 1)
-		.unwrap();
-	let mut serializer = kodecs_rtmp::chunk_io::ChunkSerializer::new();
-	serializer.serialize(&payload, false, false).unwrap().bytes
 }
 
 #[cfg(test)]

@@ -38,26 +38,23 @@ use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
+use kodecs_rtmp::FourCcSupport;
 use kodecs_rtmp::amf0::Amf0Value;
-use kodecs_rtmp::handshake::{Handshake, HandshakeError, HandshakeStep, PeerType};
-use kodecs_rtmp::sessions::{FourCcSupport, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
+use kodecs_rtmp::server as rtmp;
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_mux::select;
 use moq_net::origin;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::Result;
 use crate::dial::{Forward, Message, MessageKind};
 use crate::flv;
-use crate::session::ServerSession;
+use crate::wire::{READ_BUFFER, Wire};
 use rand::RngExt;
-
-/// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
-const READ_BUFFER: usize = 16 * 1024;
 
 /// How long a connection has to finish the handshake and issue its `publish` or
 /// `play` before it is dropped. Bounds the lifetime (and socket / `pending` slot)
@@ -139,6 +136,15 @@ impl Capabilities {
 			video,
 			audio,
 		}
+	}
+
+	/// What a client said it can play in its `connect`.
+	fn advertised(connect: &rtmp::Connect) -> Self {
+		Self::new(
+			connect.caps_ex,
+			connect.video_fourccs.clone(),
+			connect.audio_fourccs.clone(),
+		)
 	}
 
 	/// Push sends one rendition per kind. An ingest's explicit list replaces
@@ -393,7 +399,7 @@ impl Server {
 										}
 										_ => Conn(Transport::Plain(stream)),
 									};
-									accept_until_request(conn, peer, advertised_connect_properties).await
+									anyhow::Ok(accept_until_request(conn, peer, advertised_connect_properties()).await?)
 								})
 								.await;
 								match outcome {
@@ -513,12 +519,11 @@ impl<S: Stream> Request<S> {
 	/// does. `peer` is the remote address, used for logging and [`Request::peer`].
 	///
 	/// Returns `Ok(None)` if the client disconnects before issuing `publish` or
-	/// `play`, or withdraws it in the same read. The handshake must finish in five seconds; wrap the call in
-	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
+	/// `play`, or withdraws it in the same read with no media or data in between. The handshake
+	/// must finish in five seconds; wrap the call in [`kio::clock::timeout`] to also bound the
+	/// wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
-		accept_until_request(stream, peer, advertised_connect_properties)
-			.await
-			.map_err(crate::Error::session)
+		accept_until_request(stream, peer, advertised_connect_properties()).await
 	}
 
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
@@ -566,17 +571,8 @@ impl<S: Stream> Request<S> {
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
 /// your own transport when built via [`Request::handshake`].
 pub struct Publish<S = Conn> {
-	stream: S,
-	session: ServerSession,
-	/// Session results produced alongside the publish command, processed once the
-	/// publish is accepted.
-	work: VecDeque<ServerSessionResult>,
-	/// What the client sent before its publish was accepted, up to [`READ_BUFFER`], handled
-	/// once it is.
-	early: Vec<u8>,
-	app: String,
-	stream_key: String,
-	tc_url: Option<String>,
+	wire: Wire<S>,
+	request: rtmp::Publish,
 	peer: SocketAddr,
 }
 
@@ -625,7 +621,7 @@ impl Forwarded {
 impl<S: Stream> Publish<S> {
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
 	pub fn app(&self) -> &str {
-		&self.app
+		trim_app(&self.request.connect().app)
 	}
 
 	/// The RTMP stream key (the final component of `rtmp://host/<app>/<key>`).
@@ -633,14 +629,14 @@ impl<S: Stream> Publish<S> {
 	/// Conventionally a publish secret; an embedder can treat it as a token (e.g.
 	/// a moq-auth JWT) to authenticate the publish.
 	pub fn stream_key(&self) -> &str {
-		&self.stream_key
+		self.request.stream_key()
 	}
 
 	/// The URL the client dialed (`rtmp://host/<app>`), as its `connect` reported
 	/// it in `tcUrl`, or `None` when it sent none. The only place a plaintext RTMP
 	/// session carries the hostname it was addressed to; RTMPS has the SNI too.
 	pub fn tc_url(&self) -> Option<&str> {
-		self.tc_url.as_deref()
+		self.request.connect().tc_url.as_deref()
 	}
 
 	/// The remote peer address.
@@ -675,8 +671,7 @@ impl<S: Stream> Publish<S> {
 	/// (`onMetaData`, cue points, captions), each with its payload and timestamp as sent,
 	/// including script data and malformed tags the [`Import`] skips. The remote must
 	/// accept whatever the client sends, its codecs and enhanced-RTMP multitrack included,
-	/// since nothing is transcoded for it. A data message that does not decode as AMF0 ends
-	/// the publish, as it does for [`accept`](Self::accept).
+	/// since nothing is transcoded for it. AMF3 data messages are skipped.
 	///
 	/// `dial` opens the remote publish, typically [`Client::forward`](crate::Client::forward)
 	/// bounded by the caller's own deadline. It runs while the client waits for its reply, so
@@ -725,38 +720,21 @@ impl<S: Stream> Publish<S> {
 	/// closing its connection is noticed only after the publish is accepted.
 	pub async fn closed(&mut self) -> crate::Error {
 		loop {
-			let room = READ_BUFFER.saturating_sub(self.early.len());
+			let early = &mut self.wire.early;
+			let room = READ_BUFFER.saturating_sub(early.len());
 			if room == 0 {
 				return crate::Error::Session(format!(
 					"client sent {} bytes before its publish was accepted",
-					self.early.len()
+					early.len()
 				));
 			}
-			self.early.reserve(room);
-			match (&mut self.stream).take(room as u64).read_buf(&mut self.early).await {
+			early.reserve(room);
+			match (&mut self.wire.stream).take(room as u64).read_buf(early).await {
 				Ok(0) => return crate::Error::Session("client left before its publish was accepted".into()),
 				Ok(_) => {}
 				Err(err) => return err.into(),
 			}
 		}
-	}
-
-	/// Accept the session, queueing the reply and then whatever [`closed`](Self::closed) read.
-	fn start(&mut self) -> Result<()> {
-		let results = self
-			.session
-			.accept()
-			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
-		self.work.extend(results);
-		let early = std::mem::take(&mut self.early);
-		if !early.is_empty() {
-			let results = self
-				.session
-				.handle_input(&early)
-				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
-			self.work.extend(results);
-		}
-		Ok(())
 	}
 
 	async fn ingest<R: Stream>(
@@ -826,32 +804,25 @@ impl<S: Stream> Publish<S> {
 			}
 		}
 
-		if let Err(err) = self.start() {
-			return local.failed(err);
-		}
+		let Self { mut wire, request, .. } = self;
+		let mut client = match request.accept(wire.elapsed()) {
+			Ok(client) => client,
+			Err(err) => return local.failed(crate::wire::rtmp(err)),
+		};
 
 		let identity = local
 			.publisher()
 			.map(|publisher| tracing::field::display(publisher.route.identity()));
 		tracing::info!(%peer, %path, identity, forward = forward.is_some(), "rtmp publish accepted");
 
-		let result = pump(
-			&mut self.stream,
-			&mut self.session,
-			&mut self.work,
-			&mut local,
-			forward.as_mut(),
-			peer,
-			&ingest.stop,
-		)
-		.await;
+		let result = pump(&mut wire, &mut client, &mut local, forward.as_mut(), peer, &ingest.stop).await;
 
 		match result {
 			// A clean end: serve the finished broadcast for the linger, so a subscriber that
 			// arrives after the end still gets the tail. The encoder is done, so hang up first,
 			// and unpublish at the remote as the encoder did here.
 			Ok(End::Unpublished) => {
-				drop(self.stream);
+				drop(wire);
 				// The local broadcast finishes first, so a slow remote cannot delay its end.
 				let finished = local
 					.into_publisher()
@@ -875,7 +846,7 @@ impl<S: Stream> Publish<S> {
 			}
 			// Stopped locally: end the content where it got to, without the linger.
 			Ok(End::Stopped) => {
-				drop(self.stream);
+				drop(wire);
 				tracing::info!(%peer, %path, "rtmp publish stopped");
 				Forwarded {
 					local: local.into_publisher().and_then(Publisher::close),
@@ -908,67 +879,49 @@ impl<S: Stream> Publish<S> {
 	/// independently. The client is told its publish succeeded here, so open the sinks it
 	/// needs first ([`Import::open`] reserves the broadcast path) and [`reject`](Self::reject)
 	/// when one fails, racing [`closed`](Self::closed) to stop when the client hangs up.
-	pub async fn open(mut self) -> Result<Published<S>> {
-		self.start()?;
+	pub async fn open(self) -> Result<Published<S>> {
+		let (app, stream_key) = (self.app().to_string(), self.stream_key().to_string());
+		let tc_url = self.tc_url().map(str::to_string);
+		let Self {
+			mut wire,
+			request,
+			peer,
+		} = self;
+		let mut client = request.accept(wire.elapsed()).map_err(crate::wire::rtmp)?;
 
-		// Flush the acceptance response (NetStream.Publish.Start) immediately while preserving
-		// any already-queued events in FIFO order for `Published::next`.
-		let mut remaining = VecDeque::new();
-		let mut wrote = false;
-		let deadline = kio::clock::Instant::now().saturating_add(HANDSHAKE_TIMEOUT);
-		while let Some(result) = self.work.pop_front() {
-			match result {
-				ServerSessionResult::OutboundResponse(packet) => {
-					kio::clock::timeout_at(deadline, self.stream.write_all(&packet.bytes))
-						.await
-						.map_err(|_| crate::Error::Session("timed out writing RTMP publish acceptance".into()))??;
-					wrote = true;
-				}
-				other => remaining.push_back(other),
-			}
-		}
-		if wrote {
-			kio::clock::timeout_at(deadline, self.stream.flush())
-				.await
-				.map_err(|_| crate::Error::Session("timed out flushing RTMP publish acceptance".into()))??;
-		}
+		// Tell the client at once, not on the caller's first `next`.
+		kio::clock::timeout(HANDSHAKE_TIMEOUT, wire.flush(client.io()))
+			.await
+			.map_err(|_| crate::Error::Session("timed out writing RTMP publish acceptance".into()))??;
 
-		tracing::info!(peer = %self.peer, "rtmp publish opened");
+		let mut live = Live {
+			wire,
+			client,
+			messages: VecDeque::new(),
+			media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
+		};
+		// What the client sent along with its request.
+		live.poll()?;
+
+		tracing::info!(%peer, "rtmp publish opened");
 
 		Ok(Published {
-			state: State::Live(Box::new(Live {
-				stream: self.stream,
-				session: self.session,
-				work: remaining,
-				reply: None,
-				unflushed: false,
-				ready: None,
-				buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
-				media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
-			})),
-			app: self.app,
-			stream_key: self.stream_key,
-			tc_url: self.tc_url,
-			peer: self.peer,
+			state: State::Live(Box::new(live)),
+			app,
+			stream_key,
+			tc_url,
+			peer,
 		})
 	}
 
 	/// Reject the publish, sending `reason` back to the client as the
 	/// `NetStream.Publish.Denied` description, then close the connection.
 	pub async fn reject(mut self, reason: &str) -> Result<()> {
-		let results = self
-			.session
-			.reject("NetStream.Publish.Denied", reason)
-			.map_err(|e| crate::Error::Session(format!("rtmp reject publish: {e:?}")))?;
-
-		// Flush any pending writes plus the rejection so it reaches the client.
-		for result in self.work.drain(..).chain(results) {
-			if let ServerSessionResult::OutboundResponse(packet) = result {
-				self.stream.write_all(&packet.bytes).await?;
-			}
-		}
-		// A buffering transport such as TLS sends nothing until flushed.
-		self.stream.flush().await?;
+		let mut io = self
+			.request
+			.reject("NetStream.Publish.Denied", reason, self.wire.elapsed())
+			.map_err(crate::wire::rtmp)?;
+		self.wire.flush(&mut io).await?;
 		tracing::debug!(peer = %self.peer, %reason, "rtmp publish rejected");
 		Ok(())
 	}
@@ -999,24 +952,11 @@ enum State<S> {
 
 /// The connection of a live [`Published`] and what its reader has in flight.
 struct Live<S> {
-	stream: S,
-	session: ServerSession,
-	work: VecDeque<ServerSessionResult>,
-	/// A control reply being written and how much of it is out, kept here so a
-	/// [`Published::next`] cancelled mid-write resumes it instead of losing its tail.
-	reply: Option<(Vec<u8>, usize)>,
-	/// Replies were written since the last flush.
-	unflushed: bool,
-	/// What `next` returns once the replies queued ahead of it are flushed, kept here so a
-	/// call cancelled during that flush loses nothing.
-	ready: Option<Ready>,
-	buffer: Box<[u8]>,
+	wire: Wire<S>,
+	client: rtmp::Publisher,
+	/// What the last read carried, not yet taken by [`Published::next`].
+	messages: VecDeque<rtmp::Message>,
 	media_deadline: kio::clock::Instant,
-}
-
-enum Ready {
-	Message(Message),
-	Unpublished,
 }
 
 /// What [`Live::next`] read.
@@ -1082,108 +1022,68 @@ impl<S: Stream> Published<S> {
 }
 
 impl<S: Stream> Live<S> {
+	/// Decode everything read, returning whether any of it was audio, video, or the unpublish.
+	///
+	/// The idle deadline counts from here, when media arrives, not when the caller takes it.
+	fn poll(&mut self) -> Result<bool> {
+		let mut live = false;
+		while let Some(message) = self
+			.client
+			.poll_message(self.wire.elapsed())
+			.map_err(crate::wire::rtmp)?
+		{
+			match &message {
+				rtmp::Message::Audio { .. } | rtmp::Message::Video { .. } => {
+					self.media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
+					live = true;
+				}
+				rtmp::Message::End => live = true,
+				_ => {}
+			}
+			self.messages.push_back(message);
+		}
+		Ok(live)
+	}
+
 	async fn next(&mut self, peer: SocketAddr) -> Result<Next> {
-		let blocked = || crate::Error::Session("peer blocked RTMP control output before the media deadline".into());
 		loop {
-			// `write` is cancel-safe and the offset lives in `self`, so no reply byte is lost or repeated.
-			if let Some((bytes, written)) = &mut self.reply {
-				while *written < bytes.len() {
-					let n = kio::clock::timeout_at(self.media_deadline, self.stream.write(&bytes[*written..]))
-						.await
-						.map_err(|_| blocked())??;
-					if n == 0 {
-						return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-					}
-					*written += n;
+			// Replies go out ahead of what was read with them. A call cancelled here resumes them,
+			// since the connection keeps what was not written.
+			if self.wire.owes(self.client.io()) {
+				let flushed = kio::clock::timeout_at(self.media_deadline, self.wire.flush(self.client.io())).await;
+				// Best effort after an unpublish: the client is done, so a reply it never reads is
+				// no failure.
+				if !matches!(self.messages.front(), Some(rtmp::Message::End)) {
+					flushed.map_err(|_| {
+						crate::Error::Session("peer blocked RTMP control output before the media deadline".into())
+					})??;
 				}
-				self.reply = None;
-				self.unflushed = true;
 			}
-
-			if let Some(ready) = &self.ready {
-				if self.unflushed {
-					let flushed = kio::clock::timeout_at(self.media_deadline, self.stream.flush()).await;
-					// Best effort after an unpublish: the client is done, so a reply it never
-					// reads is no failure.
-					if matches!(ready, Ready::Message(_)) {
-						flushed.map_err(|_| blocked())??;
-					}
-					self.unflushed = false;
-				}
-				return Ok(match self.ready.take() {
-					Some(Ready::Message(message)) => Next::Message(message),
-					_ => Next::Unpublished,
-				});
-			}
-
-			match self.work.pop_front() {
-				Some(ServerSessionResult::OutboundResponse(packet)) => self.reply = Some((packet.bytes, 0)),
-				Some(ServerSessionResult::RaisedEvent(event)) => match event {
-					ServerSessionEvent::AudioDataReceived { data, timestamp, .. } => {
-						self.ready = Some(Ready::Message(Message::new(MessageKind::Audio, data, timestamp.value)));
-					}
-					ServerSessionEvent::VideoDataReceived { data, timestamp, .. } => {
-						self.ready = Some(Ready::Message(Message::new(MessageKind::Video, data, timestamp.value)));
-					}
-					ServerSessionEvent::DataReceived { data, timestamp, .. } => {
-						self.ready = Some(Ready::Message(Message::new(MessageKind::Data, data, timestamp.value)));
-					}
-					ServerSessionEvent::PublishStreamFinished { .. } => self.ready = Some(Ready::Unpublished),
-					other => tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event"),
+			match self.messages.pop_front() {
+				Some(rtmp::Message::End) => return Ok(Next::Unpublished),
+				Some(message) => match Message::received(message) {
+					Some(message) => return Ok(Next::Message(message)),
+					None => continue,
 				},
-				Some(ServerSessionResult::UnhandleableMessageReceived(_)) => {
-					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
-				}
-				None => {
-					if self.unflushed {
-						kio::clock::timeout_at(self.media_deadline, self.stream.flush())
-							.await
-							.map_err(|_| blocked())??;
-						self.unflushed = false;
-					}
-					let idle = || {
-						crate::Error::Session(format!("peer {peer} sent no RTMP media for {PUBLISH_IDLE_TIMEOUT:?}"))
-					};
-					// Past the deadline, only input already waiting is read, and it must carry media
-					// or the unpublish: a caller that paused past the deadline still gets what the
-					// client sent meanwhile, but input without audio or video cannot hold it open.
-					let expired = kio::clock::Instant::now() >= self.media_deadline;
-					let n = tokio::select! {
-						biased;
-						res = self.stream.read(&mut self.buffer) => res?,
-						_ = kio::clock::sleep_until(self.media_deadline), if !expired => continue,
-						_ = std::future::ready(()), if expired => return Err(idle()),
-					};
-					if n == 0 {
-						return Ok(Next::Disconnected);
-					}
-					let results = self
-						.session
-						.handle_input(&self.buffer[..n])
-						.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
-					// The idle deadline counts from when media arrives, not when the caller takes it.
-					let media = results.iter().any(|result| {
-						matches!(
-							result,
-							ServerSessionResult::RaisedEvent(
-								ServerSessionEvent::AudioDataReceived { .. }
-									| ServerSessionEvent::VideoDataReceived { .. }
-							)
-						)
-					});
-					let finished = results.iter().any(|result| {
-						matches!(
-							result,
-							ServerSessionResult::RaisedEvent(ServerSessionEvent::PublishStreamFinished { .. })
-						)
-					});
-					if media {
-						self.media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
-					} else if expired && !finished {
-						return Err(idle());
-					}
-					self.work.extend(results);
-				}
+				None => {}
+			}
+
+			let idle = || crate::Error::Session(format!("peer {peer} sent no RTMP media for {PUBLISH_IDLE_TIMEOUT:?}"));
+			// Past the deadline, only input already waiting is read, and it must carry media
+			// or the unpublish: a caller that paused past the deadline still gets what the
+			// client sent meanwhile, but input without audio or video cannot hold it open.
+			let expired = kio::clock::Instant::now() >= self.media_deadline;
+			let connected = tokio::select! {
+				biased;
+				res = self.wire.read(self.client.io()) => res?,
+				_ = kio::clock::sleep_until(self.media_deadline), if !expired => continue,
+				_ = std::future::ready(()), if expired => return Err(idle()),
+			};
+			if !connected {
+				return Ok(Next::Disconnected);
+			}
+			if !self.poll()? && expired {
+				return Err(idle());
 			}
 		}
 	}
@@ -1199,22 +1099,15 @@ impl<S: Stream> Live<S> {
 /// `S` is the underlying stream: [`Conn`] for a [`Server`]-produced request, or
 /// your own transport when built via [`Request::handshake`].
 pub struct Play<S = Conn> {
-	stream: S,
-	session: ServerSession,
-	/// Session results produced alongside the play command, processed on accept.
-	work: VecDeque<ServerSessionResult>,
-	app: String,
-	stream_key: String,
-	tc_url: Option<String>,
+	wire: Wire<S>,
+	request: rtmp::Play,
 	peer: SocketAddr,
-	/// Enhanced-RTMP capabilities advertised by the player in its connect object.
-	capabilities: Capabilities,
 }
 
 impl<S: Stream> Play<S> {
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
 	pub fn app(&self) -> &str {
-		&self.app
+		trim_app(&self.request.connect().app)
 	}
 
 	/// The RTMP stream key (the final component of `rtmp://host/<app>/<key>`).
@@ -1222,13 +1115,13 @@ impl<S: Stream> Play<S> {
 	/// As with a publish, an embedder can treat this as a token to authorize the
 	/// viewer.
 	pub fn stream_key(&self) -> &str {
-		&self.stream_key
+		self.request.stream_key()
 	}
 
 	/// The URL the client dialed, as its `connect` reported it in `tcUrl`; see
 	/// [`Publish::tc_url`].
 	pub fn tc_url(&self) -> Option<&str> {
-		self.tc_url.as_deref()
+		self.request.connect().tc_url.as_deref()
 	}
 
 	/// The remote peer address.
@@ -1249,6 +1142,7 @@ impl<S: Stream> Play<S> {
 			broadcast: path,
 			delay,
 		} = export;
+		let capabilities = Capabilities::advertised(self.request.connect());
 		// The player hears "stream not found" whatever the cause; the caller gets the cause.
 		let mut following = match origin.follow(&path, None) {
 			Ok(following) => following,
@@ -1257,13 +1151,12 @@ impl<S: Stream> Play<S> {
 				return self.refuse("stream not found", err.into()).await;
 			}
 		};
-		// Wait for the broadcast before telling the client playback started. Feed the
-		// client's bytes through the session (not discard them) so its deserializer
-		// stays in sync for everything `play_pump` parses next.
+		// Wait for the broadcast before telling the client playback started, answering the
+		// client meanwhile.
 		let broadcast = tokio::select! {
 			biased;
-			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res.map_err(crate::Error::session)?;
+			res = viewer_left(&mut self.wire, &mut self.request) => {
+				res?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -1312,8 +1205,8 @@ impl<S: Stream> Play<S> {
 		};
 		let catalog = tokio::select! {
 			biased;
-			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res.map_err(crate::Error::session)?;
+			res = viewer_left(&mut self.wire, &mut self.request) => {
+				res?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -1332,7 +1225,7 @@ impl<S: Stream> Play<S> {
 				}
 			}
 		};
-		let select = match play_selection(&catalog, &self.capabilities) {
+		let select = match play_selection(&catalog, &capabilities) {
 			Ok(select) => select,
 			Err(reason) => {
 				tracing::debug!(peer = %self.peer, %path, %reason, "rejecting RTMP play: unsupported client capabilities");
@@ -1351,15 +1244,15 @@ impl<S: Stream> Play<S> {
 			.select(select);
 		let mut export = FlvExport::new(source, stream)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
-			.with_multitrack(self.capabilities.multitrack);
+			.with_multitrack(capabilities.multitrack);
 
 		// Resolve the catalog and codec headers before Play.Start, too. Otherwise a
 		// broadcast that never produces a playable FLV header looks successful to the
 		// viewer but never emits media.
 		let first_chunk = tokio::select! {
 			biased;
-			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res.map_err(crate::Error::session)?;
+			res = viewer_left(&mut self.wire, &mut self.request) => {
+				res?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -1380,31 +1273,22 @@ impl<S: Stream> Play<S> {
 		};
 
 		// Tell the client playback is starting (Play.Reset / Play.Start + StreamBegin).
-		let results = self
-			.session
-			.accept()
-			.map_err(|e| crate::Error::Session(format!("rtmp accept play: {e:?}")))?;
-		self.work.extend(results);
-		flush_outbound(&mut self.stream, &mut self.work)
-			.await
-			.map_err(crate::Error::session)?;
+		let Self {
+			mut wire,
+			request,
+			peer,
+		} = self;
+		let mut viewer = request.accept(wire.elapsed()).map_err(crate::wire::rtmp)?;
+		wire.flush(viewer.io()).await?;
 
-		tracing::info!(peer = %self.peer, %path, "rtmp play accepted");
+		tracing::info!(%peer, %path, "rtmp play accepted");
 
 		let mut tags = flv::TagReader::new();
-		send_flv_chunk(&mut self.stream, &mut self.session, &mut tags, first_chunk).await?;
+		send_flv_chunk(&mut viewer, &mut tags, first_chunk)?;
 
-		let result = play_pump(
-			&mut self.stream,
-			&mut self.session,
-			&mut self.work,
-			&mut export,
-			tags,
-			self.peer,
-		)
-		.await;
+		let result = play_pump(&mut wire, viewer, &mut export, tags, peer).await;
 
-		tracing::debug!(peer = %self.peer, %path, "rtmp play ended");
+		tracing::debug!(%peer, %path, "rtmp play ended");
 		result
 	}
 
@@ -1422,18 +1306,11 @@ impl<S: Stream> Play<S> {
 	/// Reject the play, sending `reason` back to the client as the
 	/// `NetStream.Play.Failed` description, then close the connection.
 	pub async fn reject(mut self, reason: &str) -> Result<()> {
-		let results = self
-			.session
-			.reject("NetStream.Play.Failed", reason)
-			.map_err(|e| crate::Error::Session(format!("rtmp reject play: {e:?}")))?;
-
-		for result in self.work.drain(..).chain(results) {
-			if let ServerSessionResult::OutboundResponse(packet) = result {
-				self.stream.write_all(&packet.bytes).await?;
-			}
-		}
-		// A buffering transport such as TLS sends nothing until flushed.
-		self.stream.flush().await?;
+		let mut io = self
+			.request
+			.reject("NetStream.Play.Failed", reason, self.wire.elapsed())
+			.map_err(crate::wire::rtmp)?;
+		self.wire.flush(&mut io).await?;
 		tracing::debug!(peer = %self.peer, %reason, "rtmp play rejected");
 		Ok(())
 	}
@@ -1687,157 +1564,65 @@ fn fourcc_label(fourcc: &[u8; 4]) -> String {
 
 /// The app minus one trailing `/`. kodecs-rtmp reports the app verbatim, and FFmpeg and librtmp
 /// dialing `rtmp://host/live//key` send `live/`, which names the same app as `rtmp://host/live/key`.
-fn trim_app(mut app: String) -> String {
-	if app.ends_with('/') {
-		app.pop();
-	}
-	app
+fn trim_app(app: &str) -> &str {
+	app.strip_suffix('/').unwrap_or(app)
 }
 
-// Event fields can contain credentials and media. Only log static variant names.
-fn event_kind(event: &ServerSessionEvent) -> &'static str {
-	match event {
-		ServerSessionEvent::ConnectionRequested { .. } => "ConnectionRequested",
-		ServerSessionEvent::PublishStreamRequested { .. } => "PublishStreamRequested",
-		ServerSessionEvent::PublishStreamFinished { .. } => "PublishStreamFinished",
-		ServerSessionEvent::DataReceived { .. } => "DataReceived",
-		ServerSessionEvent::AudioDataReceived { .. } => "AudioDataReceived",
-		ServerSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
-		ServerSessionEvent::UnhandleableAmf0Command { .. } => "UnhandleableAmf0Command",
-		ServerSessionEvent::UnhandleableAmf0Data { .. } => "UnhandleableAmf0Data",
-		ServerSessionEvent::PlayStreamRequested { .. } => "PlayStreamRequested",
-		ServerSessionEvent::PlayStreamFinished { .. } => "PlayStreamFinished",
-		ServerSessionEvent::AcknowledgementReceived { .. } => "AcknowledgementReceived",
-		ServerSessionEvent::PingResponseReceived { .. } => "PingResponseReceived",
-	}
-}
-
-/// Run one connection's handshake and connect exchange, returning a [`Request`]
-/// once the client issues `publish` or `play` (or `None` if it disconnects or withdraws it first).
+/// Serve one connection until its client asks to `publish` or `play` (or `None` if it disconnects
+/// or withdraws it first), advertising `properties` in the connect `_result`.
 async fn accept_until_request<S: Stream>(
-	mut stream: S,
+	stream: S,
 	peer: SocketAddr,
-	properties: impl Fn() -> HashMap<String, Amf0Value>,
-) -> anyhow::Result<Option<Request<S>>> {
-	let remaining = kio::clock::timeout(HANDSHAKE_TIMEOUT, run_handshake(&mut stream, peer))
-		.await
-		.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
-
-	let (mut session, initial) =
-		ServerSession::new(ServerSessionConfig::new()).map_err(|e| anyhow::anyhow!("rtmp session init: {e:?}"))?;
-	let mut work: VecDeque<ServerSessionResult> = VecDeque::from(initial);
-
-	// Any RTMP bytes bundled with the final handshake packet.
-	if !remaining.is_empty() {
-		let results = session
-			.handle_input(&remaining)
-			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-		work.extend(results);
-	}
-
-	let mut client_capabilities = Capabilities::default();
-	let mut tc_url = None;
-
-	let mut buffer = [0u8; READ_BUFFER];
-	loop {
-		// A publish or play withdrawn in the input that requested it completes the session,
-		// so it is never handed out.
-		if session.is_completed() {
+	properties: HashMap<String, Amf0Value>,
+) -> Result<Option<Request<S>>> {
+	let mut config = rtmp::Config::default();
+	config.connect_properties = properties;
+	let mut wire = Wire::new(stream);
+	// Every connect is accepted; authorization happens at publish/play time.
+	let mut server = kodecs_rtmp::Server::new(config, kio::clock::rng().random());
+	let mut request = loop {
+		server = match server.poll_request(wire.elapsed()) {
+			rtmp::Step::Pending(server) => server,
+			rtmp::Step::Request(request) => break request,
+			rtmp::Step::Failed { error, .. } => return Err(crate::wire::rtmp(error)),
+		};
+		if !wire.exchange(server.io()).await? {
 			return Ok(None);
 		}
-		while let Some(result) = work.pop_front() {
-			match result {
-				ServerSessionResult::OutboundResponse(packet) => {
-					stream.write_all(&packet.bytes).await?;
-				}
-				ServerSessionResult::RaisedEvent(event) => match event {
-					// Accept every connect; authorization happens at publish/play time.
-					ServerSessionEvent::ConnectionRequested {
-						app_name: _,
-						tc_url: dialed,
-						caps_ex,
-						video_fourccs,
-						audio_fourccs,
-					} => {
-						let client_video_fourccs = video_fourccs.fourccs.len();
-						let client_audio_fourccs = audio_fourccs.fourccs.len();
-						client_capabilities = Capabilities::new(caps_ex, video_fourccs, audio_fourccs);
-						tc_url = dialed;
-						let tc_url_host = tc_url
-							.as_deref()
-							.and_then(|dialed| url::Url::parse(dialed).ok())
-							.and_then(|dialed| dialed.host_str().map(str::to_owned));
-						// `app` and `tcUrl` can carry the encoder's token (OBS's Server field takes a
-						// full URL), so log only the dialed host; the embedder gets the rest through
-						// `Request` and redacts what it logs.
-						tracing::debug!(
-							%peer,
-							tc_url_host = ?tc_url_host,
-							caps_ex,
-							client_multitrack = client_capabilities.multitrack,
-							client_video_fourccs,
-							client_audio_fourccs,
-							"rtmp connect"
-						);
-						// Advertise the enhanced-RTMP codecs we ingest, and our capsEx, in
-						// the connect _result.
-						session
-							.set_connect_response_properties(properties())
-							.map_err(|e| anyhow::anyhow!("rtmp connect properties: {e:?}"))?;
-						let results = session
-							.accept()
-							.map_err(|e| anyhow::anyhow!("rtmp accept connect: {e:?}"))?;
-						work.extend(results);
-					}
-					// The client wants to publish: hand control back to the caller.
-					ServerSessionEvent::PublishStreamRequested {
-						app_name, stream_key, ..
-					} => {
-						return Ok(Some(Request::Publish(Publish {
-							stream,
-							session,
-							work,
-							early: Vec::new(),
-							app: trim_app(app_name),
-							stream_key,
-							tc_url,
-							peer,
-						})));
-					}
-					// The client wants to play: hand control back to the caller.
-					ServerSessionEvent::PlayStreamRequested {
-						app_name, stream_key, ..
-					} => {
-						return Ok(Some(Request::Play(Play {
-							stream,
-							session,
-							work,
-							app: trim_app(app_name),
-							stream_key,
-							tc_url,
-							peer,
-							capabilities: client_capabilities.clone(),
-						})));
-					}
-					other => {
-						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event before publish/play")
-					}
-				},
-				ServerSessionResult::UnhandleableMessageReceived(_) => {
-					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
-				}
-			}
-		}
+	};
 
-		let n = stream.read(&mut buffer).await?;
-		if n == 0 {
-			return Ok(None);
-		}
-		let results = session
-			.handle_input(&buffer[..n])
-			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-		work.extend(results);
+	let connect = request.connect();
+	let tc_url_host = connect
+		.tc_url
+		.as_deref()
+		.and_then(|dialed| url::Url::parse(dialed).ok())
+		.and_then(|dialed| dialed.host_str().map(str::to_owned));
+	// `app` and `tcUrl` can carry the encoder's token (OBS's Server field takes a
+	// full URL), so log only the dialed host; the embedder gets the rest through
+	// `Request` and redacts what it logs.
+	tracing::debug!(
+		%peer,
+		tc_url_host = ?tc_url_host,
+		caps_ex = connect.caps_ex,
+		client_multitrack = connect.caps_ex & CAPS_EX_MULTITRACK != 0,
+		client_video_fourccs = connect.video_fourccs.fourccs.len(),
+		client_audio_fourccs = connect.audio_fourccs.fourccs.len(),
+		"rtmp connect"
+	);
+
+	// A request withdrawn in the read that made it is not handed out, unless media came between:
+	// only an accepted publish reads past that.
+	let withdrawn = match &mut request {
+		rtmp::Request::Publish(publish) => publish.poll_closed(wire.elapsed()),
+		rtmp::Request::Play(play) => play.poll_closed(wire.elapsed()),
+	};
+	if withdrawn.map_err(crate::wire::rtmp)? {
+		return Ok(None);
 	}
+	Ok(Some(match request {
+		rtmp::Request::Publish(request) => Request::Publish(Publish { wire, request, peer }),
+		rtmp::Request::Play(request) => Request::Play(Play { wire, request, peer }),
+	}))
 }
 
 /// How a publish's connection ended without an error.
@@ -1918,98 +1703,70 @@ impl Local {
 /// Pump RTMP media into the local leg, and every message to the forward if any, until
 /// the client disconnects or finishes, or `stop` fires.
 async fn pump<S: Stream, R: Stream>(
-	stream: &mut S,
-	session: &mut ServerSession,
-	work: &mut VecDeque<ServerSessionResult>,
+	wire: &mut Wire<S>,
+	client: &mut rtmp::Publisher,
 	local: &mut Local,
 	mut forward: Option<&mut Forward<R>>,
 	peer: SocketAddr,
 	stop: &moq_mux::Stop,
 ) -> anyhow::Result<End> {
-	let mut buffer = [0u8; READ_BUFFER];
 	let mut media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
 	loop {
 		let mut finished = false;
-		let mut replied = false;
-		while let Some(result) = work.pop_front() {
+		loop {
+			let message = client.poll_message(wire.elapsed()).map_err(crate::wire::rtmp)?;
 			// Writes to either peer share the media deadline, so neither can stall the other
 			// past it by not reading.
-			let relayed = match result {
-				ServerSessionResult::OutboundResponse(packet) => {
-					tokio::select! {
-						() = stop.stopped() => return Ok(End::Stopped),
-						result = kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes)) => {
-							result
-								.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
-						}
-					}
-					replied = true;
-					None
+			tokio::select! {
+				biased;
+				() = std::future::ready(()), if !wire.owes(client.io()) => {}
+				() = stop.stopped() => return Ok(End::Stopped),
+				result = kio::clock::timeout_at(media_deadline, wire.flush(client.io())) => {
+					result
+						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
 				}
-				ServerSessionResult::RaisedEvent(event) => match event {
-					// A timestamp restart ends the local leg; isolated malformed tags are skipped.
-					ServerSessionEvent::AudioDataReceived { data, timestamp, .. } => {
-						media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
-						local.push(flv::TAG_AUDIO, timestamp.value, &data)?;
-						Some(Message::new(MessageKind::Audio, data, timestamp.value))
-					}
-					ServerSessionEvent::VideoDataReceived { data, timestamp, .. } => {
-						media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
-						local.push(flv::TAG_VIDEO, timestamp.value, &data)?;
-						Some(Message::new(MessageKind::Video, data, timestamp.value))
-					}
-					ServerSessionEvent::PublishStreamFinished { .. } => {
-						finished = true;
-						None
-					}
-					// Only the rates in onMetaData are published; the FLV importer reads codec config
-					// from the sequence headers. All of it is forwarded.
-					ServerSessionEvent::DataReceived { data, timestamp, .. } => {
-						local.attempt(
-							|publisher| {
-								// Only dropped when there is no forward to relay it.
-								if !publisher.describe(timestamp.value, &data)? && forward.is_none() {
-									publisher.metadata.record();
-								}
-								anyhow::Ok(())
-							},
-							crate::Error::session,
-						)?;
-						Some(Message::new(MessageKind::Data, data, timestamp.value))
-					}
-					ServerSessionEvent::UnhandleableAmf0Data { .. } => {
-						if let Some(publisher) = local.publisher() {
+			}
+			let message = match message {
+				Some(rtmp::Message::End) => {
+					finished = true;
+					break;
+				}
+				Some(message) => message,
+				None => break,
+			};
+			let Some(message) = Message::received(message) else {
+				continue;
+			};
+			// A timestamp restart ends the local leg; isolated malformed tags are skipped.
+			match message.kind {
+				MessageKind::Audio | MessageKind::Video => {
+					media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
+					let tag = match message.kind {
+						MessageKind::Audio => flv::TAG_AUDIO,
+						_ => flv::TAG_VIDEO,
+					};
+					local.push(tag, message.timestamp, &message.data)?;
+				}
+				// Only the rates in onMetaData are published; the FLV importer reads codec config
+				// from the sequence headers. All of it is forwarded.
+				MessageKind::Data => local.attempt(
+					|publisher| {
+						// Only dropped when there is no forward to relay it.
+						if !publisher.describe(message.timestamp, &message.data)? && forward.is_none() {
 							publisher.metadata.record();
 						}
-						None
-					}
-					other => {
-						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event");
-						None
-					}
-				},
-				ServerSessionResult::UnhandleableMessageReceived(_) => {
-					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
-					None
-				}
-			};
-			if let (Some(forward), Some(message)) = (forward.as_deref_mut(), relayed) {
+						anyhow::Ok(())
+					},
+					crate::Error::session,
+				)?,
+			}
+			if let Some(forward) = forward.as_deref_mut() {
 				tokio::select! {
 					() = stop.stopped() => return Ok(End::Stopped),
 					result = kio::clock::timeout_at(media_deadline, forward.send(&message)) => {
 						result
 							.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
 					}
-				}
-			}
-		}
-		// A buffering transport such as TLS can hold a reply the client waits on until flushed.
-		if replied {
-			tokio::select! {
-				() = stop.stopped() => return Ok(End::Stopped),
-				result = kio::clock::timeout_at(media_deadline, stream.flush()) => {
-					result
-						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
 				}
 			}
 		}
@@ -2030,27 +1787,22 @@ async fn pump<S: Stream, R: Stream>(
 
 		// Only the reads race, since they are cancel-safe; a write cut short would corrupt
 		// its peer's chunk stream.
-		let n = tokio::select! {
+		let connected = tokio::select! {
 			() = stop.stopped() => return Ok(End::Stopped),
-			res = stream.read(&mut buffer) => Some(res?),
+			res = wire.read(client.io()) => res?,
+			// The remote's input: the batch flush at the top answers it.
 			res = remote_read(forward.as_deref_mut()) => {
 				res?;
-				None
+				continue;
 			}
 			_ = kio::clock::sleep_until(media_deadline) => {
 				anyhow::bail!("peer {peer} sent no RTMP media for {:?}", PUBLISH_IDLE_TIMEOUT);
 			}
 		};
-		// The remote's input: the batch flush at the top answers it.
-		let Some(n) = n else { continue };
-		if n == 0 {
+		if !connected {
 			tracing::debug!(%peer, "rtmp connection closed without unpublishing");
 			return Ok(End::Disconnected);
 		}
-		let results = session
-			.handle_input(&buffer[..n])
-			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-		work.extend(results);
 	}
 }
 
@@ -2083,213 +1835,69 @@ async fn remote_read<R: Stream>(forward: Option<&mut Forward<R>>) -> crate::Resu
 /// stops.
 ///
 /// Pulls FLV from `export`, splits it back into tags, and sends each as an RTMP
-/// audio/video message; concurrently it services client input (acknowledgements,
-/// pings, `deleteStream`) so a long playback stays healthy. The read and write
-/// halves run independently, so media keeps flowing regardless of when the viewer
-/// next sends anything.
+/// audio/video message; between chunks it services client input (acknowledgements,
+/// pings, `deleteStream`) so a long playback stays healthy.
 async fn play_pump<S: Stream, C: CatalogStream>(
-	stream: &mut S,
-	session: &mut ServerSession,
-	work: &mut VecDeque<ServerSessionResult>,
+	wire: &mut Wire<S>,
+	mut viewer: rtmp::Player,
 	export: &mut FlvExport<C>,
 	mut tags: flv::TagReader,
 	peer: SocketAddr,
 ) -> Result<()> {
-	let (mut reader, mut writer) = tokio::io::split(stream);
-	let mut buffer = [0u8; READ_BUFFER];
-
-	if flush_play_work(work, &mut writer, peer).await? {
-		return Ok(());
-	}
-
 	loop {
-		if flush_play_work(work, &mut writer, peer).await? {
+		if viewer.poll_closed(wire.elapsed()).map_err(crate::wire::rtmp)? {
+			tracing::debug!(%peer, "viewer stopped playback");
 			return Ok(());
 		}
+		// One FLV chunk at a time, so a slow viewer backpressures the export instead of
+		// growing the queue.
+		wire.flush(viewer.io()).await?;
 		tokio::select! {
-			// Media from the broadcast: split into tags and send each one down.
 			chunk = export.next() => match chunk? {
-				Some(bytes) => send_flv_chunk(&mut writer, session, &mut tags, bytes).await?,
+				Some(bytes) => send_flv_chunk(&mut viewer, &mut tags, bytes)?,
 				// Broadcast ended: tell the player and finish.
 				None => {
-					let packet = session
-						.finish_playing()
-						.map_err(|e| crate::Error::Session(format!("rtmp finish play: {e:?}")))?;
-					writer.write_all(&packet.bytes).await?;
-					return Ok(());
+					let mut io = viewer.finish(wire.elapsed()).map_err(crate::wire::rtmp)?;
+					return Ok(wire.flush(&mut io).await?);
 				}
 			},
-			// Client input: feed the session so it can ack / tear down.
-			res = reader.read(&mut buffer) => {
-				let n = res?;
-				if n == 0 {
+			connected = wire.read(viewer.io()) => {
+				if !connected? {
 					return Ok(());
 				}
-				let results = session
-					.handle_input(&buffer[..n])
-					.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
-				work.extend(results);
 			}
 		}
 	}
 }
 
-/// Flush responses queued by RTMP client input during playback.
-async fn flush_play_work<W: AsyncWrite + Unpin>(
-	work: &mut VecDeque<ServerSessionResult>,
-	writer: &mut W,
-	peer: SocketAddr,
-) -> Result<bool> {
-	while let Some(result) = work.pop_front() {
-		match result {
-			ServerSessionResult::OutboundResponse(packet) => writer.write_all(&packet.bytes).await?,
-			ServerSessionResult::RaisedEvent(ServerSessionEvent::PlayStreamFinished { .. }) => {
-				tracing::debug!(%peer, "viewer stopped playback");
-				return Ok(true);
-			}
-			ServerSessionResult::RaisedEvent(other) => {
-				tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event during play")
-			}
-			ServerSessionResult::UnhandleableMessageReceived(_) => {}
-		}
-	}
-	Ok(false)
-}
-
-/// Convert one FLV chunk into RTMP media messages.
-async fn send_flv_chunk<W: AsyncWrite + Unpin>(
-	writer: &mut W,
-	session: &mut ServerSession,
-	tags: &mut flv::TagReader,
-	bytes: bytes::Bytes,
-) -> Result<()> {
+/// Queue one FLV chunk as RTMP media messages.
+fn send_flv_chunk(viewer: &mut rtmp::Player, tags: &mut flv::TagReader, bytes: bytes::Bytes) -> Result<()> {
 	tags.push(&bytes);
 	while let Some(tag) = tags.next().map_err(crate::Error::session)? {
 		let ts = RtmpTimestamp::new(tag.timestamp);
-		let packet = match tag.tag_type {
-			flv::TAG_VIDEO => session.send_video_data(tag.body, ts, false),
-			flv::TAG_AUDIO => session.send_audio_data(tag.body, ts, false),
+		match tag.tag_type {
+			flv::TAG_VIDEO => viewer.send_video(tag.body, ts),
+			flv::TAG_AUDIO => viewer.send_audio(tag.body, ts),
 			_ => continue,
 		}
-		.map_err(|e| crate::Error::Session(format!("rtmp send media: {e:?}")))?;
-		writer.write_all(&packet.bytes).await?;
+		.map_err(crate::wire::rtmp)?;
 	}
 	Ok(())
 }
 
-/// Write every queued [`OutboundResponse`](ServerSessionResult::OutboundResponse)
-/// to the client, dropping the other result kinds.
-async fn flush_outbound<S: Stream>(stream: &mut S, work: &mut VecDeque<ServerSessionResult>) -> anyhow::Result<()> {
-	for result in work.drain(..) {
-		if let ServerSessionResult::OutboundResponse(packet) = result {
-			stream.write_all(&packet.bytes).await?;
-		}
-	}
-	Ok(())
-}
-
-/// Feed client bytes through the session while we wait for the broadcast, until
-/// the viewer hangs up or stops.
+/// Answer a client waiting for its play to start, until it hangs up or stops.
 ///
-/// Returns `Ok(())` when the client closes the connection (EOF) or issues a
-/// `play` teardown, so the caller can abandon the play. Crucially it does *not*
-/// discard the bytes: RTMP is a single continuous chunk stream, so skipping any
-/// bytes would desynchronize the session's deserializer for everything
-/// [`play_pump`] parses afterwards.
-///
-/// It writes the responses the session owes before reading more, so `work` never
-/// holds more than one read's results, and a viewer flooding commands without
-/// reading the answers stalls on its own TCP window. A stop ends the wait at once,
-/// even queued behind replies; other events are dropped, since nothing before
-/// playback acts on them. Each await is a single read or
-/// write, which moves bytes only when it completes, so dropping this future when
-/// the broadcast arrives loses nothing.
-async fn feed_input<S: Stream>(
-	stream: &mut S,
-	session: &mut ServerSession,
-	work: &mut VecDeque<ServerSessionResult>,
-) -> anyhow::Result<()> {
-	let mut buffer = [0u8; READ_BUFFER];
+/// A stop ends the wait at once, even behind a reply the viewer never reads. A viewer flooding
+/// commands without reading the answers stalls on its own TCP window. Dropping this future when
+/// the broadcast arrives loses nothing, since each await is cancel-safe.
+async fn viewer_left<S: Stream>(wire: &mut Wire<S>, play: &mut rtmp::Play) -> Result<()> {
 	loop {
-		// The viewer tore down the play before media started: stop waiting, even behind a reply
-		// it will never read.
-		if work.iter().any(|result| {
-			matches!(
-				result,
-				ServerSessionResult::RaisedEvent(ServerSessionEvent::PlayStreamFinished { .. })
-			)
-		}) {
+		if play.poll_closed(wire.elapsed()).map_err(crate::wire::rtmp)? {
 			return Ok(());
 		}
-		match work.front_mut() {
-			Some(ServerSessionResult::OutboundResponse(packet)) if !packet.bytes.is_empty() => {
-				let n = stream.write(&packet.bytes).await?;
-				if n == 0 {
-					return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-				}
-				packet.bytes.drain(..n);
-				continue;
-			}
-			Some(_) => {
-				work.pop_front();
-				continue;
-			}
-			None => {}
-		}
-		let n = stream.read(&mut buffer).await?;
-		if n == 0 {
+		wire.flush(play.io()).await?;
+		if !wire.read(play.io()).await? {
 			return Ok(());
-		}
-		let results = session
-			.handle_input(&buffer[..n])
-			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-		work.extend(results);
-	}
-}
-
-/// Perform the RTMP server handshake, returning any leftover bytes that followed
-/// the client's final handshake packet (the start of the chunk stream).
-async fn run_handshake<S: Stream>(stream: &mut S, peer: SocketAddr) -> anyhow::Result<Vec<u8>> {
-	let handshake = Handshake::new(PeerType::Server);
-	let remaining = drive_handshake(stream, |bytes| handshake.process_bytes(bytes))
-		.await
-		.map_err(|e| e.context(format!("rtmp handshake with {peer}")))?;
-	tracing::debug!(%peer, "rtmp handshake complete");
-	Ok(remaining)
-}
-
-/// Feed the peer's bytes to a handshake, starting with `first` for the first read, writing each
-/// response until it completes, and return the bytes read past its end.
-pub(crate) async fn drive_handshake<S: Stream>(
-	stream: &mut S,
-	first: impl FnOnce(&[u8]) -> std::result::Result<HandshakeStep, HandshakeError>,
-) -> anyhow::Result<Vec<u8>> {
-	let mut buffer = [0u8; 4096];
-	let n = stream.read(&mut buffer).await?;
-	anyhow::ensure!(n != 0, "rtmp peer closed during handshake");
-	let mut step = first(&buffer[..n]).map_err(|e| anyhow::anyhow!("rtmp handshake: {e:?}"))?;
-	loop {
-		match step {
-			HandshakeStep::InProgress {
-				handshake,
-				response_bytes,
-			} => {
-				stream.write_all(&response_bytes).await?;
-				// A buffering transport such as TLS sends nothing until flushed.
-				stream.flush().await?;
-				let n = stream.read(&mut buffer).await?;
-				anyhow::ensure!(n != 0, "rtmp peer closed during handshake");
-				step = handshake
-					.process_bytes(&buffer[..n])
-					.map_err(|e| anyhow::anyhow!("rtmp handshake: {e:?}"))?;
-			}
-			HandshakeStep::Completed {
-				response_bytes,
-				remaining_bytes,
-			} => {
-				stream.write_all(&response_bytes).await?;
-				return Ok(remaining_bytes);
-			}
 		}
 	}
 }
@@ -2379,7 +1987,11 @@ impl Publisher {
 
 #[cfg(test)]
 mod tests {
+	use kodecs_rtmp::client;
+	use tokio::io::AsyncWriteExt;
+
 	use super::*;
+	use crate::wire::test as peer;
 
 	mod identity;
 	mod isolation;
@@ -2397,94 +2009,62 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn blocked_control_output_cannot_bypass_the_publish_idle_budget() {
-		let (mut stream, _peer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		let (packet, _) = session.send_ping_request().unwrap();
-		let mut work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
+		let (mut publish, _client) = isolation::pending().await;
+		peer::fill(&mut publish.wire.stream);
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher =
-			Local::Coupled(Publisher::new(&origin, "idle", Default::default(), Default::default()).unwrap());
 		let start = kio::clock::Instant::now();
-		assert!(
-			pump(
-				&mut stream,
-				&mut session,
-				&mut work,
-				&mut publisher,
-				None::<&mut Forward<Conn>>,
-				"127.0.0.1:1935".parse().unwrap(),
-				&moq_mux::Stop::default(),
-			)
-			.await
-			.is_err()
-		);
+		let err = publish.accept(cam0(&origin)).await.unwrap_err();
+		assert!(err.to_string().contains("blocked RTMP control output"), "{err}");
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
-		drop(publisher);
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn a_stop_interrupts_a_blocked_publish_control_write() {
-		let (stream, _peer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		let (packet, _) = session.send_ping_request().unwrap();
-		let work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
+		let (mut publish, _client) = isolation::pending().await;
+		peer::fill(&mut publish.wire.stream);
 		let origin = moq_tokio::origin::spawn();
-		let publisher =
-			Local::Coupled(Publisher::new(&origin, "stop", Default::default(), Default::default()).unwrap());
-		let stop = moq_mux::Stop::default();
-		let signal = stop.clone();
-		let task = tokio::spawn(async move {
-			let mut stream = stream;
-			let mut publisher = publisher;
-			let mut work = work;
-			pump(
-				&mut stream,
-				&mut session,
-				&mut work,
-				&mut publisher,
-				None::<&mut Forward<Conn>>,
-				"127.0.0.1:1935".parse().unwrap(),
-				&stop,
-			)
-			.await
+		let import = cam0(&origin);
+		let stop = import.ingest.stop.clone();
+		let start = kio::clock::Instant::now();
+		let (result, ()) = tokio::join!(publish.accept(import), async {
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			stop.stop();
 		});
-		tokio::task::yield_now().await;
-		signal.stop();
-		assert_eq!(task.await.unwrap().unwrap(), End::Stopped);
+		result.unwrap();
+		assert_eq!(start.elapsed(), Duration::from_secs(1));
+	}
+
+	/// A viewer's pending play, and the viewer's end of its connection, which it reads nothing
+	/// more from: any reply blocks.
+	async fn unread_play() -> (Play<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+		let (mut viewer, server) = tokio::io::duplex(64 * 1024);
+		let request = tokio::select! {
+			request = Request::handshake(server, "127.0.0.1:1935".parse().unwrap()) => request.unwrap(),
+			() = run_client(&mut viewer, ClientMode::Play) => panic!("the viewer left"),
+		};
+		let Some(Request::Play(mut play)) = request else {
+			panic!("expected a play request");
+		};
+		peer::fill(&mut play.wire.stream);
+		(play, viewer)
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
 	/// them, stalls on its own TCP window instead of growing the queue of owed replies.
 	#[tokio::test(start_paused = true)]
 	async fn a_flooding_viewer_cannot_grow_the_pre_play_queue() {
-		use kodecs_rtmp::chunk_io::ChunkSerializer;
-		use kodecs_rtmp::messages::RtmpMessage;
-
-		let (mut stream, mut viewer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		// A one-byte window makes every read owe an Acknowledgement, so megabytes of input
-		// owe more replies than the 1 KiB the viewer leaves unread holds.
-		let mut serializer = ChunkSerializer::new();
-		let mut window = || {
-			let payload = RtmpMessage::WindowAcknowledgement { size: 1 }
-				.into_message_payload(RtmpTimestamp::new(0), 0)
-				.unwrap();
-			serializer.serialize(&payload, false, false).unwrap().bytes
-		};
-		let flood: Vec<u8> = (0..1_000_000).flat_map(|_| window()).collect();
+		let (mut play, mut viewer) = unread_play().await;
+		// A one-byte window makes every read owe an Acknowledgement.
+		let flood = peer::window().repeat(100_000);
 		let flooder = tokio::spawn(async move {
 			viewer.write_all(&flood).await.unwrap();
 			viewer
 		});
 
-		let mut work = VecDeque::new();
-		let fed = kio::clock::timeout(
-			Duration::from_secs(60),
-			feed_input(&mut stream, &mut session, &mut work),
-		)
-		.await;
-		assert!(fed.is_err(), "the feed ended: {fed:?}");
-		assert!(work.len() <= 1, "{} replies queued", work.len());
+		let left = kio::clock::timeout(Duration::from_secs(60), viewer_left(&mut play.wire, &mut play.request)).await;
+		assert!(left.is_err(), "the wait ended: {left:?}");
+		let queued = play.request.io().outgoing().len();
+		assert!((1..=32).contains(&queued), "{queued} bytes of replies queued");
 		assert!(!flooder.is_finished(), "the viewer wrote its whole flood unread");
 		flooder.abort();
 	}
@@ -2492,23 +2072,15 @@ mod tests {
 	/// A viewer that stops before playback ends the wait even behind a reply it never reads.
 	#[tokio::test(start_paused = true)]
 	async fn a_stop_behind_an_unread_reply_ends_the_wait() {
-		let (mut stream, _viewer) = tokio::io::duplex(1);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		let (packet, _) = session.send_ping_request().unwrap();
-		let mut work = VecDeque::from([
-			ServerSessionResult::OutboundResponse(packet),
-			ServerSessionResult::RaisedEvent(ServerSessionEvent::PlayStreamFinished {
-				app_name: "live".into(),
-				stream_key: "cam".into(),
-			}),
-		]);
-		kio::clock::timeout(
-			Duration::from_secs(60),
-			feed_input(&mut stream, &mut session, &mut work),
-		)
-		.await
-		.expect("the stop waited on the reply")
-		.unwrap();
+		let (mut play, mut viewer) = unread_play().await;
+		viewer
+			.write_all(&[peer::ping(), peer::delete_stream()].concat())
+			.await
+			.unwrap();
+		kio::clock::timeout(Duration::from_secs(60), viewer_left(&mut play.wire, &mut play.request))
+			.await
+			.expect("the stop waited on the reply")
+			.unwrap();
 	}
 
 	#[tokio::test]
@@ -2541,83 +2113,36 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_timestamp_rewind_ends_the_publish() {
-		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (client, server) = tokio::io::duplex(64 * 1024);
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher =
-			Local::Coupled(Publisher::new(&origin, "rewind", Default::default(), Default::default()).unwrap());
-		let mut work = VecDeque::new();
-		for (timestamp, data) in [
-			(0, &[0xaf, 0, 0x12, 0x10][..]),
-			(0, &[0xaf, 1, 0][..]),
-			(1000, &[0xaf, 1, 0][..]),
-			(0, &[0xaf, 1, 0][..]),
-		] {
-			work.push_back(ServerSessionResult::RaisedEvent(
-				ServerSessionEvent::AudioDataReceived {
-					app_name: "live".into(),
-					stream_key: "rewind".into(),
-					data: bytes::Bytes::copy_from_slice(data),
-					timestamp: RtmpTimestamp::new(timestamp),
-				},
-			));
-		}
-		work.push_back(ServerSessionResult::RaisedEvent(
-			ServerSessionEvent::PublishStreamFinished {
-				app_name: "live".into(),
-				stream_key: "rewind".into(),
-			},
-		));
-		let result = pump(
-			&mut stream,
-			&mut session,
-			&mut work,
-			&mut publisher,
-			None::<&mut Forward<Conn>>,
-			"127.0.0.1:1935".parse().unwrap(),
-			&moq_mux::Stop::default(),
-		)
-		.await;
-		drop(publisher);
+		let publish = async {
+			let Some(Request::Publish(publish)) = Request::handshake(server, "127.0.0.1:1935".parse().unwrap())
+				.await
+				.unwrap()
+			else {
+				panic!("expected a publish request");
+			};
+			publish.accept(cam0(&origin)).await
+		};
+		let start = kio::clock::Instant::now();
+		let (result, ()) = tokio::join!(publish, publish_messages(client, isolation::rewind(), Leave::Stay));
 		assert!(result.is_err(), "a restarted timestamp domain kept publishing");
+		assert_eq!(start.elapsed(), Duration::ZERO, "it ended for another reason");
 	}
 
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn publish_metadata_drops_warn_once() {
-		let (mut stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		// Neither data that is no AMF0 nor a custom script message describes the stream.
+		let messages = [bytes::Bytes::new(), peer::cue_point().into()]
+			.map(|data| (MessageKind::Data, data, 0))
+			.into();
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher =
-			Local::Coupled(Publisher::new(&origin, "metadata", Default::default(), Default::default()).unwrap());
-		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
-			app_name: "live".into(),
-			stream_key: "metadata".into(),
-			data: bytes::Bytes::new(),
-			timestamp: RtmpTimestamp::new(0),
-		})]);
-		// A custom script message goes through the session's own parser.
-		work.extend(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
-		work.push_back(ServerSessionResult::RaisedEvent(
-			ServerSessionEvent::PublishStreamFinished {
-				app_name: "live".into(),
-				stream_key: "metadata".into(),
-			},
-		));
-		pump(
-			&mut stream,
-			&mut session,
-			&mut work,
-			&mut publisher,
-			None::<&mut Forward<Conn>>,
-			"127.0.0.1:1935".parse().unwrap(),
-			&moq_mux::Stop::default(),
-		)
-		.await
-		.unwrap();
-		let publisher = publisher.into_publisher().ok().unwrap();
-		assert_eq!(publisher.metadata.count, 2);
-		drop(publisher.finish(Duration::ZERO).unwrap());
+		tokio::join!(
+			accept_publish(server, origin, Duration::ZERO),
+			publish_messages(client, messages, Leave::Unpublish)
+		);
 		logs_assert(|lines| {
 			let warnings = lines
 				.iter()
@@ -2625,7 +2150,7 @@ mod tests {
 				.count();
 			let summary = lines.iter().any(|line| {
 				line.contains("RTMP metadata discard summary")
-					&& line.contains("path=metadata")
+					&& line.contains("path=live/cam0")
 					&& line.contains("count=2")
 			});
 			if warnings == 1 && summary {
@@ -2636,10 +2161,6 @@ mod tests {
 		});
 	}
 
-	use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
-
-	use crate::session::ClientSession;
-
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
 	enum ClientMode {
@@ -2647,52 +2168,59 @@ mod tests {
 		Play,
 	}
 
+	/// The handshake seed of the test clients.
+	const SEED: [u8; 32] = [0; 32];
+
 	/// Drive a real RTMP client over an already-connected `stream` through
 	/// handshake -> connect(`live`) -> publish/play(`cam0`), pumping until aborted
 	/// by the test. Generic over the transport so the same client exercises both
 	/// plaintext RTMP and RTMPS.
-	async fn run_client<S: Stream>(mut stream: S, mode: ClientMode) {
-		let remaining = client_handshake(&mut stream).await;
-		let mut buffer = [0u8; 4096];
-
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
-		if !remaining.is_empty() {
-			work.extend(session.handle_input(&remaining).unwrap());
-		}
+	async fn run_client<S: Stream>(stream: S, mode: ClientMode) {
+		let mut wire = Wire::new(stream);
 		// What FFmpeg sends for `rtmp://host/live//cam0`; requests report the app as `live`.
-		work.push_back(session.request_connection("live/".to_string()).unwrap());
-
-		loop {
-			while let Some(result) = work.pop_front() {
-				match result {
-					ClientSessionResult::OutboundResponse(packet) => {
-						stream.write_all(&packet.bytes).await.unwrap();
-					}
-					// Once connected, ask to publish or play; the command is sent
-					// automatically as the createStream round trip completes.
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-						let result = match mode {
-							ClientMode::Publish => session
-								.request_publishing("cam0".to_string(), PublishMode::Live)
-								.unwrap(),
-							ClientMode::Play => session.request_playback("cam0".to_string()).unwrap(),
-						};
-						work.push_back(result);
-					}
-					_ => {}
+		let (config, app) = (client::Config::default(), "live/");
+		match mode {
+			ClientMode::Publish => {
+				let ask = kodecs_rtmp::Client::publish(config, app, "cam0", SEED);
+				if let Some(Ok(publisher)) = peer::dial(&mut wire, ask).await {
+					stay(wire, publisher).await;
 				}
 			}
-			let n = match stream.read(&mut buffer).await {
-				Ok(n) => n,
-				Err(_) => return,
-			};
-			if n == 0 {
+			ClientMode::Play => {
+				let ask = kodecs_rtmp::Client::play(config, app, "cam0", SEED);
+				if let Some(Ok(player)) = peer::dial(&mut wire, ask).await {
+					watch(wire, player, |_| {}).await;
+				}
+			}
+		}
+	}
+
+	/// Keep a publish open, answering the server until it hangs up or ends the publish.
+	async fn stay<S: Stream>(mut wire: Wire<S>, mut publisher: client::Publisher) {
+		loop {
+			while let Ok(Some(_)) = publisher.poll_status(wire.elapsed()) {}
+			if wire.flush(publisher.io()).await.is_err() || !matches!(wire.read(publisher.io()).await, Ok(true)) {
 				return;
 			}
-			match session.handle_input(&buffer[..n]) {
-				Ok(results) => work.extend(results),
-				Err(_) => return,
+		}
+	}
+
+	/// Hand every message the server sends to `received`, until it completes the playback or
+	/// hangs up.
+	async fn watch<S: Stream>(
+		mut wire: Wire<S>,
+		mut player: client::Player,
+		mut received: impl FnMut(client::Message),
+	) {
+		loop {
+			while let Some(message) = player.poll_message(wire.elapsed()).unwrap() {
+				if message == client::Message::End {
+					return;
+				}
+				received(message);
+			}
+			if wire.flush(player.io()).await.is_err() || !matches!(wire.read(player.io()).await, Ok(true)) {
+				return;
 			}
 		}
 	}
@@ -2725,55 +2253,31 @@ mod tests {
 	}
 
 	/// Publish `messages` as `live/cam0` over `stream`, then leave.
-	async fn publish_messages<S: Stream>(mut stream: S, messages: Vec<Relayed>, leave: Leave) {
-		let remaining = client_handshake(&mut stream).await;
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
-		work.extend(session.handle_input(&remaining).unwrap());
-		work.push_back(session.request_connection("live".to_string()).unwrap());
-		let mut buffer = [0u8; 4096];
-		loop {
-			while let Some(result) = work.pop_front() {
-				match result {
-					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
-						.push_back(
-							session
-								.request_publishing("cam0".to_string(), PublishMode::Live)
-								.unwrap(),
-						),
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
-						for (kind, data, timestamp) in &messages {
-							let (data, timestamp) = (data.clone(), RtmpTimestamp::new(*timestamp));
-							let result = match kind {
-								MessageKind::Audio => session.publish_audio_data(data, timestamp, false),
-								MessageKind::Video => session.publish_video_data(data, timestamp, false),
-								MessageKind::Data => session.publish_data(data, timestamp),
-							};
-							work.push_back(result.unwrap());
-						}
-						match leave {
-							Leave::Unpublish => work.push_back(ClientSessionResult::OutboundResponse(
-								session.stop_publishing().unwrap(),
-							)),
-							Leave::Stay => {}
-							Leave::Hangup => {
-								for result in work.drain(..) {
-									if let ClientSessionResult::OutboundResponse(packet) = result {
-										stream.write_all(&packet.bytes).await.unwrap();
-									}
-								}
-								return;
-							}
-						}
-					}
-					_ => {}
-				}
+	async fn publish_messages<S: Stream>(stream: S, messages: Vec<Relayed>, leave: Leave) {
+		let mut wire = Wire::new(stream);
+		let ask = kodecs_rtmp::Client::publish(client::Config::default(), "live", "cam0", SEED);
+		let Some(Ok(mut publisher)) = peer::dial(&mut wire, ask).await else {
+			return;
+		};
+		for (kind, data, timestamp) in messages {
+			let timestamp = RtmpTimestamp::new(timestamp);
+			match kind {
+				MessageKind::Audio => publisher.send_audio(data, timestamp),
+				MessageKind::Video => publisher.send_video(data, timestamp),
+				MessageKind::Data => publisher.send_data(data, timestamp),
 			}
-			match stream.read(&mut buffer).await {
-				Ok(0) | Err(_) => return,
-				Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
+			.unwrap();
+		}
+		wire.flush(publisher.io()).await.unwrap();
+		match leave {
+			Leave::Unpublish => {
+				let mut io = publisher.finish(wire.elapsed()).unwrap();
+				wire.flush(&mut io).await.unwrap();
+				// The server hangs up once it saw the unpublish.
+				let _ = wire.stream.read_to_end(&mut Vec::new()).await;
 			}
+			Leave::Stay => stay(wire, publisher).await,
+			Leave::Hangup => {}
 		}
 	}
 
@@ -2798,36 +2302,24 @@ mod tests {
 	/// A publish withdrawn (`deleteStream`) in the same read as its request is no request.
 	#[tokio::test(start_paused = true)]
 	async fn a_publish_withdrawn_in_one_read_is_no_request() {
-		let (mut client, server) = tokio::io::duplex(64 * 1024);
+		let (client, server) = tokio::io::duplex(64 * 1024);
 		let client = tokio::spawn(async move {
-			let remaining = client_handshake(&mut client).await;
-			let mut session = ClientSession::new(ClientSessionConfig::new());
-			let mut work: VecDeque<ClientSessionResult> = session.handle_input(&remaining).unwrap().into();
-			work.push_back(session.request_connection("live".to_string()).unwrap());
-			let mut buffer = [0u8; 4096];
+			let mut wire = Wire::new(client);
+			let mut client = kodecs_rtmp::Client::publish(client::Config::default(), "live", "cam0", SEED);
 			loop {
-				let mut out = Vec::new();
-				while let Some(result) = work.pop_front() {
-					match result {
-						ClientSessionResult::OutboundResponse(packet) => out.extend_from_slice(&packet.bytes),
-						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
-							.push_back(
-								session
-									.request_publishing("cam0".to_string(), PublishMode::Live)
-									.unwrap(),
-							),
-						_ => {}
-					}
-				}
+				let client::Step::Pending(pending) = client.poll_ready(wire.elapsed()) else {
+					panic!("the withdrawn publish was answered");
+				};
+				client = pending;
+				let io = client.io();
 				// Only once `publish` is queued can it be withdrawn, in the same write.
-				if let Ok(packet) = session.stop_publishing() {
-					out.extend_from_slice(&packet.bytes);
+				if io.outgoing().windows(7).any(|name| name == b"publish") {
+					let withdrawn = [io.outgoing(), &peer::delete_stream()].concat();
+					wire.stream.write_all(&withdrawn).await.unwrap();
+					let _ = wire.stream.read_to_end(&mut Vec::new()).await;
+					return;
 				}
-				client.write_all(&out).await.unwrap();
-				match client.read(&mut buffer).await {
-					Ok(0) | Err(_) => return,
-					Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
-				}
+				wire.exchange(io).await.unwrap();
 			}
 		});
 		let peer = "127.0.0.1:1935".parse().unwrap();
@@ -2840,51 +2332,24 @@ mod tests {
 	/// log event may repeat them, whether in the query, the path, or the userinfo.
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
-	async fn connect_and_ignored_event_logs_leak_no_credentials() {
+	async fn connect_and_publish_logs_leak_no_credentials() {
 		const SECRET: &str = "s3cr3t-tok3n";
 
 		let (client, server) = tokio::io::duplex(64 * 1024);
 		let client = async move {
-			let mut stream = client;
-			let remaining = client_handshake(&mut stream).await;
-			let mut config = ClientSessionConfig::new();
+			let mut wire = Wire::new(client);
+			let mut config = client::Config::default();
 			config.tc_url = Some(format!(
 				"rtmp://user:{SECRET}@ingest.test:1935/live/{SECRET}?jwt={SECRET}"
 			));
-			let mut session = ClientSession::new(config);
-			let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
-			work.extend(session.handle_input(&remaining).unwrap());
-			work.push_back(
-				session
-					.request_connection(format!("live/{SECRET}?jwt={SECRET}"))
-					.unwrap(),
+			let (app, key) = (
+				format!("live/{SECRET}?jwt={SECRET}"),
+				format!("private-camera?jwt={SECRET}"),
 			);
-			let mut buffer = [0u8; 4096];
-			loop {
-				while let Some(result) = work.pop_front() {
-					match result {
-						ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
-						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
-							.push_back(
-								session
-									.request_publishing(format!("private-camera?jwt={SECRET}"), PublishMode::Live)
-									.unwrap(),
-							),
-						ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
-							stream
-								.write_all(&session.stop_publishing().unwrap().bytes)
-								.await
-								.unwrap();
-							return;
-						}
-						_ => {}
-					}
-				}
-				match stream.read(&mut buffer).await {
-					Ok(0) | Err(_) => return,
-					Ok(n) => work.extend(session.handle_input(&buffer[..n]).unwrap()),
-				}
-			}
+			let ask = kodecs_rtmp::Client::publish(config, &app, &key, SEED);
+			let publisher = peer::dial(&mut wire, ask).await.unwrap().unwrap();
+			let mut io = publisher.finish(wire.elapsed()).unwrap();
+			wire.flush(&mut io).await.unwrap();
 		};
 		let server = async move {
 			let peer = "127.0.0.1:1935".parse().unwrap();
@@ -2892,22 +2357,14 @@ mod tests {
 				panic!("expected a publish request");
 			};
 			let mut published = publish.open().await.unwrap();
-			let State::Live(live) = &mut published.state else {
-				panic!("expected a live publish");
-			};
-			// Route the client's key-bearing teardown through the playback loop, where it is ignored.
-			let mut bytes = Vec::new();
-			live.stream.read_to_end(&mut bytes).await.unwrap();
-			live.work.extend(live.session.handle_input(&bytes).unwrap());
-			flush_play_work(&mut live.work, &mut live.stream, peer).await.unwrap();
+			assert_eq!(published.next().await.unwrap(), None);
+			assert!(published.unpublished());
 		};
 		tokio::join!(client, server);
 
 		assert!(logs_contain("rtmp connect"), "the connect event never logged");
 		assert!(logs_contain("rtmp publish opened"), "the publish event never logged");
 		assert!(logs_contain("ingest.test"), "the dialed host should still be logged");
-		assert!(logs_contain("ignoring RTMP event during play"));
-		assert!(logs_contain("PublishStreamFinished"));
 		assert!(!logs_contain("private-camera"));
 		assert!(!logs_contain(SECRET), "a credential reached the logs");
 	}
@@ -3092,73 +2549,31 @@ mod tests {
 	/// message until the publisher leaves or `end` says otherwise.
 	async fn remote_ingest(stream: tokio::io::DuplexStream, end: RemoteEnd) -> Remote {
 		let peer = "127.0.0.1:1935".parse().unwrap();
-		let Some(Request::Publish(mut publish)) = Request::handshake(stream, peer).await.unwrap() else {
+		let Some(Request::Publish(publish)) = Request::handshake(stream, peer).await.unwrap() else {
 			panic!("expected a publish request");
 		};
-		let mut work = std::mem::take(&mut publish.work);
-		work.extend(publish.session.accept().unwrap());
+		let mut published = publish.open().await.unwrap();
 		let mut remote = Remote {
-			stream_key: publish.stream_key.clone(),
+			stream_key: published.stream_key().to_string(),
 			messages: Vec::new(),
 			unpublished: false,
 		};
-		let mut buffer = [0u8; 4096];
-		loop {
-			while let Some(result) = work.pop_front() {
-				let message = match result {
-					ServerSessionResult::OutboundResponse(packet) => {
-						publish.stream.write_all(&packet.bytes).await.unwrap();
-						continue;
-					}
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::AudioDataReceived {
-						data, timestamp, ..
-					}) => (MessageKind::Audio, data, timestamp.value),
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::VideoDataReceived {
-						data, timestamp, ..
-					}) => (MessageKind::Video, data, timestamp.value),
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived { data, timestamp, .. }) => {
-						(MessageKind::Data, data, timestamp.value)
-					}
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::PublishStreamFinished { .. }) => {
-						remote.unpublished = true;
-						continue;
-					}
-					_ => continue,
-				};
-				remote.messages.push(message);
-				match end {
-					RemoteEnd::HangUp(n) if n == remote.messages.len() => return remote,
-					RemoteEnd::Refuse(n) if n == remote.messages.len() => {
-						use kodecs_rtmp::amf0::Amf0Value;
-						let status = kodecs_rtmp::messages::RtmpMessage::Amf0Command {
-							command_name: "onStatus".into(),
-							transaction_id: 0.0,
-							command_object: Amf0Value::Null,
-							additional_arguments: vec![Amf0Value::Object(
-								[
-									("level".to_string(), Amf0Value::Utf8String("error".into())),
-									(
-										"code".to_string(),
-										Amf0Value::Utf8String("NetStream.Record.NoAccess".into()),
-									),
-								]
-								.into(),
-							)],
-						};
-						let payload = status.into_message_payload(RtmpTimestamp::new(0), 1).unwrap();
-						// A full header, so the client's chunk state needs nothing from the session's.
-						let mut serializer = kodecs_rtmp::chunk_io::ChunkSerializer::new();
-						let packet = serializer.serialize(&payload, true, false).unwrap();
-						publish.stream.write_all(&packet.bytes).await.unwrap();
-					}
-					_ => {}
+		while let Ok(Some(message)) = published.next().await {
+			remote.messages.push((message.kind, message.data, message.timestamp));
+			match end {
+				RemoteEnd::HangUp(n) if n == remote.messages.len() => return remote,
+				RemoteEnd::Refuse(n) if n == remote.messages.len() => {
+					let State::Live(live) = &mut published.state else {
+						panic!("expected a live publish");
+					};
+					let status = peer::status("error", "NetStream.Record.NoAccess");
+					live.wire.stream.write_all(&status).await.unwrap();
 				}
-			}
-			match publish.stream.read(&mut buffer).await {
-				Ok(0) | Err(_) => return remote,
-				Ok(n) => work.extend(publish.session.handle_input(&buffer[..n]).unwrap()),
+				_ => {}
 			}
 		}
+		remote.unpublished = published.unpublished();
+		remote
 	}
 
 	/// Forward the publish arriving on `stream` to the remote ingest on `dialed`, under its
@@ -3378,33 +2793,26 @@ mod tests {
 		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 
-	/// The client half of the RTMP handshake, returning the bytes read past it.
-	async fn client_handshake<S: Stream>(stream: &mut S) -> Vec<u8> {
-		crate::dial::client_handshake(stream).await.unwrap()
-	}
-
 	/// A received RTMP media message: `is_video` and the message body.
 	type Media = (bool, bytes::Bytes);
 
-	fn set_connect_capabilities(session: &mut ClientSession, caps_ex: u32, fourccs: &[&[u8; 4]]) {
-		let mut properties = HashMap::new();
+	/// A client that advertises `caps_ex` and `fourccs` when it connects.
+	fn capable(caps_ex: u32, fourccs: &[&[u8; 4]]) -> client::Config {
+		let mut config = client::Config::default();
 		if caps_ex != 0 {
-			properties.insert("capsEx".to_string(), Amf0Value::Number(caps_ex as f64));
+			let caps_ex = Amf0Value::Number(caps_ex as f64);
+			config.connect_properties.insert("capsEx".to_string(), caps_ex);
 		}
 		if !fourccs.is_empty() {
-			properties.insert(
-				"fourCcList".to_string(),
-				Amf0Value::StrictArray(
-					fourccs
-						.iter()
-						.map(|fourcc| Amf0Value::Utf8String(String::from_utf8_lossy(*fourcc).into_owned()))
-						.collect(),
-				),
-			);
+			let fourccs = fourccs
+				.iter()
+				.map(|fourcc| Amf0Value::Utf8String(String::from_utf8_lossy(*fourcc).into_owned()))
+				.collect();
+			config
+				.connect_properties
+				.insert("fourCcList".to_string(), Amf0Value::StrictArray(fourccs));
 		}
-		if !properties.is_empty() {
-			session.set_connect_request_properties(properties).unwrap();
-		}
+		config
 	}
 
 	/// Drive an RTMP play client over `stream`, collecting media messages until `want` have
@@ -3431,117 +2839,22 @@ mod tests {
 	/// Drive an RTMP play client over `stream` through handshake -> connect(`live`)
 	/// -> play(`cam0`), sending each media message to `media` until the server hangs up.
 	async fn play_client<S: Stream>(
-		mut stream: S,
+		stream: S,
 		caps_ex: u32,
 		fourccs: &[&[u8; 4]],
 		media: tokio::sync::mpsc::UnboundedSender<Media>,
 	) {
-		// Handshake.
-		let remaining = client_handshake(&mut stream).await;
-		let mut buffer = [0u8; 4096];
-
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
-		if !remaining.is_empty() {
-			work.extend(session.handle_input(&remaining).unwrap());
-		}
-		set_connect_capabilities(&mut session, caps_ex, fourccs);
-		work.push_back(session.request_connection("live".to_string()).unwrap());
-
-		loop {
-			while let Some(result) = work.pop_front() {
-				match result {
-					ClientSessionResult::OutboundResponse(packet) => {
-						stream.write_all(&packet.bytes).await.unwrap();
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-						work.push_back(session.request_playback("cam0".to_string()).unwrap());
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { data, .. }) => {
-						let _ = media.send((true, data));
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::AudioDataReceived { data, .. }) => {
-						let _ = media.send((false, data));
-					}
-					_ => {}
-				}
-			}
-			let n = stream.read(&mut buffer).await.expect("read RTMP play message");
-			if n == 0 {
-				return;
-			}
-			work.extend(session.handle_input(&buffer[..n]).unwrap());
-		}
-	}
-
-	async fn play_client_first_status<S: Stream>(mut stream: S, caps_ex: u32, fourccs: &[&[u8; 4]]) -> Option<String> {
-		fn raw_status(deserializer: &mut kodecs_rtmp::chunk_io::ChunkDeserializer, bytes: &[u8]) -> Option<String> {
-			let mut input = bytes;
-			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
-				input = &[];
-				if let Ok(kodecs_rtmp::messages::RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
-					deserializer.set_max_chunk_size(size as usize).unwrap();
-				}
-				// AMF0 reads through the borrowed views, as the gateway's own sessions do.
-				if let Ok(Some(kodecs_rtmp::messages::Amf0Message::Command {
-					name, mut arguments, ..
-				})) = payload.amf0()
-					&& (name == "onStatus" || name == "_error")
-					&& let Some(kodecs_rtmp::amf0::Value::Object(properties)) = arguments.next()
-					&& let Some(kodecs_rtmp::amf0::Value::Utf8String(code)) = properties.get("code")
-				{
-					return Some(code.to_owned());
-				}
-			}
-			None
-		}
-
-		let remaining = client_handshake(&mut stream).await;
-		let mut buffer = [0u8; 4096];
-
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
-		let mut deserializer = kodecs_rtmp::chunk_io::ChunkDeserializer::new();
-		if let Some(code) = raw_status(&mut deserializer, &remaining) {
-			return Some(code);
-		}
-		if !remaining.is_empty() {
-			work.extend(session.handle_input(&remaining).unwrap());
-		}
-		set_connect_capabilities(&mut session, caps_ex, fourccs);
-		work.push_back(session.request_connection("live".to_string()).unwrap());
-
-		loop {
-			while let Some(result) = work.pop_front() {
-				match result {
-					ClientSessionResult::OutboundResponse(packet) => {
-						stream.write_all(&packet.bytes).await.unwrap();
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-						work.push_back(session.request_playback("cam0".to_string()).unwrap());
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted) => {
-						return Some("NetStream.Play.Start".to_string());
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, .. }) => {
-						return Some(code);
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { .. })
-					| ClientSessionResult::RaisedEvent(ClientSessionEvent::AudioDataReceived { .. }) => {
-						return Some("media".to_string());
-					}
-					_ => {}
-				}
-			}
-			let n = stream.read(&mut buffer).await.unwrap();
-			if n == 0 {
-				return None;
-			}
-			if let Some(code) = raw_status(&mut deserializer, &buffer[..n]) {
-				return Some(code);
-			}
-			work.extend(session.handle_input(&buffer[..n]).unwrap());
-		}
+		let mut wire = Wire::new(stream);
+		let ask = kodecs_rtmp::Client::play(capable(caps_ex, fourccs), "live", "cam0", SEED);
+		let player = peer::dial(&mut wire, ask).await.expect("the server hung up").unwrap();
+		watch(wire, player, |message| {
+			let _ = match message {
+				client::Message::Video { data, .. } => media.send((true, data)),
+				client::Message::Audio { data, .. } => media.send((false, data)),
+				_ => return,
+			};
+		})
+		.await;
 	}
 
 	/// End-to-end play: publish a real broadcast into an origin (via the FLV importer, so it
@@ -3653,11 +2966,14 @@ mod tests {
 		});
 
 		let stream = TcpStream::connect(addr).await.unwrap();
-		let status = kio::clock::timeout(Duration::from_secs(5), play_client_first_status(stream, 0, &[]))
+		let mut wire = Wire::new(stream);
+		let ask = kodecs_rtmp::Client::<client::Player>::play(capable(0, &[]), "live", "cam0", SEED);
+		let answer = kio::clock::timeout(Duration::from_secs(5), peer::dial(&mut wire, ask))
 			.await
-			.expect("play client timed out");
+			.expect("play client timed out")
+			.expect("the server hung up without an answer");
 
-		assert_eq!(status.as_deref(), Some("NetStream.Play.Failed"));
+		assert_eq!(answer.err().as_deref(), Some("NetStream.Play.Failed"));
 		server_task.await.unwrap();
 	}
 
@@ -4109,97 +3425,28 @@ mod tests {
 	}
 
 	/// The connect `_result` should advertise the enhanced-RTMP codecs we ingest
-	/// plus our `capsEx` (multitrack), so an enhanced encoder knows what it may
-	/// send. Drives a raw client through the handshake, sends `connect` (itself
-	/// advertising `capsEx`), and deserializes the server's `_result` to read the
-	/// command object (kodecs-rtmp's ClientSession discards those properties).
+	/// plus our `capsEx` (multitrack), so an enhanced encoder knows what it may send.
 	#[tokio::test]
 	async fn connect_result_advertises_capabilities() {
-		use kodecs_rtmp::amf0::Value;
-		use kodecs_rtmp::chunk_io::{ChunkDeserializer, ChunkSerializer};
-		use kodecs_rtmp::messages::{Amf0Message, RtmpMessage};
-
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = server.local_addr().unwrap();
-
-		// The server processes the connect while parked in accept() awaiting a
-		// publish/play that never comes; abort it once we've read the _result.
 		let server_task = tokio::spawn(async move {
-			let _ = server.accept().await;
+			let Request::Publish(publish) = server.accept().await else {
+				panic!("expected a publish request");
+			};
+			publish.open().await.unwrap()
 		});
 
-		let mut stream = TcpStream::connect(addr).await.unwrap();
-
-		// Client handshake.
-		let remaining = client_handshake(&mut stream).await;
-		let mut buffer = [0u8; 4096];
-
-		// Send a `connect` advertising our own capsEx (multitrack).
-		let connect = RtmpMessage::Amf0Command {
-			command_name: "connect".to_string(),
-			transaction_id: 1.0,
-			command_object: Amf0Value::Object(HashMap::from([
-				("app".to_string(), Amf0Value::Utf8String("live".to_string())),
-				("capsEx".to_string(), Amf0Value::Number(CAPS_EX_MULTITRACK as f64)),
-			])),
-			additional_arguments: Vec::new(),
-		};
-		let payload = connect.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-		let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
-		stream.write_all(&packet.bytes).await.unwrap();
-
-		// Read inbound and pull out the `_result` command object. Track SetChunkSize
-		// so the multi-chunk _result reassembles correctly.
-		// The command object's AMF0 reads through the borrowed views, as the gateway's own
-		// sessions do, so keep the whole `_result` payload.
-		let mut deserializer = ChunkDeserializer::new();
-		let mut pending = remaining;
-		let result = 'outer: loop {
-			let mut input: &[u8] = &pending;
-			while let Some(payload) = deserializer.get_next_message(input).unwrap() {
-				input = &[];
-				if let Ok(RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
-					deserializer.set_max_chunk_size(size as usize).unwrap();
-				}
-				if let Ok(Some(Amf0Message::Command { name: "_result", .. })) = payload.amf0() {
-					break 'outer payload;
-				}
-			}
-			let n = kio::clock::timeout(Duration::from_secs(5), stream.read(&mut buffer))
-				.await
-				.expect("timed out awaiting connect _result")
-				.unwrap();
-			assert!(n > 0, "server closed before sending connect _result");
-			pending = buffer[..n].to_vec();
-		};
-
-		let Ok(Some(Amf0Message::Command { object, .. })) = result.amf0() else {
-			unreachable!("the loop broke on this command");
-		};
-		let Value::Object(properties) = object else {
-			panic!("connect _result command object was not an AMF0 object");
-		};
-		let Some(Value::Object(video)) = properties.get("videoFourCcInfoMap") else {
-			panic!("connect _result did not advertise videoFourCcInfoMap");
-		};
-		assert!(video.get("hvc1").is_some(), "expected hvc1 in videoFourCcInfoMap");
-		assert!(video.get("av01").is_some(), "expected av01 in videoFourCcInfoMap");
-		let Some(Value::Object(audio)) = properties.get("audioFourCcInfoMap") else {
-			panic!("connect _result did not advertise audioFourCcInfoMap");
-		};
-		assert!(audio.get("Opus").is_some(), "expected Opus in audioFourCcInfoMap");
-
-		// The server echoes its supported capsEx, including the multitrack bit.
-		let Some(Value::Number(caps_ex)) = properties.get("capsEx") else {
-			panic!("connect _result did not advertise capsEx");
-		};
-		assert_eq!(
-			caps_ex as u32 & CAPS_EX_MULTITRACK,
-			CAPS_EX_MULTITRACK,
-			"connect _result should advertise the multitrack capsEx bit"
-		);
-
-		server_task.abort();
+		let mut wire = Wire::new(TcpStream::connect(addr).await.unwrap());
+		let ask = kodecs_rtmp::Client::publish(capable(CAPS_EX_MULTITRACK, &[]), "live", "cam0", SEED);
+		let publisher = peer::dial(&mut wire, ask).await.unwrap().unwrap();
+		let connected = publisher.connected();
+		let video = &connected.video_fourccs.as_ref().unwrap().fourccs;
+		assert!(video.contains(b"hvc1") && video.contains(b"av01"), "{video:?}");
+		let audio = &connected.audio_fourccs.as_ref().unwrap().fourccs;
+		assert!(audio.contains(b"Opus"), "{audio:?}");
+		assert_eq!(connected.caps_ex, CAPS_EX_MULTITRACK);
+		drop(server_task.await.unwrap());
 	}
 
 	#[tokio::test]
@@ -4520,67 +3767,51 @@ mod tests {
 		stay.abort();
 	}
 
-	/// A `Published` reading `messages` from an encoder at the other end of `stream`, with
-	/// `work` already queued ahead of them.
-	fn published<S: Stream>(stream: S, work: Vec<ServerSessionResult>) -> Published<S> {
-		let (session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		Published {
-			state: State::Live(Box::new(Live {
-				stream,
-				session,
-				work: work.into(),
-				reply: None,
-				unflushed: false,
-				ready: None,
-				buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
-				media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
-			})),
-			app: "live".into(),
-			stream_key: "cam0".into(),
-			tc_url: None,
-			peer: "127.0.0.1:1935".parse().unwrap(),
-		}
-	}
-
 	/// A `Published::next` cancelled while a control reply is half written resumes it on the
 	/// next call, so the encoder receives every reply byte before the message queued behind it.
 	#[tokio::test(start_paused = true)]
 	async fn open_publish_next_resumes_a_cancelled_reply() {
-		let reply: Vec<u8> = (0..100).collect();
-		let audio = bytes::Bytes::from_static(&[0xaf, 0x01, 0x21]);
-		let (edge, mut encoder) = tokio::io::duplex(16);
-		let mut published = published(
-			edge,
-			vec![
-				ServerSessionResult::OutboundResponse(kodecs_rtmp::chunk_io::Packet {
-					bytes: reply.clone(),
-					can_be_dropped: false,
-				}),
-				ServerSessionResult::RaisedEvent(ServerSessionEvent::AudioDataReceived {
-					app_name: "live".into(),
-					stream_key: "cam0".into(),
-					data: audio.clone(),
-					timestamp: RtmpTimestamp::new(7),
-				}),
-			],
-		);
+		let (publish, client) = isolation::pending().await;
+		let mut published = publish.open().await.unwrap();
+		let State::Live(live) = &mut published.state else {
+			panic!("expected a live publish");
+		};
+		let (mut replies, mut encoder) = tokio::io::split(client);
+		// Leave the pong 5 bytes of room, so it is cut short.
+		let mut unread = vec![0; 64 * 1024];
+		let filled = peer::fill(&mut live.wire.stream);
+		replies.read_exact(&mut unread[..5]).await.unwrap();
+		let before = 64 * 1024 - filled;
 
-		// The encoder reads nothing yet, so the reply fills the 16-byte pipe and the call is dropped.
+		encoder
+			.write_all(&[peer::ping(), peer::data(&peer::cue_point())].concat())
+			.await
+			.unwrap();
 		assert!(
 			kio::clock::timeout(Duration::from_secs(1), published.next())
 				.await
 				.is_err()
 		);
+		let State::Live(live) = &mut published.state else {
+			panic!("the cancelled call ended the publish");
+		};
+		let unwritten = live.client.io().outgoing().to_vec();
+		assert!(!unwritten.is_empty(), "the pong was not cut short");
 
 		let reader = tokio::spawn(async move {
 			let mut received = Vec::new();
-			encoder.read_to_end(&mut received).await.unwrap();
+			replies.read_to_end(&mut received).await.unwrap();
 			received
 		});
 		let message = published.next().await.unwrap().unwrap();
-		assert_eq!(message, Message::new(MessageKind::Audio, audio, 7));
+		assert_eq!(message, Message::new(MessageKind::Data, peer::cue_point().into(), 0));
 		drop(published);
-		assert_eq!(reader.await.unwrap(), reply);
+		let received = reader.await.unwrap();
+		// What was already buffered, the 5 bytes of the pong written before the call was
+		// cancelled, and then only the rest of it.
+		assert_eq!(received.len(), before + filled + unwritten.len());
+		assert!(received.ends_with(&unwritten));
+		assert!(received.ends_with(&[0, 7, 0, 0, 0, 9]), "not a pong: {unwritten:?}");
 	}
 
 	/// The idle deadline counts from when media arrives, not when the caller takes it: a

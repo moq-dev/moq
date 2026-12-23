@@ -30,10 +30,12 @@ async fn push(tags: &[&[u8]], video: Option<&str>) -> (Result<()>, Vec<bytes::By
 		client.publish(crate::Push::new("cam", source)).await
 	};
 	let receive = async {
-		let properties = || {
-			let Some(codec) = video else { return HashMap::new() };
-			let map = HashMap::from([(codec.to_string(), Amf0Value::Number(FOURCC_CAN_FORWARD))]);
-			HashMap::from([("videoFourCcInfoMap".into(), Amf0Value::Object(map))])
+		let properties = match video {
+			Some(codec) => {
+				let map = HashMap::from([(codec.to_string(), Amf0Value::Number(FOURCC_CAN_FORWARD))]);
+				HashMap::from([("videoFourCcInfoMap".into(), Amf0Value::Object(map))])
+			}
+			None => HashMap::new(),
 		};
 		let peer = "127.0.0.1:1935".parse().unwrap();
 		let Some(Request::Publish(request)) = accept_until_request(server, peer, properties).await.unwrap() else {
