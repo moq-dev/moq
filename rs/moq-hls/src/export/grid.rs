@@ -328,9 +328,13 @@ impl Grid {
 		open.or(self.pending.map(|group| group.start))
 	}
 
-	/// Whether a segment waits to be completed: one is open, or a group waits for its end.
-	pub fn waiting(&self) -> bool {
-		self.open.is_some() || self.pending.is_some()
+	/// Whether a segment numbered `start` or later waits to be completed: one is open, or a group
+	/// waits for its end, which may place it in the segment after the one it starts in.
+	pub fn waiting(&self, start: u64) -> bool {
+		self.open.as_ref().is_some_and(|open| open.segment >= start)
+			|| self
+				.pending
+				.is_some_and(|group| super::nanos(group.pts) / self.length + 1 >= u128::from(start))
 	}
 
 	/// Drop the open and pending groups after a continuity break, returning any open segment as a
@@ -1071,7 +1075,7 @@ mod test {
 		// Within the slack, so placed in segment 0 at once.
 		assert!(grid.group(1, ms(100), ms(100)).is_empty());
 		assert_eq!(listed(grid.end(ms(2000))), [(0, 0..2, 0, 2000)]);
-		assert!(!grid.waiting(), "nothing is left open");
+		assert!(!grid.waiting(0), "nothing is left open");
 		// A pause: the next group lists the gaps after the segment its end completed.
 		assert_eq!(
 			listed(grid.group(2, ms(6050), ms(6050))),
