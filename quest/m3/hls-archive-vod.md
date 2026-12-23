@@ -28,24 +28,33 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit):
 Scope:
 
 1. **Public moq-net metadata serving (prerequisite):** separate metadata
-   serving (`broadcast::Producer::serve_meta`, `rs/moq-net/src/model/broadcast.rs`)
-   and header-only frame writes (`group::Producer::write_header`,
-   `rs/moq-net/src/model/group.rs`) are crate-private, so an archive answering
-   through the public request API falls back to its payload copy, and writing
-   empty payload frames would advertise size zero. Make a public opt-in on the
-   broadcast request handler that serves a separate metadata copy, plus a
-   public header-only group write that keeps each frame's declared size, and
-   mirror both in `js/net`. The declared-skip read on `track::Ordered` shipped in
+   serving (`broadcast::Producer::serve_meta` / `serve_timestamps`,
+   `rs/moq-net/src/model/broadcast.rs`) and header-only writes
+   (`track::Producer::append_header`, `group::Producer::write_header`,
+   `rs/moq-net/src/model/group.rs`, plus their `js/net` mirrors `serveMeta`,
+   `serveTimestamps`, `appendHeader`, `writeHeader`) are now public on `main`,
+   along with `broadcast::Requests::lister()` (`rs/moq-net/src/model/listing.rs`).
+   Because [created-track-share-payload-timing.md](/quest/0.22.0/created-track-share-payload-timing.md)
+   scopes `serve_meta()` to tracks served through `Requests`, `moq-archive`
+   serves its archived tracks through `broadcast::Producer::requests()` paired
+   with `Requests::lister()` (rather than eager `create_track`), keeping every
+   stored track listed in `broadcast.tracks()` while receiving separate
+   metadata requests. The declared-skip read on `track::Ordered` shipped in
    [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362).
 2. **Container-agnostic metadata serving in `moq-archive` (`rs/moq-archive`):**
    - Keep `moq-archive` container-agnostic (depending only on `moq-net`, never
      `moq-mux` or `hang`).
    - Declared skip ranges (`SUBSCRIBE_SKIP`), the object version 3 format, and
      its rollout shipped in [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362).
-   - Answer metadata-only subscriptions via ranged reads of the per-object
-     frame-table headers and skip records, emitting the persisted frame headers,
-     `GROUP_END` extents, and declared skips without downloading media payload
-     bytes from object storage.
+   - Replace eager `create_track` in `rs/moq-archive/src/consumer/mod.rs` with
+     `broadcast::Producer::serve_meta()`, `broadcast::Producer::requests()`, and
+     `Requests::lister()` so stored tracks stay listed via `Lister` (`add`,
+     `finish`, `remove`, `synced`) while payload and metadata subscriptions
+     arrive as separate `track::Request`s on demand.
+   - Answer metadata-only subscriptions (`request.meta() == true`) via ranged
+     reads of the per-object frame-table headers and skip records, emitting the
+     persisted frame headers, `GROUP_END` extents, and declared skips without
+     downloading media payload bytes from object storage.
    - `Consumer::open` and later refreshes read only frame-table headers:
      today `refresh` GETs the newest object and the objects holding its group
      for every track (`rs/moq-archive/src/consumer/mod.rs`), so an unwatched
@@ -105,8 +114,10 @@ Scope:
      init per segment, and a skip that arrives after the last media object was
      written replays as a skip.
 
-Public API: additive VOD/range playlist API in `moq-hls`; additive `moq-net`
-and `js/net` metadata serving (a metadata-copy opt-in and a header-only group
-write). Stored format: none beyond
-[moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire: none beyond
-metadata subscriptions.
+Public API: additive VOD/range playlist API in `moq-hls`. Stored format: none
+beyond [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire:
+none beyond metadata subscriptions.
+
+## Related
+
+- [Share payload timing for created tracks when serving metadata separately](/quest/0.22.0/created-track-share-payload-timing.md) - scopes `serve_meta` / `serve_timestamps` to on-demand tracks so created tracks share their payload copy
