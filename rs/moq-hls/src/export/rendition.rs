@@ -822,6 +822,8 @@ impl kio::Task for Idle {
 		let Some(rendition) = self.rendition.upgrade() else {
 			return Poll::Ready(());
 		};
+		// Released below, but dropped after the claim: closing a predecessor's would nest the two.
+		let _lineage = rendition.lineage();
 		let mut claim = rendition.claim();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		// A finished window keeps listing what it listed, inherited predecessor rows included,
@@ -3887,6 +3889,9 @@ impl Follow {
 		let Some(rendition) = rendition.upgrade() else {
 			return Some(Ok(()));
 		};
+		// Listing may release a predecessor whose rows slid out. Its last reference drops after the
+		// claim below, since closing its own claim would nest the two.
+		let _lineage = rendition.lineage();
 		// Held while listing, so a retire sees exactly what this identity lists.
 		let mut claim = rendition.claim();
 		// Retired, a group past the last it had read is the replacement's: this identity lists

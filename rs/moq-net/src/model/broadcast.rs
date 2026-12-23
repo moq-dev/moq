@@ -113,6 +113,15 @@ impl Info {
 type BroadcastState = crate::util::SendCell<BroadcastData>;
 type SharedBroadcast = kio::Shared<BroadcastState>;
 
+/// Which metadata requests a broadcast can answer apart from payload.
+#[derive(Clone, Copy, Default)]
+enum Metadata {
+	#[default]
+	Shared,
+	Separate(crate::meta::Format),
+	Routed,
+}
+
 #[derive(Default)]
 struct BroadcastData {
 	#[cfg(debug_assertions)]
@@ -164,8 +173,8 @@ struct BroadcastData {
 	// [`Consumer::distinguishes_kinds`].
 	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
-	// [`Consumer::track_meta`].
-	meta: bool,
+	// [`Consumer::meta`].
+	meta: Metadata,
 }
 
 /// A front serves only logical tracks. Keep one queue of the right type, so each
@@ -255,7 +264,7 @@ impl BroadcastState {
 			self.displaced.push(kept);
 		}
 		#[cfg(debug_assertions)]
-		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
+		if !self.relayed && self.datagram_source.is_none() && weak.key().meta.is_none() {
 			self.reuse.attach(&weak);
 		}
 		for cached in self.demands.values_mut() {
@@ -304,7 +313,7 @@ impl BroadcastState {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
 			.values()
-			.filter(|track| !track.key().meta && track.is_finished())
+			.filter(|track| track.key().meta.is_none() && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
 		self.listing.close(|name| finished.contains(name));
@@ -333,10 +342,15 @@ impl BroadcastState {
 
 	/// The entry a lookup of `name` reads: the metadata copy only where the handler serves
 	/// one apart, and the payload copy otherwise, whose headers a metadata reader takes.
-	fn key(&self, name: Arc<str>, meta: bool) -> track::Key {
+	fn key(&self, name: Arc<str>, meta: Option<crate::meta::Format>) -> track::Key {
 		track::Key {
 			name,
-			meta: meta && self.meta,
+			meta: match (self.meta, meta) {
+				(Metadata::Routed, _) => meta,
+				(Metadata::Separate(crate::meta::Format::Times), Some(crate::meta::Format::Sizes)) => None,
+				(Metadata::Separate(format), Some(_)) => Some(format),
+				_ => None,
+			},
 		}
 	}
 }
@@ -394,7 +408,7 @@ impl Producer {
 		{
 			let mut state = broadcast.state.lock();
 			state.requests = Backend::Routed(Queue::default());
-			state.meta = true;
+			state.meta = Metadata::Routed;
 		}
 		broadcast
 	}
@@ -435,7 +449,23 @@ impl Producer {
 	/// By default metadata readers take headers from the payload track. A hop that cannot
 	/// carry the mode still asks for payload, even when only metadata readers are downstream.
 	pub fn serve_meta(&self) {
-		self.state.lock().meta = true;
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Sizes);
+	}
+
+	/// Serve [metadata subscriptions](crate::meta) with frame timestamps alone, for
+	/// [`Consumer::timestamps`] readers.
+	/// Like [`Self::serve_meta`], but write [`track::Producer::append_metadata`] and
+	/// [`crate::group::Producer::write_timestamp`]. [`Consumer::meta`] readers, which require
+	/// the exact byte lengths, take the payload track instead.
+	pub fn serve_timestamps(&self) {
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Times);
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn serve_format(&self, format: Option<crate::meta::Format>) {
+		if let Some(format) = format {
+			self.state.lock().meta = Metadata::Separate(format);
+		}
 	}
 
 	/// Answer track requests only while `validity` holds, ending the broadcast once it
@@ -1422,26 +1452,41 @@ impl Consumer {
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, false).map_err(Unserved::error)
+		self.lookup(name, None).map_err(Unserved::error)
 	}
 
-	/// Get a lazy handle to a track's metadata: its groups and each frame's header, without
-	/// the payload. See [`meta`](crate::meta).
+	/// Get a lazy handle to a track's metadata: its groups and each frame's timestamp and exact
+	/// plain size, without the payload. See [`meta`](crate::meta).
+	///
+	/// A hop or publisher that knows only timestamps, such as any moq-lite-08 session, supplies
+	/// the sizes by sending the payload. Read [`Self::timestamps`] where they are not needed.
 	///
 	/// Fails as [`Self::track`] does.
 	pub fn meta(&self, name: &str) -> Result<crate::meta::Consumer, Error> {
-		self.track_meta(name).map(crate::meta::Consumer::new)
+		self.metadata(name, crate::meta::Format::Sizes)
 	}
 
-	/// [`Self::track`] for what a metadata subscription reads: the metadata copy where the
-	/// broadcast's handler serves one apart, as a lite-07 session does with a metadata
-	/// subscription upstream, and otherwise the payload copy, whose headers the reader takes.
-	pub(crate) fn track_meta(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, true).map_err(Unserved::error)
+	/// Get a lazy handle to a track's timing: its groups and the frame timestamps its publisher
+	/// reports, which may omit any suffix of a group's frames. See [`meta`](crate::meta).
+	///
+	/// Read its groups with [`next_frame`](crate::meta::Group::poll_next_frame). It asks a
+	/// publisher that [serves timestamps](Producer::serve_timestamps) for no payload.
+	///
+	/// Fails as [`Self::track`] does.
+	pub fn timestamps(&self, name: &str) -> Result<crate::meta::Consumer, Error> {
+		self.metadata(name, crate::meta::Format::Times)
 	}
 
-	/// [`Self::track`], or [`Self::track_meta`] with `meta`, saying why it serves no lookup.
-	pub(crate) fn lookup(&self, name: &str, meta: bool) -> Result<track::Consumer, Unserved> {
+	/// The copy a metadata reader of `format` takes: the metadata copy where the broadcast's
+	/// handler serves one apart that supplies it, and otherwise the payload copy.
+	fn metadata(&self, name: &str, format: crate::meta::Format) -> Result<crate::meta::Consumer, Error> {
+		self.lookup(name, Some(format))
+			.map(|track| crate::meta::Consumer::new(track, format))
+			.map_err(Unserved::error)
+	}
+
+	/// [`Self::track`], or the metadata copy a reader of `meta` takes, saying why it serves no lookup.
+	pub(crate) fn lookup(&self, name: &str, meta: Option<crate::meta::Format>) -> Result<track::Consumer, Unserved> {
 		let (key, current) = {
 			let mut state = self.state.lock();
 			// An ended broadcast serves nothing new, not even a track it still has:
@@ -1467,7 +1512,7 @@ impl Consumer {
 		// subscriptions, fetches, and groups are attributed to the same broadcast. A payload
 		// lookup is also attributed to the track on the session reading it; a metadata one
 		// sends no payload, so it counts toward the broadcast alone.
-		let stats = match meta {
+		let stats = match meta.is_some() {
 			true => self.stats.metadata(),
 			false => self.stats.track(name),
 		};

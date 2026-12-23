@@ -21,10 +21,6 @@ Steps:
 
 Public API: additive `kixel_net::ALPN` and link client/server/service-registration/service-routing APIs in `rs/kixel-net`. Wire: new unpublished `kixel-00-wip` ALPN and protocol draft (`drafts/draft-lcurley-kixel.md`).
 
-## Required
-
-- [Auth grants and verified caller provenance](/quest/0.22.x/kixel-net/auth-grants.md) - adds `dial`/`accept` prefix grants to `kixel_net::auth::Grant`
-
 ## Related
 
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - `0.23` JS counterpart preserving Cross-Package Sync before `0.23` cuts

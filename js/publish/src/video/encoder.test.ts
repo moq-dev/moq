@@ -742,6 +742,47 @@ test("hardware encoding takes priority over software H.264", async () => {
 	}
 });
 
+// The held config keeps `settled` true through both, so only `failed` tells a slow probe from a refused one.
+test("a re-enabled encoder reports a refused probe as failed, not a running one", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const enabled = new Signal(true);
+	const encoder = new Encoder("video", { enabled, capture: stillCapture() as never });
+	const probe = spyOn(FakeVideoEncoder, "isConfigSupported");
+	try {
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+
+		enabled.set(false);
+		await settle();
+		const pending = Promise.withResolvers<{ supported: boolean }>();
+		probe.mockImplementation(() => pending.promise as never);
+		enabled.set(true);
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+		expect(encoder.failed.peek()).toBe(false);
+
+		pending.resolve({ supported: false });
+		await settle();
+		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
+		expect(encoder.failed.peek()).toBe(true);
+
+		// Hiding and showing the video again probes once more.
+		probe.mockRestore();
+		enabled.set(false);
+		await settle();
+		enabled.set(true);
+		await settle();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
+	} finally {
+		encoder.close();
+		probe.mockRestore();
+		error.mockRestore();
+	}
+});
+
 test("an encoder that reorders frames is skipped for the next codec", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	FakeVideoEncoder.reorders = (codec) => codec === "avc1.640028" || codec === "avc1.4D401F";

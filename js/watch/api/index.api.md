@@ -194,6 +194,7 @@ export type PlayerInput = {
 	name: Getter<Path.Valid>;
 	origin: Getter<Origin.Reader | undefined>;
 	paused: Getter<boolean>;
+	speed?: Getter<number>;
 	stretch: Getter<Duration>;
 	text: {
 		container: Getter<HTMLElement | undefined>;

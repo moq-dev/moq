@@ -228,6 +228,9 @@ export class Encoder {
 	// so no config is coming until one reruns.
 	#failures = new Signal(0);
 
+	/** @internal Whether the encoder failed, or no config is coming until an input changes. */
+	readonly failed: Computed<boolean>;
+
 	/**
 	 * @internal Whether the catalog config resolved, or failed and won't until an input changes.
 	 * `<moq-publish>` holds its first announce until this is set.
@@ -278,11 +281,11 @@ export class Encoder {
 				maxBitrate: user.maxBitrate,
 			};
 		});
+		this.failed = this.#signals.computed(
+			(effect) => effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0,
+		);
 		this.settled = this.#signals.computed(
-			(effect) =>
-				effect.get(this.#out.catalog) !== undefined ||
-				effect.get(this.#out.error) !== undefined ||
-				effect.get(this.#failures) > 0,
+			(effect) => effect.get(this.#out.catalog) !== undefined || !!effect.get(this.failed),
 		);
 
 		// Every step that resolves the config counts a throw as a failure, so a bad input settles the

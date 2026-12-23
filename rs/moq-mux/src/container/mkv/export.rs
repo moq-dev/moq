@@ -14,6 +14,7 @@ use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::mkv::Error;
+use crate::container::rotation::Rotation;
 use crate::container::{ExportSource, NINETY_KHZ, ticks};
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
@@ -180,7 +181,8 @@ impl MkvTrack {
 					.get(name)
 					.ok_or_else(|| Error::MissingVideoTrack(name.to_string()))?;
 				let config = self.source.video_config(config).unwrap_or_else(|| config.clone());
-				build_video_track_entry(self.track_number, &config, self.source.description())
+				let rotation = Rotation::from_catalog(&catalog.video);
+				build_video_track_entry(self.track_number, &config, self.source.description(), rotation)
 			}
 			TrackKind::Audio => {
 				let config = catalog
@@ -1064,7 +1066,7 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
 }
 
 /// Whether two TrackEntries configure the same decoder. The fields that only describe the track may
-/// differ: a replacement in another language, or shown at another size, still decodes.
+/// differ: a replacement in another language, or shown at another size or rotation, still decodes.
 fn same_decoder(a: &MatroskaSpec, b: &MatroskaSpec) -> bool {
 	match (a, b) {
 		(MatroskaSpec::TrackEntry(Master::Full(a)), MatroskaSpec::TrackEntry(Master::Full(b)))
@@ -1076,6 +1078,8 @@ fn same_decoder(a: &MatroskaSpec, b: &MatroskaSpec) -> bool {
 						| MatroskaSpec::LanguageIETF(_)
 						| MatroskaSpec::DisplayWidth(_)
 						| MatroskaSpec::DisplayHeight(_)
+						// Written only for the rotation.
+						| MatroskaSpec::Projection(_)
 				)
 			};
 			let (mut a, mut b) = (a.iter().filter(configures), b.iter().filter(configures));
@@ -1110,6 +1114,7 @@ fn build_video_track_entry(
 	track_number: u64,
 	config: &VideoConfig,
 	description: Option<&Bytes>,
+	rotation: Option<Rotation>,
 ) -> Result<MatroskaSpec> {
 	// The description came from either the catalog (avc1/hvc1 sources) or
 	// the codec transform (Annex-B sources synthesizing it from inline params).
@@ -1143,6 +1148,15 @@ fn build_video_track_entry(
 	}
 	if let Some(colour) = config.color.as_ref().and_then(matroska_colour) {
 		video_children.push(colour);
+	}
+	if let Some(roll) = rotation.and_then(Rotation::roll) {
+		// The size elements above describe the picture before the roll.
+		video_children.push(MatroskaSpec::Projection(Master::Full(vec![
+			MatroskaSpec::ProjectionType(0),
+			MatroskaSpec::ProjectionPoseYaw(0.0),
+			MatroskaSpec::ProjectionPosePitch(0.0),
+			MatroskaSpec::ProjectionPoseRoll(roll),
+		])));
 	}
 
 	let mut entry: Vec<MatroskaSpec> = vec![

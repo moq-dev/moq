@@ -1147,3 +1147,56 @@ async fn a_pending_include_leaves_the_fallback_unpinned() {
 	};
 	assert_eq!(included.target_duration(), 4, "2s segments");
 }
+
+// An included rendition that goes idle releases its predecessors too, outside its own claim:
+// closing theirs under it nests two locks of one class, which `KIO_LOCK_ORDER=1` refuses.
+// Resized twice, since the first identity's claim is another class.
+#[tokio::test(start_paused = true)]
+async fn an_idle_include_releases_a_replaced_replacement() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let parent = publish(&origin, "room/live", &root, &parent_catalog());
+	frames(&parent.video, 0);
+	let mut value = catalog();
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let uri = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}/media.m3u8",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	master(&server, "include/", true).await;
+	let mut demand = include.video.demand();
+	let mut pending = Box::pin(request(&server, &uri));
+	assert!(futures::poll!(pending.as_mut()).is_pending());
+	while !demand.wanted_changed().await.unwrap() {}
+	frames(&include.video, 0);
+	assert_eq!(pending.await.0, StatusCode::OK);
+	for (width, first, last) in [(640, 3, 4), (1280, 6, 7)] {
+		value.video.renditions.get_mut("same").unwrap().coded_width = Some(width);
+		include
+			.catalog
+			.update(&value, Timestamp::from_secs(first * 2).unwrap())
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		frames(&include.video, first);
+		let listed = format!(".{last}.m4s");
+		let deadline = kio::clock::now().saturating_add(Duration::from_secs(5));
+		loop {
+			let (status, playlist) = request(&server, &uri).await;
+			if status == StatusCode::OK && playlist.contains(&listed) {
+				assert!(playlist.contains(".0.m4s"), "the predecessors stay listed: {playlist}");
+				break;
+			}
+			assert!(
+				kio::clock::now() < deadline,
+				"never listed {listed}: {status} {playlist}"
+			);
+			kio::clock::sleep(Duration::from_millis(10)).await;
+		}
+	}
+	// No request for longer than the idle window.
+	kio::clock::sleep(Duration::from_secs(30)).await;
+	while demand.wanted_changed().await.unwrap() {}
+}
