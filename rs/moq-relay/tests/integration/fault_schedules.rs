@@ -98,7 +98,7 @@ const ENOUGH: u64 = 8;
 /// its own schedule, whose later checks never run. Delete each with its issue.
 ///
 /// A livelock names only the session's end that spun, so either end's may be the other's bug.
-const KNOWN: [(&str, &str); 5] = [
+const KNOWN: [(&str, &str); 4] = [
 	(
 		"an ordered reader misses no group silently",
 		"https://github.com/moq-dev/moq/issues/13075",
@@ -110,10 +110,6 @@ const KNOWN: [(&str, &str); 5] = [
 	(
 		"an ordered reader never stops for good",
 		"https://github.com/moq-dev/moq/issues/13076",
-	),
-	(
-		"a healed link carries the media again",
-		"https://github.com/moq-dev/moq/issues/13140",
 	),
 	(
 		"livelock: the task spawned at rs/moq-tokio/src/server.rs",
