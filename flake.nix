@@ -787,6 +787,18 @@
             }
           );
 
+          # `just rs kani` proves the registered harnesses with Kani, in Nightly and
+          # locally. Its own toolchain pin (nix/kani.nix), so neither the dev shell
+          # nor `nix flake check` fetches it; Linux only, as for Verus.
+          kani = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.mkShell {
+              packages = [
+                (pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; })
+                pkgs.just
+              ];
+            }
+          );
+
           # The QUIC Interop Runner's host tools (`just test quic-interop`): tshark
           # reads its pcaps, OpenSSL makes its certificates (the dev shell's LibreSSL
           # has no config for them), and Compose drives Podman where Docker's plugin is
