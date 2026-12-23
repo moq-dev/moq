@@ -311,6 +311,19 @@ pub(crate) fn resize(buffer: &DmaBuf, size: Size, named: Option<&Path>) -> Resul
 /// because every one of them draws as a plausible-looking picture made of the
 /// wrong bytes.
 pub(crate) fn adopt(frame: ExportedFrame, color: Option<Color>) -> anyhow::Result<DmaBuf> {
+	let layout = layout(&frame, color)?;
+	DmaBuf::adopt(
+		layout,
+		Arc::new(Exported {
+			frame: Mutex::new(frame),
+			color,
+		}),
+	)
+	.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The layout [`adopt`] gives `frame`, or why it refuses it, leaving the caller the frame.
+pub(crate) fn layout(frame: &ExportedFrame, color: Option<Color>) -> anyhow::Result<DmaBufLayout> {
 	let (width, height) = (frame.width, frame.height);
 	// One object, because a consumer imports every plane from the one descriptor
 	// `Exported::export` hands out, and one layer, because the planes are read
@@ -345,20 +358,15 @@ pub(crate) fn adopt(frame: ExportedFrame, color: Option<Color>) -> anyhow::Resul
 		.collect();
 	let modifier = object.drm_format_modifier;
 
-	DmaBuf::adopt(
-		DmaBufLayout {
-			format: DrmFormat::NV12,
-			modifier,
-			size: Size::new(width, height),
-			planes,
-			color,
-		},
-		Arc::new(Exported {
-			frame: Mutex::new(frame),
-			color,
-		}),
-	)
-	.map_err(|e| anyhow::anyhow!("{e}"))
+	let layout = DmaBufLayout {
+		format: DrmFormat::NV12,
+		modifier,
+		size: Size::new(width, height),
+		planes,
+		color,
+	};
+	layout.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+	Ok(layout)
 }
 
 /// A picture on a VA-API surface the consumer holds as a DMA-BUF.

@@ -162,6 +162,52 @@ fn native_frames_still_answer_into_i420() {
 	}
 }
 
+/// A driver whose exports the renderer cannot import costs no picture: the ones that found out
+/// download like every later one.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn an_unimportable_export_is_downloaded() {
+	let units = crate::decode::conformance::split(include_bytes!("../../test_data/bframes_64x64_pattern_30f.h264"));
+	let mut decoder = Vaapi {
+		decoder: Decoder::new(VaapiConfig {
+			codec: kodecs_vaapi::Codec::H264,
+			device: Some(vaapi::test_node()),
+		})
+		.unwrap(),
+		export: Export::Trying,
+		submitted: Submitted::new(Codec::H264),
+		ready: VecDeque::new(),
+	};
+	for unit in &units {
+		if decoder.export == Export::Downloading {
+			decoder
+				.decode(unit.payload.clone(), unit.timestamp, unit.keyframe)
+				.unwrap();
+			continue;
+		}
+		let key = decoder.submitted.key(unit.timestamp).unwrap();
+		decoder
+			.submitted
+			.remember(key, unit.timestamp, &unit.payload, unit.keyframe);
+		let mut exported = decoder.decoder.decode_exported(&unit.payload, key).unwrap();
+		for frame in &mut exported {
+			frame.descriptor.layers.clear();
+		}
+		decoder.exported(exported).unwrap();
+	}
+	assert_eq!(decoder.export, Export::Downloading);
+	decoder.flush().unwrap();
+
+	let mut timestamps = Vec::new();
+	while let Some(frame) = decoder.ready.pop_front() {
+		assert!(matches!(frame.surface, Surface::I420(_)));
+		timestamps.push(frame.timestamp.as_micros().unwrap());
+	}
+	timestamps.sort_unstable();
+	let expected: Vec<u128> = units.iter().map(|unit| unit.timestamp.as_micros().unwrap()).collect();
+	assert_eq!(timestamps, expected, "a picture was dropped");
+}
+
 /// Regression: every picture fed in comes back out, which needs the flush.
 ///
 /// A stream with B-frames keeps pictures in the DPB until later ones come

@@ -180,13 +180,13 @@ impl V4l2 {
 			device,
 			coded,
 			phase: Phase::Sizing { since: None },
-			submitted: Submitted::default(),
+			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
 		}))
 	}
 
 	/// Hand one access unit to the driver, waiting for a free buffer.
-	fn submit(&mut self, access_unit: &Bytes, timestamp: Timestamp) -> Result<(), Error> {
+	fn submit(&mut self, access_unit: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
 		let key = Duration::from_micros(self.submitted.key(timestamp)?);
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
@@ -217,7 +217,8 @@ impl V4l2 {
 
 		let bytesused = [access_unit.len() as u32];
 		self.coded.queue(&self.device, index, &bytesused, key)?;
-		self.submitted.remember(key.as_micros() as u64, timestamp);
+		self.submitted
+			.remember(key.as_micros() as u64, timestamp, access_unit, keyframe);
 		Ok(())
 	}
 
@@ -372,11 +373,11 @@ impl V4l2 {
 			// picture buffer left out of the pool is one the decoder never gets to
 			// write again.
 			pictures.queue.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
-			let decoded = decoded.transpose()?;
 
 			if let Some(decoded) = decoded {
+				// Before a bad read fails, so the error alone reports the picture.
 				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
-				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded)));
+				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded?)));
 			}
 			if buffer.last() {
 				return Ok(true);
@@ -517,11 +518,11 @@ impl V4l2 {
 }
 
 impl Backend for V4l2 {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		if let Phase::Failed = self.phase {
 			return Err(failed());
 		}
-		self.submit(&access_unit, timestamp)?;
+		self.submit(&access_unit, timestamp, keyframe)?;
 
 		// Before the first negotiation there is nowhere for a picture to go, so the
 		// event is worth waiting for. After it, checking costs one ioctl and a
@@ -582,6 +583,10 @@ impl Backend for V4l2 {
 				Ok(())
 			}
 		}
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {

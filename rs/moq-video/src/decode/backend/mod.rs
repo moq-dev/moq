@@ -192,6 +192,19 @@ pub(crate) trait Backend {
 	/// pictures queues its tail here so the end of a track does not drop it.
 	fn flush(&mut self) -> Result<(), Error>;
 
+	/// Pictures dropped by calls that still succeeded, counted from open and never
+	/// reset. A codec that never says it dropped one leaves this at zero.
+	fn lost(&self) -> u64 {
+		0
+	}
+
+	/// Take the count of access units the last [`flush`](Self::flush) left without a picture, which
+	/// is how a codec that drops one unannounced shows it. Not in [`lost`](Self::lost), because two
+	/// fields coded as access units of their own share one picture.
+	fn undecoded(&mut self) -> u64 {
+		0
+	}
+
 	/// Submit one access unit and collect everything it readied.
 	#[cfg(test)]
 	fn decode_all(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<Vec<Frame>, Error> {

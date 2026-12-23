@@ -14,7 +14,9 @@ use std::collections::VecDeque;
 
 use moq_net::{TimeOverflow, Timestamp};
 
+use super::Codec;
 use crate::Error;
+use crate::decode::decoder::owes_picture;
 
 /// How many access units may be waiting for a picture before the oldest is
 /// forgotten.
@@ -25,13 +27,49 @@ use crate::Error;
 const REMEMBERED: usize = 64;
 
 /// The access units a codec has taken whose pictures are not out yet.
-#[derive(Default)]
 pub(super) struct Submitted {
-	/// Oldest first, with the microseconds each one rides the codec under.
-	units: VecDeque<(u64, Timestamp)>,
+	codec: Codec,
+	/// Oldest first.
+	units: VecDeque<Unit>,
+	/// The first unit since open or a clear, the keyframe decoding started at.
+	start: Option<Timestamp>,
+	/// Units forgotten over [`REMEMBERED`] since then that [`Unit::missing`] would count.
+	evicted: usize,
+	/// Pictures since then that named no unit owing one, each of which some such unit still became.
+	unmatched: usize,
+	undecoded: u64,
+}
+
+struct Unit {
+	/// The microseconds it rides the codec under.
+	key: u64,
+	timestamp: Timestamp,
+	/// It should come out as a picture, and nothing has said otherwise yet.
+	owed: bool,
+}
+
+impl Unit {
+	/// Whether ending without this unit's picture loses one, for a codec that started at `start`.
+	///
+	/// A picture presented before the first keyframe leads it, and may reference a GOP the codec
+	/// never saw, so a codec that skips it lost nothing.
+	fn missing(&self, start: Option<Timestamp>) -> bool {
+		self.owed && Some(self.timestamp) >= start
+	}
 }
 
 impl Submitted {
+	pub(super) fn new(codec: Codec) -> Self {
+		Self {
+			codec,
+			units: VecDeque::new(),
+			start: None,
+			evicted: 0,
+			unmatched: 0,
+			undecoded: 0,
+		}
+	}
+
 	/// The microseconds an access unit rides the codec under, refused for an
 	/// [unscaled](Timestamp::unscaled) timestamp, which has no time to carry.
 	///
@@ -41,7 +79,7 @@ impl Submitted {
 	/// microseconds the codec sees and no caller does.
 	pub(super) fn key(&self, timestamp: Timestamp) -> Result<u64, TimeOverflow> {
 		let mut key = u64::try_from(timestamp.as_micros()?).map_err(|_| TimeOverflow)?;
-		while self.units.iter().any(|(at, _)| *at == key) {
+		while self.units.iter().any(|unit| unit.key == key) {
 			key = key.checked_add(1).ok_or(TimeOverflow)?;
 		}
 		Ok(key)
@@ -49,11 +87,20 @@ impl Submitted {
 
 	/// Record an access unit handed to the codec under `key`, forgetting the
 	/// oldest once [`REMEMBERED`] are outstanding.
-	pub(super) fn remember(&mut self, key: u64, timestamp: Timestamp) {
-		if self.units.len() == REMEMBERED {
-			self.units.pop_front();
+	///
+	/// A keyframe owes a picture even when damage left it no slice.
+	pub(super) fn remember(&mut self, key: u64, timestamp: Timestamp, access_unit: &[u8], keyframe: bool) {
+		self.start.get_or_insert(timestamp);
+		if self.units.len() == REMEMBERED
+			&& let Some(unit) = self.units.pop_front()
+		{
+			self.evicted += usize::from(unit.missing(self.start));
 		}
-		self.units.push_back((key, timestamp));
+		self.units.push_back(Unit {
+			key,
+			timestamp,
+			owed: keyframe || owes_picture(self.codec, access_unit),
+		});
 	}
 
 	/// The timestamp the access unit behind a picture went in with, given the
@@ -64,119 +111,69 @@ impl Submitted {
 	pub(super) fn restore(&mut self, key: u64) -> Result<Timestamp, Error> {
 		// Searched rather than popped: a decoder is free to hand pictures back in
 		// presentation order, which is not the order they went in.
-		let found = self.units.iter().position(|(at, _)| *at == key);
-		match found.and_then(|at| self.units.remove(at)) {
-			Some((_, timestamp)) => Ok(timestamp),
-			None => Ok(Timestamp::from_micros(key)?),
+		let found = self.units.iter().position(|unit| unit.key == key);
+		match found.and_then(|at| self.take(at)) {
+			Some(timestamp) => Ok(timestamp),
+			None => {
+				self.unmatched += 1;
+				Ok(Timestamp::from_micros(key)?)
+			}
 		}
 	}
 
-	/// Forget everything outstanding, once the codec has dropped or drained it.
+	/// Like [`restore`](Self::restore) for a codec whose keys are no time of their own: a picture
+	/// that names no unit takes the oldest owing one, or `None` when nothing is outstanding.
+	#[cfg(any(test, target_os = "windows"))]
+	pub(super) fn restore_or_oldest(&mut self, key: Option<u64>) -> Option<Timestamp> {
+		let named = key.and_then(|key| self.units.iter().position(|unit| unit.key == key));
+		let at = named.or_else(|| self.units.iter().position(|unit| unit.owed));
+		let taken = at.and_then(|at| self.take(at));
+		self.unmatched += usize::from(taken.is_none());
+		taken
+	}
+
+	/// Remove the unit at `at`, whose picture came out.
+	fn take(&mut self, at: usize) -> Option<Timestamp> {
+		let unit = self.units.remove(at)?;
+		// The codec stamped another unit's picture with this one, such as SEI sent ahead of it.
+		self.unmatched += usize::from(!unit.owed);
+		Some(unit.timestamp)
+	}
+
+	/// Forget an access unit the codec refused, which its error already reported.
+	#[cfg(all(target_os = "linux", any(feature = "nvidia", feature = "vaapi")))]
+	pub(super) fn forget(&mut self, key: u64) {
+		self.units.retain(|unit| unit.key != key);
+	}
+
+	/// Count the unit under `key` no further, returning whether it still owed a picture. It stays
+	/// for [`restore`](Self::restore), as its picture may come out despite the damage.
+	pub(super) fn settle(&mut self, key: u64) -> bool {
+		let unit = self.units.iter_mut().find(|unit| unit.key == key);
+		unit.is_some_and(|unit| std::mem::take(&mut unit.owed))
+	}
+
+	/// Leave `pictures` the codec decoded, but the backend counted lost itself, out of
+	/// [`undecoded`](Self::undecoded).
+	#[cfg(any(test, all(target_os = "android", feature = "mediacodec")))]
+	pub(super) fn settle_unnamed(&mut self, pictures: usize) {
+		self.unmatched += pictures;
+	}
+
+	/// Forget everything outstanding, once the codec has dropped or drained it. Whatever had no
+	/// picture by then never will, which [`undecoded`](Self::undecoded) reports.
 	pub(super) fn clear(&mut self) {
-		self.units.clear();
+		let start = self.start.take();
+		let outstanding = self.units.drain(..).filter(|unit| unit.missing(start)).count();
+		let missing = outstanding + std::mem::take(&mut self.evicted);
+		self.undecoded += missing.saturating_sub(std::mem::take(&mut self.unmatched)) as u64;
+	}
+
+	/// Take the count for [`Backend::undecoded`](super::Backend::undecoded).
+	pub(super) fn undecoded(&mut self) -> u64 {
+		std::mem::take(&mut self.undecoded)
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// What a backend does around a submission.
-	fn remember(submitted: &mut Submitted, timestamp: Timestamp) -> u64 {
-		let key = submitted.key(timestamp).unwrap();
-		submitted.remember(key, timestamp);
-		key
-	}
-
-	fn micros(micros: u64) -> Timestamp {
-		Timestamp::from_micros(micros).unwrap()
-	}
-
-	/// A picture comes back with the timestamp its access unit went in with, at
-	/// its own scale, however the codec truncated it. Pictures may also come back
-	/// in presentation rather than submission order.
-	#[test]
-	fn a_picture_carries_its_access_unit_timestamp_unchanged() {
-		let ninety_khz = moq_net::Timescale::new(90_000).unwrap();
-		let first = Timestamp::new(3003, ninety_khz).unwrap();
-		let second = Timestamp::new(6006, ninety_khz).unwrap();
-		assert_ne!(micros(first.as_micros().unwrap() as u64), first);
-
-		let mut submitted = Submitted::default();
-		let first_key = remember(&mut submitted, first);
-		let second_key = remember(&mut submitted, second);
-
-		assert_eq!(submitted.restore(second_key).unwrap(), second);
-		assert_eq!(submitted.restore(first_key).unwrap(), first);
-		assert!(submitted.units.is_empty());
-	}
-
-	/// The same at nanosecond scale, where almost no tick is a whole microsecond.
-	#[test]
-	fn a_nanosecond_timestamp_survives() {
-		let timestamp = Timestamp::from_nanos(33_333_333).unwrap();
-		assert_ne!(micros(timestamp.as_micros().unwrap() as u64), timestamp);
-
-		let mut submitted = Submitted::default();
-		let key = remember(&mut submitted, timestamp);
-		assert_eq!(submitted.restore(key).unwrap(), timestamp);
-	}
-
-	/// An unscaled timestamp has no time to carry, so it is refused before the
-	/// codec sees the access unit, and nothing is left waiting for it.
-	#[test]
-	fn an_unscaled_timestamp_is_refused() {
-		assert!(Submitted::default().key(Timestamp::unscaled(5)).is_err());
-	}
-
-	/// A picture stamped with nothing that was submitted still gets a timestamp,
-	/// the codec's own, rather than failing the stream.
-	#[test]
-	fn an_unknown_picture_keeps_the_codec_timestamp() {
-		let mut submitted = Submitted::default();
-		remember(&mut submitted, micros(10));
-		assert_eq!(submitted.restore(7).unwrap(), micros(7));
-		// The one that was submitted is still waiting for its picture.
-		assert_eq!(submitted.units.len(), 1);
-	}
-
-	/// Two pictures whose timestamps share a microsecond still find their own
-	/// access units when the codec returns them out of submission order.
-	#[test]
-	fn timestamps_in_one_microsecond_are_told_apart() {
-		let later = Timestamp::from_nanos(33_333_002).unwrap();
-		let earlier = Timestamp::from_nanos(33_333_001).unwrap();
-
-		let mut submitted = Submitted::default();
-		let later_key = remember(&mut submitted, later);
-		let earlier_key = remember(&mut submitted, earlier);
-		assert_ne!(later_key, earlier_key);
-
-		assert_eq!(submitted.restore(earlier_key).unwrap(), earlier);
-		assert_eq!(submitted.restore(later_key).unwrap(), later);
-	}
-
-	/// What is remembered is bounded, and it is the oldest that is forgotten.
-	#[test]
-	fn remembered_access_units_are_bounded() {
-		let mut submitted = Submitted::default();
-		for at in 0..=REMEMBERED as u64 {
-			remember(&mut submitted, micros(at));
-		}
-		assert_eq!(submitted.units.len(), REMEMBERED);
-		assert_eq!(submitted.restore(0).unwrap(), micros(0));
-		assert_eq!(submitted.units.len(), REMEMBERED);
-		assert_eq!(submitted.restore(1).unwrap(), micros(1));
-		assert_eq!(submitted.units.len(), REMEMBERED - 1);
-	}
-
-	/// Clearing drops what the codec dropped, so a stale entry never pairs with
-	/// the next stream's picture.
-	#[test]
-	fn clear_forgets_outstanding_units() {
-		let mut submitted = Submitted::default();
-		let key = remember(&mut submitted, Timestamp::from_nanos(1_500).unwrap());
-		submitted.clear();
-		assert_eq!(submitted.restore(key).unwrap(), micros(1));
-	}
-}
+mod test;

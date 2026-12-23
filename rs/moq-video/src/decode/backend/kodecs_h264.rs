@@ -20,7 +20,14 @@ pub(crate) struct KodecsH264 {
 	submitted: Submitted,
 	/// Access units lost since the last picture came out, so a run of them logs
 	/// once. Kept across a flush, so the picture after it still logs the recovery.
+	missing: u64,
+	/// Every picture lost since open, which no recovery or flush resets.
 	lost: u64,
+	/// The key of the last picture the decoder started, the only one it may still hold
+	/// unfinished. Whether that one is counted lost already is `submitted`'s to say.
+	held: Option<u64>,
+	/// The first access unit since open or a flush, the keyframe decoding started at.
+	start: Option<Timestamp>,
 	/// The last keyframe was lost. The decoder may still hold the references before
 	/// it, which the deltas behind it must not predict from.
 	keyframe_lost: bool,
@@ -69,19 +76,31 @@ impl KodecsH264 {
 		Self {
 			decoder: Decoder::new(),
 			ready: VecDeque::new(),
-			submitted: Submitted::default(),
+			submitted: Submitted::new(Codec::H264),
+			missing: 0,
 			lost: 0,
+			held: None,
+			start: None,
 			keyframe_lost: false,
 		}
 	}
 
 	/// Records a lost picture. Playback carries on and recovers at the next keyframe.
 	fn picture_lost(&mut self, reason: impl Display) {
+		self.missing += 1;
 		self.lost += 1;
-		if self.lost == 1 {
+		if self.missing == 1 {
 			tracing::warn!(decoder = NAME, %reason, "picture lost, waiting for the next keyframe");
 		} else {
 			tracing::trace!(decoder = NAME, %reason, "picture lost");
+		}
+	}
+
+	/// Records the picture the decoder held unfinished as lost, unless its own access unit's damage
+	/// already was.
+	fn lose_held(&mut self, reason: impl Display) {
+		if self.held.is_some_and(|held| self.submitted.settle(held)) {
+			self.picture_lost(reason);
 		}
 	}
 
@@ -98,9 +117,9 @@ impl KodecsH264 {
 			// Both chroma planes are allocated alike, so they share a stride.
 			let image = I420::from_planes(y.data, u.data, v.data, y.stride, u.stride, size)?;
 			self.ready.push_back(Frame::new(timestamp, Surface::I420(image)));
-			if self.lost > 0 {
-				tracing::info!(decoder = NAME, lost = self.lost, "picture recovered");
-				self.lost = 0;
+			if self.missing > 0 {
+				tracing::info!(decoder = NAME, lost = self.missing, "picture recovered");
+				self.missing = 0;
 			}
 		}
 		Ok(collected_current)
@@ -110,13 +129,16 @@ impl KodecsH264 {
 impl Backend for KodecsH264 {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let tag = self.submitted.key(timestamp)?;
+		let start = *self.start.get_or_insert(timestamp);
 		if self.keyframe_lost && !keyframe {
 			self.picture_lost("its keyframe was lost");
 			return Ok(());
 		}
 
 		let mut input = access_unit.as_ref();
+		let mut parsed = false;
 		let mut slices = false;
+		let mut opened = false;
 		let mut refusal = None;
 		let mut unsupported = None;
 		loop {
@@ -128,14 +150,22 @@ impl Backend for KodecsH264 {
 					break;
 				}
 			};
+			parsed = true;
 			let slice = nal.first().is_some_and(|header| matches!(header & 0x1f, 1 | 5));
 			// The last macroblock can complete a picture before finish_with checks
 			// trailing bits. Even on error its tag may come back only at flush.
 			if slice && !slices {
-				self.submitted.remember(tag, timestamp);
+				self.submitted.remember(tag, timestamp, &access_unit, keyframe);
 			}
 			slices |= slice;
+			// A slice starts with its first macroblock's address, where 0 codes as a
+			// single 1 bit.
+			let opens = slice && nal.get(1).is_some_and(|byte| byte & 0x80 != 0);
 			let Err(error) = self.decoder.unit(tag).finish_with(nal) else {
+				if opens {
+					opened = true;
+					self.held = Some(tag);
+				}
 				continue;
 			};
 			if !is_picture_lost(error) {
@@ -143,14 +173,12 @@ impl Backend for KodecsH264 {
 				break;
 			}
 			if slice {
-				// A slice starts with its first macroblock's address, where 0 codes as a
-				// single 1 bit. One that opens a picture is Incomplete when the picture
-				// before it never got its last slices, but still decodes.
-				let opens = nal.get(1).is_some_and(|byte| byte & 0x80 != 0);
+				// One that opens a picture is Incomplete when the picture before it never
+				// got its last slices, but still decodes.
 				if opens && error == Refusal::Incomplete {
-					if self.lost == 0 {
-						self.picture_lost(error);
-					}
+					opened = true;
+					self.lose_held(error);
+					self.held = Some(tag);
 				} else {
 					refusal.get_or_insert(error);
 				}
@@ -163,15 +191,25 @@ impl Backend for KodecsH264 {
 		}
 
 		let emitted = self.collect(Some(tag))?;
-		let lost = !emitted && (refusal.is_some() || !slices);
+		// A delta of whole NAL units without a slice, such as SEI alone, never held a picture.
+		let lost = !emitted && (refusal.is_some() || (!slices && (keyframe || !parsed)));
 		if keyframe {
 			self.keyframe_lost = lost || unsupported.is_some();
+		}
+		if lost || unsupported.is_some() || !opened {
+			// Reported below, or the rest of a picture an earlier access unit opened.
+			self.submitted.settle(tag);
 		}
 		if let Some(error) = unsupported {
 			return Err(Error::codec(anyhow::anyhow!("kodecs-h264 decode: {error}")));
 		}
 		if lost {
 			match refusal {
+				// It leads the keyframe decoding started at, referencing a GOP the decoder never
+				// held whole, so starting here never has it.
+				Some(Refusal::Reference) if !keyframe && timestamp < start => {
+					tracing::trace!(decoder = NAME, "skipping a leading picture");
+				}
 				Some(error) => self.picture_lost(error),
 				None => self.picture_lost("no picture slices"),
 			}
@@ -185,16 +223,26 @@ impl Backend for KodecsH264 {
 	fn flush(&mut self) -> Result<(), Error> {
 		// Even an incomplete final picture releases the complete pictures before it.
 		let flushed = self.decoder.flush();
-		self.collect(None)?;
-		self.submitted.clear();
-		match flushed {
-			Ok(()) => Ok(()),
-			Err(error) if is_picture_lost(error) => {
-				self.picture_lost(error);
-				Ok(())
-			}
-			Err(error) => Err(Error::codec(anyhow::anyhow!("kodecs-h264 flush: {error}"))),
+		let collected = self.collect(None);
+		if let Err(error) = flushed {
+			self.lose_held(error);
 		}
+		self.held = None;
+		self.start = None;
+		self.submitted.clear();
+		// Pictures the decoder dropped while reporting only the damage in a later one.
+		for _ in 0..self.submitted.undecoded() {
+			self.picture_lost("it never finished");
+		}
+		collected?;
+		match flushed {
+			Err(error) if !is_picture_lost(error) => Err(Error::codec(anyhow::anyhow!("kodecs-h264 flush: {error}"))),
+			_ => Ok(()),
+		}
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
 	}
 
 	fn name(&self) -> &str {

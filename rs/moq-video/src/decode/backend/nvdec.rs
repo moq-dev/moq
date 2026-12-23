@@ -187,7 +187,7 @@ impl Nvdec {
 			parser: Some(parser),
 			codec: cuda_codec,
 			state,
-			submitted: Submitted::default(),
+			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
 		})
 	}
@@ -222,9 +222,10 @@ impl Nvdec {
 		// A failed map discards this parse's pictures so an error never precedes them.
 		let queued = self.ready.len();
 		let mapped = displayed.iter().try_for_each(|disp| {
-			let surface = self.state.map_frame(disp)?;
-			// Timestamps rode the parser from `decode` (microseconds, unsigned).
+			// Timestamps rode the parser from `decode` (microseconds, unsigned). Taken before
+			// anything can fail, so the error alone reports the picture.
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
+			let surface = self.state.map_frame(disp)?;
 			self.ready.push_back(super::Picture {
 				frame: Frame::new(timestamp, surface),
 				scan: super::Scan::Handled,
@@ -241,7 +242,7 @@ impl Nvdec {
 }
 
 impl Backend for Nvdec {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let key = self.submitted.key(timestamp)?;
 		let mut packet = CUVIDSOURCEDATAPACKET {
 			// ENDOFPICTURE: each payload is one complete access unit, so the
@@ -254,8 +255,12 @@ impl Backend for Nvdec {
 			timestamp: key as i64,
 		};
 
-		self.submitted.remember(key, timestamp);
-		self.parse(&mut packet)
+		self.submitted.remember(key, timestamp, &access_unit, keyframe);
+		let parsed = self.parse(&mut packet);
+		if parsed.is_err() {
+			self.submitted.forget(key);
+		}
+		parsed
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -287,6 +292,10 @@ impl Backend for Nvdec {
 			.map_err(|err| Error::CodecGone(format!("NVDEC parser replacement: {err}")))?;
 		self.parser = Some(parser);
 		parsed
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {

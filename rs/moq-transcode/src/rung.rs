@@ -1136,6 +1136,10 @@ impl Media for Video {
 				first = false;
 
 				pipeline.process(frame.payload, timestamp, keyframe).await?;
+				if pipeline.dropped(key) {
+					output.abort();
+					return Ok(());
+				}
 				drain(&mut output, &active, &mut pipeline.encoder)?;
 			}
 		}
@@ -1143,6 +1147,10 @@ impl Media for Video {
 		// One-shot group: drain both codec stages. Each packet keeps the timestamp of
 		// the frame it was encoded from, so the tail stays in step.
 		pipeline.flush().await?;
+		if pipeline.dropped(key) {
+			output.abort();
+			return Ok(());
+		}
 		drain(&mut output, &active, &mut pipeline.encoder)?;
 		Ok(output.close(source.end())?)
 	}
@@ -1313,6 +1321,16 @@ impl Pipeline {
 		self.decoder.flush().await?;
 		self.transfer().await?;
 		self.encoder.flush().await
+	}
+
+	/// Whether the decoder dropped a picture of source group `key` without failing, so the output
+	/// can never be whole.
+	fn dropped(&self, key: u64) -> bool {
+		let dropped = self.decoder.lost();
+		if dropped > 0 {
+			tracing::warn!(dropped, group = key, "the decoder dropped pictures of a fetched group");
+		}
+		dropped > 0
 	}
 
 	/// Fetches produce billable frames, but have no live deadline.

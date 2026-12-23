@@ -66,7 +66,7 @@ pub(crate) enum Item<T> {
 	End(Option<u64>),
 	/// The source track ended cleanly; no more items follow.
 	Finished,
-	/// The current group will never end: its source read failed, it failed to
+	/// The current group will never end: its source read failed, some of it failed to
 	/// decode, or this listener fell behind and the queue rolled over. Abandon it and pick up at
 	/// the next [`Item::Group`].
 	Lost,
@@ -96,6 +96,10 @@ pub(crate) trait Source: Clone + Send + Sync + 'static {
 	/// Reset after a group that ended before its boundary, discarding what the decoder still
 	/// holds of it. An error means the decoder cannot be reused.
 	fn lost(decoder: &mut Self::Decoder) -> impl Future<Output = Result<(), Error>> + Send;
+	/// Pictures the decoder dropped without failing, counted from open.
+	fn dropped(_decoder: &Self::Decoder) -> u64 {
+		0
+	}
 	fn finish(_decoder: &mut Self::Decoder, _sender: &broadcast::Sender<Item<Self::Frame>>) -> Result<(), Error> {
 		Ok(())
 	}
@@ -178,6 +182,10 @@ impl Source for VideoConfig {
 		while decoder.sink.receive()?.is_some() {}
 		decoder.cached = 0;
 		Ok(())
+	}
+
+	fn dropped(decoder: &Self::Decoder) -> u64 {
+		decoder.sink.lost()
 	}
 }
 
@@ -552,7 +560,8 @@ enum Decoded {
 	Whole,
 	/// It was lost before the decoder took any of it.
 	Unfed,
-	/// It was lost part way, so the decoder may hold some of it.
+	/// It was lost part way, or the decoder dropped some of it without failing, so the decoder may
+	/// hold some of it.
 	Cut,
 	/// The decoder failed on it, and may hold anything.
 	Failed,
@@ -568,6 +577,7 @@ async fn decode_group<S: Source>(
 	subscriber: &Groups,
 	sender: &broadcast::Sender<Item<S::Frame>>,
 ) -> Decoded {
+	let dropped = S::dropped(decoder);
 	let mut first = true;
 	loop {
 		let lost = if first { Decoded::Unfed } else { Decoded::Cut };
@@ -611,13 +621,21 @@ async fn decode_group<S: Source>(
 		Ok(end) => S::boundary(decoder, end, sender).await,
 		Err(err) => Err(err.into()),
 	};
-	match boundary {
-		Ok(()) => Decoded::Whole,
-		Err(err) => {
-			tracing::warn!(%err, group = group.start, "could not finish decoding a source group");
-			Decoded::Failed
-		}
+	if let Err(err) = boundary {
+		tracing::warn!(%err, group = group.start, "could not finish decoding a source group");
+		return Decoded::Failed;
 	}
+	// Asked after the boundary, which a decoder may only report the last pictures at.
+	let dropped = S::dropped(decoder) - dropped;
+	if dropped > 0 {
+		tracing::warn!(
+			dropped,
+			group = group.start,
+			"the decoder dropped pictures of a source group"
+		);
+		return Decoded::Cut;
+	}
+	Decoded::Whole
 }
 
 #[cfg(test)]

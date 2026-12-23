@@ -292,6 +292,21 @@ impl std::fmt::Debug for DmaBuf {
 	}
 }
 
+#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+#[cfg(target_os = "linux")]
+impl DmaBufLayout {
+	/// Whether [`DmaBuf::adopt`] takes this layout.
+	pub(crate) fn validate(&self) -> Result<(), Error> {
+		self.size.validate("DMA-BUF")?;
+		if self.planes.is_empty() || self.planes.len() > 4 || self.planes.iter().any(|plane| plane.stride == 0) {
+			return Err(Error::Unsupported(
+				"DMA-BUF requires one to four planes with non-zero strides".into(),
+			));
+		}
+		Ok(())
+	}
+}
+
 #[cfg(target_os = "linux")]
 impl DmaBuf {
 	/// Retain an external DMA-BUF and its producer's release guard.
@@ -305,6 +320,7 @@ impl DmaBuf {
 
 	#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
+		layout.validate()?;
 		let DmaBufLayout {
 			format,
 			modifier,
@@ -312,12 +328,6 @@ impl DmaBuf {
 			planes,
 			color,
 		} = layout;
-		size.validate("DMA-BUF")?;
-		if planes.is_empty() || planes.len() > 4 || planes.iter().any(|plane| plane.stride == 0) {
-			return Err(Error::Unsupported(
-				"DMA-BUF requires one to four planes with non-zero strides".into(),
-			));
-		}
 		Ok(Self {
 			format,
 			modifier,

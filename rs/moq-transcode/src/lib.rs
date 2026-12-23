@@ -382,6 +382,7 @@ mod tests {
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
 	mod linger;
+	mod lost;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	#[path = "hardware.rs"]
 	mod nvidia;

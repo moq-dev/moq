@@ -290,10 +290,14 @@ struct ScriptedDecoder {
 	wedged: bool,
 	/// A reset fails too.
 	dead: bool,
+	/// Packets dropped without failing.
+	dropped: u64,
 }
 
 const GOOD: &[u8] = b"good";
 const CORRUPT: &[u8] = b"corrupt";
+/// Decodes to nothing, without failing.
+const DROPPED: &[u8] = b"dropped";
 const WEDGE: &[u8] = b"wedge";
 const KILL: &[u8] = b"kill";
 /// No hang frame at all, which fails before any decoder sees it.
@@ -321,6 +325,7 @@ impl Source for Scripted {
 			log: self.log.clone(),
 			wedged: false,
 			dead: false,
+			dropped: 0,
 		})
 	}
 
@@ -332,6 +337,10 @@ impl Source for Scripted {
 	) -> Result<(), Error> {
 		decoder.wedged |= frame.payload == WEDGE;
 		decoder.dead |= frame.payload == KILL;
+		if !decoder.wedged && frame.payload == DROPPED {
+			decoder.dropped += 1;
+			return Ok(());
+		}
 		if decoder.wedged || frame.payload != GOOD {
 			return Err(broken());
 		}
@@ -353,6 +362,10 @@ impl Source for Scripted {
 	async fn lost(decoder: &mut ScriptedDecoder) -> Result<(), Error> {
 		decoder.log.lock().unwrap().push(Call::Reset);
 		if decoder.dead { Err(broken()) } else { Ok(()) }
+	}
+
+	fn dropped(decoder: &ScriptedDecoder) -> u64 {
+		decoder.dropped
 	}
 }
 
@@ -408,7 +421,7 @@ async fn scripted(groups: &[&[&[u8]]]) -> (Vec<(Vec<usize>, bool)>, Vec<Call>) {
 	(seen, log)
 }
 
-/// A group that fails to parse or decode is lost, and the next decodes on the same decoder,
+/// A group that fails to parse or decode, or loses a packet silently, is lost, and the next decodes on the same decoder,
 /// reset only when it took some of the lost one.
 #[tokio::test]
 async fn a_corrupt_group_keeps_its_decoder() {
@@ -426,10 +439,18 @@ async fn a_corrupt_group_keeps_its_decoder() {
 	assert_eq!(
 		scripted(&[&[GOOD, CORRUPT, GOOD], &[GOOD, GOOD], &[CORRUPT], &[GOOD, GOOD]]).await,
 		(
-			vec![(vec![1], false), clean.clone(), (vec![], false), clean],
+			vec![(vec![1], false), clean.clone(), (vec![], false), clean.clone()],
 			vec![Call::Open, Call::Reset, Call::Reset]
 		),
 		"the decoder refused a packet"
+	);
+	assert_eq!(
+		scripted(&[&[GOOD, DROPPED, GOOD], &[GOOD, GOOD], &[DROPPED], &[GOOD, GOOD]]).await,
+		(
+			vec![(vec![1, 1], false), clean.clone(), (vec![], false), clean],
+			vec![Call::Open, Call::Reset, Call::Reset]
+		),
+		"the decoder dropped a packet without failing"
 	);
 }
 

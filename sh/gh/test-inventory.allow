@@ -24,6 +24,7 @@ ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_resize_ends_for_reopen
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_flush_recovers_from_damaged_h264 /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_flush_recovers_from_damaged_h265 /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_stream_without_b_frames_is_not_held_back /quest/m3/gpu-ci.md
+ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::an_unimportable_export_is_downloaded /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::flushing_returns_the_tail_of_a_gpu_stream /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::flushing_returns_the_tail_the_dpb_holds /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::main10_with_eight_bit_samples_decodes /quest/m3/gpu-ci.md

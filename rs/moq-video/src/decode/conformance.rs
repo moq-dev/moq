@@ -38,7 +38,20 @@
 //! Main, CABAC, one reference frame, 5 pictures (I P P P P), its parameter sets
 //! sent twice ahead of the IDR.
 //!
-//! Every fixture ends on an IDR, which is what keeps the picture counts
+//! `open_gop_64x64_pattern_29f.h264` is no conformance fixture either: the lost-picture tests
+//! here and in `moq-transcode` use it, with [`open_gop`] giving its order. Its second GOP opens
+//! on a non-IDR I picture with a recovery point, followed by three leading B pictures that
+//! reference the GOP before:
+//!
+//! ```text
+//! ffmpeg -f lavfi -i "testsrc2=s=64x64:r=30" -frames:v 48 -c:v libx264 -profile:v high \
+//!     -pix_fmt yuv420p -f h264 -x264-params \
+//!     "open-gop=1:keyint=16:min-keyint=16:scenecut=0:bframes=3:b-adapt=0:ref=2" out.h264
+//! ```
+//!
+//! cut after its first 29 pictures.
+//!
+//! Every other fixture ends on an IDR, which is what keeps the picture counts
 //! assertable. [`Backend`] has no drain, and a decoder that bumps its DPB only
 //! when the buffer fills rather than at the reorder depth the VUI declares would
 //! otherwise still be sitting on part of a short stream when it ended. A closing
@@ -433,6 +446,7 @@ fn kodecs_h264_releases_complete_picture_on_incomplete_flush() {
 	let frames = decoder.flush_all().unwrap();
 	assert_eq!(frames.len(), 1);
 	assert_eq!(frames[0].timestamp, stamp);
+	assert_eq!(decoder.lost(), 1, "the unfinished picture was lost");
 }
 
 #[test]
@@ -808,6 +822,21 @@ mod nvidia {
 		}
 	}
 
+	/// NVDEC skips a damaged access unit without an error, and the leading pictures of an open GOP
+	/// it starts at too, which are not lost.
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_accounts_for_every_access_unit() {
+		check_losses("nvdec");
+		let [first, second] = open_gop();
+		let mut decoder = open("nvdec").unwrap();
+		for (units, from) in [(&second, 16), (&first, 0), (&second, 16)] {
+			let to = from + 13;
+			assert_eq!(places(decoder.as_mut(), units), (from..to).collect::<Vec<u128>>());
+			assert_eq!(decoder.undecoded(), 0);
+		}
+	}
+
 	#[test]
 	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 	fn nvdec_keeps_timestamp_scale() {
@@ -830,4 +859,170 @@ mod nvidia {
 		let mut decoder = open("nvdec").unwrap_or_else(|e| panic!("open nvdec: {e}"));
 		check_presentation_order("nvdec", decoder.as_mut());
 	}
+}
+
+/// The open-GOP fixture's two GOPs, each access unit stamped with its presentation time: an IDR
+/// GOP presenting 0 to 12, then one whose I picture presents at 16 and is followed by the
+/// leading pictures 14, 13 and 15.
+fn open_gop() -> [Vec<AccessUnit>; 2] {
+	let mut units = split(include_bytes!("test_data/open_gop_64x64_pattern_29f.h264"));
+	assert_eq!(units.len(), 29, "the fixture split wrongly");
+	for (index, unit) in units.iter_mut().enumerate() {
+		// Each mini-GOP of four codes its last picture first, then the middle one.
+		let place = index.checked_sub(1).map_or(0, |at| at / 4 * 4 + [4, 2, 1, 3][at % 4]);
+		unit.timestamp = Timestamp::from_micros(place as u64 * FRAME_MICROS).unwrap();
+		unit.keyframe = index == 0 || index == 13;
+	}
+	let second = units.split_off(13);
+	[units, second]
+}
+
+/// Decode `units` and the tail, returning the places the pictures present at.
+fn places(decoder: &mut dyn Backend, units: &[AccessUnit]) -> Vec<u128> {
+	let mut frames = Vec::new();
+	for unit in units {
+		frames.extend(
+			decoder
+				.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+				.unwrap(),
+		);
+	}
+	frames.extend(decoder.flush_all().unwrap());
+	let place = |frame: &Frame| frame.timestamp.as_micros().unwrap() / u128::from(FRAME_MICROS);
+	frames.iter().map(place).collect()
+}
+
+/// A backend able to start at an open GOP loses nothing by starting there: its leading pictures
+/// reference a GOP a new or flushed decoder never held, so they are skipped rather than lost.
+///
+/// OpenH264 starts only at an IDR, so it loses the whole GOP and says so. A flush leaves
+/// kodecs-h264 its references, so it decodes the leading pictures too.
+#[test]
+fn an_open_gop_loses_only_what_a_backend_cannot_start_at() {
+	let [first, second] = open_gop();
+	let clean: Vec<u128> = (0..13).collect();
+	let led: Vec<u128> = (13..29).collect();
+	let started: Vec<u128> = (16..29).collect();
+	for name in decoders() {
+		let (new, flushed) = match name {
+			"openh264" => (&[][..], &[][..]),
+			"kodecs-h264" => (&started[..], &led[..]),
+			#[cfg(apple)]
+			"videotoolbox" => (&started[..], &started[..]),
+			// Its driver's to say.
+			_ => continue,
+		};
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), &second), new, "{name}, new");
+		assert_eq!(decoder.lost(), if new.is_empty() { 16 } else { 0 }, "{name}, new");
+
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), &first), clean, "{name}");
+		assert_eq!(decoder.lost(), 0, "{name}");
+		assert_eq!(places(decoder.as_mut(), &second), flushed, "{name}, flushed");
+		assert_eq!(
+			decoder.lost(),
+			if flushed.is_empty() { 16 } else { 0 },
+			"{name}, flushed"
+		);
+	}
+}
+
+#[test]
+fn a_lost_picture_is_never_silent() {
+	for name in decoders() {
+		check_losses(name);
+	}
+}
+
+/// A clean stream counts nothing. Every access unit that does not become a picture is counted or
+/// refused, whatever the damage. The count only grows: neither the recovery at the next keyframe
+/// nor a flush resets it.
+fn check_losses(name: &str) {
+	type Damage = fn(&Bytes) -> Bytes;
+	let truncated = |payload: &Bytes| payload.slice(..payload.len() - payload.len() / 4);
+	let garbage = |payload: &Bytes| Bytes::from(vec![0xff; payload.len()]);
+	let header = |_: &Bytes| Bytes::from_static(b"\0\0\0\x01\x65\x80\x80");
+	let damages: [(&str, Damage); 3] = [("truncated", truncated), ("garbage", garbage), ("header", header)];
+	let streams = [
+		split(SEQ_PATTERN.bitstream),
+		split(MAIN_YELLOW.bitstream),
+		split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264")),
+	];
+
+	for (index, units) in streams.iter().enumerate() {
+		let mut decoder = open(name).unwrap();
+		assert_eq!(places(decoder.as_mut(), units).len(), units.len(), "{name} {index}");
+		assert_eq!(decoder.lost(), 0, "{name} lost a picture of clean stream {index}");
+		assert_eq!(
+			decoder.undecoded(),
+			0,
+			"{name} left one of clean stream {index} undecoded"
+		);
+
+		for (what, damage) in damages {
+			for at in [0, 2] {
+				let case = format!("{name} stream {index} {what} at {at}");
+				let mut decoder = open(name).unwrap();
+				let mut before = 0;
+				let (mut out, mut refused) = (0, 0);
+				for (place, unit) in units.iter().enumerate() {
+					let payload = if place == at {
+						damage(&unit.payload)
+					} else {
+						unit.payload.clone()
+					};
+					match decoder.decode_all(payload, unit.timestamp, unit.keyframe) {
+						Ok(frames) => out += frames.len(),
+						Err(_) => refused += 1,
+					}
+					assert!(decoder.lost() >= before, "{case}: the count went back");
+					before = decoder.lost();
+				}
+				out += decoder.flush_all().unwrap().len();
+				let lost = decoder.lost();
+				assert!(lost >= before, "{case}: the flush reset the count");
+				// Hardware may conceal the damage and still show the picture.
+				let conceals = !matches!(name, "openh264" | "kodecs-h264" | "videotoolbox");
+				assert!(conceals || out < units.len(), "{case}: nothing was damaged");
+				let undecoded = decoder.undecoded();
+				assert_eq!(out as u64 + refused + lost + undecoded, units.len() as u64, "{case}");
+
+				// The next stream recovers, and adds nothing to the count.
+				assert_eq!(places(decoder.as_mut(), units).len(), units.len(), "{case}");
+				assert_eq!(decoder.lost(), lost, "{case}: the recovery changed the count");
+				assert_eq!(decoder.undecoded(), 0, "{case}: the recovery left one undecoded");
+			}
+		}
+	}
+
+	// Metadata sent as a unit of its own never held a picture, so none is lost with it.
+	let units = &streams[0];
+	let config = Config {
+		backend: Choice::Named(name.to_owned()),
+		..Config::new()
+	};
+	let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	let mut decoder = super::decoder::Decoder::new(&catalog, &config).unwrap();
+	let mut out = 0;
+	for (place, unit) in units.iter().enumerate() {
+		decoder.decode(&unit.payload, unit.timestamp, unit.keyframe).unwrap();
+		if place == 0 {
+			let sei = Bytes::from_static(b"\0\0\0\x01\x06\x05\x01\x00\x80");
+			decoder.decode(&sei, Timestamp::from_micros(1).unwrap(), false).unwrap();
+		}
+		out += std::iter::from_fn(|| decoder.receive().unwrap()).count();
+	}
+	decoder.flush().unwrap();
+	out += std::iter::from_fn(|| decoder.receive().unwrap()).count();
+	assert_eq!(
+		(out, decoder.lost()),
+		(units.len(), 0),
+		"{name}: metadata alone was lost"
+	);
 }

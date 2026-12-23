@@ -33,6 +33,8 @@ pub(crate) struct Vpx {
 	ctx: vpx_codec_ctx_t,
 	codec: Codec,
 	chain: Chain,
+	/// Every frame lost since open, which no recovery resets.
+	lost: u64,
 	ready: VecDeque<Frame>,
 }
 
@@ -92,6 +94,7 @@ impl Vpx {
 			ctx,
 			codec,
 			chain: Chain::Intact,
+			lost: 0,
 			ready: VecDeque::new(),
 		})
 	}
@@ -138,6 +141,7 @@ impl Vpx {
 			Chain::Broken { lost } => lost + 1,
 		};
 		self.chain = Chain::Broken { lost };
+		self.lost += 1;
 		if lost == 1 {
 			tracing::warn!(
 				decoder = NAME,
@@ -283,6 +287,10 @@ impl Backend for Vpx {
 	/// libvpx decodes without delay here, so nothing is ever held back.
 	fn flush(&mut self) -> Result<(), Error> {
 		Ok(())
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
 	}
 
 	fn name(&self) -> &str {
@@ -474,8 +482,10 @@ mod tests {
 	#[test]
 	fn every_picture_matches_the_reference() {
 		for vector in VECTORS {
-			let pictures = decode(&mut open(vector.codec), vector, |_, frame| frame);
+			let mut decoder = open(vector.codec);
+			let pictures = decode(&mut decoder, vector, |_, frame| frame);
 			assert_eq!(pictures.len(), 5, "{} lost pictures", vector.name);
+			assert_eq!(decoder.lost(), 0, "{}", vector.name);
 			for (index, frame) in &pictures {
 				assert_reference(vector, *index, frame);
 			}
@@ -518,7 +528,8 @@ mod tests {
 			let damaged = 1;
 			// Keep the first bytes, so the frame still parses as a delta frame and
 			// the damage is found inside it.
-			let pictures = decode(&mut open(vector.codec), vector, |index, frame| match index == damaged {
+			let mut decoder = open(vector.codec);
+			let pictures = decode(&mut decoder, vector, |index, frame| match index == damaged {
 				true => {
 					let mut garbage = frame[..4].to_vec();
 					garbage.extend(std::iter::repeat_n(0xa5, frame.len() / 2));
@@ -529,6 +540,12 @@ mod tests {
 
 			let indices: Vec<usize> = pictures.iter().map(|(index, _)| *index).collect();
 			assert_eq!(indices, [0, 4], "{} decoded across the damage", vector.name);
+			assert_eq!(
+				decoder.lost(),
+				3,
+				"{}: the recovery and flush reset nothing",
+				vector.name
+			);
 			for (index, frame) in &pictures {
 				assert_reference(vector, *index, frame);
 			}
@@ -541,15 +558,15 @@ mod tests {
 	fn a_truncated_frame_recovers_at_the_next_keyframe() {
 		for vector in VECTORS {
 			let truncated = 1;
-			let pictures = decode(&mut open(vector.codec), vector, |index, frame| {
-				match index == truncated {
-					true => frame.slice(..frame.len() / 7),
-					false => frame,
-				}
+			let mut decoder = open(vector.codec);
+			let pictures = decode(&mut decoder, vector, |index, frame| match index == truncated {
+				true => frame.slice(..frame.len() / 7),
+				false => frame,
 			});
 
 			let indices: Vec<usize> = pictures.iter().map(|(index, _)| *index).collect();
 			assert_eq!(indices, [0, 4], "{} decoded across the truncation", vector.name);
+			assert_eq!(decoder.lost(), 3, "{}", vector.name);
 			for (index, frame) in &pictures {
 				assert_reference(vector, *index, frame);
 			}
