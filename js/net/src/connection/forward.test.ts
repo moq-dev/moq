@@ -10,6 +10,7 @@ import { mint } from "../mint.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { closeUnwanted } from "../util/announce.ts";
+import { Count } from "../util/count.ts";
 import { registerWire, wireOf } from "../wire.ts";
 import { forwardAnnounced } from "./forward.ts";
 import type { Session } from "./session.ts";
@@ -80,6 +81,8 @@ class FakeSession {
 			exclusive,
 			leave: () => {},
 			onPeerLeaving: () => () => {},
+			work: new Count(),
+			announcing: new Count(),
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {

@@ -39,12 +39,38 @@ const VIDEO: Case = Case {
 	waiters: 1,
 };
 
+impl Case {
+	/// Responses one round of a fan-out returns: one to every waiter on every rendition.
+	fn responses(self) -> usize {
+		self.renditions * self.waiters
+	}
+}
+
+const WAITERS: [usize; 3] = [1, 16, 128];
+
+/// Waiters over the groups in a segment, then over the renditions requested at once.
 fn overlaps() -> Vec<Case> {
-	[1, 20, 100]
+	[(1, 1), (20, 1), (100, 1), (1, 4), (1, 16)]
 		.into_iter()
-		.flat_map(|groups| {
-			[1, 16, 128].map(|waiters| Case {
+		.flat_map(|(groups, renditions)| {
+			WAITERS.map(|waiters| Case {
 				groups,
+				renditions,
+				waiters,
+				..VIDEO
+			})
+		})
+		.collect()
+}
+
+/// Waiters on each rendition over the renditions, at a live window of eight segments.
+fn audiences() -> Vec<Case> {
+	[1, 4, 16]
+		.into_iter()
+		.flat_map(|renditions| {
+			WAITERS.map(|waiters| Case {
+				segments: 8,
+				renditions,
 				waiters,
 				..VIDEO
 			})
@@ -95,8 +121,13 @@ struct Fixture {
 	case: Case,
 	export: Broadcaster,
 	renditions: Vec<Arc<Rendition>>,
-	ids: Vec<segments::Id>,
-	reference: Bytes,
+	/// Each rendition's segments, in order.
+	ids: Vec<Vec<segments::Id>>,
+	/// Each rendition's first segment.
+	references: Vec<Bytes>,
+	/// The master playlist, and each rendition's media playlist.
+	master: String,
+	media: Vec<String>,
 	_tracks: Vec<track::Producer>,
 	_catalog: moq_json::snapshot::Producer<Catalog>,
 	_broadcast: moq_net::broadcast::Producer,
@@ -143,6 +174,22 @@ fn fixture(case: Case) -> Fixture {
 
 fn live(case: Case) -> Fixture {
 	build(case, true)
+}
+
+/// Sample bytes in a segment's fragments, one per part, each a `moof` before its `mdat`.
+fn samples(mut segment: &[u8]) -> usize {
+	let mut bytes = 0;
+	while !segment.is_empty() {
+		for kind in [b"moof", b"mdat"] {
+			let size = u32::from_be_bytes(segment[..4].try_into().unwrap()) as usize;
+			assert_eq!(&segment[4..8], kind);
+			if kind == b"mdat" {
+				bytes += size - 8;
+			}
+			segment = &segment[size..];
+		}
+	}
+	bytes
 }
 
 fn build(case: Case, live: bool) -> Fixture {
@@ -212,31 +259,24 @@ fn build(case: Case, live: bool) -> Fixture {
 		}
 		assert!(driver.poll(&waiter).is_pending());
 	}
-	let mut cursor = renditions[0].segments();
-	let reference = runtime
-		.block_on(kio::wait(|waiter| {
-			assert!(driver.poll(waiter).is_pending());
-			cursor.poll_next(waiter)
-		}))
-		.unwrap()
-		.unwrap()
-		.media
-		.unwrap();
-	// Each part is a moof/mdat pair. Check the payload across the entire segment.
-	let mut remaining = &reference[..];
-	let mut payload = 0;
-	while !remaining.is_empty() {
-		for kind in [b"moof", b"mdat"] {
-			assert_eq!(&remaining[4..8], kind);
-			let size = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
-			assert!(size >= 8);
-			if kind == b"mdat" {
-				payload += size - 8;
-			}
-			remaining = &remaining[size..];
-		}
-	}
-	assert_eq!(payload, if case.groups == 1 { 10 + 59 * 3 } else { 100 * 3 });
+	let payload = if case.groups == 1 { 10 + 59 * 3 } else { 100 * 3 };
+	let references: Vec<_> = renditions
+		.iter()
+		.map(|rendition| {
+			// A segment of many groups yields partway, waking itself, so run each read to its end.
+			let mut cursor = rendition.segments();
+			let segment = runtime
+				.block_on(kio::wait(|waiter| {
+					assert!(driver.poll(waiter).is_pending());
+					cursor.poll_next(waiter)
+				}))
+				.unwrap()
+				.unwrap();
+			let media = segment.media.unwrap();
+			assert_eq!(samples(&media), payload);
+			media
+		})
+		.collect();
 	let master = export.master_playlist(None);
 	assert_eq!(
 		m3u8_rs::parse_master_playlist_res(master.as_bytes())
@@ -246,9 +286,11 @@ fn build(case: Case, live: bool) -> Fixture {
 		case.renditions
 	);
 	let mut ids = Vec::new();
+	let mut media = Vec::new();
 	for rendition in &renditions {
-		let media = rendition.media_playlist(None).unwrap().unwrap();
-		let playlist = m3u8_rs::parse_media_playlist_res(media.as_bytes()).unwrap();
+		let body = rendition.media_playlist(None).unwrap().unwrap();
+		let playlist = m3u8_rs::parse_media_playlist_res(body.as_bytes()).unwrap();
+		let mut listed = Vec::new();
 		assert_eq!(playlist.segments.len(), case.segments);
 		assert_eq!(playlist.end_list, !live);
 		assert_eq!(playlist.media_sequence, first as u64);
@@ -264,10 +306,10 @@ fn build(case: Case, live: bool) -> Fixture {
 				panic!("not a segment")
 			};
 			assert_eq!(segment.at, segments::At::Sequence((first + i) as u64));
-			if case.renditions == 1 {
-				ids.push(segment);
-			}
+			listed.push(segment);
 		}
+		ids.push(listed);
+		media.push(body);
 	}
 	drop(_entered);
 	Fixture {
@@ -275,7 +317,9 @@ fn build(case: Case, live: bool) -> Fixture {
 		export,
 		renditions,
 		ids,
-		reference,
+		references,
+		master,
+		media,
 		_driver: driver,
 		_tracks: tracks,
 		_catalog: publisher,
@@ -284,27 +328,39 @@ fn build(case: Case, live: bool) -> Fixture {
 	}
 }
 
-#[bench(args = overlaps(), setup = fixture)]
+/// Every waiter on every rendition asks for the same segment at once, and each rendition
+/// answers its own from one fetch.
+#[bench(args = overlaps(), setup = fixture, items = Case::responses)]
 fn segment_coalesce(f: &Fixture) {
 	RANGES.set((0, 0));
 	FRAGMENTS.set(0);
 	HOLD.with(|hold| *hold.lock() = true);
 	// Poll every request before letting even a fully cached range resolve.
-	let mut requests = join_all((0..f.case.waiters).map(|_| f.renditions[0].segment(&f.ids[0])));
+	let mut requests = join_all(
+		f.renditions
+			.iter()
+			.zip(&f.ids)
+			.flat_map(|(rendition, ids)| (0..f.case.waiters).map(|_| rendition.segment(&ids[0]))),
+	);
 	assert!((&mut requests).now_or_never().is_none());
 	HOLD.with(|hold| *hold.lock() = false);
-	for result in f.runtime.block_on(requests) {
-		assert_eq!(result.unwrap().unwrap(), f.reference);
+	let responses = f.runtime.block_on(requests);
+	assert_eq!(responses.len(), f.case.responses());
+	for (responses, reference) in responses.chunks(f.case.waiters).zip(&f.references) {
+		for response in responses {
+			assert_eq!(response.as_ref().unwrap().as_ref().unwrap(), reference);
+		}
 	}
-	assert_eq!(RANGES.get(), (1, f.case.groups as usize));
-	assert_eq!(FRAGMENTS.get(), 1);
+	let renditions = f.case.renditions;
+	assert_eq!(RANGES.get(), (renditions, renditions * f.case.groups as usize));
+	assert_eq!(FRAGMENTS.get(), renditions);
 }
 
 #[bench(args = spans(), setup = fixture)]
 fn segment_transmux(f: &Fixture) {
 	RANGES.set((0, 0));
 	FRAGMENTS.set(0);
-	for id in &f.ids {
+	for id in &f.ids[0] {
 		let bytes = f.runtime.block_on(f.renditions[0].segment(id)).unwrap().unwrap();
 		assert!(!bytes.is_empty());
 	}
@@ -320,6 +376,34 @@ fn playlist(f: &Fixture) {
 	std::hint::black_box(f.export.master_playlist(None));
 	for rendition in &f.renditions {
 		std::hint::black_box(rendition.media_playlist(None).unwrap().unwrap());
+	}
+}
+
+/// Every waiter on every rendition asks for the master playlist, which lists each rendition,
+/// so a response grows with the renditions but never with the waiters. The server renders each
+/// without waiting, so the requests run one after another.
+#[bench(args = audiences(), setup = live, items = Case::responses)]
+fn playlist_master_fanout(f: &Fixture) {
+	for _ in 0..f.case.responses() {
+		assert_eq!(f.export.master_playlist(None), f.master);
+	}
+}
+
+/// Every waiter on every rendition asks for its media playlist at once, as the server does,
+/// checking its init segment and window, so a response costs the same over both axes.
+#[bench(args = audiences(), setup = live, items = Case::responses)]
+fn playlist_media_fanout(f: &Fixture) {
+	let requests = join_all(
+		f.renditions
+			.iter()
+			.flat_map(|rendition| (0..f.case.waiters).map(|_| rendition.playlist(None))),
+	);
+	let responses = f.runtime.block_on(requests);
+	assert_eq!(responses.len(), f.case.responses());
+	for (responses, reference) in responses.chunks(f.case.waiters).zip(&f.media) {
+		for response in responses {
+			assert_eq!(response.as_ref().unwrap().as_ref().unwrap(), reference);
+		}
 	}
 }
 

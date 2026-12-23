@@ -34,6 +34,21 @@ url = "http://127.0.0.1:4440/"
 
 Remote auth URLs must use `https://` (loopback allows `http://`, local sockets allow `unix://`). Set `auth.root` to trust a private CA.
 
+### Tunnel rights
+
+A grant can also set `dial` and `accept`, prefix lists for opening and accepting 1:1 tunnels:
+
+```json
+{ "dial": ["svc"], "accept": ["alice/shell"] }
+```
+
+The relay holds and revalidates these, but MoQ sessions carry no tunnels yet, so they change nothing a session can do today.
+
+- `publish`, `subscribe`, `dial`, and `accept` never imply each other. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
+- `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.
+- Relays up to 0.22.4 do not know these fields: 0.22 releases refuse a grant naming one, and older ones ignore it. Send them only when the request's `relay` names a release that has them.
+- Only an auth server or an embedded decider can grant these, not JWT claims, key scopes, or `--auth-public`.
+
 ### Push
 
 Trigger immediate revalidation on a relay without waiting for the scheduled cadence. Change what your auth server answers first: this only makes the relay ask again, so an unchanged answer changes nothing.
@@ -159,6 +174,8 @@ tier = "affiliate-a"
 publish = []
 subscribe = []
 ```
+
+The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
 
 ## Auth server
 

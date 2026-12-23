@@ -163,7 +163,7 @@ impl<'a> Read<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Key {
 	pub name: Arc<str>,
-	pub meta: bool,
+	pub meta: Option<crate::meta::Format>,
 }
 
 impl Key {
@@ -171,7 +171,7 @@ impl Key {
 	pub fn payload(name: impl Into<Arc<str>>) -> Self {
 		Self {
 			name: name.into(),
-			meta: false,
+			meta: None,
 		}
 	}
 }
@@ -190,7 +190,7 @@ impl From<Arc<str>> for Key {
 
 impl std::fmt::Display for Key {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self.meta {
+		match self.meta.is_some() {
 			true => write!(f, "{} (metadata)", self.name),
 			false => self.name.fmt(f),
 		}
@@ -1052,7 +1052,7 @@ pub(crate) struct State<B> {
 	reuse: OnceLock<Arc<reuse::Check>>,
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.
-	meta: bool,
+	meta: Option<crate::meta::Format>,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -1159,6 +1159,8 @@ pub(super) use flight::{
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
@@ -1178,5 +1180,7 @@ pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};
 
+#[cfg(test)]
+mod at_or_after_tests;
 #[cfg(test)]
 mod test;

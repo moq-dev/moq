@@ -2339,6 +2339,18 @@ async fn a_dead_driver_reports_drained_once() {
 	assert_eq!(&buf, b"hello");
 }
 
+/// The endpoint hears nothing of a connection once told that it drained, not even kuic's own word
+/// that it did.
+#[tokio::test]
+async fn a_drained_connection_tells_its_endpoint_nothing_more() {
+	let _guard = subscribe();
+
+	let endpoint = endpoint();
+	let (client, _server) = connect_self(&endpoint).await;
+	let heard = client.heard_from_drained();
+	assert!(heard.is_empty(), "{heard:?}");
+}
+
 /// Closing right after a rebind releases the old port too, which the endpoint keeps receiving on
 /// until traffic arrives on the new socket.
 #[tokio::test]

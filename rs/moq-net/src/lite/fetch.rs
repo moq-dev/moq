@@ -164,7 +164,7 @@ mod test {
 	#[test]
 	fn other_versions_refuse_it() {
 		let buf = encode(Version::Lite06, &sample()).unwrap();
-		for version in [Version::Lite04, Version::Lite07] {
+		for version in [Version::Lite04, Version::Lite07, Version::Lite08] {
 			assert!(encode(version, &sample()).is_err(), "{version}");
 			assert!(matches!(decode(version, &buf), Err(DecodeError::Version)), "{version}");
 		}

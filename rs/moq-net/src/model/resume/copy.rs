@@ -338,7 +338,12 @@ impl Copy {
 				}
 			}
 		}
-		let edit = track::Edit { retire, add, placed };
+		let edit = track::Edit {
+			retire,
+			add,
+			placed,
+			feed: reader.feed,
+		};
 		// Each live join as the reader added it, noted before the copy's window places it, so
 		// an answer the copy recorded since places it.
 		let since = reader.stamps();
@@ -451,19 +456,19 @@ impl Copy {
 			&& !self.superseded(key, budget, serving, waiter)
 	}
 
-	/// The live feed may start above the whole backfill. Its placement answer is
-	/// still owed even when no group can land on that feed and the fold hid every gap.
-	pub(super) fn places_folded(&self, window: &Window, delivered: &Delivered, end: u64) -> bool {
+	/// Whether this backfill, capped at `end`, still owes where a range whose time start it was
+	/// asked from starts: for as long as [`Reader::backfill_gaps`] would ask for it, so it is
+	/// asked once and kept until it answers. Owed even when no group can land on the live feed,
+	/// which may start above the whole backfill, or be left of a range read or skipped whole, and
+	/// once the track ended, since its wire may still place the range.
+	pub(super) fn places_raised(&self, window: &Window, delivered: &Delivered, end: u64) -> bool {
 		self.backfill
 			&& !window.is_settled()
 			&& window
 				.unsettled()
 				.into_iter()
 				.filter_map(|key| window.range(key)?.time())
-				.any(|time| {
-					self.floor.is_some_and(|floor| floor <= time)
-						&& delivered.next_unjudged(time).is_some_and(|run| run.start < end)
-				})
+				.any(|time| self.floor.is_some_and(|floor| floor <= time) && !delivered.judged(time..end))
 	}
 
 	/// How a reader still needs this copy, once replaced.
@@ -505,8 +510,8 @@ impl Copy {
 					}) {
 					return Retains::Wait;
 				}
-				if self.places_folded(reader.window, reader.delivered, end)
-					&& self.track.poll_complete(reader.waiter).is_pending()
+				if self.places_raised(reader.window, reader.delivered, end)
+					&& !matches!(self.track.poll_complete(reader.waiter), Poll::Ready(Err(_)))
 				{
 					return Retains::Wait;
 				}

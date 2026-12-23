@@ -38,6 +38,8 @@ export interface Publish {
 	/** Settles when the session starts leaving. */
 	closing: GetPromise<true>;
 	stream: AnnounceStream;
+	/** Called as each claim is made. */
+	announced?: () => void;
 }
 
 /** A prefix the peer asked for. */
@@ -357,6 +359,7 @@ export class Answer {
 			if (!sent || !sameIdentity(sent.snap, snap)) {
 				this.#live.set(path, { id: this.#nextAnnounce++, snap, claim });
 				console.debug(`announce: broadcast=${path} active=true identity=${identity}`);
+				this.#publish.announced?.();
 				// Every claim's path is relative to the session, whichever prefix it answers.
 				msgs.push({ status: "start", suffix: path, identity, claim });
 				// Another identity is another claim, started before the one it replaces ends, so

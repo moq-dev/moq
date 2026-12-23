@@ -129,7 +129,7 @@ export function finish(
 		const catalog = new Json.Snapshot.Producer<Catalog.Root>({ track: catalogTrack, deltas: false });
 		catalog.update(
 			Catalog.encode({ video: { renditions: { video: config } } }),
-			Json.next(catalogTrack, Moq.Time.Timestamp.now()),
+			catalogTrack.atOrAfter(Moq.Time.Timestamp.now()),
 		);
 		catalog.finish();
 		broadcastRoute.announce();

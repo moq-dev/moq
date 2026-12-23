@@ -172,6 +172,9 @@ export class Source {
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
+	/** The smallest rendition whatever the target asks for, else the cheapest among unsized ones. @internal */
+	readonly lightest: Getter<{ id: string; playback: PlaybackIdentity } | undefined>;
+
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
 	// The last broadcast seen by #runSupported, so switching broadcasts resets selection hysteresis.
@@ -204,6 +207,12 @@ export class Source {
 			rate: getter(props?.rate),
 		};
 
+		this.lightest = this.#signals.computed((effect) => {
+			const available = enabledRenditions(effect.get(this.#out.available));
+			const id = choose(effect.get(this.#out.catalog), available, { pixels: 0, bitrate: 0 }, undefined, NONE);
+			if (id === undefined) return undefined;
+			return { id, playback: playbackIdentity({ ...available[id], codec: this.#probe.codec(id) }) };
+		});
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runSupported.bind(this));
 		this.#signals.run(this.#runSelected.bind(this));

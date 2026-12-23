@@ -13,7 +13,11 @@ export * as Signals from "@moq/signals";
 export * as Catalog from "./catalog/index.ts";
 /** Per-frame container formats, with consumers and producers to read and write them. */
 export * as Container from "./container/index.ts";
-/** Solicited viewer feedback schemas and broadcast names. */
+/**
+ * Solicited viewer feedback schemas and broadcast names.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export * as Echo from "./echo.ts";
 /** Client health graded from two consecutive stats or feedback reports. */
 export * as Health from "./health.ts";

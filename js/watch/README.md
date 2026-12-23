@@ -80,7 +80,7 @@ The simplest way to watch a stream:
 | `stretch`        | duration                   | `200ms`       | How far audio may trail the clock after a stall before it skips onto it. `0` turns the time stretch off, so received audio plays unaltered. |
 | `captions`       | string                     | off           | Text rendition to render. |
 | `catalog-format` | hang, msf, manual          | auto-detected | The catalog format; detected from the name suffix unless set. |
-| `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. |
+| `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. Deprecated: 0.23.0 replaces it with `feedback`. |
 
 Set `mode="dvr"` on the element or pass `mode: "dvr"` to `Player` for a recording.
 Playback starts at the retained opening even when earlier groups have been pruned.

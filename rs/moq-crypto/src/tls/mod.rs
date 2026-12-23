@@ -179,9 +179,9 @@ pub enum Error {
 	#[error("failed to generate a self-signed certificate: {0}")]
 	Rcgen(String),
 
-	/// A client certificate chain held more candidate paths than certificate path
-	/// building allows, so its lineage could not be traced in full.
-	#[error("the client certificate chain is too complex to trace: {0}")]
+	/// A certificate chain could not be traced: no path up from its leaf ended at a root
+	/// the listener trusts, or it held more candidates than tracing allows.
+	#[error("the certificate chain could not be traced: {0}")]
 	Lineage(String),
 
 	/// The section was parsed from released spellings that no longer work. The
@@ -1161,17 +1161,15 @@ impl Connect {
 	/// It carries every custom [`root`](Self::root) a build of this config has trusted, so
 	/// [`PeerIdentity::lineage`] ends at the one the chain verified against even when the
 	/// server did not send it. A chain the system store verified reaches only the roots
-	/// the server sent. Only pass a chain such a handshake accepted: nothing here
-	/// re-verifies it.
+	/// the server sent. The chain is traced here, once, so call this as the handshake
+	/// completes, and only with a chain that handshake accepted.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
 		if self.insecure.unwrap_or_default() {
 			return None;
 		}
-		Some(PeerIdentity {
-			provider: self.provider.clone().unwrap_or_else(crypto::provider),
-			chain,
-			roots: self.trusted.current(),
-		})
+		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
+		// The system store may have verified it, so it need not end at a custom root.
+		Some(PeerIdentity::new(provider, chain, &self.trusted.current(), false))
 	}
 
 	/// Attach the optional mTLS client identity, finishing the rustls builder.
@@ -1771,13 +1769,13 @@ impl Serve {
 	/// It carries every root the listener has trusted, so [`PeerIdentity::lineage`]
 	/// ends at the one the chain verified against even when the client did not send
 	/// it, and even when that root has since rotated out.
-	/// Only pass a chain TLS accepted: nothing here re-verifies it.
+	/// The chain is traced here, once, and every read of the identity reports that verdict:
+	/// call this as the handshake completes, and only with a chain it accepted.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> PeerIdentity {
-		PeerIdentity {
-			provider: self.0.certs.provider.clone(),
-			chain,
-			roots: self.0.roots.current(),
-		}
+		let roots = self.0.roots.current();
+		// Without roots, `any_client_cert` accepted the leaf on its own.
+		let rooted = !roots.is_empty();
+		PeerIdentity::new(self.0.certs.provider.clone(), chain, &roots, rooted)
 	}
 }
 
@@ -1792,11 +1790,29 @@ impl Serve {
 pub struct PeerIdentity {
 	provider: crypto::Provider,
 	chain: Vec<CertificateDer<'static>>,
-	/// Every custom root the verifying side had trusted when it built this.
-	roots: Arc<[CertificateDer<'static>]>,
+	/// Decided once, when this was built, so no later read can disagree with it.
+	verdict: Verdict,
 }
 
-// The chain and roots stay immutable even if a provider primitive panics.
+/// What tracing a chain found.
+#[derive(Debug, Clone)]
+enum Verdict {
+	Traced(Trace),
+	Empty,
+	NoSha256,
+	Untraced(String),
+}
+
+/// The certificates a leaf descends from, and how long that holds.
+#[derive(Debug, Clone)]
+struct Trace {
+	/// The leaf's fingerprint, then each ancestor's, nearest first.
+	lineage: Vec<String>,
+	/// The earliest `notAfter` among them, aside from a trusted root ending its path.
+	expiry: kio::clock::Wall,
+}
+
+// The chain and verdict stay immutable even if a provider primitive panics.
 impl std::panic::UnwindSafe for PeerIdentity {}
 impl std::panic::RefUnwindSafe for PeerIdentity {}
 
@@ -1804,10 +1820,21 @@ impl PeerIdentity {
 	/// A chain with no listener roots behind it.
 	#[cfg(test)]
 	pub(crate) fn from_chain(chain: Vec<CertificateDer<'static>>) -> Self {
+		Self::new(crypto::provider(), chain, &[], false)
+	}
+
+	/// Trace `chain` as of now, requiring it to end at one of `roots` when `rooted`.
+	fn new(
+		provider: crypto::Provider,
+		chain: Vec<CertificateDer<'static>>,
+		roots: &[CertificateDer<'static>],
+		rooted: bool,
+	) -> Self {
+		let verdict = trace(&provider, &chain, roots, rooted, UnixTime::now());
 		Self {
-			provider: crypto::provider(),
+			provider,
 			chain,
-			roots: Arc::new([]),
+			verdict,
 		}
 	}
 
@@ -1842,78 +1869,23 @@ impl PeerIdentity {
 	///
 	/// A peer sends whatever certificates it likes after its leaf, including public
 	/// intermediates it was never issued under, so only one whose key signed a link of
-	/// a path up from the leaf is listed. Each presented certificate and configured root
-	/// stands in as a trust anchor and every path to one is followed, so a peer
-	/// cannot hide an ancestor by ordering or padding its chain.
+	/// a path up from the leaf is listed. Every path is followed, so the order the peer
+	/// sent them in does not matter. A client of a listener with [`Listen::root`] lists
+	/// only paths that end at one of those roots.
 	///
-	/// Fails when the chain is empty or exhausts path building's fixed budget of
-	/// signature checks, which a chain a CA issued never comes near.
+	/// Traced once, when the identity was built, so it is the same on every call. It holds
+	/// until [`expiry`](Self::expiry).
+	///
+	/// Fails when the chain is empty, when no path ends at a root the listener requires, or
+	/// when there are more candidates than tracing allows, which a chain a CA issued never
+	/// comes near.
 	pub fn lineage(&self) -> Result<Vec<String>> {
-		use std::cell::RefCell;
-
-		/// Lineage is about issuance, not purpose, so any EKU passes.
-		struct AnyUsage;
-		impl webpki::ExtendedKeyUsageValidator for AnyUsage {
-			fn validate(&self, _: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
-				Ok(())
-			}
+		match &self.verdict {
+			Verdict::Traced(trace) => Ok(trace.lineage.clone()),
+			Verdict::Empty => Err(Error::Empty),
+			Verdict::NoSha256 => Err(Error::NoSha256),
+			Verdict::Untraced(reason) => Err(Error::Lineage(reason.clone())),
 		}
-
-		let (leaf, presented) = self.chain.split_first().ok_or(Error::Empty)?;
-		let sha = sha(&self.provider)?;
-		let fingerprint = |der: &[u8]| hex::encode(sha.hash(der));
-		let leaf_cert = webpki::EndEntityCert::try_from(leaf).map_err(|err| Error::Lineage(err.to_string()))?;
-		let candidates: Vec<&CertificateDer<'static>> = presented.iter().chain(self.roots.iter()).collect();
-		// A certificate that is not even a valid anchor cannot be one's issuer.
-		let (indexes, anchors): (Vec<usize>, Vec<_>) = candidates
-			.iter()
-			.enumerate()
-			.filter_map(|(index, der)| webpki::anchor_from_trusted_cert(der).ok().map(|anchor| (index, anchor)))
-			.unzip();
-
-		// Each certificate's distance from the leaf over every path found.
-		let depths: RefCell<Vec<(String, usize)>> = RefCell::new(vec![(fingerprint(leaf), 0)]);
-		let record = |path: &webpki::VerifiedPath<'_>| {
-			let mut depths = depths.borrow_mut();
-			let mut add = |hash: String, depth: usize| match depths.iter_mut().find(|(seen, _)| *seen == hash) {
-				Some((_, seen)) => *seen = (*seen).min(depth),
-				None => depths.push((hash, depth)),
-			};
-			let mut depth = 0;
-			for cert in path.intermediate_certificates() {
-				depth += 1;
-				add(fingerprint(cert.der().as_ref()), depth);
-			}
-			if let Some(slot) = anchors.iter().position(|anchor| std::ptr::eq(anchor, path.anchor())) {
-				add(fingerprint(candidates[indexes[slot]]), depth + 1);
-			}
-			// Refused, so path building keeps looking for the next path.
-			Err(webpki::Error::UnknownIssuer)
-		};
-		let result = leaf_cert.verify_for_usage(
-			self.provider.signature_verification_algorithms.all,
-			&anchors,
-			presented,
-			UnixTime::now(),
-			AnyUsage,
-			None,
-			Some(&record),
-		);
-		// Only exhausting the budget stops the search early; any other error means
-		// every candidate path was tried.
-		if let Err(
-			err @ (webpki::Error::MaximumSignatureChecksExceeded
-			| webpki::Error::MaximumPathBuildCallsExceeded
-			| webpki::Error::MaximumNameConstraintComparisonsExceeded),
-		) = result
-		{
-			return Err(Error::Lineage(err.to_string()));
-		}
-
-		let mut depths = depths.into_inner();
-		// Stable, so certificates at one depth keep the order they were found in.
-		depths.sort_by_key(|(_, depth)| *depth);
-		Ok(depths.into_iter().map(|(hash, _)| hash).collect())
 	}
 
 	/// The leaf certificate's serial in lowercase hex without leading zeros, or "0" for zero.
@@ -1930,11 +1902,215 @@ impl PeerIdentity {
 		Some(cert.issuer().to_string())
 	}
 
-	/// The leaf certificate's `notAfter`, if it parses, saturated to the wall range.
+	/// When the chain ends: the earliest `notAfter` among the certificates
+	/// [`lineage`](Self::lineage) lists, saturated to the wall range.
+	///
+	/// A configured root's dates count only where it sits below another root, as TLS trusts
+	/// the root a path ends at whatever its dates. `None` when [`lineage`](Self::lineage)
+	/// fails.
 	pub fn expiry(&self) -> Option<kio::clock::Wall> {
-		let (_, cert) = x509_parser::parse_x509_certificate(self.chain.first()?).ok()?;
-		Some(not_after(&cert))
+		match &self.verdict {
+			Verdict::Traced(trace) => Some(trace.expiry),
+			_ => None,
+		}
 	}
+}
+
+/// The most certificates issued under the configured roots that tracing accepts in one
+/// chain, leaf aside. Path building allows six on a path, so this leaves room for several
+/// cross-signed ones.
+const MAX_ISSUERS: usize = 16;
+
+/// Trace `chain`, leaf first, as of `now`. When `rooted`, every path must end at one of
+/// `roots`; otherwise a path may also end at any certificate the peer sent.
+fn trace(
+	provider: &crypto::Provider,
+	chain: &[CertificateDer<'static>],
+	roots: &[CertificateDer<'static>],
+	rooted: bool,
+	now: UnixTime,
+) -> Verdict {
+	use std::cell::{Cell, RefCell};
+
+	/// Lineage is about issuance, not purpose, so any EKU passes.
+	struct AnyUsage;
+	impl webpki::ExtendedKeyUsageValidator for AnyUsage {
+		fn validate(&self, _: webpki::KeyPurposeIdIter<'_, '_>) -> std::result::Result<(), webpki::Error> {
+			Ok(())
+		}
+	}
+
+	let Some((leaf, presented)) = chain.split_first() else {
+		return Verdict::Empty;
+	};
+	let Ok(sha) = sha(provider) else {
+		return Verdict::NoSha256;
+	};
+	let leaf_cert = match webpki::EndEntityCert::try_from(leaf) {
+		Ok(cert) => cert,
+		Err(err) => return Verdict::Untraced(err.to_string()),
+	};
+	let presented = match rooted {
+		true => issued(provider, presented, roots),
+		false => presented.to_vec(),
+	};
+	if rooted && presented.len() > MAX_ISSUERS {
+		return Verdict::Untraced(format!("more than {MAX_ISSUERS} issuers"));
+	}
+	let ends = match rooted {
+		true => &[][..],
+		false => &presented[..],
+	};
+	// A certificate that is not even a valid anchor cannot be one's issuer.
+	let (candidates, anchors): (Vec<&CertificateDer<'_>>, Vec<_>) = ends
+		.iter()
+		.chain(roots)
+		.filter_map(|der| webpki::anchor_from_trusted_cert(der).ok().map(|anchor| (der, anchor)))
+		.unzip();
+
+	/// A certificate on some path found.
+	struct Found {
+		der: Vec<u8>,
+		/// Its shortest distance from the leaf.
+		depth: usize,
+		/// Whether a path needs it to be within its dates.
+		dated: bool,
+	}
+	let certs = RefCell::new(vec![Found {
+		der: leaf.to_vec(),
+		depth: 0,
+		dated: true,
+	}]);
+	let found = Cell::new(false);
+	let record = |path: &webpki::VerifiedPath<'_>| {
+		found.set(true);
+		let mut certs = certs.borrow_mut();
+		let mut add = |der: &[u8], depth: usize, dated: bool| match certs.iter_mut().find(|cert| cert.der == der) {
+			Some(cert) => {
+				cert.depth = cert.depth.min(depth);
+				cert.dated |= dated;
+			}
+			None => certs.push(Found {
+				der: der.to_vec(),
+				depth,
+				dated,
+			}),
+		};
+		let anchor = anchors
+			.iter()
+			.position(|anchor| std::ptr::eq(anchor, path.anchor()))
+			.map(|slot| candidates[slot].as_ref());
+		let mut depth = 0;
+		for cert in path.intermediate_certificates() {
+			depth += 1;
+			// A sent copy of the root that ends the path is still that root.
+			add(cert.der().as_ref(), depth, Some(cert.der().as_ref()) != anchor);
+		}
+		if let Some(der) = anchor {
+			// TLS trusts a root whatever its dates.
+			add(der, depth + 1, !roots.iter().any(|root| root.as_ref() == der));
+		}
+		// Refused, so path building keeps looking for the next path.
+		Err(webpki::Error::UnknownIssuer)
+	};
+	let result = leaf_cert.verify_for_usage(
+		provider.signature_verification_algorithms.all,
+		&anchors,
+		&presented,
+		now,
+		AnyUsage,
+		None,
+		Some(&record),
+	);
+	// Only exhausting the budget stops the search early; any other error means
+	// every candidate path was tried.
+	if let Err(
+		err @ (webpki::Error::MaximumSignatureChecksExceeded
+		| webpki::Error::MaximumPathBuildCallsExceeded
+		| webpki::Error::MaximumNameConstraintComparisonsExceeded),
+	) = result
+	{
+		return Verdict::Untraced(err.to_string());
+	}
+
+	let mut certs = certs.into_inner();
+	if rooted && !found.get() {
+		return Verdict::Untraced("no valid path to a trusted root".into());
+	}
+	// Stable, so certificates at one depth keep the order they were found in.
+	certs.sort_by_key(|cert| cert.depth);
+	let mut expiry = wall(u64::MAX);
+	for cert in certs.iter().filter(|cert| cert.dated) {
+		match x509_parser::parse_x509_certificate(&cert.der) {
+			Ok((_, cert)) => expiry = expiry.min(not_after(&cert)),
+			Err(err) => return Verdict::Untraced(err.to_string()),
+		}
+	}
+	Verdict::Traced(Trace {
+		lineage: certs.iter().map(|cert| hex::encode(sha.hash(&cert.der))).collect(),
+		expiry,
+	})
+}
+
+/// The `presented` certificates that one of `roots` signed, directly or through another
+/// presented one, so path building spends its budget on nothing else.
+///
+/// Stops once more than [`MAX_ISSUERS`] are found, so the work stays linear in what the
+/// peer sent.
+fn issued(
+	provider: &crypto::Provider,
+	presented: &[CertificateDer<'static>],
+	roots: &[CertificateDer<'static>],
+) -> Vec<CertificateDer<'static>> {
+	fn parse<'a>(der: &'a CertificateDer<'static>) -> Option<Parsed<'a>> {
+		let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+		Some((der, cert))
+	}
+	let mut pending: Vec<Parsed<'_>> = presented.iter().filter_map(parse).collect();
+	let mut issuers: Vec<Parsed<'_>> = roots.iter().filter_map(parse).collect();
+	let trusted = issuers.len();
+	let mut next = 0;
+	while next < issuers.len() && issuers.len() - trusted <= MAX_ISSUERS {
+		let issuer = &issuers[next].1;
+		let (signed, rest): (Vec<_>, Vec<_>) = pending
+			.into_iter()
+			.partition(|(_, cert)| signed_by(provider, cert, issuer));
+		issuers.extend(signed);
+		pending = rest;
+		next += 1;
+	}
+	issuers.drain(trusted..).map(|(der, _)| der.clone()).collect()
+}
+
+type Parsed<'a> = (
+	&'a CertificateDer<'static>,
+	x509_parser::certificate::X509Certificate<'a>,
+);
+
+/// Whether `issuer`'s key signed `cert`, and `cert` names it as the issuer.
+fn signed_by(
+	provider: &crypto::Provider,
+	cert: &x509_parser::certificate::X509Certificate<'_>,
+	issuer: &x509_parser::certificate::X509Certificate<'_>,
+) -> bool {
+	if cert.issuer().as_raw() != issuer.subject().as_raw() {
+		return false;
+	}
+	let oid = cert.signature_algorithm.algorithm.as_bytes();
+	provider
+		.signature_verification_algorithms
+		.all
+		.iter()
+		// The identifier's DER opens with the OID's own tag and length.
+		.filter(|alg| alg.signature_alg_id().get(2..).is_some_and(|id| id.starts_with(oid)))
+		.any(|alg| {
+			alg.verify_signature(
+				&issuer.public_key().subject_public_key.data,
+				cert.tbs_certificate.as_ref(),
+				&cert.signature_value.data,
+			)
+			.is_ok()
+		})
 }
 
 /// The certificate's first SAN DNS name, else its CN.

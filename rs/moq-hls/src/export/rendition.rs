@@ -822,6 +822,8 @@ impl kio::Task for Idle {
 		let Some(rendition) = self.rendition.upgrade() else {
 			return Poll::Ready(());
 		};
+		// Released below, but dropped after the claim: closing a predecessor's would nest the two.
+		let _lineage = rendition.lineage();
 		let mut claim = rendition.claim();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		// A finished window keeps listing what it listed, inherited predecessor rows included,
@@ -2801,9 +2803,11 @@ impl Fetch {
 					let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
 						return Poll::Ready(Ok(Reached::Missing));
 					};
-					// One request for a listed row, rather than a round trip per group.
+					// One request for a listed row, rather than a round trip per group. An untimed copy
+					// can't tell the keys between groups from lost ones, so a span there asks upstream
+					// about each gap. Looking up each group alone crosses none.
 					let span = match plan {
-						Plan::Row(_) | Plan::Cut(_) => {
+						Plan::Row(_) | Plan::Cut(_) if source.timed => {
 							#[cfg(feature = "_bench")]
 							crate::bench::RANGES.with(|n| {
 								let (ranges, groups) = n.get();
@@ -2811,7 +2815,7 @@ impl Fetch {
 							});
 							Some(source.span(first, last))
 						}
-						Plan::Open { .. } => None,
+						_ => None,
 					};
 					let muxer = rendition.muxer()?;
 					let cut = muxer.parts(plan.segment(), rendition.part_step())?;
@@ -3887,6 +3891,9 @@ impl Follow {
 		let Some(rendition) = rendition.upgrade() else {
 			return Some(Ok(()));
 		};
+		// Listing may release a predecessor whose rows slid out. Its last reference drops after the
+		// claim below, since closing its own claim would nest the two.
+		let _lineage = rendition.lineage();
 		// Held while listing, so a retire sees exactly what this identity lists.
 		let mut claim = rendition.claim();
 		// Retired, a group past the last it had read is the replacement's: this identity lists
@@ -4169,9 +4176,6 @@ impl WatchMedia {
 					}
 					let groups = self.groups.as_mut().expect("subscribed above");
 					follow.try_prove_pending(&self.rendition, groups, waiter);
-					// Before moq-lite-07, a drop names skipped keys and lost groups alike, so on the
-					// untimed copy it leaves, a hole that can't be recovered is no evidence of loss.
-					let timed = self.source.as_ref().is_none_or(|source| source.timed);
 					let note_unproven =
 						|follow: &mut Follow, span: &Span, groups: &index::Reader, hole: std::ops::Range<u64>| {
 							let rem = follow.clip_group_end(hole);
@@ -4180,7 +4184,7 @@ impl WatchMedia {
 							}
 							if span.is_skipped(rem.clone()) {
 								follow.record_recovered_skip(&self.rendition, groups, rem);
-							} else if timed && !groups.is_skipped(rem.clone()) {
+							} else if !groups.is_skipped(rem.clone()) {
 								follow.record_unproven(&self.rendition, rem);
 							}
 						};
@@ -4318,6 +4322,11 @@ impl WatchMedia {
 								follow.record_unproven(&self.rendition, rem);
 								continue;
 							};
+							// An untimed copy's gaps name the keys between groups and lost groups alike,
+							// so a gap is no evidence of loss, and asking costs a round trip per group.
+							if !source.timed {
+								continue;
+							}
 							let sequence = rem.start;
 							let end = rem.end.saturating_sub(1);
 							self.step = Step::Recover(Box::new(Recovery {

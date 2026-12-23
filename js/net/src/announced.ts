@@ -3,9 +3,10 @@
  *
  * @module
  */
-import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import { type Dispose, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { type RouteInfo, routeInfo, type WireRoute } from "./hop.ts";
 import type * as Path from "./path.js";
+import type { Count } from "./util/count.ts";
 
 /**
  * A route over a prefix, delivered inside an {@link Event}.
@@ -128,6 +129,12 @@ export interface RouteOptions extends Options {
 	 * lite-07 carries more than one route per path on a stream.
 	 */
 	claims?: boolean;
+
+	/**
+	 * Holds one on this count while the stream is unsynced, from the turn it falls behind, and for
+	 * good once it fails first: a failed request never delivered its initial set.
+	 */
+	announcing?: Count;
 }
 
 // An explicit withdrawal must still reach the reader before a fresh start.
@@ -176,6 +183,9 @@ class AnnounceState {
 	// The queued events still to read before the stream counts as synced, or undefined
 	// while the initial set is still arriving.
 	owed: Set<string> | undefined;
+	// What counts the stream while it is unsynced, and its hold there.
+	announcing?: Count;
+	unsynced?: Dispose;
 	// A reader holds the last event it took before syncing until it asks for the next
 	// one, so whatever it does with that event lands before synced flips.
 	reading = false;
@@ -195,7 +205,10 @@ class AnnounceState {
 
 // Synced once nothing is owed and the reader has come back for more.
 function settle(state: AnnounceState) {
-	if (state.owed?.size === 0 && !state.reading) state.synced.set(true);
+	if (state.owed?.size !== 0 || state.reading) return;
+	state.synced.set(true);
+	state.unsynced?.();
+	state.unsynced = undefined;
 }
 
 // Once.set throws on a second settle, and both ends of a stream can close independently.
@@ -209,6 +222,9 @@ function closeState(state: AnnounceState, abort?: Error) {
 	state.owed = new Set();
 	state.reading = false;
 	state.synced.set(true);
+	// A failed one keeps its hold for good, out of reach of a reader still draining.
+	if (abort === undefined) state.unsynced?.();
+	state.unsynced = undefined;
 }
 
 /**
@@ -222,6 +238,8 @@ export class Producer {
 
 	constructor(options?: RouteOptions) {
 		this.#claims = options?.claims ?? false;
+		this.#state.announcing = options?.announcing;
+		this.#state.unsynced = options?.announcing?.hold();
 	}
 
 	/**
@@ -291,6 +309,7 @@ export class Producer {
 		if (state.closed.peek() !== undefined) return;
 		state.owed = undefined;
 		state.synced.set(false);
+		state.unsynced ??= state.announcing?.hold();
 	}
 
 	/** Closes the writer. Idempotent. */

@@ -19737,6 +19737,7 @@ rec {
           {
             name = "m3u8-rs";
             packageId = "m3u8-rs";
+            optional = true;
           }
           {
             name = "moq-crypto";
@@ -19816,6 +19817,10 @@ rec {
             packageId = "klaw";
           }
           {
+            name = "m3u8-rs";
+            packageId = "m3u8-rs";
+          }
+          {
             name = "moq-archive";
             packageId = "moq-archive";
           }
@@ -19863,6 +19868,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -19893,6 +19904,7 @@ rec {
           "_fuzz" = [
             "async"
             "moq-mux/_fuzz"
+            "dep:m3u8-rs"
             "dep:tempfile"
           ];
           "async" = [
@@ -20529,6 +20541,10 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_model" = [
+            "async"
+            "test-support"
+          ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20546,6 +20562,7 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_model"
           "_relay"
           "async"
           "default"
@@ -21902,6 +21919,12 @@ rec {
           {
             name = "log";
             packageId = "log";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            usesDefaultFeatures = false;
+            features = [ "_model" ];
           }
           {
             name = "moq-shaper";
@@ -49869,8 +49892,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         dependencies = [
           {
@@ -49891,8 +49914,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         procMacro = true;
         libName = "swole_macros";

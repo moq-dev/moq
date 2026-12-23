@@ -308,6 +308,12 @@ pub struct Granted {
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
 	pub publish: moq_auth::Access,
+	/// Where the session may dial 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub dial: Prefixes,
+	/// Where the session may accept 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub accept: Prefixes,
 	/// The tier this session's stats record under.
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
@@ -348,6 +354,8 @@ impl Granted {
 				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
 			publish: grant.publish.access(),
+			dial: grant.dial.clone(),
+			accept: grant.accept.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -361,13 +369,20 @@ impl Granted {
 	}
 
 	/// Whether `other` still covers everything this scopes: the same root, mounts, and
-	/// hidden exclusions, and every path still held.
+	/// hidden exclusions, and every path still held under each verb.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
 			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
+			&& other.dial.covers(&self.dial)
+			&& other.accept.covers(&self.accept)
+	}
+
+	/// Whether the session may dial or accept a tunnel anywhere.
+	pub(crate) fn tunnels(&self) -> bool {
+		!self.dial.is_empty() || !self.accept.is_empty()
 	}
 }
 
@@ -503,8 +518,15 @@ impl Lease {
 
 	/// The scope the session holds: what it was admitted under, with the patterns of
 	/// the latest re-check that resized it.
+	///
+	/// Once the session answers in-band AUTH, `publish` and `subscribe` stay as admitted,
+	/// since the session enforces each credential's itself. `dial` and `accept` are then the
+	/// union of its live credentials'.
 	pub fn granted(&self) -> &Granted {
-		&self.token
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.granted(),
+			Watch::Lease | Watch::Drained => &self.token,
+		}
 	}
 
 	/// The caps the connection is held to: the union of its live credentials once
@@ -618,20 +640,28 @@ impl Lease {
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
 						if fresh.publish.path != self.token.publish.path
 							|| fresh.subscribe.path != self.token.subscribe.path
+							|| fresh.dial != self.token.dial
+							|| fresh.accept != self.token.accept
 						{
 							match &self.session {
 								Some(session) => {
 									tracing::info!(
 										publish = %join(&fresh.publish.path),
 										subscribe = %join(&fresh.subscribe.path),
+										dial = %join(&fresh.dial),
+										accept = %join(&fresh.accept),
 										"grant changed; re-authorizing the session",
 									);
-									let mut grant = moq_net::auth::Grant::default();
-									grant.publish = fresh.publish.path.clone();
-									grant.subscribe = fresh.subscribe.path.clone();
+									let grant = moq_net::auth::Grant::default()
+										.with_publish(fresh.publish.path.clone())
+										.with_subscribe(fresh.subscribe.path.clone())
+										.with_dial(fresh.dial.clone())
+										.with_accept(fresh.accept.clone());
 									session.authorize(&grant);
 									self.token.publish.path = fresh.publish.path;
 									self.token.subscribe.path = fresh.subscribe.path;
+									self.token.dial = fresh.dial;
+									self.token.accept = fresh.accept;
 								}
 								None if !self.token.covered_by(&fresh) => return lease::Reason::Narrowed,
 								None => {}
@@ -978,7 +1008,8 @@ impl Auth {
 	/// and `/tenant-a/../tenant-b` would reach the decider spelled under `tenant-a`.
 	///
 	/// A client certificate whose chain the relay could not trace is refused too, before
-	/// the decider could scope it as a bare leaf.
+	/// the decider could scope it as a bare leaf, and so is one whose chain has
+	/// [ended](moq_auth::Peer::expires) since its handshake.
 	///
 	/// A grant that caps a bitrate is refused: nothing here holds the session to it.
 	pub async fn admit(&self, request: Request) -> Result<Lease, Error> {
@@ -1019,10 +1050,15 @@ impl Auth {
 		if navigates(&request.path) {
 			return Err(Error::Request(format!("path {:?} has a dot segment", request.path)));
 		}
-		if request.tls.as_ref().is_some_and(|peer| peer.chain.is_empty()) {
-			return Err(Error::Request(
-				"the client certificate chain is too complex to trace".into(),
-			));
+		if let Some(peer) = &request.tls {
+			if peer.chain.is_empty() {
+				return Err(Error::Request(
+					"the client certificate chain could not be traced".into(),
+				));
+			}
+			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
+				return Err(moq_auth::Error::GrantExpired.into());
+			}
 		}
 		// Build the token from the grant the admission checked: re-reading it could
 		// pick up an update that skipped the check.
@@ -1350,9 +1386,9 @@ pub(crate) fn role(role: moq_net::setup::Role) -> Option<moq_auth::Role> {
 
 /// The certificate facts for a verified peer, or `None` when the chain does not parse.
 ///
-/// A chain too complex to trace reports an empty [`chain`](moq_auth::Peer::chain), which
-/// [`Auth::admit`] refuses: reporting the leaf alone would let padding hide the
-/// intermediate a server scopes by.
+/// Reads the verdict the identity was built with at the handshake, so every admission on
+/// one connection reports the same chain and end. A chain that could not be traced reports
+/// an empty [`chain`](moq_auth::Peer::chain), which [`Auth::admit`] refuses.
 pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::Peer> {
 	let fingerprint = identity.fingerprint()?;
 	let chain = identity
@@ -1814,6 +1850,28 @@ mod tests {
 			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
+	}
+
+	/// A certificate admits until its chain ends, not after.
+	#[tokio::test]
+	async fn an_ended_certificate_chain_is_refused() {
+		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let auth = config(None, &["anon"])
+			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
+			.unwrap();
+		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.expires = Some(clock.wall() + std::time::Duration::from_secs(60));
+			peer
+		});
+		assert!(auth.admit(request.clone()).await.is_ok());
+		clock.advance(std::time::Duration::from_secs(60)).unwrap();
+		let Err(Error::Refused(refusal)) = auth.admit(request).await else {
+			panic!("an ended chain was admitted");
+		};
+		assert_eq!(refusal.reason, moq_auth::refusal::Reason::Expired);
 	}
 
 	/// The relay reports the chain the leaf provably descends from, leaf first, ending

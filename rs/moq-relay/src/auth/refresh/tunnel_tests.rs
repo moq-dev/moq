@@ -1,0 +1,162 @@
+//! What a live session's `dial` and `accept` follow: every live credential's tunnel rights.
+
+use super::super::{Admissions, Lease};
+use super::tests::{added, connect_both as connect, paced};
+use super::{Grant, lease};
+use moq_auth::{Prefix, Prefixes};
+use std::time::Duration;
+
+fn prefixes(texts: &[&str]) -> Prefixes {
+	texts.iter().map(|text| text.parse::<Prefix>().unwrap()).collect()
+}
+
+fn tunnel(dial: &[&str], accept: &[&str]) -> Grant {
+	let mut grant = Grant::default();
+	grant.dial = prefixes(dial);
+	grant.accept = prefixes(accept);
+	grant
+}
+
+/// The tunnel rights the session holds now.
+fn held(lease: &Lease) -> Grant {
+	let granted = lease.granted();
+	let mut grant = Grant::default();
+	grant.dial = granted.dial.clone();
+	grant.accept = granted.accept.clone();
+	grant
+}
+
+/// Run `work` while the lease watches its credentials, which must not end the session.
+async fn during<T>(lease: &mut Lease, work: impl Future<Output = T>) -> T {
+	tokio::select! {
+		biased;
+		reason = lease.ended() => panic!("the session ended: {reason}"),
+		done = work => done,
+	}
+}
+
+/// Let the lease take every update already made.
+async fn settle(lease: &mut Lease) {
+	during(lease, kio::clock::sleep(Duration::from_millis(1))).await;
+}
+
+/// Attach a credential the decider answers with `consumer`.
+async fn attach(
+	lease: &mut Lease,
+	client: &moq_net::Session,
+	admissions: &mut Admissions,
+	consumer: lease::Consumer,
+) -> moq_net::Result<moq_net::auth::Credential> {
+	let auth = client.auth();
+	during(lease, async {
+		tokio::join!(added(&auth, "attached"), async {
+			admissions.next().await.unwrap().grant(consumer);
+		})
+		.0
+	})
+	.await
+}
+
+/// A session of tunnel rights alone is admitted and re-checked in place, and allows no MoQ.
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_only_session_is_admitted_and_rechecked_in_place() {
+	let (producer, consumer) = lease::Producer::new(tunnel(&["svc"], &[]));
+	let (lease, _admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	assert_eq!(held(&lease), tunnel(&["svc"], &[]));
+	settle(&mut lease).await;
+	let granted = client.auth().grant().peek().expect("the peer is told its grant");
+	assert_eq!(granted, moq_net::auth::Grant::default(), "tunnel rights granted MoQ");
+
+	for grant in [
+		tunnel(&["svc", "job"], &["shell"]),
+		tunnel(&["svc/one"], &[]),
+		tunnel(&[], &["shell"]),
+	] {
+		producer.update(grant.clone());
+		settle(&mut lease).await;
+		assert_eq!(held(&lease), grant);
+	}
+
+	// Nothing left on any verb is no session.
+	producer.update(tunnel(&[], &[]));
+	assert_eq!(lease.ended().await, lease::Reason::Narrowed);
+	assert_eq!(held(&lease), tunnel(&[], &[]), "an ended session kept tunnel rights");
+}
+
+/// Media rights confer no tunnel rights, at admission or once widened.
+#[tokio::test(start_paused = true)]
+async fn media_grants_confer_no_tunnel() {
+	let media = Grant::new(Prefix::all(), Prefix::all());
+	let (producer, consumer) = lease::Producer::new(Grant::new(prefixes(&["a"]), Prefixes::new()));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	producer.update(media.clone());
+	let attached = attach(&mut lease, &client, &mut admissions, lease::Consumer::fixed(media)).await;
+	let _attached = attached.unwrap();
+	assert_eq!(held(&lease), Grant::default());
+}
+
+/// An attached credential adds its tunnel rights to the session's, follows its own re-checks,
+/// and takes them with it when it leaves.
+#[tokio::test(start_paused = true)]
+async fn an_attached_credential_joins_and_leaves_with_its_tunnel_rights() {
+	let initial = tunnel(&["svc"], &[]);
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(initial.clone()), None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let (producer, consumer) = lease::Producer::new(tunnel(&["job"], &["shell"]));
+	let attached = attach(&mut lease, &client, &mut admissions, consumer).await.unwrap();
+	assert_eq!(held(&lease), tunnel(&["svc", "job"], &["shell"]));
+
+	producer.update(tunnel(&["extra"], &[]));
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), tunnel(&["svc", "extra"], &[]));
+
+	drop(attached);
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), initial);
+}
+
+/// The connection credential's tunnel rights leave while its lease names a grant this session
+/// cannot use, and an empty token presenting it again brings back its current ones.
+#[tokio::test(start_paused = true)]
+async fn a_reissued_connection_credential_brings_back_its_tunnel_rights() {
+	let (owner, consumer) = lease::Producer::new(tunnel(&["svc"], &[]));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let consumer = lease::Consumer::fixed(tunnel(&["job"], &[]));
+	let _attached = attach(&mut lease, &client, &mut admissions, consumer).await.unwrap();
+	assert_eq!(held(&lease), tunnel(&["svc", "job"], &[]));
+
+	let mut moved = tunnel(&["svc"], &[]);
+	moved.root = Some("elsewhere".into());
+	owner.update(moved);
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), tunnel(&["job"], &[]), "the attachment holds alone");
+
+	owner.update(tunnel(&["svc"], &["shell"]));
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), tunnel(&["job"], &[]), "rights returned before the token");
+	let auth = client.auth();
+	let _reissued = during(&mut lease, added(&auth, "")).await.unwrap();
+	assert_eq!(held(&lease), tunnel(&["svc", "job"], &["shell"]));
+}
+
+/// A SETUP role trims the MoQ direction it lacks from what a credential grants, never its
+/// tunnel rights.
+#[test]
+fn a_role_trims_no_tunnel_rights() {
+	let mut grant = tunnel(&["svc"], &["shell"]);
+	grant.publish = prefixes(&["cam"]).into();
+	grant.subscribe = prefixes(&["room"]).into();
+	let credential = super::Credential::new(lease::Consumer::fixed(grant));
+
+	let tunnels = moq_net::auth::Grant::default()
+		.with_dial(prefixes(&["svc"]))
+		.with_accept(prefixes(&["shell"]));
+	let publisher = tunnels.clone().with_publish(prefixes(&["cam"]));
+	let subscriber = tunnels.with_subscribe(prefixes(&["room"]));
+	assert_eq!(credential.wire(Some(super::Role::Publisher)), publisher);
+	assert_eq!(credential.wire(Some(super::Role::Subscriber)), subscriber);
+	assert_eq!(credential.wire(None), publisher.with_subscribe(prefixes(&["room"])));
+}

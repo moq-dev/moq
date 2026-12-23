@@ -559,6 +559,9 @@
                   # code built in two checkouts differs by its path and counts
                   # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
+                  # uv otherwise prefers its own user-level interpreters, which can
+                  # fail to start under this shell's Python environment.
+                  UV_PYTHON_PREFERENCE = "only-system";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -782,6 +785,18 @@
               packages = [
                 verus
                 verus.toolchain
+                pkgs.just
+              ];
+            }
+          );
+
+          # `just rs kani` proves the registered harnesses with Kani, in Nightly and
+          # locally. Its own toolchain pin (nix/kani.nix), so neither the dev shell
+          # nor `nix flake check` fetches it; Linux only, as for Verus.
+          kani = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.mkShell {
+              packages = [
+                (pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; })
                 pkgs.just
               ];
             }

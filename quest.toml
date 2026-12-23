@@ -732,6 +732,12 @@ tags = ["tooling"]
 paths = ["sh/rs/config.test.py", ".cargo/config.toml"]
 run = "python3 sh/rs/config.test.py"
 
+[tests.tooling-cargo-nix]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/cargo-nix.test.py", "sh/rs/cargo-nix.sh"]
+run = "python3 sh/rs/cargo-nix.test.py"
+
 [tests.tooling-hakari]
 tier = "pr"
 tags = ["tooling"]

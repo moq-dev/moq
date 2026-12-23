@@ -4,7 +4,7 @@ use std::{
 	mem,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 
 /// Helper to assemble unordered stream frames into an ordered stream
 ///
@@ -44,9 +44,19 @@ impl Assembler {
 	}
 
 	/// Get the next chunk
+	///
+	/// Callers read until `None`, which releases the storage the chunks read leave over.
 	pub(super) fn read(&mut self, max_length: usize) -> Option<Bytes> {
 		let chunk = match &mut self.store {
-			Store::Chunks(chunks) => chunks.read(self.bytes_read, max_length)?,
+			Store::Chunks(chunks) => {
+				let Some(chunk) = chunks.read(self.bytes_read, max_length) else {
+					// Not after each chunk, which would copy those about to be read
+					chunks.compact_over_allocated(self.bytes_read, self.end);
+					chunks.release_spare();
+					return None;
+				};
+				chunk
+			}
 			Store::Dense(dense) => {
 				let chunk = dense.read(self.bytes_read, max_length)?;
 				if dense.bytes.is_empty() {
@@ -117,12 +127,12 @@ impl Assembler {
 		}
 	}
 
-	/// Discard buffered data at or past `end`
+	/// Discard buffered data at or past `end`, and the storage behind it
 	pub(super) fn truncate(&mut self, end: u64) {
 		// Bytes past `end` will never be buffered again; `insert` bounds unique bytes by `self.end`
 		self.end = self.end.min(end.max(self.bytes_read));
 		match &mut self.store {
-			Store::Chunks(chunks) => chunks.truncate(end),
+			Store::Chunks(chunks) => chunks.truncate(self.bytes_read, self.end, end),
 			Store::Dense(dense) => {
 				dense.truncate(self.bytes_read, end);
 				if dense.bytes.is_empty() {
@@ -132,17 +142,9 @@ impl Assembler {
 		}
 	}
 
-	/// Discard all buffered data
+	/// Discard all buffered data, and the storage behind it
 	pub(super) fn clear(&mut self) {
-		match &mut self.store {
-			// In place: cheaper than dropping the deque here and again with the stream
-			Store::Chunks(chunks) => {
-				chunks.data.clear();
-				chunks.buffered = 0;
-				chunks.allocated = 0;
-			}
-			Store::Dense(_) => self.store = Store::default(),
-		}
+		self.store = Store::default();
 	}
 }
 
@@ -204,59 +206,44 @@ impl Chunks {
 		Some(chunk)
 	}
 
-	/// Copy fragmented chunk data to new chunks backed by a single buffer
+	/// Copy fragmented chunk data to new chunks
 	///
 	/// This makes sure we're not unnecessarily holding on to many larger allocations.
-	/// We merge contiguous chunks in the process of doing so. Bytes before `start`
-	/// are treated as already delivered and discarded.
+	/// We merge contiguous chunks in the process of doing so, each run into an allocation of its
+	/// own so that dropping one frees its bytes. Bytes before `start` are treated as already
+	/// delivered and discarded.
 	fn defragment(&mut self, start: u64) {
 		// Chunks smaller than min_chunk_size are merged regardless of fragmentation
 		let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
 		let mut buffers = mem::take(&mut self.data);
 		self.buffered = 0;
-		let mut fragmented_buffered = 0;
+		self.allocated = 0;
 		let mut offset = start;
-		for chunk in &mut buffers {
+		// Overlap is resolved by try_mark_defragment, which leaves a duplicate empty
+		buffers.retain_mut(|chunk| {
 			chunk.try_mark_defragment(offset);
-			let size = chunk.bytes.len();
-			offset = chunk.offset + size as u64;
-			self.buffered += size;
-			if !chunk.defragmented || size < min_chunk_size {
-				fragmented_buffered += size;
-			}
-		}
-		self.allocated = self.buffered;
-		self.data.reserve(buffers.len());
-		let mut buffer = BytesMut::with_capacity(fragmented_buffered);
-		let mut offset = 0;
-		for chunk in buffers {
-			// bytes might be empty after try_mark_defragment
-			if chunk.bytes.is_empty() {
-				continue;
-			}
-			if chunk.defragmented && chunk.bytes.len() >= min_chunk_size {
-				// The accumulated chunk starts before this one, so it goes first
-				if !buffer.is_empty() {
-					self.data
-						.push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
+			offset = chunk.end();
+			!chunk.bytes.is_empty()
+		});
+		let retained = |chunk: &Buffer| chunk.defragmented && chunk.bytes.len() >= min_chunk_size;
+		let merges = |a: &Buffer, b: &Buffer| !retained(a) && !retained(b) && a.end() == b.offset;
+		let buffers = buffers.make_contiguous();
+		self.data.reserve_exact(buffers.chunk_by(merges).count());
+		for run in buffers.chunk_by_mut(merges) {
+			let offset = run[0].offset;
+			let buffer = if retained(&run[0]) {
+				let bytes = mem::take(&mut run[0].bytes);
+				Buffer { bytes, ..run[0] }
+			} else {
+				let mut bytes = Vec::with_capacity(run.iter().map(|chunk| chunk.bytes.len()).sum());
+				for chunk in run {
+					bytes.extend_from_slice(&chunk.bytes);
 				}
-				offset = chunk.end();
-				self.data.push_back(chunk);
-				continue;
-			}
-			// Overlap is resolved by try_mark_defragment
-			if chunk.offset != offset + (buffer.len() as u64) {
-				if !buffer.is_empty() {
-					self.data
-						.push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
-				}
-				offset = chunk.offset;
-			}
-			buffer.extend_from_slice(&chunk.bytes);
-		}
-		if !buffer.is_empty() {
-			self.data
-				.push_back(Buffer::new_defragmented(offset, buffer.split().freeze()));
+				Buffer::new_defragmented(offset, bytes.into())
+			};
+			self.buffered += buffer.bytes.len();
+			self.allocated += buffer.allocation_size;
+			self.data.push_back(buffer);
 		}
 	}
 
@@ -269,6 +256,17 @@ impl Chunks {
 			self.allocated += buffer.allocation_size;
 			insert_ordered(&mut self.data, buffer);
 		}
+		// Small gapped frames hold over-allocation below the threshold, so bound the count too.
+		if self.over_allocated(bytes_read, end) || self.data.len() > COMPACT_THRESHOLD {
+			self.defragment(bytes_read);
+			return self.data.len() > MAX_CHUNKS;
+		}
+		false
+	}
+
+	/// Whether the chunks hold too much storage for the unique bytes among them
+	#[inline]
+	fn over_allocated(&self, bytes_read: u64, end: u64) -> bool {
 		// `self.buffered` also counts duplicate bytes, therefore we use
 		// `end - bytes_read` as an upper bound of buffered unique
 		// bytes. This will cause a defragmentation if the amount of duplicate
@@ -282,13 +280,23 @@ impl Chunks {
 		// of memory allocated. This limits over-allocation in proportion to the
 		// buffered data. The constants are chosen somewhat arbitrarily and try to
 		// balance between defragmentation overhead and over-allocation.
-		let threshold = 32768.max(buffered * 3 / 2);
-		// Small gapped frames hold over-allocation below the threshold, so bound the count too.
-		if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+		over_allocation > 32768.max(buffered * 3 / 2)
+	}
+
+	/// Compact once bytes were read or dropped, as fewer justify less over-allocation
+	#[inline]
+	fn compact_over_allocated(&mut self, bytes_read: u64, end: u64) {
+		if self.over_allocated(bytes_read, end) {
 			self.defragment(bytes_read);
-			return self.data.len() > MAX_CHUNKS;
 		}
-		false
+	}
+
+	/// Shrink the chunk list once it is mostly empty, keeping what a burst reuses
+	#[inline]
+	fn release_spare(&mut self) {
+		if self.data.capacity() > SPARE_CHUNKS && self.data.len() < self.data.capacity() / 4 {
+			self.data.shrink_to(SPARE_CHUNKS.max(self.data.len() * 2));
+		}
 	}
 
 	fn is_contiguous_to(&self, bytes_read: u64, end: u64) -> bool {
@@ -305,21 +313,34 @@ impl Chunks {
 		cursor >= end
 	}
 
-	fn truncate(&mut self, end: u64) {
-		let (mut buffered, mut allocated) = (self.buffered, self.allocated);
+	/// Drop bytes at or past `end`, where `unread_end` is the assembler's end once they are gone
+	fn truncate(&mut self, bytes_read: u64, unread_end: u64, end: u64) {
+		let (mut buffered, mut allocated) = (0, 0);
 		self.data.retain_mut(|buffer| {
 			if buffer.offset >= end {
-				buffered -= buffer.bytes.len();
-				allocated -= buffer.allocation_size;
 				return false;
 			}
 			let excess = buffer.end().saturating_sub(end) as usize;
-			buffer.bytes.truncate(buffer.bytes.len() - excess);
-			buffered -= excess;
+			if excess > 0 {
+				buffer.bytes.truncate(buffer.bytes.len() - excess);
+				// A shorter slice frees nothing. Copying only once it uses its allocation badly
+				// keeps the copies of one that is shortened repeatedly proportional to it.
+				if !buffer.well_utilized() {
+					// Not `Bytes::copy_from_slice`, which `DatagramState::received` inlines as its only caller
+					*buffer = Buffer::new_defragmented(buffer.offset, buffer.bytes.to_vec().into());
+				}
+			}
+			buffered += buffer.bytes.len();
+			allocated += buffer.allocation_size;
 			true
 		});
 		self.buffered = buffered;
 		self.allocated = allocated;
+		self.compact_over_allocated(bytes_read, unread_end);
+		// Only once half empty, so repeated cuts reallocate in proportion to what they drop
+		if self.data.len() < self.data.capacity().div_ceil(2) {
+			self.data.shrink_to_fit();
+		}
 	}
 }
 
@@ -464,10 +485,9 @@ impl Dense {
 struct Buffer {
 	offset: u64,
 	bytes: Bytes,
-	/// Size of the allocation behind `bytes`, if `defragmented == false`.
-	/// Otherwise this will be set to `bytes.len()` by `try_mark_defragment`.
-	/// Will never be less than `bytes.len()`.
+	/// Size of the allocation behind `bytes`, never less than `bytes.len()`
 	allocation_size: usize,
+	/// Whether the last compaction found `bytes` using its allocation well
 	defragmented: bool,
 }
 
@@ -498,25 +518,18 @@ impl Buffer {
 		self.offset + self.bytes.len() as u64
 	}
 
+	/// Whether `bytes` uses most of its allocation, so copying it would free little
+	fn well_utilized(&self) -> bool {
+		self.bytes.len() * 6 / 5 >= self.allocation_size
+	}
+
 	/// Discards data before `offset` and flags `self` as defragmented if it has good utilization
 	fn try_mark_defragment(&mut self, offset: u64) {
 		let duplicate = offset.saturating_sub(self.offset) as usize;
 		self.offset = self.offset.max(offset);
-		if duplicate >= self.bytes.len() {
-			// All bytes are duplicate
-			self.bytes = Bytes::new();
-			self.defragmented = true;
-			self.allocation_size = 0;
-			return;
-		}
-		self.bytes.advance(duplicate);
-		// Make sure that fragmented buffers with high utilization become defragmented and
-		// defragmented buffers remain defragmented
-		self.defragmented = self.defragmented || self.bytes.len() * 6 / 5 >= self.allocation_size;
-		if self.defragmented {
-			// Make sure that defragmented buffers do not contribute to over-allocation
-			self.allocation_size = self.bytes.len();
-		}
+		// All bytes may be duplicate
+		self.bytes.advance(duplicate.min(self.bytes.len()));
+		self.defragmented = self.well_utilized();
 	}
 }
 
@@ -575,6 +588,10 @@ const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 /// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
 /// per frame.
 const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+
+/// Chunk slots a stream keeps once read, so one read as it arrives reuses them. About one
+/// packet's worth of memory.
+const SPARE_CHUNKS: usize = 32;
 
 #[cfg(test)]
 mod test;

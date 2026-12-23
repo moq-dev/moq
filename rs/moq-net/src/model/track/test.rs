@@ -2192,7 +2192,7 @@ async fn a_conflicting_copy_is_reclaimed_at_once() {
 /// telling the track, whose lock its maker holds.
 #[test]
 fn a_fresh_group_refused_under_the_track_lock_tells_nothing() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let mut guard = state.write().ok().unwrap();
 	for bounds in [
 		group::Bounds { start: 2, end: Some(1) },
@@ -3491,7 +3491,7 @@ fn only_a_whole_backfill_clears_an_unscoped_drop() {
 /// refuse history an unlimited publisher still serves.
 #[test]
 fn a_fill_before_metadata_claims_no_max_age() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let _group = state
 		.write()
 		.ok()
@@ -3508,7 +3508,7 @@ fn a_fill_before_metadata_claims_no_max_age() {
 /// joins the eviction order, so pool pressure and idle expiry can still reclaim it.
 #[test]
 fn a_refusal_releases_the_live_edge_a_fill_cached() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let mut guard = state.write().ok().unwrap();
 	let _group = guard
 		.insert_group_request(0, group::Bounds::default(), None)
@@ -6935,6 +6935,7 @@ fn a_copy_edited_with_a_readers_tick_places_from_an_earlier_answer() {
 		placed: Default::default(),
 		retire: Vec::new(),
 		add: vec![(1, Range::from(Start::Live { min: lag, max: None }))],
+		feed: false,
 	};
 	copy.edit_stamped(edit, [(1, added)]).unwrap();
 	assert_eq!(copy.resolved_range(1).map(|resolved| resolved.start), Some(9));
@@ -21663,6 +21664,72 @@ fn an_unfit_verdict_goes_with_its_last_reader() {
 	assert!(fill.unfit().is_empty(), "nobody reads group 9 now");
 }
 
+/// A group whose source gives up every copy a fill answers is asked again once, then given up
+/// by the reader that asked, whether or not it saw the copy first; a reader joining later
+/// still asks for it, and a copy that lands reaches it.
+#[test]
+#[cfg(feature = "async")]
+fn an_answer_its_source_keeps_giving_up_is_asked_again_once() {
+	let waiter = kio::Waiter::noop();
+	for seen in [false, true] {
+		let (mut producer, _pool) = pooled_producer(u64::MAX - 1);
+		let requests = producer.requests();
+		producer.start_at(1).unwrap();
+		write_group(&producer, 1);
+		// From group 0, which a time start names whatever is held, so nothing is looked up first.
+		let subscribe = || {
+			let window = replay().with_ranges([Range::groups(0..)]).ordered(Order::Descending);
+			let mut subscriber = producer.subscribe(window);
+			drain_groups(&mut subscriber);
+			subscriber
+		};
+		let next_fill = || match requests.poll_requested_fill(&waiter) {
+			Poll::Ready(Ok(fill)) => fill,
+			_ => None,
+		};
+		// The source's copy lands, which answers the fill.
+		let land = |fill: &FillGroups| {
+			assert_eq!(fill.next_run(), Some(0..1));
+			let group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			assert_eq!(fill.next_run(), None, "answered by the cache");
+			group
+		};
+
+		let mut subscriber = subscribe();
+		let mut asked = 0;
+		let given_up = loop {
+			let fill = next_fill().unwrap_or_else(|| panic!("seen {seen}: neither asked nor told after {asked}"));
+			asked += 1;
+			assert!(asked < 10, "seen {seen}: asked without end");
+			let group = land(&fill);
+			// A reader stalled on what it reads now takes nothing, but still hears the answer.
+			if seen {
+				assert!(subscriber.poll_drop(&waiter).is_pending());
+			}
+			group
+				.handle()
+				.abort_received(Error::Stream(StreamError::TimestampMismatch))
+				.unwrap();
+			// Its session lets go of a fill it answered.
+			drop(fill);
+			if let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
+				break run;
+			}
+		};
+		assert_eq!((asked, given_up), (2, 0..1), "seen {seen}");
+		assert!(next_fill().is_none(), "seen {seen}: given up for good");
+
+		let mut later = subscribe();
+		let fill = next_fill().expect("a later reader asks for itself");
+		let mut group = land(&fill);
+		group
+			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		assert_eq!(drain_groups(&mut later), [0], "seen {seen}");
+	}
+}
+
 /// The live groups the pool evicts are kept for readers to ask again, billed to the pool
 /// like the arrivals: a pool with no room beside its live edges sheds them oldest first,
 /// so a feed whose every group it evicts keeps only what one write's debt leaves.
@@ -22666,6 +22733,7 @@ fn a_join_added_behind_a_caught_up_read_hands_out_what_it_reaches() {
 			placed: Default::default(),
 			retire: Vec::new(),
 			add: vec![(1, behind)],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(drain_groups(&mut subscriber), [0]);
@@ -22693,6 +22761,7 @@ fn a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later() {
 			placed: Default::default(),
 			retire: Vec::new(),
 			add: vec![(1, Range::groups(3..=3))],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(
@@ -22732,6 +22801,7 @@ fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() 
 					..Default::default()
 				},
 			)],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(
@@ -22788,6 +22858,7 @@ fn ranges_added_behind_a_live_read_hand_out_every_late_group_they_hold() {
 							placed: Default::default(),
 							retire: Vec::new(),
 							add: vec![(next_key, Range::groups(start..=end))],
+							feed: false,
 						})
 						.unwrap();
 					next_key += 1;
@@ -22803,6 +22874,7 @@ fn ranges_added_behind_a_live_read_hand_out_every_late_group_they_hold() {
 							placed: Default::default(),
 							retire: vec![key],
 							add: Vec::new(),
+							feed: false,
 						})
 						.unwrap();
 				}
@@ -22871,6 +22943,7 @@ fn edited_ranges_match_the_same_ranges_given_whole() {
 				placed: Default::default(),
 				retire,
 				add,
+				feed: false,
 			})
 			.unwrap();
 		let mut whole = producer.subscribe(Subscription::default().with_ranges(live.values().copied()));
@@ -30837,6 +30910,7 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 				},
 			)],
 			placed: BTreeMap::new(),
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");

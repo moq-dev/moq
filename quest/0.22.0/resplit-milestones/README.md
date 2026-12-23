@@ -46,7 +46,7 @@ Classify each quest by **release compatibility** first (per
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      archive finish/handoff, `layers`, `quic-path-return`,
      `tls-any-client-cert`, `qos`, `stats`,
-     `session-outcome-records`, `leave-session-keeps-readers`, `tracks-limit`,
+     `session-outcome-records`, `tracks-limit`,
      `one-port`, `uring-demux`, `rate-websocket`,
      `rtc-pacing`, `srt-rate-handle`,
      `gpu-health`, LL-HLS, CMAF-to-fMP4 remux,

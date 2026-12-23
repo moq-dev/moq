@@ -429,6 +429,7 @@ impl Client {
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
 				direct: start.direct,
+				synced: start.synced,
 			},
 		))
 	}
@@ -510,7 +511,7 @@ impl Client {
 					}
 				}
 				let peer_implementation = setup::PeerImplementation::default();
-				let (protocol, goaway) = ietf::start(ietf::Config {
+				let (protocol, goaway, synced) = ietf::start(ietf::Config {
 					runtime: runtime.clone(),
 					stats: self.stats.clone(),
 					limits: self.limits,
@@ -554,6 +555,7 @@ impl Client {
 						peer_implementation,
 						datagrams_unrouted: None,
 						direct,
+						synced,
 					},
 				))))
 			}

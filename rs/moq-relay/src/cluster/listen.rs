@@ -32,8 +32,8 @@ pub struct Config {
 	/// `--listen`. A client presenting no certificate that chains to
 	/// `--cluster-listen-root` is refused at the TLS handshake. Peers reach it
 	/// by naming its port in the URL they dial. It shares `--listen`'s versions,
-	/// handshake timeout, and reset secret, and has no TCP or WebSocket
-	/// counterpart.
+	/// handshake timeout, and reset secret (deriving its own key from it), and has
+	/// no TCP or WebSocket counterpart.
 	#[usage(
 		name = "cluster-listen",
 		long = "cluster-listen",
@@ -138,8 +138,8 @@ impl Config {
 	}
 
 	/// The cluster listener's accept side, or `None` when unset: `public`'s
-	/// versions, timeout, and reset secret, with this address and identity and
-	/// none of its stream listeners, preferred addresses, or QUIC-LB encoding.
+	/// versions, timeout, and reset secret under a label of its own, with this address
+	/// and identity and none of its stream listeners, preferred addresses, or QUIC-LB encoding.
 	pub(crate) fn server(&self, public: &moq_tokio::listen::Config) -> Option<moq_tokio::listen::Config> {
 		let bind = self.bind.clone()?;
 		let mut listen = public.clone();
@@ -152,6 +152,10 @@ impl Config {
 		listen.preferred_v4 = None;
 		listen.preferred_v6 = None;
 		listen.lb = Default::default();
+		// Its own reset key: neither port's tokens are valid for the other's connections.
+		// Extending the public label keeps the two apart whatever an embedder set.
+		let label = public.reset.label.as_deref().unwrap_or_default();
+		listen.reset.label = Some(format!("cluster{label}"));
 		listen.pre_handshake = Some(moq_tokio::listen::PreHandshake {
 			max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
 				.expect("cluster listener admission was validated"),
@@ -168,81 +172,4 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn listen() -> Config {
-		Config {
-			bind: Some("127.0.0.1:0".parse().unwrap()),
-			cert: vec!["cluster.crt".into()],
-			key: vec!["cluster.key".into()],
-			root: vec!["ca.pem".into()],
-			..Default::default()
-		}
-	}
-
-	/// Each half-configured listener is refused, naming what it lacks.
-	#[test]
-	fn check_refuses_a_partial_listener() {
-		listen().check().unwrap();
-		Config::default().check().unwrap();
-		assert!(
-			Config {
-				provider: Some(moq_tokio::crypto::provider()),
-				..Default::default()
-			}
-			.check()
-			.is_err()
-		);
-
-		let refuse = |config: Config, expected: &str| {
-			let error = config.check().expect_err(expected).to_string();
-			assert!(error.contains(expected), "{error}");
-		};
-		let mut config = listen();
-		config.root.clear();
-		refuse(config, "needs --cluster-listen-root");
-		let mut config = listen();
-		config.cert.clear();
-		refuse(config, "needs --cluster-listen-cert");
-		let mut config = listen();
-		config.key.clear();
-		refuse(config, "needs --cluster-listen-cert");
-		let mut config = listen();
-		config.bind = None;
-		refuse(config, "need --cluster-listen");
-		let mut config = listen();
-		config.max_handshakes_per_source = 0;
-		refuse(config, "must be greater than zero");
-	}
-
-	/// The listener requires a certificate and drops what belongs to the public port.
-	#[test]
-	fn server_requires_a_certificate_and_drops_the_public_extras() {
-		let mut public = moq_tokio::listen::Config::default();
-		public.bind = Some("[::]:443".parse().unwrap());
-		public.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-		public.tls.cert = vec!["public.crt".into()];
-		public.tls.root = vec!["public-ca.pem".into()];
-		public.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
-		public.version = vec!["moq-lite-06".parse().unwrap()];
-
-		assert!(Config::default().server(&public).is_none());
-		let mut cluster = listen();
-		let provider = moq_tokio::crypto::provider();
-		cluster.provider = Some(provider.clone());
-		let server = cluster.server(&public).unwrap();
-		assert!(std::sync::Arc::ptr_eq(server.tls.provider.as_ref().unwrap(), &provider));
-		assert_eq!(server.bind, listen().bind);
-		assert_eq!(server.tcp.bind, None);
-		assert_eq!(server.preferred_v4, None);
-		assert_eq!(server.version, public.version, "versions follow --listen");
-		assert!(server.tls.require);
-		assert_eq!(server.tls.cert, listen().cert);
-		assert_eq!(server.tls.root, listen().root);
-		assert_eq!(
-			server.pre_handshake.as_ref().unwrap().max_per_source.get(),
-			DEFAULT_MAX_HANDSHAKES_PER_SOURCE
-		);
-	}
-}
+mod test;

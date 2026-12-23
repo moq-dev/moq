@@ -7,6 +7,7 @@ import { GRACE, grace } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
 import type { Range } from "../track.ts";
+import { RESERVED } from "../util/key.ts";
 import { rangeBudget, rangesOf, wireSpan } from "../window.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
 import {
@@ -359,6 +360,32 @@ test("a legacy start with a max age is a placed join", () => {
 	const history = legacyStart(Version.DRAFT_06, null);
 	expect(requestedRanges(named, history)).toEqual([{ start: 5n }]);
 	expect(requestedPlaced(named, history)).toEqual(new Map());
+});
+
+// No group has the reserved key, so a range placed there is empty and the model never holds the key.
+// Mirrors the Rust `a_range_at_the_reserved_key_is_empty`.
+test("a range at the reserved key is empty", () => {
+	const empty = [{ start: 1n, end: 0n }];
+	for (const frame of [0, 3]) {
+		const at = { absolute: RESERVED, frame };
+		for (const start of [at, { joined: { ...at, max: null } }, { time: RESERVED }]) {
+			for (const end of [undefined, { absolute: RESERVED, frame: 5 }, { time: RESERVED }]) {
+				const msg = { startFrame: 0, ranges: [{ start, end }] };
+				expect(requestedRanges(msg)).toEqual(empty);
+				expect(requestedPlaced(msg)).toEqual(new Map());
+			}
+		}
+	}
+	for (const version of Object.values(Version)) {
+		for (const max of [null, 1_000]) {
+			const named = { startGroup: RESERVED, startFrame: 0 };
+			const legacy = legacyStart(version, max);
+			expect(requestedRanges(named, legacy)).toEqual(empty);
+			expect(requestedPlaced(named, legacy)).toEqual(new Map());
+		}
+	}
+	// Stopping partway through the reserved group is stopping before it.
+	expect(requestedRange({ end: { absolute: RESERVED, frame: 5 } })).toEqual({ end: RESERVED - 1n });
 });
 
 test("a lite-07 range may start partway through a group, which the span keeps", async () => {

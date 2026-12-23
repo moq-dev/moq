@@ -17,17 +17,13 @@ fn of(
 	Ok((start, scale, track.largest().map(|largest| largest.group)))
 }
 
-/// The start of a group stamped at `timestamp` on `track`, and the timestamp to stamp its first
+/// The start of a group placed at `timestamp` on `track`, and the timestamp to stamp its first
 /// frame with: `timestamp` in the track's timescale, or one unit past the newest start when it
 /// doesn't pass that.
 ///
-/// For writes stamped from a clock rather than media, such as a catalog or a table revision, which
-/// can land twice in one unit of the track's timescale: the later one is stamped a unit later
-/// rather than refused.
-pub(crate) fn next(
-	track: &moq_net::track::Producer,
-	timestamp: moq_net::Timestamp,
-) -> crate::Result<(u64, moq_net::Timestamp)> {
+/// For media this module places deliberately. A write stamped from a clock takes
+/// [`at_or_after`](moq_net::track::Producer::at_or_after), which warns when it moves one.
+fn next(track: &moq_net::track::Producer, timestamp: moq_net::Timestamp) -> crate::Result<(u64, moq_net::Timestamp)> {
 	match of(track, timestamp)? {
 		(start, scale, Some(newest)) if start.value() <= newest => {
 			let bumped = newest

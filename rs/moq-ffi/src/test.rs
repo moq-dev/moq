@@ -2177,6 +2177,57 @@ fn json_window_refuses_an_untimed_track() {
 	assert!(track.demand().is_ok(), "a refused track stays open");
 }
 
+/// A clock stamp is moved past what the track holds, on the raw track and on the JSON producers
+/// that take its handle over, and an untimed track has no clock to move.
+#[tokio::test]
+async fn at_or_after_moves_a_clock_stamp() {
+	let ms = |value| MoqTimestamp {
+		value,
+		scale: Some(1_000),
+	};
+	let timed = || {
+		Some(MoqTrackInfo {
+			timescale: Some(1_000),
+			..timed_info()
+		})
+	};
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+
+	let raw = broadcast.publish_track("raw".into(), timed()).unwrap();
+	assert_eq!(raw.at_or_after(ms(5)).unwrap(), ms(5));
+	let group = raw
+		.append_group(MoqFrame {
+			payload: vec![1],
+			timestamp: ms(5),
+		})
+		.unwrap();
+	group.finish_at(20).unwrap();
+	assert_eq!(raw.at_or_after(ms(7)).unwrap(), ms(20));
+
+	let track = broadcast.publish_track("snapshot".into(), timed()).unwrap();
+	let snapshot = MoqJsonSnapshotProducer::new(&broadcast, &track, MoqJsonSnapshotConfig { deltas: true }).unwrap();
+	snapshot.update("1".into(), ms(5)).unwrap();
+	assert_eq!(snapshot.at_or_after(ms(5)).unwrap(), ms(6));
+
+	let track = broadcast.publish_track("window".into(), timed()).unwrap();
+	let window = MoqJsonWindowProducer::new(
+		&track,
+		MoqJsonWindowConfig {
+			checkpoint_records: None,
+		},
+	)
+	.unwrap();
+	window.push("1".into(), ms(5)).unwrap();
+	assert_eq!(window.at_or_after(ms(5)).unwrap(), ms(6));
+
+	let untimed = broadcast.publish_track("untimed".into(), None).unwrap();
+	let refused = untimed.at_or_after(ms(5));
+	assert!(
+		matches!(&refused, Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch),
+		"{refused:?}"
+	);
+}
+
 /// The window producer reports subscriber demand. Its finish hands the track to the broadcast,
 /// so the demand ends when the broadcast does.
 #[tokio::test]

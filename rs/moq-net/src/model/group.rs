@@ -199,7 +199,7 @@ enum Stored {
 	/// A metadata copy's frame header: its declared plain size, and the object fields it
 	/// arrived with.
 	Header {
-		size: u64,
+		size: Option<u64>,
 		fields: Option<Arc<super::object::Fields>>,
 	},
 }
@@ -378,7 +378,7 @@ pub(super) struct GroupState {
 	flate: Option<Box<Flate>>,
 	// Whether this is a metadata copy: each frame its header alone, an empty payload with
 	// its declared size beside it (see [`Producer::write_header`]).
-	meta: bool,
+	meta: Option<crate::meta::Format>,
 
 	// The single in-flight frame, if one is open.
 	pub(super) partial: Option<Partial>,
@@ -593,7 +593,7 @@ pub(super) struct Head {
 	// Whether `entries` are a compressed group's stored slices.
 	compressed: bool,
 	// Whether `entries` are a metadata copy's headers, which no payload copy adopts.
-	meta: bool,
+	meta: Option<crate::meta::Format>,
 }
 
 /// A copy's [`Head`], shared by every reader that could resume its group elsewhere.
@@ -1457,7 +1457,7 @@ impl GroupState {
 	/// that refills part of a live group. A compressed group's flight starts at frame 0, so it
 	/// sheds as a group no flight serves.
 	fn reflies(&self) -> bool {
-		self.flate.is_none() && !self.meta && self.charge.account().is_some_and(|track| track.reflyable())
+		self.flate.is_none() && self.meta.is_none() && self.charge.account().is_some_and(|track| track.reflyable())
 	}
 
 	/// Whether a shed past this copy's front keeps a warm head: it reflies, holds the group
@@ -2285,7 +2285,7 @@ impl GroupState {
 	/// Whether each entry carries a declared plain size beside its stored payload: a
 	/// compressed group's slices, or a metadata copy's headers.
 	fn sized(&self) -> bool {
-		self.flate.is_some() || self.meta
+		self.flate.is_some() || self.meta == Some(crate::meta::Format::Sizes)
 	}
 
 	/// Whether Object IDs left the frame ordinals, so ordinal recovery cannot stitch.
@@ -2539,7 +2539,7 @@ struct Alive {
 	// When the group was created here, on the ambient clock; see [`Consumer::created`].
 	created: crate::clock::Instant,
 	// Whether this is a metadata copy, mirroring `GroupState::meta` for reads without its lock.
-	meta: bool,
+	meta: Option<crate::meta::Format>,
 	// The budget a fill that delivers this copy asked under, `Duration::MAX` for none, unset for
 	// the live feed's: set before the copy is published and never after, so a reader of it always
 	// sees which.
@@ -2647,22 +2647,27 @@ impl Producer {
 	/// Charges the group into `cache`, so its cached bytes count against the budget the
 	/// track evicts toward under memory pressure.
 	pub(super) fn new(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
-		Self::create(info, track, cache, false)
+		Self::create(info, track, cache, None)
 	}
 
 	/// [`Self::new`] for a metadata copy, which holds each frame's header alone, written with
 	/// [`Self::write_header`]. It stores no compressed stream whatever its track declares,
 	/// since it holds no payload to compress.
-	pub(super) fn new_meta(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
-		Self::create(info, track, cache, true)
+	pub(super) fn new_meta(
+		info: Info,
+		track: track::Info,
+		cache: Arc<cache::Track>,
+		format: crate::meta::Format,
+	) -> Self {
+		Self::create(info, track, cache, Some(format))
 	}
 
-	fn create(info: Info, track: track::Info, cache: Arc<cache::Track>, meta: bool) -> Self {
+	fn create(info: Info, track: track::Info, cache: Arc<cache::Track>, meta: Option<crate::meta::Format>) -> Self {
 		let charge = cache.charge();
 		let access = charge.access();
-		let flate = (track.compressed() && !meta)
+		let flate = (track.compressed() && meta.is_none())
 			.then(|| Box::new(Flate::new(Arc::new(Plain::new(charge.extra())), charge.extra())));
-		let refly = flate.is_none() && !meta && cache.reflyable();
+		let refly = flate.is_none() && meta.is_none() && cache.reflyable();
 		let pace = Arc::new(Pace::new(cache.report(&charge, refly)));
 		let group_state = GroupState {
 			content: None,
@@ -2844,7 +2849,7 @@ impl Producer {
 	/// copied from another group is restamped.
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
 		// A metadata copy holds no payload, so nothing writes one into it.
-		if self.handle.alive.meta {
+		if self.handle.alive.meta.is_some() {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		self.write_stored(frame.timestamp, Stored::Payload(frame.payload))
@@ -2853,19 +2858,36 @@ impl Producer {
 	/// Write the next frame's timestamp and exact plain byte length into a metadata copy.
 	/// A payload group refuses this with [`StreamError::NotSupported`].
 	pub fn write_header(&mut self, header: frame::Info) -> Result<()> {
+		if self.handle.alive.meta != Some(crate::meta::Format::Sizes) {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
 		if header.size > MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		self.write_object_header(header.into())
 	}
 
+	/// Write a frame timestamp on a track serving metadata without sizes.
+	pub fn write_timestamp(&mut self, timestamp: Timestamp) -> Result<()> {
+		if self.handle.alive.meta != Some(crate::meta::Format::Times) {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		self.write_stored(
+			timestamp,
+			Stored::Header {
+				size: None,
+				fields: None,
+			},
+		)
+	}
+
 	/// Keep a received header's object fields for a relay to forward.
 	pub(crate) fn write_object_header(&mut self, header: frame::Header) -> Result<()> {
-		if !self.handle.alive.meta {
+		if self.handle.alive.meta.is_none() {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let stored = Stored::Header {
-			size: header.info.size,
+			size: (self.handle.alive.meta == Some(crate::meta::Format::Sizes)).then_some(header.info.size),
 			fields: header.fields,
 		};
 		self.write_stored(header.info.timestamp, stored)
@@ -2876,10 +2898,10 @@ impl Producer {
 	fn write_stored(&mut self, timestamp: Timestamp, stored: Stored) -> Result<()> {
 		let (payload, declared, fields) = match stored {
 			Stored::Payload(payload) => (payload, None, None),
-			Stored::Header { size, fields } => (Bytes::new(), Some(size), fields),
+			Stored::Header { size, fields } => (Bytes::new(), size, fields),
 		};
 		let timestamp = self.handle.track.rescale_in(timestamp, self.handle.info.start)?;
-		if declared.is_none() {
+		if self.handle.alive.meta.is_none() {
 			self.stats.opened(&self.timing, self.handle.info.start, timestamp);
 		}
 		if payload.len() as u64 > MAX_CACHE_BYTES {
@@ -2934,7 +2956,7 @@ impl Producer {
 		{
 			return Err(self.abort_conflict(state, (spans, track), err));
 		}
-		if declared.is_none() {
+		if self.handle.alive.meta.is_none() {
 			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		}
 		if metadata_bytes > 0 {
@@ -2964,7 +2986,7 @@ impl Producer {
 		}
 
 		// Ingress payload: one whole frame written. A header alone delivers no frame.
-		if declared.is_none() {
+		if self.handle.alive.meta.is_none() {
 			self.produced(timestamp, size);
 			self.stats.frames(1);
 			self.stats
@@ -3006,7 +3028,7 @@ impl Producer {
 		take: impl FnOnce(B) -> I,
 		mut prepared: impl Extend<Entry> + IntoIterator<Item = Entry>,
 	) -> Result<()> {
-		if self.handle.alive.meta {
+		if self.handle.alive.meta.is_some() {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let frames = batch.as_ref();
@@ -3147,7 +3169,7 @@ impl Producer {
 	pub(crate) fn create_object(mut self, frame: frame::Header) -> Result<frame::Producer> {
 		let scratch = self.handle.track.compressed() && frame.inflated.is_none();
 		// A metadata copy holds no payload, so nothing streams one into it.
-		let opened = match self.handle.alive.meta {
+		let opened = match self.handle.alive.meta.is_some() {
 			true => Err(Error::Stream(StreamError::NotSupported)),
 			false => self.open_frame(frame),
 		};
@@ -4363,13 +4385,23 @@ impl Handle {
 	/// Whether this copy stores compressed slices; see [`Producer::compressed`].
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
-		self.track.compressed() && !self.alive.meta
+		self.track.compressed() && self.alive.meta.is_none()
 	}
 
 	/// Whether this is a metadata copy, holding each frame's header alone.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_meta(&self) -> bool {
+		self.alive.meta.is_some()
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn meta_format(&self) -> Option<crate::meta::Format> {
 		self.alive.meta
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn timestamps_only(&self) -> bool {
+		self.alive.meta == Some(crate::meta::Format::Times)
 	}
 
 	/// The newest object's ID, by its moq-transport object ID when the group carries one,
@@ -4859,7 +4891,7 @@ impl Handle {
 				raw: false,
 				partial: false,
 				saw_partial: false,
-				compressed: self.track.compressed() && !self.alive.meta,
+				compressed: self.track.compressed() && self.alive.meta.is_none(),
 				cache: self.cache.clone(),
 				alive: self.alive.clone(),
 				reading: self.alive.pace.join(0, self.cache.pool().now()),
@@ -5443,6 +5475,10 @@ pub(crate) struct ObjectEdge {
 }
 
 impl Consumer {
+	pub(super) fn has_sizes(&self) -> bool {
+		self.cursor.alive.meta != Some(crate::meta::Format::Times)
+	}
+
 	/// The cache that delivered this cursor, even if a front has switched again since.
 	pub(super) fn source(&self) -> &Arc<cache::Track> {
 		&self.cursor.cache
@@ -7179,7 +7215,7 @@ impl Cursor {
 		// compressed group has to inflate it under the lock.
 		let committed = match !self.compressed || raw {
 			true => {
-				let sized = self.compressed || self.alive.meta;
+				let sized = self.compressed || self.alive.meta == Some(crate::meta::Format::Sizes);
 				let log = self.alive.pace.log.read_from(index);
 				(log.as_ref().and_then(|log| log.get(index))).map(|entry| (entry.end, entry.read(sized)))
 			}
@@ -7260,10 +7296,12 @@ impl Cursor {
 		// The batch is drained: refill it from the log without the lock, unless a plain
 		// read of a compressed group has to inflate under it.
 		if (!self.compressed || self.raw)
-			&& self
-				.prefetch
-				.fill_log(&self.alive.pace, index, budget, self.compressed || self.alive.meta)
-				> 0
+			&& self.prefetch.fill_log(
+				&self.alive.pace,
+				index,
+				budget,
+				self.compressed || self.alive.meta == Some(crate::meta::Format::Sizes),
+			) > 0
 		{
 			// The batch is the reader's whatever the copy sheds, as `pace` counts it.
 			self.at(index + self.prefetch.len());

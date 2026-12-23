@@ -145,3 +145,63 @@ func TestTimestampRefused(t *testing.T) {
 		}
 	}
 }
+
+// A repeated clock reading lands past what the track holds, through the JSON producers too.
+func TestAtOrAfter(t *testing.T) {
+	broadcast, err := moq.NewBroadcastProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broadcast.Close()
+	publish := func(name string, info *moq.TrackInfo) *moq.TrackProducer {
+		t.Helper()
+		track, err := broadcast.PublishTrack(name, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return track
+	}
+	expect := func(want uint64, atOrAfter func(moq.Timestamp) (moq.Timestamp, error)) {
+		t.Helper()
+		got, err := atOrAfter(tick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := moq.TimestampFromScale(want, 90_000); !reflect.DeepEqual(got, at) {
+			t.Fatalf("timestamp = %+v, want %+v", got, at)
+		}
+	}
+
+	raw := publish("raw", ninetyKHz())
+	expect(1, raw.AtOrAfter)
+	group, err := raw.AppendGroup(moq.Frame{Payload: []byte("x"), Timestamp: tick})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.FinishAt(20); err != nil {
+		t.Fatal(err)
+	}
+	expect(20, raw.AtOrAfter)
+
+	snapshot, err := moqjson.NewSnapshotProducer(broadcast, publish("snapshot", ninetyKHz()), moqjson.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.Update(1, tick); err != nil {
+		t.Fatal(err)
+	}
+	expect(2, snapshot.AtOrAfter)
+
+	window, err := moqjson.NewWindowProducer(publish("window", ninetyKHz()), moqjson.WindowOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := window.Push(1, tick); err != nil {
+		t.Fatal(err)
+	}
+	expect(2, window.AtOrAfter)
+
+	if _, err := publish("untimed", nil).AtOrAfter(tick); err == nil {
+		t.Fatal("an untimed track moved a clock stamp")
+	}
+}

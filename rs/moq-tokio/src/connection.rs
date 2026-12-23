@@ -495,16 +495,10 @@ struct Migrating<E> {
 struct Draining<S, I> {
 	session: S,
 	deadline: kio::clock::Instant,
+	/// Whether its peer's GOAWAY set the deadline, which then holds even while this session still
+	/// serves. One we left runs only while a replacement serves.
+	fixed: bool,
 	info: I,
-	/// Its estimates when the GOAWAY arrived, restored if it serves again.
-	frozen: Estimates,
-}
-
-/// A session's send and receive estimates, as the handle last published them.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct Estimates {
-	send: Option<moq_net::bandwidth::Rate>,
-	recv: Option<moq_net::bandwidth::Rate>,
 }
 
 impl<S, E, I> Lifecycle<S, E, I> {
@@ -540,8 +534,17 @@ impl<S, E, I> Lifecycle<S, E, I> {
 // Each method is one publication under Shared's write lock. Keep sockets, clocks,
 // and bandwidth producers outside these transitions.
 impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
-	fn connected(&mut self, session: S, info: I, observed_address: Option<SocketAddr>, now: kio::clock::Instant) {
-		let predecessor = match &mut self.lifecycle {
+	/// `handover` is the deadline of the predecessor this session replaces, which only its connect
+	/// settles after leaving a fallback.
+	fn connected(
+		&mut self,
+		session: S,
+		info: I,
+		observed_address: Option<SocketAddr>,
+		handover: Option<kio::clock::Instant>,
+		now: kio::clock::Instant,
+	) {
+		let mut predecessor = match &mut self.lifecycle {
 			Lifecycle::Connecting { .. } => None,
 			// A migration replaces a live session without a disconnect in between, so
 			// its end is counted here, keeping `started - ended` at 1 while connected.
@@ -552,6 +555,9 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 			Lifecycle::Offline { predecessor, .. } => predecessor.take(),
 			Lifecycle::Closed(_) => unreachable!("the loop publishes nothing once it ends"),
 		};
+		if let (Some(predecessor), Some(handover)) = (&mut predecessor, handover) {
+			predecessor.deadline = handover;
+		}
 		self.lifecycle_revision += 1;
 		self.connects += 1;
 		self.last_connected = Some(now);
@@ -564,19 +570,19 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 		}));
 	}
 
-	/// Return the estimates to restore when a failed replacement hands back to its predecessor.
+	/// Returns whether a failed replacement handed back to its predecessor.
 	fn migrating(
 		&mut self,
 		session: &S,
 		deadline: kio::clock::Instant,
-		frozen: Estimates,
+		fixed: bool,
 		observed_address: Option<SocketAddr>,
-	) -> Option<Estimates> {
+	) -> bool {
 		self.lifecycle_revision += 1;
 		// Only a live session migrates: a GOAWAY or a probe needs one, and so does a
 		// replacement closing on top of a predecessor.
 		let Lifecycle::Live(live) = &mut self.lifecycle else {
-			return None;
+			return false;
 		};
 		live.migrating = Some(Migrating { failure: None });
 		match live
@@ -588,18 +594,16 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 				live.session = predecessor.session.clone();
 				live.info = predecessor.info.clone();
 				live.observed_address = observed_address;
-				// The closed replacement's estimates are gone, and the predecessor's no
-				// longer forward, so freeze on its last like any handover does.
-				Some(predecessor.frozen)
+				true
 			}
 			None => {
 				live.predecessor = Some(Box::new(Draining {
 					session: session.clone(),
 					deadline,
+					fixed,
 					info: live.info.clone(),
-					frozen,
 				}));
-				None
+				false
 			}
 		}
 	}
@@ -697,20 +701,13 @@ impl Shared {
 		Some((live.info.watch.clone()?, live.observed_address))
 	}
 
-	/// What the handle's estimates read now, which a GOAWAY freezes for the draining session.
-	///
-	/// Reads through short-lived consumers, which are demand: call it only with no forward
-	/// running, so the momentary demand reaches no session (the next [`Forward`] reads
-	/// demand afresh).
-	fn published(&self) -> Estimates {
-		Estimates {
-			send: self.send_bw.consume().peek(),
-			recv: self.recv_bw.consume().peek(),
-		}
-	}
-
-	/// A session is live and serving.
-	fn connected(&self, session: &moq_net::Session, info: crate::client::DialInfo) {
+	/// A session is live and serving, and the predecessor it replaces drains until `handover`.
+	fn connected(
+		&self,
+		session: &moq_net::Session,
+		info: crate::client::DialInfo,
+		handover: Option<kio::clock::Instant>,
+	) {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
 		// honored here rather than leaving this session parked in the final state.
 		let closed = self.closed.lock().unwrap();
@@ -723,7 +720,7 @@ impl Shared {
 		let observed_address = info.watch.as_ref().and_then(|watch| watch.observed_address());
 		let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
 		if let Ok(mut state) = self.state.write() {
-			state.connected(session.clone(), info, observed_address, kio::clock::now());
+			state.connected(session.clone(), info, observed_address, handover, kio::clock::now());
 		}
 	}
 
@@ -733,10 +730,7 @@ impl Shared {
 	/// Either the live session got the GOAWAY and is that predecessor, so only the status
 	/// moves, or the replacement serving on top of the mirrored predecessor closed, and the
 	/// handle serves on the predecessor again rather than on a closed session.
-	///
-	/// `frozen` is what the handle last published for the live session, which a predecessor keeps
-	/// to serve on again: once nothing reads its estimates, the session clears them.
-	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant, frozen: Estimates) {
+	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant) {
 		let watch = self
 			.state
 			.read()
@@ -746,12 +740,16 @@ impl Shared {
 			.filter(|predecessor| predecessor.session == *session)
 			.and_then(|predecessor| predecessor.info.watch.clone());
 		let observed_address = watch.and_then(|watch| watch.observed_address());
+		let goaway = session.draining().poll(&kio::Waiter::noop());
+		let fixed = matches!(goaway, Poll::Ready(Ok(_)));
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		if let Some(restored) = state.migrating(session, deadline, frozen, observed_address) {
-			let _ = self.send_bw.set(restored.send);
-			let _ = self.recv_bw.set(restored.recv);
+		if state.migrating(session, deadline, fixed, observed_address) {
+			// The closed replacement's estimates are gone. Its predecessor may have none until a
+			// [`Forward`] has it sample again, which that forward does not report.
+			let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
+			let _ = self.recv_bw.set(session.recv_bandwidth().and_then(|bw| bw.peek()));
 		}
 	}
 
@@ -1242,11 +1240,6 @@ impl Connecting {
 		self.connection.recv_bandwidth()
 	}
 
-	/// A passive handle that mints receive-estimate consumers without keeping one alive.
-	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
-		self.connection.recv_bandwidth_weak()
-	}
-
 	/// See [`Connection::viewers`].
 	pub fn viewers(&self) -> moq_net::bandwidth::Viewers {
 		self.connection.viewers()
@@ -1614,6 +1607,9 @@ impl Connection {
 			let predecessor = state
 				.lifecycle
 				.predecessor()
+				// One we left that still serves closes as the live session: its window runs only
+				// while a replacement serves, so its deadline says nothing, and may be past.
+				.filter(|predecessor| session.as_ref() != Some(&predecessor.session) || predecessor.fixed)
 				.map(|predecessor| (predecessor.session.clone(), predecessor.deadline));
 			// A published session owns its graceful close. With no session to
 			// drain, issue the transport close before abort drops a pending SETUP.
@@ -1666,8 +1662,9 @@ impl Connection {
 		// The QUIC probe in flight while the live session runs on the WebSocket fallback, and
 		// the address whose race that fallback won, which its end makes QUIC's again.
 		let (mut probe, mut fallback): (Option<Probing>, Option<url::Url>) = (None, None);
-		// Mirrors the live session's estimates while it serves.
-		let mut forward: Option<Forward> = None;
+		// Mirrors the estimates of the session serving, which one we left does until its
+		// replacement establishes.
+		let mut forward: Option<(moq_net::Session, Forward)> = None;
 		// Seed the last published address whenever the serving transport changes, including
 		// restoration of a predecessor. A weak watch cannot prolong a session.
 		let mut address: Option<(crate::quic::driver::connection::Watch, Option<SocketAddr>)> = None;
@@ -1734,7 +1731,7 @@ impl Connection {
 							}
 						}
 					}
-					if let (Some(forward), Some(session)) = (forward.as_mut(), policy.session()) {
+					if let Some((session, forward)) = &mut forward {
 						forward.poll(shared, session, waiter);
 					}
 
@@ -1785,9 +1782,10 @@ impl Connection {
 				}
 				Action::Established(session) => {
 					if let Some(info) = pending.take() {
-						shared.connected(&session, info);
+						let handover = policy.predecessor().map(|(_, deadline)| deadline);
+						shared.connected(&session, info, handover);
 						address = shared.address_watch();
-						forward = Some(Forward::default());
+						forward = Some((*session, Forward::default()));
 					}
 				}
 				// The policy already counted the timeout. Dropping the dial cancels it.
@@ -1804,19 +1802,22 @@ impl Connection {
 					probe = Some((url, Box::pin(async move { client.probe(attempt).await })));
 				}
 				Action::Migrating => {
-					// What the handle published, not what the forward mirrors: a GOAWAY before the
-					// forward first polls still freezes the estimate the connect seeded. Read after
-					// the forward drops, so the read's demand reaches no session.
-					forward = None;
-					let frozen = shared.published();
 					// One write publishes the predecessor with this status, so a close woken by
 					// it finds the predecessor and honors its handover deadline.
 					if let Some((session, deadline)) = policy.predecessor() {
-						shared.migrating(session, deadline, frozen);
+						// Its replacement closed, so it serves again. Dropped first, so nothing
+						// mirrors the closed session over it.
+						if forward.as_ref().is_some_and(|(serving, _)| serving != session) {
+							forward = Some((session.clone(), Forward::default()));
+						}
+						shared.migrating(session, deadline);
 						address = shared.address_watch();
 					}
 				}
 				Action::Retired => {
+					// Unless it was the one serving, whose estimates end with it.
+					let left = policy.predecessor().map(|(session, _)| session);
+					forward = forward.filter(|(serving, _)| policy.session() == Some(serving) || left == Some(serving));
 					shared.retired();
 					address = shared.address_watch();
 				}
@@ -1972,11 +1973,6 @@ impl Connection {
 	/// [`send_bandwidth`](Self::send_bandwidth); `None` while disconnected or unavailable.
 	pub fn recv_bandwidth(&self) -> BandwidthConsumer {
 		self.recv_bandwidth.consume()
-	}
-
-	/// A passive handle that mints receive-estimate consumers without keeping one alive.
-	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
-		self.recv_bandwidth.clone()
 	}
 
 	/// Divides [`recv_bandwidth`](Self::recv_bandwidth) among the broadcasts watched over
@@ -2511,15 +2507,15 @@ mod tests {
 	fn disconnects_count_drops_but_not_handovers() {
 		let mut state = State::<u8, (), ()>::default();
 		let now = kio::clock::now();
-		state.connected(1, (), None, now);
+		state.connected(1, (), None, None, now);
 		// A GOAWAY handover: the replacement serves in the same write.
-		state.connected(2, (), None, now);
+		state.connected(2, (), None, None, now);
 		assert_eq!((state.disconnects, state.last_disconnected), (0, None));
 		// Dropped and back before any reader polls.
 		state.offline(None);
 		let dropped = state.last_disconnected;
 		assert!(dropped.is_some());
-		state.connected(3, (), None, now);
+		state.connected(3, (), None, None, now);
 		assert_eq!((state.connects, state.ended, state.disconnects), (3, 2, 1));
 		assert_eq!(state.last_disconnected, dropped, "a reconnect keeps when the drop was");
 		state.end(None);
@@ -3020,7 +3016,7 @@ mod tests {
 				token = Some(added.await.unwrap().expect("granted"));
 			}
 			let mut grant = token.as_ref().unwrap().grant();
-			while grant.peek() != Some(moq_net::auth::Grant::all()) {
+			while grant.peek() != Some(moq_net::auth::Grant::moq()) {
 				kio::clock::timeout(WAIT, grant.changed()).await.unwrap().unwrap();
 			}
 			outlast_fast().await;
@@ -3934,7 +3930,7 @@ mod tests {
 	}
 
 	/// A connected in-memory qmux client and server, negotiating [`fallback_version`].
-	async fn qmux_pair() -> (qmux::Session, qmux::Session) {
+	pub(super) async fn qmux_pair() -> (qmux::Session, qmux::Session) {
 		let versions = moq_net::Versions::from(fallback_version());
 		let config = || {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
@@ -4046,6 +4042,61 @@ mod tests {
 		kio::clock::timeout(Duration::from_secs(11), fallback.closed())
 			.await
 			.expect("the fallback session outlived its handover");
+	}
+
+	/// A fallback session left for a replacement that never comes up serves on past the whole
+	/// handover window, and closing the connection then still drains it gracefully.
+	#[tokio::test(start_paused = true)]
+	async fn closing_a_left_fallback_past_its_handover_drains_it() {
+		use std::sync::atomic::{AtomicBool, Ordering};
+		const WAIT: Duration = Duration::from_secs(60);
+		let (accepted, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+		let mut client = fallback_client(
+			crate::origin::spawn(),
+			std::sync::Arc::new(AtomicBool::new(false)),
+			accepted,
+		);
+		// The probe reaches a peer that never answers the MoQ handshake, and every redial fails.
+		let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		client.prober = Some(std::sync::Arc::new(move |_addr: crate::connect::Addr| {
+			let held = held.clone();
+			Box::pin(async move {
+				let (client, server) = qmux_pair().await;
+				held.lock().unwrap().push(server);
+				Ok(client)
+			})
+		}));
+		let dial = client.dialer.take().unwrap();
+		let dialed = AtomicBool::new(false);
+		client.dialer = Some(std::sync::Arc::new(move |addr, moq, record| {
+			match dialed.swap(true, Ordering::SeqCst) {
+				false => dial(addr, moq, record),
+				true => Box::pin(async { Err(Error::ConnectFailed) }),
+			}
+		}));
+
+		let connection = kio::clock::timeout(WAIT, client.connect(url("https://fallback-left.test/")))
+			.await
+			.unwrap()
+			.unwrap();
+		let (_, server) = sessions.recv().await.unwrap();
+		let monitor = connection.monitor();
+		let mut state = monitor.state();
+		while !matches!(state.phase, Phase::Migrating { .. }) {
+			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
+				.await
+				.unwrap()
+				.unwrap();
+		}
+		kio::clock::sleep(Duration::from_secs(30)).await;
+		assert!(
+			futures::FutureExt::now_or_never(server.closed()).is_none(),
+			"the only serving session was cut"
+		);
+		connection
+			.close()
+			.await
+			.expect("the serving session was aborted, not drained");
 	}
 
 	/// A WebSocket win is provisional: once the session it brought up ends, the redial

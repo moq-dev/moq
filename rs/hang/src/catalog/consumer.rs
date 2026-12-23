@@ -89,6 +89,7 @@ pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
 ///
 /// Every section carrying a relative broadcast path must be included here; a section left out
 /// silently exempts its paths from the containment check.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 	let video = catalog.video.renditions.iter();
 	let audio = catalog.audio.renditions.iter();
@@ -127,6 +128,7 @@ mod test {
 	use std::str::FromStr;
 
 	#[test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn echo_prefix_cannot_escape_the_catalog_root() {
 		let base = moq_net::Path::from_static("room/live");
 		let mut catalog = Catalog::<()>::from_str(include_str!("../../fixtures/catalog-stats-echo.json")).unwrap();
@@ -156,6 +158,7 @@ mod test {
 	}
 
 	#[tokio::test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn subscribe_validates_echo_prefix_before_yielding() {
 		for (reference, accepted) in [("viewers", true), ("../../viewers", false)] {
 			let mut info = moq_net::broadcast::Info::new();

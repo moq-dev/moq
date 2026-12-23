@@ -7,6 +7,10 @@
 //! fall as frames grow, and a copy would show as bytes allocated per byte holding steady
 //! rather than falling as the frame size grows.
 //!
+//! There is no viewer axis: a memory transport is one session pair, so its axes are the streams
+//! and frame size. Fan-out over publishers and viewers is relay work, which
+//! `session_delivery_scale` and `session_delivery_paced` in the `session` target sweep.
+//!
 //! Everything runs on one current-thread runtime, so the only work measured is the
 //! protocol, model, and transport code, never scheduling across threads.
 //!

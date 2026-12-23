@@ -273,6 +273,8 @@ pub struct Session {
 	credential: Option<auth::Credential>,
 	/// The subscriptions and fetches the protocol tasks carry.
 	work: Work,
+	/// How many announce snapshots the subscriber has yet to land; see [`Self::poll_synced`].
+	synced: kio::Consumer<usize>,
 	/// What [`Stats::datagrams_unrouted`] reads.
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// The peer's liveness, on a transport that probes it.
@@ -312,7 +314,7 @@ pub(crate) struct Direct {
 	pub queue: kio::Queue<DirectRequest>,
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
-	pub meta: bool,
+	pub meta: Option<crate::meta::Format>,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
 	pub live: kio::Lock<crate::model::WeakCache<DirectKey, crate::model::broadcast::WeakConsumer>>,
@@ -589,7 +591,9 @@ impl Session {
 	/// Drain the peer gracefully: send this session's single GOAWAY.
 	///
 	/// The graceful counterpart to [`abort`](Self::abort). Await
-	/// [`closed`](Self::closed) afterwards to observe the peer leaving.
+	/// [`closed`](Self::closed) afterwards to observe the peer leaving. The session's
+	/// routes then rank as draining here too, as after the peer's GOAWAY (see
+	/// [`draining`](Self::draining)), so readers move to a replacement's routes as they land.
 	///
 	/// Only a [`Goaway`](goaway::Goaway) carrying a [`timeout`](goaway::Goaway::timeout)
 	/// schedules a close of our own, so without one this waits for a peer that may
@@ -614,6 +618,14 @@ impl Session {
 	/// nothing left to drain, which is no error.
 	pub fn goaway(&self, goaway: goaway::Goaway) -> Result<(), Error> {
 		self.goaway.send(goaway)
+	}
+
+	/// Leave this session for a successor to the same peer: it drains at both ends as after
+	/// [`goaway`](Self::goaway), but between two relays on moq-lite 07 no GOAWAY is sent, since the
+	/// peer would tell the mesh that this whole relay drains. The routes this side offers on the
+	/// session are offered as draining instead.
+	pub(crate) fn leave(&self) -> Result<(), Error> {
+		self.goaway.leave()
 	}
 
 	/// Observe a GOAWAY from the peer, telling us to migrate elsewhere.
@@ -650,6 +662,28 @@ impl Session {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		self.work.poll_idle_changed(waiter, idle)
+	}
+
+	/// Ready once the session has delivered the initial announcements of every prefix it
+	/// asked its peer about, and pending again while it asks about a new one, or a grant shows
+	/// more of one.
+	///
+	/// On a version with AUTH, never before the peer first had every token presented answered.
+	/// Ready then while it asks about nothing, as a session with no subscribe origin, and once the
+	/// session and every snapshot it took are released, delivered or not. A version that marks no
+	/// end to the initial set (moq-lite-03/04, and moq-transport without MoQ Active Count) never is
+	/// once it asked, nor is a session that failed or whose peer finished announcing first, so a
+	/// session it replaces lasts its whole handover. A session replacing another serves the same
+	/// routes once this is ready, so the old one can close.
+	pub(crate) fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.synced.poll(waiter, |count| match **count {
+			0 => Poll::Ready(()),
+			_ => Poll::Pending,
+		}) {
+			// Closed once the session and every snapshot it took are gone.
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Whether the peer still hears us and is heard, as far as the transport can tell, or
@@ -772,9 +806,7 @@ impl Session {
 			.create_source(&path),
 			self.direct.kinds,
 		);
-		if self.direct.meta {
-			source.serve_meta();
-		}
+		source.serve_format(self.direct.meta);
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
 		let req = DirectRequest {
@@ -855,6 +887,8 @@ pub(super) struct Handles {
 	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// Direct unannounced broadcast handle served by the subscriber driver.
 	pub direct: Direct,
+	/// How many announce snapshots the subscriber has yet to land.
+	pub synced: kio::Consumer<usize>,
 }
 
 impl Session {
@@ -879,6 +913,7 @@ impl Session {
 			peer_implementation,
 			datagrams_unrouted,
 			direct,
+			synced,
 		} = handles;
 		let goaway = Arc::new(goaway);
 		auth.drain_with(goaway.clone());
@@ -964,6 +999,7 @@ impl Session {
 			link: auth.clone(),
 			credential,
 			work,
+			synced,
 			datagrams_unrouted,
 			liveness: session_liveness,
 			direct: Arc::new(direct),
@@ -1611,13 +1647,14 @@ impl Drop for Working {
 ///
 /// Each request holds a stream of its own, so the transport's stream credit bounds those.
 /// A peer that announces past `announces` or `announce_bytes` loses the session, closed with
-/// `TOO_MANY_REQUESTS`; a listing past `tracks` fails alone. The stats sessions rows report
-/// announcement and subscription peaks.
+/// `TOO_MANY_REQUESTS`; a listing past `tracks` or a subscription past `ranges` fails alone.
+/// The stats sessions rows report announcement and subscription peaks.
 ///
 /// ```
 /// let mut limits = moq_net::session::Limits::default();
 /// limits.announces = 1_000;
 /// limits.tracks = 10_000;
+/// limits.ranges = Some(1_000);
 /// limits.announce_bytes = 256 << 10;
 /// limits.live_edges = Some(64 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
@@ -1631,6 +1668,14 @@ pub struct Limits {
 	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every
 	/// broadcast listed.
 	pub tracks: usize,
+
+	/// Ranges the peer's subscriptions may list at once, beyond the first of each.
+	///
+	/// A moq-lite-07 SUBSCRIBE or SUBSCRIBE_UPDATE that takes the session past it ends that
+	/// subscription with [`StreamError::NotSupported`](crate::StreamError::NotSupported); the
+	/// session and its other subscriptions continue. Defaults to `None`, unbounded, as a relay
+	/// subscribes with the ranges of every viewer behind it; set it for ordinary clients.
+	pub ranges: Option<usize>,
 
 	/// Bytes of path the claims a moq-lite-07 peer has announced to us may name in all.
 	///
@@ -1662,6 +1707,7 @@ impl Default for Limits {
 		Self {
 			announces: 100_000,
 			tracks: 100_000,
+			ranges: None,
 			// An average path of about 160 bytes at the full count.
 			announce_bytes: 16 << 20,
 			live_edges: Some(256 << 20),
@@ -1727,6 +1773,14 @@ impl Slots {
 		self.held(held, 1)
 	}
 
+	/// A guard holding no slots yet, for [`Slot::resize`] to grow.
+	pub(crate) fn empty(&self) -> Slot {
+		Slot {
+			live: self.live.clone(),
+			count: 0,
+		}
+	}
+
 	fn held(&self, held: usize, count: usize) -> Slot {
 		if let Some((stats, cap)) = &self.stats {
 			stats.hold(*cap, held as u64);
@@ -1749,6 +1803,28 @@ impl Default for Slots {
 pub(crate) struct Slot {
 	live: Arc<std::sync::atomic::AtomicUsize>,
 	count: usize,
+}
+
+impl Slot {
+	/// How many slots this holds.
+	pub(crate) fn count(&self) -> usize {
+		self.count
+	}
+
+	/// Hold `count` slots of `slots`, which this came from, instead of as many as now.
+	/// [`Error::TooManyRequests`] when growing would run past the cap, holding what it did.
+	pub(crate) fn resize(&mut self, slots: &Slots, count: usize) -> Result<(), Error> {
+		match count.checked_sub(self.count) {
+			// Emptied before it drops, as this one releases what it took.
+			Some(more) => slots.take(more)?.count = 0,
+			None => {
+				self.live
+					.fetch_sub(self.count - count, std::sync::atomic::Ordering::AcqRel);
+			}
+		}
+		self.count = count;
+		Ok(())
+	}
 }
 
 impl Drop for Slot {

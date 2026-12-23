@@ -3,6 +3,8 @@ use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Registry;
+#[cfg(any(not(target_os = "android"), test))]
+use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layered, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
@@ -57,6 +59,11 @@ impl Log {
 	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
+	///
+	/// Each event on stderr is exactly one line: a `\n` or `\r` inside it is written as a
+	/// literal `\n` or `\r`, so a peer's string can't forge a log line. Logcat records keep
+	/// theirs, since logcat frames each record itself, and a subscriber you install yourself
+	/// needs its own escaping.
 	pub fn init(&self) -> crate::Result<()> {
 		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
 		// Everywhere else, format to stderr.
@@ -65,7 +72,7 @@ impl Log {
 			tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?,
 		)?;
 		#[cfg(not(target_os = "android"))]
-		let subscriber = self.subscriber(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))?;
+		let subscriber = self.subscriber(output(std::io::stderr))?;
 
 		subscriber
 			.try_init()
@@ -101,6 +108,57 @@ impl Log {
 	#[cfg(not(feature = "env-filter"))]
 	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
 		targets(std::env::var("RUST_LOG").ok().as_deref(), self.level())
+	}
+}
+
+/// The `fmt` layer [`Log::init`] logs through, writing to `writer`.
+#[cfg(any(not(target_os = "android"), test))]
+fn output<W>(writer: W) -> fmt::Layer<Filtered, fmt::format::DefaultFields, OneLine, W>
+where
+	W: for<'writer> fmt::MakeWriter<'writer> + 'static,
+{
+	fmt::layer().event_format(OneLine).with_writer(writer)
+}
+
+/// The default event format, with every line break inside an event escaped.
+///
+/// It escapes the finished event rather than wrapping the field formatter's writer:
+/// `fmt::format::Writer::new` always turns colours off, and only an event format can turn them
+/// back on.
+#[cfg(any(not(target_os = "android"), test))]
+struct OneLine;
+
+#[cfg(any(not(target_os = "android"), test))]
+impl<S, N> fmt::FormatEvent<S, N> for OneLine
+where
+	S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+	N: for<'writer> fmt::FormatFields<'writer> + 'static,
+{
+	fn format_event(
+		&self,
+		ctx: &fmt::FmtContext<'_, S, N>,
+		mut writer: fmt::format::Writer<'_>,
+		event: &tracing::Event<'_>,
+	) -> std::fmt::Result {
+		let mut line = String::new();
+		fmt::format().with_ansi(writer.has_ansi_escapes()).format_event(
+			ctx,
+			fmt::format::Writer::new(&mut line),
+			event,
+		)?;
+
+		// Only the newline that ends the event stays one.
+		let line = line.strip_suffix('\n').unwrap_or(&line);
+		for part in line.split_inclusive(['\n', '\r']) {
+			if let Some(text) = part.strip_suffix('\n') {
+				write!(writer, "{text}\\n")?;
+			} else if let Some(text) = part.strip_suffix('\r') {
+				write!(writer, "{text}\\r")?;
+			} else {
+				writer.write_str(part)?;
+			}
+		}
+		writeln!(writer)
 	}
 }
 

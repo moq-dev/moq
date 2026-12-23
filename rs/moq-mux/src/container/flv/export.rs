@@ -170,6 +170,8 @@ pub struct Export<S: Stream> {
 	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
 	/// depth puts before a group's earliest presentation still fit FLV's unsigned clock.
 	shift: u32,
+	/// Warns while the video is rotated.
+	rotation: crate::container::rotation::Unsupported,
 }
 
 /// A frame waiting to go out as a tag.
@@ -486,6 +488,7 @@ impl<S: Stream> Export<S> {
 			listed: Catalog::default(),
 			replaced: Default::default(),
 			shift: 0,
+			rotation: Default::default(),
 		}
 	}
 
@@ -918,6 +921,7 @@ impl<S: Stream> Export<S> {
 				catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)
 			});
 		}
+		self.rotation.check(&catalog.video, "FLV");
 		self.listed = catalog.clone();
 		if !self.header_emitted {
 			self.bind_video(&catalog)?;

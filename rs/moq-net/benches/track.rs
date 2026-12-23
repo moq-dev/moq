@@ -4,6 +4,10 @@
 //! track cache and subscription cursors around that storage: append a complete
 //! group, notify every subscriber, and hand the cached group to each cursor.
 //!
+//! `track_fanout_group` delivers one group per track to every subscriber of each, swept over
+//! the tracks of one broadcast and the subscribers of each: the time per delivered group must
+//! stay flat, so a cost that grows with either table shows up as a slope.
+//!
 //! `track_aborted_scan` isolates the other half of delivery: how much a cached
 //! prefix of aborted groups costs the scan that has to walk past it.
 //!
@@ -64,8 +68,10 @@
 //! and a cost that grows with the groups written beyond that shows up as a slope.
 //!
 //! `track_fanout_frame` writes frames into an open group while every subscriber is parked
-//! on the next one, re-polling whichever reader the write woke: a frame wakes no track
-//! reader, so waking them shows up as a slope over the subscribers.
+//! on the next one, re-polling whichever reader the write woke, swept over the tracks and the
+//! subscribers of each. A frame wakes no track reader, so each write costs the same whatever
+//! the audience: the time per delivered frame falls as the subscribers grow, and stays flat
+//! over the tracks. Waking the readers shows up as a time per frame that stops falling.
 //!
 //! `track_fetch_expiry` polls fetched readers expiring at the track's max age over
 //! independent fanout and retained-history axes, so expiry work that scans either table
@@ -181,6 +187,29 @@ fn from(start: u64) -> track::Range {
 /// Fanout sizes spanning a direct viewer, a small room, and a large room.
 const FANOUT: [usize; 4] = [1, 8, 64, 512];
 
+/// Tracks of one broadcast that each have a fanout of their own.
+const FANOUT_TRACKS: [usize; 3] = [1, 8, 64];
+
+/// The most subscribers a tracks by subscribers cell may hold, which skips only the widest:
+/// its setup alone would dominate the run.
+const FANOUT_SUBSCRIBERS: usize = 4096;
+
+/// Every tracks by subscribers cell, named `<tracks>t/<subscribers>r`.
+fn fanout_cases() -> Vec<Case<(usize, usize)>> {
+	FANOUT_TRACKS
+		.into_iter()
+		.flat_map(|tracks| FANOUT.map(|subscribers| (tracks, subscribers)))
+		.filter(|(tracks, subscribers)| tracks * subscribers <= FANOUT_SUBSCRIBERS)
+		.map(|(tracks, subscribers)| case(format!("{tracks}t/{subscribers}r"), (tracks, subscribers)))
+		.collect()
+}
+
+/// Deliveries one call of a [`fanout_cases`] cell makes.
+fn deliveries(case: Case<(usize, usize)>) -> usize {
+	let (tracks, subscribers) = case.params;
+	tracks * subscribers
+}
+
 /// Aborted-prefix sizes spanning a cache hit through a long stale scan.
 const ABORTED: [usize; 4] = [1, 8, 64, 512];
 
@@ -294,13 +323,24 @@ struct Fanout {
 
 impl Fanout {
 	fn new(subscribers: usize) -> Self {
+		Self::room(1, subscribers).pop().expect("one track")
+	}
+
+	/// `tracks` tracks of one broadcast, sharing its pool, each with `subscribers` of its own.
+	fn room(tracks: usize, subscribers: usize) -> Vec<Self> {
 		let mut info = broadcast::Info::default();
 		let config = cache::Config::default()
 			.with_capacity(CACHE_CAPACITY)
 			.with_expiry(cache::DEFAULT_EXPIRY);
 		info.pool = cache::Pool::new(config);
 		let broadcast = broadcast::Producer::new(info);
-		let track = broadcast.create_track("bench", timed()).unwrap();
+		(0..tracks)
+			.map(|index| Self::on(broadcast.clone(), index, subscribers))
+			.collect()
+	}
+
+	fn on(broadcast: broadcast::Producer, index: usize, subscribers: usize) -> Self {
+		let track = broadcast.create_track(format!("bench{index}"), timed()).unwrap();
 		let mut subscribers: Vec<_> = (0..subscribers).map(|_| track.subscribe(None)).collect();
 		let waiters: Vec<_> = (0..subscribers.len()).map(|_| kio::Waiter::noop()).collect();
 
@@ -715,9 +755,16 @@ mod track_gc {
 	}
 }
 
-#[bench(args = FANOUT, setup = Fanout::new, items = |subscribers| subscribers)]
-fn track_fanout_group(fanout: &mut Fanout) {
-	fanout.cycle();
+fn fanout_room(case: Case<(usize, usize)>) -> Vec<Fanout> {
+	let (tracks, subscribers) = case.params;
+	Fanout::room(tracks, subscribers)
+}
+
+#[bench(args = fanout_cases(), setup = fanout_room, items = deliveries)]
+fn track_fanout_group(room: &mut Vec<Fanout>) {
+	for fanout in room {
+		fanout.cycle();
+	}
 }
 
 /// Groups written between reads in `track_evict_fanout`, each evicting one.
@@ -845,9 +892,9 @@ struct FanoutFrame {
 }
 
 impl FanoutFrame {
-	fn new(subscribers: usize) -> Self {
+	fn new(fanout: Fanout) -> Self {
 		let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
-		let waiters = (0..subscribers)
+		let waiters = (0..fanout.subscribers.len())
 			.map(|index| {
 				let fired = Arc::new(Fired {
 					index,
@@ -857,7 +904,7 @@ impl FanoutFrame {
 			})
 			.collect();
 		Self {
-			fanout: Fanout::new(subscribers),
+			fanout,
 			queue,
 			waiters,
 			open: None,
@@ -882,26 +929,42 @@ impl FanoutFrame {
 		}
 		self.queue.lock().unwrap().clear();
 	}
+
+	/// Write one frame, and re-poll each reader it woke, as the reader's task would.
+	fn write(&mut self) {
+		let group = self.open.as_mut().unwrap();
+		let timestamp = at(group.start);
+		group
+			.write_frame(Frame::new(timestamp, self.fanout.payload.clone()))
+			.unwrap();
+		let woken = std::mem::take(&mut *self.queue.lock().unwrap());
+		for index in woken {
+			black_box(
+				self.fanout.subscribers[index]
+					.poll_recv_group(&self.waiters[index])
+					.is_pending(),
+			);
+		}
+		self.written += 1;
+	}
 }
 
-/// Only the frame write and the re-polls it causes are measured, not the group roll.
-#[bench(args = FANOUT, setup = FanoutFrame::new, before = FanoutFrame::roll)]
-fn track_fanout_frame(frame: &mut FanoutFrame) {
-	let group = frame.open.as_mut().unwrap();
-	let timestamp = at(group.start);
-	group
-		.write_frame(Frame::new(timestamp, frame.fanout.payload.clone()))
-		.unwrap();
-	// A woken reader re-polls, as its task would.
-	let woken = std::mem::take(&mut *frame.queue.lock().unwrap());
-	for index in woken {
-		black_box(
-			frame.fanout.subscribers[index]
-				.poll_recv_group(&frame.waiters[index])
-				.is_pending(),
-		);
+fn fanout_frames(case: Case<(usize, usize)>) -> Vec<FanoutFrame> {
+	fanout_room(case).into_iter().map(FanoutFrame::new).collect()
+}
+
+fn roll_all(room: &mut Vec<FanoutFrame>) {
+	for frame in room {
+		frame.roll();
 	}
-	frame.written += 1;
+}
+
+/// Only the frame writes and the re-polls they cause are measured, not the group rolls.
+#[bench(args = fanout_cases(), setup = fanout_frames, before = roll_all, items = deliveries)]
+fn track_fanout_frame(room: &mut Vec<FanoutFrame>) {
+	for frame in room {
+		frame.write();
+	}
 }
 
 /// A track with groups presenting at 0..4 s and the last still open, `readers` fetches of
@@ -2436,6 +2499,64 @@ fn refused_fill(case: Case<(usize, u64)>) -> (RefusedFill, u64) {
 fn track_fill_refusal(mut input: (RefusedFill, u64)) -> (RefusedFill, u64) {
 	input.0.run(input.1);
 	input
+}
+
+/// Fetches parked on groups the feed still owes, split apart by settled runs. A received copy
+/// keeps at most 1024 skips, so the skipped cells stop there.
+#[cfg(feature = "_fuzz")]
+mod misses {
+	use moq_net::fuzz::MissProbe;
+
+	use super::{Case, case};
+
+	/// Readers, runs, and what splits them.
+	pub(super) type Params = (usize, u64, fn(usize, u64) -> MissProbe);
+
+	fn cases(name: &str, readers: &[usize], split: fn(usize, u64) -> MissProbe) -> Vec<Case<Params>> {
+		let mut cases = Vec::new();
+		for &readers in readers {
+			for runs in [16u64, 128, 960] {
+				cases.push(case(format!("{name}/{readers}r/{runs}"), (readers, runs, split)));
+			}
+		}
+		cases
+	}
+
+	/// Readers probe alike whatever split their runs, so only one kind sweeps the readers.
+	pub(super) fn probes() -> Vec<Case<Params>> {
+		let mut probes = skips();
+		probes.extend(cases("dropped", &[1], MissProbe::dropped));
+		probes.extend(cases("unfed", &[1], MissProbe::unfed));
+		probes
+	}
+
+	pub(super) fn skips() -> Vec<Case<Params>> {
+		cases("skipped", &[1, 16, 256], MissProbe::skipped)
+	}
+
+	pub(super) fn parked(case: Case<Params>) -> MissProbe {
+		let (readers, runs, split) = case.params;
+		split(readers, runs)
+	}
+}
+
+/// One miss probe by each parked fetch, with nothing changed since its last.
+#[cfg(feature = "_fuzz")]
+#[bench(args = misses::probes(), setup = misses::parked, items = |case: Case<misses::Params>| case.params.0)]
+fn track_miss_probe(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.probe();
+}
+
+/// One skip landing among the groups each parked fetch awaits, and the miss probe that takes it in.
+#[cfg(feature = "_fuzz")]
+#[bench(
+	args = misses::skips(),
+	setup = misses::parked,
+	before = moq_net::fuzz::MissProbe::hold,
+	items = |case: Case<misses::Params>| case.params.0,
+)]
+fn track_miss_skip(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.skip();
 }
 
 fn main() {

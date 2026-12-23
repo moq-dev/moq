@@ -17,6 +17,7 @@ import { Cost } from "../hop.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
+import { Count } from "../util/count.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
@@ -111,6 +112,14 @@ export class Connection implements Session {
 
 	// The peer's GOAWAY, read off its SETUP stream.
 	#goaway = new Once<Goaway>();
+
+	// Set by the peer's GOAWAY or our own leaving, whichever comes first: either way the session
+	// is going, so its routes rank as draining and its readers move to a replacement's.
+	#departing = new Once<Goaway>();
+
+	// What the session carries in either direction, and the announce requests owed their initial set.
+	#work = new Count();
+	#announcing = new Count();
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
@@ -236,15 +245,21 @@ export class Connection implements Session {
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			audience,
+			work: this.#work,
 		});
 		this.#cluster = cluster;
+		this.#goaway.changed((goaway) => {
+			if (goaway && this.#departing.peek() === undefined) this.#departing.set(goaway);
+		});
 		this.#subscriber = new Subscriber({
 			session: this.#session,
 			quic,
 			cluster,
 			hidden,
-			goaway: this.#goaway,
+			goaway: this.#departing,
 			liveness,
+			work: this.#work,
+			announcing: this.#announcing,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			link: { cost: linkCost ?? Cost.zero, priority },
@@ -258,6 +273,7 @@ export class Connection implements Session {
 			leave: () => {
 				if (this.#phase.kind !== "open") return;
 				this.#phase = { kind: "leaving" };
+				if (this.#departing.peek() === undefined) this.#departing.set({ uri: "" });
 				if (!client) return;
 				const msg = new GoAway({
 					newSessionUri: "",
@@ -268,6 +284,8 @@ export class Connection implements Session {
 					console.debug("failed to send GOAWAY:", err),
 				);
 			},
+			work: this.#work,
+			announcing: this.#announcing,
 			auth: this.#auth,
 		});
 
@@ -370,7 +388,7 @@ export class Connection implements Session {
 	}
 
 	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
-	wireRoutes(prefix?: Path.Valid, options?: announce.Options): announce.WireRoutes {
+	wireRoutes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.WireRoutes {
 		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
@@ -409,9 +427,15 @@ export class Connection implements Session {
 			}
 			// Publisher handles incoming requests
 			case BigInt(Subscribe.id): {
-				const decoded = Subscribe.decode(stream.reader, this.#session.version);
-				const msg = await this.#request(stream, "subscribe", decoded);
-				if (msg) await handed(this.#publisher.runSubscribe(msg, stream));
+				// Counted from dispatch, so a handover's idle check still waits for a request mid-decode.
+				const done = this.#work.hold();
+				try {
+					const decoded = Subscribe.decode(stream.reader, this.#session.version);
+					const msg = await this.#request(stream, "subscribe", decoded);
+					if (msg) await handed(this.#publisher.runSubscribe(msg, stream));
+				} finally {
+					done();
+				}
 				break;
 			}
 			case BigInt(SUBSCRIBE_TRACKS_ID): {
@@ -438,9 +462,14 @@ export class Connection implements Session {
 				break;
 			}
 			case BigInt(Fetch.id): {
-				const decoded = Fetch.decode(stream.reader, this.#session.version);
-				const msg = await this.#request(stream, "fetch", decoded);
-				if (msg) await handed(this.#publisher.runFetch(msg, stream));
+				const done = this.#work.hold();
+				try {
+					const decoded = Fetch.decode(stream.reader, this.#session.version);
+					const msg = await this.#request(stream, "fetch", decoded);
+					if (msg) await handed(this.#publisher.runFetch(msg, stream));
+				} finally {
+					done();
+				}
 				break;
 			}
 

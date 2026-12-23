@@ -607,8 +607,25 @@ impl MoqSide {
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
-	pub fn cluster(&self) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
-		moq_relay::cluster::Cluster::new(moq_relay::cluster::Options::new(self.cluster.clone()))
+	///
+	/// Its cache keeps what `stages` import for at least their `--max-age`: nobody downstream
+	/// holds media that no player asked for yet, so this process has the only copy.
+	pub fn cluster(
+		&self,
+		stages: &[Command],
+	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		let max_age = stages.iter().filter_map(|stage| match stage {
+			Command::Import(import) => import.max_age.map(std::time::Duration::from),
+			_ => None,
+		});
+		let mut cache = moq_relay::cache::Config::default();
+		cache.duration = max_age
+			.max()
+			.filter(|max_age| *max_age > moq_net::cache::DEFAULT_EXPIRY)
+			.map(Into::into);
+		moq_relay::cluster::Cluster::new(
+			moq_relay::cluster::Options::new(self.cluster.clone()).with_cache(cache.init()?),
+		)
 	}
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.
@@ -852,7 +869,8 @@ pub struct Import {
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
 	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
-	/// advertise segments that are still fetchable; lower it when nothing reads history. Media
+	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
+	/// 30s, this process also caches groups nobody reads for that long, memory permitting. Media
 	/// tracks only -- the catalog and HLS records keep moq-net's zero default, since they are read at the
 	/// live edge, which never goes stale.
 	#[usage(long)]
@@ -880,8 +898,9 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
-	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
+	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -1169,6 +1188,8 @@ pub struct Export {
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
 	/// received. One path segment, not starting with `.`. Container exports to stdout or
 	/// `--rtp` only.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 
@@ -1235,6 +1256,8 @@ pub enum ExportSink {
 	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Health,
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	Echo,
 }
 
@@ -1564,6 +1587,9 @@ pub struct Fragmented {
 	#[usage(long)]
 	pub fragment_duration: Option<moq_tokio::cli::Duration>,
 }
+
+#[cfg(test)]
+mod retention_test;
 
 #[cfg(test)]
 mod tests {

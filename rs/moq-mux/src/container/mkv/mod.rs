@@ -141,6 +141,11 @@ pub enum Error {
 	#[error("unsupported spherical video: {0}")]
 	UnsupportedSpatial(&'static str),
 
+	/// The video tracks declare different `ProjectionPoseRoll` rotations, and the catalog holds one
+	/// for all of them.
+	#[error("video tracks declare different rotations")]
+	RotationMismatch,
+
 	/// The named track joined after the MKV header was emitted, with no failed track of its
 	/// kind to continue.
 	#[error("MKV track layout changed after header was emitted: track '{0}' added")]

@@ -48,7 +48,7 @@ use axum_server::accept::Accept;
 use prometheus_client::{
 	collector::Collector,
 	encoding::{DescriptorEncoder, EncodeGaugeValue, EncodeLabelSet, EncodeMetric},
-	metrics::{MetricType, counter::ConstCounter, gauge::ConstGauge},
+	metrics::{MetricType, counter::ConstCounter, gauge::ConstGauge, info::Info},
 };
 
 /// One io_uring worker's counters, as `Internal::with_uring` takes them.
@@ -732,6 +732,14 @@ impl Scrape {
 	}
 
 	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
+		// An info metric's name leaves off `_info`, which the encoder appends.
+		single(
+			encoder,
+			"moq_relay_build",
+			"The relay build serving this endpoint.",
+			Info::new([("version", env!("CARGO_PKG_VERSION"))]),
+		)?;
+
 		self.encode_traffic(encoder)?;
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
@@ -2232,7 +2240,10 @@ mod tests {
 			let (sample, value) = line.rsplit_once(' ').unwrap();
 			let (name, labels) = sample.split_once('{').unwrap_or((sample, ""));
 			let kind = std::iter::once(name)
-				.chain(["_total", "_bucket", "_sum", "_count"].map(|suffix| name.strip_suffix(suffix).unwrap_or(name)))
+				.chain(
+					["_total", "_info", "_bucket", "_sum", "_count"]
+						.map(|suffix| name.strip_suffix(suffix).unwrap_or(name)),
+				)
 				.find_map(|family| types.get(family))
 				.unwrap_or_else(|| panic!("no TYPE for {name}"));
 
@@ -2320,6 +2331,11 @@ mod tests {
 		#[cfg(uring)]
 		expected.extend(EXPECTED_URING_SERIES.trim().lines().map(str::to_string));
 		expected.extend(EXPECTED_DEMUX_SERIES.trim().lines().map(str::to_string));
+		expected.push("# TYPE moq_relay_build info".to_string());
+		expected.push(format!(
+			"info moq_relay_build_info{{version=\"{}\"}} 1",
+			env!("CARGO_PKG_VERSION")
+		));
 		expected.sort();
 		assert_eq!(actual, expected, "{body}");
 	}

@@ -70,6 +70,8 @@ pub(super) struct PublisherConfig {
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
+	/// Bounds the ranges the peer's subscriptions list beyond the first of each.
+	pub ranges: crate::session::Slots,
 }
 
 /// Context shared by every control-stream child.
@@ -105,6 +107,8 @@ struct Shared {
 	owed: AtomicUsize,
 	// The subscriptions the peer holds, counted for the stats peak.
 	subscriptions: crate::session::Slots,
+	// The ranges those list beyond the first of each, up to `session::Limits::ranges`.
+	ranges: crate::session::Slots,
 	/// Holds this session's listings: one per broadcast, the newest replacing the rest.
 	lister: crate::broadcast::Owner,
 	estimate: kio::ProducerPassive<crate::session::Estimate>,
@@ -315,6 +319,7 @@ impl Publisher {
 				peer_grant: config.peer_grant,
 				owed: AtomicUsize::new(0),
 				subscriptions: config.subscriptions,
+				ranges: config.ranges,
 				lister: crate::broadcast::Owner::new(),
 				estimate: config.estimate,
 				peer_target: kio::Producer::new(crate::bandwidth::Rate::ZERO),
@@ -1662,6 +1667,11 @@ trait Request: Sized {
 	/// Note that the requester cleanly FINed its send direction (no further updates will come).
 	fn peer_fin(&mut self) {}
 
+	/// Whether updates wait to apply, the request still asking for what it did before them.
+	fn deferring(&self) -> bool {
+		false
+	}
+
 	/// Write the reply: `Continue` after each unit of work, so the requester is checked
 	/// between them even while work stays ready, and `Break` once all of it is buffered.
 	fn poll(
@@ -1691,6 +1701,11 @@ trait Resolve<M>: for<'a> Decode<'a, Version> + std::fmt::Debug {
 
 	fn state(msg: &M, version: Version) -> Self::State;
 	fn resolve(self, state: &mut Self::State) -> Result<Self::Resolved, DecodeError>;
+
+	/// The ranges the stream lists beyond its first, counted against the session's.
+	fn extra_ranges(_state: &Self::State) -> usize {
+		0
+	}
 
 	/// `earlier` followed by `later`, for updates that wait on the reply to start: by default
 	/// the later replaces the earlier.
@@ -1748,6 +1763,10 @@ impl Resolve<lite::Subscribe<'static>> for lite::SubscribeUpdate {
 		Ok(self.with_ranges(ranges))
 	}
 
+	fn extra_ranges(live: &lite::LiveRanges) -> usize {
+		live.extra()
+	}
+
 	fn then(earlier: LiveUpdate, later: LiveUpdate) -> LiveUpdate {
 		then(earlier, later)
 	}
@@ -1776,8 +1795,8 @@ struct RequestServe<R: Request> {
 	state: RequestState<R::Message, R>,
 	// Counted in `Shared::owed` until the reply is delivered, so a draining close waits for it.
 	owing: bool,
-	// Retain the ID and its slot through Drain, even after the request message is gone.
-	subscription: Option<(u64, crate::session::Slot)>,
+	// Retained through Drain, even after the request message is gone.
+	subscription: Option<Subscribed>,
 	// Holds the session busy while a subscription or fetch is open.
 	_working: Option<crate::session::Working>,
 	// What resolves each update, seeded once the request decodes.
@@ -1797,6 +1816,14 @@ struct RequestServe<R: Request> {
 	// The requester cleanly FINed its send direction (accepted on lite-07 SUBSCRIBE: no further
 	// updates, deliver the requested ranges and FIN once accounted for).
 	peer_fin: bool,
+}
+
+/// What a subscription holds of its session, released on drop.
+struct Subscribed {
+	id: u64,
+	_slot: crate::session::Slot,
+	/// Its ranges beyond the first.
+	ranges: crate::session::Slot,
 }
 
 enum RequestState<M, R> {
@@ -1950,10 +1977,16 @@ impl<R: Request> RequestServe<R> {
 								"duplicate subscription ID",
 							)));
 						}
-						self.subscription = Some((id, self.shared.subscriptions.hold()));
+						self.subscription = Some(Subscribed {
+							id,
+							_slot: self.shared.subscriptions.hold(),
+							ranges: self.shared.ranges.empty(),
+						});
 					}
 					tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %track, request = ?msg, "{} started", R::KIND);
 					self.state = RequestState::Resolve { msg, requesting: None };
+					// Decoded, so a refusal is answered on the stream.
+					self.count_ranges()?;
 				}
 				RequestState::Resolve { msg, requesting } => {
 					if self.gate.is_none() {
@@ -2021,6 +2054,8 @@ impl<R: Request> RequestServe<R> {
 					if step.is_pending() {
 						stream.writer.poll_settle(waiter);
 					}
+					// Any update that waited may have applied.
+					self.count_ranges()?;
 					if ready!(step)?.is_break() {
 						let RequestState::Serve(request) = std::mem::replace(
 							&mut self.state,
@@ -2117,12 +2152,34 @@ impl<R: Request> RequestServe<R> {
 			return Poll::Ready(Ok(None));
 		};
 		let history = self.history.as_mut().expect("seeded by the request");
-		Poll::Ready(
-			update
-				.resolve(history)
-				.map(Some)
-				.map_err(|err| protocol_violation(&self.shared.session, err)),
-		)
+		let update = update
+			.resolve(history)
+			.map_err(|err| protocol_violation(&self.shared.session, err))?;
+		self.count_ranges()?;
+		Poll::Ready(Ok(Some(update)))
+	}
+
+	/// Count the ranges the subscription now lists, refusing it alone when they take the
+	/// session past its limit. Ranges it retired stay counted until the update applies.
+	fn count_ranges(&mut self) -> Result<(), Error> {
+		let (Some(subscription), Some(history)) = (&mut self.subscription, &self.history) else {
+			return Ok(());
+		};
+		let listed = R::Update::extra_ranges(history);
+		let held = subscription.ranges.count();
+		let deferring = match &self.state {
+			RequestState::Resolve { .. } => true,
+			RequestState::Serve(request) => request.deferring(),
+			_ => false,
+		};
+		if listed == held || (deferring && listed < held) {
+			return Ok(());
+		}
+		subscription
+			.ranges
+			.resize(&self.shared.ranges, listed)
+			// `TOO_MANY_REQUESTS` is a session code alone.
+			.map_err(|_| Error::Stream(StreamError::NotSupported))
 	}
 
 	/// Ready with `Old` once a finishing reply's group goes stale while its bytes wait.
@@ -2162,8 +2219,8 @@ impl<R: Request> RequestServe<R> {
 
 impl<R: Request> Drop for RequestServe<R> {
 	fn drop(&mut self) {
-		if let Some((id, _slot)) = self.subscription.take() {
-			self.shared.subscribe_ids.lock().unwrap().remove(&id);
+		if let Some(subscription) = &self.subscription {
+			self.shared.subscribe_ids.lock().unwrap().remove(&subscription.id);
 		}
 		self.settle();
 	}
@@ -2221,7 +2278,7 @@ impl Request for TrackInfoServe {
 		broadcast: crate::broadcast::Consumer,
 	) -> Result<Self, Error> {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
-		match broadcast.lookup(track, false) {
+		match broadcast.lookup(track, None) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
 			Err(unserved) => Ok(Self::Datagrams(Legacy::datagrams(legacy, unserved.into())?)),
 		}
@@ -2466,7 +2523,7 @@ impl Request for SubscribeServe {
 			Legacy::new(shared.version, &broadcast, track).map(|legacy| legacy.adopting(&shared.held_datagrams));
 		// A metadata subscription reads the copy apart for it where the broadcast keeps one,
 		// so payload crosses no hop for it.
-		let track = match broadcast.lookup(track, msg.meta) {
+		let track = match broadcast.lookup(track, shared.version.meta_format().filter(|_| msg.meta)) {
 			Ok(track) => track,
 			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
@@ -2503,6 +2560,10 @@ impl Request for SubscribeServe {
 
 	fn accepts_fin(version: Version) -> bool {
 		version.keeps_subscribe_open()
+	}
+
+	fn deferring(&self) -> bool {
+		matches!(self, Self::Confirm { .. })
 	}
 
 	fn peer_fin(&mut self) {
@@ -3534,7 +3595,10 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	};
 	// Lite-07 leads with the size plus one, leaving 0 for GROUP_END.
 	let length_first = version.has_length_first();
-	if length_first {
+	if !payload && version.meta_format() == Some(crate::meta::Format::Times) {
+		// FRAME, distinct from GROUP_END even on untimed tracks and frame zero.
+		writer.buffer_varint(1)?;
+	} else if length_first {
 		let length = size
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
@@ -3757,7 +3821,16 @@ struct Bounds {
 	/// Each range ending partway through a group, by its index in `ranges`, with that group
 	/// and the frame it stops before. [`Frames::stops`] keeps those no other range covers.
 	stops: std::collections::BTreeMap<u64, (u64, u64)>,
+	/// The ranges with no end, by their index in `ranges`. One there may still be empty, which
+	/// follows the live edge all the same but which the model holds as [`Range::EMPTY`].
+	///
+	/// [`Range::EMPTY`]: crate::track::Range::EMPTY
+	open: BTreeSet<u64>,
 }
+
+/// The reserved group key: no group ever has it, so a range placed there covers none. The model
+/// holds only keys a group can have.
+const RESERVED: u64 = u64::MAX;
 
 impl Bounds {
 	/// Read `ranges` as they arrived. Group IDs are group starts, so an absolute anchor and a
@@ -3766,6 +3839,9 @@ impl Bounds {
 	///
 	/// A `legacy` wire (one without ranges) carries only absolute anchors, and its range with
 	/// no start takes the start [`Self::legacy`] gives.
+	///
+	/// A range placed at the [`RESERVED`] key is empty, and one stopping partway through it stops
+	/// before it.
 	fn new(ranges: &[lite::Range], legacy: Option<crate::track::Start>) -> Self {
 		use crate::track::{Range, Start};
 
@@ -3775,8 +3851,12 @@ impl Bounds {
 			positions: Default::default(),
 			placed: Default::default(),
 			stops: Default::default(),
+			open: Default::default(),
 		};
 		for range in ranges {
+			if range.end.is_none() {
+				bounds.open.insert(bounds.ranges.len() as u64);
+			}
 			// Empty partway through a group, which whole groups can't say: keep its place,
 			// covering no group and narrowing no frame of one.
 			if let (
@@ -3823,10 +3903,15 @@ impl Bounds {
 				Some(lite::Anchor::Joined { at, .. } | lite::Anchor::Absolute(at)) => Some(at.group),
 				_ => None,
 			};
+			if joined == Some(RESERVED) || start == Start::Time(RESERVED) {
+				bounds.ranges.push(Range::EMPTY);
+				continue;
+			}
 			let mut stop = None;
 			let end = match range.end {
 				None => None,
 				Some(lite::Anchor::Absolute(end)) => match end.frame {
+					_ if end.group == RESERVED => Some(RESERVED - 1),
 					0 => match end.group.checked_sub(1) {
 						Some(group) => Some(group),
 						// An exclusive end at group 0 holds nothing, whatever the start.
@@ -3897,24 +3982,34 @@ impl Bounds {
 	/// Whether a subscription to these ranges over `version` is answered once they are
 	/// covered, even with no group to resolve its start: lite-07 with every range bounded.
 	fn ends(&self, version: Version) -> bool {
-		version.has_ranges() && self.ranges.iter().all(|range| range.end.is_some())
+		version.has_ranges() && self.open.is_empty()
 	}
 
 	/// The model's preferences for these ranges. A read of history the track reached adds no
-	/// demand: the publisher's own fetches answer it.
+	/// demand: the publisher's own fetches answer it. An empty range with no end asks for the live
+	/// edge its answer names.
 	fn groups(&self) -> crate::track::Subscription {
 		crate::track::Subscription {
 			placed: self.placed.clone(),
 			history: true,
+			feed: self.hollow(),
 			..crate::track::Subscription::default().with_ranges(self.ranges.iter().copied())
 		}
+	}
+
+	/// Whether some range follows the live edge while covering no group.
+	fn hollow(&self) -> bool {
+		(0..)
+			.zip(&self.ranges)
+			.any(|(index, range)| range.is_empty() && self.open.contains(&index))
 	}
 
 	/// These ranges by the Range IDs `ids` give them, in order.
 	fn requested(&self, ids: impl IntoIterator<Item = u64>) -> Requested {
 		let mut requested = Requested::default();
 		for ((index, range), id) in (0..).zip(&self.ranges).zip(ids) {
-			requested.insert(id, *range, self.placed.get(&index).copied());
+			let open = self.open.contains(&index);
+			requested.insert(id, *range, self.placed.get(&index).copied(), open);
 		}
 		requested
 	}
@@ -3985,8 +4080,10 @@ struct Requested {
 	/// The time ends of the non-empty ranges, and how many of them end otherwise.
 	ends: std::collections::BTreeMap<u64, usize>,
 	unbounded: usize,
-	/// The ranges with no end, empty ones included.
-	open: usize,
+	/// The Range IDs of the ranges with no end; see [`Bounds::open`].
+	open: BTreeSet<u64>,
+	/// Those of them covering no group; see [`Bounds::hollow`].
+	hollow: BTreeSet<u64>,
 }
 
 impl Requested {
@@ -3994,14 +4091,21 @@ impl Requested {
 	fn new(ranges: impl IntoIterator<Item = (u64, crate::track::Range)>) -> Self {
 		let mut requested = Self::default();
 		for (id, range) in ranges {
-			requested.insert(id, range, None);
+			requested.insert(id, range, None, range.end.is_none());
 		}
 		requested
 	}
 
-	/// Hold `range` under Range ID `id`, a live join `placed` at that group.
-	fn insert(&mut self, id: u64, range: crate::track::Range, placed: Option<u64>) {
+	/// Hold `range` under Range ID `id`, a live join `placed` at that group, asked with no end
+	/// when `open`.
+	fn insert(&mut self, id: u64, range: crate::track::Range, placed: Option<u64>, open: bool) {
 		self.remove(id);
+		if open {
+			self.open.insert(id);
+			if range.is_empty() {
+				self.hollow.insert(id);
+			}
+		}
 		if let Some(group) = placed {
 			self.placed.insert(id, group);
 		}
@@ -4012,6 +4116,8 @@ impl Requested {
 	fn remove(&mut self, id: u64) {
 		if let Some(range) = self.ranges.remove(&id) {
 			let placed = self.placed.remove(&id);
+			self.open.remove(&id);
+			self.hollow.remove(&id);
 			self.count(&range, placed, -1);
 		}
 	}
@@ -4025,9 +4131,6 @@ impl Requested {
 			}
 		};
 		let shift = |count: &mut usize| *count = count.checked_add_signed(delta).expect("a counted range");
-		if range.end.is_none() {
-			shift(&mut self.open);
-		}
 		if range.is_empty() {
 			return;
 		}
@@ -4064,7 +4167,7 @@ impl Requested {
 
 	/// Whether every range has an end; see [`Bounds::ends`].
 	fn bounded(&self) -> bool {
-		self.open == 0
+		self.open.is_empty()
 	}
 
 	/// One past the highest Range ID held.
@@ -4776,11 +4879,12 @@ struct Unstarted {
 }
 
 impl Unstarted {
-	fn new(range: &crate::track::Range, placed: bool) -> Self {
+	/// `range`, a live join already `placed` or not, asked with no end when `open`.
+	fn new(range: &crate::track::Range, placed: bool, open: bool) -> Self {
 		use crate::track::Start;
 		Self {
 			joins: matches!(range.start, Start::Live { .. }) && !placed,
-			live: (matches!(range.start, Start::Live { .. }) && !placed) || range.end.is_none(),
+			live: (matches!(range.start, Start::Live { .. }) && !placed) || open,
 			oldest: range.start == Start::Oldest,
 			time: range.time(),
 		}
@@ -4971,7 +5075,7 @@ impl TrackRun {
 			for (id, range) in (0..).zip(&bounds.ranges) {
 				let placed = bounds.placed.contains_key(&id);
 				unpinned.insert(id, due(range, placed));
-				ranges.ask(id, Unstarted::new(range, placed));
+				ranges.ask(id, Unstarted::new(range, placed, bounds.open.contains(&id)));
 			}
 		}
 		let requested = bounds.requested(0..);
@@ -5361,6 +5465,9 @@ impl TrackRun {
 	) -> Option<Vec<u64>> {
 		let (mut positions, mut stopping) = (Vec::new(), Vec::new());
 		let mut placed = std::collections::BTreeMap::new();
+		let mut open = BTreeSet::new();
+		let hollow = &self.requested.hollow;
+		let mut feed = retired.iter().filter(|id| hollow.contains(id)).count() < hollow.len();
 		let added: Vec<(u64, crate::track::Range)> = added
 			.into_iter()
 			.map(|(id, range)| {
@@ -5368,6 +5475,10 @@ impl TrackRun {
 				positions.extend(bounds.positions.values().map(|position| (id, *position)));
 				stopping.extend(bounds.stops.values().map(|stop| (id, *stop)));
 				placed.extend(bounds.placed.values().map(|group| (id, *group)));
+				if range.end.is_none() {
+					open.insert(id);
+				}
+				feed |= bounds.hollow();
 				(id, bounds.ranges[0])
 			})
 			.collect();
@@ -5404,6 +5515,7 @@ impl TrackRun {
 			retire: retired.iter().copied().chain(replaced().map(|(id, _)| *id)).collect(),
 			add: replaced().chain(&added).copied().collect(),
 			placed: placed.clone(),
+			feed,
 		};
 		let mut named: Vec<u64> = (edit.retire.iter().copied())
 			.chain(edit.add.iter().map(|(id, _)| *id))
@@ -5424,7 +5536,8 @@ impl TrackRun {
 			}
 		}
 		for (id, range) in pins.into_iter().chain(retuned) {
-			self.requested.insert(id, range, placed.get(&id).copied());
+			let open = self.requested.open.contains(&id);
+			self.requested.insert(id, range, placed.get(&id).copied(), open);
 		}
 		// Retired and replaced ranges take their frame bounds with them.
 		let had = !self.positions.is_empty();
@@ -5435,13 +5548,14 @@ impl TrackRun {
 		}
 		for (id, range) in added {
 			let is_placed = placed.contains_key(&id);
-			self.requested.insert(id, range, placed.get(&id).copied());
+			let is_open = open.contains(&id);
+			self.requested.insert(id, range, placed.get(&id).copied(), is_open);
 			if is_placed {
 				self.spanned_pending.insert(id);
 			}
 			self.unpinned.insert(id, due(&range, is_placed));
 			if let Some(ranges) = self.answer.ranges() {
-				ranges.ask(id, Unstarted::new(&range, is_placed));
+				ranges.ask(id, Unstarted::new(&range, is_placed, is_open));
 			}
 		}
 		self.spanned_pending.extend(std::mem::take(&mut self.spanned_covered));
@@ -6094,13 +6208,14 @@ impl TrackRun {
 		if self.poll_forward_drop(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		// A bounded subscription none of whose groups can be served has no group to resolve
+		// A subscription none of whose groups can be served has no group to resolve
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
 			self.resolve_held(self.floor, Some(self.floor), writer)?;
-			// No group can resolve a range still waiting either.
-			self.report_started(true, writer, waiter)?;
+			// No group can resolve a range still waiting either, though one with no end still
+			// waits to learn the live edge.
+			self.report_started(self.bounded, writer, waiter)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		// An open track may have only drops. Once the feed and edge are known, name
@@ -6192,8 +6307,8 @@ impl TrackRun {
 		ranges.delivery = Delivery::Answered { from: 0 };
 	}
 
-	/// Whether a bounded subscription still unanswered has given up every group its ranges
-	/// name.
+	/// Whether a subscription still unanswered has given up every group its ranges name: a
+	/// bounded one, or one whose ranges are all empty.
 	fn unservable(&mut self) -> bool {
 		let Answer::Ranges(Ranges {
 			delivery: Delivery::Unresolved { served: None, skipped },
@@ -6202,7 +6317,9 @@ impl TrackRun {
 		else {
 			return false;
 		};
-		self.bounded && self.opening.is_none() && self.track.covered(self.floor, skipped)
+		(self.bounded || self.requested.end() == Some(0))
+			&& self.opening.is_none()
+			&& self.track.covered(self.floor, skipped)
 	}
 
 	/// Hold `groups` given up as `hole` until delivery resolves, which names them then.
@@ -7564,6 +7681,7 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	writer: &mut Writer<W, Version>,
 	version: Version,
 	records: bool,
+	meta: bool,
 	group: &group::Consumer,
 	clock: &lite::Clock,
 ) -> Result<Option<u64>, Error> {
@@ -7573,8 +7691,8 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	let Some(end) = group.end().filter(|_| group.index() >= group.frame_count() as u64) else {
 		return Ok(None);
 	};
-	// A stream from frame 0 ends after one frame at least: a group starts at its first frame.
-	if group.index() == 0 {
+	// Only lite-08 metadata may omit the entire frame prefix.
+	if group.index() == 0 && !(meta && version.meta_format() == Some(crate::meta::Format::Times)) {
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
@@ -8072,6 +8190,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {
@@ -8144,6 +8263,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {

@@ -25,6 +25,10 @@
 //! subscriptions and the backlog each holds, so every group waits for a stream grant. A
 //! publisher that parks state per backlogged group pays for it on each grant, which shows
 //! as a slope over the backlog.
+//! `session_delivery_scale` (whole groups) and `session_delivery_paced` (frame by frame, as
+//! live media arrives) cross publisher sessions with viewer sessions and count delivered
+//! frames, so a relay cost that grows with either table lifts the time per frame. Publishers
+//! beyond the viewers stay silent, and viewers beyond the publishers share broadcasts.
 //! `session_delivery_prefixes` holds silent broadcasts open on one viewer session beside the
 //! one it watches, against a fixed route table. Each is an announce request the session
 //! keeps, so a per-group cost that grows with them shows as a slope over `follow`.
@@ -104,6 +108,8 @@
 
 #[path = "../../tests/integration/support/harness.rs"]
 mod harness;
+#[path = "../../tests/integration/support/lite07.rs"]
+mod lite07;
 #[path = "../../tests/integration/support/mock.rs"]
 pub(crate) mod mock;
 pub(crate) mod watches;
@@ -269,9 +275,14 @@ impl Shape {
 		if self.paced { 1 } else { self.group_frames }
 	}
 
+	/// Frames every viewer reads in one round, summed over the viewers.
+	fn delivered(&self) -> usize {
+		self.viewers * self.watch * self.burst * self.frames()
+	}
+
 	/// Payload bytes every viewer reads in one round.
 	fn expected(&self) -> usize {
-		self.viewers * self.watch * self.burst * self.frames() * self.frame
+		self.delivered() * self.frame
 	}
 
 	fn id(&self, version: &str) -> String {
@@ -1421,6 +1432,11 @@ impl Case {
 		self.shape.expected()
 	}
 
+	/// Frames every viewer reads in one round.
+	pub(crate) fn frames(self) -> usize {
+		self.shape.delivered()
+	}
+
 	/// Datagrams every viewer reads in one datagram round.
 	pub(crate) fn objects(self) -> usize {
 		self.shape.objects()
@@ -1631,31 +1647,27 @@ pub(crate) fn delivery_compression() -> Vec<Case> {
 	}))
 }
 
-pub(crate) fn delivery_publishers() -> Vec<Case> {
-	delivery([1, 16, 256].map(|publishers| Shape {
-		publishers,
-		..Shape::BASE
-	}))
-}
-
-pub(crate) fn delivery_viewers() -> Vec<Case> {
-	delivery([1, 16, 256].map(|viewers| Shape { viewers, ..Shape::BASE }))
-}
-
-/// Live media: every hop serves each group frame by frame.
+/// Live media over independent publishers and viewers: every hop serves each group frame by
+/// frame. The 256-publisher rows are [`delivery_scale`]'s alone, to keep this one short.
 pub(crate) fn delivery_paced() -> Vec<Case> {
-	delivery([1, 16, 256].map(|viewers| Shape {
-		viewers,
-		paced: true,
-		..Shape::BASE
+	delivery([1, 16].into_iter().flat_map(|publishers| {
+		[1, 16, 256].map(move |viewers| Shape {
+			publishers,
+			viewers,
+			paced: true,
+			..Shape::BASE
+		})
 	}))
 }
 
+/// Whole groups over independent publishers and viewers.
 pub(crate) fn delivery_scale() -> Vec<Case> {
-	delivery([16, 64, 256].map(|n| Shape {
-		publishers: n,
-		viewers: n,
-		..Shape::BASE
+	delivery([1, 16, 256].into_iter().flat_map(|publishers| {
+		[1, 16, 256].map(move |viewers| Shape {
+			publishers,
+			viewers,
+			..Shape::BASE
+		})
 	}))
 }
 
@@ -2998,10 +3010,8 @@ pub(crate) fn unstorm<B: Backend>(fixture: &mut Running<Storming<B>>) {
 macro_rules! benches {
 	($backend:ident) => {
 		$crate::session::benches!(@delivery $backend, session_delivery_compression, delivery_compression, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_publishers, delivery_publishers, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_viewers, delivery_viewers, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_paced, delivery_paced, bytes = bytes);
-		$crate::session::benches!(@delivery $backend, session_delivery_scale, delivery_scale, bytes = bytes);
+		$crate::session::benches!(@delivery $backend, session_delivery_paced, delivery_paced, items = frames);
+		$crate::session::benches!(@delivery $backend, session_delivery_scale, delivery_scale, items = frames);
 		$crate::session::benches!(@delivery $backend, session_delivery_broadcasts, delivery_broadcasts, bytes = bytes);
 		$crate::session::benches!(@delivery $backend, session_delivery_watch, delivery_watch, bytes = bytes);
 		$crate::session::benches!(@delivery $backend, session_delivery_prefixes, delivery_prefixes, bytes = bytes);

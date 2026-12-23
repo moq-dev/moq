@@ -1819,8 +1819,8 @@ struct RouteEntry {
 	/// which [`Lane::above`] already counts: what an update adds to the route it is given.
 	below: u8,
 	/// The absolute subtrees the announcing producer may not serve, even beneath
-	/// a covering prefix.
-	excluded: Arc<[Path]>,
+	/// a covering prefix; see [`OriginScope::unserved`].
+	unserved: Arc<[Path]>,
 	/// The absolute prefixes beneath which the announcing producer serves no hidden path.
 	hidden: Arc<[Path]>,
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
@@ -1913,7 +1913,7 @@ impl RouteEntry {
 	}
 
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
-	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
+	/// grant covers the entry's whole subtree, less what it withholds and what lies beneath its
 	/// exact paths. A claim filed at each exact path it covers serves only its own path at each
 	/// filing (see [`Self::alone`]), so a request resolves through the deepest one, once.
 	fn authorizes(&self, path: &Path) -> bool {
@@ -1928,19 +1928,19 @@ impl RouteEntry {
 		self.alone || (!self.exact.is_whole() && self.lane.above > 0)
 	}
 
-	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
+	/// Whether the absolute `path` is outside what the announcing producer withholds and hides.
 	fn permits(&self, path: &Path) -> bool {
-		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
+		!self.unserved.iter().any(|unserved| path.has_prefix(unserved)) && !hides(&self.hidden, path)
 	}
 
 	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
-	/// neither `excluded` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
+	/// neither `unserved` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
 	fn authorizes_subtree(&self) -> bool {
 		self.exact.is_whole()
 			&& !self
-				.excluded
+				.unserved
 				.iter()
-				.any(|excluded| self.prefix.has_prefix(excluded) || excluded.has_prefix(&self.prefix))
+				.any(|unserved| self.prefix.has_prefix(unserved) || unserved.has_prefix(&self.prefix))
 			&& !self
 				.hidden
 				.iter()
@@ -2976,13 +2976,26 @@ impl OriginScope {
 		}
 	}
 
-	/// Whether this view may publish at the absolute `prefix`: a mount is read-only,
-	/// so nothing is published at or beneath one, nor in an excluded subtree, nor at a
-	/// hidden path beneath an [`exclude_hidden`](Producer::exclude_hidden) prefix, nor where
-	/// it covers none of the exact paths.
+	/// The absolute subtrees this view never publishes or serves: each excluded one, and each
+	/// mount point's, as a mount is read-only.
+	fn withheld(&self) -> impl Iterator<Item = &Path> {
+		self.excluded.iter().chain(self.mounts.iter().map(|mount| &mount.at))
+	}
+
+	/// [`Self::withheld`] as a route is filed with it, shared when no mount adds to it.
+	fn unserved(&self) -> Arc<[Path]> {
+		match self.mounts.is_empty() {
+			true => self.excluded.clone(),
+			false => self.withheld().cloned().collect(),
+		}
+	}
+
+	/// Whether this view may publish at the absolute `prefix`: nothing is published in a
+	/// [withheld](Self::withheld) subtree, nor at a hidden path beneath an
+	/// [`exclude_hidden`](Producer::exclude_hidden) prefix, nor where it covers none of the
+	/// exact paths.
 	fn publishes(&self, prefix: &Path) -> bool {
-		self.mount(prefix).is_none()
-			&& !self.excluded.iter().any(|excluded| prefix.has_prefix(excluded))
+		!self.withheld().any(|withheld| prefix.has_prefix(withheld))
 			&& !hides(&self.hidden, prefix)
 			&& self.exact.reaches(prefix)
 	}
@@ -3207,6 +3220,9 @@ pub struct Producer {
 	// [`Self::with_link`]).
 	link: Link,
 
+	// Counts the snapshots a session's requests through this handle have yet to land.
+	landing: Landing,
+
 	// The rank of that link; see [`Self::with_priority`].
 	priority: Priority,
 
@@ -3273,6 +3289,7 @@ impl Producer {
 			cache_duration: config.cache_duration,
 			stats: stats::Session::default(),
 			link: Link::Local,
+			landing: Landing::default(),
 			priority: Priority::default(),
 			proxy: config.proxy,
 			tasks,
@@ -3309,6 +3326,28 @@ impl Producer {
 		self.frames = Default::default();
 		self.edges = super::cache::Edges::new(live_edges);
 		self
+	}
+
+	/// Count the snapshots this handle (and any handle derived from it) takes on `landing`,
+	/// so its session can tell once its peer's initial announcements are all in.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn with_landing(mut self, landing: Landing) -> Self {
+		self.landing = landing;
+		self
+	}
+
+	/// Keep the session from reading as holding its peer's initial announcements until the guard
+	/// drops, for what it has yet to hear besides an answer to a request.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn owe(&self) -> Owed {
+		self.landing.owe()
+	}
+
+	/// The session's peer is leaving or the session failed, so the session never again reads as
+	/// holding its initial announcements, whatever is released.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn unsync(&self) {
+		self.landing.add();
 	}
 
 	/// The ingress context set by [`Self::with_stats`], for registering a gateway's wire counters.
@@ -3455,6 +3494,7 @@ impl Producer {
 			cache_duration: None,
 			stats: stats::Session::default(),
 			link: Link::Local,
+			landing: Landing::default(),
 			priority: Priority::default(),
 			proxy: false,
 			tasks,
@@ -3532,7 +3572,7 @@ impl Producer {
 			shared: self.shared.clone(),
 			requested: full.clone(),
 			prefixes: vec![(full.clone(), 0)],
-			excluded: self.scope.excluded.clone(),
+			unserved: self.scope.unserved(),
 			hidden: self.scope.hidden.clone(),
 			// Limited to the broadcast's own path, the only one it serves, so a request beneath
 			// falls through to a broader route, as for a claim from this handle.
@@ -3655,7 +3695,9 @@ impl Producer {
 			.root
 			.join(&prefix.try_into().expect("snapshot prefix"))
 			.expect("snapshot prefix fits");
-		self.shared.lock().snapshot(&self.shared, prefix, self.link)
+		self.shared
+			.lock()
+			.snapshot(&self.shared, prefix, self.link, &self.landing)
 	}
 
 	/// Hear what this handle's session should ask its peer about: the broadest
@@ -3675,6 +3717,7 @@ impl Producer {
 				.collect(),
 			allowed: self.scope.allowed.clone(),
 			link: self.link,
+			landing: self.landing.clone(),
 			queue: queue.clone(),
 		};
 		match state.closed {
@@ -3686,7 +3729,7 @@ impl Producer {
 						let Ok(absolute) = self.root.join(&relative) else {
 							continue;
 						};
-						let snapshot = state.snapshot(&self.shared, absolute, self.link);
+						let snapshot = state.snapshot(&self.shared, absolute, self.link, &self.landing);
 						let _ = queue.try_push(InterestChange {
 							prefix: relative,
 							wanted: true,
@@ -3833,6 +3876,7 @@ impl Producer {
 			cache_duration: self.cache_duration,
 			stats: self.stats.clone(),
 			link: self.link,
+			landing: self.landing.clone(),
 			priority: self.priority,
 			proxy: self.proxy,
 			tasks: self.tasks.clone(),
@@ -3903,9 +3947,9 @@ impl Producer {
 	/// that path, and presents the routes under `target` (or covering it) under
 	/// `at`. Permissions stay named from the handle's side: a later
 	/// [`scope`](Self::scope) authorizes `at/rest` as written. The mount is
-	/// read-only: nothing is published at or beneath `at`, so what a reader finds
-	/// there is only ever `target`'s. Whatever the origin holds at `at` itself is
-	/// hidden from the mounted handle.
+	/// read-only: nothing is published at or beneath `at`, nor served there by a claim
+	/// covering it, so what a reader finds there is only ever `target`'s. Whatever the
+	/// origin holds at `at` itself is hidden from the mounted handle.
 	///
 	/// Returns `Error::Stream(StreamError::Unauthorized)` unless this producer reaches all of
 	/// `target`, none of it [excluded](Self::exclude) nor limited to
@@ -3930,8 +3974,8 @@ impl Producer {
 	/// itself resolves at `target` itself: a broadcast at `target/rest` is neither presented
 	/// nor requestable as `at/rest`, and a request for `at/rest` fails with
 	/// `Error::Stream(StreamError::Unauthorized)`. A claim covering `target` still serves `at`.
-	/// Nothing is published at or beneath `at`. Returns `Error::Stream(StreamError::Unauthorized)`
-	/// unless this producer reaches `target` itself.
+	/// Nothing is published or served at or beneath `at`. Returns
+	/// `Error::Stream(StreamError::Unauthorized)` unless this producer reaches `target` itself.
 	pub fn mount_exact(
 		&self,
 		at: impl TryInto<Path, Error: Into<Error>>,
@@ -4049,8 +4093,8 @@ struct Announcing {
 	/// Where the route is filed in the table (see [`filed`]), each with how many segments
 	/// beneath the advertised prefix it lies.
 	prefixes: Vec<(Path, u8)>,
-	/// The absolute subtrees the producer may not serve.
-	excluded: Arc<[Path]>,
+	/// The absolute subtrees the producer may not serve; see [`OriginScope::unserved`].
+	unserved: Arc<[Path]>,
 	/// The absolute prefixes beneath which the producer serves no hidden path.
 	hidden: Arc<[Path]>,
 	/// The exact paths the producer is limited to.
@@ -4091,7 +4135,7 @@ impl Announcing {
 			shared: producer.shared.clone(),
 			requested,
 			prefixes,
-			excluded: producer.scope.excluded.clone(),
+			unserved: producer.scope.unserved(),
 			hidden: producer.scope.hidden.clone(),
 			exact: producer.scope.exact.clone(),
 			alone: spread,
@@ -4131,7 +4175,7 @@ impl Announcing {
 				epoch: route.epoch,
 				prefix: prefix.clone(),
 				below: *below,
-				excluded: self.excluded.clone(),
+				unserved: self.unserved.clone(),
 				hidden: self.hidden.clone(),
 				exact: self.exact.clone(),
 				alone: !self.exact.is_whole() && self.alone,
@@ -5735,7 +5779,7 @@ impl Watching {
 	) -> super::standby::Standby {
 		let meta = track::Key {
 			name: name.name.clone(),
-			meta: true,
+			meta: Some(crate::meta::Format::Times),
 		};
 		// No source yet: the standby reports only quiet, once its patience runs out with the
 		// route still unanswered.
@@ -6211,7 +6255,7 @@ impl Judge<'_> {
 					let watch = rival.watches.entry(probe.id).or_insert_with(|| {
 						let meta = track::Key {
 							name: Arc::clone(name),
-							meta: true,
+							meta: Some(crate::meta::Format::Times),
 						};
 						super::rival::Watch::new(
 							source_track(source, &meta).map_err(broadcast::Unserved::error),
@@ -7051,7 +7095,7 @@ impl FrontServe {
 	/// track is never a probe, and its payload track stays one.
 	fn retire_probe(&self, name: &track::Key) {
 		if let Some(judging) = &self.judging
-			&& !name.meta
+			&& name.meta.is_none()
 		{
 			judging.remove(&name.name);
 		}
@@ -7324,7 +7368,7 @@ impl FrontServe {
 				// and a metadata track never has a standby.
 				let widest = match (&io.watch, &self.judging) {
 					(None, None) => None,
-					(None, Some(_)) if name.meta => None,
+					(None, Some(_)) if name.meta.is_some() => None,
 					_ => io.weak.poll_budget(waiter),
 				};
 				let copy = io.copy.as_ref().map(|(_, copy, _)| copy);
@@ -7356,7 +7400,7 @@ impl FrontServe {
 				// its own patience moves it on: the sweep the judge asked of it.
 				if io.sweep.sync()
 					&& let Some(widest) = widest
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let owes = standby.as_ref().is_some_and(|(_, standby)| standby.owes());
 					let watching = standby.as_ref().map(|(watched, _)| *watched);
@@ -7383,7 +7427,7 @@ impl FrontServe {
 				}
 				// After the standby, as it stands once it read its reports.
 				if let Some(judging) = &self.judging
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let probe = widest.map(|_| {
 						let owes = (io.watch.as_ref())
@@ -9019,6 +9063,8 @@ pub(crate) struct Snapshot {
 	shared: Option<kio::Shared<SendCell<OriginState>>>,
 	prefix: Path,
 	id: u64,
+	/// The session's count this snapshot is on, which its landing takes it off.
+	landing: Landing,
 }
 
 impl Snapshot {
@@ -9028,7 +9074,16 @@ impl Snapshot {
 			shared: None,
 			prefix: Path::default(),
 			id: 0,
+			landing: Landing::default(),
 		}
+	}
+
+	/// Release the readers waiting on a request whose version marks no end to its initial set,
+	/// so nothing says when they hold it. The session never reads as synced afterwards, since
+	/// closing another over it could show its peer's routes gone.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn land_unmarked(mut self) {
+		self.landing = Landing::default();
 	}
 }
 
@@ -9036,7 +9091,57 @@ impl Drop for Snapshot {
 	fn drop(&mut self) {
 		if let Some(shared) = self.shared.take() {
 			shared.lock().remove_snapshot(&self.prefix, self.id);
+			// After the cursors it held are released, so a session that reads as synced
+			// never has a reader that does not.
+			self.landing.land();
 		}
+	}
+}
+
+/// How many snapshots a session's announce requests have yet to land, which
+/// `Session::poll_synced` waits on. The default counts nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Landing(Option<kio::Producer<usize>>);
+
+impl Landing {
+	/// A count starting at zero, and what reads it. The reader sees it closed once the
+	/// session and every snapshot it took are gone.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn new() -> (Self, kio::Consumer<usize>) {
+		let count = kio::Producer::new(0);
+		let consumer = count.consume();
+		(Self(Some(count)), consumer)
+	}
+
+	/// Count one more thing the session has yet to hear, until the guard drops.
+	fn owe(&self) -> Owed {
+		self.add();
+		Owed(self.clone())
+	}
+
+	fn add(&self) {
+		if let Some(count) = &self.0
+			&& let Ok(mut count) = count.write()
+		{
+			*count += 1;
+		}
+	}
+
+	fn land(&self) {
+		if let Some(count) = &self.0
+			&& let Ok(mut count) = count.write()
+		{
+			*count -= 1;
+		}
+	}
+}
+
+/// Something other than a snapshot that a session has yet to hear, from [`Producer::owe`].
+pub(crate) struct Owed(Landing);
+
+impl Drop for Owed {
+	fn drop(&mut self) {
+		self.0.land();
 	}
 }
 
@@ -9076,6 +9181,8 @@ struct Listener {
 	allowed: Prefixes,
 	/// The link the session's routes arrive on, which its snapshots wait for.
 	link: Link,
+	/// Counts the session's snapshots still landing.
+	landing: Landing,
 	queue: kio::Queue<InterestChange>,
 }
 
@@ -10374,11 +10481,18 @@ impl OriginState {
 	}
 
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
-	fn snapshot(&mut self, shared: &kio::Shared<SendCell<OriginState>>, prefix: Path, link: Link) -> Snapshot {
+	fn snapshot(
+		&mut self,
+		shared: &kio::Shared<SendCell<OriginState>>,
+		prefix: Path,
+		link: Link,
+		landing: &Landing,
+	) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
 		if crate::path::wire_depth(&prefix) > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
 		}
+		landing.add();
 		let id = self.next_snapshot;
 		self.next_snapshot += 1;
 		self.add_snapshot(
@@ -10393,6 +10507,7 @@ impl OriginState {
 			shared: Some(shared.clone()),
 			prefix,
 			id,
+			landing: landing.clone(),
 		}
 	}
 
@@ -10449,11 +10564,17 @@ impl OriginState {
 				let Ok(absolute) = listener.root.join(&relative) else {
 					continue;
 				};
-				changes.push((listener.queue.clone(), absolute, relative, listener.link));
+				changes.push((
+					listener.queue.clone(),
+					absolute,
+					relative,
+					listener.link,
+					listener.landing.clone(),
+				));
 			}
 		}
-		for (queue, absolute, prefix, link) in changes {
-			let snapshot = wanted.then(|| self.snapshot(shared, absolute, link));
+		for (queue, absolute, prefix, link, landing) in changes {
+			let snapshot = wanted.then(|| self.snapshot(shared, absolute, link, &landing));
 			// A listener still registered has an open queue, except after the teardown,
 			// whose snapshots are landed: dropping a refused one never takes this lock.
 			let _ = queue.try_push(InterestChange {

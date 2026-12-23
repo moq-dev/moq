@@ -93,7 +93,11 @@ impl Feed {
 	/// it nothing to report), asking for the live edge as far back as `budget`.
 	pub(super) fn open(meta: Result<Option<track::Consumer>>, budget: Duration) -> Self {
 		match meta {
-			Ok(Some(meta)) => Self::Subscribing(meta::Consumer::new(meta).subscribe(live(budget)).into_inner()),
+			Ok(Some(meta)) => Self::Subscribing(
+				meta::Consumer::new(meta, meta::Format::Times)
+					.subscribe(live(budget))
+					.into_inner(),
+			),
 			Ok(None) | Err(_) => Self::Over,
 		}
 	}
@@ -138,9 +142,16 @@ impl Feed {
 		};
 		// Whether `group` may still report more, having reported every header it had ready.
 		let mut drain = |group: &mut meta::Group| loop {
-			match group.poll_next_header(waiter) {
+			match group.poll_next_frame(waiter) {
 				Poll::Ready(Ok(Some(_))) => report(group.start, group.index().saturating_sub(1)),
-				Poll::Ready(Ok(None) | Err(_)) => return false,
+				Poll::Ready(Ok(None)) => {
+					// A timing publisher may list no frames, but every finished group has a first.
+					if group.index() == 0 {
+						report(group.start, 0);
+					}
+					return false;
+				}
+				Poll::Ready(Err(_)) => return false,
 				Poll::Pending => return true,
 			}
 		};

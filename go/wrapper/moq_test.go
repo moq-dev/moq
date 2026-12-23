@@ -915,6 +915,8 @@ func TestFetchGroupAndServeDynamicMiss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Its last use is Requests below, after which a collection would drop the track mid-fetch.
+	defer track.Close()
 	consumer, err := broadcast.Consume()
 	if err != nil {
 		t.Fatal(err)

@@ -139,6 +139,8 @@ export const ClaimsSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 export type Grant = infer<typeof GrantSchema>;
 
 export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
+	accept: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
+	dial: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	expires: ZodMiniOptional<ZodMiniInt>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	link: ZodMiniOptional<ZodMiniEnum<{
@@ -174,6 +176,8 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	}>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strict>, ZodMiniTransform<{
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
@@ -192,6 +196,8 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	};
 	tier?: string | undefined;
 }, {
+	accept?: string[] | undefined;
+	dial?: string[] | undefined;
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;

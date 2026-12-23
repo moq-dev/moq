@@ -785,7 +785,27 @@
 			"valid": true
 		},
 		{ "name": "wildcard_member", "grant": { "subscribe": ["room", "lobby/*"] }, "valid": false },
-		{ "name": "null_grant", "grant": null, "valid": false }
+		{ "name": "null_grant", "grant": null, "valid": false },
+		{ "name": "dial_only", "grant": { "dial": ["svc"] }, "valid": true },
+		{ "name": "accept_only", "grant": { "accept": [""] }, "valid": true },
+		{
+			"name": "every_verb",
+			"grant": {
+				"publish": ["a"],
+				"subscribe": ["b"],
+				"dial": ["c"],
+				"accept": ["d"]
+			},
+			"valid": true
+		},
+		{ "name": "empty_tunnel_verbs", "grant": { "dial": [], "accept": [] }, "valid": false },
+		{ "name": "empty_dial_beside_publish", "grant": { "publish": [""], "dial": [] }, "valid": true },
+		{ "name": "null_dial", "grant": { "publish": [""], "dial": null }, "valid": false },
+		{ "name": "null_accept", "grant": { "publish": [""], "accept": null }, "valid": false },
+		{ "name": "dial_subtree_pattern", "grant": { "dial": ["svc/**"] }, "valid": false },
+		{ "name": "accept_everything_pattern", "grant": { "accept": ["**"] }, "valid": false },
+		{ "name": "dial_leading_slash", "grant": { "dial": ["/svc"] }, "valid": false },
+		{ "name": "capped_dial", "grant": { "dial": { "path": ["svc"], "rate": 8000 } }, "valid": false }
 	],
 	"roots": [
 		{ "root": "", "signable": true },
@@ -823,7 +843,20 @@
 	"fields": {
 		"scope": ["get", "publish", "put", "root", "subscribe"],
 		"claims": ["exp", "get", "iat", "iss", "jti", "nbf", "publish", "put", "root", "sub", "subscribe"],
-		"grant": ["expires", "label", "link", "mounts", "peer", "publish", "revalidate", "root", "subscribe", "tier"],
+		"grant": [
+			"accept",
+			"dial",
+			"expires",
+			"label",
+			"link",
+			"mounts",
+			"peer",
+			"publish",
+			"revalidate",
+			"root",
+			"subscribe",
+			"tier"
+		],
 		"publish": ["exclude_hidden", "path", "rate"],
 		"access": ["path", "rate"],
 		"refusal": ["detail", "reason", "root", "tier"]
