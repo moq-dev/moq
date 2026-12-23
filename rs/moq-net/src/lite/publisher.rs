@@ -3760,7 +3760,16 @@ struct Bounds {
 	/// Each range ending partway through a group, by its index in `ranges`, with that group
 	/// and the frame it stops before. [`Frames::stops`] keeps those no other range covers.
 	stops: std::collections::BTreeMap<u64, (u64, u64)>,
+	/// The ranges with no end, by their index in `ranges`. One there may still be empty, which
+	/// follows the live edge all the same but which the model holds as [`Range::EMPTY`].
+	///
+	/// [`Range::EMPTY`]: crate::track::Range::EMPTY
+	open: BTreeSet<u64>,
 }
+
+/// The reserved group key: no group ever has it, so a range placed there covers none. The model
+/// holds only keys a group can have.
+const RESERVED: u64 = u64::MAX;
 
 impl Bounds {
 	/// Read `ranges` as they arrived. Group IDs are group starts, so an absolute anchor and a
@@ -3769,6 +3778,9 @@ impl Bounds {
 	///
 	/// A `legacy` wire (one without ranges) carries only absolute anchors, and its range with
 	/// no start takes the start [`Self::legacy`] gives.
+	///
+	/// A range placed at the [`RESERVED`] key is empty, and one stopping partway through it stops
+	/// before it.
 	fn new(ranges: &[lite::Range], legacy: Option<crate::track::Start>) -> Self {
 		use crate::track::{Range, Start};
 
@@ -3778,8 +3790,12 @@ impl Bounds {
 			positions: Default::default(),
 			placed: Default::default(),
 			stops: Default::default(),
+			open: Default::default(),
 		};
 		for range in ranges {
+			if range.end.is_none() {
+				bounds.open.insert(bounds.ranges.len() as u64);
+			}
 			// Empty partway through a group, which whole groups can't say: keep its place,
 			// covering no group and narrowing no frame of one.
 			if let (
@@ -3826,10 +3842,15 @@ impl Bounds {
 				Some(lite::Anchor::Joined { at, .. } | lite::Anchor::Absolute(at)) => Some(at.group),
 				_ => None,
 			};
+			if joined == Some(RESERVED) || start == Start::Time(RESERVED) {
+				bounds.ranges.push(Range::EMPTY);
+				continue;
+			}
 			let mut stop = None;
 			let end = match range.end {
 				None => None,
 				Some(lite::Anchor::Absolute(end)) => match end.frame {
+					_ if end.group == RESERVED => Some(RESERVED - 1),
 					0 => match end.group.checked_sub(1) {
 						Some(group) => Some(group),
 						// An exclusive end at group 0 holds nothing, whatever the start.
@@ -3900,24 +3921,34 @@ impl Bounds {
 	/// Whether a subscription to these ranges over `version` is answered once they are
 	/// covered, even with no group to resolve its start: lite-07 with every range bounded.
 	fn ends(&self, version: Version) -> bool {
-		version.has_ranges() && self.ranges.iter().all(|range| range.end.is_some())
+		version.has_ranges() && self.open.is_empty()
 	}
 
 	/// The model's preferences for these ranges. A read of history the track reached adds no
-	/// demand: the publisher's own fetches answer it.
+	/// demand: the publisher's own fetches answer it. An empty range with no end asks for the live
+	/// edge its answer names.
 	fn groups(&self) -> crate::track::Subscription {
 		crate::track::Subscription {
 			placed: self.placed.clone(),
 			history: true,
+			feed: self.hollow(),
 			..crate::track::Subscription::default().with_ranges(self.ranges.iter().copied())
 		}
+	}
+
+	/// Whether some range follows the live edge while covering no group.
+	fn hollow(&self) -> bool {
+		(0..)
+			.zip(&self.ranges)
+			.any(|(index, range)| range.is_empty() && self.open.contains(&index))
 	}
 
 	/// These ranges by the Range IDs `ids` give them, in order.
 	fn requested(&self, ids: impl IntoIterator<Item = u64>) -> Requested {
 		let mut requested = Requested::default();
 		for ((index, range), id) in (0..).zip(&self.ranges).zip(ids) {
-			requested.insert(id, *range, self.placed.get(&index).copied());
+			let open = self.open.contains(&index);
+			requested.insert(id, *range, self.placed.get(&index).copied(), open);
 		}
 		requested
 	}
@@ -3988,8 +4019,10 @@ struct Requested {
 	/// The time ends of the non-empty ranges, and how many of them end otherwise.
 	ends: std::collections::BTreeMap<u64, usize>,
 	unbounded: usize,
-	/// The ranges with no end, empty ones included.
-	open: usize,
+	/// The Range IDs of the ranges with no end; see [`Bounds::open`].
+	open: BTreeSet<u64>,
+	/// Those of them covering no group; see [`Bounds::hollow`].
+	hollow: BTreeSet<u64>,
 }
 
 impl Requested {
@@ -3997,14 +4030,21 @@ impl Requested {
 	fn new(ranges: impl IntoIterator<Item = (u64, crate::track::Range)>) -> Self {
 		let mut requested = Self::default();
 		for (id, range) in ranges {
-			requested.insert(id, range, None);
+			requested.insert(id, range, None, range.end.is_none());
 		}
 		requested
 	}
 
-	/// Hold `range` under Range ID `id`, a live join `placed` at that group.
-	fn insert(&mut self, id: u64, range: crate::track::Range, placed: Option<u64>) {
+	/// Hold `range` under Range ID `id`, a live join `placed` at that group, asked with no end
+	/// when `open`.
+	fn insert(&mut self, id: u64, range: crate::track::Range, placed: Option<u64>, open: bool) {
 		self.remove(id);
+		if open {
+			self.open.insert(id);
+			if range.is_empty() {
+				self.hollow.insert(id);
+			}
+		}
 		if let Some(group) = placed {
 			self.placed.insert(id, group);
 		}
@@ -4015,6 +4055,8 @@ impl Requested {
 	fn remove(&mut self, id: u64) {
 		if let Some(range) = self.ranges.remove(&id) {
 			let placed = self.placed.remove(&id);
+			self.open.remove(&id);
+			self.hollow.remove(&id);
 			self.count(&range, placed, -1);
 		}
 	}
@@ -4028,9 +4070,6 @@ impl Requested {
 			}
 		};
 		let shift = |count: &mut usize| *count = count.checked_add_signed(delta).expect("a counted range");
-		if range.end.is_none() {
-			shift(&mut self.open);
-		}
 		if range.is_empty() {
 			return;
 		}
@@ -4067,7 +4106,7 @@ impl Requested {
 
 	/// Whether every range has an end; see [`Bounds::ends`].
 	fn bounded(&self) -> bool {
-		self.open == 0
+		self.open.is_empty()
 	}
 
 	/// One past the highest Range ID held.
@@ -4779,11 +4818,12 @@ struct Unstarted {
 }
 
 impl Unstarted {
-	fn new(range: &crate::track::Range, placed: bool) -> Self {
+	/// `range`, a live join already `placed` or not, asked with no end when `open`.
+	fn new(range: &crate::track::Range, placed: bool, open: bool) -> Self {
 		use crate::track::Start;
 		Self {
 			joins: matches!(range.start, Start::Live { .. }) && !placed,
-			live: (matches!(range.start, Start::Live { .. }) && !placed) || range.end.is_none(),
+			live: (matches!(range.start, Start::Live { .. }) && !placed) || open,
 			oldest: range.start == Start::Oldest,
 			time: range.time(),
 		}
@@ -4974,7 +5014,7 @@ impl TrackRun {
 			for (id, range) in (0..).zip(&bounds.ranges) {
 				let placed = bounds.placed.contains_key(&id);
 				unpinned.insert(id, due(range, placed));
-				ranges.ask(id, Unstarted::new(range, placed));
+				ranges.ask(id, Unstarted::new(range, placed, bounds.open.contains(&id)));
 			}
 		}
 		let requested = bounds.requested(0..);
@@ -5364,6 +5404,9 @@ impl TrackRun {
 	) -> Option<Vec<u64>> {
 		let (mut positions, mut stopping) = (Vec::new(), Vec::new());
 		let mut placed = std::collections::BTreeMap::new();
+		let mut open = BTreeSet::new();
+		let hollow = &self.requested.hollow;
+		let mut feed = retired.iter().filter(|id| hollow.contains(id)).count() < hollow.len();
 		let added: Vec<(u64, crate::track::Range)> = added
 			.into_iter()
 			.map(|(id, range)| {
@@ -5371,6 +5414,10 @@ impl TrackRun {
 				positions.extend(bounds.positions.values().map(|position| (id, *position)));
 				stopping.extend(bounds.stops.values().map(|stop| (id, *stop)));
 				placed.extend(bounds.placed.values().map(|group| (id, *group)));
+				if range.end.is_none() {
+					open.insert(id);
+				}
+				feed |= bounds.hollow();
 				(id, bounds.ranges[0])
 			})
 			.collect();
@@ -5407,6 +5454,7 @@ impl TrackRun {
 			retire: retired.iter().copied().chain(replaced().map(|(id, _)| *id)).collect(),
 			add: replaced().chain(&added).copied().collect(),
 			placed: placed.clone(),
+			feed,
 		};
 		let mut named: Vec<u64> = (edit.retire.iter().copied())
 			.chain(edit.add.iter().map(|(id, _)| *id))
@@ -5427,7 +5475,8 @@ impl TrackRun {
 			}
 		}
 		for (id, range) in pins.into_iter().chain(retuned) {
-			self.requested.insert(id, range, placed.get(&id).copied());
+			let open = self.requested.open.contains(&id);
+			self.requested.insert(id, range, placed.get(&id).copied(), open);
 		}
 		// Retired and replaced ranges take their frame bounds with them.
 		let had = !self.positions.is_empty();
@@ -5438,13 +5487,14 @@ impl TrackRun {
 		}
 		for (id, range) in added {
 			let is_placed = placed.contains_key(&id);
-			self.requested.insert(id, range, placed.get(&id).copied());
+			let is_open = open.contains(&id);
+			self.requested.insert(id, range, placed.get(&id).copied(), is_open);
 			if is_placed {
 				self.spanned_pending.insert(id);
 			}
 			self.unpinned.insert(id, due(&range, is_placed));
 			if let Some(ranges) = self.answer.ranges() {
-				ranges.ask(id, Unstarted::new(&range, is_placed));
+				ranges.ask(id, Unstarted::new(&range, is_placed, is_open));
 			}
 		}
 		self.spanned_pending.extend(std::mem::take(&mut self.spanned_covered));
@@ -6097,13 +6147,14 @@ impl TrackRun {
 		if self.poll_forward_drop(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		// A bounded subscription none of whose groups can be served has no group to resolve
+		// A subscription none of whose groups can be served has no group to resolve
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
 			self.resolve_held(self.floor, Some(self.floor), writer)?;
-			// No group can resolve a range still waiting either.
-			self.report_started(true, writer, waiter)?;
+			// No group can resolve a range still waiting either, though one with no end still
+			// waits to learn the live edge.
+			self.report_started(self.bounded, writer, waiter)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		// An open track may have only drops. Once the feed and edge are known, name
@@ -6195,8 +6246,8 @@ impl TrackRun {
 		ranges.delivery = Delivery::Answered { from: 0 };
 	}
 
-	/// Whether a bounded subscription still unanswered has given up every group its ranges
-	/// name.
+	/// Whether a subscription still unanswered has given up every group its ranges name: a
+	/// bounded one, or one whose ranges are all empty.
 	fn unservable(&mut self) -> bool {
 		let Answer::Ranges(Ranges {
 			delivery: Delivery::Unresolved { served: None, skipped },
@@ -6205,7 +6256,9 @@ impl TrackRun {
 		else {
 			return false;
 		};
-		self.bounded && self.opening.is_none() && self.track.covered(self.floor, skipped)
+		(self.bounded || self.requested.end() == Some(0))
+			&& self.opening.is_none()
+			&& self.track.covered(self.floor, skipped)
 	}
 
 	/// Hold `groups` given up as `hole` until delivery resolves, which names them then.

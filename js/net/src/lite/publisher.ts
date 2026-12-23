@@ -84,6 +84,7 @@ import {
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
+	placedAt,
 	policyOf,
 	positionFrames,
 	positionStops,
@@ -1658,7 +1659,7 @@ export class Publisher {
 					// A placed join or exact-group Position range stays placed where it was.
 					const placed = new Map<bigint, bigint>();
 					for (const [id, range] of [...replaced, ...added]) {
-						const at = range.start?.joined?.absolute ?? range.start?.absolute;
+						const at = placedAt(range);
 						if (at !== undefined) placed.set(id, at);
 					}
 					for (const id of retired) exact.delete(id);
@@ -2023,10 +2024,6 @@ export class Publisher {
 		// Lite-07: the ranges no SUBSCRIBE_START answered yet, by Range ID, each as it was asked.
 		const unstarted = new Map<bigint, Asked>();
 		// Lite-07: placed Range IDs still to check against cached whole spans (mirrors Rust `TrackRun::skip_spanned`).
-		const placedStart = (range: WireRange): bigint | undefined => {
-			if (isEmpty(requestedRange(range))) return undefined;
-			return range.start?.joined?.absolute ?? range.start?.absolute;
-		};
 		const spannedPending = new Set<bigint>();
 		const spannedCovered = new Set<bigint>();
 		const spannedOpen = new Set<Getter<unknown>>();
@@ -2035,7 +2032,7 @@ export class Publisher {
 				const range = controls.range(id);
 				if (range) {
 					unstarted.set(id, asked(range));
-					if (placedStart(range) !== undefined) spannedPending.add(id);
+					if (placedAt(range) !== undefined) spannedPending.add(id);
 				}
 			}
 		}
@@ -2606,7 +2603,7 @@ export class Publisher {
 					done.push(id);
 					continue;
 				}
-				const at = placedStart(range);
+				const at = placedAt(range);
 				if (at === undefined) {
 					done.push(id);
 					continue;
@@ -2712,7 +2709,7 @@ export class Publisher {
 								}
 								for (const [id, range] of control.applied.added) {
 									unstarted.set(id, asked(range));
-									if (placedStart(range) !== undefined) spannedPending.add(id);
+									if (placedAt(range) !== undefined) spannedPending.add(id);
 								}
 								for (const id of spannedCovered) spannedPending.add(id);
 								spannedCovered.clear();

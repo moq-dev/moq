@@ -5324,6 +5324,12 @@ impl TrackServe {
 	/// `idle` when this opens a subscription for a copy whose newest cached group, while
 	/// idle, is its first.
 	fn wire_request(&self, pref: Option<Subscription>, idle: Option<u64>) -> Option<Request> {
+		// A reader covering no group may still need the live edge, which only an answer to a range
+		// following it says: ask as the narrowest such range does.
+		let pref = pref.map(|sub| match sub.feed && sub.ranges.iter().all(track::Range::is_empty) {
+			true => sub.with_ranges([track::Range::from(track::Start::LATEST)]),
+			false => sub,
+		});
 		// An empty half-open range asks for nothing, and the wire cannot say that: its
 		// bounds are inclusive, so the nearest encoding either hands back the position
 		// the caller excluded or inverts the range outright once the two bounds meet. No

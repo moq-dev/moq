@@ -4252,6 +4252,7 @@ fn a_history_range_added_beside_an_unbounded_one_keeps_its_backfill() {
 				},
 			),
 		],
+		feed: false,
 	})
 	.unwrap();
 	for _ in 0..3 {
@@ -4312,6 +4313,7 @@ fn an_added_range_asks_no_gap_below_its_start() {
 				..Default::default()
 			},
 		)],
+		feed: false,
 	})
 	.unwrap();
 	assert!(sub.poll_recv_group(&fresh()).is_pending());
@@ -4385,6 +4387,7 @@ fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 				..Default::default()
 			},
 		)],
+		feed: false,
 	})
 	.unwrap();
 	assert!(drain(&mut sub, false).is_empty());
@@ -5493,6 +5496,7 @@ fn a_range_added_behind_a_caught_up_resumed_read_hands_out_what_arrives_later() 
 		placed: Default::default(),
 		retire: Vec::new(),
 		add: vec![(1, track::Range::groups(3..=3))],
+		feed: false,
 	})
 	.unwrap();
 	assert_eq!(drain(&mut sub, false), Vec::<u64>::new(), "nothing held there yet");
@@ -5609,6 +5613,7 @@ fn edited_ranges_reach_every_copy_as_given_whole() {
 				placed: Default::default(),
 				retire,
 				add,
+				feed: false,
 			})
 			.unwrap();
 		edited.mirror().sync();
@@ -5693,6 +5698,7 @@ fn a_held_subscription_follows_its_readers_terms_edit_by_edit() {
 					..Default::default()
 				},
 			)],
+			feed: true,
 		})
 		.unwrap();
 	assert!(routes.follow(&mut held, &weak));
@@ -5712,6 +5718,7 @@ fn a_held_subscription_follows_its_readers_terms_edit_by_edit() {
 			placed: Default::default(),
 			retire: vec![0],
 			add: Vec::new(),
+			feed: true,
 		})
 		.unwrap();
 	assert!(routes.follow(&mut held, &weak));
@@ -5790,6 +5797,7 @@ fn a_held_subscription_follows_each_edit_as_the_whole_fold() {
 					placed: Default::default(),
 					retire,
 					add,
+					feed: false,
 				})
 				.unwrap();
 			}
