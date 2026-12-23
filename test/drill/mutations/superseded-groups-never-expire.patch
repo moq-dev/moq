@@ -6,17 +6,16 @@
 diff --git a/rs/moq-net/src/model/track/state.rs b/rs/moq-net/src/model/track/state.rs
 --- a/rs/moq-net/src/model/track/state.rs
 +++ b/rs/moq-net/src/model/track/state.rs
-@@ -2246,6 +2246,9 @@ impl TrackState {
+@@ -2443,7 +2443,7 @@ impl TrackState {
  		own: bool,
  		above: &mut Walk<'a>,
  	) -> bool {
-+		if budget != Duration::MAX {
-+			return false;
-+		}
- 		if self.superseded(budget, above) {
- 			return true;
- 		}
-@@ -2391,6 +2394,14 @@ impl TrackState {
+-		self.superseded(budget, above) || self.behind(key, edge, budget, own)
++		budget == Duration::MAX && (self.superseded(budget, above) || self.behind(key, edge, budget, own))
+ 	}
+ 
+ 	/// The media half of [`Self::drifted_by`]: whether all `key` could still present is a full
+@@ -2591,6 +2591,14 @@ impl TrackState {
  		waiter: &kio::Waiter,
  		media: impl FnOnce(Timestamp, Duration),
  	) -> Drifting {
