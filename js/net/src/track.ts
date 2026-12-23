@@ -6342,6 +6342,33 @@ export class Subscriber {
 		if (!this.#resume) this.#delivered.reopen(this.#window);
 	}
 
+	// Take back all this copy settled in `runs`; see `hooks.takeBack`.
+	#takeBack(runs: readonly Run[]): void {
+		const last = runs.at(-1);
+		if (!last) return;
+		for (const { start, end } of runs) {
+			this.#delivered.remove(start, end);
+			// Even what a fold took for good (see #floor).
+			if (start < this.#floor) {
+				this.#reported.set(start, this.#floor, { start, end: this.#floor });
+				this.#floor = start;
+			}
+			this.#reported.set(start, end);
+			insertRun(this.#unjudged, start, end);
+			cutRun(this.#givenUp, start, end);
+			cutRun(this.#adopted, start, end);
+		}
+		if (this.#resume) this.#resume.takeBack(runs);
+		const producer = this.#state.producer;
+		if (this.#resume || !producer || this.#left) return;
+		// One pass over the cache, however many runs.
+		const keys = cachedIn(producer, runs[0].start, last.end).filter((key) => {
+			const run = runs[runsFrom(runs, key)];
+			return run !== undefined && run.start <= key;
+		});
+		reofferKeys(producer, this.#state, keys);
+	}
+
 	// Record `key` as skipped stale under `budget`, so a wider one offers it again.
 	#skip(key: bigint, budget: number): void {
 		if (this.#delivered.has(key)) return;
@@ -8119,6 +8146,7 @@ export class Subscriber {
 			// A copy that is itself a front has copies of its own that reported it.
 			subscriber.#resume?.untell(start, end);
 		};
+		hooks.takeBack = (subscriber, runs) => subscriber.#takeBack(runs);
 		hooks.maxAgeBound = (subscriber) =>
 			subscriber.#resume ? subscriber.#resume.maxAgeBound() : subscriber.#state.info.peek()?.maxAge?.asMillis();
 		hooks.wire = (subscriber) => subscriber.#wireRecord();

@@ -33,10 +33,11 @@ export interface Session {
 	readonly probe: Getter<Probe>;
 
 	/**
-	 * Whether the peer was heard within twice the transport's probe interval, or undefined on a
+	 * Whether the peer was heard within the transport's stale deadline, or undefined on a
 	 * transport that can't probe its peer: WebTransport, which has no ping, and qmux-00. The
-	 * WebSocket transport probes a peer unheard for 3/10 of its idle timeout, turns `stale` after
-	 * two of those, and `live` again on the peer's next frame; only the idle timeout closes it.
+	 * WebSocket transport turns `stale` after twice 3/10 of its own idle timeout unheard, probing
+	 * at least that often, and `live` again on the peer's next frame; only the idle timeout,
+	 * which the peer's may shorten, closes it.
 	 */
 	readonly liveness: Getter<Liveness> | undefined;
 

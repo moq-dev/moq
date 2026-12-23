@@ -173,7 +173,8 @@ acted:
 
 ```bash
 cargo run -p moq-shaper -- --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
-    --delay 20ms --jitter 5ms --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
+    --delay 20ms --jitter 5ms --jitter-model uniform \
+    --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
 ```
 
 Kernel-real impairment (`netem` in a network namespace) is deliberately not

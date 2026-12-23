@@ -127,6 +127,21 @@ pub enum Jitter {
 	Gaussian,
 }
 
+impl Jitter {
+	/// The model a run named, refusing to pick one when its delay `varies`.
+	///
+	/// Whether datagrams can overtake each other depends on the model as soon as
+	/// their delays differ, so a run has to say which it means rather than inherit
+	/// the default. `option` is how the caller spells it, for the error.
+	pub fn named(model: Option<Self>, varies: bool, option: &str) -> anyhow::Result<Self> {
+		anyhow::ensure!(
+			model.is_some() || !varies,
+			"the delay varies, so name a {option}: \"uniform\" lets a datagram overtake the one in front, \"gaussian\" never does"
+		);
+		Ok(model.unwrap_or_default())
+	}
+}
+
 /// Hold datagrams, then release them together, the way a paced hop bunches them.
 ///
 /// A batch closes once `count` datagrams are waiting, or `window` after the

@@ -1598,6 +1598,10 @@ impl Reader {
 			}
 			return Some(Poll::Ready(Ok(Some(first))));
 		}
+		// A copy placing a range this pass takes back what it offered before: read that first.
+		if self.reopen_folded(delivered) {
+			return None;
+		}
 		// Nothing to hand out, so a group a copy was left to drain and no longer drains is asked
 		// of the serving route now, as a cursor asks a fill only once it holds nothing to read:
 		// a backlog draining meanwhile costs no rescan per group.
@@ -2511,8 +2515,27 @@ impl Reader {
 	/// Take back what a fold of the logical record `delivered` counted as handed out before any
 	/// range held it, which the ranges placed so far now owe, even while another still waits on
 	/// its anchor.
-	pub(super) fn reopen_folded(&mut self, delivered: &mut Delivered) {
-		delivered.reopen(self.window().held());
+	///
+	/// Each copy takes back what it settled there too. While the anchor was awaited the fold
+	/// covered these keys, so a group a copy offered or a verdict it reported was discarded
+	/// here, and a copy that kept them as settled would never offer or report them again: the
+	/// reader would wait on them until the track ends. Returns whether any key was taken back.
+	pub(super) fn reopen_folded(&mut self, delivered: &mut Delivered) -> bool {
+		let reopened = delivered.reopen(self.window().held());
+		if reopened.is_empty() {
+			return false;
+		}
+		for run in reopened {
+			self.remove_drop(run.clone());
+			for copy in &mut self.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.take_back(run.clone());
+				}
+				copy.reopen();
+			}
+		}
+		self.rescan_drops();
+		true
 	}
 
 	/// Ask the serving route for the groups below its copy's resume point that the reader

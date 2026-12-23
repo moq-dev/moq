@@ -77,3 +77,29 @@ fn the_audio_floor_fits_a_keyframes_packets() {
 		}
 	}
 }
+
+/// A new subscription to an in-band track, which a return mid-group reads on from, has yet to read
+/// the size: until it does, the track keeps the bound it had.
+#[tokio::test(start_paused = true)]
+async fn a_new_source_keeps_the_resolved_bound() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let source = crate::source::announced(&broadcast.consume()).await;
+	let mut timing = super::Timing::default();
+	let mut configure = |config: &hang::catalog::VideoConfig| {
+		let delay = super::subscribed(std::time::Duration::ZERO);
+		let source = super::ExportSource::for_video(&source, "video", config, delay);
+		timing.configure(config, &source.unwrap().unwrap(), "video").unwrap();
+		timing.catalog.level_reorder
+	};
+
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1e,
+		in_band: true,
+	});
+	(config.coded_width, config.coded_height) = (Some(720), Some(480));
+	assert_eq!(configure(&config), Some(6), "level 3.0 holds six pictures of this size");
+	(config.coded_width, config.coded_height) = (None, None);
+	assert_eq!(configure(&config), Some(6));
+}

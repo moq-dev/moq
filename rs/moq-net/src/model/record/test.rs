@@ -1547,6 +1547,25 @@ fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
 	assert_eq!(record.reported.get(&7), None);
 }
 
+/// Taking a run back reopens what a debt folded for good there, and nothing around it.
+#[test]
+fn taking_back_reaches_below_the_folded_floor() {
+	let (pool, track) = account();
+	let mut record = Record::default();
+	record.delivered.insert(0);
+	record.tell(0..10, Report::Final);
+	record.settle(|| track.clone(), &mut (), Standing::default());
+	owe(&track, pool.used());
+	record.settle(|| track.clone(), &mut (), Standing::default());
+	assert!(record.folded(9), "the debt folds the whole prefix");
+
+	record.take_back(2..5);
+	assert_eq!(record.untold(0..10), RangeSet::from_iter(std::iter::once(2..5)));
+	assert!((2..5).all(|key| !record.delivered.contains(key)));
+	assert!([0, 1, 5, 9].into_iter().all(|key| record.delivered.contains(key)));
+	assert_eq!(record.report(0..10, &Hole::Skip, false), Some(2..5));
+}
+
 /// A debt no fold can pay, on a record whose stretches never merge, costs each settle a bounded
 /// walk however long the record grows; once the record can pay it, a fold follows.
 #[test]

@@ -6,6 +6,7 @@
 # publication, subscription errors, and publisher/subscriber routing directly.
 set -euo pipefail
 
+SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MOQ_REPO="https://github.com/moq-dev/moq"
 MOQ_RELAY="${RELAY_BIN:-}"
 DOCKER="${MOXYGEN_DOCKER:-docker}"
@@ -91,9 +92,7 @@ fi
 
 # The relay requires certificate files. The moxygen client disables verification
 # only for this loopback test.
-if ! openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$TMP/localhost.key" -out "$TMP/localhost.crt" -days 1 \
-    -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+if ! "$SMOKE_DIR/../lib/localhost-cert.sh" "$TMP/localhost.crt" "$TMP/localhost.key" \
     >"$TMP/openssl.log" 2>&1; then
     echo "error: failed to generate the temporary relay certificate" >&2
     sed 's/^/  /' "$TMP/openssl.log" >&2 || true

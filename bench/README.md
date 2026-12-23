@@ -1013,11 +1013,13 @@ window whose reservations hold more or fewer send-rate slices than the transport
 can give (every one over WebTransport with `getStats()`, none over qmux or
 without it), a resume cycle that never gets its slice, or an unavailable CPU
 clock fail the run; timing never does. Weekly runs
-`--smoke`, whose racing sweep runs every mode and a rotated query at 4 URLs x 2
-reconnects x 64 characters, and keeps its run directory as the `bench-browser`
-artifact. `consoles.jsonl` beside `report.json` retains page console messages and
-uncaught errors, including failed setup and samples. Each entry identifies its
-page, role, variant, workload, round and pass; `time` is Unix milliseconds.
+`--smoke`, which checks `current` alone, without the `aa` and `copy` controls
+that only calibrate timing. Its racing sweep runs every mode and a rotated query
+at 4 URLs x 2 reconnects x 64 characters. The job keeps the run directory as the
+`bench-browser` artifact. `consoles.jsonl` beside `report.json` retains page
+console messages and uncaught errors, including failed setup and samples. Each
+entry identifies its page, role, variant, workload, round and pass; `time` is
+Unix milliseconds.
 Console levels do not change the benchmark's existing failure checks.
 
 The in-memory frame, retained-history, gap ledger, bandwidth allocation, cached-group
@@ -1098,7 +1100,8 @@ route hold, from Chromium's precise memory info; `serve_us` and
 `read_us` include no setup. Bun's collector scans its
 stack conservatively, so the fixture refuses to run there.
 
-The browser smoke lane preserves one measured round of all seven fixtures, and drift,
+The browser smoke lane runs all seven fixtures once with `--smoke`: one build, no
+warmup and no traced pass, with every correctness check still on. Drift,
 ledger, bandwidth, replay and buffered also run in the weekly JS benchmark leg. Timing is
 observational, with the A/A spread showing the host's noise floor.
 

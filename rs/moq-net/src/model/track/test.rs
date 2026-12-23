@@ -9251,6 +9251,28 @@ fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
 	);
 }
 
+/// A front takes back all its copy settled, a group the copy wrote off by its own budget
+/// included: the front discarded that verdict, so it is judged and reported again.
+#[test]
+#[cfg(feature = "async")]
+fn taking_back_reports_a_stale_group_again() {
+	let mut producer = track_producer("test", Info::timed());
+	append_at(&mut producer, 0);
+	append_at(&mut producer, 900);
+	append_at(&mut producer, 2_500);
+	let mut subscriber = producer.subscribe(within(Duration::from_millis(100), 2));
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_drop(&waiter).is_pending());
+	let stale = Poll::Ready((0..1, Hole::stale(Duration::from_millis(100))));
+	for _ in 0..2 {
+		assert_eq!(drain(&mut subscriber), vec![2, 1]);
+		assert_eq!(subscriber.poll_drop(&waiter), stale);
+		assert!(subscriber.poll_drop(&waiter).is_pending());
+		subscriber.take_back(0..3);
+		subscriber.rescan_drops();
+	}
+}
+
 /// Drift is measured only against groups the ranges cover: a group in the gap between
 /// two spans is never read, so it neither sets the edge nor replaces the newest group
 /// below it. A group in the later span is read, so it does: here group 9, where the live

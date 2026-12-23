@@ -38,9 +38,9 @@ struct Args {
 	/// How far the delay varies: the most either way, or the sigma of a gaussian.
 	#[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
 	jitter: Duration,
-	/// How the jitter is drawn.
-	#[arg(long, value_enum, default_value_t = JitterModel::Uniform)]
-	jitter_model: JitterModel,
+	/// How the jitter is drawn; required once `--jitter` is nonzero.
+	#[arg(long, value_enum)]
+	jitter_model: Option<JitterModel>,
 	/// The probability that a datagram is dropped.
 	#[arg(long, default_value_t = 0.0)]
 	loss: f64,
@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
 			}
 			(Some(preset.name), setup)
 		}
-		None => (None, flags(&args)),
+		None => (None, flags(&args)?),
 	};
 
 	let treatment = match &name {
@@ -152,7 +152,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// The setup the flags describe: one profile and one set of options, both ways.
-fn flags(args: &Args) -> moq_shaper::Setup {
+fn flags(args: &Args) -> anyhow::Result<moq_shaper::Setup> {
+	let model = args.jitter_model.map(|model| match model {
+		JitterModel::Uniform => moq_shaper::Jitter::Uniform,
+		JitterModel::Gaussian => moq_shaper::Jitter::Gaussian,
+	});
+	let jitter_model = moq_shaper::Jitter::named(model, !args.jitter.is_zero(), "--jitter-model")?;
+
 	let profile = moq_shaper::Profile {
 		delay: args.delay,
 		jitter: args.jitter,
@@ -172,22 +178,19 @@ fn flags(args: &Args) -> moq_shaper::Setup {
 		down: profile,
 	};
 	let options = moq_shaper::Options {
-		jitter_model: match args.jitter_model {
-			JitterModel::Uniform => moq_shaper::Jitter::Uniform,
-			JitterModel::Gaussian => moq_shaper::Jitter::Gaussian,
-		},
+		jitter_model,
 		batch: args
 			.batch
 			.zip(args.batch_window)
 			.map(|(count, window)| moq_shaper::Batch { count, window }),
 		..Default::default()
 	};
-	moq_shaper::Setup {
+	Ok(moq_shaper::Setup {
 		shared: args.shared,
 		up: options.clone(),
 		down: options,
 		..config.into()
-	}
+	})
 }
 
 /// What a run did, as the JSON a harness reads back.

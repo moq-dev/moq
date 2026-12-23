@@ -17,7 +17,8 @@ It is a datagram relay, not an HTTP interceptor or a TCP proxy, neither of which
 moq-relay --listen 127.0.0.1:4443 &
 
 moq-shaper --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
-    --delay 20ms --jitter 5ms --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
+    --delay 20ms --jitter 5ms --jitter-model gaussian \
+    --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
 ```
 
 Point the client at the shaper's port. The flags build one profile, applied both ways. The seed and
@@ -31,7 +32,7 @@ profile never acted.
 | `--seed` | Seeds every decision; the profile's own, or random, when omitted. |
 | `--delay` | The base one-way delay. |
 | `--jitter` | How far the delay varies: the most either way, or the sigma of a gaussian. |
-| `--jitter-model` | `uniform` (the default) or `gaussian`. See [Jitter](#jitter). |
+| `--jitter-model` | `uniform` or `gaussian`, required once `--jitter` is nonzero. See [Jitter](#jitter). |
 | `--loss` | The probability that a datagram is dropped. |
 | `--reorder` | The probability that a datagram skips the delay, overtaking those in flight. |
 | `--rate`, `--burst`, `--queue` | A token bucket: bits per second, the bytes it lets out ahead after an idle spell (1500), and the longest a datagram waits before it is dropped (100ms). |
@@ -66,7 +67,10 @@ the host's scheduling. A test asserting on a replay should assert on the decisio
 
 ## Jitter
 
-The default, `uniform`, draws each datagram's delay on its own within `jitter` either way of `delay`, so a
+The model decides whether datagrams can overtake each other, so the flags and profile files refuse a
+varying delay that names none.
+
+`uniform` draws each datagram's delay on its own within `jitter` either way of `delay`, so a
 later datagram can overtake an earlier one. A drill wants that, and `jitter` may not exceed `delay`.
 
 `gaussian` treats `jitter` as a sigma, clamps the draw at zero, and never lets a datagram leave before the

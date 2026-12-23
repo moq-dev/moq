@@ -2791,7 +2791,6 @@ impl Cursor {
 	/// arrivals or a fill, so a read hands it out while it is cached and wanted, as one never
 	/// handed out. One the cursor no longer reads, its ranges or cap having moved off it
 	/// meanwhile, is owed nowhere: ranges widening over it again ask for it afresh.
-	#[cfg(feature = "async")]
 	pub(super) fn give_back(&mut self, key: u64) {
 		self.record.delivered.remove(key..key + 1);
 		// Judged by the window last synced: a later move clips what it owes then.
@@ -2821,6 +2820,32 @@ impl Cursor {
 				self.filter.proven.forget(key..=key);
 				self.filter.owed.insert(key..=key);
 			}
+		}
+		idle::Idle::disarm(&mut self.idle);
+	}
+
+	/// Take back all this cursor settled in `run`; see [`super::Subscriber::take_back`]. Costs
+	/// the groups cached there and the runs written off, never its length.
+	pub(super) fn take_back(&mut self, run: ops::Range<u64>) {
+		let handed: Vec<u64> = {
+			let state = self.state.read();
+			let cached = state.data.lookup.range(run.clone()).map(|(key, _)| *key);
+			cached.filter(|key| self.record.delivered.contains(*key)).collect()
+		};
+		self.record.take_back(run.clone());
+		// Neither handed out nor a miss, a group written off as stale is judged again.
+		let stale: Vec<_> = (self.record.written_off.overlapping(&run))
+			.map(|off| off.start.max(run.start)..=off.end.min(run.end) - 1)
+			.collect();
+		for off in stale {
+			self.reowe(off);
+		}
+		// A group discarded and evicted since is a miss again.
+		if let Some(misses) = &mut self.misses {
+			misses.reopen(run);
+		}
+		for key in handed {
+			self.give_back(key);
 		}
 		idle::Idle::disarm(&mut self.idle);
 	}

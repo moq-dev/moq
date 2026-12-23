@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { useManualClock } from "../clock.test-util.ts";
 import * as Identity from "../identity.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
@@ -7,6 +8,9 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { Version } from "./version.ts";
 
 const version = Version.DRAFT_07;
+
+// Every write arms its stall deadline.
+useManualClock();
 
 // Finishing right behind a send, before that send opened the stream, still finishes the stream
 // the send opened, so the peer sees the FIN.

@@ -840,6 +840,17 @@ impl Record {
 		self.reported.remove(0..floor);
 	}
 
+	/// Forget everything settled in `run`, even what a fold took for good, so it is handed out
+	/// and reported again: a front discarded what this record's reader gave it there.
+	pub(super) fn take_back(&mut self, run: Range<u64>) {
+		if run.start < self.floor {
+			let floor = std::mem::replace(&mut self.floor, run.start);
+			self.reported.insert(run.start..floor, Report::Final);
+		}
+		self.reported.remove(run.clone());
+		self.delivered.remove(run);
+	}
+
 	/// Settle `stretch` as one handed-out and reported run.
 	fn settle_stretch(&mut self, stretch: std::ops::Range<u64>) {
 		self.delivered.insert_run(stretch.clone());

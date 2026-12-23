@@ -1170,6 +1170,62 @@ describe("Session integration (scripted peer)", () => {
 		}
 	});
 
+	for (const { idleTimeout, staleAfter } of [
+		{ idleTimeout: Duration.secs(30), staleAfter: undefined },
+		{ idleTimeout: null, staleAfter: undefined },
+		// Shorter than the peer's, so ours still decides: twice 3/10 of it.
+		{ idleTimeout: Duration.secs(4), staleAfter: 2_400 },
+	]) {
+		const ours = idleTimeout === null ? "disabled" : `${idleTimeout.asMillis()} ms`;
+		test(`a short peer idle timeout doesn't decide staleness, ours ${ours}`, async () => {
+			const { session, peer } = connect({ idleTimeout });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 5_000n }) });
+			await session.ready;
+			let ended = false;
+			const failure = expectSessionFailure(session).then((err) => {
+				ended = true;
+				return err;
+			});
+
+			// The peer goes silent, so only the negotiated idle timeout closes the session.
+			let stale: number | undefined;
+			for (let silent = 100; silent <= 7_000 && !ended; silent += 100) {
+				await clock.advance(Duration.millis(100));
+				await settle();
+				if (session.stale) stale ??= silent;
+			}
+			expect(ended).toBe(true);
+			expect((await failure).message).toContain("idle timeout");
+			expect(stale).toBe(staleAfter);
+			expect(peer.count("ping_request")).toBeGreaterThan(0);
+		});
+	}
+
+	test("a long peer idle timeout doesn't put off probes past our stale deadline", async () => {
+		const { session, peer } = connect({ idleTimeout: null });
+		await started(peer);
+		await waitFor(() => peer.has("transport_parameters"));
+		peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 600_000n }) });
+		await session.ready;
+
+		let answered = 0;
+		for (let i = 0; i < 200; i++) {
+			await clock.advance(Duration.secs(1));
+			await settle();
+			expect(session.stale).toBe(false);
+			// The peer answers every probe at once.
+			for (; answered < peer.count("ping_request"); answered++) {
+				peer.send({ type: "ping_response", sequence: BigInt(answered) });
+			}
+			await settle();
+		}
+		// 3/10 of the default 30 s, not of the peer's 600 s.
+		expect(answered).toBe(22);
+		session.close();
+	});
+
 	test("qmux-00, which has no QX_PING, never probes or turns stale", async () => {
 		try {
 			const { session, peer } = accept({ protocol: "qmux-00.moq-lite-04" });

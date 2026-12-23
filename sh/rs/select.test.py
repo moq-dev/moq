@@ -651,6 +651,37 @@ class SelectTest(unittest.TestCase):
                 ],
             )
 
+    def test_reads_lists_proofs_and_docs_inside_the_crate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "rs/a/src").mkdir(parents=True)
+            (repo / "rs/a/Cargo.toml").write_text('[package]\nname = "a"\n')
+            (repo / "rs/a/src/lib.rs").write_text(
+                '#![doc = include_str!("../README.md")]\nconst COMMAND: &str = "verify";\n'
+            )
+            (repo / "rs/a/src/test.rs").write_text(
+                'let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();\n'
+                'Path::new(&root).join("verify").join("One.agda");\n'
+                'Path::new(&root)\n    .join("verify/route");\n'
+                'format!("{root}/verify-two/{name}.txt");\n'
+                'concat!(env!("CARGO_MANIFEST_DIR"), "/MIGRATE.md");\n'
+                'Path::new(&root).join("src/data.txt");\n'
+            )
+            result = subprocess.run(
+                ["bash", str(ROOT / "sh/rs/reads.sh")], cwd=repo, check=True, capture_output=True, text=True
+            )
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    "rs/a rs/a/MIGRATE.md rs/a/src/test.rs:6",
+                    "rs/a rs/a/README.md rs/a/src/lib.rs:1",
+                    "rs/a rs/a/verify rs/a/src/test.rs:2",
+                    "rs/a rs/a/verify-two/*.txt rs/a/src/test.rs:5",
+                    "rs/a rs/a/verify/route rs/a/src/test.rs:4",
+                ],
+            )
+
     def test_dispatch_scope_covers_out_of_crate_targets(self):
         scope = dispatch_scope()
         metadata = json.loads(
@@ -718,6 +749,55 @@ class SelectTest(unittest.TestCase):
                 self.assertNotIn("moq-cli", crates)
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+
+    def test_a_proof_or_doc_selects_only_its_readers(self):
+        # Nothing builds or reads these, the shape of moq-dev/moq#10253.
+        for path in (
+            "rs/moq-net/verify/resume/ResumeReader.tla",
+            "rs/moq-net/verify/added/Added.cfg",
+            "rs/moq-net/verify-verus/README.md",
+            "rs/moq-net/README.md",
+            "rs/moq-net/MIGRATE.md",
+            "rs/kio/macros/CHANGELOG.md",
+        ):
+            for action in ("lint", "test"):
+                with self.subTest(path=path, action=action):
+                    self.assertEqual(self.selected(path, action=action, strict=True), [])
+        # The cross lint runs no recipe to record, so its own report says it skipped.
+        with tempfile.NamedTemporaryFile("w") as changed:
+            changed.write("rs/moq-net/verify/resume/ResumeReader.tla\n")
+            changed.flush()
+            env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
+            report = subprocess.check_output(
+                ["bash", "sh/rs/select.sh", "cross", changed.name], cwd=ROOT, env=env, text=True
+            )
+        self.assertEqual(report, "rs: no crates affected; skipping.\n")
+        # A proof beside a source leaves the source's selection alone.
+        source = "rs/moq-stats/src/lib.rs"
+        self.assertEqual(
+            self.selected_crates("rs/moq-net/verify/resume/ResumeReader.tla", source), self.selected_crates(source)
+        )
+        # kixel-net's route tests read these vectors at run time, and its dependents never do.
+        for path in ("Vectors.agda", "Claim.agda"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(f"rs/kixel-net/verify/route-algebra/{path}"), {"kixel-net"})
+        # kio's library docs include its README.
+        self.assertTrue({"kio", "moq-net"} <= self.selected_crates("rs/kio/README.md"))
+        # Rust and manifests stay a library change, even among proofs.
+        for path in ("rs/moq-net/src/lib.rs", "rs/moq-net/verify-verus/Cargo.toml", "rs/moq-net/verify/added.rs"):
+            with self.subTest(path=path):
+                self.assertTrue({"moq-net", "moq-relay"} <= self.selected_crates(path))
+
+    def test_library_test_modules_are_test_only(self):
+        # sh/rs/select.sh stops a read from a `test` or `tests` module at its crate.
+        declared = 0
+        for source in (ROOT / "rs").glob("**/src/**/*.rs"):
+            text = source.read_text()
+            for module in re.finditer(r"((?:^\s*#\[.*\]\n)*)^\s*(?:pub(?:\(.*?\))? )?mod tests?;", text, re.M):
+                declared += 1
+                with self.subTest(source=source.relative_to(ROOT), line=text[: module.end()].count("\n") + 1):
+                    self.assertRegex(module[1], r"#\[cfg\((all\()?test\b")
+        self.assertGreater(declared, 0)
 
     def test_shared_resume_regressions_select_net(self):
         path = "vectors/resume-model/regressions.json"

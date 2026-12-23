@@ -210,6 +210,8 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 		viewer.close();
 		relay.close();
 		await watch;
+		// What the sessions had queued settles on this clock, not the next test's.
+		await clock.advance(Duration.ZERO);
 	}
 });
 

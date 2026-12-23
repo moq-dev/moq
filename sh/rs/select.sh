@@ -68,11 +68,14 @@ select_packages() {
     # targets, which no other crate can depend on, so a change there selects
     # that crate alone rather than every dependent, unless its library reads
     # the file (sh/rs/reads.sh lists those reads too).
+    # Its proofs (`verify*/`) and top-level Markdown build nothing, so they select
+    # it only through a read, such as kio's README in its docs. Rust sources and
+    # manifests among them still count as the library's.
     # A crate that reads a file outside itself, such as a fixture, a script its
     # tests run, or another crate's bench module, is a seed when that file
     # changes, or only a target change when the reading source is one of its
-    # targets. sh/rs/reads.sh lists the reads as globs, made regexes here. A
-    # read is followed through the files it reads: a change to a module that an
+    # targets or a `test`/`tests` module, always `cfg(test)`, in its library.
+    # sh/rs/reads.sh lists the reads as globs, made regexes here. A read is followed through the files it reads: a change to a module that an
     # included module includes in turn reaches the crate at the top.
     readers=$(bash sh/rs/reads.sh | jq --binary -nrR --rawfile list "$list" '
         def escape: gsub("(?<c>[.+?^$()\\[\\]{}|\\\\])"; "\\\(.c)");
@@ -86,7 +89,8 @@ select_packages() {
         | "\(.crate) \(.file)"')
     # Each changed path, and each source reading one, belongs to the crate whose
     # directory is its deepest prefix, so a nested crate such as kio-macros (at
-    # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
+    # rs/kio/macros) owns its own files. Prints `<crate> target|library`, or
+    # nothing for a proof or doc.
     local owned
     owned=$(jq --binary -r --rawfile list "$list" --arg readers "$readers" '
         (.workspace_root | sub("/?$"; "/")) as $root
@@ -94,10 +98,16 @@ select_packages() {
         | sort_by(-(.dir | length)) as $crates
         | ($readers | split("\n") | map(select(. != "") | split(" ")
             | select(.[0] + "/" as $dir | any($crates[]; .dir == $dir)) | .[1])) as $sources
-        | ($list | split("\n") | map(select(. != "")) + $sources)[]
-        | . as $path
+        | ($list | split("\n") | map(select(. != "") | {path: ., reads: false})) + ($sources | map({path: ., reads: true}))
+        | .[]
+        | . as {$path, $reads}
         | first($crates[] | select(.dir as $dir | $path | startswith($dir))) // empty
-        | "\(.name) \(if .dir as $dir | $path | ltrimstr($dir) | test("^(benches|tests|examples)/") then "target" else "library" end)"' <<<"$metadata")
+        | .name as $name
+        | .dir as $dir
+        | ($path | ltrimstr($dir))
+        | if test("^(benches|tests|examples)/") or ($reads and test("^src/(.*/)?tests?(/|\\.rs$)")) then "\($name) target"
+          elif test("^(verify[^/]*/|[^/]*\\.md$)") and (test("\\.(rs|toml|lock)$") | not) then empty
+          else "\($name) library" end' <<<"$metadata")
     targets=$(sed -n 's/ target$//p' <<<"$owned" | sort -u)
     # A target can also sit outside its crate, as moq-interop's clients
     # under test/interop/clients/rust/ do, so a change in the directory of a
