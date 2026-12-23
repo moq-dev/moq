@@ -1315,18 +1315,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc19611b132c0c25814b9cdaf9a97360323609132a05c2f8e0eadca5b1ef22c"
+checksum = "050e2b2df0f677d4d7ad58a85f12591d7fc97341c4f7aa4bc2796092e9c0a310"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72100f1356657dddce5b8e99850ccfc7811e73647f2c25593776e830bf2e5919"
+checksum = "218f084fce673e760795b60c0be7d492b9d6095f987b474f10f9fbef0197a691"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",

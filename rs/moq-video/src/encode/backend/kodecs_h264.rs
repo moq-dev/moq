@@ -1,7 +1,8 @@
 //! Pure-Rust H.264 software encoder backend.
 
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::thread::available_parallelism;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,12 +11,28 @@ use kodecs_h264::{Encoder, PlaneRef, encode::Rate};
 
 use super::super::encoder::{Applied, Config, FrameDrops, Preset};
 use super::{Backend, Encoded};
-use crate::{Error, Frame};
+use crate::{Error, Frame, FrameRate};
 
 pub(crate) const NAME: &str = "kodecs-h264";
 
+/// The pixels per second given to each encoding thread: one covers 720p30 and two cover 1080p30,
+/// with room for a height padded to whole macroblocks.
+const PIXEL_RATE_PER_THREAD: u128 = 32_000_000;
+
+/// The threads to encode on: as many as the pixel rate calls for, up to `available`. Taking every
+/// core instead would starve the other encoders a publisher runs at once.
+fn threads(width: u32, height: u32, framerate: FrameRate, available: NonZeroUsize) -> NonZeroUsize {
+	let pixels = u128::from(width) * u128::from(height) * u128::from(framerate.numerator());
+	let wanted = pixels.div_ceil(PIXEL_RATE_PER_THREAD * u128::from(framerate.denominator()));
+	NonZeroUsize::new(usize::try_from(wanted).unwrap_or(usize::MAX))
+		.unwrap_or(NonZeroUsize::MIN)
+		.min(available)
+}
+
 pub(crate) struct KodecsH264 {
 	encoder: Encoder,
+	/// The threads each frame is encoded on.
+	threads: NonZeroUsize,
 	ready: VecDeque<Encoded>,
 	applied: Applied,
 	/// How long each frame may take before the encoder falls behind real time.
@@ -29,10 +46,12 @@ mod test;
 
 impl KodecsH264 {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-		Ok(Box::new(Self::new(config)?))
+		let available = available_parallelism().unwrap_or(NonZeroUsize::MIN);
+		Ok(Box::new(Self::new(config, available)?))
 	}
 
-	fn new(config: &Config) -> Result<Self, Error> {
+	/// Encode on at most `available` threads.
+	fn new(config: &Config, available: NonZeroUsize) -> Result<Self, Error> {
 		if config.codec != super::super::encoder::Codec::H264 {
 			return Err(Error::UnsupportedCodec("kodecs-h264 only supports H.264".into()));
 		}
@@ -47,10 +66,13 @@ impl KodecsH264 {
 		let fps = (config.framerate.numerator(), config.framerate.denominator());
 		let mut codec = kodecs_h264::encode::Config::new(config.width, config.height, fps);
 		codec.rate = Rate::Variable { bitrate: rate };
+		let threads = threads(config.width, config.height, config.framerate, available);
+		codec.threads = threads;
 		let encoder = Encoder::new(codec).map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 init: {e}")))?;
 		let requested = config.preset;
 		Ok(Self {
 			encoder,
+			threads,
 			ready: VecDeque::new(),
 			// kodecs-h264 is synchronous, IP-only, and emits one access unit per
 			// submitted frame. It has no effort control, so report the effective
@@ -101,6 +123,7 @@ impl KodecsH264 {
 				frame_interval = ?self.frame_interval,
 				width = i420.width(),
 				height = i420.height(),
+				threads = self.threads,
 				"kodecs-h264 software encoding is slower than real time; use a smaller size, a hardware encoder, or a build with the `openh264` feature"
 			);
 		}

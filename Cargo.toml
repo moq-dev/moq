@@ -120,7 +120,7 @@ klaw = "0.6.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 # default-features off so bitstream-only users (`moq-mux`) and decode-only builds
 # (`moq-video` without `kodecs-h264-encode`) don't pull the pure-Rust encoder.
-kodecs-h264 = { version = "0.5.1", default-features = false }
+kodecs-h264 = { version = "0.6.0", default-features = false }
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.4.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
