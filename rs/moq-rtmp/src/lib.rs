@@ -38,8 +38,7 @@
 //! server, and [`Publish::forward`] accepts a client's publish into an origin while
 //! relaying its audio, video, and AMF0 script data messages (enhanced-RTMP multitrack
 //! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
-//! codecs and framing. A data message [`kodecs_rtmp`] cannot decode as AMF0 (an AMF3 body, or
-//! AMF0 values such as dates and long strings) ends the publish, as it does for [`Publish::accept`].
+//! codecs and framing. AMF3 data messages are not relayed.
 //! [`Publish::forward_with`] picks whether the remote outlives a failure of the local broadcast.
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
@@ -73,10 +72,10 @@ mod error;
 mod flv;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
+mod link;
 mod metadata;
 mod receive;
 mod server;
-mod session;
 
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);

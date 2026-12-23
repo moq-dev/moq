@@ -1,68 +1,71 @@
 use super::*;
+use crate::link::wire;
 
+/// What a remote sends that means nothing here is traced by its code alone.
 #[tokio::test(start_paused = true)]
 #[tracing_test::traced_test]
-async fn ignored_events_trace_only_the_kind() {
-	let command = || {
-		ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableAmf0Command {
-			command_name: "private-command-marker".into(),
-			transaction_id: 1.0,
-		})
-	};
+async fn ignored_messages_trace_only_the_code() {
+	let input = [
+		wire::command("private-command-marker", &[]),
+		wire::status("status", "NetStream.Play.Ignored"),
+		wire::status("status", "NetStream.Play.Stop"),
+	]
+	.concat();
 	let (stream, _peer) = tokio::io::duplex(1024);
-	let mut client = Client {
-		capabilities: Capabilities::default(),
-		stream,
-		session: ClientSession::new(ClientSessionConfig::new()),
-		work: VecDeque::new(),
-		app: "live".into(),
-		metadata: crate::metadata::Dropped::new("trace"),
-	};
+	let (_server, mut player) = wire::play();
+	player.io().read(&input).unwrap();
 	let origin = moq_tokio::origin::spawn();
 	let mut publisher = Publisher::new(&origin, "trace", Default::default()).unwrap();
-	let stop = moq_mux::Stop::default();
-	client.pull_results([command()], &mut publisher, &stop).await.unwrap();
+	let mut link = Link::new(stream);
+	pull_media(&mut link, &mut player, &mut publisher, &moq_mux::Stop::default())
+		.await
+		.unwrap();
 
-	let video = ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived {
-		timestamp: RtmpTimestamp::new(0),
-		data: Bytes::from_static(b"private-media-marker"),
-	});
+	let (mut client, _server) = wire::publish();
+	let input = [
+		wire::command("private-command-marker", &[]),
+		wire::status("status", "NetStream.Publish.Ignored"),
+	]
+	.concat();
+	client.io().read(&input).unwrap();
 	let mut forward = Forward {
-		stream: client.stream,
-		session: client.session,
-		work: [command(), video].into(),
-		buffer: Box::default(),
+		link,
+		publisher: client,
 		failed: false,
 	};
 	forward.flush().await.unwrap();
 
-	assert!(!logs_contain("private-command-marker"));
-	assert!(!logs_contain("private-media-marker"));
-	assert!(logs_contain("during pull kind=\"UnhandleableAmf0Command\""));
-	assert!(logs_contain("during forward kind=\"UnhandleableAmf0Command\""));
-	assert!(logs_contain("during forward kind=\"VideoDataReceived\""));
+	assert!(!logs_contain("private-"));
+	assert!(logs_contain("during pull code=NetStream.Play.Ignored"));
+	assert!(logs_contain("during publish code=NetStream.Publish.Ignored"));
 }
 
-/// Of the descriptions ahead of the acceptance, the last one stating a rate is read, and every other
-/// counts as discarded.
+/// A send dropped halfway is resumed by the next one, so the remote reads whole messages.
 #[tokio::test(start_paused = true)]
-async fn the_last_usable_description_is_kept() {
-	let described = |framerate| {
-		let mut metadata = kodecs_rtmp::sessions::StreamMetadata::new();
-		metadata.video_frame_rate = Some(framerate);
-		ClientSessionResult::RaisedEvent(ClientSessionEvent::StreamMetadataReceived { metadata })
+async fn a_cancelled_send_resumes() {
+	let (stream, mut remote) = tokio::io::duplex(16);
+	let (publisher, mut server) = wire::publish();
+	let mut forward = Forward {
+		link: Link::new(stream),
+		publisher,
+		failed: false,
 	};
-	let accepted = ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted);
-	let (stream, _peer) = tokio::io::duplex(1024);
-	let mut client = Client {
-		capabilities: Capabilities::default(),
-		stream,
-		session: ClientSession::new(ClientSessionConfig::new()),
-		work: [described(25.0), described(30.0), described(0.0), accepted].into(),
-		app: "live".into(),
-		metadata: crate::metadata::Dropped::new("described"),
-	};
-	client.await_event(Direction::Play).await.unwrap();
-	assert_eq!(client.work, [described(30.0)]);
-	assert_eq!(client.metadata.count, 2);
+	let messages = [1, 2].map(|byte| Message::new(MessageKind::Audio, vec![byte; 100].into(), u32::from(byte)));
+	let cancelled = kio::clock::timeout(Duration::from_secs(1), forward.send(&messages[0])).await;
+	assert!(cancelled.is_err(), "the pipe holds the whole message");
+
+	let reader = tokio::spawn(async move {
+		let mut received = Vec::new();
+		tokio::io::AsyncReadExt::read_to_end(&mut remote, &mut received)
+			.await
+			.unwrap();
+		received
+	});
+	forward.send(&messages[1]).await.unwrap();
+	drop(forward);
+	server.io().read(&reader.await.unwrap()).unwrap();
+	for message in messages {
+		let received = server.poll_message(Duration::ZERO).unwrap().and_then(Message::received);
+		assert_eq!(received, Some(message));
+	}
 }

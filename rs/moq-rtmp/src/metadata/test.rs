@@ -29,7 +29,6 @@ fn only_stated_rates_reach_the_importer() {
 	}
 	assert!(parse(&data("onCuePoint", false)).is_none());
 	assert!(parse(b"\x02\x00").is_none());
-	assert!(Rates::of(&StreamMetadata::new()).is_none());
 }
 
 /// The script tag stating `value` for every rate, as an encoder's own message leads to.
@@ -56,8 +55,4 @@ fn a_rate_keeps_its_precision() {
 	for value in [f64::INFINITY, f64::NAN, -1.0, 0.0] {
 		assert!(restated(value).is_none(), "{value}");
 	}
-	// The client session saturates a rate past its integers instead.
-	let mut metadata = StreamMetadata::new();
-	metadata.video_bitrate_kbps = Some(u32::MAX);
-	assert!(Rates::of(&metadata).is_none());
 }

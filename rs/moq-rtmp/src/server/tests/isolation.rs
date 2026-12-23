@@ -78,7 +78,7 @@ async fn a_hangup_before_open_resolves_closed() {
 #[tokio::test(start_paused = true)]
 async fn open_yields_what_closed_read() {
 	let (mut publish, mut client) = pending().await;
-	client.write_all(&crate::metadata::cue_point_packet()).await.unwrap();
+	client.write_all(&wire::cue_point()).await.unwrap();
 	let watched = kio::clock::timeout(Duration::from_secs(1), publish.closed()).await;
 	assert!(watched.is_err(), "the client is still there: {watched:?}");
 
@@ -93,7 +93,7 @@ async fn open_yields_what_closed_read() {
 #[tokio::test(start_paused = true)]
 async fn forward_relays_what_closed_read() {
 	let (mut publish, mut client) = pending().await;
-	client.write_all(&crate::metadata::cue_point_packet()).await.unwrap();
+	client.write_all(&wire::cue_point()).await.unwrap();
 	let watched = kio::clock::timeout(Duration::from_secs(1), publish.closed()).await;
 	assert!(watched.is_err(), "the client is still there: {watched:?}");
 
@@ -116,7 +116,7 @@ async fn forward_relays_what_closed_read() {
 #[tokio::test(start_paused = true)]
 async fn a_client_flooding_before_open_resolves_closed() {
 	let (mut publish, mut client) = pending().await;
-	client.write_all(&[0; READ_BUFFER + 1]).await.unwrap();
+	client.write_all(&wire::cue_point().repeat(1000)).await.unwrap();
 	for _ in 0..2 {
 		let err = publish.closed().await;
 		assert!(err.to_string().contains(&format!("sent {READ_BUFFER} bytes")), "{err}");

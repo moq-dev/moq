@@ -38,6 +38,11 @@ impl From<std::io::Error> for Error {
 }
 
 impl Error {
+	/// An RTMP connection or call on it that failed.
+	pub(crate) fn rtmp(err: kodecs_rtmp::Error) -> Self {
+		Error::Session(err.to_string())
+	}
+
 	/// A session failure, from the internal error that describes it.
 	pub(crate) fn session(err: anyhow::Error) -> Self {
 		Error::Session(err.to_string())
