@@ -29,7 +29,10 @@ cd "$(git rev-parse --show-toplevel)"
 targets=(aarch64-apple-darwin x86_64-pc-windows-msvc)
 
 # The dev shell's compiler plus those targets' std, pinned in flake.nix.
-sysroot=$(nix build --no-link --print-out-paths .#rust-cross)
+# Root the toolchain so a store collection cannot delete it between runs.
+# mbx may have evicted the directory a `target` symlink points to, so create that.
+mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-cross" --print-out-paths .#rust-cross)
 export PATH="$sysroot/bin:$PATH"
 # Put the Cargo shim `mbx setup` installs back in front, as the dev shell
 # does, so the build stays cached.

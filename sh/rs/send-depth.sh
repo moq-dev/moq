@@ -32,7 +32,10 @@ if ! command -v nix >/dev/null 2>&1; then
     echo "rs: nix is missing; skipping send-depth, which needs the flake's pinned nightly" >&2
     exit 0
 fi
-send_sysroot=$(nix build --no-link --print-out-paths .#rust-nightly)
+# Root the toolchain so a store collection cannot delete it between runs.
+# mbx may have evicted the directory a `target` symlink points to, so create that.
+mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+send_sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-nightly" --print-out-paths .#rust-nightly)
 
 # Nix puts its pinned stable compiler first; cargo and rustc must both be nightly.
 export PATH="$send_sysroot/bin:$PATH"
