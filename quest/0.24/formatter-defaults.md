@@ -71,7 +71,3 @@ evaluation and committing to Biome).
 
 - [Upgrade Bun to 1.5 and enable incremental `bun check -i`](/quest/0.24/bun-1-5.md) -
   Bun 1.5 ships stable `bun lint` and `bun fmt` in the dev shell
-
-## Related
-
-- [Typecheck with bun check](/quest/0.22.0/bun-check.md) - the same Bun toolchain
