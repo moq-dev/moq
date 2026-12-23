@@ -626,6 +626,13 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
+	/// Reports what the transport took, by byte, and then the records assembled before a reset as
+	/// they go out, since a reset no longer takes those back.
+	fn observe_acks(&self, offset: &send::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		let mut state = self.inner.lock();
+		state.conn.send_stream(self.id).observe_acks(*offset, report);
+	}
+
 	/// What has yet to go into a record. An assembled record reaches the link unless the
 	/// connection fails, so a reset no longer takes it back, even while its flush is pending.
 	fn unsent(&self, offset: &send::Offset) -> u64 {

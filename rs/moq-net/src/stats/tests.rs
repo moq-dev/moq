@@ -1546,7 +1546,7 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 		audio.meter().datagram(7);
 		let mut delegated = video.meter().with_group();
 		let mut delivery = Delivery::new(delegated.delegate());
-		delivery.frame(0, 5, None);
+		delivery.frame(0, 5, None, false);
 		delivery.deliver(5);
 		drop((subscriptions, reading, meter, delegated, delivery));
 		let kept = ctx.tracks().len();
