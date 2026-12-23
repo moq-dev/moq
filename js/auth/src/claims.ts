@@ -10,6 +10,7 @@ import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
 	AccessSchema,
+	boundedList,
 	decodeGrants,
 	paths,
 	readPrefixes,
@@ -30,6 +31,9 @@ export function prefixes(texts: readonly string[] | undefined): Prefixes {
 	return Prefixes.parse(texts ?? []);
 }
 
+// A legacy `put`/`get` list, before its slashes are normalized.
+const LegacyListSchema = z.array(z.string()).check(boundedList);
+
 /**
  * The fields of a key's scope as the wire spells them, before {@link ScopeSchema} reads them.
  * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
@@ -44,9 +48,9 @@ export const ScopeWireSchema = z.strictObject({
 	/** Prefixes this key may grant to subscribers, relative to `root`. */
 	subscribe: z.optional(WirePrefixListSchema),
 	/** Legacy spelling of `publish`, read as the same prefixes. */
-	put: z.optional(z.array(z.string())),
+	put: z.optional(LegacyListSchema),
 	/** Legacy spelling of `subscribe`, read as the same prefixes. */
-	get: z.optional(z.array(z.string())),
+	get: z.optional(LegacyListSchema),
 });
 
 /**
@@ -143,7 +147,7 @@ const IgnoredFields = {
 };
 
 // Legacy `put`/`get` took one prefix or a list.
-const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
+const LegacyPrefixListSchema = z.union([z.string(), LegacyListSchema]);
 
 /**
  * The fields of a token's payload as the wire spells them, before {@link ClaimsSchema} reads them.

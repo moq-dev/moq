@@ -66,6 +66,10 @@ function isSegment(segment: string): boolean {
 	return /^(?:[^\\/]|\\[\\/])*$/.test(segment);
 }
 
+// The most texts `Prefixes.parse` reads, matching what Rust's `Prefixes` deserializes. Rooting a
+// set copies the root into each member, so this bounds what a grant can make us copy.
+const MAX_LISTED = 1024;
+
 // The most segments a prefix may have, matching the path limit on the wire.
 const MAX_SEGMENTS = 32;
 
@@ -280,9 +284,17 @@ export class Prefixes implements Iterable<Prefix> {
 		return new Prefixes([Prefix.all()]);
 	}
 
-	/** Parse each text as a {@link Prefix} into one set. Throws {@link InvalidPrefix}. */
+	/**
+	 * Parse each text as a {@link Prefix} into one set. Throws {@link InvalidPrefix}, or a
+	 * `RangeError` for more than 1,024 texts.
+	 */
 	static parse(texts: Iterable<string>): Prefixes {
-		return new Prefixes(Array.from(texts, (text) => Prefix.parse(text)));
+		const prefixes: Prefix[] = [];
+		for (const text of texts) {
+			if (prefixes.length === MAX_LISTED) throw new RangeError(`more than ${MAX_LISTED} prefixes`);
+			prefixes.push(Prefix.parse(text));
+		}
+		return new Prefixes(prefixes);
 	}
 
 	/**

@@ -19,20 +19,29 @@ import type { Claims } from "./claims.ts";
 export const MAX_SEGMENTS = 32;
 
 /**
+ * Refuses a list of more than 1,024 prefixes, counted as listed. Placing a list beneath its root
+ * copies the root into each member, so this bounds that copying. Mirrors `MAX_PREFIXES` in the
+ * Rust crate's `wire.rs`.
+ */
+export const boundedList = z.maxLength(1024, "more than 1024 prefixes");
+
+/**
  * A list of prefix texts, each validated by `Prefix.parse`. A member holding a `*` is refused
  * with the prefix that replaces it, since a grant takes no wildcard.
  */
-export const PrefixListSchema = z.array(
-	z.string().check(
-		z.superRefine((text, ctx) => {
-			try {
-				Prefix.parse(text);
-			} catch (error) {
-				ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
-			}
-		}),
-	),
-);
+export const PrefixListSchema = z
+	.array(
+		z.string().check(
+			z.superRefine((text, ctx) => {
+				try {
+					Prefix.parse(text);
+				} catch (error) {
+					ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
+				}
+			}),
+		),
+	)
+	.check(boundedList);
 
 /**
  * TEMPORARY MIGRATION: the prefix a grant member names, as releases before 0.22 spell it.
@@ -76,23 +85,25 @@ function written(texts: readonly string[]): string[] {
  * TEMPORARY MIGRATION (see {@link readPrefix}): a prefix list as a token, key scope, or grant
  * spells it, read as its prefixes.
  */
-export const WirePrefixListSchema = z.array(
-	z.pipe(
-		z.string(),
-		z.transform((text, ctx) => {
-			try {
-				return readPrefix(text).text;
-			} catch (error) {
-				ctx.issues.push({
-					code: "custom",
-					message: error instanceof Error ? error.message : String(error),
-					input: text,
-				});
-				return text;
-			}
-		}),
-	),
-);
+export const WirePrefixListSchema = z
+	.array(
+		z.pipe(
+			z.string(),
+			z.transform((text, ctx) => {
+				try {
+					return readPrefix(text).text;
+				} catch (error) {
+					ctx.issues.push({
+						code: "custom",
+						message: error instanceof Error ? error.message : String(error),
+						input: text,
+					});
+					return text;
+				}
+			}),
+		),
+	)
+	.check(boundedList);
 
 /**
  * A time in whole unix seconds, from the epoch to the last second the Rust crate's clock

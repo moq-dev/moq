@@ -159,6 +159,18 @@ fn serde_round_trips_reduced_and_refuses_wildcards() {
 	assert!(err.contains("`a` covers"), "{err}");
 }
 
+/// Counted as listed, before reducing, so both languages refuse the same lists.
+#[test]
+fn serde_bounds_the_prefixes_listed() {
+	let read = |count: usize| {
+		let texts: Vec<_> = (0..count).map(|i| format!("a{}", i / 2)).collect();
+		serde_json::from_value::<Prefixes>(serde_json::json!(texts))
+	};
+	assert_eq!(read(1024).unwrap().len(), 512);
+	let err = read(1025).unwrap_err().to_string();
+	assert!(err.contains("more than 1024 prefixes"), "{err}");
+}
+
 #[test]
 fn normalizes_a_path_it_is_asked_about() {
 	let accent = prefix("é");

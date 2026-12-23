@@ -127,7 +127,7 @@ Cap a session's publish or subscribe bandwidth (in bits per second) by replacing
 
 ### Path matching
 
-Grants are path prefixes relative to `root` (`foo` covers `foo` and `foo/bar`, not `foobar`; `""` covers everything). Wildcards like `*` or `**` are rejected in CLI flags and relay config.
+Grants are path prefixes relative to `root` (`foo` covers `foo` and `foo/bar`, not `foobar`; `""` covers everything). Wildcards like `*` or `**` are rejected in CLI flags and relay config. Each list in a token, key scope, or grant holds at most 1,024 prefixes; a longer one is refused.
 
 A client's dialed URL path sets its **session root**; all broadcast names are relative to it. For a grant allowing `demo`:
 
