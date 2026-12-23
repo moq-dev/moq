@@ -22,8 +22,8 @@ pub struct Args {
 	#[usage(name = "webrtc-connect", long = "connect", value_name = "URL", group = "webrtc-mode")]
 	pub connect: Option<Url>,
 
-	/// Bind an HTTP listener for WHIP/WHEP, scoped to the single `--broadcast`
-	/// (peers reach it at `http://host:port/<broadcast>`).
+	/// Bind an HTTP listener for WHIP/WHEP, serving exactly the `--broadcast`
+	/// at `http://host:port/<broadcast>`.
 	#[usage(name = "webrtc-listen", long = "listen", value_name = "ADDR", group = "webrtc-mode")]
 	pub listen: Option<SocketAddr>,
 
@@ -58,39 +58,45 @@ pub struct Listen {
 
 /// WHIP server: accept incoming WebRTC publishes into the Origin as `target.name` (import).
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
-	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
 	let stop = target.ingest.stop.clone();
-	let router = server.publish_router(publisher, target.ingest, None);
+	let router = whip_router(&server, target)?;
 	let result = crate::moq::until_stopped(&stop, serve(router, "WHIP", listen)).await;
 	stop.stop();
 	server.wait_ingests().await;
 	result.unwrap_or(Ok(()))
 }
 
-/// WHEP server: serve WebRTC plays of `name` from the Origin (export). Its catalog may reference
-/// tracks in any broadcast the Origin reaches, which are not themselves served.
+/// WHEP server: serve WebRTC plays of exactly `name` from the Origin (export). Its catalog may
+/// reference tracks in any broadcast the Origin reaches, which are not themselves served.
 pub async fn listen_export(origin: moq_net::origin::Consumer, name: String, listen: Listen) -> anyhow::Result<()> {
-	let scope = moq_net::Prefixes::from(
-		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
-	);
+	let server = bind(&listen).await?;
+	serve(whep_router(&server, origin, &name)?, "WHEP", listen).await
+}
+
+/// A WHIP router whose peers can publish exactly `target.name`, and nothing beneath it.
+fn whip_router(server: &moq_webrtc::Server, target: ImportTarget) -> anyhow::Result<axum::Router> {
+	let ImportTarget { origin, name, ingest } = target;
+	let path = moq_net::Path::new(&name).with_context(|| format!("invalid broadcast name `{name}`"))?;
+	let publisher = origin
+		.scope_exact("", &[path])
+		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
+	Ok(server.publish_router(publisher, ingest, None))
+}
+
+/// A WHEP router whose peers can play exactly `name`, and nothing beneath it.
+fn whep_router(
+	server: &moq_webrtc::Server,
+	origin: moq_net::origin::Consumer,
+	name: &str,
+) -> anyhow::Result<axum::Router> {
+	let path = moq_net::Path::new(name).with_context(|| format!("invalid broadcast name `{name}`"))?;
 	let subscriber = origin
-		.scope("", &scope)
+		.scope_exact("", &[path])
 		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
 	let mut config = moq_webrtc::server::whep::Config::new(subscriber);
 	config.references = Some(origin);
-	let server = bind(&listen).await?;
-	serve(server.whep_router(config), "WHEP", listen).await
-}
-
-/// Restrict a producer to the single broadcast `name` so a WHIP peer can only publish it.
-fn scope_producer(origin: &moq_net::origin::Producer, name: &str) -> anyhow::Result<moq_net::origin::Producer> {
-	let scope = moq_net::Prefixes::from(
-		moq_net::Prefix::try_from(name).with_context(|| format!("invalid broadcast name `{name}`"))?,
-	);
-	origin
-		.scope("", &scope)
-		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))
+	Ok(server.whep_router(config))
 }
 
 /// WHEP client: pull a remote broadcast into the Origin under `target.name` (import),
@@ -154,43 +160,4 @@ async fn serve(router: axum::Router, role: &str, listen: Listen) -> anyhow::Resu
 }
 
 #[cfg(test)]
-mod tests {
-	use futures::FutureExt;
-
-	use super::*;
-
-	/// A WHEP pull keeps its broadcast hidden while the session negotiates, since nothing has
-	/// published its catalog yet, and never announces a pull that fails before then.
-	#[tokio::test]
-	async fn a_whep_pull_hides_its_broadcast_until_the_catalog_exists() {
-		kio::clock::host_time(); // real sockets
-		let origin = moq_tokio::origin::spawn();
-		let consumer = origin.consume();
-		let mut announced = consumer.announced();
-		// A WHEP endpoint that takes the offer and never answers it.
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let url = format!("http://{}/whep", listener.local_addr().unwrap())
-			.parse()
-			.unwrap();
-		let target = ImportTarget {
-			origin,
-			name: "pulled".to_string(),
-			ingest: moq_mux::Ingest::default(),
-		};
-		let pull = tokio::spawn(connect_import(target, url, moq_net::Identity::random()));
-
-		let (offer, _) = listener.accept().await.unwrap();
-		assert!(
-			announced.next().now_or_never().is_none(),
-			"announced before the catalog exists"
-		);
-
-		drop(offer);
-		pull.await.unwrap().expect_err("the endpoint hung up without an answer");
-		// The origin ends with the pull, so the only announcement left would be the pull's.
-		assert!(
-			announced.next().now_or_never().flatten().is_none(),
-			"announced a failed pull"
-		);
-	}
-}
+mod test;

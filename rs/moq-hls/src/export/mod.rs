@@ -459,6 +459,12 @@ impl Broadcaster {
 		Arc::ptr_eq(&self._guard, &other._guard)
 	}
 
+	/// Whether the broadcast ever delivered a catalog.
+	#[cfg(feature = "server")]
+	pub(crate) fn is_catalogued(&self) -> bool {
+		self.renditions.is_catalogued()
+	}
+
 	/// How many clones of this broadcaster are alive.
 	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn clones(&self) -> usize {

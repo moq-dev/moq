@@ -19019,6 +19019,11 @@ rec {
             features = [ "test-util" ];
           }
           {
+            name = "tower";
+            packageId = "tower";
+            features = [ "util" ];
+          }
+          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
           }

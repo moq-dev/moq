@@ -19,7 +19,9 @@ moq --connect https://relay.example.com/anon --broadcast cam.hang import webrtc 
 moq --connect https://relay.example.com/anon --broadcast cam.hang export webrtc --listen '[::]:8080'
 ```
 
-Endpoints serve at `http://host:8080/<broadcast>` (put a TLS proxy in front for HTTPS clients; pass `--cors-origin` for cross-origin browsers). Its catalog may play tracks from any broadcast the `moq` session can read, without serving those over HTTP.
+Endpoints serve exactly the `--broadcast` you name, at `http://host:8080/<broadcast>`, not those beneath it (put a TLS proxy in front for HTTPS clients; pass `--cors-origin` for cross-origin browsers).
+
+An exported catalog may play tracks from any broadcast within the root the `moq` session dialed that it can read, without serving those over HTTP. If you don't trust the publisher, dial its own root (`--connect https://relay.example.com/<publisher>`), so its catalog can only name its own broadcasts.
 
 - **Codecs**: Opus, H.264, H.265, VP8, VP9, and AV1 in both directions. WHEP plays the best enabled compatible rendition whose broadcast is reachable, falls back when it goes away, and switches up at a keyframe when a better one arrives.
 - **Networking**: all sessions share one UDP port (`--udp-bind`, OS-picked by default). Behind NAT, set `--public-addr <ip:port>` to advertise the forwarded address.

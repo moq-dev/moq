@@ -275,11 +275,13 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 	Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("invalid HLS playlist path: {}", absolute.display()))
 }
 
-/// Serve HLS and DASH over HTTP for the single broadcast `name` (reached at
-/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`); other broadcasts in the
-/// Origin are not served, though its catalog may reference or include any of them. Only one catalog is read: the format `catalog` names, else the one
-/// `name`'s suffix picks (Hang by default). A recording waits for the broadcast to be served, unless `stop` is
-/// cancelled first.
+/// Serve HLS and DASH over HTTP for exactly the broadcast `name`, reached at
+/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`. No other broadcast is served by request, not
+/// even one beneath `name`, though its catalog may reference or include any broadcast the Origin
+/// reaches, which plays under `name`.
+///
+/// Only one catalog is read: the format `catalog` names, else the one `name`'s suffix picks (Hang
+/// by default). A recording waits for the broadcast to be served, unless `stop` is cancelled first.
 pub async fn export(
 	origin: moq_net::origin::Consumer,
 	args: ExportArgs,
@@ -287,21 +289,13 @@ pub async fn export(
 	catalog: Option<moq_mux::catalog::CatalogFormat>,
 	stop: CancellationToken,
 ) -> anyhow::Result<()> {
-	let scope = moq_net::Prefixes::from(
-		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
-	);
-	let scoped = origin
-		.scope("", &scope)
-		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
-
-	let mut config = moq_hls::server::Config::default();
-	config.export.window = args.window.into();
-	config.export.catalog_format = catalog;
-	config.references = Some(origin);
-
+	let path = moq_net::Path::new(&name).with_context(|| format!("invalid broadcast name `{name}`"))?;
+	let mut config = moq_hls::export::Config::default();
+	config.window = args.window.into();
+	config.catalog_format = catalog;
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config);
+	let server = server(&origin, &path, config)?;
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -331,11 +325,10 @@ pub async fn export(
 		};
 		// Wait for a covering route rather than asking on the spot: a recording started beside
 		// its publisher, or over a session that discovers only watched paths, sees no route yet.
-		let path = moq_net::Path::new(&name)?;
 		let format = catalog
 			.or_else(|| moq_mux::catalog::CatalogFormat::detect(&name))
 			.unwrap_or_default();
-		if crate::follow::serving(&scoped, path, format, stop.cancelled_owned())
+		if crate::follow::serving(&origin, path, format, stop.cancelled_owned())
 			.await?
 			.is_none()
 		{
@@ -352,6 +345,20 @@ pub async fn export(
 		Some(serving) => tokio::try_join!(serving, recording).map(|_| ()),
 		None => recording.await,
 	}
+}
+
+/// A server answering for exactly `name`, whose catalog may draw on anything `origin` reaches.
+fn server(
+	origin: &moq_net::origin::Consumer,
+	name: &moq_net::Path,
+	export: moq_hls::export::Config,
+) -> anyhow::Result<moq_hls::Server> {
+	let served = origin
+		.scope_exact("", std::slice::from_ref(name))
+		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
+	let mut config = moq_hls::server::Config::from(export);
+	config.references = Some(origin.clone());
+	Ok(moq_hls::Server::new(served, config))
 }
 
 /// Bind the HLS listener, returning the server to run.
@@ -375,6 +382,9 @@ fn serve(
 	tracing::info!(%listen, "serving HLS");
 	Ok(crate::web::serve(listener, app, tls))
 }
+
+#[cfg(test)]
+mod served_test;
 
 #[cfg(test)]
 pub(crate) mod test {

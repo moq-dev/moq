@@ -21,6 +21,7 @@ moq --connect https://relay.example.com/anon --broadcast event.hang \
 ```
 
 - **Encryption**: set `MOQ_SRT_PASSPHRASE` (10–79 UTF-8 bytes) or `--passphrase` for AES encryption (AES-128 by default). `--pbkeylen 16|24|32` (`MOQ_SRT_PBKEYLEN`) sets the AES key length in bytes: a `--connect` dial encrypts with it (or `?pbkeylen=` in its URL), while a `--listen` listener refuses callers with a shorter key.
+- **Untrusted publishers**: a listener bridges only the `--broadcast` you name, whatever resource the stream ID names, but an exported catalog may play tracks from any broadcast within the root the `moq` session dialed that it can read. If you don't trust the publisher, dial its own root (`--connect https://relay.example.com/<publisher>`), so its catalog can only name its own broadcasts.
 - **Modes**: default mode demuxes MPEG-TS into tracks (use `--program <num|all>` for MPTS). Pass `--passthrough` at both ends to relay raw 188-byte packets (scrambled streams, full MPTS) unmodified. It drops packets before the first group and any that miss their release time.
 
 ## Timing and reconnects

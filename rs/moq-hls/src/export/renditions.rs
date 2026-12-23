@@ -645,6 +645,12 @@ impl Producer {
 		settled
 	}
 
+	/// Whether a catalog was ever read.
+	#[cfg(feature = "server")]
+	pub(crate) fn is_catalogued(&self) -> bool {
+		self.state.read().sync.is_some()
+	}
+
 	/// Ready once a catalog was read, or the set closed.
 	pub(crate) fn poll_catalogued(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
