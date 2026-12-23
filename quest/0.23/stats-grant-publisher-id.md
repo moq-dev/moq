@@ -40,7 +40,3 @@ Public API: additive `Grant.publisher` in `moq-auth` / `@moq/auth` and `SessionI
 ## Closes
 
 - [#11963](https://github.com/moq-dev/moq/issues/11963)
-
-## Related
-
-- [Let an auth server attach metadata to a connection](/quest/0.22.x/kixel-net/grant-metadata.md) - generic grant metadata, which relays never interpret and keep out of stats, so it does not replace `Grant.publisher`

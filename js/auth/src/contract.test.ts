@@ -267,6 +267,29 @@ test("a tunnel-only grant is useful, spelled as the Rust crate writes it", () =>
 	}
 });
 
+test("grant metadata passes through as given, and a refusal never echoes it", () => {
+	const metadata = JSON.parse('{"user":"alice","__proto__":"kept"}');
+	expect(JSON.stringify(GrantSchema.parse({ publish: [""], metadata }))).toBe(
+		'{"publish":["**"],"metadata":{"user":"alice","__proto__":"kept"}}',
+	);
+	// A relay that predates the field refuses even an empty set, so parsing drops it.
+	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: ["**"] });
+
+	for (const bad of [
+		"secret",
+		["secret"],
+		{ secret: 7 },
+		{ "": "secret" },
+		{ user: "secret\n" },
+		// Lone surrogates, which only pair up once joined.
+		{ "secret\ud83d": "\ude00" },
+	]) {
+		const { error } = GrantSchema.safeParse({ publish: [""], metadata: bad });
+		expect(error?.message).toContain("metadata must be");
+		expect(error?.message).not.toContain("secret");
+	}
+});
+
 test("a grant with a field the relay does not know is refused", () => {
 	for (const extra of [{ publish_rate: 8000 }, { upstream: true }, { future: {} }, { link: "downstream" }]) {
 		expect(GrantSchema.safeParse({ publish: [""], ...extra }).success).toBe(false);

@@ -25,7 +25,7 @@ With `[auth] url`, the relay POSTs JSON to your auth server on each session even
 - **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential.
 - **`end`**: sent on close with duration, close reason, and byte counts.
 
-A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`, and `link` (`"peer"` or `"upstream"` for cluster relays). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
+A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`, [`metadata`](#connection-metadata), and `link` (`"peer"` or `"upstream"`, for other relays only). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
 
 ```toml
 [auth]
@@ -48,6 +48,23 @@ The relay holds and revalidates these, but MoQ sessions carry no tunnels yet, so
 - `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.
 - Relays up to 0.22.4 do not know these fields: 0.22 releases refuse a grant naming one, and older ones ignore it. Send them only when the request's `relay` names a release that has them.
 - Only an auth server or an embedded decider can grant these, not JWT claims, key scopes, or `--auth-public`.
+
+### Connection metadata
+
+A grant can say who the connection belongs to, as text entries your auth server chooses:
+
+```json
+{ "dial": ["svc"], "metadata": { "user": "alice", "session": "00ff" } }
+```
+
+Whoever accepts a tunnel will receive the entries of the connection that dialed it, once relays carry tunnels. Until then, they only appear in the relay's debug logs. The relay never interprets them or adds its own.
+
+- Never put a credential in metadata, such as a bearer token or private key: services and logs would hold something they could use. Send the token's ID or the facts it proved.
+- Missing metadata means the connection is unidentified. A service never reads it as internal or trusted.
+- Copy the request's `id` in to match a tunnel's logs on every relay to the connection that opened it.
+- Trim it before answering: at most 64 entries and 4,096 UTF-8 bytes of keys and values, with no empty key or control character. Anything else refuses the session, and on `revalidate` ends that credential, media included.
+- When several credentials cover a tunnel, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels.
+- Relays up to 0.22.4 do not know this field, and 0.22 releases refuse a grant with it. Check the request's `relay` before sending it.
 
 ### Push
 
@@ -174,6 +191,8 @@ tier = "affiliate-a"
 publish = []
 subscribe = []
 ```
+
+`link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial`, trusts it on who opened the tunnels it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.
 
 The relay checks a client's certificate chain once, at the handshake, and every admission on that connection uses the result. `tls.chain` lists the SHA-256 hashes from the leaf up to your root, and `tls.expires` is when the first of them ends (the root's own dates don't count). The relay refuses anything new on the connection from that moment, and `moq auth serve` ends the session's grant then too.
 

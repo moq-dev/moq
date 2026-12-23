@@ -1,4 +1,6 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use futures::{
 	FutureExt, StreamExt,
@@ -7,7 +9,7 @@ use futures::{
 };
 use moq_net::{SessionError, auth, setup::Role};
 
-use super::{Caps, Ended, Grant, Granted, Pacer, Source, Verdict, caps, lease};
+use super::{Caps, Ended, Grant, Granted, Pacer, Source, Verdict, caps, lease, metadata};
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
@@ -41,21 +43,26 @@ pub(super) struct Refresh {
 	/// How many waiting tokens survived the last prune: pruning again only once the
 	/// queue doubles keeps a push amortized O(1).
 	survivors: usize,
+	/// The next credential's ID, taken when the client presents it, so IDs keep that order
+	/// however late the decider answers.
 	next: u64,
 	/// What holds the connection to the union's caps, or `None` on a transport that
 	/// cannot, where every capped credential is refused.
 	pacer: Option<Pacer>,
 	/// The caps of the union of every live credential, which the connection holds.
 	caps: Caps,
+	/// Each live credential's metadata, shared with the lease.
+	metadata: metadata::Live,
 }
 
 type Changes = FuturesUnordered<Abortable<BoxFuture<'static, (u64, Change, lease::Consumer)>>>;
 type Withdrawals = FuturesUnordered<Abortable<BoxFuture<'static, u64>>>;
-type Verified = (auth::Request, Result<lease::Consumer, super::Error>);
+type Verified = (u64, auth::Request, Result<lease::Consumer, super::Error>);
 type Settling = BoxFuture<'static, ()>;
 
 /// A token waiting for a verification slot.
 struct Waiting {
+	id: u64,
 	request: auth::Request,
 	facts: moq_auth::Request,
 	/// When its admission times out, counted from its arrival.
@@ -68,7 +75,7 @@ impl Waiting {
 	}
 }
 
-/// Keep the oldest credential in the refresh allocation. Empty AUTH requests
+/// Keep one credential in the refresh allocation, the oldest unless answers came out of order. Empty AUTH requests
 /// reuse the oldest unissued connection credential, even after a withdrawal.
 #[derive(Default)]
 struct Credentials {
@@ -104,7 +111,7 @@ impl Credentials {
 	}
 
 	fn insert(&mut self, id: u64, credential: Credential) {
-		// IDs increase and live updates mutate in place.
+		// Each ID is inserted once, and live updates mutate in place.
 		if self.first.is_none() {
 			self.first = Some((id, credential));
 		} else {
@@ -129,7 +136,10 @@ impl Credentials {
 struct Credential {
 	/// Only asks the decider to re-check: the armed watch owns the consumer it waits on.
 	consumer: lease::Consumer,
+	/// Whole until [`Refresh::insert`], so every check sees its metadata.
 	grant: Grant,
+	/// The grant's metadata once inserted: the one copy every tunnel it covers shares.
+	metadata: Arc<BTreeMap<String, String>>,
 	expires: Option<kio::clock::Instant>,
 	issued: Option<auth::Issued>,
 	initial: bool,
@@ -160,6 +170,7 @@ impl Credential {
 	fn new(consumer: lease::Consumer) -> Self {
 		let grant = consumer.grant();
 		Self {
+			metadata: Arc::default(),
 			expires: grant.deadline(),
 			consumer,
 			grant,
@@ -222,6 +233,7 @@ impl Refresh {
 			next: 0,
 			pacer: lease.pacer.clone(),
 			caps,
+			metadata: lease.metadata.clone(),
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
 		if !this.valid(&initial.grant) {
@@ -234,15 +246,22 @@ impl Refresh {
 		{
 			pacer.pace(caps);
 		}
-		this.insert(initial);
+		let id = this.present();
+		this.insert(id, initial);
 		this.authorize();
 		Ok(this)
 	}
 
-	/// Hold `credential` and arm its watches.
-	fn insert(&mut self, mut credential: Credential) {
+	/// The ID of a credential the client presents now.
+	fn present(&mut self) -> u64 {
 		let id = self.next;
 		self.next += 1;
+		id
+	}
+
+	/// Hold `credential`, presented as `id`, and arm its watches.
+	fn insert(&mut self, id: u64, mut credential: Credential) {
+		credential.metadata = Arc::new(std::mem::take(&mut credential.grant.metadata));
 		let consumer = credential.consumer.clone();
 		Self::arm_changes(&self.changes, id, &mut credential, consumer);
 		Self::arm_withdrawal(&self.withdrawals, id, &mut credential);
@@ -351,6 +370,9 @@ impl Refresh {
 		let dial = live().flat_map(|grant| grant.dial.iter().cloned()).collect();
 		let accept = live().flat_map(|grant| grant.accept.iter().cloned()).collect();
 		(self.admitted.dial, self.admitted.accept) = (dial, accept);
+		let mut newest: Vec<_> = self.credentials.iter().collect();
+		newest.sort_unstable_by_key(|&(&id, _)| Reverse(id));
+		(self.metadata).set((newest.into_iter()).map(|(_, held)| (&held.grant.dial, &held.metadata)));
 
 		// The last credential leaving ends the session, which needs no caps.
 		if self.credentials.is_empty() {
@@ -402,7 +424,8 @@ impl Refresh {
 			}
 			credential.initial = true;
 			credential.issued = Some(request.accept(credential.wire(self.role)));
-			self.insert(credential);
+			let id = self.present();
+			self.insert(id, credential);
 			self.authorize();
 			return;
 		}
@@ -425,7 +448,9 @@ impl Refresh {
 			self.waiting.retain(|waiting| !waiting.withdrawn());
 			self.survivors = self.waiting.len();
 		}
+		let id = self.present();
 		self.waiting.push_back(Waiting {
+			id,
 			request,
 			facts,
 			deadline: kio::clock::now().saturating_add(super::ATTACH_TIMEOUT),
@@ -447,6 +472,7 @@ impl Refresh {
 				continue;
 			}
 			let Waiting {
+				id,
 				request,
 				facts,
 				deadline,
@@ -479,7 +505,11 @@ impl Refresh {
 						(Err(super::timed_out()), Some(settling))
 					}
 				};
-				let verdict = request.closed().now_or_never().is_none().then_some((request, result));
+				let verdict = request
+					.closed()
+					.now_or_never()
+					.is_none()
+					.then_some((id, request, result));
 				(verdict, settling)
 			}));
 		}
@@ -556,7 +586,7 @@ impl Refresh {
 				Event::Verified(verdict, settling) => {
 					self.settling.extend(settling);
 					self.dispatch();
-					let Some((request, result)) = verdict else {
+					let Some((id, request, result)) = verdict else {
 						continue;
 					};
 					// Validate the exact snapshot that is issued, not a later read.
@@ -565,7 +595,10 @@ impl Refresh {
 						Ok(mut credential) => match self.refusal(&credential.grant) {
 							None => {
 								credential.issued = Some(request.accept(credential.wire(self.role)));
-								self.insert(credential);
+								if !credential.grant.metadata.is_empty() {
+									log(self.source.as_deref(), &credential.grant.metadata);
+								}
+								self.insert(id, credential);
 								self.authorize();
 							}
 							Some(refusal) => request.reject(SessionError::Unauthorized, refusal),
@@ -573,12 +606,17 @@ impl Refresh {
 						Err(err) => refuse(request, err),
 					}
 				}
-				Event::Changed(id, Change::Grant(grant), Some(consumer)) if self.valid(&grant) => {
+				Event::Changed(id, Change::Grant(mut grant), Some(consumer)) if self.valid(&grant) => {
 					let fresh = self.admitted.recheck(&grant).expect("checked by valid");
 					let credential = self.credentials.get_mut(&id).expect("observed credential");
 					credential.expires = grant.deadline();
 					if credential.initial {
 						self.stats.retag(fresh.tier, &fresh.label);
+					}
+					let metadata = std::mem::take(&mut grant.metadata);
+					if *credential.metadata != metadata {
+						log(self.source.as_deref(), &metadata);
+						credential.metadata = Arc::new(metadata);
 					}
 					credential.grant = *grant;
 					if let Some(issued) = &credential.issued {
@@ -624,6 +662,12 @@ impl Refresh {
 			}
 		}
 	}
+}
+
+/// Log an in-band credential's metadata, which nothing above debug level shows.
+fn log(source: Option<&Source>, metadata: &BTreeMap<String, String>) {
+	let id = source.map(|source| tracing::field::display(&source.request.id));
+	tracing::debug!(id, ?metadata, "credential metadata");
 }
 
 /// A credential's grant changed, expired, or was revoked by the decider.
@@ -907,6 +951,19 @@ mod tests {
 		for change in changes {
 			refused_before_setup(change, SessionError::Unauthorized).await;
 		}
+	}
+
+	/// Setup checks the metadata of the grant it reads, which can postdate admission's checks.
+	#[tokio::test(start_paused = true)]
+	async fn invalid_metadata_added_before_protocol_setup_is_refused() {
+		let _clock = manual();
+		refused_before_setup(
+			|grant| {
+				grant.metadata.insert(String::new(), "alice".into());
+			},
+			SessionError::Unauthorized,
+		)
+		.await;
 	}
 
 	#[tokio::test(start_paused = true)]

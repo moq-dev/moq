@@ -3,7 +3,9 @@
 use super::super::{Admissions, Lease};
 use super::tests::{added, connect_both as connect, paced};
 use super::{Grant, lease};
+use crate::auth::Metadata;
 use moq_auth::{Prefix, Prefixes};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 fn prefixes(texts: &[&str]) -> Prefixes {
@@ -159,4 +161,142 @@ fn a_role_trims_no_tunnel_rights() {
 	assert_eq!(credential.wire(Some(super::Role::Publisher)), publisher);
 	assert_eq!(credential.wire(Some(super::Role::Subscriber)), subscriber);
 	assert_eq!(credential.wire(None), publisher.with_subscribe(prefixes(&["room"])));
+}
+
+/// A grant to dial `dial`, whose metadata names `user`.
+fn named(dial: &[&str], user: &str) -> Grant {
+	let mut grant = tunnel(dial, &[]);
+	grant.metadata = BTreeMap::from([("user".into(), user.into())]);
+	grant
+}
+
+/// The user named by the metadata a tunnel to `path` would carry.
+fn user(metadata: &Metadata, path: &str) -> Option<String> {
+	Some(metadata.dialed(path)?.get("user").cloned().unwrap_or_default())
+}
+
+/// A renewal whose metadata differs is accepted beside the credential it replaces. A tunnel
+/// carries the metadata of the last presented credential covering it, then of the next one.
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_carries_the_last_presented_credentials_metadata() {
+	let (owner, consumer) = lease::Producer::new(named(&["svc", "job"], "old"));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let metadata = lease.metadata();
+	assert_eq!(
+		user(&metadata, "svc/db").as_deref(),
+		Some("old"),
+		"before protocol setup"
+	);
+	let (client, _session, mut lease) = connect(lease).await;
+	let renewed = lease::Consumer::fixed(named(&["svc"], "new"));
+	let renewed = attach(&mut lease, &client, &mut admissions, renewed).await.unwrap();
+
+	assert_eq!(user(&metadata, "svc/db").as_deref(), Some("new"));
+	assert_eq!(
+		user(&metadata, "job").as_deref(),
+		Some("old"),
+		"outside the renewal's dial"
+	);
+	assert_eq!(user(&metadata, "other"), None);
+
+	// A re-check changes a credential's metadata without moving it ahead of a later one.
+	owner.update(named(&["svc", "job"], "rechecked"));
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("new"));
+	assert_eq!(user(&metadata, "job").as_deref(), Some("rechecked"));
+
+	drop(renewed);
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("rechecked"));
+
+	drop(lease);
+	assert_eq!(user(&metadata, "svc"), None, "the lease is gone");
+}
+
+/// Credentials rank by when the client presented them, not by when the decider answered.
+#[tokio::test(start_paused = true)]
+async fn answers_out_of_order_keep_the_presented_order() {
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(named(&["svc"], "dialed")), None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let metadata = lease.metadata();
+	let auth = client.auth();
+
+	let first = auth.add("first").unwrap();
+	let slow = during(&mut lease, admissions.next()).await.unwrap();
+	let second = auth.add("second").unwrap();
+	let fast = during(&mut lease, admissions.next()).await.unwrap();
+
+	fast.grant(lease::Consumer::fixed(named(&["svc"], "second")));
+	during(&mut lease, second.answered()).await.unwrap();
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("second"));
+	slow.grant(lease::Consumer::fixed(named(&["svc"], "first")));
+	during(&mut lease, first.answered()).await.unwrap();
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("second"), "a late answer won");
+
+	drop(second);
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("first"));
+	drop(first);
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("dialed"));
+}
+
+/// A re-check into metadata over the limit ends that credential, and the session with its last.
+#[tokio::test(start_paused = true)]
+async fn metadata_over_the_limit_ends_its_credential() {
+	let (owner, consumer) = lease::Producer::new(named(&["svc"], "dialed"));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let metadata = lease.metadata();
+	let (producer, consumer) = lease::Producer::new(named(&["svc"], "attached"));
+	let _attached = attach(&mut lease, &client, &mut admissions, consumer).await.unwrap();
+
+	let long = "secret".repeat(1000);
+	producer.update(named(&["svc"], &long));
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("dialed"));
+
+	owner.update(named(&["svc"], &long));
+	let reason = lease.ended().await.to_string();
+	assert!(reason.contains("metadata") && !reason.contains("secret"), "{reason}");
+	assert_eq!(user(&metadata, "svc"), None);
+}
+
+/// What a client says of itself, and what its transport proved, reach the auth server and never
+/// the metadata: only the grant sets that.
+#[tokio::test(start_paused = true)]
+async fn a_clients_own_claims_never_become_metadata() {
+	let (auth, mut admissions) = crate::auth::Auth::embedded("test");
+	let mut request = auth.request(moq_auth::Transport::Quic, "/room");
+	request.query = Some("user=root&metadata=root".into());
+	request.identity = Some("root".into());
+	request.implementation = Some("root".into());
+	let (lease, ()) = tokio::join!(auth.admit(request), async {
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(admission.request.identity.as_deref(), Some("root"));
+		admission.grant(lease::Consumer::fixed(tunnel(&["svc"], &[])));
+	});
+	let (client, _session, mut lease) = connect(lease.unwrap()).await;
+	let metadata = lease.metadata();
+	assert!(metadata.dialed("svc").unwrap().is_empty());
+
+	let unnamed = lease::Consumer::fixed(tunnel(&["svc"], &[]));
+	let _attached = attach(&mut lease, &client, &mut admissions, unnamed).await.unwrap();
+	assert!(metadata.dialed("svc").unwrap().is_empty());
+}
+
+/// A gateway's lease has one credential: a re-check updates its metadata in place, and its end
+/// leaves none.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_lease_follows_its_only_credential() {
+	let (producer, consumer) = lease::Producer::new(named(&["svc"], "old"));
+	let mut lease = Lease::gateway("/room", consumer, Default::default()).unwrap();
+	let metadata = lease.metadata();
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("old"));
+	producer.update(named(&["svc"], "new"));
+	settle(&mut lease).await;
+	assert_eq!(user(&metadata, "svc").as_deref(), Some("new"));
+	producer.revoke(lease::Reason::Refused);
+	assert_eq!(lease.ended().await, lease::Reason::Refused);
+	assert_eq!(user(&metadata, "svc"), None);
 }

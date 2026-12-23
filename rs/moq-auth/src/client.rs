@@ -484,7 +484,7 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 	if context.connection.lifecycle.read().ended.is_some() {
 		return Err(Error::Refused(Default::default()));
 	}
-	let (producer, mut consumer) = lease::Producer::new(grant.clone());
+	let (producer, mut consumer) = lease::Producer::new(grant);
 	consumer.set_context(context.clone());
 
 	let driver = Driver {
