@@ -685,7 +685,7 @@ pub struct Rendition {
 	/// This rendition's window over its segments.
 	live: Arc<segments::Producer>,
 	/// What every rendition of the broadcast shares: discontinuity counts and the run.
-	fanout: renditions::Fanout,
+	fanout: Arc<renditions::Fanout>,
 	/// Follows the media track's groups into [`live`](Self::live); ends when the rendition drops.
 	watcher: Mutex<Watcher>,
 	/// Which segments this identity lists. A channel so the media watcher wakes once a
@@ -780,7 +780,6 @@ pub(crate) struct Demand(Option<Arc<Rendition>>);
 impl Drop for Demand {
 	fn drop(&mut self) {
 		let Some(rendition) = self.0.take() else { return };
-		let window = rendition.fanout.window();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		watcher.requests -= 1;
 		if watcher.requests != 0 || watcher.stopped {
@@ -793,7 +792,9 @@ impl Drop for Demand {
 		// eviction happens only as a later segment is listed. Start at completion, so an encode or
 		// slow fetch never expires mid-request.
 		let target = Duration::from_secs(rendition.target_duration());
-		let duration = target.saturating_mul(3).max(window.saturating_add(target));
+		let duration = target
+			.saturating_mul(3)
+			.max(rendition.fanout.window.saturating_add(target));
 		watcher.idle = Some(rendition.fanout.spawn(Idle {
 			rendition: Arc::downgrade(&rendition),
 			duration,
@@ -1028,7 +1029,7 @@ impl Rendition {
 		source: &moq_mux::Source,
 		interval: Duration,
 		clock: Option<Clock>,
-		fanout: renditions::Fanout,
+		fanout: Arc<renditions::Fanout>,
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
@@ -1077,7 +1078,7 @@ impl Rendition {
 		source: &moq_mux::Source,
 		interval: Duration,
 		clock: Option<Clock>,
-		fanout: renditions::Fanout,
+		fanout: Arc<renditions::Fanout>,
 	) -> moq_mux::Result<Self> {
 		let track = config.track(&name);
 		gridded(&config.container)?;
@@ -1308,7 +1309,7 @@ impl Rendition {
 		let numbers: Vec<_> = rows.iter().map(|(_, row)| row.segment).collect();
 		let mut trimmed = broken(&numbers, inherited);
 		rows.drain(..trimmed);
-		let window = self.fanout.window();
+		let window = self.fanout.window;
 		while trimmed < inherited {
 			let rest = match rows.get(1) {
 				Some((_, second)) => rows
@@ -1376,7 +1377,7 @@ impl Rendition {
 	}
 
 	/// This rendition's identity in its broadcast.
-	fn key(&self) -> renditions::Key {
+	pub(super) fn key(&self) -> renditions::Key {
 		(self.kind, self.name.clone())
 	}
 
@@ -1395,7 +1396,7 @@ impl Rendition {
 	/// List a burst of segments under one write lock, unless the bound sibling ended.
 	fn push_all(&self, rows: Vec<segments::Row>) {
 		if !rows.is_empty() && self.media.admits(&self.live) {
-			self.live.push_all(rows, self.fanout.window());
+			self.live.push_all(rows, self.fanout.window);
 			// Release the predecessors this push slid out, even with nobody rendering.
 			if self.previous().is_some() {
 				self.inherited(&self.live.window().segments);

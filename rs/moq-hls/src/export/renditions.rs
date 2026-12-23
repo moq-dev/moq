@@ -90,8 +90,9 @@ pub enum Event {
 /// cursor's `Arc<Rendition>` must keep its records flowing after `Broadcaster::drop` clears the
 /// map, or its final segments would be silently lost.
 struct Feed {
-	/// Every rendition created and still alive, the dropped ones pruned as the next registers.
-	targets: Vec<Weak<Rendition>>,
+	/// Every rendition created and still alive, the dropped ones pruned as the next registers. The
+	/// key sits beside each so pruning never holds a rendition.
+	targets: Vec<(Key, Weak<Rendition>)>,
 	/// Each rendition's discontinuity count.
 	discontinuities: Discontinuities,
 	/// The longest duration the first catalog batch declared, in whole seconds rounded up: the
@@ -109,9 +110,22 @@ struct Feed {
 	anchor: Option<Wall>,
 	/// The publisher run every segment URL carries; late-created renditions inherit it.
 	generation: Option<Arc<str>>,
-	/// The playlist window duration applied on every push (see
-	/// [`Config::window`](super::Config::window)).
-	window: Duration,
+}
+
+impl Feed {
+	/// Every rendition still alive, pruning the rest. Release the feed before dropping these: one may
+	/// be the last reference, and a rendition's drop takes locks its watcher holds while it stamps
+	/// the feed.
+	fn live(&mut self) -> Vec<Arc<Rendition>> {
+		let mut live = Vec::with_capacity(self.targets.len());
+		self.targets.retain(|(_, target)| {
+			let rendition = target.upgrade();
+			let alive = rendition.is_some();
+			live.extend(rendition);
+			alive
+		});
+		live
+	}
 }
 
 /// The producing side of a broadcast's rendition set.
@@ -123,7 +137,7 @@ struct Feed {
 #[derive(Clone)]
 pub(crate) struct Producer {
 	state: kio::Producer<State>,
-	fanout: Fanout,
+	fanout: Arc<Fanout>,
 }
 
 #[derive(Default)]
@@ -223,10 +237,15 @@ impl kio::Task for Unmetered {
 /// Deliberately separate from [`Producer`]: a watcher outlives the `Broadcaster` while a
 /// recording cursor drains, and holding a full `Producer` there would keep the rendition-set
 /// channel open (so `renditions()` cursors would never terminate).
-#[derive(Clone)]
+///
+/// Shared behind one `Arc`, never cloned: dropping a clone of `feed` would lock it, so a rendition
+/// holding one could not drop while the feed is held.
 pub(crate) struct Fanout {
 	pub(super) lazy: bool,
 	pub(super) named: bool,
+	/// The playlist window duration every rendition's window is trimmed to (see
+	/// [`Config::window`](super::Config::window)).
+	pub(super) window: Duration,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
@@ -234,11 +253,20 @@ pub(crate) struct Fanout {
 
 impl Producer {
 	pub fn new(window: Duration, spawner: Spawner, named: bool) -> Self {
+		Self::build(window, spawner, named, false)
+	}
+
+	pub fn lazy(window: Duration, spawner: Spawner, named: bool) -> Self {
+		Self::build(window, spawner, named, true)
+	}
+
+	fn build(window: Duration, spawner: Spawner, named: bool, lazy: bool) -> Self {
 		Self {
 			state: kio::Producer::new(State::default()),
-			fanout: Fanout {
-				lazy: false,
+			fanout: Arc::new(Fanout {
+				lazy,
 				named,
+				window,
 				feed: kio::Producer::new(Feed {
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
@@ -247,17 +275,10 @@ impl Producer {
 					cut: false,
 					anchor: None,
 					generation: None,
-					window,
 				}),
 				spawner,
-			},
+			}),
 		}
-	}
-
-	pub fn lazy(window: Duration, spawner: Spawner, named: bool) -> Self {
-		let mut producer = Self::new(window, spawner, named);
-		producer.fanout.lazy = true;
-		producer
 	}
 
 	/// A producer whose renditions run on a driver spawned on the ambient runtime.
@@ -275,13 +296,13 @@ impl Producer {
 	}
 
 	/// The handle every rendition shares.
-	pub fn fanout(&self) -> Fanout {
+	pub fn fanout(&self) -> Arc<Fanout> {
 		self.fanout.clone()
 	}
 
 	/// The playlist window duration every rendition's window is trimmed to.
 	pub fn window(&self) -> Duration {
-		self.fanout.window()
+		self.fanout.window
 	}
 
 	/// The estimated wall-clock time of `pts` 0 (see [`Feed::anchor`]); `None` until the first
@@ -468,11 +489,6 @@ impl Fanout {
 		self.spawner.spawn(task)
 	}
 
-	/// The playlist window duration every rendition's window is trimmed to.
-	pub fn window(&self) -> Duration {
-		self.feed.read().window
-	}
-
 	/// The discontinuity sequence of rendition `key`'s next segment, which starts a new one when
 	/// `broken` (see [`Discontinuities::stamp`]). Anchors the presentation at a segment ending at
 	/// `end`, if nothing has.
@@ -506,30 +522,26 @@ impl Fanout {
 			feed.discontinuities.restart();
 			feed.anchor = None;
 		}
-		feed.targets.retain(|target| {
-			let Some(rendition) = target.upgrade() else {
-				return false;
-			};
+		let live = feed.live();
+		for rendition in &live {
 			if restart {
 				rendition.restart(generation.clone());
 			} else {
 				rendition.label_run(generation.clone());
 			}
-			true
-		});
+		}
+		drop(feed);
 	}
 
 	/// End every window, including those only a cursor still holds (see [`Producer::cut`]).
 	fn cut(&self) {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
 		feed.cut = true;
-		feed.targets.retain(|target| {
-			let Some(rendition) = target.upgrade() else {
-				return false;
-			};
+		let live = feed.live();
+		for rendition in &live {
 			rendition.cut();
-			true
-		});
+		}
+		drop(feed);
 	}
 
 	/// Fail every window with `err`, so no playlist reads as finished.
@@ -539,14 +551,12 @@ impl Fanout {
 			return;
 		}
 		feed.failed = Some(err.clone());
-		feed.targets.retain(|target| {
-			let Some(rendition) = target.upgrade() else {
-				return false;
-			};
+		let live = feed.live();
+		for rendition in &live {
 			rendition.fail(err.clone());
 			rendition.close();
-			true
-		});
+		}
+		drop(feed);
 	}
 }
 
@@ -709,18 +719,13 @@ impl Producer {
 					rendition.fail(err.clone());
 					rendition.close();
 				}
-				feed.targets.push(Arc::downgrade(&rendition));
+				feed.targets.push((rendition.key(), Arc::downgrade(&rendition)));
 				rendition
 			})
 			.collect();
 		// Pruned here, so a catalog that keeps replacing renditions holds only the live ones.
-		feed.targets.retain(|target| target.strong_count() > 0);
-		let live: BTreeSet<Key> = feed
-			.targets
-			.iter()
-			.filter_map(Weak::upgrade)
-			.map(|rendition| (rendition.kind, rendition.name.clone()))
-			.collect();
+		feed.targets.retain(|(_, target)| target.strong_count() > 0);
+		let live: BTreeSet<Key> = feed.targets.iter().map(|(key, _)| key.clone()).collect();
 		feed.discontinuities.retain(&live);
 		let failed = feed.failed.is_some();
 		// Started once the feed's lock is released: a watcher holds its claim while it stamps
@@ -1018,6 +1023,8 @@ fn next_event(current: &BTreeMap<Key, Arc<Rendition>>, seen: &BTreeMap<Key, Arc<
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
