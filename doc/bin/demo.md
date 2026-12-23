@@ -1,11 +1,11 @@
 ---
 title: Demos
-description: "Runnable MoQ demos: web player/publisher, rooms, relay-free interactive video, MoQ Boy, and CARLA"
+description: "Runnable MoQ demos: web player/publisher, rooms, relay-free interactive video, MoQ Boy, CARLA, and hang.live"
 ---
 
 # Demos
 
-Every demo runs locally from a checkout (inside `nix develop`) and most are hosted live at [moq.dev](https://moq.dev).
+Every demo here except [hang.live](#hang-live) runs locally from a checkout (inside `nix develop`), and most are hosted live at [moq.dev](https://moq.dev).
 
 ## Web demo
 
@@ -33,3 +33,7 @@ Demonstrates on-demand emulation/encoding (pauses when nobody watches), prefix d
 ## CARLA
 
 Teleoperation of simulated trucks ([`demo/carla`](https://github.com/moq-dev/moq/tree/main/demo/carla), Linux + NVIDIA GPU for the simulator; browser viewer runs anywhere). Demonstrates GPU-resident encoding on demand, shared multi-driver steering controls, and live telemetry.
+
+## hang.live
+
+[hang.live](https://hang.live) is a live MoQ showcase: open-source spatial video conferencing built on [`@moq/room`](/lib/js/room), with no WebRTC. Start a room and open its link in a second tab to join as another guest, no account needed. Drag and zoom tiles for everyone in the room, and turn on **Inspect MoQ** to see each tile's live tracks and simulcast switches. The source is in [`moq-dev/hang.live`](https://github.com/moq-dev/hang.live).
