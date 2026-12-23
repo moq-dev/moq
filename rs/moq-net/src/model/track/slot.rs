@@ -251,6 +251,10 @@ impl Holdings for TrackState {
 		!self.data.upstream.anchors.received() && self.data.fills.read().has_handlers()
 	}
 
+	fn in_backlog(&self) -> bool {
+		self.in_backlog()
+	}
+
 	fn containing(&self, time: u64, _: Duration) -> Containing {
 		if self.data.upstream.starts_at_keys {
 			return Containing::At(time);

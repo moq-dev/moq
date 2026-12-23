@@ -1709,11 +1709,46 @@ impl TrackState {
 	/// The cache reflects the live feed again, which reaches `edge` if the route named it:
 	/// a live join that waited starts at its newest group now.
 	pub(super) fn go_live(&mut self, edge: Option<u64>) {
+		// What a probe answered while the copy was idle stands too.
+		let edge = match self.data.upstream.edge {
+			EdgeSource::Backlog { newest, .. } => edge.max(newest),
+			_ => edge,
+		};
 		self.data.upstream.feed = Feed::Live { first: None, edge };
 		self.data.upstream.feed = Feed::Live {
 			first: self.latest_live(),
 			edge,
 		};
+	}
+
+	/// Whether the groups held may all be a backlog, below a live edge upstream has yet to name:
+	/// see [`EdgeSource::Backlog`]. A track read to its end holds its newest group.
+	pub(super) fn in_backlog(&self) -> bool {
+		matches!(self.data.upstream.edge, EdgeSource::Backlog { newest: None, .. })
+			&& !self.outcome.is_final()
+			&& !self.is_complete()
+	}
+
+	/// The publisher's newest group when asked, `None` when it never said: the newest group held
+	/// then stands in for it.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(super) fn name_edge(&mut self, newest: Option<u64>) {
+		let EdgeSource::Backlog { shown, newest: None } = self.data.upstream.edge else {
+			return;
+		};
+		self.data.upstream.edge = match newest {
+			Some(_) => EdgeSource::Backlog { shown, newest },
+			None => EdgeSource::FirstGroup { shown },
+		};
+		// Forwarded as this copy's own largest before the group lands here.
+		self.report_answer(newest.map(Position::group), Some(false));
+		if let Feed::Live { edge, .. } = self.data.upstream.feed {
+			self.go_live(edge);
+			// The joins that waited were made by then, so they miss none of what landed since.
+			if let (Some(newest), Feed::Live { first, .. }) = (newest, &mut self.data.upstream.feed) {
+				*first = Some(newest);
+			}
+		}
 	}
 
 	/// Take in the live groups that arrived at or after `index`, for a reader reading `window`
@@ -3679,7 +3714,10 @@ impl TrackState {
 		}
 		self.wake_landed(key);
 		matches!(self.data.upstream.feed, Feed::Answered { from } if key >= from)
-			|| self.data.upstream.edge == (EdgeSource::FirstGroup { shown: false })
+			|| matches!(
+				self.data.upstream.edge,
+				EdgeSource::FirstGroup { shown: false } | EdgeSource::Backlog { shown: false, .. }
+			)
 	}
 
 	/// Wake the reads a group landing at `key` succeeds.
@@ -3704,7 +3742,7 @@ impl TrackState {
 	/// Content at `key` became readable: an answer waiting on it now shows, and so does the
 	/// edge of a copy that learns it from its first group.
 	pub(in super::super) fn shown(&mut self, key: u64) {
-		if let EdgeSource::FirstGroup { shown } = &mut self.data.upstream.edge {
+		if let EdgeSource::FirstGroup { shown } | EdgeSource::Backlog { shown, .. } = &mut self.data.upstream.edge {
 			*shown = true;
 		}
 		if let Feed::Answered { from } = self.data.upstream.feed
@@ -4911,7 +4949,9 @@ impl TrackState {
 		// The next feed's answer, or its first group, says afresh where the live feed is.
 		match &mut self.data.upstream.edge {
 			EdgeSource::Answer { answered } => *answered = false,
-			EdgeSource::FirstGroup { shown } => *shown = false,
+			edge @ (EdgeSource::FirstGroup { .. } | EdgeSource::Backlog { .. }) => {
+				*edge = EdgeSource::FirstGroup { shown: false };
+			}
 			EdgeSource::Cache => {}
 		}
 	}

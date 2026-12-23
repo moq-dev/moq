@@ -1649,7 +1649,8 @@ impl Cursor {
 	}
 
 	/// Count the time starts and live joins the window waits on in the demand's asks, on a
-	/// received lite-07 copy, whose session asks its upstream to place each (see [`Asked`]).
+	/// received lite-07 copy, whose session asks its upstream to place each (see [`Asked`]), and
+	/// the live joins on an older one in a backlog, whose session asks where the edge is.
 	pub(super) fn ask(&mut self) {
 		let window = &self.filter.window;
 		let mut times = window.asks().peekable();
@@ -1668,7 +1669,7 @@ impl Cursor {
 			false => Vec::new(),
 		};
 		let bound = state.demand_bound();
-		let joins = match Holdings::answers_joins(&*state) {
+		let joins = match Holdings::answers_joins(&*state) || state.in_backlog() {
 			true => (joins.map(|(min, end, budget, since)| JoinAsk {
 				min,
 				end,
@@ -1759,10 +1760,9 @@ impl Cursor {
 			None if self.filter.window.is_settled() => false,
 			// The live feed had no group when the ranges resolved, so the newest one then was
 			// the first to arrive, or the newest once it went live, however many have arrived
-			// or left since. A live join not yet started reaches back by its lag.
-			None if self.filter.window.is_pending() => self.filter.window.settle(state.first_live(), holdings),
-			// A live join waiting on a group to measure the live edge by has not started either.
-			None => self.filter.window.settle(state.latest_live(), holdings),
+			// or left since. A live join not yet started reaches back by its lag, and one waiting
+			// on where the live edge is has not started either.
+			None => self.filter.window.settle(state.first_live(), holdings),
 		};
 		drop(state);
 		if moved {

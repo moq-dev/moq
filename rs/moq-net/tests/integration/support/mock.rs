@@ -1016,6 +1016,19 @@ impl MockSession {
 		}
 	}
 
+	/// Deliver only the newest held bidi stream, and keep holding the rest. Returns how many
+	/// are still held.
+	pub fn release_newest_bidi(&self) -> usize {
+		let link = &self.side.out;
+		link.settle();
+		let mut held = link.held_bi.lock().unwrap();
+		let held = held.as_mut().expect("not holding");
+		if let Some(stream) = held.pop() {
+			let _ = link.ready_bi.try_push(stream);
+		}
+		held.len()
+	}
+
 	/// Deliver the held bidi streams newest first, and stop holding.
 	pub fn release_bidis_reversed(&self) {
 		let link = &self.side.out;

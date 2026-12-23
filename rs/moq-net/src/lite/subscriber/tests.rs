@@ -731,7 +731,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			let begin =
 				h.serve
 					.begin_subscription(&mut track, &mut Sub::None, lowered, &mut RangeFills::default(), true);
-			assert!(matches!(begin, Ok(Begin::Establish(_))));
+			assert!(matches!(begin, Ok(Begin::Establish(..))));
 		}
 
 		let now = crate::clock::Instant::now();
@@ -10802,6 +10802,7 @@ async fn control_reply_ends() {
 
 mod accounting;
 mod announce_model;
+mod edge_probe;
 mod judging_model;
 mod relay_model;
 mod repeats;

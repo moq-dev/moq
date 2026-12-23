@@ -57,6 +57,12 @@ pub(in crate::model) trait Holdings {
 		false
 	}
 
+	/// Whether the groups held may all be a backlog that says nothing of the live edge until
+	/// upstream names its newest group, so a live join reads none of them until then.
+	fn in_backlog(&self) -> bool {
+		false
+	}
+
 	/// Whether a [`Requests`](crate::track::Requests) handler serving the track's history
 	/// may look up a time its groups can't resolve: a time start before every group held
 	/// then waits on that lookup, even before the first group arrives.
@@ -1001,6 +1007,13 @@ impl Window {
 		})
 	}
 
+	/// Whether a live join that names its lag has yet to be placed.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub fn awaits_edge(&self) -> bool {
+		(self.pending.iter().chain(&self.reaching))
+			.any(|key| matches!(self.ranges[key].start, Start::Live { min: Some(_), .. }))
+	}
+
 	/// Whether a live join's reach back waits on a group held starting, to measure the live
 	/// edge by.
 	pub fn is_reaching(&self) -> bool {
@@ -1497,6 +1510,12 @@ impl Window {
 			}
 			// Placed already, where a copy resolved it: one left with no start reached back.
 			Start::Live { .. } if !holdings.resolves() => (None, false),
+			// One with no lag limit takes the backlog, wherever the edge is.
+			Start::Live { min: Some(_), .. } if holdings.in_backlog() => {
+				self.reaching.insert(key);
+				self.provisional(key, 1);
+				return;
+			}
 			// Only its upstream's answer places it, whatever this hop holds: read none of the
 			// groups held until it does.
 			Start::Live { min, .. } if holdings.answers_joins() => {

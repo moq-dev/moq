@@ -5130,6 +5130,7 @@ impl TrackServe {
 			(pref, _) => pref,
 		};
 		let idle = producer.idle_newest().filter(|_| opening);
+		let needs_edge = pref.as_ref().is_some_and(Subscription::needs_edge);
 		let request = self.wire_request(pref, idle);
 		// The demand's ranges and the fills' groups, widened together until they fit.
 		let (request, groups) = match ranged {
@@ -5223,7 +5224,12 @@ impl TrackServe {
 					// stale run an earlier subscription reported is no verdict on them.
 					Sub::None => {
 						producer.supersede_stale();
-						Ok(Begin::Establish(self.prepare_establish(producer, wire, &groups)))
+						let backlog = self.asks_backlog(&wire.ranges, wire.max_age);
+						if backlog {
+							producer.edge_past_backlog();
+						}
+						let probe = (backlog && needs_edge).then(|| EdgeProbe::new(self, wire.subscription.policy()));
+						Ok(Begin::Establish(self.prepare_establish(producer, wire, &groups), probe))
 					}
 					Sub::Active(active) => {
 						let Wire {
@@ -5431,16 +5437,37 @@ impl TrackServe {
 		let Some(mut request) = self.wire_request(Some(pref.clone()), None) else {
 			return Ok(None);
 		};
+		let backlog = self.asks_backlog(&request.ranges, request.max_age);
 		if self.subscriber.version.has_ranges() {
 			let fields = self.subscribe_fields(&request.subscription);
 			let budget = fit::Budget::new(self.subscriber.version, fields, 0, request.ranges.len());
 			request.ranges = fit::fit(request.ranges, &Default::default(), &Default::default(), budget)?.0;
 		}
+		let probe = (backlog && pref.needs_edge()).then(|| EdgeProbe::new(self, pref.policy()));
 		let establish = self.register(request, None);
 		Ok(Some(Pipelined {
 			pref,
+			backlog,
+			probe,
 			state: PipelinedState::Opening(establish),
 		}))
+	}
+
+	/// Whether a subscription asking `ranges` under `max_age` is served groups from before the
+	/// live edge with nothing saying where that is, on a wire whose SUBSCRIBE_START names only
+	/// where the feed starts. Lite-05 starts at the latest group when no start is named, and
+	/// lite-06 when no older group is fresh enough: the first group is the edge then, unless the
+	/// range ends, which a later join does not.
+	fn asks_backlog(&self, ranges: &[lite::Range], max_age: Option<Duration>) -> bool {
+		let version = self.subscriber.version;
+		let latest = |range: &lite::Range| {
+			range.end.is_none()
+				&& match version.resolves_start() {
+					true => max_age == Some(Duration::ZERO),
+					false => matches!(range.start, None | Some(lite::Anchor::Live { .. })),
+				}
+		};
+		version.fills_from_start() && !ranges.iter().all(latest)
 	}
 
 	/// Allocate the id, set the demand floor, and register the subscription, so the
@@ -5596,7 +5623,7 @@ impl TrackServe {
 		supports_update: bool,
 	) -> Result<(), Error> {
 		match self.begin_subscription(producer, sub, pref, &mut RangeFills::default(), supports_update)? {
-			Begin::Establish(est) => {
+			Begin::Establish(est, _) => {
 				let mut est = Box::new(est);
 				let id = est.id;
 				match kio::wait(move |waiter| est.poll(waiter)).await {
@@ -5622,8 +5649,125 @@ enum Begin {
 	/// Nothing further: the update (if any) sits in the active stream's write
 	/// buffer, flushed by the loop.
 	None,
-	/// Open an upstream SUBSCRIBE for the first subscriber.
-	Establish(Establish),
+	/// Open an upstream SUBSCRIBE for the first subscriber, and first the probe it needs.
+	Establish(Establish, Option<EdgeProbe>),
+}
+
+/// Asks a lite-05/06 publisher which group is its newest, for live joins on a subscription
+/// served a backlog (see [`TrackServe::asks_backlog`]): neither SUBSCRIBE_START nor the first
+/// group to land says. It is a subscription of its own for the latest group with no max age,
+/// ending at the first group header it is sent. Its group streams stay parked, unread, since
+/// the subscription it is asked for delivers the same groups.
+///
+/// Opened before that subscription when a join is already waiting: a publisher breaks a priority
+/// tie by the lower id, so the answer never waits behind the backlog.
+struct EdgeProbe {
+	subscriber: Subscriber,
+	id: u64,
+	state: EdgeProbeState,
+}
+
+enum EdgeProbeState {
+	Opening(Box<Establish>),
+	Open {
+		active: Box<SubStream>,
+		/// The start its SUBSCRIBE_START named, and when to stop waiting for that group's
+		/// stream, which may have been reset before its header arrived. A relay may name one its
+		/// source started at, older than its newest, so a group says better.
+		started: Option<(u64, crate::clock::Deadline)>,
+	},
+	/// It could not be sent.
+	Failed,
+}
+
+impl EdgeProbe {
+	/// Register the probe, at the `policy` of the subscription it is asked for.
+	fn new(serve: &TrackServe, policy: track::Policy) -> Self {
+		let latest =
+			Subscription::default().with_ranges([track::Range::from(track::Start::LATEST).with_policy(policy)]);
+		let request = serve
+			.wire_request(Some(latest), None)
+			.expect("a live join asks for groups");
+		let establish = serve.register(request, None);
+		// The subscription it is asked for carries the datagrams.
+		if let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&establish.id) {
+			entry.legacy = None;
+		}
+		Self {
+			subscriber: serve.subscriber.clone(),
+			id: establish.id,
+			state: EdgeProbeState::Opening(Box::new(establish)),
+		}
+	}
+
+	/// Send the SUBSCRIBE, `Ready` once it is on the wire or can't be. One whose stream credit
+	/// stopped returning gives up, so no join waits for good on a peer that holds it all.
+	fn poll_send(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		let EdgeProbeState::Opening(establish) = &mut self.state else {
+			return Poll::Ready(());
+		};
+		self.state = match establish.poll(waiter) {
+			Poll::Ready(Ok(active)) => EdgeProbeState::Open {
+				active: Box::new(active),
+				started: None,
+			},
+			Poll::Ready(Err(err)) => {
+				tracing::debug!(id = self.id, %err, "live edge probe failed");
+				EdgeProbeState::Failed
+			}
+			Poll::Pending => {
+				ready!((establish.stall).poll(&establish.open, &self.subscriber.runtime, waiter));
+				EdgeProbeState::Failed
+			}
+		};
+		Poll::Ready(())
+	}
+
+	/// The publisher's newest group, or `None` when it never says.
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		ready!(self.poll_send(waiter));
+		let EdgeProbeState::Open { active, started } = &mut self.state else {
+			return Poll::Ready(None);
+		};
+		let tail = active.tail.consume();
+		if let Poll::Ready(first) = tail.poll(waiter, |tail| match tail.first_group() {
+			Some(first) => Poll::Ready(first),
+			None => Poll::Pending,
+		}) {
+			return Poll::Ready(first.ok());
+		}
+		let mut budget = kio::coop::Budget::new(32);
+		while let Poll::Ready(response) = active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter) {
+			match response {
+				Recv::Message(lite::SubscribeResponse::Start(start)) => {
+					*started = start.start.map(|start| {
+						let grace = tail::grace(Duration::ZERO);
+						(start, crate::clock::Deadline::after(&self.subscriber.runtime, grace))
+					});
+				}
+				Recv::Message(_) => {}
+				// The track ended.
+				Recv::Ended => return Poll::Ready(started.as_ref().map(|(start, _)| *start)),
+				Recv::Malformed(err) => {
+					protocol_violation(&self.subscriber.session, err);
+					return Poll::Ready(None);
+				}
+				Recv::Reset(..) | Recv::Truncated(_) => return Poll::Ready(None),
+			}
+			ready!(budget.poll_yield(waiter));
+		}
+		match started {
+			Some((start, deadline)) => deadline.poll(waiter).map(|()| Some(*start)),
+			None => Poll::Pending,
+		}
+	}
+}
+
+impl Drop for EdgeProbe {
+	fn drop(&mut self) {
+		// Its parked group streams end with the entry, and dropping its own stream resets it.
+		self.subscriber.remove_subscribe(self.id);
+	}
 }
 
 /// Buffer the current SUBSCRIBE parameters as the next update, with `ranges` the change to
@@ -5829,6 +5973,10 @@ impl Establish {
 struct Pipelined {
 	/// The demand it asked for, which later demand changes are measured against.
 	pref: Subscription,
+	/// Whether it asked for a backlog; see [`TrackServe::asks_backlog`].
+	backlog: bool,
+	/// What asks where the live edge is, for the copy once accepted.
+	probe: Option<EdgeProbe>,
 	state: PipelinedState,
 }
 
@@ -5841,6 +5989,9 @@ impl Pipelined {
 	/// Drive the SUBSCRIBE onto the wire; its responses wait for the accept. Only a failure
 	/// to send it is ready.
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		if let Some(probe) = &mut self.probe {
+			let _ = probe.poll_send(waiter);
+		}
 		let PipelinedState::Opening(establish) = &mut self.state else {
 			return Poll::Pending;
 		};
@@ -6811,6 +6962,8 @@ struct ServeLoop {
 	// preference change to an established subscription.
 	supports_update: bool,
 	mode: ServeMode,
+	/// Asks where the live edge is while a live join waits on it; see [`EdgeProbe`].
+	probe: Option<EdgeProbe>,
 	/// Armed while nobody holds the copy: it stays, cache and all, for a returning
 	/// reader until this fires.
 	linger: crate::clock::Deadline,
@@ -7160,6 +7313,7 @@ impl ServeLoop {
 			closed: serve.subscriber.session.clone(),
 			supports_update: !matches!(serve.subscriber.version, Version::Lite01 | Version::Lite02),
 			mode: ServeMode::Select,
+			probe: None,
 			linger: crate::clock::Deadline::new(&serve.subscriber.runtime),
 			held: None,
 			deferred: false,
@@ -7194,6 +7348,10 @@ impl ServeLoop {
 			tail.follow(&self.serving, pipelined.pref.widest());
 		}
 		self.serving.seen_subscription(Some(pipelined.pref));
+		if pipelined.backlog {
+			self.serving.edge_past_backlog();
+		}
+		self.probe = pipelined.probe;
 		match pipelined.state {
 			PipelinedState::Opening(mut establish) => {
 				establish.parked = true;
@@ -7212,6 +7370,8 @@ impl ServeLoop {
 			unreachable!()
 		};
 		est.abort(&Error::Stream(crate::StreamError::Cancel));
+		self.probe = None;
+		self.serving.name_edge(None);
 		self.held = None;
 		self.serving.seen_subscription(None);
 	}
@@ -7256,6 +7416,8 @@ impl ServeLoop {
 			return Ok(());
 		}
 		self.draining.clear();
+		let needs_edge = pref.as_ref().is_some_and(Subscription::needs_edge);
+		let policy = pref.as_ref().map(Subscription::policy).unwrap_or_default();
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -7263,13 +7425,20 @@ impl ServeLoop {
 			&mut self.range_fills,
 			self.supports_update,
 		)? {
-			Begin::Establish(est) => {
+			Begin::Establish(est, probe) => {
+				self.probe = probe;
 				self.linger.set(None);
 				// A fresh subscription may deliver what the last one would not.
 				self.range_fills.forget_refused();
 				self.mode = ServeMode::Establish(Box::new(est));
 			}
-			Begin::None => {}
+			// A live join came after the feed.
+			Begin::None if matches!(self.sub, Sub::Active(_)) => {
+				if needs_edge && self.probe.is_none() && self.serving.in_backlog() {
+					self.probe = Some(EdgeProbe::new(serve, policy));
+				}
+			}
+			Begin::None => self.probe = None,
 		}
 		// A change held back for an update applies to the subscription that update was on, so
 		// none outlives it: a fresh one asks for the demand as it is then.
@@ -7672,6 +7841,13 @@ impl ServeLoop {
 						self.last_fed = FedState::None;
 					}
 				}
+			}
+			// Ahead of the subscription it is asked for, whose groups it judges.
+			if let Some(probe) = &mut self.probe
+				&& let Poll::Ready(newest) = probe.poll(waiter)
+			{
+				self.probe = None;
+				self.serving.name_edge(newest);
 			}
 			match &mut self.mode {
 				ServeMode::Establish(est) => {

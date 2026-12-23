@@ -1582,18 +1582,24 @@ impl Subscriber {
 	/// Whether what this subscriber reads says where the live feed is: a local track does, and a
 	/// lite copy once its upstream answered with the edge, or on a wire before lite-07 once it
 	/// holds a live group, or once it ended (see [`Producer::await_edge`],
-	/// [`Producer::edge_from_groups`]). `false` while a front's reader has no copy serving.
+	/// [`Producer::edge_from_groups`]). A live join waiting on the edge past a backlog doesn't
+	/// know it yet, whatever landed (see [`Producer::edge_past_backlog`]). `false` while a
+	/// front's reader has no copy serving.
 	/// Registers `waiter` for the answer, the end, or the first live group starting.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn knows_edge(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
+				let joining = cursor.filter.window.awaits_edge();
 				let known = |state: &TrackState| {
 					let ended = state.outcome.is_final() || state.declared().is_some();
 					match state.data.upstream.edge {
 						EdgeSource::Cache => true,
 						EdgeSource::Answer { answered } => answered || ended,
-						EdgeSource::FirstGroup { .. } => state.largest().is_some() || ended,
+						EdgeSource::Backlog { .. } if joining && state.in_backlog() => false,
+						EdgeSource::FirstGroup { .. } | EdgeSource::Backlog { .. } => {
+							state.largest().is_some() || ended
+						}
 					}
 				};
 				let polled = cursor.state.poll(waiter, |state| match known(state) {

@@ -61,6 +61,7 @@ mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
 mod leave_routes;
+mod legacy_live_join;
 mod local_view;
 mod logs;
 mod lost_proof;

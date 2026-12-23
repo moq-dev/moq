@@ -761,6 +761,14 @@ impl Subscription {
 	pub(crate) fn policy(&self) -> Policy {
 		Policy::of(&self.ranges)
 	}
+
+	/// Whether a live join that names its lag needs to know where the live edge is, one a
+	/// history range covers included.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn needs_edge(&self) -> bool {
+		(self.joins.iter()).any(|join| join.min.is_some())
+			|| (self.ranges.iter()).any(|range| matches!(range.start, Start::Live { min: Some(_), .. }))
+	}
 }
 
 impl Range {

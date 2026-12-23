@@ -1399,6 +1399,58 @@ fn a_first_frame_wakes_a_reader_waiting_on_the_edge() {
 	repoll.reader.lock().unwrap().1 = None;
 }
 
+/// In a backlog, a live join reads nothing and knows no edge until upstream names it, then
+/// starts there, landed or not. History and a join with no lag limit read on.
+#[test]
+fn a_live_join_waits_out_a_backlog() {
+	let noop = kio::Waiter::noop();
+	let max = Some(Duration::from_secs(30));
+	let next = |reader: &mut Subscriber| match reader.poll_recv_group(&noop) {
+		Poll::Ready(group) => Some(group.unwrap().expect("the track is live").start),
+		Poll::Pending => None,
+	};
+	let live = |min| Subscription::from(Range::from(Start::Live { min, max }));
+	// The newest group held, one still on its way, and an upstream that never says.
+	for (named, starts) in [(Some(2), 2), (Some(3), 3), (None, 2)] {
+		for before in [true, false] {
+			let mut producer = track_producer("test", Info::default().with_timescale(None));
+			producer.received();
+			producer.starts_at_keys();
+			producer.edge_past_backlog();
+			let early = before.then(|| producer.subscribe(live(Some(Duration::ZERO))));
+			let _backlog: Vec<_> = (0..3).map(|key| framed(&producer, key, 1)).collect();
+			let mut join = early.unwrap_or_else(|| producer.subscribe(live(Some(Duration::ZERO))));
+			let mut within = producer.subscribe(live(None));
+			let mut history = producer.subscribe(Subscription::from(Range::ALL));
+
+			assert_eq!(next(&mut join), None);
+			assert!(!join.knows_edge(&noop));
+			let asked = producer.subscription().unwrap();
+			assert!(
+				asked.needs_edge(),
+				"the session learns of the join, though history covers it"
+			);
+			for reader in [&mut within, &mut history] {
+				assert!(reader.knows_edge(&noop));
+				assert_eq!(next(reader), Some(2), "the backlog reads on, newest first");
+			}
+
+			producer.name_edge(named);
+			assert!(join.knows_edge(&noop));
+			for key in starts..3 {
+				assert_eq!(next(&mut join), Some(key), "{named:?} before={before}");
+			}
+			assert_eq!(next(&mut join), None, "{named:?} before={before}");
+			let _landed = framed(&producer, 3, 1);
+			assert_eq!(next(&mut join), Some(3), "{named:?} before={before}");
+
+			// The feed that comes back says afresh.
+			producer.set_idle();
+			assert!(!producer.in_backlog());
+		}
+	}
+}
+
 /// An idle copy that declared an end it has not reached yet still waits for the live
 /// feed, while one that finished reports its settled largest.
 #[test]

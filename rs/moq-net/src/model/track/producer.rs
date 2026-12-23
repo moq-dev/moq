@@ -1050,6 +1050,37 @@ impl Producer {
 		}
 	}
 
+	/// [`Self::edge_from_groups`] for a feed asked to reach back past the live edge, which no
+	/// answer on those wires tells from the backlog: a live join reads nothing until
+	/// [`Self::name_edge`], counted meanwhile in [`Subscription::joins`]. Every other reader
+	/// reads on.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn edge_past_backlog(&self) {
+		if let Ok(mut state) = self.modify() {
+			state.data.upstream.edge = EdgeSource::Backlog {
+				shown: state.largest().is_some(),
+				newest: None,
+			};
+		}
+	}
+
+	/// Whether a live join waits on [`Self::name_edge`]; see [`Self::edge_past_backlog`].
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn in_backlog(&self) -> bool {
+		self.state.read().in_backlog()
+	}
+
+	/// The publisher's newest group when asked, or `None` when it never said, which leaves the
+	/// edge at the newest group held. A no-op unless [`Self::in_backlog`].
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn name_edge(&self, newest: Option<u64>) {
+		if self.in_backlog()
+			&& let Ok(mut state) = self.modify()
+		{
+			state.name_edge(newest);
+		}
+	}
+
 	/// Record that this lite-07 copy's upstream said where the live feed is, or that it holds
 	/// nothing, once what it said is recorded; see [`Self::await_edge`].
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]

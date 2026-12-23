@@ -524,6 +524,11 @@ enum EdgeSource {
 	/// does. A group starting writes no track state, so the first to start on a feed writes
 	/// `shown` to wake the readers waiting on the edge.
 	FirstGroup { shown: bool },
+	/// A lite-05/06 copy whose feed reaches back past the live edge, so the first group to land
+	/// says nothing of it. Its session asks the publisher which group is `newest` once a live
+	/// join waits on that, `None` until it answers; every other reader learns the edge as from
+	/// [`Self::FirstGroup`]. See [`Producer::edge_past_backlog`].
+	Backlog { shown: bool, newest: Option<u64> },
 }
 
 /// How far a track got toward a live [`Producer`]; each step replaces the last.
