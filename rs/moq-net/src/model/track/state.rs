@@ -2195,35 +2195,42 @@ impl TrackState {
 		now >= arrived && now.saturating_duration_since(arrived) >= budget
 	}
 
-	/// When a group was superseded, given `arrival`, its cached successor in `servable`: when
-	/// `arrival` arrived, or when the successor `superseded` recorded did, unless a group landed
-	/// between them since. The record outlives the successor's eviction: otherwise an evicted
-	/// successor restarts the clock at whichever newer group the cache still holds, which a
-	/// budget past the cache window never reaches. A recorded successor that failed hands the
-	/// clock on, as a re-read does, whether or not the cache has reclaimed it yet.
+	/// When a group was superseded, given `gone`, its successor in `servable` the cache let go
+	/// of, or else `arrival`, the one it holds: when that arrived, or when the successor
+	/// `superseded` recorded did, unless a group landed between them since. The record outlives
+	/// the successor's eviction, and the cache's own record of that, which goes with the group
+	/// itself: otherwise the clock restarts at whichever newer group the cache still holds,
+	/// which a budget past the cache window never reaches. A recorded successor that failed
+	/// hands the clock on, as a re-read does, whether or not the cache has reclaimed it yet.
 	pub(super) fn superseded_at(
 		&self,
+		gone: Option<(u64, &Departed)>,
 		arrival: Option<&Slot>,
 		servable: &Servable,
 		superseded: Option<&Superseded>,
 	) -> Option<crate::clock::Instant> {
+		let next = match gone {
+			Some((key, gone)) => Some((key, gone.arrived)),
+			None => arrival.map(|slot| (slot.group.start, slot.succeeded)),
+		};
+		let arrived = next.map(|(_, arrived)| arrived);
 		let Some(superseded) = superseded else {
-			return arrival.map(|slot| slot.succeeded);
+			return arrived;
 		};
 		let mut last = superseded.0.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(recorded) = &*last
-			&& !recorded.fate.failed()
+			&& !recorded.fate.as_ref().is_some_and(group::Fate::failed)
 			&& servable.contains(recorded.key)
-			&& arrival.is_none_or(|slot| slot.group.start > recorded.key)
+			&& next.is_none_or(|(key, _)| key > recorded.key)
 		{
 			return Some(recorded.arrived);
 		}
-		*last = arrival.map(|slot| Successor {
-			key: slot.group.start,
-			arrived: slot.succeeded,
-			fate: slot.group.fate(),
+		*last = next.map(|(key, arrived)| Successor {
+			key,
+			arrived,
+			fate: arrival.filter(|_| gone.is_none()).map(|slot| slot.group.fate()),
 		});
-		arrival.map(|slot| slot.succeeded)
+		arrived
 	}
 
 	/// Whether the group at `key` has drifted further behind `edge` than `budget`
@@ -2599,10 +2606,7 @@ impl TrackState {
 			read: bound,
 			own_end: false,
 		};
-		let Some(arrived) = gone
-			.map(|(_, gone)| gone.arrived)
-			.or_else(|| self.superseded_at(arrival, servable, superseded))
-		else {
+		let Some(arrived) = self.superseded_at(gone, arrival, servable, superseded) else {
 			return drifting;
 		};
 		// A blocked publisher can keep polling an expired cap while earlier groups

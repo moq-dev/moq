@@ -257,11 +257,12 @@ impl Reading {
 #[derive(Default)]
 pub(super) struct Superseded(pub(super) Mutex<Option<Successor>>);
 
-/// A successor, when it arrived, and whether it has since failed.
+/// A successor, when it arrived, and whether it has since failed: never once the cache let it
+/// go, which it does only to one that stood.
 pub(super) struct Successor {
 	pub(super) key: u64,
 	pub(super) arrived: crate::clock::Instant,
-	pub(super) fate: group::Fate,
+	pub(super) fate: Option<group::Fate>,
 }
 
 impl group::Expiry for FetchExpiry {
