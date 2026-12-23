@@ -185,7 +185,7 @@ moq-uring = { version = "0.22.3", path = "rs/moq-uring", default-features = fals
 moq-video = { version = "0.22.4", path = "rs/moq-video", default-features = false }
 moq-watch = { version = "0.0.1", path = "rs/moq-watch", default-features = false }
 moq-webrtc = { version = "0.22.4", path = "rs/moq-webrtc" }
-mp4-atom = "0.17.1"
+mp4-atom = "0.18.0"
 naga = "31"
 nix = "0.32.0"
 num_enum = "0.7"
