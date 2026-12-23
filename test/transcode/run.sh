@@ -62,9 +62,9 @@ play_ts() {
 # shellcheck disable=SC2329 # invoked by harness_spawn
 capture_ts() {
     play_ts "$1" &
-    # The export outlives the clip, then fails since the source's own route covers the withdrawn
-    # transcode beneath it (https://github.com/moq-dev/moq/issues/13136). check.py judges what it wrote.
-    timeout --signal INT 30 "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" export ts >"$HARNESS_RUN/$1-capture.ts" || true
+    # Exits 0 about 5 s after the transcode ends: the source's lingering route still covers its path,
+    # and the export gives it that long to serve a catalog there.
+    timeout --signal INT 40 "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" export ts >"$HARNESS_RUN/$1-capture.ts"
 }
 
 # shellcheck disable=SC2329 # invoked by harness_spawn

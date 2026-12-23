@@ -339,6 +339,78 @@ versions! {
 	ietf22: "moq-transport-22",
 }
 
+/// A derivative published beneath its source's path, as `moq transcode` does, ends a TS export
+/// cleanly while the source stays up: its route covers the path without serving a catalog there.
+/// Before lite-07 the relay refuses that catalog. On lite-07 it holds the request until its routes
+/// change, so the export gives up on it.
+async fn nested_end(version: &str) {
+	const NESTED: &str = "cam.hang/transcode.hang";
+	let relay = relay().await;
+	let publish = |path: &'static str, options: origin::RouteOptions| {
+		let publisher = client(version);
+		let url = relay.url.clone();
+		async move {
+			let origin = moq_tokio::origin::spawn();
+			let route = origin.route(path, options).unwrap();
+			let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+			let _ = route.announce();
+			let connection = publisher.with_publisher(&origin).connect(url).await.unwrap();
+			(catalog, route, connection, origin)
+		}
+	};
+	let _source = publish("cam.hang", origin::RouteOptions::default()).await;
+
+	for stitch in [false, true] {
+		let (mut catalog, route, _connection, _origin) = publish(NESTED, origin::RouteOptions::hidden()).await;
+		let viewer_origin = moq_tokio::origin::spawn();
+		let viewer = viewer_origin.consume();
+		let mut routes = viewer.routes();
+		let _viewer_connection = client(version)
+			.with_subscriber(viewer_origin)
+			.connect(relay.url.clone())
+			.await
+			.unwrap();
+		while !matches!(
+			routes.next().await.unwrap(),
+			origin::RouteEvent { kind: origin::RouteKind::Start, announce, .. } if announce.prefix.as_str() == NESTED
+		) {}
+
+		let nested = moq_mux::Source::new(viewer.clone(), viewer.request(NESTED, None).await.unwrap());
+		let read = nested.catalog::<()>(Default::default()).await.unwrap();
+		let mut watched = nested.catalog::<()>(Default::default()).await.unwrap();
+		let export = moq_mux::container::ts::Export::new(nested, read, Duration::ZERO);
+		let follow = Duration::from_secs(1);
+		let mut follower = moq_mux::container::ts::Follower::new(export)
+			.unwrap()
+			.with_follow(follow)
+			.with_stitch(stitch);
+
+		// The route goes once the viewer read the end, which it would cut short.
+		catalog.finish().unwrap();
+		while watched.next().await.unwrap().is_some() {}
+		drop((catalog, route));
+		let end = kio::clock::timeout(Duration::from_secs(20), follower.next())
+			.await
+			.expect("the source's route must not keep the export");
+		assert!(matches!(end, Ok(None)), "stitch {stitch}: {end:?}");
+	}
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_lite07() {
+	nested_end(LITE_07).await;
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_lite06() {
+	nested_end("moq-lite-06").await;
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_ietf22() {
+	nested_end("moq-transport-22").await;
+}
+
 /// A worker claiming `live`, answering each request with a job's exact route: the catalog,
 /// which names `./media`, and the media it references.
 struct Worker {

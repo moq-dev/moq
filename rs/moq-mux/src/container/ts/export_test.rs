@@ -11515,9 +11515,8 @@ async fn a_follower_waits_out_the_follow_on_a_dropped_track() {
 	assert_eq!(start.elapsed(), follow);
 }
 
-/// A replacement followed with stitching is awaited until its catalog arrives, with no deadline
-/// of its own: one whose catalog request is never answered keeps the follower waiting past the
-/// follow, until it goes.
+/// A replacement arriving as the follow runs out still has time to answer for its catalog: the
+/// stitch carries on into one that answers past the follow.
 #[tokio::test(start_paused = true)]
 async fn a_follower_awaits_a_replacement_catalog_past_the_follow() {
 	let origin = crate::source::produce_origin();
@@ -11525,26 +11524,24 @@ async fn a_follower_awaits_a_replacement_catalog_past_the_follow() {
 	let follow = Duration::from_secs(10);
 	let mut follower = follower(&origin).await.with_follow(follow).with_stitch(true);
 	finish(first);
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
+	assert!(waits(&mut follower, Duration::from_secs(8)).await, "following");
 
-	// Replaced, but the replacement's catalog request is never answered.
-	let second = origin
-		.route(
-			"live",
-			moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0),
-		)
-		.unwrap();
-	let unanswered = second.broadcast().requests();
+	let (second, unanswered) = publish_silent(&origin);
 	assert!(
-		waits(&mut follower, follow * 3).await,
+		waits(&mut follower, Duration::from_secs(4)).await,
 		"awaiting the replacement's catalog past the follow"
 	);
 
-	drop((second, unanswered));
-	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
+	let mut catalog = crate::catalog::Producer::<()>::new(&mut second.broadcast().clone(), Default::default()).unwrap();
+	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+	assert!(waits(&mut follower, Duration::from_secs(4)).await, "switched");
+	assert!(follower.export().cataloged(), "the replacement served its catalog");
+	finish((second, catalog));
+	drop(unanswered);
+	let end = kio::clock::timeout(follow * 2, follower.next())
 		.await
-		.expect("the replacement going ends the wait");
-	assert!(matches!(end, Ok(None)), "the original clean end: {end:?}");
+		.expect("the replacement's end ends the export");
+	assert!(matches!(end, Ok(None)), "{end:?}");
 }
 
 /// A return of the same identity whose catalog subscription is answered but never delivers a
@@ -11907,24 +11904,190 @@ async fn a_follower_follows_a_return_after_a_lost_route() {
 	assert!(matches!(end, Ok(None)), "{end:?}");
 }
 
-/// A replacement that stays announced but refuses its catalog fails a stitch loudly, rather
-/// than leaving the export on the identity it replaced.
+/// A route covering the path that refuses its catalog, as a parent's does, does not serve the
+/// path: a stitch keeps the running export on its own identity until another serves a catalog.
 #[tokio::test(start_paused = true)]
-async fn a_follower_fails_a_stitch_onto_a_replacement_that_refuses_its_catalog() {
+async fn a_follower_keeps_a_running_stitch_through_a_route_that_refuses_its_catalog() {
 	let origin = crate::source::produce_origin();
-	let _first = publish_bare(&origin, Some(&moq_net::Identity::random()));
+	let first = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	let mut follower = follower(&origin).await.with_stitch(true);
 
-	let _second = origin
-		.route(
-			"live",
-			moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0),
-		)
-		.unwrap();
+	let refusing = publish_refusing(&origin, &moq_net::Identity::random());
+	assert!(
+		waits(&mut follower, Duration::from_secs(10)).await,
+		"the refusal leaves the export running"
+	);
+
+	let identity = moq_net::Identity::random();
+	let mut second = publish_bare(&origin, Some(&identity));
+	std::ops::DerefMut::deref_mut(&mut second.1.modify(second.1.next_timestamp()).unwrap());
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "switched");
+	assert_eq!(
+		super::follower::sealed::Followed::identity(follower.export()),
+		Some(&identity)
+	);
+
+	refusing.abort();
+	finish(first);
+	finish(second);
 	let end = kio::clock::timeout(Duration::from_secs(10), follower.next())
 		.await
-		.expect("the refusal ends the export");
-	assert!(end.is_err(), "the refusal fails the export: {end:?}");
+		.expect("the replacement's end ends the export");
+	assert!(matches!(end, Ok(None)), "{end:?}");
+}
+
+/// A broadcast that ends cleanly with only a route that refuses its catalog left covering the
+/// path ends the export cleanly once the follow runs out, stitching or not.
+#[tokio::test(start_paused = true)]
+async fn a_follower_ends_cleanly_under_a_route_that_refuses_its_catalog() {
+	for stitch in [false, true] {
+		for follow in [Duration::ZERO, Duration::from_secs(10)] {
+			let origin = crate::source::produce_origin();
+			let first = publish_bare(&origin, Some(&moq_net::Identity::random()));
+			let mut follower = follower(&origin).await.with_follow(follow).with_stitch(stitch);
+			let _parent = publish_refusing(&origin, &moq_net::Identity::random());
+			// Let it take the path first, since a zero follow looks no further than the end.
+			assert!(waits(&mut follower, Duration::from_secs(1)).await, "still exporting");
+			finish(first);
+
+			let start = kio::clock::now();
+			let end = kio::clock::timeout(follow * 3 + Duration::from_secs(1), follower.next())
+				.await
+				.expect("the follow bounds the wait");
+			assert!(matches!(end, Ok(None)), "stitch {stitch}, follow {follow:?}: {end:?}");
+			assert!(start.elapsed() >= follow && start.elapsed() < follow + Duration::from_secs(1));
+		}
+	}
+}
+
+/// A stitch plays out everything it buffered when its route goes and only one that refuses its
+/// catalog is left covering the path, then ends cleanly.
+#[tokio::test(start_paused = true)]
+async fn a_follower_drains_under_a_route_that_refuses_its_catalog() {
+	let mut drained = Vec::new();
+	for covered in [false, true] {
+		let origin = crate::source::produce_origin();
+		let (live, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
+		let mut audio = aac_rendition(&mut live.broadcast().clone(), &mut catalog, "a.aac");
+		for ms in (0..1000).step_by(20) {
+			write_aac(&mut audio, ms);
+		}
+		let export = open_export(crate::source::resolved(&origin, "live").await, Duration::from_secs(2))
+			.await
+			.unwrap()
+			.with_replay();
+		let mut follower = super::Follower::new(export).unwrap().with_stitch(true);
+		let mut out = vec![follower.next().await.unwrap().expect("the first frame").payload];
+
+		let _finished = audio.finish().unwrap();
+		finish((live, catalog));
+		let _parent = covered.then(|| publish_refusing(&origin, &moq_net::Identity::random()));
+		let (rest, end) = drain_follower(&mut follower).await;
+		assert!(matches!(end, Some(Ok(()))), "covered {covered}: {end:?}");
+		assert!(!rest.is_empty(), "media was still buffered when the route went");
+		out.extend(rest.into_iter().map(|frame| frame.payload));
+		drained.push(out.concat());
+	}
+	assert_eq!(drained[0], drained[1], "the covering route costs no media");
+}
+
+/// A route that refuses its catalog does not hide a real replacement that follows it.
+#[tokio::test(start_paused = true)]
+async fn a_follower_fails_on_a_replacement_after_a_route_that_refuses_its_catalog() {
+	let origin = crate::source::produce_origin();
+	let first = publish_bare(&origin, Some(&moq_net::Identity::random()));
+	let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
+	finish(first);
+	let _parent = publish_refusing(&origin, &moq_net::Identity::random());
+	assert!(waits(&mut follower, Duration::from_secs(2)).await, "following");
+
+	let _second = publish_bare(&origin, Some(&moq_net::Identity::random()));
+	let err = kio::clock::timeout(Duration::from_secs(1), follower.next())
+		.await
+		.expect("no wait for a return")
+		.expect_err("a replacement fails the follower");
+	assert!(matches!(err, crate::Error::Replaced(_)), "{err}");
+}
+
+/// A covering route that never answers for its catalog, as a parent's over a lite-07 relay, keeps
+/// an ended export no longer than the probe's bound, or than the follow if that is longer.
+#[tokio::test(start_paused = true)]
+async fn a_follower_gives_up_on_a_silent_route() {
+	for stitch in [false, true] {
+		for (follow, bound) in [(0, 5), (3, 5), (60, 60)] {
+			let origin = crate::source::produce_origin();
+			let first = publish_bare(&origin, Some(&moq_net::Identity::random()));
+			let mut follower = follower(&origin)
+				.await
+				.with_follow(Duration::from_secs(follow))
+				.with_stitch(stitch);
+			let (_parent, _unanswered) = publish_silent(&origin);
+			// Let it take the path first, since a zero follow looks no further than the end.
+			assert!(waits(&mut follower, Duration::from_secs(1)).await, "still exporting");
+			finish(first);
+
+			let start = kio::clock::now();
+			let end = kio::clock::timeout(Duration::from_secs(300), follower.next())
+				.await
+				.expect("a silent route must not keep the export");
+			assert!(matches!(end, Ok(None)), "stitch {stitch}, follow {follow}: {end:?}");
+			assert_eq!(
+				start.elapsed(),
+				Duration::from_secs(bound),
+				"stitch {stitch}, follow {follow}"
+			);
+		}
+	}
+}
+
+/// Silent routes taking the path from each other share one bound, so their changes never keep an
+/// ended export alive, nor end it sooner: a costlier one takes over only once the last one left,
+/// when its catalog subscription may fail first.
+#[tokio::test(start_paused = true)]
+async fn a_follower_gives_up_on_changing_silent_routes() {
+	for (stitch, step) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+		let origin = crate::source::produce_origin();
+		let first = publish_bare(&origin, Some(&moq_net::Identity::random()));
+		let mut follower = follower(&origin).await.with_stitch(stitch);
+		// At the same cost it takes the path from the live route.
+		let mut cost = 0;
+		let mut silent = publish_silent_at(&origin, cost);
+		assert!(waits(&mut follower, Duration::from_secs(1)).await, "still exporting");
+		finish(first);
+		let changing = async {
+			loop {
+				kio::clock::sleep(Duration::from_secs(3)).await;
+				// Announced before the last one goes, so the path is never unserved.
+				cost += step;
+				silent = publish_silent_at(&origin, cost);
+			}
+		};
+		let start = kio::clock::now();
+		let end = tokio::select! {
+			end = kio::clock::timeout(Duration::from_secs(60), follower.next()) => end.expect("one bound for them all"),
+			() = changing => unreachable!(),
+		};
+		assert!(matches!(end, Ok(None)), "stitch {stitch}, step {step}: {end:?}");
+		assert_eq!(start.elapsed(), Duration::from_secs(5), "stitch {stitch}, step {step}");
+	}
+}
+
+/// Announce a new identity at `live` that never answers a track request while both are held.
+fn publish_silent(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_net::broadcast::Requests) {
+	publish_silent_at(origin, 0)
+}
+
+/// [`publish_silent`] at a cost of its own.
+fn publish_silent_at(
+	origin: &moq_net::origin::Producer,
+	cost: u64,
+) -> (moq_net::origin::Route, moq_net::broadcast::Requests) {
+	let route = moq_net::origin::RouteOptions::default()
+		.with_identity(moq_net::Identity::random(), 0)
+		.with_cost(cost);
+	let route = origin.route("live", route).unwrap();
+	let unanswered = route.broadcast().requests();
+	(route, unanswered)
 }
 
 /// An export whose route went before the follower was built has already lost it, so the same

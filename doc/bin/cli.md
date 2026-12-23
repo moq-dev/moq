@@ -237,7 +237,7 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 - **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, and `import raw --loop` take no linger.
 - **`export --max-delay`** (default `500ms`, for `fmp4`/`mp4`/`h264`/`h265`): skips groups that fall further behind live.
 - **`export --delay`** (default `1s` for `ts`, `500ms` for `flv`/`mkv`/`rtmp`): release buffer behind source time so frames emit in decode order; `--delay 0` emits immediately without deadline drops.
-- **`export ts --follow <duration>` / `--stitch`**: waits up to `--follow` for a returning publisher, and with `--stitch` transitions onto a replacement publisher identity as a marked MPEG-TS program switch.
+- **`export ts --follow <duration>` / `--stitch`**: waits up to `--follow` for a returning publisher, and with `--stitch` transitions onto a replacement publisher identity as a marked MPEG-TS program switch. A broadcast nested under one still live, such as a transcode under its source, can take 5 s longer to exit.
 
 ## Reports and feedback
 
