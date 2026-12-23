@@ -36,7 +36,7 @@ const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 /// `[quic] receive_window`.
 const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
 const _: () = assert!(CONNECTION_WINDOW as u64 >= moq_net::transport::MIN_RECEIVE_WINDOW);
-/// Unacknowledged outgoing data to buffer, whatever the peer allows.
+/// Outgoing data to hold until acknowledged, whatever the peer allows.
 const SEND_WINDOW: u32 = 4 * 1024 * 1024;
 /// Datagram bytes to buffer in each direction, about 64 full-size datagrams.
 const DATAGRAM_WINDOW: usize = 96 * 1024;

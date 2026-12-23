@@ -60,7 +60,7 @@ pub struct Config {
 	/// Flow-control windows, stream counts, and the PING interval
 	///
 	/// Each `None` takes its default: 100 streams of each direction, a 1.25 MB window per
-	/// stream, a 4 MiB connection window, 10 MB of unacknowledged outgoing data, and a PING
+	/// stream, a 4 MiB connection window, 10 MB of outgoing data held until acknowledged, and a PING
 	/// interval derived from the effective idle timeout.
 	///
 	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
@@ -300,7 +300,7 @@ impl Config {
 		varint(self.limits.receive_window, RECEIVE_WINDOW)
 	}
 
-	/// The unacknowledged outgoing data to buffer across every stream
+	/// The outgoing data to hold until acknowledged, across every stream
 	pub(crate) fn send_window(&self) -> u64 {
 		self.limits
 			.send_window

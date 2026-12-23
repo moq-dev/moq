@@ -311,7 +311,7 @@ const _: () = assert!(DEFAULT_RECEIVE_WINDOW >= moq_net::transport::MIN_RECEIVE_
 /// window, not this, bounds what all of a peer's streams hold together.
 pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 4 << 20;
 
-/// Default cap on unacknowledged outgoing data, used when [`Config::send_window`] is unset.
+/// Default cap on outgoing data held until acknowledged, used when [`Config::send_window`] is unset.
 ///
 /// Matches [`DEFAULT_RECEIVE_WINDOW`], the most a peer with the defaults takes in flight, so
 /// a slow peer's connection buffers no more than it could receive.
@@ -470,7 +470,7 @@ pub struct Config {
 	)]
 	pub stream_receive_window: Option<u64>,
 
-	/// Cap on unacknowledged outgoing data, in bytes, regardless of what the peer
+	/// Cap on outgoing data held until acknowledged, in bytes, regardless of what the peer
 	/// allows. Defaults to 4 MiB.
 	///
 	/// This bounds the transport send buffer.
@@ -884,7 +884,7 @@ pub struct Resolved {
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
 	pub stream_receive_window: u64,
-	/// Cap on unacknowledged outgoing data in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
+	/// Cap on outgoing data held until acknowledged, in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
 	pub send_window: u64,
 	/// Directory to write qlog traces into, or `None` to not capture them.
 	pub qlog: Option<PathBuf>,

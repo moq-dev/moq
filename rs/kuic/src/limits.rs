@@ -37,7 +37,14 @@ pub struct Limits {
 	/// monopolize receive buffers. Changed on a live connection, it applies as each stream's
 	/// credit is next extended.
 	pub stream_receive_window: Option<NonZeroU64>,
-	/// Cap on unacknowledged outgoing data, in bytes
+	/// Cap on outgoing data held until the peer acknowledges it, in bytes
+	///
+	/// Data counts until the buffer it was written from is released, and so does tracking which
+	/// parts of it the peer acknowledged or the network lost. A [`Bytes`](bytes::Bytes) the caller
+	/// sliced from a larger buffer counts by its own length, not that buffer's.
+	///
+	/// A full window blocks new writes. Tracking many separate ranges of data already written can
+	/// exceed it for a while, until the peer acknowledges more.
 	pub send_window: Option<NonZeroU64>,
 	/// Cap on what the peer sends, held by pacing its connection credit
 	///

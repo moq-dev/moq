@@ -34,7 +34,7 @@ pub struct Config {
 	/// - A 4 MiB stream window. Stream credit returns as bytes are read,
 	///   whether or not their message is complete, so this only paces one
 	///   stream.
-	/// - 4 MiB of unacknowledged outgoing data, whatever the peer allows.
+	/// - 4 MiB of outgoing data held until acknowledged, whatever the peer allows.
 	pub limits: Limits,
 	/// The congestion controller each connection runs, KBR (BBR v3 with an RTT step-down) by
 	/// default.

@@ -649,7 +649,7 @@ impl poll::SendStream for SendStream {
 			return Poll::Ready(Err(Error::StreamClosed));
 		}
 		let mut state = self.inner.lock();
-		// Takes only what the connection accepts, which for a `Bytes` source is no copy at all.
+		// Takes only what the connection accepts, which for a `Bytes` source copies only small chunks.
 		let mut stream = state.conn.send_stream(self.id);
 		Poll::Ready(match ready!(stream.poll_write(waiter, buf)) {
 			Ok(n) => Ok(n),

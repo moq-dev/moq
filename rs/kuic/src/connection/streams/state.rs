@@ -1169,6 +1169,7 @@ impl StreamsState {
 	) -> u64 {
 		let max_buf_size = payload.end;
 		let mut datagrams = 0;
+		let mut freed = false;
 		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
 			// Pop the next frame to send. A stream leaves the schedule once it has nothing
 			// left to send, so a reset one stays only for data below its Reliable Size.
@@ -1201,7 +1202,13 @@ impl StreamsState {
 			// Now that we know the `StreamId`, we can better account for how many bytes
 			// are required to encode it.
 			let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+			let lost = stream.pending.has_retransmits().then(|| stream.pending.buffered());
 			let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+			if let Some(buffered) = lost {
+				let released = buffered - stream.pending.buffered();
+				self.buffered_data -= released;
+				freed |= released > 0;
+			}
 			let fin = offsets.end == stream.pending.offset()
 				&& match &mut stream.state {
 					SendState::DataSent { fin_pending, .. } => {
@@ -1229,6 +1236,10 @@ impl StreamsState {
 		}
 
 		self.pending.restore();
+		if freed {
+			// The lost ranges sent again no longer count toward the send window
+			self.distribute();
+		}
 		datagrams
 	}
 
@@ -1310,7 +1321,8 @@ impl StreamsState {
 			observations.ack(&frame);
 		}
 		let finished = stream.ack(frame);
-		self.buffered_data -= buffered - stream.pending.buffered();
+		// An ACK that splits the acknowledged ranges can hold more than it releases
+		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
 		if was_pending && !stream.is_pending() {
 			// A duplicate delivered the last of the data queued for retransmission
 			self.pending.remove(&mut stream.slot);
@@ -1364,10 +1376,17 @@ impl StreamsState {
 		{
 			*fin_pending = true;
 		}
+		let buffered = stream.pending.buffered();
 		stream.pending.retransmit(frame.offsets);
+		let now_buffered = stream.pending.buffered();
+		self.buffered_data = self.buffered_data - buffered + now_buffered;
 		let pending = stream.is_pending();
 		if !was_pending && pending {
 			self.pending.push(frame.id, &mut stream.slot, stream.priority);
+		}
+		if now_buffered < buffered {
+			// A loss that joins two lost ranges holds less, and no ACK may follow to pass that on
+			self.distribute();
 		}
 		pending
 	}
@@ -1434,7 +1453,8 @@ impl StreamsState {
 		self.distribute();
 	}
 
-	/// Packetizing queued bytes changes neither the local send window nor writer reservations.
+	/// Packetizing newly queued bytes changes neither the local send window nor writer
+	/// reservations, and retransmitting only frees some of it.
 	/// Settle grants and sample fullness once for all paths before building packets.
 	#[inline]
 	pub(crate) fn prepare_transmit(&mut self, now: Instant, closed: bool) -> bool {
@@ -2819,6 +2839,108 @@ mod tests {
 		.write(&mut &[7; 24][..])
 		.unwrap();
 		assert_eq!(server.write_limit(), 0);
+	}
+
+	/// A write split by stream credit never takes more of the window than its own length
+	#[test]
+	fn send_window_retains_a_split_write() {
+		for drained in [false, true] {
+			let mut server = make(Side::Server);
+			server.send_window = 1000;
+			server.set_params(&TransportParameters {
+				initial_max_streams_uni: 1u32.into(),
+				initial_max_data: 5000u32.into(),
+				initial_max_stream_data_uni: 600u32.into(),
+				..TransportParameters::default()
+			});
+			let mut pending = Retransmits::default();
+			let id = Streams::new(&mut server, &mut pending, false)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
+			let mut data = Bytes::from(vec![7; 1000]);
+			let mut buf = Vec::new();
+			let mut write = |server: &mut StreamsState| {
+				let written = send::Stream::new(id, server, &mut pending, false)
+					.write(&mut data)
+					.unwrap();
+				self::written(server, &mut buf, 0..1200, true);
+				written
+			};
+			let ack = |server: &mut StreamsState, offsets: Range<u64>| {
+				server.received_ack_of(
+					frame::StreamMeta {
+						id,
+						offsets,
+						fin: false,
+					},
+					&mut Retransmits::default(),
+				);
+				server.end_ack_batch();
+			};
+			assert_eq!(write(&mut server), 600);
+			if drained {
+				ack(&mut server, 0..600);
+			}
+			server
+				.received_max_stream_data(id, 5000, &mut Retransmits::default())
+				.unwrap();
+			assert_eq!(write(&mut server), 400);
+			if !drained {
+				ack(&mut server, 0..600);
+			}
+			// A released start stays released, and the rest is copied
+			assert_eq!(server.write_limit(), if drained { 600 } else { 0 });
+			ack(&mut server, 600..1000);
+			assert_eq!(server.write_limit(), 1000);
+		}
+	}
+
+	/// A loss that joins two lost ranges wakes the writer waiting on the room it frees
+	#[test]
+	fn joined_losses_wake_a_blocked_writer() {
+		let mut server = make(Side::Server);
+		server.set_params(&TransportParameters {
+			initial_max_streams_uni: 1u32.into(),
+			initial_max_data: 5000u32.into(),
+			initial_max_stream_data_uni: 5000u32.into(),
+			..TransportParameters::default()
+		});
+		let mut pending = Retransmits::default();
+		let id = Streams::new(&mut server, &mut pending, false)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		send::Stream::new(id, &mut server, &mut pending, false)
+			.write(&mut &[7; 300][..])
+			.unwrap();
+		let mut buf = Vec::new();
+		written(&mut server, &mut buf, 0..1200, true);
+
+		let lose = |server: &mut StreamsState, offsets: Range<u64>| {
+			server.retransmit(frame::StreamMeta {
+				id,
+				offsets,
+				fin: false,
+			});
+		};
+		lose(&mut server, 0..100);
+		lose(&mut server, 200..300);
+		// Tracking the two lost ranges fills what the data left of the window
+		server.send_window = server.buffered_data;
+		let writer = Counter::new();
+		assert!(
+			send::Stream::new(id, &mut server, &mut pending, false)
+				.poll_write(&writer, &mut &[7; 1][..])
+				.is_pending()
+		);
+		assert_eq!(writer.wakes(), 0);
+
+		lose(&mut server, 100..200);
+		assert!(server.write_limit() > 0);
+		assert_eq!(writer.wakes(), 1);
+		assert_eq!(
+			send::Stream::new(id, &mut server, &mut pending, false).write(&mut &[7; 1][..]),
+			Ok(1)
+		);
 	}
 
 	/// A bandwidth probe's duplicate can deliver a lost range before its retransmission is sent,

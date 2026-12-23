@@ -192,7 +192,7 @@ pub struct Quic {
 		setting = "limits.peer.quic.receive_window"
 	)]
 	pub receive_window: std::num::NonZeroU64,
-	/// Cap on unacknowledged outgoing QUIC data, in bytes.
+	/// Cap on outgoing QUIC data held until acknowledged, in bytes.
 	#[usage(
 		long = "limits-peer-quic-send-window",
 		env = "MOQ_LIMITS_PEER_QUIC_SEND_WINDOW",

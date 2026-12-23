@@ -61,7 +61,7 @@ pub struct Config {
 	pub version: Version,
 	/// Flow-control windows and stream counts; each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data
+	/// outgoing data held until acknowledged
 	pub limits: Limits,
 	/// Whether streams of equal priority take turns frame by frame, rather than one finishing
 	/// first
