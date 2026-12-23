@@ -645,10 +645,13 @@ impl PeerSetup {
 		self.poll_get(waiter, |setup| setup.cost)
 	}
 
-	/// Poll for the [`Hop`](crate::Hop) id the peer declared in its SETUP `Hop`
-	/// parameter. `None` when it declared none: a leaf with no identity worth excluding.
+	/// Poll for the identity the peer declared in its SETUP, the same on every session to it:
+	/// its `Hop`, or since lite-07 the relay of its Node ID. `None` when it declared none: a
+	/// leaf with no identity worth excluding.
 	pub fn poll_hop(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::Hop>> {
-		self.poll_get(waiter, |setup| setup.hop)
+		self.poll_get(waiter, |setup| {
+			setup.hop.or_else(|| setup.node.map(|node| node.relay.into()))
+		})
 	}
 
 	/// Poll for a field of the peer's SETUP.

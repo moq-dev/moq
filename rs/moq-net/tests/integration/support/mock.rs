@@ -40,6 +40,8 @@ fn deliver(task: impl Future<Output = ()> + Send + 'static) {
 /// One direction of a stream, shared by the knobs on its writer and its reader.
 #[derive(Default)]
 struct Line {
+	/// Unidirectional, so [`Conn::uni_delay`] applies.
+	uni: bool,
 	/// When each write, then the FIN, reaches the reader: its send time plus the latency.
 	arrivals: Mutex<VecDeque<Instant>>,
 	/// When the reset reaches the reader.
@@ -65,6 +67,8 @@ struct Conn {
 	ack_fins: AtomicBool,
 	/// One-way delay for stream data and STOP_SENDING in each direction. Zero by default.
 	latency: Mutex<Duration>,
+	/// Extra one-way delay for writes on unidirectional streams. Zero by default.
+	uni_delay: Mutex<Duration>,
 }
 
 impl Conn {
@@ -235,7 +239,11 @@ impl MockSendStream {
 				history.opened.lock().push(kind);
 				self.bidi = Some(Bidi::Started(history.clone(), kind));
 			}
-			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
+			let mut arrival = self.conn.arrival();
+			if self.line.uni {
+				arrival = arrival.saturating_add(*self.conn.uni_delay.lock().unwrap());
+			}
+			self.line.arrivals.lock().unwrap().push_back(arrival);
 		}
 		written
 	}
@@ -702,6 +710,7 @@ impl poll::Session for MockSession {
 		let mut lines = link.uni.lock().unwrap();
 		let send = ready!(self.inner.poll_open_uni(waiter, Default::default()))?;
 		let line = Arc::new(Line {
+			uni: true,
 			held: link.held_uni.lock().unwrap().is_some(),
 			split: link.split.lock().unwrap().clone(),
 			..Default::default()
@@ -1077,6 +1086,11 @@ impl MockSession {
 	/// through it without sleeping.
 	pub fn set_latency(&self, latency: Duration) {
 		*self.side.conn.latency.lock().unwrap() = latency;
+	}
+
+	/// Delay subsequent unidirectional writes so bidirectional requests can overtake them.
+	pub fn delay_unis(&self, delay: Duration) {
+		*self.side.conn.uni_delay.lock().unwrap() = delay;
 	}
 
 	/// The code and reason the connection was closed with, once either side closed it.

@@ -1360,12 +1360,19 @@ impl Routed {
 			above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
 			lifecycle: served.lifecycle,
 		};
+		// The publisher excludes the same identity when it serves this peer, on this session or
+		// a sibling. Routes are exchanged only after SETUP. A scoped peer's claim may beat its
+		// SETUP, but a peer with an identity to declare already ends that claim's chain.
+		let declared = match subscriber.peer_setup.poll_hop(&kio::Waiter::noop()) {
+			Poll::Ready(declared) => declared,
+			Poll::Pending => None,
+		};
 		// A claim no route reaches is unavailable: it stays shown, and serves nothing.
 		let route = crate::origin::RouteInfo::new()
 			.with_identity(identity.clone(), served.attr.epoch)
 			.with_hops(hops)
 			.with_cost(served.cost)
-			.with_via(subscriber.via(None))
+			.with_via(subscriber.via(declared))
 			.with_peer_node(subscriber.peer_node)
 			.with_node(Some(*origin))
 			.with_lane(lane)

@@ -2230,11 +2230,11 @@ fn serves_from(entry: &RouteEntry, from: &Path, allowed: &Prefixes, exact: &Exac
 /// [`Horizon::effective`] horizon. Requesters excluding a peer some covering
 /// route passes through get a front of their own, so its failover never adopts
 /// a route flowing back through one of its readers, nor a local view a peer's
-/// route. Every other requester shares the plain front, so fronts scale with
-/// the peers in the path's route chains rather than with viewer sessions. A
-/// request naming an identity other than the path's winner, such as a relay
-/// forwarding toward the pool member its own route names, follows that
-/// identity's routes on a front of its own.
+/// route. A cluster peer or upstream always gets one of its own, whatever its routes
+/// pass through yet. Every other requester shares the plain front, so fronts scale
+/// with relays rather than with viewer sessions. A request naming an identity other
+/// than the path's winner, such as a relay forwarding toward the pool member its own
+/// route names, follows that identity's routes on a front of its own.
 type FrontKey = (Path, Horizon, Option<Identity>);
 
 /// Which routes a reader sees: the split-horizon exclusion and the local-only view.
@@ -2308,10 +2308,10 @@ impl Horizon {
 	/// session carries a hop of its own, and a viewer's never shows up in a chain, so
 	/// this is what lets viewers share a front.
 	///
-	/// Decided per request: a peer whose hop joins a chain later gets the filtered
-	/// front on its next request, while what it already reads stays on the plain
-	/// front. That cannot loop, since the peer serves our requests through its own
-	/// split horizon, which never routes back through us.
+	/// Only for [`Link::Local`] requesters: one whose hop joins a chain later gets the
+	/// filtered front on its next request, while what it already reads stays on the plain
+	/// front. A relay's request keeps its exclusion instead, since its plain front could
+	/// fail over onto that relay's own route and the two would then feed each other.
 	///
 	/// The hop cap bounds what is advertised, not what serves a request, so it never
 	/// applies here.
@@ -12756,18 +12756,20 @@ impl Consumer {
 		}
 
 		let fallback = state.resolver.is_some() && (self.horizon.node == NodeFilter::Any || self.horizon.pin.is_some());
-		// Even a table hit can later switch to a resolver target. Preserve peer
-		// exclusions for that switch, while ordinary viewers still share a front.
-		let horizon = if fallback && self.link != Link::Local {
-			Horizon {
-				max_hops: None,
-				..self.horizon
-			}
-		} else {
-			Horizon {
+		// A relay's front outlives the routes it was minted under, and may later switch to one
+		// through that relay or to a resolver target, so it keeps the exclusion from the start.
+		// Ordinary viewers still share a front.
+		let horizon = match self.link {
+			Link::Local => Horizon {
 				ingress: None,
 				..self.horizon.effective(&state.routes, &absolute)
-			}
+			},
+			Link::Peer | Link::Upstream => Horizon {
+				max_hops: None,
+				ingress: self.horizon.ingress.filter(|_| fallback),
+				exclude: self.horizon.exclude.filter(|peer| *peer != Hop::UNKNOWN),
+				..self.horizon
+			},
 		};
 
 		// Nothing serves the path: no announced broadcast and no served route.
