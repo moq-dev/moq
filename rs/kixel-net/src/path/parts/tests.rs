@@ -23,6 +23,16 @@ fn splits_only_at_unescaped_separators() {
 	}
 }
 
+// `moq-auth`, `@moq/auth`, and `@moq/net` replay this fixture too.
+#[test]
+fn splits_the_parity_fixture() {
+	let cases: Vec<(String, Vec<String>)> =
+		serde_json::from_str(include_str!("../../../../moq-auth/tests/path-parts.json")).expect("a malformed fixture");
+	for (path, want) in &cases {
+		assert_eq!(&parts(path).collect::<Vec<_>>(), want, "{path:?}");
+	}
+}
+
 #[test]
 fn walks_from_both_ends_at_once() {
 	let mut walk = parts(r"a/b\/c/d/e");

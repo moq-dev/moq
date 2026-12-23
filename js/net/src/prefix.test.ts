@@ -230,6 +230,15 @@ describe("parts", () => {
 		expect(parts("a/b\\/c/d", 2)).toEqual(["a", "b\\/c"]);
 	});
 
+	// `kixel-net`, `moq-auth`, and `@moq/auth` replay this fixture too.
+	test("splits the Rust parity fixture", async () => {
+		const cases: [string, string[]][] = await Bun.file(
+			new URL("../../../rs/moq-auth/tests/path-parts.json", import.meta.url),
+		).json();
+		expect(cases).not.toBeEmpty();
+		for (const [path, want] of cases) expect(parts(path), path).toEqual(want);
+	});
+
 	test("rejoining the parts gives back the path", () => {
 		let texts = [""];
 		for (let n = 0; n < 7; n++) {

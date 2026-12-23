@@ -52,9 +52,11 @@ export function normalize(path: string): string {
 }
 
 /**
- * Both paths must already be normalized.
  * `path` with `prefix` and its trailing delimiter removed, or `undefined` when
  * `prefix` is not a segment-aligned prefix of `path`.
+ *
+ * Both paths must already be normalized. In raw text, a lone empty segment left
+ * after the prefix is lost: stripping `a` from `a/` returns `""`, the same as from `a`.
  * @internal
  */
 export function stripPrefix(path: string, prefix: string): string | undefined {
