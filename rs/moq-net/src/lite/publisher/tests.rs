@@ -50,6 +50,7 @@ async fn serving_origin_falls_back_to_the_assigned_identity() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
@@ -263,6 +264,7 @@ async fn a_flood_of_control_streams_yields() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 	// Held open and empty, so each accepted stream waits on its type.
@@ -301,6 +303,7 @@ fn probe_server(
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: estimate.passive(),
 	});
 	ProbeServe::new(publisher.shared.clone(), publisher.runtime.clone(), stream)
@@ -662,6 +665,7 @@ async fn leave_request<R: Request>(version: Version, request: &impl Encode<Versi
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
@@ -809,6 +813,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 			goaway,
 			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
+			ranges: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -877,6 +882,7 @@ async fn track_info_outranks_the_track_groups() {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -927,6 +933,7 @@ fn legacy_publisher(version: Version, origin: &crate::origin::Producer) -> (Publ
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -943,6 +950,11 @@ async fn legacy_request<R: Request>(
 	let mut script = Vec::new();
 	msg.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
 		.unwrap();
+	scripted_request(publisher, version, script).await
+}
+
+/// Serve `script` as what the requester sends on a request stream on `publisher`.
+async fn scripted_request<R: Request>(publisher: &Publisher, version: Version, script: Vec<u8>) -> RequestServe<R> {
 	let session = ScriptedSession::new(script);
 	let (send, recv) = kio::wait(|waiter| {
 		<ScriptedSession as crate::transport::poll::Session>::poll_open_bi(&session, waiter, Default::default())
@@ -954,6 +966,46 @@ async fn legacy_request<R: Request>(
 		reader: crate::coding::Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 	};
 	RequestServe::new(publisher.shared.clone(), stream)
+}
+
+/// Ranges an update retires before the track answers stay counted until it does, as the track
+/// is asked for them until then.
+#[kio::test]
+async fn retired_ranges_count_until_the_track_answers() {
+	let version = Version::Lite07;
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+	let mut requests = broadcast.broadcast().requests();
+	broadcast.announce().unwrap();
+	let (mut publisher, _) = legacy_publisher(version, &origin);
+	Arc::get_mut(&mut publisher.shared).unwrap().ranges = crate::session::Slots::new(4);
+
+	let mut subscribe = legacy_subscribe(0);
+	subscribe.max_delay = None;
+	subscribe.ranges = vec![lite::Range::span(None, 0, None, None); 4];
+	let update = lite::SubscribeUpdate {
+		wanted_group: None,
+		order: crate::track::Order::Descending,
+		priority: 0,
+		max_delay: None,
+		ranges: lite::RangeEdit::Edit {
+			remove: vec![1, 2],
+			add: Vec::new(),
+			retune: Vec::new(),
+		},
+	};
+	let mut script = subscribe.encode_bytes(version).unwrap().to_vec();
+	script.extend_from_slice(&update.encode_bytes(version).unwrap());
+	let mut serve = scripted_request::<SubscribeServe>(&publisher, version, script).await;
+	assert!(!drive(&mut serve).await);
+	assert_eq!(publisher.shared.ranges.available(), 1);
+
+	let request = requests.requested_track().now_or_never().expect("requested").unwrap();
+	let _track = request.accept(None);
+	assert!(!drive(&mut serve).await);
+	assert_eq!(publisher.shared.ranges.available(), 3);
+	drop(serve);
+	assert_eq!(publisher.shared.ranges.available(), 4);
 }
 
 fn legacy_track() -> lite::Track<'static> {
@@ -1171,6 +1223,7 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 					goaway,
 					peer_node: crate::NodeId::TEST_PEER,
 					subscriptions: Default::default(),
+					ranges: Default::default(),
 					auth: crate::auth::Link::new(false),
 					peer_grant: Default::default(),
 					client: false,
@@ -1322,6 +1375,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 					peer_grant: Default::default(),
 					client: false,
 					subscriptions: Default::default(),
+					ranges: Default::default(),
 					estimate: kio::Producer::default().passive(),
 				});
 				let msg = lite::Subscribe {
@@ -1455,6 +1509,7 @@ async fn a_subscribe_update_is_not_a_close() {
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 
@@ -1618,6 +1673,7 @@ async fn running() -> Running {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -1886,6 +1942,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 		goaway,
 		peer_node: crate::NodeId::TEST_PEER,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		auth: crate::auth::Link::new(false),
 		peer_grant: Default::default(),
 		client: false,
@@ -2438,6 +2495,7 @@ fn grouped_publisher(origin: origin::Consumer) -> (Publisher, crate::lite::test_
 		peer_grant: Default::default(),
 		client: false,
 		subscriptions: Default::default(),
+		ranges: Default::default(),
 		estimate: kio::Producer::default().passive(),
 	});
 	(publisher, log)
@@ -3002,6 +3060,7 @@ impl FetchWire {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
+			ranges: Default::default(),
 			estimate: kio::Producer::default().passive(),
 		});
 		let control = Control {

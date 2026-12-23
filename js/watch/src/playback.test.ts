@@ -431,6 +431,8 @@ type Display = { at: number; timestamp?: number; ui: NonNullable<ReturnType<Indi
 type Scenario = {
 	duration: number;
 	latency?: Duration;
+	/** How much media, in ms, is already published when the viewer dials. Otherwise the publisher starts after it. */
+	warm?: number;
 	arrivals?: Arrival[];
 	schedule?: RateStep[];
 	animationHold?: { from: number; to: number };
@@ -455,6 +457,7 @@ function paced(duration: number): Arrival[] {
 async function replay({
 	duration,
 	latency,
+	warm = 0,
 	arrivals = paced(duration),
 	schedule = [],
 	fault,
@@ -464,21 +467,28 @@ async function replay({
 	output = { latency: 0, stamped: true },
 	unmute,
 }: Scenario) {
-	const { scope, clock, during } = fixture();
+	const { scope, clock, during, advance } = fixture();
 	clock.jump(Duration.secs(1)); // A performanceTime of zero means the speaker has no position yet.
+	const server = new Origin.Producer();
+	scope.defer(() => server.close());
+	let publication: ReturnType<typeof publish> | undefined;
+	scope.defer(() => publication?.close());
+	if (warm) {
+		publication = publish(server, 0, { join: JOIN });
+		for (const { timestamp, sound, picture } of paced(warm)) {
+			publication.write(timestamp, sound, picture);
+			await advance(Duration.millis(PACKET));
+		}
+	}
 	const start = now();
 	const elapsed = () => now().since(start).asMillis();
 	const url = new URL("https://relay.example/");
-	const server = new Origin.Producer();
 	const origin = new Origin.Producer();
 	const sessions: Connection.Session[] = [];
 	const failures: unknown[] = [];
 	const links: MockTransport[] = [];
 	const source = server.consume();
-	let publication: ReturnType<typeof publish> | undefined;
-	scope.defer(() => server.close());
 	scope.defer(() => origin.close());
-	scope.defer(() => publication?.close());
 	scope.defer(() => {
 		for (const session of sessions) session.abort();
 		for (const link of links) link.close();
@@ -585,6 +595,13 @@ async function replay({
 		if (grant !== undefined && grants.at(-1) !== grant) grants.push(grant);
 	};
 	const send = async () => {
+		if (warm) {
+			for (const { at, timestamp, sound, picture } of arrivals) {
+				await until(at);
+				publication?.write(warm + timestamp, sound, picture);
+			}
+			return;
+		}
 		// Leave one packet for the handshake, another for discovery, catalog and subscriptions.
 		await until(PACKET);
 		// Arrival traces are already timed at the subscriber. Exercise transport for
@@ -814,6 +831,21 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 	expect(() => startup({ ...row, stages: { ...row.stages, rendered: row.frames[0].at + REFRESH } })).toThrow();
 	const late = row.frames.map((f) => ({ ...f, audio: f.timestamp - 2 * FRAME }));
 	expect(() => steady({ ...row, frames: late }, from, row.to)).toThrow();
+});
+
+test("a viewer of an already-live stream starts in an exact number of round trips", async () => {
+	// Far above a refresh and a decode, so neither can hide a round trip.
+	const rtt = 100;
+	const { stages } = await replay({ duration: GOP / 2, warm: GOP + GOP / 2, latency: Duration.millis(rtt / 2) });
+	expect(stages.connected).toBe(rtt);
+	// The server announces once the client grants its credential, a round trip in. The catalog
+	// subscribe waits for that announcement, then takes a round trip of its own.
+	expect(stages.catalog).toBe(2.5 * rtt);
+	expect(stages.group).toBe(3.5 * rtt);
+	// The open group's keyframe is decoded on arrival, then painted at the next refresh.
+	expect(stages.submitted).toBe(3.5 * rtt);
+	expect(stages.decoded).toBe(3.5 * rtt + DECODE);
+	expect(stages.rendered).toBeCloseTo(Math.ceil((3.5 * rtt + DECODE) / REFRESH) * REFRESH, 3);
 });
 
 test("the canvas stays in sync while the browser withholds animation callbacks", async () => {

@@ -617,6 +617,10 @@ impl Routed {
 
 	/// The peer finished its stream: it is leaving, and answers nothing more.
 	pub(in crate::lite) fn finish(&mut self) {
+		if !self.finished {
+			// Leaving, it may never deliver what this session replaced another for.
+			self.subscriber.origin.unsync();
+		}
 		self.finished = true;
 		self.orphan();
 		self.stream.finished();
@@ -1130,6 +1134,12 @@ impl Routed {
 	/// The peer sent a GOAWAY: what it gave ranks below everything else. Idempotent.
 	pub(in crate::lite) fn goaway(&mut self) {
 		self.stream.goaway();
+	}
+
+	/// This side is leaving the session: every route over it ranks below everything else at both
+	/// ends, while neither node is named draining to anybody. Idempotent.
+	pub(in crate::lite) fn leave(&mut self) {
+		self.stream.leave();
 	}
 
 	/// The peer turned stale, or live again: what it gave ranks below everything else

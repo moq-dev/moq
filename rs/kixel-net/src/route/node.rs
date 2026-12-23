@@ -804,6 +804,17 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
+	/// This side is leaving the session: every route over it, either way, ranks below
+	/// everything else, without naming either node draining to the mesh.
+	pub fn leave(&self) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.leave(self.key);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
 	/// The peer turned stale, or live again: while stale, what it gave ranks below
 	/// everything else.
 	pub fn stale(&self, stale: bool) {

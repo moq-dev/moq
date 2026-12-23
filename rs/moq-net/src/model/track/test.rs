@@ -6935,6 +6935,7 @@ fn a_copy_edited_with_a_readers_tick_places_from_an_earlier_answer() {
 		placed: Default::default(),
 		retire: Vec::new(),
 		add: vec![(1, Range::from(Start::Live { min: lag, max: None }))],
+		feed: false,
 	};
 	copy.edit_stamped(edit, [(1, added)]).unwrap();
 	assert_eq!(copy.resolved_range(1).map(|resolved| resolved.start), Some(9));
@@ -22732,6 +22733,7 @@ fn a_join_added_behind_a_caught_up_read_hands_out_what_it_reaches() {
 			placed: Default::default(),
 			retire: Vec::new(),
 			add: vec![(1, behind)],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(drain_groups(&mut subscriber), [0]);
@@ -22759,6 +22761,7 @@ fn a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later() {
 			placed: Default::default(),
 			retire: Vec::new(),
 			add: vec![(1, Range::groups(3..=3))],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(
@@ -22798,6 +22801,7 @@ fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() 
 					..Default::default()
 				},
 			)],
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(
@@ -22854,6 +22858,7 @@ fn ranges_added_behind_a_live_read_hand_out_every_late_group_they_hold() {
 							placed: Default::default(),
 							retire: Vec::new(),
 							add: vec![(next_key, Range::groups(start..=end))],
+							feed: false,
 						})
 						.unwrap();
 					next_key += 1;
@@ -22869,6 +22874,7 @@ fn ranges_added_behind_a_live_read_hand_out_every_late_group_they_hold() {
 							placed: Default::default(),
 							retire: vec![key],
 							add: Vec::new(),
+							feed: false,
 						})
 						.unwrap();
 				}
@@ -22937,6 +22943,7 @@ fn edited_ranges_match_the_same_ranges_given_whole() {
 				placed: Default::default(),
 				retire,
 				add,
+				feed: false,
 			})
 			.unwrap();
 		let mut whole = producer.subscribe(Subscription::default().with_ranges(live.values().copied()));
@@ -30903,6 +30910,7 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 				},
 			)],
 			placed: BTreeMap::new(),
+			feed: false,
 		})
 		.unwrap();
 	assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");

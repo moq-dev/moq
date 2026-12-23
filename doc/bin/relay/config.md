@@ -70,6 +70,7 @@ Per-session resource bounds. `[limits.peer]` applies to grants marked `peer` or 
 [limits.client]
 announces = 1000                     # Simultaneous broadcast announcements.
 tracks = 1000                        # Simultaneous listed tracks.
+ranges = 1000                        # Ranges its subscriptions list beyond the first of each.
 announce_bytes = "256KiB"            # Total announced path bytes.
 live_edges = "256MiB"                # Live-edge cache bytes per client session ("none" = unbounded).
 
@@ -86,7 +87,7 @@ send_window = 67108864
 # ping_interval = "500ms"            # Notice quiet peer links sooner without probing every viewer.
 ```
 
-Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`.
+Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`. A subscription that takes the session past `ranges` is refused with `NOT_SUPPORTED`, and the session stays open. Peers have no `ranges` limit.
 
 ## \[runtime]
 

@@ -38,6 +38,7 @@ import type { Timescale, Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
+import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
 import { min } from "../util/key.ts";
@@ -251,11 +252,15 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	// Whether this session's routes rank last: the session departs or its peer went stale.
 	#draining: Getter<boolean>;
 	// The drain state every route through this session carries: what a route announced anew
 	// takes and what a change is compared against, so a flip between the two never strands one.
 	#drain: boolean;
+	// The session's subscriptions and fetches, which the ones this side asks for join.
+	#work: Count;
+	// The announce requests whose initial set the peer has yet to deliver.
+	#announcing: Count;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
@@ -275,6 +280,8 @@ export class Subscriber {
 		hidden = false,
 		goaway,
 		liveness,
+		work,
+		announcing,
 		grant,
 		auth,
 		limits = LIMITS,
@@ -288,10 +295,14 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Settles when the peer sends GOAWAY, which ranks this session's routes last. */
+		/** Settles when the session departs, by the peer's GOAWAY or our leaving, which ranks its routes last. */
 		goaway?: GetPromise<Goaway>;
 		/** The peer's liveness, on a transport that probes it: stale ranks routes last until heard. */
 		liveness?: Getter<Liveness>;
+		/** The session's subscriptions and fetches, which the ones this side asks for join. */
+		work?: Count;
+		/** The announce requests whose initial set the peer has yet to deliver. */
+		announcing?: Count;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
@@ -306,6 +317,8 @@ export class Subscriber {
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
+		this.#work = work ?? new Count();
+		this.#announcing = announcing ?? new Count();
 		this.#grant = grant;
 		this.#auth = auth;
 		// A draining peer usually stops publishing namespaces, and a stale one says nothing, so
@@ -382,7 +395,7 @@ export class Subscriber {
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.WireRoutes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.RouteOptions): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -402,7 +415,8 @@ export class Subscriber {
 			if (Path.hasPrefix(asked, prefix) || Path.hasPrefix(prefix, asked)) blockers.push(gone);
 		}
 
-		const announced = new announce.Producer();
+		// A stream carries one route per path here, whatever the reader asked.
+		const announced = new announce.Producer({ announcing: options?.announcing });
 		for (const [active, info] of this.#announced) {
 			if (!sees(filter, active)) continue;
 			announced.append({
@@ -548,6 +562,7 @@ export class Subscriber {
 		// Attaching one then would take a reference nobody is left to release, pinning the
 		// path for the session.
 		let released = false;
+		let unmarked: Dispose | undefined;
 
 		// The stream owns every advertisement it carried, so give them back however it ends:
 		// as the request starts leaving, a decode error, or the peer resetting it. Closing the
@@ -616,6 +631,8 @@ export class Subscriber {
 					if (framed.type === RequestOk.id) {
 						const ok = await RequestOk.decode(framed.reader, version);
 						// Without a count, the answer is the best boundary there is.
+						// Nothing says when that set is in, so the request owes it for as long as it lasts.
+						if (ok.parameters.activeCount === undefined) unmarked = this.#announcing.hold();
 						return ok.parameters.activeCount ?? 0;
 					}
 					// A well-formed refusal already ended the request, so end ours cleanly before
@@ -737,6 +754,7 @@ export class Subscriber {
 			// that will never be announced. Matches the lite subscriber.
 			announced.close(e);
 		} finally {
+			unmarked?.();
 			release();
 		}
 	}
@@ -828,14 +846,14 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, undefined);
+				void this.#work.track(this.#runSubscribe(path, request, undefined));
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, undefined);
+				void this.#work.track(this.#runDatagram(consumer, request, undefined));
 			}
 		})();
 		return consumer;
@@ -850,14 +868,14 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, identity.validity?.signal);
+				void this.#work.track(this.#runSubscribe(path, request, identity.validity?.signal));
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, identity.validity?.signal);
+				void this.#work.track(this.#runDatagram(consumer, request, identity.validity?.signal));
 			}
 		})();
 		return this.#consumes.insert(path, identity, consumer);

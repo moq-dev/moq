@@ -2,13 +2,13 @@
 
 ## Goal
 
-After [session handover](/quest/0.22.x/leave-session-keeps-readers.md) lands, `moq-net` collapses `session.rs` `Closing` under one lock, removes the redundant `Session.auth` field, and deduplicates `goaway.rs`'s `state.poll` helpers without changing any public API.
+`moq-net` collapses `session.rs` `Closing` under one lock, removes the redundant `Session.auth` field, and deduplicates `goaway.rs`'s `state.poll` helpers without changing any public API.
 
 Non-goals: changing public APIs or reconnect runtime behavior (replacing `reconnect::Config.once` and changing `Reconnect::new`'s public signature live in [reconnect-mode-enum](/quest/0.23/reconnect-mode-enum.md)).
 
 ## Plan
 
-Split from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (internal-only half; stays beside [session handover](/quest/0.22.x/leave-session-keeps-readers.md), which it requires).
+Split from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (internal-only half).
 
 All three internal items verified on `main`:
 1. `rs/moq-net/src/session.rs:61-99`: `Closing` splits one close state across `local: AtomicBool` and `sent: Mutex<Option<..>>` (against `REVIEW.md` single-lock rule). Collapse to one `Mutex<Option<Sent { code, cause, local }>>` with a `close_local` helper.
@@ -18,10 +18,6 @@ All three internal items verified on `main`:
 Note: `Reconnect::new(config, targets, now)` is public in `moq-net` `0.22.0` (`rs/moq-net/src/lib.rs:179`, `rs/moq-net/src/reconnect.rs:553`), and seeding an empty `Tokens` inside `new` would overwrite credentials supplied via `Client::with_auth` (`reconnect.rs:341, 974`). Taking `auth::Tokens` in `Reconnect::new` is therefore deferred whole to [reconnect-mode-enum](/quest/0.23/reconnect-mode-enum.md) so this quest stays strictly internal and patch-safe.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [A connection that leaves a session keeps its readers](/quest/0.22.x/leave-session-keeps-readers.md) - rewrites `reconnect.rs` and `goaway.rs`
 
 ## Related
 

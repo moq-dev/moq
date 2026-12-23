@@ -9912,6 +9912,33 @@ fn prefix_on(
 	(Announcing::Routes(Box::new((routes, subscriber))), consumer)
 }
 
+/// A session whose announcements fail before its peer's initial set is in never reads as holding
+/// it, since its close is published only once the failed stream is gone.
+#[kio::test]
+async fn a_failed_announce_stream_never_syncs_the_session() {
+	use crate::lite::test_transport::ScriptedSession;
+	for version in [Version::Lite05, Version::Lite07] {
+		let (landing, unsynced) = crate::model::Landing::new();
+		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap())
+			.produce()
+			.with_landing(landing);
+		// The peer answers the one request twice, before the initial set.
+		let session = ScriptedSession::new(announce_script(
+			version,
+			&[&announce_ok(version, 1), &announce_ok(version, 1)],
+		));
+		let (mut announcing, _consumer) = prefix_on(version, session, origin);
+		let waiter = kio::Waiter::noop();
+		let failed = match &mut announcing {
+			Announcing::Prefix(prefix) => matches!(kio::Task::poll(&mut **prefix, &waiter), Poll::Ready(Err(_))),
+			Announcing::Routes(routes) => kio::Task::poll(&mut routes.0, &waiter).is_ready(),
+		};
+		assert!(failed, "{version}: the stream still runs");
+		drop(announcing);
+		assert_ne!(*unsynced.read(), 0, "{version}");
+	}
+}
+
 /// A lite-07 peer keeps one Announce Stream for the session: a second one closes the
 /// session, and so does one it resets. One it finishes means it is leaving, which
 /// ends its routes and keeps the session.

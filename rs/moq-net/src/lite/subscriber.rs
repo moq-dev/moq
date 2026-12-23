@@ -55,7 +55,7 @@ pub(super) struct SubscriberConfig {
 	/// Local policy for what pulling from this peer costs, overriding whatever it
 	/// declared in its SETUP. `None` charges the peer's declared price.
 	pub cost: Option<u64>,
-	/// Set once the peer sends a GOAWAY; this session's routes then rank below every
+	/// Set once either side sends a GOAWAY; this session's routes then rank below every
 	/// available route (draining), so a replacement session outranks it.
 	pub going_away: crate::goaway::GoingAway,
 	/// Our tokens' grants: a subscription the union stops covering is cancelled.
@@ -172,7 +172,7 @@ pub(super) struct Shared {
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
 	/// allows the peer one. Boxed, since the queue keeps room for several once it held one.
 	announce_streams: kio::Queue<Box<route_stream::Reader>>,
-	/// Whether this session's routes rank as draining: the peer sent a GOAWAY or is stale.
+	/// Whether this session's routes rank as draining: either side sent a GOAWAY, or the peer is stale.
 	draining: crate::goaway::Draining,
 	auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
@@ -2837,7 +2837,13 @@ impl kio::Task for AnnouncePrefix {
 	type Output = Result<(), Error>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		AnnouncePrefix::poll(self, waiter)
+		let res = ready!(AnnouncePrefix::poll(self, waiter));
+		if res.is_err() {
+			// Ending the session, this drops a set the peer never delivered before the session's
+			// close says why.
+			self.subscriber.origin.unsync();
+		}
+		Poll::Ready(res)
 	}
 }
 
@@ -2900,8 +2906,11 @@ impl AnnouncePrefix {
 		let version: Version = self.subscriber.version;
 		// Lite03/04 mark no initial set, so the request going out is the best
 		// boundary. Lite01/02 use ANNOUNCE_INIT, lite05/06 a count.
-		if !version.has_announce_ok() && !matches!(version, Version::Lite01 | Version::Lite02) {
-			self.snapshot = None;
+		if !version.has_announce_ok()
+			&& !matches!(version, Version::Lite01 | Version::Lite02)
+			&& let Some(snapshot) = self.snapshot.take()
+		{
+			snapshot.land_unmarked();
 		}
 
 		// Lite05+: reading the publisher's ANNOUNCE_OK.
@@ -5324,6 +5333,12 @@ impl TrackServe {
 	/// `idle` when this opens a subscription for a copy whose newest cached group, while
 	/// idle, is its first.
 	fn wire_request(&self, pref: Option<Subscription>, idle: Option<u64>) -> Option<Request> {
+		// A reader covering no group may still need the live edge, which only an answer to a range
+		// following it says: ask as the narrowest such range does.
+		let pref = pref.map(|sub| match sub.feed && sub.ranges.iter().all(track::Range::is_empty) {
+			true => sub.with_ranges([track::Range::from(track::Start::LATEST)]),
+			false => sub,
+		});
 		// An empty half-open range asks for nothing, and the wire cannot say that: its
 		// bounds are inclusive, so the nearest encoding either hands back the position
 		// the caller excluded or inverts the range outright once the two bounds meet. No

@@ -664,6 +664,19 @@ fn reset_secret_must_match() {
 	assert!(!restarted_server_resets(&[2; 32]));
 }
 
+/// The token a secret gives a connection ID, computed outside this crate: changing it would leave
+/// the connections open across an upgrade unanswered.
+#[test]
+fn reset_secret_derives_a_fixed_token() {
+	let config = endpoint::Config {
+		reset_secret: Some([0x5a; 32]),
+		..endpoint::Config::default()
+	};
+	let (resolved, _) = config.resolve().unwrap();
+	let token = crate::ResetToken::new(&*resolved.reset_key, ConnectionId::new(&[0, 1, 2, 3, 4, 5, 6, 7]));
+	assert_eq!(token.to_string(), "942c003a0720ea8021ff8f90ba10ba4e");
+}
+
 /// After a restart every peer's next packet draws a reset at once, so a reset secret answers
 /// 1000 connections a second, still dropping a packet that arrives within 1ms of the last reset
 #[test]
