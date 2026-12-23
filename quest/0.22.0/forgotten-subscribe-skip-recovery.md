@@ -63,7 +63,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix warm-relay bounded time-range hang after route drain](/quest/0.22.0/warm-relay-bounded-time-range-hang.md) - related two-relay expired-state settlement hang
 - [moq-dev/moq#13065](https://github.com/moq-dev/moq/pull/13065) - draft one-logical-track-per-front redesign; keep the standalone two-relay regression test engine-independent
 - [moq-dev/moq#13181](https://github.com/moq-dev/moq/pull/13181) - stops the relay backfill spin when a raised backfill is dropped in the same poll, the [#13078](https://github.com/moq-dev/moq/issues/13078) re-ask spin class to avoid
 - [Bound CPU and recovery subscriptions on SUBSCRIBE_DROP bursts](/quest/0.22.0/js-net-subscribe-drop-bound.md) - [#13111](https://github.com/moq-dev/moq/issues/13111) per-gap recovery fan-out class to avoid

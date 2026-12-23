@@ -5977,6 +5977,8 @@ impl TrackRun {
 		if self.skip_spanned(writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
+		// Before the report reads them, so one placed any later in this step shows below.
+		let placed = (self.answer.waiting() > 0).then(|| self.track.placements());
 		if self.report_started(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
@@ -6206,6 +6208,11 @@ impl TrackRun {
 		// Receiving can queue a stale skip after the poll above found nothing, without a wake.
 		// Its probe just judged the live edge, so this only collects what it queued.
 		if self.poll_forward_drop(false, writer, waiter)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		// Nor does it wake for a range it placed itself, such as a time start a route change raised
+		// over groups already accounted for: answer that one now.
+		if placed.is_some_and(|placed| placed != self.track.placements()) {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		// A subscription none of whose groups can be served has no group to resolve
