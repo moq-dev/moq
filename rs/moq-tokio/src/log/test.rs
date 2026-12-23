@@ -44,6 +44,37 @@ fn targets_refuse_what_they_cannot_apply() {
 	}
 }
 
+#[test]
+fn retina_never_logs_a_camera_url() {
+	let mut directives = vec![
+		"trace",
+		"retina=trace",
+		"trace,retina::client=trace,retina::client::parse=trace,retina::client::teardown=trace",
+	];
+	if cfg!(feature = "env-filter") {
+		// A field makes a directive outrank any that names only a target.
+		directives.push(
+			"trace,retina::client[{message}]=trace,retina::client::parse[{message}]=trace,retina::client::teardown[{message}]=trace",
+		);
+	}
+	for rust_log in directives {
+		let written = Output::default();
+		let _guard = subscribe_with(&written, false, Some(rust_log));
+		macro_rules! refused {
+			($($target:literal)*) => {$(
+				assert!(!log::log_enabled!(target: $target, log::Level::Warn), "{rust_log}: {}", $target);
+				log::warn!(target: $target, "rtsp://cam/?token=s3cret");
+				assert_eq!(written.take(), "", "{rust_log}: {}", $target);
+				log::error!(target: $target, "still logged");
+				assert!(written.take().contains("still logged"), "{rust_log}: {}", $target);
+			)*};
+		}
+		refused!("retina::client" "retina::client::parse" "retina::client::teardown");
+		log::warn!(target: "retina::codec::h264", "bad SPS");
+		assert!(written.take().contains("bad SPS"), "{rust_log}");
+	}
+}
+
 fn redact(url: &str) -> String {
 	RedactedUrl::new(&Url::parse(url).unwrap()).to_string()
 }
@@ -97,9 +128,17 @@ impl Output {
 
 /// Log this thread through what [`Log::init`] installs, into `written`.
 fn subscribe(written: &Output, ansi: bool) -> tracing::subscriber::DefaultGuard {
+	subscribe_with(written, ansi, None)
+}
+
+/// [`subscribe`], for a `RUST_LOG` value.
+fn subscribe_with(written: &Output, ansi: bool, rust_log: Option<&str>) -> tracing::subscriber::DefaultGuard {
 	let writer = written.clone();
 	let layer = output(move || writer.clone()).with_ansi(ansi);
-	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+	Log::new(tracing::Level::DEBUG)
+		.subscriber(rust_log, layer)
+		.unwrap()
+		.set_default()
 }
 
 /// Log this thread through `tracing-subscriber`'s own format, into `written`.
@@ -108,7 +147,10 @@ fn subscribe_plain(written: &Output, ansi: bool) -> tracing::subscriber::Default
 	let layer = tracing_subscriber::fmt::layer()
 		.with_writer(move || writer.clone())
 		.with_ansi(ansi);
-	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+	Log::new(tracing::Level::DEBUG)
+		.subscriber(None, layer)
+		.unwrap()
+		.set_default()
 }
 
 /// An error whose message and source both come from a peer.

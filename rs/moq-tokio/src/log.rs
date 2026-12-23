@@ -3,6 +3,7 @@ use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Registry;
+use tracing_subscriber::filter::FilterFn;
 #[cfg(any(not(target_os = "android"), test))]
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layered, SubscriberExt};
@@ -28,12 +29,15 @@ pub struct Log {
 	pub level: Level,
 }
 
-/// The registry under [`Log`]'s filter.
+/// [`Log`]'s filter.
 #[cfg(feature = "env-filter")]
-type Filtered = Layered<tracing_subscriber::EnvFilter, Registry>;
-/// The registry under [`Log`]'s filter.
+type Filter = tracing_subscriber::EnvFilter;
+/// [`Log`]'s filter.
 #[cfg(not(feature = "env-filter"))]
-type Filtered = Layered<tracing_subscriber::filter::Targets, Registry>;
+type Filter = tracing_subscriber::filter::Targets;
+
+/// The registry under [`Log`]'s filter and [`hides_camera_urls`].
+type Filtered = Layered<FilterFn, Layered<Filter, Registry>>;
 
 impl Default for Log {
 	fn default() -> Self {
@@ -65,14 +69,17 @@ impl Log {
 	/// theirs, since logcat frames each record itself, and a subscriber you install yourself
 	/// needs its own escaping.
 	pub fn init(&self) -> crate::Result<()> {
+		let rust_log = std::env::var("RUST_LOG").ok();
+
 		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
 		// Everywhere else, format to stderr.
 		#[cfg(target_os = "android")]
 		let subscriber = self.subscriber(
+			rust_log.as_deref(),
 			tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?,
 		)?;
 		#[cfg(not(target_os = "android"))]
-		let subscriber = self.subscriber(output(std::io::stderr))?;
+		let subscriber = self.subscriber(rust_log.as_deref(), output(std::io::stderr))?;
 
 		subscriber
 			.try_init()
@@ -81,23 +88,30 @@ impl Log {
 		Ok(())
 	}
 
-	/// What [`init`](Self::init) installs, logging through `output`.
+	/// What [`init`](Self::init) installs for a `RUST_LOG` value, logging through `output`.
 	///
 	/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
 	/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
-	fn subscriber<L>(&self, output: L) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
+	fn subscriber<L>(
+		&self,
+		rust_log: Option<&str>,
+		output: L,
+	) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
 	where
 		L: tracing_subscriber::Layer<Filtered> + Send + Sync,
 	{
-		Ok(tracing_subscriber::registry().with(self.filter()?).with(output))
+		Ok(tracing_subscriber::registry()
+			.with(self.filter(rust_log)?)
+			.with(FilterFn::new(hides_camera_urls as fn(&tracing::Metadata<'_>) -> bool))
+			.with(output))
 	}
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(feature = "env-filter")]
-	fn filter(&self) -> crate::Result<tracing_subscriber::EnvFilter> {
+	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
 		let mut filter = tracing_subscriber::EnvFilter::builder()
 			.with_default_directive(self.level().into())
-			.from_env_lossy();
+			.parse_lossy(rust_log.unwrap_or_default());
 		for (target, level) in CAPS {
 			filter = filter.add_directive(format!("{target}={level}").parse()?);
 		}
@@ -106,8 +120,8 @@ impl Log {
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(not(feature = "env-filter"))]
-	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
-		targets(std::env::var("RUST_LOG").ok().as_deref(), self.level())
+	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
+		targets(rust_log, self.level())
 	}
 }
 
@@ -207,6 +221,15 @@ const CAPS: [(&str, LevelFilter); 9] = [
 	("tokio", LevelFilter::INFO),
 	("runtime", LevelFilter::INFO),
 ];
+
+/// Refuse what `retina::client` logs below `error`: it prints a camera's URLs, whose query may hold
+/// a token, at up to `warn`.
+///
+/// A layer of its own rather than one of [`CAPS`], which a more specific `RUST_LOG` directive, such
+/// as `retina::client::parse[{message}]=trace`, outranks.
+fn hides_camera_urls(metadata: &tracing::Metadata<'_>) -> bool {
+	*metadata.level() == Level::ERROR || !metadata.target().starts_with("retina::client")
+}
 
 /// A URL rendered without its credentials, for logging.
 ///

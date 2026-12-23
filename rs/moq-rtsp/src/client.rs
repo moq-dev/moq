@@ -8,7 +8,8 @@ use futures::future::{Either, select};
 use moq_mux::codec::{aac, h264, h265};
 use moq_tokio::RedactedUrl;
 use retina::client::{
-	Credentials, Demuxed, Described, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions, Transport,
+	Credentials, Demuxed, Described, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions, TeardownPolicy,
+	Transport,
 };
 use retina::codec::{
 	CodecItem, FrameFormat, ParameterSetInsertion, ParametersRef, VideoParameters, VideoParametersCodec,
@@ -284,8 +285,16 @@ impl Client {
 	}
 
 	async fn describe(&self, group: &Arc<SessionGroup>, initial: bool) -> Result<(Session<Described>, Vec<Source>)> {
+		// retina retries a TEARDOWN on fresh connections to whatever host the camera's Content-Base
+		// names. Only on-demand needs one, to free a single-session camera before the next SETUP:
+		// otherwise closing the connection ends the session.
+		let teardown = match self.on_demand {
+			true => TeardownPolicy::default(),
+			false => TeardownPolicy::Never,
+		};
 		let options = SessionOptions::default()
 			.session_group(group.clone())
+			.teardown(teardown)
 			.creds(self.creds.clone())
 			.user_agent(concat!("moq-rtsp/", env!("CARGO_PKG_VERSION")).to_string());
 		let session = self.within(Session::describe(self.url.clone(), options)).await??;

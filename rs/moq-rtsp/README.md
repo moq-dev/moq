@@ -74,7 +74,9 @@ other and restart both on a fresh broadcast and catalog: a jumped timeline is ne
 content.
 
 Credentials ride the URL's userinfo, as every RTSP tool takes them; they are
-taken out of the URL before dialing and never logged.
+taken out of the URL before dialing and never logged. Errors drop the query of
+every URL they quote and any SDP they fail to parse, since a camera's may hold a
+token.
 
 Pure Rust: RTSP and RTP depacketizing come from
 [`retina`](https://github.com/scottlamb/retina).

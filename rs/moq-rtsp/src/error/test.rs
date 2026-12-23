@@ -1,0 +1,43 @@
+use std::time::Duration;
+
+use super::{Error, redact};
+
+#[test]
+fn session_failure_finality() {
+	assert!(Error::InvalidUrl("expected the rtsp scheme".into()).is_final());
+	assert!(Error::Unauthorized("401".into()).is_final());
+	assert!(Error::NoSupportedStream("audio/pcmu".into()).is_final());
+	assert!(!Error::Rtsp("connection reset".into()).is_final());
+	assert!(!Error::Stalled(Duration::from_secs(10)).is_final());
+}
+
+#[test]
+fn redaction_drops_queries_and_keeps_the_rest() {
+	for (text, redacted) in [
+		(
+			"DESCRIBE response at rtsp://cam/live?token=s3cret has unexpected content type text/html",
+			"DESCRIBE response at rtsp://cam/live has unexpected content type text/html",
+		),
+		// The camera's own spelling, quoted and without a scheme.
+		(
+			"bad Content-Base \"cam:x/live?a=1&token=s3cret/\": invalid port number",
+			"bad Content-Base \"cam:x/live\": invalid port number",
+		),
+		(
+			"unable to join base url rtsp://cam/?token=s3cret with control url \"t?token=s3cret?x\": bad\n\nconn: a",
+			"unable to join base url rtsp://cam/ with control url \"t\": bad\n\nconn: a",
+		),
+		("ends in rtsp://cam/?s3cret", "ends in rtsp://cam/"),
+		(
+			"buffered:\nLength: 20 (0x14) bytes\n0000:   3f 73 33 63   ?s3c\n0010:   72 65 74 0a   ret.\n\nconn: a",
+			"buffered:\nLength: 20 (0x14) bytes\n\nconn: a",
+		),
+		(
+			"Unable to parse SDP: Invalid version at line 1: s3cret\n\n\"v=s3cret\\r\n\n\nconn: s3cret\n\"\n\nconn: a\nmsg: b",
+			"Unable to parse SDP: Invalid version at line 1\n\nconn: a\nmsg: b",
+		),
+		("Timeout", "Timeout"),
+	] {
+		assert_eq!(redact(text), redacted);
+	}
+}
