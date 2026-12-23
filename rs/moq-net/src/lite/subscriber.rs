@@ -528,8 +528,10 @@ impl TrackEntry {
 	/// Refuse a stream whose group this subscription already carries, which waits for nothing: the
 	/// publisher opens one per group on a subscription. Another subscription's stream for the
 	/// group, such as a recovery's or another route's, may still take it over (see [`Duplicate`]).
-	fn refuse_duplicate(&self, hdr: &lite::Group) -> Result<(), Error> {
-		if !self.tail.read().carries(hdr.key) {
+	/// Before lite-05 a publisher may reset a group's stream and serve the group again, whose
+	/// stream can land before the reset does, so there it waits to take over too.
+	fn refuse_duplicate(&self, hdr: &lite::Group, version: Version) -> Result<(), Error> {
+		if !version.has_track_stream() || !self.tail.read().carries(hdr.key) {
 			return Ok(());
 		}
 		if let Ok(mut tail) = self.tail.write() {
@@ -1809,7 +1811,7 @@ impl GroupRecv {
 			let mut subs = self.subscriber.subscribes.lock();
 			let entry = subs.get_mut(&hdr.subscribe);
 			if let Some(entry) = &entry {
-				entry.refuse_duplicate(&hdr)?;
+				entry.refuse_duplicate(&hdr, self.subscriber.version)?;
 			}
 			// Only the stream carrying the group answers for its span.
 			self.unspanned = Some((hdr.subscribe, hdr.key));

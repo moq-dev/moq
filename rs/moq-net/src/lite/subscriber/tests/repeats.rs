@@ -358,6 +358,42 @@ async fn a_second_stream_for_a_carried_group_is_refused() {
 	}
 }
 
+/// Before lite-05 a publisher may reset a group's stream and serve the group again. The new
+/// stream can land before the reset does, so it waits for the first and takes over.
+#[kio::test]
+async fn a_group_served_again_on_lite_04_takes_over() {
+	let waiter = kio::Waiter::noop();
+	let (serve, _serving, _tail, broadcast) = serving_at(Version::Lite04, BUDGET).await;
+	let track = broadcast
+		.create_track("untimed", crate::track::Info::default())
+		.unwrap();
+	let tail = kio::Producer::new(Tail::proven());
+	let framing = lite::Framing {
+		timescale: None,
+		..framing()
+	};
+	let entry = TrackEntry::accepted(track.clone(), framing, tail.clone());
+	serve.subscriber.subscribes.lock().insert(7, entry);
+	let reading = Reading::open(&tail, Some(3), serve.subscriber.runtime.now());
+	let Ok(track::Received::Group(first)) = track.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
+		panic!("the first copy opens");
+	};
+
+	let mut again = stream(&serve, 7, b"again").await;
+	assert!(again.poll_serve(&waiter).is_pending());
+	assert_eq!(again.state.name(), "Hold");
+	drop(reading);
+	first.abort();
+	let every = crate::track::Subscription::default().with_range(..).with_max(None);
+	let mut reader = track.subscribe(every);
+	let _ = again.poll_serve(&waiter);
+	let Poll::Ready(Ok(Some(mut group))) = reader.poll_recv_group(&waiter) else {
+		panic!("the second stream carries the group");
+	};
+	let frame = group.read_frame().await.unwrap().unwrap();
+	assert_eq!(&frame.payload[..], b"again");
+}
+
 /// The same group on other subscriptions, as after a route switch or for a recovery, still
 /// waits on the copy arriving and takes it over once that fails. However many wait, the copy
 /// is held once.
