@@ -321,6 +321,7 @@ mod tests {
 	use hang::catalog::{VP9, VideoCodec, VideoConfig};
 
 	use super::*;
+	use crate::decode::conformance::{AccessUnit, check_reset};
 	use crate::decode::{Backend as Choice, Decoder};
 
 	/// A committed stream and the pictures it has to decode to.
@@ -582,6 +583,24 @@ mod tests {
 		for _ in 0..2 {
 			let pictures = decode(&mut decoder, &VP9_64, |_, frame| frame);
 			assert_eq!(pictures.len(), 5);
+		}
+	}
+
+	/// Damaged input, unparseable frames included, leaves nothing a flush does not clear.
+	#[test]
+	fn a_flush_recovers_from_damaged_input() {
+		for vector in VECTORS {
+			let units: Vec<_> = frames(vector.ivf)
+				.into_iter()
+				.enumerate()
+				.map(|(index, payload)| AccessUnit {
+					keyframe: keyframe(vector.codec, &payload),
+					timestamp: at(index),
+					payload,
+				})
+				.collect();
+			let refused = check_reset(vector.codec, &Config::new(), &units);
+			assert!(refused > 0, "{} refused nothing", vector.name);
 		}
 	}
 

@@ -185,6 +185,42 @@ fn flushing_returns_the_tail_of_a_gpu_stream() {
 	flushing_returns_the_tail(&gpu_decode_config());
 }
 
+/// Damaged H.264 leaves nothing a flush does not clear, downloaded or shared, so a corrupt
+/// group costs no new VA-API session.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn a_flush_recovers_from_damaged_h264() {
+	for config in [decode_config(), gpu_decode_config()] {
+		let config = Config {
+			backend: crate::decode::Backend::Named(NAME.into()),
+			..config
+		};
+		assert!(crate::decode::conformance::check_h264_reset(&config) > 0);
+	}
+}
+
+/// The same for H.265.
+#[test]
+#[ignore = "requires VA-API HEVC decode; run just rs gpu"]
+fn a_flush_recovers_from_damaged_h265() {
+	use crate::decode::conformance::{AccessUnit, check_reset};
+
+	let units: Vec<_> = hevc_units(include_bytes!("../../test_data/main10_8bit.h265"))
+		.into_iter()
+		.enumerate()
+		.map(|(index, (kind, payload))| AccessUnit {
+			payload,
+			timestamp: Timestamp::from_micros(index as u64 * 33_333).unwrap(),
+			keyframe: (16..=23).contains(&kind),
+		})
+		.collect();
+	let config = Config {
+		backend: crate::decode::Backend::Named(NAME.into()),
+		..decode_config()
+	};
+	assert!(check_reset(Codec::H265, &config, &units) > 0);
+}
+
 fn flushing_returns_the_tail(config: &Config) {
 	let units = crate::decode::conformance::split(include_bytes!("../../test_data/bframes_64x64_pattern_30f.h264"));
 	let mut decoder = Vaapi::open(&Codec::H264.into(), config).expect("VAAPI H.264 decoder");

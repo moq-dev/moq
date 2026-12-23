@@ -136,7 +136,8 @@ enum Input {
 	/// Nothing has gone in since the codec started or was last flushed, so
 	/// there is no tail to drain.
 	Idle,
-	/// Access units have gone in, so a flush signals end of stream and drains.
+	/// Access units have gone in, or a call failed, so a flush signals end of
+	/// stream and drains.
 	Fed,
 	/// A flush could not take the codec back out of end of stream, so it
 	/// refuses input for good.
@@ -484,10 +485,16 @@ impl Backend for MediaCodec {
 		self.input.check()?;
 		// Collect what the codec finished while the caller was elsewhere, which is
 		// also what frees the input buffer the submission below needs.
-		self.drain(OUTPUT_TIMEOUT)?;
-		self.submit(&access_unit, timestamp)?;
-		self.drain(OUTPUT_TIMEOUT)?;
-		Ok(())
+		let decoded = self
+			.drain(OUTPUT_TIMEOUT)
+			.and_then(|_| self.submit(&access_unit, timestamp))
+			.and_then(|()| self.drain(OUTPUT_TIMEOUT));
+		if decoded.is_err() {
+			// The codec itself may be gone, as when the system reclaims it. A flush
+			// finds that out only if it drains, which an idle codec skips.
+			self.input = Input::Fed;
+		}
+		decoded.map(|_| ())
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {

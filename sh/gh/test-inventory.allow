@@ -21,6 +21,8 @@ ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_color_survives_capture
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_minimize_or_hide_pauses_and_restore_resumes /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_reopens_with_cursor_on_and_off /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_window_resize_ends_for_reopen_at_the_new_size /quest/parked/video-hardware.md
+ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_flush_recovers_from_damaged_h264 /quest/m3/gpu-ci.md
+ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_flush_recovers_from_damaged_h265 /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::a_stream_without_b_frames_is_not_held_back /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::flushing_returns_the_tail_of_a_gpu_stream /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/decode/backend/vaapi/vaapi_gpu.rs::flushing_returns_the_tail_the_dpb_holds /quest/m3/gpu-ci.md

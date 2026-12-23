@@ -221,12 +221,15 @@ impl MediaFoundation {
 
 			let subtype = unsafe { media.GetGUID(&MF_MT_SUBTYPE).map_err(|e| mf_err("output subtype", e))? };
 			if subtype == MFVideoFormat_NV12 {
+				// Before the type is set, so a size we refuse leaves the change pending.
+				// The drain at the next flush then fails, rather than pictures of the
+				// new size coming out at the old one.
+				self.read_frame_size(&media)?;
 				unsafe {
 					self.transform
 						.SetOutputType(0, &media, 0)
 						.map_err(|e| mf_err("SetOutputType", e))?;
 				}
-				self.read_frame_size(&media)?;
 				self.read_output_info()?;
 				return Ok(());
 			}

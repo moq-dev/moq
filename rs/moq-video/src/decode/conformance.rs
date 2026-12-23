@@ -647,6 +647,107 @@ fn b_frames_come_out_in_presentation_order() {
 	}
 }
 
+/// Reuse one decoder across every way `units` (a keyframe, then deltas) can arrive damaged,
+/// flushing after each as the transcode feed does, and check that `units` then decodes to what a
+/// decoder that never saw damage returns. Returns how many damaged units the backend refused.
+pub(super) fn check_reset(codec: Codec, config: &Config, units: &[AccessUnit]) -> usize {
+	let open = || backend::open(&codec.into(), config).unwrap_or_else(|e| panic!("open {:?}: {e}", config.backend));
+	let picture = |frame: Frame| {
+		let pixels = frame.surface.to_i420().unwrap().into_owned();
+		(frame.timestamp, pixels.width(), pixels.data().to_vec())
+	};
+	let clean = |decoder: &mut dyn Backend| {
+		let mut frames = Vec::new();
+		for unit in units {
+			frames.extend(decoder.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)?);
+		}
+		frames.extend(decoder.flush_all()?);
+		Ok::<_, crate::Error>(frames.into_iter().map(picture).collect::<Vec<_>>())
+	};
+	let want = clean(open().as_mut()).unwrap();
+	assert_eq!(want.len(), units.len(), "the stream lost pictures undamaged");
+
+	let truncated = |payload: &Bytes| payload.slice(..payload.len() / 2);
+	let flipped = |payload: &Bytes| {
+		let middle = payload.len() / 2;
+		let bytes = payload.iter().enumerate();
+		bytes
+			.map(|(at, byte)| if at < middle { *byte } else { byte ^ 0x5a })
+			.collect::<Bytes>()
+	};
+	let head = |payload: &Bytes| payload.slice(..payload.len().min(6));
+	let garbage = |payload: &Bytes| Bytes::from(vec![0xff; payload.len()]);
+	let unparsed = |_: &Bytes| Bytes::from_static(b"\0\0\0\x01\xff\0\0\0\x01\x65\x80\x80");
+	let damages: [&dyn Fn(&Bytes) -> Bytes; 5] = [&truncated, &flipped, &head, &garbage, &unparsed];
+
+	let mut decoder = open();
+	let mut refused = 0;
+	for (case, damage) in damages.into_iter().enumerate() {
+		for damaged in 0..units.len().min(4) {
+			// Later than the clean stream, so a leftover timestamp or picture shows up as one.
+			let late = |index: usize| Timestamp::from_micros((1000 + index as u64) * FRAME_MICROS).unwrap();
+			for (index, unit) in units[..=damaged].iter().enumerate() {
+				let payload = if index == damaged {
+					damage(&unit.payload)
+				} else {
+					unit.payload.clone()
+				};
+				if decoder.decode(payload, late(index), unit.keyframe).is_err() {
+					refused += 1;
+				}
+			}
+			let reset = decoder.flush().and_then(|()| {
+				while decoder.receive()?.is_some() {}
+				Ok(())
+			});
+			reset.unwrap_or_else(|e| {
+				panic!(
+					"{} damage {case} at unit {damaged}: the reset failed: {e}",
+					decoder.name()
+				)
+			});
+			let got = clean(decoder.as_mut())
+				.unwrap_or_else(|e| panic!("{} damage {case} at unit {damaged}: {e}", decoder.name()));
+			let stamps = |pictures: &[(Timestamp, u32, Vec<u8>)]| pictures.iter().map(|p| p.0).collect::<Vec<_>>();
+			assert_eq!(
+				stamps(&got),
+				stamps(&want),
+				"{} damage {case} at unit {damaged}",
+				decoder.name()
+			);
+			assert!(
+				got == want,
+				"{} damage {case} at unit {damaged}: wrong pixels",
+				decoder.name()
+			);
+		}
+	}
+	refused
+}
+
+/// The H.264 streams [`check_reset`] runs: one without reordering, and one whose decoder holds
+/// pictures back when the damage arrives.
+pub(super) fn check_h264_reset(config: &Config) -> usize {
+	let mut reordered = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
+	for (unit, place) in reordered.iter_mut().zip(BFRAMES_PRESENTATION) {
+		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
+	}
+	check_reset(Codec::H264, config, &access_units(&SEQ_PATTERN)) + check_reset(Codec::H264, config, &reordered)
+}
+
+/// A decoder that met damaged input decodes a clean stream exactly once flushed, so a caller
+/// keeps its hardware session across a corrupt group.
+#[test]
+fn a_flush_recovers_from_damaged_input() {
+	for name in decoders() {
+		let config = Config {
+			backend: Choice::Named(name.to_owned()),
+			..Config::new()
+		};
+		check_h264_reset(&config);
+	}
+}
+
 /// A picture carries the exact timestamp its access unit went in with, on a
 /// timescale whose ticks are not whole microseconds. A backend whose codec holds
 /// microseconds has to give back the instant it was handed, not a truncation of
@@ -711,6 +812,16 @@ mod nvidia {
 	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 	fn nvdec_keeps_timestamp_scale() {
 		check_timestamps("nvdec");
+	}
+
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_flush_recovers_from_damaged_input() {
+		let config = Config {
+			backend: Choice::Named("nvdec".to_owned()),
+			..Config::new()
+		};
+		check_h264_reset(&config);
 	}
 
 	#[test]

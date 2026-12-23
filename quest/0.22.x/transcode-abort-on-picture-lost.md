@@ -25,7 +25,7 @@ Guidance:
    - Add synchronous `pub fn lost(&self) -> u64` on `Sink` (`rs/moq-video/src/decode/sink.rs:58-100`): carry the updated `decoder.lost()` back in the `oneshot` reply of `Request::Decode` and `Request::Flush` and store `lost: u64` on `threaded::Inner` so callers read it synchronously without shared mutable atomics.
    - Give each export one plain doc line noting that the count is cumulative and never reset by recovery or `flush()`. `moq-ffi` wraps `decode::Consumer` rather than `Decoder`/`Sink`, so no FFI wrapper update is needed.
 3. **Abort partial groups in `moq-transcode` on both live and fetch paths**:
-   - **Live feed** (`rs/moq-transcode/src/feed.rs:80-195,443-453,514-561`): add `fn lost_count(_decoder: &Self::Decoder) -> u64 { 0 }` to `Source`, returning `decoder.sink.lost()` on `VideoConfig`. In `decode_group`, snapshot `lost_before` before decoding frames; if `S::lost_count(decoder) > lost_before` after the frame loop, run `S::lost(decoder)` instead of `S::boundary` and return `Ok(false)` (flushing buffered tail while keeping the decoder alive, aligning with `/quest/0.22.x/transcode-decoder-reset.md`). Also recheck `S::lost_count(decoder) > lost_before` after `S::boundary` in case a backend reports loss during `flush()`, returning `Ok(false)` so `feed.rs:445` sends `Item::Lost` and `rung.rs:1067-1071` aborts every rung's output group. Coordinate with open PR [moq-dev/moq#12845](https://github.com/moq-dev/moq/pull/12845) if it lands first.
+   - **Live feed** (`rs/moq-transcode/src/feed.rs:80-195,443-453,514-561`): add `fn lost_count(_decoder: &Self::Decoder) -> u64 { 0 }` to `Source`, returning `decoder.sink.lost()` on `VideoConfig`. In `decode_group`, snapshot `lost_before` before decoding frames; if `S::lost_count(decoder) > lost_before` after the frame loop, return `Decoded::Cut` instead of running `S::boundary` (its caller `decode` then resets the decoder with `S::lost` and keeps it). Also recheck `S::lost_count(decoder) > lost_before` after `S::boundary` in case a backend reports loss during `flush()`, returning `Decoded::Cut` so `decode` sends `Item::Lost` and `rung.rs:1067-1071` aborts every rung's output group. Coordinate with open PR [moq-dev/moq#12845](https://github.com/moq-dev/moq/pull/12845) if it lands first.
    - **On-demand fetch** (`rs/moq-transcode/src/rung.rs:1080-1155,1269-1330`): bail out early if `pipeline.decoder.lost() > 0` during the frame loop, and check `pipeline.decoder.lost() > 0` after `pipeline.flush().await?`; call `output.abort()` instead of `output.close(source.end())` whenever any picture was lost.
 4. **Tests**:
    - `moq-video`: verify `Decoder::lost()` and `Sink::lost()` stay `0` on clean decode, advance on damaged frames across `openh264`, `vpx`, `kodecs-h264` (and `videotoolbox` on macOS), and do not reset on keyframe recovery or `flush()`.
@@ -36,7 +36,3 @@ Public API: additive `moq_video::decode::Decoder::lost(&self) -> u64` and `moq_v
 ## Closes
 
 - [#13035](https://github.com/moq-dev/moq/issues/13035)
-
-## Related
-
-- [Reset transcode decoder on group errors](/quest/0.22.x/transcode-decoder-reset.md) - touches `rs/moq-transcode/src/feed.rs` group-error handling and post-error `flush()`
