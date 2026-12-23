@@ -286,6 +286,14 @@ struct FillTarget {
 }
 
 impl TrackEntry {
+	/// Let go of a subscription given up on. Its streams hold the tail until they wind down, which
+	/// nothing waits on any more, so its bill goes now.
+	fn release(self) {
+		if let Ok(mut tail) = self.tail.write() {
+			tail.release();
+		}
+	}
+
 	/// Lite-05/06: an idle copy goes live once its answer shows both where the feed starts
 	/// and a group of it. START names the start but not the live edge, and a group can
 	/// overtake it: on a descending track the first to land is the newest, which would read
@@ -1130,11 +1138,8 @@ impl Subscriber {
 	/// Remove a subscription, releasing the session's handle on its producer.
 	fn remove_subscribe(&self, id: u64) {
 		let removed = self.subscribes.lock().remove(&id);
-		// Its streams hold the tail until they wind down, which nothing waits on any more.
-		if let Some(entry) = removed
-			&& let Ok(mut tail) = entry.tail.write()
-		{
-			tail.release();
+		if let Some(entry) = removed {
+			entry.release();
 		}
 	}
 
@@ -5289,7 +5294,9 @@ impl TrackServe {
 					if active.demand.is_some() {
 						producer.set_idle();
 					}
-					drop(entry);
+					if let Some(entry) = entry {
+						entry.release();
+					}
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.

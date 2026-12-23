@@ -14,7 +14,11 @@ function session(max: number) {
 	const proofs = new Proofs(max);
 	const ended: string[] = [];
 	const open = (name: string) => {
-		const tail = new Tail({ grace: () => undefined, proven: true, proof: proofs.open(() => ended.push(name)) });
+		const tail = new Tail({
+			grace: () => undefined,
+			proven: true,
+			count: proofs.open(() => ended.push(name)).ledger(),
+		});
 		let next = 0n;
 		return {
 			tail,

@@ -4967,6 +4967,8 @@ export class Producer {
 		this.#reportWanted();
 		// No feed delivers any more, so nothing waits on them however long a reader drains it.
 		if (abort) this.#arrivals.clear();
+		this.#countArrivals?.(0);
+		this.#countArrivals = undefined;
 		// The former live edge becomes evictable too, its idle window restarted, so the close
 		// never reclaims a group its subscribers have yet to drain.
 		const edge = this.#edgeEntry();

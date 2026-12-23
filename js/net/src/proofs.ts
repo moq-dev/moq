@@ -50,7 +50,8 @@ export class Proofs {
 }
 
 /**
- * One subscription's share of its session's {@link Proofs}.
+ * One copy's share of its session's {@link Proofs}: its subscription's tail, its arrivals, and the
+ * tail of each recovery it has out.
  *
  * @internal
  */
@@ -60,7 +61,7 @@ export class Proof {
 	readonly id: number;
 	#set: (proof: Proof, runs: number) => void;
 	#end: () => void;
-	#closed = false;
+	#ended = false;
 
 	constructor(id: number, set: (proof: Proof, runs: number) => void, end: () => void) {
 		this.id = id;
@@ -68,13 +69,13 @@ export class Proof {
 		this.#end = end;
 	}
 
-	/** Count one more ledger. Call the result with its size after each change. */
+	/** Count one more ledger. Call the result with its size after each change, and zero once let go. */
 	ledger(): (size: number) => void {
 		// The first run is the feed's own, so one in order counts nothing.
 		let held = 0;
 		return (size) => {
 			const runs = Math.max(size - 1, 0);
-			if (this.#closed || runs === held) return;
+			if (this.#ended || runs === held) return;
 			const total = this.runs + runs - held;
 			held = runs;
 			this.#set(this, total);
@@ -83,15 +84,9 @@ export class Proof {
 
 	/** End the subscription, counting it no longer. Deferred, as a ledger is mid-change. */
 	end(): void {
-		if (this.#closed) return;
-		this.close();
-		queueMicrotask(this.#end);
-	}
-
-	/** Stop counting it. Idempotent. */
-	close(): void {
-		if (this.#closed) return;
-		this.#closed = true;
+		if (this.#ended) return;
+		this.#ended = true;
 		if (this.runs > 0) this.#set(this, 0);
+		queueMicrotask(this.#end);
 	}
 }

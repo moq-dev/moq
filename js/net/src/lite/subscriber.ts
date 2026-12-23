@@ -47,7 +47,7 @@ import type { Kind, Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
-import { Proofs } from "../proofs.ts";
+import { type Proof, Proofs } from "../proofs.ts";
 import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { Tail } from "../tail.ts";
 import * as Time from "../time.ts";
@@ -228,6 +228,8 @@ interface Asked {
 }
 
 interface SubscribeEntry {
+	/** Lite-07: what counts the copy's proof against its session. */
+	proof?: Proof;
 	datagrams?: DatagramEntry;
 	/** Release the stream demand held by readers of the legacy datagram track. */
 	datagramDemand?: Dispose;
@@ -2088,8 +2090,9 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
-				proof,
+				count: proof?.ledger(),
 			}),
+			proof,
 			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			floor: msg.startGroup,
@@ -2700,13 +2703,6 @@ export class Subscriber {
 		const live = new LiveRanges(this.version, msg.ranges ?? []);
 		const left = new AbortController();
 		let failed: Error = new StreamError(StreamCode.Cancel, { message: "recovery ended" });
-		// Its fills are answered with the error, and ask again themselves if they still want the groups.
-		const proof = hasSkip(this.version)
-			? this.#proofs.open(() => {
-					failed = unproven();
-					left.abort();
-				})
-			: undefined;
 		const entry: SubscribeEntry = {
 			track: producer,
 			meta: copy.meta,
@@ -2716,7 +2712,9 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
-				proof,
+				// Its copy's, as in Rust: over the cap the whole copy ends and its readers resume, where
+				// refusing this recovery alone would have them pass groups the route still holds.
+				count: copy.proof?.ledger(),
 			}),
 			requested: msg.startGroup,
 			floor: msg.startGroup,

@@ -1,10 +1,13 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { DEFAULT_EXPIRY } from "../cache.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { StreamCode } from "../error.ts";
 import { randomHop } from "../hop.ts";
 import { MAX_RUNS } from "../ledger.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
+import { MAX_PROVEN_RUNS } from "../proofs.ts";
 import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -29,7 +32,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-useManualClock();
+const manual = useManualClock();
 
 const version = Version.DRAFT_07;
 const settle = async () => {
@@ -87,6 +90,9 @@ function session() {
 			await settle();
 			return reader;
 		},
+		/** Another reader of `name`, from group `start` through `end`. */
+		late: (name: string, start: bigint, end: bigint) =>
+			front.consumer.track(name).subscribe(withMax({ delay: { max: null }, ranges: [{ start, end }] })),
 		group: async (feed: Feed, key: bigint) => {
 			const body = new ReadableStream<Uint8Array>({
 				start: (c) => {
@@ -161,4 +167,57 @@ test("a subscription ended before it delivered anything ends the track instead o
 	await expect(waiting).rejects.toMatchObject({ code: StreamCode.Cancel });
 	await settle();
 	expect(hostile.feeds("a")).toHaveLength(1);
+});
+
+test("a recovery over the session's cap ends its copy, whose readers resume", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	cleanups.push(() => warn.mockRestore());
+	const hostile = session();
+	const reader = await hostile.read("a");
+	const [live] = hostile.feeds("a");
+	// Others fill the session to just under the cap, each with fewer runs than the recovery comes to.
+	const GAPS = 124;
+	for (let i = 0; i < Math.floor(MAX_PROVEN_RUNS / GAPS) - 1; i++) {
+		await hostile.read(`other${i}`);
+		await hostile.feeds(`other${i}`)[0].respond(gaps(2, GAPS + 1));
+	}
+	const history = BigInt(3 * GAPS);
+	for (let key = 0n; key <= history; key++) {
+		await hostile.group(live, key);
+		expect(await next(reader)).toBe(key);
+	}
+	// The cache lets go of all but the last group, which the live feed never sends again.
+	await manual().advance(DEFAULT_EXPIRY.add(Duration.secs(10)));
+
+	const late = hostile.late("a", 0n, history - 1n);
+	const seen = new Set<bigint>();
+	const read = (async () => {
+		while (seen.size < Number(history)) {
+			const key = await next(late);
+			if (key === undefined) return;
+			seen.add(key);
+		}
+	})();
+	await settle();
+	expect(hostile.feeds("a")).toHaveLength(2);
+	// Its even groups arrive ahead of the odd ones.
+	const recovery = hostile.feeds("a")[1];
+	await recovery.respond([start()]);
+	for (let key = 0n; key < history && hostile.feeds("a").length === 2; key += 2n) {
+		await hostile.group(recovery, key);
+		if (key % 32n === 0n) await settle();
+	}
+	await settle();
+	expect(warn.mock.calls).toEqual([["subscribe ended: broadcast=room track=a error=proof too large"]]);
+
+	// Whatever is asked next gets every group asked for: none was passed over.
+	for (let at = 2; at < hostile.feeds("a").length; at++) {
+		const feed = hostile.feeds("a")[at];
+		await feed.respond([start()]);
+		for (let key = 0n; key < history; key++) await hostile.group(feed, key);
+		await settle();
+	}
+	await read;
+	expect(seen.size).toBe(Number(history));
+	expect(late.closed.peek()).toBeUndefined();
 });
