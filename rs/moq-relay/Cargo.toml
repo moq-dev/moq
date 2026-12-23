@@ -57,7 +57,7 @@ kixel-net = { workspace = true }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
-moq-net = { workspace = true }
+moq-net = { workspace = true, features = ["_loopback"] }
 moq-stats = { workspace = true, features = ["async"] }
 # `_relay` offers the lite-07 `ietf` extension on the relay's own links.
 moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }

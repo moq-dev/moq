@@ -18394,6 +18394,7 @@ rec {
             "dep:reqwest"
             "dep:moq-crypto"
             "moq-crypto/provider"
+            "moq-net/_loopback"
             "dep:rustls"
             "dep:rustls-platform-verifier"
             "dep:tokio"
@@ -20568,6 +20569,7 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_loopback"
           "_model"
           "_relay"
           "async"
@@ -20755,6 +20757,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            features = [ "_loopback" ];
           }
           {
             name = "moq-stats";
@@ -21780,7 +21783,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_loopback"
+              "async"
+            ];
           }
           {
             name = "qmux";

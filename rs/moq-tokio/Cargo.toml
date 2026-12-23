@@ -31,7 +31,7 @@ test-support = ["_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
 _manual = ["kio/manual"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
-# extension on moq-relay's own links. Private and hidden from the docs.
+# extension on moq-relay's own links, and `tls::allows_http_bootstrap`. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
@@ -64,7 +64,7 @@ mdns-sd = { workspace = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
-moq-net = { workspace = true, features = ["async"] }
+moq-net = { workspace = true, features = ["_loopback", "async"] }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true }

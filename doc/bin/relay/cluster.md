@@ -96,6 +96,8 @@ enabled = true
 
 Without `secret`, any host on the LAN can join; set `secret` on untrusted networks.
 
+A peer advertising an `http://` node URL without a certificate fingerprint is skipped, unless `connect.tls` sets `fingerprint` or `insecure`.
+
 ## Dynamic peer lists
 
 Point `[cluster.api]` at an HTTP(S) endpoint or local file returning a JSON array of peer URLs or objects. The relay polls (honoring `Cache-Control`) or watches the file and reconciles changes live:

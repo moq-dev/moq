@@ -1,35 +1,36 @@
 use anyhow::Context;
 use http_cache_reqwest::{Cache, CacheMode, HttpCache, HttpCacheOptions, MokaCache, MokaManager};
+use moq_net::loopback;
 use reqwest_middleware::ClientWithMiddleware;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
+use url::Url;
 
 /// How long any single request may take.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build a reqwest client with RFC-compliant HTTP caching (honors `Cache-Control`,
+/// Build a reqwest client for `url` with RFC-compliant HTTP caching (honors `Cache-Control`,
 /// `ETag`, `Last-Modified`). The API uses its own server trust while presenting
 /// the supplied client identity, so an mTLS-gated endpoint can identify the relay.
 ///
 /// `localhost` is pinned to loopback instead of resolved, since plaintext HTTP
-/// is accepted only on loopback.
+/// is accepted only on loopback. A loopback `url` skips `HTTP_PROXY` and friends too,
+/// since a proxy would answer from another host.
 ///
 /// Used by the cluster's peer-list polling (`--cluster-api-url`).
-pub(crate) fn build(tls: &rustls::ClientConfig, roots: &[std::path::PathBuf]) -> anyhow::Result<ClientWithMiddleware> {
-	let client = reqwest::Client::builder()
+pub(crate) fn build(
+	url: &Url,
+	tls: &rustls::ClientConfig,
+	roots: &[std::path::PathBuf],
+) -> anyhow::Result<ClientWithMiddleware> {
+	let mut builder = reqwest::Client::builder()
 		.timeout(REQUEST_TIMEOUT)
 		.redirect(reqwest::redirect::Policy::none())
-		// Port 0 keeps the port from the URL.
-		.resolve_to_addrs(
-			"localhost",
-			&[
-				SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-				SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-			],
-		)
-		.use_preconfigured_tls(server_tls(tls, roots)?)
-		.build()
-		.context("failed to build HTTP client")?;
+		.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
+		.use_preconfigured_tls(server_tls(tls, roots)?);
+	if loopback::contains(url) {
+		builder = builder.no_proxy();
+	}
+	let client = builder.build().context("failed to build HTTP client")?;
 
 	Ok(reqwest_middleware::ClientBuilder::new(client)
 		.with(Cache(HttpCache {
@@ -87,10 +88,48 @@ mod tests {
 				.unwrap();
 		};
 		let tls = moq_tokio::tls::Connect::default().build().unwrap();
-		let client = build(&tls, &[]).unwrap();
-		let response = async { client.get(format!("http://{addr}/")).send().await.unwrap() };
+		let url: Url = format!("http://{addr}/").parse().unwrap();
+		let client = build(&url, &tls, &[]).unwrap();
+		let response = async { client.get(url).send().await.unwrap() };
 		let (response, ()) = tokio::join!(response, server);
 		assert!(response.status().is_redirection());
+	}
+
+	/// `localhost` stays on this host even when `HTTP_PROXY` names another one.
+	#[test]
+	fn loopback_api_skips_proxies() {
+		// Port 0 never accepts, so a proxied request fails.
+		let env = test_env::Env::without(&["NO_PROXY", "no_proxy", "REQUEST_METHOD"])
+			.set("HTTP_PROXY", "http://127.0.0.1:0")
+			.set("http_proxy", "http://127.0.0.1:0");
+		if !env.isolate() {
+			return;
+		}
+		moq_tokio::crypto::install_default();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let port = listener.local_addr().unwrap().port();
+			let url: Url = format!("http://localhost:{port}/").parse().unwrap();
+			let tls = moq_tokio::tls::Connect::default().build().unwrap();
+			let client = build(&url, &tls, &[]).unwrap();
+			let server = async {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut data = [0; 4096];
+				assert!(stream.read(&mut data).await.unwrap() > 0);
+				stream
+					.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+					.await
+					.unwrap();
+			};
+			// The request goes first, so one sent to the proxy fails instead of leaving the server waiting.
+			let response = async { client.get(url).send().await.unwrap() };
+			let (response, ()) = tokio::join!(response, server);
+			assert!(response.status().is_success());
+		});
 	}
 
 	#[tokio::test]
@@ -367,7 +406,12 @@ mod tests {
 			"mesh verification must remain intact"
 		);
 		assert!(
-			build(&config.build().unwrap(), &[dir.path().join("missing.pem")]).is_err(),
+			build(
+				&"https://api.test/".parse().unwrap(),
+				&config.build().unwrap(),
+				&[dir.path().join("missing.pem")]
+			)
+			.is_err(),
 			"malformed API roots must fail before polling"
 		);
 	}

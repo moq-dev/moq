@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kio::clock::Instant;
+use moq_net::loopback;
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
@@ -62,19 +63,15 @@ impl Client<Http> {
 		// points, so a redirect is refused rather than followed. Nor does a request take a detour
 		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
 		// proxy would see the credential in plaintext on `http://` and could answer for the server.
+		// `localhost` is pinned to loopback instead of resolved, since DNS could name another host.
 		let builder = reqwest::Client::builder()
 			.no_proxy()
+			.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
 			.redirect(reqwest::redirect::Policy::none());
 
 		let (builder, url) = match url.scheme() {
 			"http" => {
-				let loopback = match url.host() {
-					Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-					Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-					Some(url::Host::Domain(host)) => host == "localhost",
-					None => false,
-				};
-				if !loopback {
+				if !loopback::contains(&url) {
 					return Err(Error::InsecureUrl(redact(&url)));
 				}
 				(builder, url)

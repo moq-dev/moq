@@ -486,9 +486,16 @@ impl DialTarget {
 	}
 
 	/// A LAN peer's advertised addresses, each carrying that peer's credential, its
-	/// routes ranked at `priority`.
-	fn from_lan_peer(peer: &moq_tokio::mdns::Peer, priority: origin::Priority) -> anyhow::Result<Self> {
+	/// routes ranked at `priority`. `tls` is the dial template's, for a peer with no fingerprint.
+	fn from_lan_peer(
+		peer: &moq_tokio::mdns::Peer,
+		priority: origin::Priority,
+		tls: &moq_tokio::tls::Connect,
+	) -> anyhow::Result<Self> {
 		let mut urls = peer.urls();
+		if peer.fingerprint.is_none() {
+			lan_unpinned(&urls, tls)?;
+		}
 		let (key, cost) = lan_addresses(&peer.id, &mut urls, &peer.credential)?;
 		Ok(Self {
 			key,
@@ -503,6 +510,16 @@ impl DialTarget {
 			token: None,
 		})
 	}
+}
+
+/// Refuse a LAN peer without a fingerprint whose dial would fetch one over plain HTTP, where
+/// anyone on the network could answer.
+fn lan_unpinned(urls: &[Url], tls: &moq_tokio::tls::Connect) -> anyhow::Result<()> {
+	anyhow::ensure!(
+		!moq_tokio::tls::allows_http_bootstrap(tls) || urls.iter().all(|url| url.scheme() != "http"),
+		"peer advertised an http:// URL without a certificate fingerprint"
+	);
+	Ok(())
 }
 
 /// Keep the advertised identity separate from the temporary credential on each dial URL.
@@ -2997,16 +3014,8 @@ impl Cluster {
 		}
 
 		// Build here so malformed API roots fail startup, before background work.
-		let http = if self
-			.shared
-			.config
-			.api
-			.url
-			.as_deref()
-			.map(connect_api_is_http)
-			.transpose()?
-			.unwrap_or(false)
-		{
+		let api = self.shared.config.api.url.as_deref();
+		let http = if let Some(url) = api.map(connect_api_url).transpose()?.flatten() {
 			let tls = self
 				.shared
 				.connect
@@ -3014,7 +3023,7 @@ impl Cluster {
 				.context("cluster.api.url with an http(s) URL needs a dial template (call Cluster::with_connect)")?
 				.tls
 				.build()?;
-			Some(crate::http_client::build(&tls, &self.shared.config.api.root)?)
+			Some(crate::http_client::build(&url, &tls, &self.shared.config.api.root)?)
 		} else {
 			None
 		};
@@ -3149,9 +3158,16 @@ impl Cluster {
 			// A dial ending is ordinary (that peer went away), but discovery ending is
 			// the relay going blind, so `run_mdns` only returns an error.
 			let priority = self.shared.config.lan.priority();
+			let tls = self
+				.shared
+				.connect
+				.as_ref()
+				.expect("--cluster-lan needs Cluster::with_connect")
+				.tls
+				.clone();
 			mesh.sources.push(Child::new(
 				"LAN discovery",
-				Self::run_mdns(commands, discovery, priority),
+				Self::run_mdns(commands, discovery, priority, tls),
 			));
 		}
 
@@ -3164,11 +3180,12 @@ impl Cluster {
 	/// (node first) on `/.cluster/<credential>`, with the advertised fingerprint
 	/// pinned. The lower discovery id dials; the other waits inbound. A LAN dial
 	/// never carries `?jwt=`: [`Config::token`] is for non-LAN peers
-	/// only.
+	/// only. An `http://` node with no fingerprint is skipped unless `tls` verifies it.
 	async fn run_mdns(
 		commands: DialCommands,
 		mut discovery: moq_tokio::mdns::Discovery,
 		priority: origin::Priority,
+		tls: moq_tokio::tls::Connect,
 	) -> anyhow::Result<()> {
 		use moq_tokio::mdns::Event;
 
@@ -3178,7 +3195,7 @@ impl Cluster {
 					if !discovery.should_dial(&peer.id) {
 						continue;
 					}
-					let target = match DialTarget::from_lan_peer(&peer, priority) {
+					let target = match DialTarget::from_lan_peer(&peer, priority, &tls) {
 						Ok(target) => target,
 						Err(err) => {
 							tracing::warn!(%err, "invalid LAN peer advertisement; skipping");
@@ -3815,20 +3832,17 @@ fn strip_jwt(url: &mut Url) {
 	}
 }
 
-/// Whether a `--cluster-api-url` source is an http(s) URL (otherwise it's
-/// treated as a local file path, which needs no TLS client).
-fn connect_api_is_http(source: &str) -> anyhow::Result<bool> {
-	let Ok(url) = Url::parse(source) else { return Ok(false) };
+/// The http(s) URL a `--cluster-api-url` source names, or `None` for a local
+/// file path, which needs no TLS client.
+fn connect_api_url(source: &str) -> anyhow::Result<Option<Url>> {
+	let Ok(url) = Url::parse(source) else { return Ok(None) };
 	if url.scheme() == "http" {
-		let loopback = match url.host() {
-			Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-			Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-			Some(url::Host::Domain(host)) => host == "localhost",
-			None => false,
-		};
-		anyhow::ensure!(loopback, "--cluster-api-url requires HTTPS except on loopback");
+		anyhow::ensure!(
+			moq_net::loopback::contains(&url),
+			"--cluster-api-url requires HTTPS except on loopback"
+		);
 	}
-	Ok(matches!(url.scheme(), "http" | "https"))
+	Ok(matches!(url.scheme(), "http" | "https").then_some(url))
 }
 
 /// Resolve a cluster peer to the URL we dial.
@@ -5617,6 +5631,26 @@ mod tests {
 		}
 	}
 
+	/// A plaintext fingerprint fetch is never what decides whom a LAN peer is.
+	#[test]
+	fn lan_http_node_needs_a_fingerprint_or_configured_trust() {
+		let http = [Url::parse("http://relay.example.com/").unwrap()];
+		let https = [Url::parse("https://relay.example.com/").unwrap()];
+		let mut tls = moq_tokio::tls::Connect::default();
+		lan_unpinned(&https, &tls).unwrap();
+		assert!(lan_unpinned(&http, &tls).is_err());
+		// Custom roots don't turn the fetch off, so they don't admit the peer either.
+		tls.root = vec!["ca.pem".into()];
+		assert!(lan_unpinned(&http, &tls).is_err());
+
+		let mut pinned = moq_tokio::tls::Connect::default();
+		pinned.fingerprint = vec!["ab".repeat(32)];
+		lan_unpinned(&http, &pinned).unwrap();
+		let mut insecure = moq_tokio::tls::Connect::default();
+		insecure.insecure = Some(true);
+		lan_unpinned(&http, &insecure).unwrap();
+	}
+
 	#[test]
 	fn lan_credential_is_the_path_segment_after_the_marker() {
 		assert_eq!(Cluster::lan_credential("/.cluster/abc"), Some("abc"));
@@ -5701,12 +5735,12 @@ mod tests {
 			"http://[::1]/",
 			"https://api.example.com/",
 		] {
-			assert!(connect_api_is_http(source).unwrap(), "{source}");
+			assert!(connect_api_url(source).unwrap().is_some(), "{source}");
 		}
 		for source in ["peers.json", "/etc/moq/peers.json", "file:///etc/moq/peers.json"] {
-			assert!(!connect_api_is_http(source).unwrap(), "{source}");
+			assert!(connect_api_url(source).unwrap().is_none(), "{source}");
 		}
-		assert!(connect_api_is_http("http://localhost.example.com/").is_err());
+		assert!(connect_api_url("http://localhost.example.com/").is_err());
 	}
 
 	#[tokio::test]
@@ -5714,7 +5748,7 @@ mod tests {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 		moq_tokio::crypto::install_default();
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 		let server = async move {
 			let (mut stream, _) = listener.accept().await.unwrap();
 			let mut data = [0; 4096];
@@ -5726,7 +5760,7 @@ mod tests {
 				.unwrap();
 		};
 		let tls = moq_tokio::tls::Connect::default().build().unwrap();
-		let client = crate::http_client::build(&tls, &[]).unwrap();
+		let client = crate::http_client::build(&url, &tls, &[]).unwrap();
 		let (peers, ()) = tokio::join!(Cluster::fetch_peer_list(&client, url), server);
 		assert!(peers.unwrap_err().to_string().contains("302"));
 	}

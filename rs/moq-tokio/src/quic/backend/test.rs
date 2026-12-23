@@ -595,6 +595,100 @@ async fn http_dial_needs_no_installed_provider() {
 	);
 }
 
+/// Serve `reply` to one request, and return the URL to fetch it from.
+async fn serve_once(host: &str, reply: Vec<u8>) -> Url {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let port = listener.local_addr().unwrap().port();
+	tokio::spawn(crate::runtime::boxed(async move {
+		let (mut socket, _) = listener.accept().await.unwrap();
+		let mut buf = [0; 1024];
+		let _ = socket.read(&mut buf).await;
+		let _ = socket.write_all(&reply).await;
+		// Held open, so a client reading past its bound waits here instead of seeing the end.
+		let _ = socket.read(&mut buf).await;
+	}));
+	format!("http://{host}:{port}/certificate.sha256").parse().unwrap()
+}
+
+fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
+	format!(
+		"HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\r\n{body}",
+		body.len()
+	)
+	.into_bytes()
+}
+
+#[tokio::test]
+async fn fingerprint_fetch_reads_at_most_a_fingerprint() {
+	crate::crypto::install_default();
+	let hex = "ab".repeat(32);
+
+	for body in [hex.clone(), format!("{hex}\n"), format!("{hex}\r\n")] {
+		for host in ["127.0.0.1", "localhost"] {
+			let url = serve_once(host, http_reply("200 OK", "", &body)).await;
+			assert_eq!(fetch_fingerprint(url).await.unwrap(), [0xab; 32]);
+		}
+	}
+
+	// Trailing whitespace would still parse, so only the bound refuses it.
+	let url = serve_once("127.0.0.1", http_reply("200 OK", "", &format!("{hex}\r\n "))).await;
+	let err = fetch_fingerprint(url).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::InvalidFingerprint(message) if message.contains("longer")),
+		"{err}"
+	);
+
+	// A body with no declared length that never ends is refused as it arrives.
+	let reply = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{hex}{hex}").into_bytes();
+	let err = fetch_fingerprint(serve_once("127.0.0.1", reply).await)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&err, Error::InvalidFingerprint(message) if message.contains("longer")),
+		"{err}"
+	);
+}
+
+#[tokio::test]
+async fn fingerprint_fetch_refuses_redirects() {
+	crate::crypto::install_default();
+	let hex = "ab".repeat(32);
+	let target = serve_once("127.0.0.1", http_reply("200 OK", "", &hex)).await;
+	// A valid fingerprint in the redirect itself is not accepted either.
+	let url = serve_once(
+		"127.0.0.1",
+		http_reply("302 Found", &format!("location: {target}\r\n"), &hex),
+	)
+	.await;
+	assert!(matches!(
+		fetch_fingerprint(url).await,
+		Err(Error::FingerprintStatus(302))
+	));
+}
+
+/// The pin comes from the host being dialed, not from whatever `HTTP_PROXY` names.
+#[test]
+fn fingerprint_fetch_skips_proxies() {
+	// Port 0 never accepts, so a proxied fetch fails.
+	let env = test_env::Env::without(&["NO_PROXY", "no_proxy", "REQUEST_METHOD"])
+		.set("HTTP_PROXY", "http://127.0.0.1:0")
+		.set("http_proxy", "http://127.0.0.1:0");
+	if !env.isolate() {
+		return;
+	}
+	crate::crypto::install_default();
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap();
+	runtime.block_on(async {
+		let url = serve_once("127.0.0.1", http_reply("200 OK", "", &"ab".repeat(32))).await;
+		assert_eq!(fetch_fingerprint(url).await.unwrap(), [0xab; 32]);
+	});
+}
+
 /// QUIC and the WebRTC media path share the listening port: a QUIC session
 /// connects while a WebRTC peer's ICE check, DTLS, and RTP reach the feed and
 /// its reply leaves from the same port, and a public STUN query is dropped.
