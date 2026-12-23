@@ -63,7 +63,7 @@ impl Harness {
 			fin: false,
 			data,
 		};
-		self.state.received(frame, len).unwrap();
+		self.state.received(frame, len, &mut Retransmits::default()).unwrap();
 		self.arrived += len;
 	}
 

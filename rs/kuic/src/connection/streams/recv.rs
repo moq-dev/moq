@@ -49,6 +49,7 @@ impl Stream<'_> {
 				(false, read_credits, stop_sending)
 			}
 		};
+		self.pending.drop_max_stream_data(self.id);
 		let mut lease = std::mem::take(&mut stream.lease);
 		if stop_sending {
 			self.pending.stop_sending.push(frame::StopSending {

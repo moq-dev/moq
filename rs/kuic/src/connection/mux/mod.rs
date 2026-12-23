@@ -370,14 +370,14 @@ impl Connection {
 			return;
 		};
 		for (id, reliable_size) in sent.resets {
-			self.streams.reset_acked(id, reliable_size);
+			self.streams.reset_acked(id, reliable_size, &mut self.pending);
 		}
 		let mut queued = false;
 		for meta in sent.streams {
 			let id = meta.id;
 			// A reset held until the peer has the data below its Reliable Size goes out now
-			if let Some(reliable_size) = self.streams.received_ack_of(meta) {
-				self.pending.reset_stream.push((id, reliable_size));
+			if let Some(reliable_size) = self.streams.received_ack_of(meta, &mut self.pending) {
+				self.pending.reset_stream.insert(id, reliable_size);
 				queued = true;
 			}
 		}
@@ -687,7 +687,7 @@ impl Connection {
 			.write_control_frames(buf, &mut self.pending, &mut written, &mut self.stats, budget);
 		let resets = written
 			.get()
-			.map(|written| written.reset_stream.clone())
+			.map(|written| written.reset_stream.iter().map(|(&id, &size)| (id, size)).collect())
 			.unwrap_or_default();
 
 		// Stream data and datagrams last, so a STREAM frame without a Length field runs to the
@@ -885,18 +885,18 @@ impl Connection {
 					err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 					return Err(err);
 				}
-				if self.streams.received_reset(reset)? {
+				if self.streams.received_reset(reset, &mut self.pending)? {
 					self.pending.max_data = true;
 				}
 			}
 			frame::Frame::StopSending(frame::StopSending { id, error_code }) => {
-				if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-					self.pending.reset_stream.push((id, reliable_size));
+				if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code, &mut self.pending)? {
+					self.pending.reset_stream.insert(id, reliable_size);
 				}
 			}
 			frame::Frame::MaxData(max) => self.streams.received_max_data(max),
 			frame::Frame::MaxStreamData { id, offset } => {
-				self.streams.received_max_stream_data(id, offset)?;
+				self.streams.received_max_stream_data(id, offset, &mut self.pending)?;
 			}
 			frame::Frame::MaxStreams { dir, count } => {
 				self.streams.received_max_streams(dir, count)?;
@@ -951,7 +951,7 @@ impl Connection {
 	}
 
 	fn on_stream(&mut self, stream: frame::Stream, allocation: usize) -> Result<(), TransportError> {
-		if self.streams.received(stream, allocation)? {
+		if self.streams.received(stream, allocation, &mut self.pending)? {
 			self.pending.max_data = true;
 		}
 		Ok(())

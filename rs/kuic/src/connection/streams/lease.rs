@@ -671,7 +671,7 @@ impl Stream<'_> {
 	/// window's debt: the peer stays blocked, and the readers that would rerun it may all be
 	/// waiting already. Returns whether it evicted anything.
 	pub(super) fn unstick(&mut self) -> bool {
-		let Some(transmit) = self.state.evict_if_stuck() else {
+		let Some(transmit) = self.state.evict_if_stuck(self.pending) else {
 			return false;
 		};
 		self.pending.max_data |= transmit;
@@ -796,7 +796,7 @@ impl StreamsState {
 	///
 	/// Returns `None` if nothing was evicted, or whether to transmit the `MAX_DATA` the evictions
 	/// freed; each evicted stream's reader wakes.
-	pub(super) fn evict_if_stuck(&mut self) -> Option<bool> {
+	pub(super) fn evict_if_stuck(&mut self, pending: &mut Retransmits) -> Option<bool> {
 		self.stuck_waiting = false;
 		self.holds.by = None;
 		// The window, not the credit a rate cap paces, says whether memory is stuck: a capped
@@ -838,7 +838,7 @@ impl StreamsState {
 				!unlooked(recv.unread_credit(), &recv.lease),
 				"{id} has data its reader has not looked at"
 			);
-			transmit = Some(self.evict(id));
+			transmit = Some(self.evict(id, pending));
 		}
 		// A victim's reader took bytes whose credit returns only at its stop.
 		if self.window_max_data <= self.data_recvd && self.evicted_held > 0 {
@@ -880,7 +880,7 @@ impl StreamsState {
 	///
 	/// The stream stays until the application stops it, which tells the peer, and bytes the
 	/// reader took live on outside the connection until then, so their credit stays held too.
-	fn evict(&mut self, id: StreamId) -> bool {
+	fn evict(&mut self, id: StreamId, pending: &mut Retransmits) -> bool {
 		tracing::debug!(%id, "evicting a stream to free a stuck receive window");
 		let recv = self
 			.recv
@@ -893,6 +893,7 @@ impl StreamsState {
 		let has_gaps = !recv.assembler.is_contiguous_to(recv.end);
 		let (unread, _) = recv.stop().expect("a candidate is not stopped");
 		recv.reader = Reader::Evicted { has_gaps };
+		pending.drop_max_stream_data(id);
 		self.held -= leased;
 		self.unlooked.remove(&id);
 		self.evicted += 1;

@@ -409,7 +409,12 @@ impl StreamsState {
 	/// Process incoming stream frame
 	///
 	/// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
-	pub(crate) fn received(&mut self, frame: frame::Stream, payload_len: usize) -> Result<bool, TransportError> {
+	pub(crate) fn received(
+		&mut self,
+		frame: frame::Stream,
+		payload_len: usize,
+		pending: &mut Retransmits,
+	) -> Result<bool, TransportError> {
 		let id = frame.id;
 		self.validate_receive_id(id).inspect_err(|_| {
 			debug!("received illegal STREAM frame");
@@ -434,6 +439,7 @@ impl StreamsState {
 		let fin = frame.fin;
 		let (new_bytes, closed) = rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
 		if fin {
+			pending.drop_max_stream_data(id);
 			self.waits.wake_ended();
 		}
 		let (stopped, evicted) = (rs.reader != Reader::Reading, rs.reader.is_evicted());
@@ -464,7 +470,7 @@ impl StreamsState {
 			// its limit cannot make every repeated frame pay for a scan of every stream.
 			return Ok(transmit);
 		}
-		Ok(self.evict_after_arrival(transmit))
+		Ok(self.evict_after_arrival(transmit, pending))
 	}
 
 	/// Count `new_bytes` of connection credit the peer spent, charging them to any rate cap.
@@ -485,15 +491,19 @@ impl StreamsState {
 
 	/// Rerun the stuck check after an arrival, which may spend the last of the window or return
 	/// credit that only pays shrink debt, adding any `MAX_DATA` it frees to `transmit`.
-	fn evict_after_arrival(&mut self, transmit: bool) -> bool {
-		let evicted = self.evict_if_stuck();
+	fn evict_after_arrival(&mut self, transmit: bool, pending: &mut Retransmits) -> bool {
+		let evicted = self.evict_if_stuck(pending);
 		transmit || evicted.unwrap_or(false)
 	}
 
 	/// Process incoming RESET_STREAM frame
 	///
 	/// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
-	pub(crate) fn received_reset(&mut self, frame: frame::ResetStream) -> Result<bool, TransportError> {
+	pub(crate) fn received_reset(
+		&mut self,
+		frame: frame::ResetStream,
+		pending: &mut Retransmits,
+	) -> Result<bool, TransportError> {
 		let frame::ResetStream {
 			id,
 			error_code,
@@ -531,6 +541,7 @@ impl StreamsState {
 			// Redundant reset
 			return Ok(false);
 		};
+		pending.drop_max_stream_data(id);
 		self.waits.wake_ended();
 		let (stopped, evicted) = (rs.reader != Reader::Reading, rs.reader.is_evicted());
 		let rank = (!stopped).then(|| rs.lease.arrived(id)).flatten();
@@ -559,7 +570,7 @@ impl StreamsState {
 		if new_bytes == 0 && credit == 0 {
 			return Ok(transmit);
 		}
-		Ok(self.evict_after_arrival(transmit))
+		Ok(self.evict_after_arrival(transmit, pending))
 	}
 
 	/// The streams this endpoint sends on that a quiesce ends, except `keep` and those the
@@ -644,13 +655,14 @@ impl StreamsState {
 
 	/// Send every reset held since its stream was quiesced
 	pub(crate) fn release_quiesced_resets(&mut self, pending: &mut Retransmits) {
-		let before = pending.reset_stream.len();
+		let mut queued = false;
 		for (&id, slot) in &mut self.send {
 			if let Some(reliable_size) = slot.as_mut().and_then(|send| send.take_quiesced_reset()) {
-				pending.reset_stream.push((id, reliable_size));
+				pending.reset_stream.insert(id, reliable_size);
+				queued = true;
 			}
 		}
-		if pending.reset_stream.len() > before {
+		if queued {
 			self.waits.wake_transmit();
 		}
 	}
@@ -701,6 +713,7 @@ impl StreamsState {
 		&mut self,
 		id: StreamId,
 		error_code: VarInt,
+		pending: &mut Retransmits,
 	) -> Result<Option<u64>, TransportError> {
 		self.validate_send_id(id).inspect_err(|_| {
 			debug!("received illegal STOP_SENDING frame");
@@ -714,6 +727,7 @@ impl StreamsState {
 		};
 		let stream = stream_opt.get_or_insert_with(|| Send::new(max_send_data));
 
+		pending.drop_stream_data_blocked(id);
 		self.admission.remove(id, &mut stream.blocked);
 		// A stream a quiesce stopped is reset by the quiesce, which the peer's stop replaces: it
 		// reads nothing more, so it is reset now, keeping nothing.
@@ -748,13 +762,14 @@ impl StreamsState {
 	}
 
 	/// Handle acknowledgement of a reset frame sent while the Reliable Size was `reliable_size`
-	pub(crate) fn reset_acked(&mut self, id: StreamId, reliable_size: u64) {
+	pub(crate) fn reset_acked(&mut self, id: StreamId, reliable_size: u64, pending: &mut Retransmits) {
 		let hash_map::Entry::Occupied(mut e) = self.send.entry(id) else {
 			return;
 		};
 		// A reliable reset lingers until the data below its Reliable Size is acknowledged too, and
 		// one since shrunk by STOP_SENDING until its replacement is
 		if e.get_mut().as_mut().is_some_and(|s| s.reset_acked(reliable_size)) {
+			pending.drop_reset(id);
 			if let (_, Some(stream)) = e.remove_entry() {
 				self.send_freed(id, stream);
 			}
@@ -798,6 +813,9 @@ impl StreamsState {
 	}
 
 	/// Whether MAX_STREAM_DATA frames could be sent for stream `id`
+	///
+	/// What makes this false also drops the frame from the connection's pending ones, as with the
+	/// two below.
 	pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
 		self.recv
 			.get(&id)
@@ -941,7 +959,7 @@ impl StreamsState {
 		// RESET_STREAM
 		let at = self.peer_reset_stream_at;
 		while buf.len() + frame::ResetStream::SIZE_BOUND < max_size {
-			let Some((id, _)) = pending.reset_stream.pop() else {
+			let Some((id, _)) = pending.reset_stream.pop_first() else {
 				break;
 			};
 			let Some(stream) = self.send.get(&id).and_then(|s| s.as_ref()) else {
@@ -951,7 +969,7 @@ impl StreamsState {
 				continue;
 			};
 			trace!(stream = %id, reliable_size = ?frame.reliable_size, "RESET_STREAM");
-			retransmits.get_or_create().reset_stream.push((id, reliable_size));
+			retransmits.get_or_create().reset_stream.insert(id, reliable_size);
 			frame.encode(buf);
 			stats.reset_stream += 1;
 		}
@@ -999,16 +1017,12 @@ impl StreamsState {
 
 		// MAX_STREAM_DATA
 		while buf.len() + 17 < max_size {
-			let Some(&id) = pending.max_stream_data.iter().next() else {
+			let Some(id) = pending.max_stream_data.pop_first() else {
 				break;
 			};
-			pending.max_stream_data.remove(&id);
 			let Some(rs) = self.recv.get_mut(&id).and_then(|s| s.as_deref_mut()) else {
 				continue;
 			};
-			if !rs.can_send_flow_control() {
-				continue;
-			}
 			retransmits.get_or_create().max_stream_data.insert(id);
 
 			let (max, _) = rs.max_stream_data(self.stream_receive_window);
@@ -1083,10 +1097,9 @@ impl StreamsState {
 
 		// STREAM_DATA_BLOCKED
 		while buf.len() + 17 < max_size {
-			let Some(&id) = pending.stream_data_blocked.iter().next() else {
+			let Some(id) = pending.stream_data_blocked.pop_first() else {
 				break;
 			};
-			pending.stream_data_blocked.remove(&id);
 			let Some(limit) = self.stream_data_blocked_limit(id) else {
 				continue;
 			};
@@ -1250,7 +1263,7 @@ impl StreamsState {
 	///
 	/// Returns the Reliable Size of a held reset to send now, once the peer holds all the data it
 	/// waited on.
-	pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) -> Option<u64> {
+	pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta, pending: &mut Retransmits) -> Option<u64> {
 		let mut entry = match self.send.entry(frame.id) {
 			hash_map::Entry::Vacant(_) => return None,
 			hash_map::Entry::Occupied(e) => e,
@@ -1286,7 +1299,10 @@ impl StreamsState {
 		// A reset is not reported as finished, like one without a Reliable Size
 		let reset = stream.is_reset();
 		let freed = match held {
-			None => entry.remove(),
+			None => {
+				pending.drop_reset(id);
+				entry.remove()
+			}
 			Some(_) => None,
 		};
 		if acked {
@@ -1352,7 +1368,12 @@ impl StreamsState {
 		self.distribute();
 	}
 
-	pub(crate) fn received_max_stream_data(&mut self, id: StreamId, offset: u64) -> Result<(), TransportError> {
+	pub(crate) fn received_max_stream_data(
+		&mut self,
+		id: StreamId,
+		offset: u64,
+		pending: &mut Retransmits,
+	) -> Result<(), TransportError> {
 		self.validate_send_id(id).inspect_err(|_| {
 			debug!("received illegal MAX_STREAM_DATA frame");
 		})?;
@@ -1363,6 +1384,7 @@ impl StreamsState {
 		if let Some(ss_opt) = self.send.get_mut(&id) {
 			let ss = ss_opt.get_or_insert_with(|| Send::new(max_send_data));
 			if ss.increase_max_data(offset) {
+				pending.drop_stream_data_blocked(id);
 				self.send_unblocked(id);
 			}
 		}
@@ -2100,11 +2122,14 @@ mod tests {
 					};
 					stream.finish().unwrap();
 					stream.release();
-					server.received_ack_of(frame::StreamMeta {
-						id,
-						offsets: 0..0,
-						fin: true,
-					});
+					server.received_ack_of(
+						frame::StreamMeta {
+							id,
+							offsets: 0..0,
+							fin: true,
+						},
+						&mut Retransmits::default(),
+					);
 				}
 				server.queue_max_stream_id(&mut pending);
 				assert!(
@@ -2167,7 +2192,9 @@ mod tests {
 							} else if round == 1 {
 								recv(&mut server, &mut pending, id).stop(0u32.into()).unwrap();
 							} else {
-								let _ = server.received_reset(reset_at(id, 7, packets as u32, None)).unwrap();
+								let _ = server
+									.received_reset(reset_at(id, 7, packets as u32, None), &mut Retransmits::default())
+									.unwrap();
 								let mut stream = recv(&mut server, &mut pending, id);
 								assert_eq!(stream.received_reset(), Ok(Some(7u32.into())));
 								// Reading to the reset frees the stream.
@@ -2187,11 +2214,14 @@ mod tests {
 								};
 								stream.finish().unwrap();
 								stream.release();
-								server.received_ack_of(frame::StreamMeta {
-									id,
-									offsets: 0..0,
-									fin: true,
-								});
+								server.received_ack_of(
+									frame::StreamMeta {
+										id,
+										offsets: 0..0,
+										fin: true,
+									},
+									&mut Retransmits::default(),
+								);
 								assert!(server.send.capacity() <= server.send.len() * 4);
 							}
 						}
@@ -2248,8 +2278,8 @@ mod tests {
 				let mut written = ThinRetransmits::default();
 				server.write_control_frames(&mut Vec::new(), &mut pending, &mut written, &mut stats, 128);
 				if let Some(written) = written.get() {
-					for &(id, size) in &written.reset_stream {
-						server.reset_acked(id, size);
+					for (&id, &size) in &written.reset_stream {
+						server.reset_acked(id, size, &mut Retransmits::default());
 					}
 				}
 			}
@@ -2274,10 +2304,10 @@ mod tests {
 			assert_eq!(stats.reset_stream, streams);
 			assert_eq!(stats.stop_sending, streams);
 			assert_eq!(server.ends.capacity(), 0);
-			assert_eq!(pending.reset_stream.capacity(), 0);
+			assert!(pending.reset_stream.is_empty());
 			assert_eq!(pending.stop_sending.capacity(), 0);
-			assert_eq!(pending.max_stream_data.capacity(), 0);
-			assert_eq!(pending.stream_data_blocked.capacity(), 0);
+			assert!(pending.max_stream_data.is_empty());
+			assert!(pending.stream_data_blocked.is_empty());
 		}
 	}
 
@@ -2314,7 +2344,7 @@ mod tests {
 				"reset writer no longer waits for credit"
 			);
 			assert_eq!(stream.write(&mut &b"blocked"[..]), Err(send::Error::Closed));
-			server.reset_acked(id, 0);
+			server.reset_acked(id, 0, &mut Retransmits::default());
 			server.end_ack_batch();
 			assert!(server.send.is_empty());
 			assert!(server.admission.is_empty());
@@ -2347,11 +2377,14 @@ mod tests {
 		assert_eq!(stream.try_write(&mut &b"blocked"[..]), Poll::Pending);
 		stream.finish().unwrap();
 		assert_eq!(stream.write(&mut &b"closed"[..]), Err(send::Error::Closed));
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 0..0,
-			fin: true,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 0..0,
+				fin: true,
+			},
+			&mut Retransmits::default(),
+		);
 		assert!(server.send.is_empty());
 		assert!(server.admission.is_empty());
 		assert_eq!(server.write_limit(), 0);
@@ -2403,7 +2436,10 @@ mod tests {
 			assert!(stream.poll_write(&write, &mut &b"blocked"[..]).is_pending());
 			assert!(stream.poll_end(&end).is_pending());
 			let code = 7u32.into();
-			stream.state.received_stop_sending(id, code).unwrap();
+			stream
+				.state
+				.received_stop_sending(id, code, &mut Retransmits::default())
+				.unwrap();
 			assert_eq!((write.wakes(), end.wakes()), (1, 1));
 			assert_eq!(stream.poll_end(&end), Poll::Ready(Ok(send::End::Stopped(code))));
 			assert_eq!(stream.write(&mut &b"stopped"[..]), Err(send::Error::Stopped(code)));
@@ -2452,7 +2488,9 @@ mod tests {
 				id
 			})
 			.collect();
-		server.received_stop_sending(ids[0], 9u32.into()).unwrap();
+		server
+			.received_stop_sending(ids[0], 9u32.into(), &mut Retransmits::default())
+			.unwrap();
 		send::Stream {
 			id: ids[1],
 			state: &mut server,
@@ -2471,7 +2509,9 @@ mod tests {
 		.unwrap();
 		// Late stream credit must not register a terminal writer again.
 		for &id in &ids[..3] {
-			server.received_max_stream_data(id, 2048).unwrap();
+			server
+				.received_max_stream_data(id, 2048, &mut Retransmits::default())
+				.unwrap();
 		}
 		let wakes = |writers: &[Counter]| writers.iter().map(Counter::wakes).collect::<Vec<_>>();
 		let before = wakes(&writers);
@@ -2675,29 +2715,38 @@ mod tests {
 		assert_eq!(send.pending.poll_transmit(16).0, 0..16);
 		assert_eq!(send.pending.poll_transmit(16).0, 16..24);
 
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 16..23,
-			fin: false,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 16..23,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		server.end_ack_batch();
 		assert_eq!(server.write_limit(), 0, "acknowledged suffix still occupies storage");
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 0..16,
-			fin: false,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 0..16,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		server.end_ack_batch();
 		assert_eq!(
 			server.write_limit(),
 			0,
 			"partial prefix keeps the original Bytes allocation"
 		);
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 23..24,
-			fin: false,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 23..24,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		server.end_ack_batch();
 		assert_eq!(server.write_limit(), 24);
 		send::Stream {
@@ -2744,7 +2793,7 @@ mod tests {
 
 		server.retransmit(sent[0].clone());
 		assert!(server.can_send_stream_data());
-		server.received_ack_of(sent[0].clone());
+		server.received_ack_of(sent[0].clone(), &mut Retransmits::default());
 		assert!(!server.can_send_stream_data());
 		buf.clear();
 		assert!(written(&mut server, &mut buf, 0..1000, true).is_empty());
@@ -2779,11 +2828,14 @@ mod tests {
 		let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
 		send.pending.poll_transmit(16);
 		send.pending.poll_transmit(16);
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 16..23,
-			fin: false,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 16..23,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		send::Stream {
 			id,
 			state: &mut server,
@@ -2809,11 +2861,14 @@ mod tests {
 			offsets: 0..16,
 			fin: false,
 		});
-		server.received_ack_of(frame::StreamMeta {
-			id,
-			offsets: 0..16,
-			fin: false,
-		});
+		server.received_ack_of(
+			frame::StreamMeta {
+				id,
+				offsets: 0..16,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		assert!(!server.send[&id].as_ref().unwrap().is_pending());
 		assert_eq!(server.write_limit(), 24);
 	}
@@ -2840,7 +2895,8 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[0; MESSAGE_SIZE]),
 					},
-					2048
+					2048,
+					&mut Retransmits::default()
 				)
 				.unwrap()
 		);
@@ -2882,12 +2938,15 @@ mod tests {
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		assert!(
 			!client
-				.received_reset(frame::ResetStream {
-					id,
-					error_code: 0u32.into(),
-					final_offset: 0u32.into(),
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id,
+						error_code: 0u32.into(),
+						final_offset: 0u32.into(),
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap()
 		);
 
@@ -2916,7 +2975,8 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 2048]),
 					},
-					2048
+					2048,
+					&mut Retransmits::default()
 				)
 				.unwrap()
 		);
@@ -2936,12 +2996,15 @@ mod tests {
 		assert_eq!(client.local_max_data - initial_max, 1024);
 		assert!(
 			!client
-				.received_reset(frame::ResetStream {
-					id,
-					error_code: 0u32.into(),
-					final_offset: 4096u32.into(),
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id,
+						error_code: 0u32.into(),
+						final_offset: 4096u32.into(),
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap()
 		);
 
@@ -2980,7 +3043,8 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 0]),
 					},
-					0
+					0,
+					&mut Retransmits::default()
 				)
 				.unwrap()
 		);
@@ -2988,12 +3052,15 @@ mod tests {
 		assert_eq!(client.local_max_data - initial_max, 0);
 		assert!(
 			!client
-				.received_reset(frame::ResetStream {
-					id,
-					error_code: 0u32.into(),
-					final_offset: 4096u32.into(),
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id,
+						error_code: 0u32.into(),
+						final_offset: 4096u32.into(),
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap()
 		);
 		assert_eq!(client.data_recvd, 4096);
@@ -3006,23 +3073,29 @@ mod tests {
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		assert!(
 			!client
-				.received_reset(frame::ResetStream {
-					id,
-					error_code: 0u32.into(),
-					final_offset: 4096u32.into(),
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id,
+						error_code: 0u32.into(),
+						final_offset: 4096u32.into(),
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap()
 		);
 		assert_eq!(client.data_recvd, 4096);
 		assert!(
 			!client
-				.received_reset(frame::ResetStream {
-					id,
-					error_code: 0u32.into(),
-					final_offset: 4096u32.into(),
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id,
+						error_code: 0u32.into(),
+						final_offset: 4096u32.into(),
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap()
 		);
 		assert_eq!(client.data_recvd, 4096);
@@ -3042,7 +3115,8 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 32]),
 					},
-					32
+					32,
+					&mut Retransmits::default()
 				)
 				.unwrap()
 		);
@@ -3072,7 +3146,8 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[0; 16]),
 					},
-					16
+					16,
+					&mut Retransmits::default()
 				)
 				.unwrap()
 		);
@@ -3096,7 +3171,8 @@ mod tests {
 							fin: false,
 							data: Bytes::from_static(&[0; 32])
 						},
-						32
+						32,
+						&mut Retransmits::default()
 					)
 					.unwrap()
 			);
@@ -3117,12 +3193,15 @@ mod tests {
 			let prev_max = client.max_remote[Dir::Uni as usize];
 			assert!(
 				!client
-					.received_reset(frame::ResetStream {
-						id,
-						error_code: 0u32.into(),
-						final_offset: final_offset.into(),
-						reliable_size: None,
-					})
+					.received_reset(
+						frame::ResetStream {
+							id,
+							error_code: 0u32.into(),
+							final_offset: final_offset.into(),
+							reliable_size: None,
+						},
+						&mut Retransmits::default()
+					)
 					.unwrap()
 			);
 			assert!(!client.recv.contains_key(&id), "stream state is freed");
@@ -3161,7 +3240,10 @@ mod tests {
 		let error_code = 0u32.into();
 		let end = Counter::new();
 		assert!(stream.poll_end(&end).is_pending());
-		stream.state.received_stop_sending(id, error_code).unwrap();
+		stream
+			.state
+			.received_stop_sending(id, error_code, &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(end.wakes(), 1);
 		assert_eq!(stream.poll_end(&end), Poll::Ready(Ok(send::End::Stopped(error_code))));
 
@@ -3175,7 +3257,10 @@ mod tests {
 		let (write, end) = (Counter::new(), Counter::new());
 		stream.state.waits.register(id, Wait::Write, &write);
 		stream.state.waits.register(id, Wait::End, &end);
-		stream.state.received_stop_sending(id, error_code).unwrap();
+		stream
+			.state
+			.received_stop_sending(id, error_code, &mut Retransmits::default())
+			.unwrap();
 		assert_eq!((write.wakes(), end.wakes()), (0, 0));
 	}
 
@@ -3184,12 +3269,15 @@ mod tests {
 		let mut client = make(Side::Client);
 		assert_eq!(
 			client
-				.received_reset(frame::ResetStream {
-					id: StreamId::new(Side::Server, Dir::Uni, 0),
-					error_code: 0u32.into(),
-					final_offset: VarInt::MAX,
-					reliable_size: None,
-				})
+				.received_reset(
+					frame::ResetStream {
+						id: StreamId::new(Side::Server, Dir::Uni, 0),
+						error_code: 0u32.into(),
+						final_offset: VarInt::MAX,
+						reliable_size: None,
+					},
+					&mut Retransmits::default()
+				)
 				.unwrap_err()
 				.code,
 			TransportErrorCode::FLOW_CONTROL_ERROR
@@ -3598,6 +3686,7 @@ mod tests {
 					data: Bytes::from_static(&[0; 32]),
 				},
 				32,
+				&mut Retransmits::default(),
 			)
 			.unwrap();
 		let mut pending = Retransmits::default();
@@ -3637,7 +3726,7 @@ mod tests {
 		stream.write(&mut &b"hello"[..]).unwrap();
 		stream.reset(0u32.into()).unwrap();
 
-		assert_eq!(pending.reset_stream, &[(id, 0)]);
+		assert_eq!(pending.reset_stream, [(id, 0)].into());
 		assert!(!server.can_send_stream_data());
 	}
 
@@ -3653,7 +3742,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3667,7 +3757,8 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0
+					0,
+					&mut Retransmits::default()
 				)
 				.unwrap_err()
 				.code,
@@ -3693,7 +3784,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3711,7 +3803,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3725,7 +3818,8 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0
+					0,
+					&mut Retransmits::default()
 				)
 				.unwrap_err()
 				.code,
@@ -3745,7 +3839,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3763,7 +3858,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3790,7 +3886,8 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0
+					0,
+					&mut Retransmits::default()
 				)
 				.unwrap_err()
 				.code,
@@ -3799,12 +3896,15 @@ mod tests {
 
 		// Free stream 126
 		assert_eq!(
-			client.received_reset(frame::ResetStream {
-				id: StreamId::new(Side::Server, Dir::Uni, 126),
-				error_code: 0u32.into(),
-				final_offset: 0u32.into(),
-				reliable_size: None,
-			}),
+			client.received_reset(
+				frame::ResetStream {
+					id: StreamId::new(Side::Server, Dir::Uni, 126),
+					error_code: 0u32.into(),
+					final_offset: 0u32.into(),
+					reliable_size: None,
+				},
+				&mut Retransmits::default()
+			),
 			Ok(false)
 		);
 		let mut pending = Retransmits::default();
@@ -3825,7 +3925,8 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0
+				0,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3876,6 +3977,7 @@ mod tests {
 					data: Bytes::from_static(&[0; 8]),
 				},
 				8,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3889,6 +3991,7 @@ mod tests {
 					data: Bytes::from_static(&[0; 4]),
 				},
 				4,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3945,7 +4048,9 @@ mod tests {
 		assert!(!server.quiesce(&mut pending, 0u32.into(), &keep));
 
 		let stopped = StreamId::new(Side::Client, Dir::Bi, 0);
-		server.received_stop_sending(stopped, 0u32.into()).unwrap();
+		server
+			.received_stop_sending(stopped, 0u32.into(), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(server.recv.len(), 1);
 		assert!(server.quiesce(&mut pending, 0u32.into(), &keep));
 		assert!(
@@ -3973,6 +4078,7 @@ mod tests {
 					data: Bytes::from_static(&[0; 4]),
 				},
 				4,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -3999,6 +4105,7 @@ mod tests {
 					data: Bytes::from_static(&[0; 4]),
 				},
 				4,
+				&mut Retransmits::default()
 			),
 			Ok(false)
 		);
@@ -4024,6 +4131,7 @@ mod tests {
 						data: Bytes::from_static(&[0; 1]),
 					},
 					1,
+					&mut Retransmits::default()
 				),
 				Ok(false)
 			);
@@ -4172,11 +4280,14 @@ mod tests {
 		assert_eq!(writer.wakes(), 1);
 
 		// Ack the data
-		stream.state.received_ack_of(frame::StreamMeta {
-			id: stream_id,
-			offsets: 0..larger_send_window,
-			fin: false,
-		});
+		stream.state.received_ack_of(
+			frame::StreamMeta {
+				id: stream_id,
+				offsets: 0..larger_send_window,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		stream.state.end_ack_batch();
 
 		assert_eq!(writer.wakes(), 2);
@@ -4245,21 +4356,27 @@ mod tests {
 		assert_eq!(stream.try_write(&mut &data[..]), Poll::Pending);
 
 		// Ack some data, assert that writes are still not accepted due to outstanding sends
-		stream.state.received_ack_of(frame::StreamMeta {
-			id: stream_id,
-			offsets: 0..smaller_send_window,
-			fin: false,
-		});
+		stream.state.received_ack_of(
+			frame::StreamMeta {
+				id: stream_id,
+				offsets: 0..smaller_send_window,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		stream.state.end_ack_batch();
 
 		assert_eq!(stream.try_write(&mut &data[..]), Poll::Pending);
 
 		// Ack the rest of the data
-		stream.state.received_ack_of(frame::StreamMeta {
-			id: stream_id,
-			offsets: smaller_send_window..initial_send_window,
-			fin: false,
-		});
+		stream.state.received_ack_of(
+			frame::StreamMeta {
+				id: stream_id,
+				offsets: smaller_send_window..initial_send_window,
+				fin: false,
+			},
+			&mut Retransmits::default(),
+		);
 		stream.state.end_ack_batch();
 
 		// This should wake the writer
@@ -4276,7 +4393,7 @@ mod tests {
 		let mut server = make(Side::Server);
 		// The limit is 128 streams, so the client may open the streams 0 to 127.
 		let id = StreamId::new(Side::Client, Dir::Bi, 1 << 40);
-		let result = server.received_max_stream_data(id, 1);
+		let result = server.received_max_stream_data(id, 1, &mut Retransmits::default());
 		assert_eq!(
 			result.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
@@ -4305,6 +4422,7 @@ mod tests {
 					data: Bytes::from(vec![0; len]),
 				},
 				len,
+				&mut Retransmits::default(),
 			)
 			.unwrap();
 	}
@@ -4348,7 +4466,9 @@ mod tests {
 		receive(&mut client, id, 0..4);
 
 		// Everything past the Reliable Size is credited at once
-		let _ = client.received_reset(reset_at(id, 7, 100, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 100, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(client.data_recvd, 100);
 		assert_eq!(client.local_max_data - initial_max, 90);
 
@@ -4364,7 +4484,9 @@ mod tests {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		let initial_max = client.local_max_data;
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		receive(&mut client, id, 4..20);
 		assert_eq!(drain(&mut client, id), (0, Poll::Pending));
 		receive(&mut client, id, 0..4);
@@ -4377,7 +4499,9 @@ mod tests {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		receive(&mut client, id, 0..10);
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		let mut pending = Retransmits::default();
 		let mut stream = recv(&mut client, &mut pending, id);
 		let mut lease = stream.lease(1).unwrap();
@@ -4397,11 +4521,18 @@ mod tests {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		let initial_max = client.local_max_data;
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(4))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(4)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(client.local_max_data - initial_max, 16);
 		// A reordered, larger Reliable Size is ignored
-		assert_eq!(client.received_reset(reset_at(id, 7, 20, Some(8))), Ok(false));
+		assert_eq!(
+			client.received_reset(reset_at(id, 7, 20, Some(8)), &mut Retransmits::default()),
+			Ok(false)
+		);
 		assert_eq!(client.local_max_data - initial_max, 16);
 		receive(&mut client, id, 0..20);
 		assert_eq!(drain(&mut client, id), (4, Poll::Ready(7u32.into())));
@@ -4415,8 +4546,12 @@ mod tests {
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
 		let initial_max = client.local_max_data;
 		receive(&mut client, id, 0..2);
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
-		let _ = client.received_reset(reset_at(id, 7, 20, None)).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, None), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(drain(&mut client, id), (0, Poll::Ready(7u32.into())));
 		assert_eq!(client.local_max_data - initial_max, 20);
 	}
@@ -4425,9 +4560,13 @@ mod tests {
 	fn reset_at_error_code_change() {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(
-			client.received_reset(reset_at(id, 8, 20, Some(4))).map_err(|e| e.code),
+			client
+				.received_reset(reset_at(id, 8, 20, Some(4)), &mut Retransmits::default())
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_STATE_ERROR)
 		);
 	}
@@ -4436,13 +4575,19 @@ mod tests {
 	fn reset_at_final_size_change() {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(
-			client.received_reset(reset_at(id, 7, 21, Some(4))).map_err(|e| e.code),
+			client
+				.received_reset(reset_at(id, 7, 21, Some(4)), &mut Retransmits::default())
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::FINAL_SIZE_ERROR)
 		);
 		let mut client = make(Side::Client);
-		let _ = client.received_reset(reset_at(id, 7, 20, Some(10))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 20, Some(10)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(
 			client
 				.received(
@@ -4453,6 +4598,7 @@ mod tests {
 						data: Bytes::from_static(&[0]),
 					},
 					1,
+					&mut Retransmits::default()
 				)
 				.map_err(|e| e.code),
 			Err(TransportErrorCode::FINAL_SIZE_ERROR)
@@ -4468,7 +4614,9 @@ mod tests {
 			let id = StreamId::new(Side::Server, Dir::Uni, 0);
 			let initial_max = client.local_max_data;
 			receive(&mut client, id, 0..10);
-			let _ = client.received_reset(reset_at(id, 7, 20, reliable_size)).unwrap();
+			let _ = client
+				.received_reset(reset_at(id, 7, 20, reliable_size), &mut Retransmits::default())
+				.unwrap();
 			let mut pending = Retransmits::default();
 			recv::Stream {
 				id,
@@ -4519,7 +4667,7 @@ mod tests {
 		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 		assert_eq!(server.buffered_data, 0);
-		assert_eq!(pending.reset_stream.as_slice(), &[(id, 0)]);
+		assert_eq!(pending.reset_stream, [(id, 0)].into());
 
 		// Loss cannot put the abandoned prefix back on the schedule.
 		server.retransmit(sent[0].clone());
@@ -4532,7 +4680,7 @@ mod tests {
 		assert_eq!(frame.final_offset, VarInt(11));
 
 		// The stream goes once the reset is acknowledged
-		server.reset_acked(id, 0);
+		server.reset_acked(id, 0, &mut Retransmits::default());
 		assert_eq!(server.send_streams, 0);
 	}
 
@@ -4557,17 +4705,27 @@ mod tests {
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
-		assert_eq!(pending.reset_stream, &[(id, 4)]);
-		assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(Some(0)));
+		assert_eq!(pending.reset_stream, [(id, 4)].into());
+		assert_eq!(
+			server.received_stop_sending(id, 9u32.into(), &mut Retransmits::default()),
+			Ok(Some(0))
+		);
 
-		server.reset_acked(id, 4);
+		server.reset_acked(id, 4, &mut Retransmits::default());
 		assert_eq!(server.send_streams, 1);
-		server.reset_acked(id, 0);
+		assert!(!pending.is_empty(&server));
+		server.reset_acked(id, 0, &mut pending);
 		assert_eq!(server.send_streams, 0);
+		assert!(pending.is_empty(&server), "a freed stream has no reset to send");
 
 		// The shrunk RESET_STREAM_AT is declared lost after its replacement freed the stream
-		pending.reset_stream = vec![(id, 4)];
-		assert!(pending.is_empty(&server), "a stale reset must not demand a packet");
+		let mut lost = ThinRetransmits::default();
+		lost.get_or_create().reset_stream.insert(id, 4);
+		assert!(
+			!pending.requeue(lost, &server),
+			"a stale reset must not demand a packet"
+		);
+		assert!(pending.is_empty(&server));
 	}
 
 	/// A RESET_STREAM_AT acknowledged before STOP_SENDING shrinks it no longer counts, so a late
@@ -4594,11 +4752,17 @@ mod tests {
 		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 
-		server.reset_acked(id, 4);
-		assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(Some(0)));
-		assert_eq!(server.received_ack_of(sent[0].clone()), None);
+		server.reset_acked(id, 4, &mut Retransmits::default());
+		assert_eq!(
+			server.received_stop_sending(id, 9u32.into(), &mut Retransmits::default()),
+			Ok(Some(0))
+		);
+		assert_eq!(
+			server.received_ack_of(sent[0].clone(), &mut Retransmits::default()),
+			None
+		);
 		assert_eq!(server.send_streams, 1);
-		server.reset_acked(id, 0);
+		server.reset_acked(id, 0, &mut Retransmits::default());
 		assert_eq!(server.send_streams, 0);
 	}
 
@@ -4607,7 +4771,9 @@ mod tests {
 	fn reset_at_beyond_final_size() {
 		let mut client = make(Side::Client);
 		let id = StreamId::new(Side::Server, Dir::Uni, 0);
-		let err = client.received_reset(reset_at(id, 7, 9, Some(10))).unwrap_err();
+		let err = client
+			.received_reset(reset_at(id, 7, 9, Some(10)), &mut Retransmits::default())
+			.unwrap_err();
 		assert_eq!(err.code, TransportErrorCode::FRAME_ENCODING_ERROR);
 	}
 
@@ -4633,10 +4799,10 @@ mod tests {
 			};
 			stream.write(&mut &b"hello world"[..]).unwrap();
 			stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
-			assert_eq!(pending.reset_stream, [(id, if reset_stream_at { 4 } else { 0 })]);
+			assert_eq!(pending.reset_stream, [(id, if reset_stream_at { 4 } else { 0 })].into());
 
 			assert_eq!(
-				server.received_stop_sending(id, 9u32.into()),
+				server.received_stop_sending(id, 9u32.into(), &mut Retransmits::default()),
 				Ok(reset_stream_at.then_some(0))
 			);
 			assert_eq!(server.buffered_data, 0);
@@ -4647,7 +4813,10 @@ mod tests {
 			assert_eq!(frame.reliable_size, None);
 			assert_eq!(frame.final_offset, VarInt(11));
 			// Abandoned once, so a repeated STOP_SENDING sends nothing more
-			assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(None));
+			assert_eq!(
+				server.received_stop_sending(id, 9u32.into(), &mut Retransmits::default()),
+				Ok(None)
+			);
 		}
 	}
 
@@ -4688,9 +4857,9 @@ mod tests {
 		assert!(!server.can_send_stream_data());
 
 		// The stream lingers until both the reset and the prefix are acknowledged
-		server.reset_acked(id, 4);
+		server.reset_acked(id, 4, &mut Retransmits::default());
 		assert_eq!(server.send_streams, 1);
-		server.received_ack_of(resent[0].clone());
+		server.received_ack_of(resent[0].clone(), &mut Retransmits::default());
 		assert_eq!(server.send_streams, 0);
 		assert_eq!(server.buffered_data, 0);
 		assert_eq!(open.wakes(), 0);
@@ -4718,7 +4887,9 @@ mod tests {
 		let end = stream.offset();
 		let mut buf = Vec::new();
 		let sent = written(stream.state, &mut buf, 0..100, true);
-		stream.state.received_ack_of(sent[0].clone());
+		stream
+			.state
+			.received_ack_of(sent[0].clone(), &mut Retransmits::default());
 		assert_eq!(stream.acked(end), Ok(true));
 
 		stream.reset_at(end.rewind(4), 7u32.into()).unwrap();
@@ -4781,7 +4952,10 @@ mod tests {
 			closed: false,
 		};
 		stream.write(&mut &b"hello world"[..]).unwrap();
-		stream.state.received_stop_sending(id, 9u32.into()).unwrap();
+		stream
+			.state
+			.received_stop_sending(id, 9u32.into(), &mut Retransmits::default())
+			.unwrap();
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
 
 		let send = server.send[&id].as_ref().unwrap();
@@ -4807,18 +4981,22 @@ mod tests {
 					data: Bytes::from(vec![0; len]),
 				},
 				len,
+				&mut Retransmits::default(),
 			)
 			.unwrap();
 	}
 
 	fn reset(client: &mut StreamsState, id: StreamId, final_offset: u32) {
 		let _ = client
-			.received_reset(frame::ResetStream {
-				id,
-				error_code: 0u32.into(),
-				final_offset: final_offset.into(),
-				reliable_size: None,
-			})
+			.received_reset(
+				frame::ResetStream {
+					id,
+					error_code: 0u32.into(),
+					final_offset: final_offset.into(),
+					reliable_size: None,
+				},
+				&mut Retransmits::default(),
+			)
 			.unwrap();
 	}
 
@@ -5107,9 +5285,8 @@ mod tests {
 							fin: false,
 							data: buffer.slice(..1),
 						},
-						// One datagram of a receive batch: too little over-allocation for the
-						// assembler to copy it out.
 						1200,
+						&mut Retransmits::default(),
 					)
 					.unwrap();
 				let mut pending = Retransmits::default();
@@ -5947,7 +6124,9 @@ mod tests {
 		let mut pending = Retransmits::default();
 		assert_eq!(recv(&mut client, &mut pending, id).take(60).len(), 60);
 
-		let _ = client.received_reset(reset_at(id, 7, 200, Some(50))).unwrap();
+		let _ = client
+			.received_reset(reset_at(id, 7, 200, Some(50)), &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(client.local_max_data, initial + 100, "the abandoned tail");
 		assert_eq!(
 			wait(&mut client, id, 41),
@@ -5961,6 +6140,101 @@ mod tests {
 		assert_eq!(client.local_max_data, initial + 200);
 		assert_eq!(client.credit_stats().leased, 0);
 		assert!(!client.recv.contains_key(&id));
+	}
+
+	/// Whatever ends a stream's reading or its peer's sending drops its queued MAX_STREAM_DATA,
+	/// and a lost one is not queued again.
+	#[test]
+	fn obsolete_credit_leaves_the_queue() {
+		const WINDOW: u64 = 1000;
+		for end in ["fin", "reset", "stop", "evict"] {
+			let (mut client, [id, other]) = stuck(WINDOW);
+			let mut pending = Retransmits::default();
+			data(&mut client, id, 0, WINDOW as usize, false);
+			let mut stream = recv(&mut client, &mut pending, id);
+			assert_eq!(stream.peek(1).0, Poll::Ready(Ok(())));
+			let _ = stream.take(WINDOW as usize / 2);
+			// A reader waiting for more than the peer may send queues credit
+			assert!(stream.peek(2 * WINDOW as usize).0.is_pending());
+			assert!(pending.max_stream_data.contains(&id), "{end}");
+			assert!(!pending.is_empty(&client));
+
+			match end {
+				"fin" => {
+					let fin = frame::Stream {
+						id,
+						offset: WINDOW,
+						fin: true,
+						data: Bytes::new(),
+					};
+					client.received(fin, 0, &mut pending).unwrap();
+				}
+				"reset" => {
+					client
+						.received_reset(reset_at(id, 7, WINDOW as u32, None), &mut pending)
+						.unwrap();
+				}
+				"stop" => recv(&mut client, &mut pending, id).stop(7u32.into()).unwrap(),
+				"evict" => {
+					// Spends the rest of the connection window, on a stream its reader waits on
+					data(&mut client, other, 0, WINDOW as usize, false);
+					recv(&mut client, &mut pending, id).set_priority(-1);
+					assert!(
+						recv(&mut client, &mut pending, other)
+							.peek(2 * WINDOW as usize)
+							.0
+							.is_pending()
+					);
+					assert!(client.is_evicted(id));
+				}
+				_ => unreachable!(),
+			}
+			assert!(!pending.max_stream_data.contains(&id), "{end}");
+
+			let mut lost = ThinRetransmits::default();
+			lost.get_or_create().max_stream_data.insert(id);
+			assert!(!pending.requeue(lost, &client), "{end}");
+			assert!(!pending.max_stream_data.contains(&id), "{end}");
+		}
+	}
+
+	/// Finishing, resetting, stopping, or crediting a blocked stream drops its queued
+	/// STREAM_DATA_BLOCKED, and a lost one is not queued again, while a RESET_STREAM stays.
+	#[test]
+	fn obsolete_blocked_leaves_the_queue() {
+		for end in ["finish", "reset", "stop", "credit"] {
+			let mut server = make(Side::Server);
+			server.set_params(&TransportParameters {
+				initial_max_streams_uni: 1u32.into(),
+				initial_max_data: 1024u32.into(),
+				..TransportParameters::default()
+			});
+			let mut pending = Retransmits::default();
+			let id = Streams::new(&mut server, &mut pending, false)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
+			let mut stream = send::Stream::new(id, &mut server, &mut pending, false);
+			assert!(stream.try_write(&mut &b"x"[..]).is_pending());
+			assert!(stream.pending.stream_data_blocked.contains(&id), "{end}");
+
+			match end {
+				"finish" => stream.finish().unwrap(),
+				"reset" => stream.reset(0u32.into()).unwrap(),
+				"stop" => {
+					server.received_stop_sending(id, 0u32.into(), &mut pending).unwrap();
+				}
+				"credit" => server.received_max_stream_data(id, 1, &mut pending).unwrap(),
+				_ => unreachable!(),
+			}
+			assert!(pending.stream_data_blocked.is_empty(), "{end}");
+			assert_eq!(pending.reset_stream.contains_key(&id), end == "reset");
+			assert_eq!(pending.is_empty(&server), end != "reset");
+
+			let mut lost = ThinRetransmits::default();
+			lost.get_or_create().stream_data_blocked.insert(id);
+			assert!(!pending.requeue(lost, &server), "{end}");
+			assert!(pending.stream_data_blocked.is_empty(), "{end}");
+		}
 	}
 
 	/// Growing the window back cancels the debt a shrink left, so the peer is credited once.
@@ -6152,12 +6426,12 @@ mod tests {
 				data(&mut client, id, WINDOW, 10, true);
 				client.queue_max_stream_id(&mut frames);
 			}
-			frames |= stop(&mut client, id, 7);
+			frames.merge(stop(&mut client, id, 7));
 			if !fin_first {
 				data(&mut client, id, WINDOW, 10, true);
 			}
 			client.queue_max_stream_id(&mut frames);
-			frames |= stop(&mut client, id, 7);
+			frames.merge(stop(&mut client, id, 7));
 
 			let expected = usize::from(!fin_first);
 			assert_eq!(frames.stop_sending.len(), expected, "fin_first: {fin_first}");
@@ -6186,8 +6460,7 @@ mod tests {
 		assert!(matches!(wait(&mut client, high, 2000), Poll::Pending));
 		assert_eq!(wait(&mut client, low, 1), Poll::Ready(Err(recv::Error::Evicted)));
 
-		let mut frames = Retransmits::default();
-		frames |= stop(&mut client, low, 7);
+		let frames = stop(&mut client, low, 7);
 		assert_eq!(
 			frames.stop_sending.len(),
 			1,
@@ -6243,7 +6516,7 @@ mod tests {
 							fin: false,
 							data: chunk.clone(),
 						};
-						let _ = client.received(frame, payload).unwrap();
+						let _ = client.received(frame, payload, &mut Retransmits::default()).unwrap();
 						let mut recv = recv::Stream {
 							id,
 							state: &mut client,
@@ -6282,9 +6555,9 @@ mod tests {
 			),
 		] {
 			let mut server = make(Side::Server);
-			let result = server.received_max_stream_data(id, 1);
+			let result = server.received_max_stream_data(id, 1, &mut Retransmits::default());
 			assert_eq!(result.map_err(|e| e.code), Err(expected), "MAX_STREAM_DATA {id:?}");
-			let result = server.received_stop_sending(id, 0u32.into());
+			let result = server.received_stop_sending(id, 0u32.into(), &mut Retransmits::default());
 			assert_eq!(result.map_err(|e| e.code), Err(expected), "STOP_SENDING {id:?}");
 		}
 	}
@@ -6303,15 +6576,21 @@ mod tests {
 			data: Bytes::from_static(b"x"),
 		};
 		assert_eq!(
-			client.received(frame(), 1).map_err(|e| e.code),
+			client
+				.received(frame(), 1, &mut Retransmits::default())
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
 		assert_eq!(
-			client.received_stop_sending(id, 0u32.into()).map_err(|e| e.code),
+			client
+				.received_stop_sending(id, 0u32.into(), &mut Retransmits::default())
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
 		assert_eq!(
-			client.received_max_stream_data(id, 1).map_err(|e| e.code),
+			client
+				.received_max_stream_data(id, 1, &mut Retransmits::default())
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
 
@@ -6327,9 +6606,16 @@ mod tests {
 		);
 		assert!(!buf.is_empty());
 
-		assert_eq!(client.received_max_stream_data(id, 1), Ok(()));
-		assert!(client.received_stop_sending(id, 0u32.into()).is_ok());
-		assert!(client.received(frame(), 1).is_ok());
+		assert_eq!(
+			client.received_max_stream_data(id, 1, &mut Retransmits::default()),
+			Ok(())
+		);
+		assert!(
+			client
+				.received_stop_sending(id, 0u32.into(), &mut Retransmits::default())
+				.is_ok()
+		);
+		assert!(client.received(frame(), 1, &mut Retransmits::default()).is_ok());
 	}
 
 	/// A stream window as large as a varint, added to what the reader took, still encodes.
@@ -6414,9 +6700,14 @@ mod tests {
 			fin: false,
 			data: Bytes::from(vec![0; len]),
 		};
-		let _ = server.received(frame(0, 1000), 1000).unwrap();
+		let _ = server
+			.received(frame(0, 1000), 1000, &mut Retransmits::default())
+			.unwrap();
 		assert_eq!(
-			server.received(frame(1000, 1), 1).unwrap_err().code,
+			server
+				.received(frame(1000, 1), 1, &mut Retransmits::default())
+				.unwrap_err()
+				.code,
 			TransportErrorCode::FLOW_CONTROL_ERROR
 		);
 	}

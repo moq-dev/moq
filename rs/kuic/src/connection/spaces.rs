@@ -1,12 +1,11 @@
 use std::{
 	cmp,
-	collections::VecDeque,
+	collections::{BTreeMap, BTreeSet, VecDeque},
 	mem,
 	ops::{Index, IndexMut, Range},
 };
 
 use rand::{Rng, RngExt};
-use rustc_hash::{FxBuildHasher, FxHashSet};
 use tinyvec::TinyVec;
 use tracing::trace;
 
@@ -63,9 +62,10 @@ impl PacketSpace {
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
 		let pending = !self.pending.is_empty(streams);
-		if !pending {
-			// Drop both drained queue capacity and obsolete per-stream credit updates. Merely
-			// testing them as unsendable would retain their slots until more traffic arrives.
+		// Checked first, as this runs for every packet and dropping even empty queues adds up
+		// (counted: `send_write_counted` runs 3% more instructions without the check)
+		if !pending && self.pending.retains_capacity() {
+			// Drop drained queue capacity, which would otherwise stay until more traffic arrives
 			self.pending = Retransmits::default();
 		}
 		let other = pending || numbers.ping_pending || numbers.immediate_ack_pending;
@@ -327,12 +327,9 @@ impl NumberSpace {
 			if taken == self.loss_probes {
 				break;
 			}
-			if !packet.retransmits.is_empty(streams) {
-				// Remove retransmitted data from the old packet so we don't end up retransmitting
-				// it *again* even if the copy we're sending now gets acknowledged.
-				*pending |= mem::take(&mut packet.retransmits);
-				taken += 1;
-			}
+			// Remove retransmitted data from the old packet so we don't end up retransmitting
+			// it *again* even if the copy we're sending now gets acknowledged.
+			taken += u32::from(pending.requeue(mem::take(&mut packet.retransmits), streams));
 		}
 		let mut queued = taken > 0;
 
@@ -368,7 +365,7 @@ impl NumberSpace {
 	/// while it stays on its packet, so an ACK of either copy credits it
 	pub(super) fn resend_in_flight(&mut self, from: u64, pending: &mut Retransmits, streams: &mut StreamsState) {
 		for packet in self.sent_packets.values_mut(from) {
-			*pending |= mem::take(&mut packet.retransmits);
+			pending.requeue(mem::take(&mut packet.retransmits), streams);
 			if !packet.bandwidth_probe {
 				for frame in packet.stream_frames.iter() {
 					streams.retransmit(frame.clone());
@@ -594,10 +591,14 @@ pub(crate) struct Retransmits {
 	pub(super) max_stream_id: [bool; 2],
 	pub(super) streams_blocked: [bool; 2],
 	/// Each reset stream with the Reliable Size it delivers when its reset frame was sent
-	pub(super) reset_stream: Vec<(StreamId, u64)>,
+	///
+	/// Every ID queued to send in this and the two sets of IDs below is sendable: what makes its
+	/// frame obsolete removes it. A sent packet's record may outlive that, so
+	/// [`Self::requeue`] filters it.
+	pub(super) reset_stream: BTreeMap<StreamId, u64>,
 	pub(super) stop_sending: Vec<frame::StopSending>,
-	pub(super) max_stream_data: FxHashSet<StreamId>,
-	pub(super) stream_data_blocked: FxHashSet<StreamId>,
+	pub(super) max_stream_data: BTreeSet<StreamId>,
+	pub(super) stream_data_blocked: BTreeSet<StreamId>,
 	pub(super) crypto: VecDeque<frame::Crypto>,
 	pub(super) new_cids: Vec<IssuedCid>,
 	/// Each retired remote CID, by its path and sequence number, once each however often a stale
@@ -632,10 +633,10 @@ impl Retransmits {
 			data_blocked: false,
 			max_stream_id: [false; 2],
 			streams_blocked: [false; 2],
-			reset_stream: Vec::new(),
+			reset_stream: BTreeMap::new(),
 			stop_sending: Vec::new(),
-			max_stream_data: FxHashSet::with_hasher(FxBuildHasher),
-			stream_data_blocked: FxHashSet::with_hasher(FxBuildHasher),
+			max_stream_data: BTreeSet::new(),
+			stream_data_blocked: BTreeSet::new(),
 			crypto: VecDeque::new(),
 			new_cids: Vec::new(),
 			retire_cids: Vec::new(),
@@ -689,27 +690,122 @@ impl Retransmits {
 		self.retire_cids.retain(|&(p, _)| p != path);
 	}
 
+	/// Whether nothing is left to send, for a queue or a record whose stream IDs are all sendable
 	pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
+		#[cfg(debug_assertions)]
+		self.assert_sendable(streams);
 		!self.max_data
 			&& !(self.data_blocked && streams.can_send_data_blocked())
 			&& !self.max_stream_id.into_iter().any(|x| x)
 			&& !self.streams_blocked.into_iter().any(|x| x)
-			&& self.reset_stream.iter().all(|&(id, _)| !streams.can_send_reset(id))
+			&& self.reset_stream.is_empty()
 			&& self.stop_sending.is_empty()
-			&& self
-				.max_stream_data
-				.iter()
-				.all(|&id| !streams.can_send_flow_control(id))
-			&& self
-				.stream_data_blocked
-				.iter()
-				.all(|&id| streams.stream_data_blocked_limit(id).is_none())
+			&& self.max_stream_data.is_empty()
+			&& self.stream_data_blocked.is_empty()
 			&& self.crypto.is_empty()
 			&& self.new_cids.is_empty()
 			&& self.retire_cids.is_empty()
 			&& !self.ack_frequency
 			&& !self.handshake_done
 			&& self.new_tokens.is_empty()
+	}
+
+	/// Whether an empty queue still holds capacity, or a DATA_BLOCKED now obsolete
+	///
+	/// The queues of stream IDs do not count: they free all but one node as they empty, and that
+	/// node too unless the packet that wrote the last ID left another frame queued.
+	fn retains_capacity(&self) -> bool {
+		self.data_blocked
+			|| self.stop_sending.capacity() != 0
+			|| self.crypto.capacity() != 0
+			|| self.new_cids.capacity() != 0
+			|| self.retire_cids.capacity() != 0
+			|| self.new_tokens.capacity() != 0
+	}
+
+	/// Drop `id`'s RESET_STREAM, now that the stream is freed
+	pub(super) fn drop_reset(&mut self, id: StreamId) {
+		if self.reset_stream.remove(&id).is_some() && self.reset_stream.is_empty() {
+			self.reset_stream = BTreeMap::new();
+		}
+	}
+
+	/// Drop `id`'s MAX_STREAM_DATA, now that its final size is known or nobody reads it
+	pub(super) fn drop_max_stream_data(&mut self, id: StreamId) {
+		if self.max_stream_data.remove(&id) && self.max_stream_data.is_empty() {
+			self.max_stream_data = BTreeSet::new();
+		}
+	}
+
+	/// Drop `id`'s STREAM_DATA_BLOCKED, now that it writes nothing more or has new credit
+	pub(super) fn drop_stream_data_blocked(&mut self, id: StreamId) {
+		if self.stream_data_blocked.remove(&id) && self.stream_data_blocked.is_empty() {
+			self.stream_data_blocked = BTreeSet::new();
+		}
+	}
+
+	/// Panics if a queued stream ID's frame is obsolete
+	#[cfg(debug_assertions)]
+	fn assert_sendable(&self, streams: &StreamsState) {
+		for &id in self.reset_stream.keys() {
+			assert!(streams.can_send_reset(id), "obsolete RESET_STREAM queued for {id}");
+		}
+		for &id in &self.max_stream_data {
+			assert!(
+				streams.can_send_flow_control(id),
+				"obsolete MAX_STREAM_DATA queued for {id}"
+			);
+		}
+		for &id in &self.stream_data_blocked {
+			assert!(
+				streams.stream_data_blocked_limit(id).is_some(),
+				"obsolete STREAM_DATA_BLOCKED queued for {id}"
+			);
+		}
+	}
+
+	/// Queue again what `sent` recorded that is not obsolete since, returning whether anything was
+	pub(super) fn requeue(&mut self, sent: ThinRetransmits, streams: &StreamsState) -> bool {
+		let Some(mut sent) = sent.retransmits else {
+			return false;
+		};
+		sent.reset_stream.retain(|&id, _| streams.can_send_reset(id));
+		sent.max_stream_data.retain(|&id| streams.can_send_flow_control(id));
+		sent.stream_data_blocked
+			.retain(|&id| streams.stream_data_blocked_limit(id).is_some());
+		if sent.is_empty(streams) {
+			return false;
+		}
+		self.merge(*sent);
+		true
+	}
+
+	/// Queue all of `sent`, whose stream IDs are all sendable
+	pub(super) fn merge(&mut self, sent: Self) {
+		// We reduce in-stream head-of-line blocking by queueing retransmits before other data for
+		// STREAM frames.
+		self.max_data |= sent.max_data;
+		self.data_blocked |= sent.data_blocked;
+		for dir in Dir::iter() {
+			self.max_stream_id[dir as usize] |= sent.max_stream_id[dir as usize];
+			self.streams_blocked[dir as usize] |= sent.streams_blocked[dir as usize];
+		}
+		for (id, reliable_size) in sent.reset_stream {
+			// One queued since has the newer Reliable Size
+			self.reset_stream.entry(id).or_insert(reliable_size);
+		}
+		self.stop_sending.extend_from_slice(&sent.stop_sending);
+		self.max_stream_data.extend(sent.max_stream_data);
+		self.stream_data_blocked.extend(sent.stream_data_blocked);
+		queue_crypto(&mut self.crypto, sent.crypto);
+		self.new_cids.extend(&sent.new_cids);
+		// A lost packet's, still queued again by a stale NEW_CONNECTION_ID, is queued once
+		for (path, sequence) in sent.retire_cids {
+			self.retire_cid(path, sequence);
+		}
+		self.ack_frequency |= sent.ack_frequency;
+		self.handshake_done |= sent.handshake_done;
+		self.new_tokens.extend_from_slice(&sent.new_tokens);
 	}
 
 	/// Ensure `pending_retired` cannot grow without bound, per path the connection may keep: the
@@ -789,53 +885,6 @@ pub(super) fn queue_crypto(queue: &mut VecDeque<frame::Crypto>, frames: impl Int
 	for frame in frames {
 		let at = queue.partition_point(|queued| queued.offset <= frame.offset);
 		queue.insert(at, frame);
-	}
-}
-
-impl ::std::ops::BitOrAssign for Retransmits {
-	fn bitor_assign(&mut self, rhs: Self) {
-		// We reduce in-stream head-of-line blocking by queueing retransmits before other data for
-		// STREAM frames.
-		self.max_data |= rhs.max_data;
-		self.data_blocked |= rhs.data_blocked;
-		for dir in Dir::iter() {
-			self.max_stream_id[dir as usize] |= rhs.max_stream_id[dir as usize];
-			self.streams_blocked[dir as usize] |= rhs.streams_blocked[dir as usize];
-		}
-		self.reset_stream.extend_from_slice(&rhs.reset_stream);
-		self.stop_sending.extend_from_slice(&rhs.stop_sending);
-		self.max_stream_data.extend(&rhs.max_stream_data);
-		self.stream_data_blocked.extend(&rhs.stream_data_blocked);
-		queue_crypto(&mut self.crypto, rhs.crypto);
-		self.new_cids.extend(&rhs.new_cids);
-		// A lost packet's, still queued again by a stale NEW_CONNECTION_ID, is queued once
-		for (path, sequence) in rhs.retire_cids {
-			self.retire_cid(path, sequence);
-		}
-		self.ack_frequency |= rhs.ack_frequency;
-		self.handshake_done |= rhs.handshake_done;
-		self.new_tokens.extend_from_slice(&rhs.new_tokens);
-	}
-}
-
-impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
-	fn bitor_assign(&mut self, rhs: ThinRetransmits) {
-		if let Some(retransmits) = rhs.retransmits {
-			self.bitor_assign(*retransmits)
-		}
-	}
-}
-
-impl ::std::iter::FromIterator<Self> for Retransmits {
-	fn from_iter<T>(iter: T) -> Self
-	where
-		T: IntoIterator<Item = Self>,
-	{
-		let mut result = Self::default();
-		for packet in iter {
-			result |= packet;
-		}
-		result
 	}
 }
 

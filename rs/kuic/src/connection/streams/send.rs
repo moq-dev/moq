@@ -695,6 +695,7 @@ impl<'a> Stream<'a> {
 		};
 		let was_pending = stream.is_pending();
 		stream.finish()?;
+		self.pending.drop_stream_data_blocked(self.id);
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
 		}
@@ -890,6 +891,7 @@ impl<'a> Stream<'a> {
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
+		self.pending.drop_stream_data_blocked(self.id);
 		self.state.admission.remove(self.id, &mut stream.blocked);
 		self.state.buffered_data -= buffered - stream.pending.buffered();
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
@@ -901,7 +903,7 @@ impl<'a> Stream<'a> {
 			self.state.pending.remove(&mut stream.slot);
 		}
 		if let Some(reliable_size) = send {
-			self.pending.reset_stream.push((self.id, reliable_size));
+			self.pending.reset_stream.insert(self.id, reliable_size);
 			self.state.waits.wake_transmit();
 		}
 		if waiting {

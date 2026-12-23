@@ -36,6 +36,8 @@ const MAX_DATAGRAMS: usize = 10;
 const WINDOW: u64 = 1 << 30;
 /// The send window unless a benchmark caps it: far beyond anything a benchmark writes.
 const SEND_WINDOW: u64 = 1 << 30;
+/// The stream receive window unless a benchmark shrinks it.
+const STREAM_WINDOW: u64 = 16 << 20;
 /// AEAD tag space the protocol reserves in every packet, which plaintext crypto leaves zeroed.
 const TAG_LEN: usize = 16;
 /// How far virtual time may jump to a timer while settling before the pair counts as idle.
@@ -85,6 +87,10 @@ pub(crate) struct Setup {
 	pub(crate) client_cid_len: usize,
 	/// The server's connection receive window, unbounded by default.
 	pub(crate) server_receive_window: VarInt,
+	/// The credit the server gives each stream at a time.
+	pub(crate) server_stream_receive_window: u64,
+	/// The client's congestion window, unlimited by default.
+	pub(crate) client_congestion_window: u64,
 	/// The client's send window: how many written bytes it retains until they are acknowledged.
 	pub(crate) client_send_window: u64,
 	/// The rate the client probes up to, in bytes per second, under a controller that always
@@ -132,6 +138,8 @@ impl Default for Setup {
 			clients: 1,
 			client_cid_len: 8,
 			server_receive_window: VarInt::MAX,
+			server_stream_receive_window: STREAM_WINDOW,
+			client_congestion_window: WINDOW,
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
 			tls: false,
@@ -575,6 +583,7 @@ impl Pair {
 			})
 		}));
 		let mut server_config = server_config(setup.server_receive_window, setup.tls);
+		server_config.transport.limits.stream_receive_window = NonZeroU64::new(setup.server_stream_receive_window);
 		kuic::fuzz::set_max_paths(&mut server_config.transport, setup.server_paths);
 		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
@@ -591,6 +600,10 @@ impl Pair {
 		};
 
 		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
+		client_config.transport.congestion = Arc::new(Fixed {
+			window: setup.client_congestion_window,
+			probe: setup.client_probe_target > 0,
+		});
 		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
 		// empty ones keeps one path whatever its setup asks
 		let client_paths = setup.client_paths.filter(|_| setup.client_cid_len != 0);
@@ -925,12 +938,12 @@ const DATAGRAM_BUFFER: usize = 64 << 20;
 
 fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport::Config {
 	let mut transport = transport::Config::default();
-	transport.congestion = Arc::new(Unlimited { probe });
+	transport.congestion = Arc::new(Fixed { window: WINDOW, probe });
 	// Pinned, so black hole detection cannot shrink packets after a benchmark's losses.
 	kuic::fuzz::pin_mtu(&mut transport, 1452);
 	transport.idle_timeout = None;
 	transport.limits.max_streams = NonZeroU64::new(4096);
-	transport.limits.stream_receive_window = NonZeroU64::new(16 << 20);
+	transport.limits.stream_receive_window = NonZeroU64::new(STREAM_WINDOW);
 	// `None` is the default window, so a zero would silently lift the limit instead.
 	transport.limits.receive_window = Some(NonZeroU64::new(receive_window.into_inner()).expect("zero receive window"));
 	transport.limits.send_window = Some(NonZeroU64::new(send_window).expect("zero send window"));
@@ -1003,15 +1016,17 @@ impl ConnectionIdGenerator for Recording {
 	}
 }
 
-/// A congestion controller that never limits, so benchmarks measure the protocol, not a model.
+/// A congestion controller whose window never moves, and never limits unless a benchmark shrinks
+/// it, so benchmarks measure the protocol, not a model.
 ///
 /// One that probes lets its sender fill every gap with duplicates, up to its probe target.
 #[derive(Clone, Copy)]
-struct Unlimited {
+struct Fixed {
+	window: u64,
 	probe: bool,
 }
 
-impl Controller for Unlimited {
+impl Controller for Fixed {
 	fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
 	fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
@@ -1023,7 +1038,7 @@ impl Controller for Unlimited {
 	fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
 	fn window(&self) -> u64 {
-		WINDOW
+		self.window
 	}
 
 	fn pace(&mut self, _now: Instant, _bytes: u64) -> Option<Instant> {
@@ -1031,8 +1046,8 @@ impl Controller for Unlimited {
 	}
 
 	fn metrics(&self) -> Metrics {
-		let mut metrics = Metrics::new(WINDOW);
-		metrics.probe_inflight = self.probe.then_some(WINDOW);
+		let mut metrics = Metrics::new(self.window);
+		metrics.probe_inflight = self.probe.then_some(self.window);
 		metrics
 	}
 
@@ -1045,7 +1060,7 @@ impl Controller for Unlimited {
 	}
 }
 
-impl Factory for Unlimited {
+impl Factory for Fixed {
 	fn build(self: Arc<Self>, _init: Init) -> Box<dyn Controller> {
 		Box::new(*self)
 	}

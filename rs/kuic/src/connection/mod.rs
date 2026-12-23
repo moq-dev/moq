@@ -2742,16 +2742,17 @@ impl<R: Route> Conn<R> {
 
 		// Update state for confirmed delivery of frames
 		if let Some(retransmits) = info.retransmits.get() {
-			for &(id, reliable_size) in retransmits.reset_stream.iter() {
-				self.streams.reset_acked(id, reliable_size);
+			for (&id, &reliable_size) in &retransmits.reset_stream {
+				self.streams
+					.reset_acked(id, reliable_size, &mut self.spaces.data.pending);
 			}
 		}
 
 		for frame in info.stream_frames {
 			let id = frame.id;
 			// A reset held for a peer without RESET_STREAM_AT goes out once it holds the data
-			if let Some(reliable_size) = self.streams.received_ack_of(frame) {
-				self.spaces.data.pending.reset_stream.push((id, reliable_size));
+			if let Some(reliable_size) = self.streams.received_ack_of(frame, &mut self.spaces.data.pending) {
+				self.spaces.data.pending.reset_stream.insert(id, reliable_size);
 			}
 		}
 		acked
@@ -4572,7 +4573,10 @@ impl<R: Route> Conn<R> {
 					self.read_crypto(SpaceId::Data, &frame, payload_len)?;
 				}
 				Frame::Stream(frame) => {
-					if self.streams.received(frame, payload_len)? {
+					if self
+						.streams
+						.received(frame, payload_len, &mut self.spaces.data.pending)?
+					{
 						self.spaces.data.pending.max_data = true;
 					}
 				}
@@ -4618,7 +4622,8 @@ impl<R: Route> Conn<R> {
 					self.streams.received_max_data(bytes);
 				}
 				Frame::MaxStreamData { id, offset } => {
-					self.streams.received_max_stream_data(id, offset)?;
+					self.streams
+						.received_max_stream_data(id, offset, &mut self.spaces.data.pending)?;
 				}
 				Frame::MaxStreams { dir, count } => {
 					self.streams.received_max_streams(dir, count)?;
@@ -4630,7 +4635,7 @@ impl<R: Route> Conn<R> {
 						err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 						return Err(err);
 					}
-					if self.streams.received_reset(frame)? {
+					if self.streams.received_reset(frame, &mut self.spaces.data.pending)? {
 						self.spaces.data.pending.max_data = true;
 					}
 				}
@@ -4656,8 +4661,11 @@ impl<R: Route> Conn<R> {
 					debug!("peer claims to be blocked opening more than {} {} streams", limit, dir);
 				}
 				Frame::StopSending(frame::StopSending { id, error_code }) => {
-					if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-						self.spaces.data.pending.reset_stream.push((id, reliable_size));
+					if let Some(reliable_size) =
+						self.streams
+							.received_stop_sending(id, error_code, &mut self.spaces.data.pending)?
+					{
+						self.spaces.data.pending.reset_stream.insert(id, reliable_size);
 					}
 				}
 				// RFC 10069's PATH_ forms name the path, which ours never do for path 0 but a peer's
@@ -5263,7 +5271,7 @@ impl<R: Route> Conn<R> {
 				}
 			}
 			self.ack_frequency.on_lost(R::id(path), packet);
-			self.spaces.data.pending |= info.retransmits;
+			self.spaces.data.pending.requeue(info.retransmits, &self.streams);
 			if let Some(frames) = self.paths[path].route.take_sent(packet)
 				&& let Some(conn) = R::many(self)
 			{
@@ -6960,7 +6968,7 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 					tuple.report = Report::Pending(sequence);
 				}
 			}
-			*pending |= info.retransmits;
+			pending.requeue(info.retransmits, streams);
 			// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
 			tuple.mtud.on_non_probe_lost(pn_space, packet, info.size);
 
