@@ -51,10 +51,6 @@ bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
 bench-kuic *args:
     python3 bench/kuic.py "$@"
 
-[positional-arguments]
-kuic-landing *args:
-    python3 bench/kuic_landing.py "$@"
-
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
 bench-local *args:
@@ -98,8 +94,7 @@ bench-browser *args:
 # Install repo-wide tooling. Per-language deps install on first check.
 install:
     uv run --no-project python sh/js/install.py update
-    cargo install --locked cargo-semver-checks release-plz
-    cargo install --locked vango --git https://github.com/kixel-ai/rust2 --rev "$(uv run --no-project python -c 'import json; print(json.load(open("flake.lock"))["nodes"]["rust2"]["locked"]["rev"])')"
+    cargo install --locked cargo-shear cargo-sort cargo-semver-checks release-plz
 
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE

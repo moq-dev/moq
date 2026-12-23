@@ -1364,7 +1364,7 @@ impl TrackState {
 			let billed = self.data.drops.bill.size();
 			self.forget_drops(run);
 			let freed = billed.saturating_sub(self.data.drops.bill.size());
-			self.data.eviction.debt = cache::remaining(self.data.eviction.debt, freed);
+			self.data.eviction.debt = self.data.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(freed);
 		}
 		paid
@@ -3251,7 +3251,7 @@ impl TrackState {
 			let billed = self.data.eviction.lost_bill.size();
 			self.bill_lost();
 			let freed = billed.saturating_sub(self.data.eviction.lost_bill.size());
-			self.data.eviction.debt = cache::remaining(self.data.eviction.debt, freed);
+			self.data.eviction.debt = self.data.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(freed);
 		}
 		paid
@@ -3281,7 +3281,7 @@ impl TrackState {
 			let billed = self.data.production.arrivals_bill.size();
 			self.bill_arrivals();
 			let freed = billed.saturating_sub(self.data.production.arrivals_bill.size());
-			self.data.eviction.debt = cache::remaining(self.data.eviction.debt, freed);
+			self.data.eviction.debt = self.data.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(freed);
 			self.cache.wakes().arrived(gap);
 		}
@@ -3693,13 +3693,13 @@ impl TrackState {
 	/// Accrue the debt `written` bytes owe and pay what one write may.
 	pub(super) fn pay_written(&mut self, pool: &cache::Pool, written: u64) {
 		match pool.accrue(written) {
-			Some(accrued) => {
-				self.data.eviction.debt = cache::carry(
-					self.data.eviction.debt,
-					accrued,
-					self.oldest_is_stale(pool),
-					pool.reclaimable(),
-				);
+			Some(mut accrued) => {
+				if self.oldest_is_stale(pool) {
+					accrued = accrued.saturating_mul(2);
+				}
+				// What the pool doesn't spare bounds what eviction could ever free, keeping a
+				// track that can't pay (everything protected) from hoarding a stale schedule.
+				self.data.eviction.debt = self.data.eviction.debt.saturating_add(accrued).min(pool.reclaimable());
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
@@ -3725,7 +3725,7 @@ impl TrackState {
 		let owed = std::mem::replace(&mut self.data.eviction.debt, share.min(pool.reclaimable()));
 		let budget = self.data.eviction.debt;
 		let paid = self.pay_debt(&pool, share, Payment::Shrink);
-		self.data.eviction.debt = cache::remaining(owed, budget - self.data.eviction.debt);
+		self.data.eviction.debt = owed.saturating_sub(budget - self.data.eviction.debt);
 		paid
 	}
 
@@ -3858,7 +3858,7 @@ impl TrackState {
 			let billed = self.data.eviction.lost_bill.size();
 			self.evict_for_debt(key);
 			let freed = size.saturating_sub(self.data.eviction.lost_bill.size().saturating_sub(billed));
-			self.data.eviction.debt = cache::remaining(self.data.eviction.debt, freed);
+			self.data.eviction.debt = self.data.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(size);
 			if payment == Payment::Write && tally.cold == 0 {
 				self.cache.flight_pressure(false);
@@ -3924,7 +3924,7 @@ impl TrackState {
 						front
 					}
 				};
-				c.eviction.debt = cache::remaining(c.eviction.debt, freed);
+				c.eviction.debt = c.eviction.debt.saturating_sub(freed);
 				paid = paid.saturating_add(freed);
 			}
 		}
@@ -3948,7 +3948,7 @@ impl TrackState {
 			}
 			if let Some(group) = flight.held() {
 				let freed = group.shed(c.eviction.debt, cap - paid.min(cap));
-				c.eviction.debt = cache::remaining(c.eviction.debt, freed);
+				c.eviction.debt = c.eviction.debt.saturating_sub(freed);
 				paid = paid.saturating_add(freed);
 				tally.flights += freed;
 			}
@@ -3994,7 +3994,7 @@ impl TrackState {
 				break;
 			}
 			let freed = group.shed_read(c.eviction.debt, cap - paid);
-			c.eviction.debt = cache::remaining(c.eviction.debt, freed);
+			c.eviction.debt = c.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(freed);
 		}
 		paid
@@ -4017,7 +4017,7 @@ impl TrackState {
 				break;
 			}
 			let freed = group.drop_warm(if shrink { u64::MAX } else { c.eviction.debt });
-			c.eviction.debt = cache::remaining(c.eviction.debt, freed);
+			c.eviction.debt = c.eviction.debt.saturating_sub(freed);
 			paid = paid.saturating_add(freed);
 		}
 		paid

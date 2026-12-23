@@ -25,7 +25,6 @@ class MoqGst < Formula
   end
 
   def install
-    prefix.install "THIRD-PARTY-NOTICES"
     plugin = OS.mac? ? "libgstmoq.dylib" : "libgstmoq.so"
     (lib/"gstreamer-1.0").install "lib/gstreamer-1.0/#{plugin}"
   end

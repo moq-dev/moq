@@ -68,17 +68,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-
-#[cfg(not(verus_keep_ghost))]
-macro_rules! proof {
-	($($proof:tt)*) => {};
-}
-
-mod accounting;
-pub(super) use accounting::{carry, counter_delta, remaining};
-
 use super::origin::Link;
 use super::track::{self, Position, TrackState};
 use super::{expiry, flate, group};
@@ -120,54 +109,7 @@ const SPARE_ENCODERS: usize = 8;
 /// ticks (6.3e9) times a 64 GiB target's worst case of ~70M groups is ~1.8e18 after
 /// that encoding, a tenth of `u64::MAX`. A byte-weighted mean would overflow u64
 /// even at whole-second ticks, which is why the mean is count-weighted.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 const TICK_MS: u64 = 100;
-
-/// The arithmetic behind eviction debt, kept separate from atomics for verification.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-	requires
-		target > 0,
-	ensures
-		r as int == (written as int) * (used as int) / (target as int),
-))]
-fn debt_product(written: u64, used: u64, target: u64) -> u128 {
-	proof! {
-		assert((written as u128) * (used as u128) <= u64::MAX as u128 * u64::MAX as u128) by (nonlinear_arith);
-	}
-	(written as u128) * (used as u128) / (target as u128)
-}
-
-/// Convert the debt quotient to the counter's bounded representation.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-	requires
-		target > 0,
-	ensures
-		r == if (written as int) * (used as int) / (target as int) > u64::MAX as int {
-			u64::MAX
-	} else {
-		((written as int) * (used as int) / (target as int)) as u64
-	},
-))]
-fn accrue_amount(written: u64, used: u64, target: u64) -> u64 {
-	let debt = debt_product(written, used, target);
-	if debt > u64::MAX as u128 { u64::MAX } else { debt as u64 }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-	ensures
-		r.is_none() == (used <= target),
-		used > target ==> r.unwrap() as int == vstd::math::min(u64::MAX as int,
-			written * used / (if target == 0 { 1int } else { target as int })),
-))]
-fn accrue(written: u64, used: u64, target: u64) -> Option<u64> {
-	if used <= target {
-		return None;
-	}
-	Some(accrue_amount(written, used, target.max(1)))
-}
 
 /// Default idle window for standalone origins and relays.
 pub const DEFAULT_EXPIRY: Duration = Duration::from_secs(30);
@@ -490,7 +432,10 @@ impl Pool {
 	}
 
 	fn bump(counter: &AtomicI64, n: u64, add: bool) {
-		counter.fetch_add(counter_delta(n, add).cast_signed(), Ordering::Relaxed);
+		match add {
+			true => counter.fetch_add(n.cast_signed(), Ordering::Relaxed),
+			false => counter.fetch_sub(n.cast_signed(), Ordering::Relaxed),
+		};
 	}
 
 	/// Whether the floors of sessions with no live-edge budget fit the capacity beside what
@@ -548,7 +493,7 @@ impl Pool {
 
 	/// What eviction could ever free: everything it does not spare.
 	pub(super) fn reclaimable(&self) -> u64 {
-		remaining(self.used(), self.spared())
+		self.used().saturating_sub(self.spared())
 	}
 
 	/// How far readers' records and tails, beside what eviction spares, are past the target:
@@ -556,7 +501,7 @@ impl Pool {
 	/// fresh, which their tracks pay by evicting as they age, never by ending a reader.
 	fn records_over(&self) -> u64 {
 		let recorded = self.inner.recorded.load(Ordering::Relaxed);
-		remaining(self.spared().saturating_add(recorded), self.target())
+		self.spared().saturating_add(recorded).saturating_sub(self.target())
 	}
 
 	/// What readers' records and tails bill in all.
@@ -967,28 +912,27 @@ impl Pool {
 	/// under concurrent updates; eviction only needs a rough frontier.
 	pub(super) fn average(&self) -> Option<u64> {
 		let count = self.inner.access_count.load(Ordering::Relaxed);
-		accounting::mean(self.inner.access_sum.load(Ordering::Relaxed), count)
+		self.inner.access_sum.load(Ordering::Relaxed).checked_div(count)
 	}
 
-	/// Change one evictable group's contribution. A refresh only updates the sum.
-	fn access_delta(&self, old: Option<u64>, new: Option<u64>) {
-		let (sum, count) = accounting::sample(old, new);
-		self.inner.access_sum.fetch_add(sum, Ordering::Relaxed);
-		if count != 0 {
-			self.inner.access_count.fetch_add(count, Ordering::Relaxed);
-		}
+	/// A group with last-access tick `ts` joined the evictable population.
+	pub(super) fn access_insert(&self, ts: u64) {
+		self.inner.access_sum.fetch_add(ts, Ordering::Relaxed);
+		self.inner.access_count.fetch_add(1, Ordering::Relaxed);
 	}
 
-	pub(super) fn access_insert(&self, new: u64) {
-		self.access_delta(None, Some(new));
+	/// A group with last-access tick `ts` left the evictable population.
+	pub(super) fn access_remove(&self, ts: u64) {
+		self.inner.access_sum.fetch_sub(ts, Ordering::Relaxed);
+		self.inner.access_count.fetch_sub(1, Ordering::Relaxed);
 	}
 
-	pub(super) fn access_remove(&self, old: u64) {
-		self.access_delta(Some(old), None);
-	}
-
+	/// An evictable group's last-access tick moved from `old` to `new` (a FETCH hit).
 	fn access_refresh(&self, old: u64, new: u64) {
-		self.access_delta(Some(old), Some(new));
+		// A single wrapping add keeps the sum exact even under racing refreshes.
+		self.inner
+			.access_sum
+			.fetch_add(new.wrapping_sub(old), Ordering::Relaxed);
 	}
 
 	/// The eviction debt a track takes on by writing `written` bytes, or `None` while
@@ -1000,7 +944,13 @@ impl Pool {
 	/// it when their oldest content is staler than [`Self::average`]. Saturates: a
 	/// tiny capacity must not wrap a huge debt into a small one.
 	pub(super) fn accrue(&self, written: u64) -> Option<u64> {
-		accrue(written, self.used(), self.target())
+		let used = self.used();
+		let target = self.target();
+		if used <= target {
+			return None;
+		}
+		let debt = written as u128 * used as u128 / target.max(1) as u128;
+		Some(u64::try_from(debt).unwrap_or(u64::MAX))
 	}
 }
 
@@ -1251,13 +1201,13 @@ impl Edges {
 
 	fn add(&self, n: u64) {
 		if let Some(inner) = &self.budget {
-			Pool::bump(&inner.used, n, true);
+			inner.used.fetch_add(n.cast_signed(), Ordering::Relaxed);
 		}
 	}
 
 	fn sub(&self, n: u64) {
 		if let Some(inner) = &self.budget {
-			Pool::bump(&inner.used, n, false);
+			inner.used.fetch_sub(n.cast_signed(), Ordering::Relaxed);
 		}
 	}
 

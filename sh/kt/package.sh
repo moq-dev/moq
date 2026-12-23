@@ -13,9 +13,6 @@ set -euo pipefail
 # Usage:
 #   sh/kt/package.sh --version 0.0.0-dev --lib-dir libs --bindings-dir bindings --output dist
 #
-# --from-tag: the libraries are those the moq-ffi-v<version> tag's own Release FFI run
-# built, so a release from before they staged notices gets them regenerated from the tag.
-#
 # Expected $LIB_DIR layout (per target, populated by the build matrix):
 #   $LIB_DIR/aarch64-linux-android/libmoq_ffi.so
 #   $LIB_DIR/armv7-linux-androideabi/libmoq_ffi.so
@@ -30,7 +27,6 @@ VERSION=""
 LIB_DIR=""
 OUTPUT_DIR=""
 BINDINGS_DIR=""
-FROM_TAG=()
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -49,10 +45,6 @@ while [[ $# -gt 0 ]]; do
         --bindings-dir)
             BINDINGS_DIR="$2"
             shift 2
-            ;;
-        --from-tag)
-            FROM_TAG=(--from-tag)
-            shift
             ;;
         -h | --help)
             grep '^#' "$0" | sed 's/^# \{0,1\}//'
@@ -83,11 +75,19 @@ mkdir -p "$OUTPUT_DIR"
 
 # Clean staging dirs.
 rm -rf "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
-rm -rf "$KT_DIR/moq-ffi/src/main/resources"
+rm -rf "$KT_DIR/moq-ffi/src/androidMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmMain/resources"
 rm -rf "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi"
 mkdir -p "$KT_DIR/moq-ffi/src/androidMain/jniLibs"
 mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
+
+# The native libs link Opus (kodecs-opus), jpeg-encoder's IJG code, and OpenH264, whose
+# notices binary redistributions must carry: ship them in the JAR's and the AAR's META-INF.
+for dir in jvmMain androidMain; do
+    mkdir -p "$KT_DIR/moq-ffi/src/$dir/resources/META-INF"
+    cp "$KT_DIR/../LICENSE-OPUS" "$KT_DIR/../LICENSE-IJG" "$KT_DIR/../LICENSE-OPENH264" \
+        "$KT_DIR/moq-ffi/src/$dir/resources/META-INF/"
+done
 
 # Entries are "<cargo-target>:<...>" so the script stays portable to Bash 3.2
 # (default on macOS), which has no associative arrays.
@@ -103,7 +103,6 @@ ANDROID_ABIS=(
 )
 
 HAVE_ANDROID_LIBS=false
-ANDROID_SLICES=()
 for entry in "${ANDROID_ABIS[@]}"; do
     target="${entry%%:*}"
     abi="${entry##*:}"
@@ -129,7 +128,6 @@ for entry in "${ANDROID_ABIS[@]}"; do
     cp "$src" "$dest/"
     echo "  android $abi <- $target"
     HAVE_ANDROID_LIBS=true
-    ANDROID_SLICES+=("$target=$LIB_DIR/$target")
 done
 
 # --- JVM desktop resources (JNA classpath layout) ---
@@ -140,7 +138,6 @@ JVM_LIBS=(
     "aarch64-apple-darwin:darwin-aarch64:libmoq_ffi.dylib"
     "x86_64-pc-windows-msvc:win32-x86-64:moq_ffi.dll"
 )
-JVM_SLICES=()
 for entry in "${JVM_LIBS[@]}"; do
     target="${entry%%:*}"
     rest="${entry#*:}"
@@ -152,34 +149,10 @@ for entry in "${JVM_LIBS[@]}"; do
         mkdir -p "$dest"
         cp "$src" "$dest/"
         echo "  jvm $dir <- $target"
-        JVM_SLICES+=("$target=$LIB_DIR/$target")
     else
         echo "  jvm $dir: skipped, $src missing"
     fi
 done
-
-# Binary redistributions must carry the notices of the third-party code the native
-# libs link: the JAR and the AAR each ship those of their own libraries, under a
-# path of their own so a fat JAR merging several META-INF directories keeps them.
-notices() {
-    local source_set="$1"
-    local dir
-    if [[ "$source_set" == androidMain ]]; then
-        dir="$KT_DIR/moq-ffi/src/main/resources/META-INF/moq-ffi"
-    else
-        dir="$KT_DIR/moq-ffi/src/$source_set/resources/META-INF/moq-ffi"
-    fi
-    shift
-    mkdir -p "$dir"
-    "$KT_DIR/../sh/notices.sh" collect --version "$VERSION" ${FROM_TAG[@]+"${FROM_TAG[@]}"} \
-        --output "$dir/THIRD-PARTY-NOTICES" "$@"
-}
-if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then
-    notices androidMain "${ANDROID_SLICES[@]}"
-fi
-if [[ ${#JVM_SLICES[@]} -gt 0 ]]; then
-    notices jvmMain "${JVM_SLICES[@]}"
-fi
 
 # --- Uniffi-generated Kotlin source ---
 GENERATED_KT="$BINDINGS_DIR/uniffi/moq/moq.kt"
@@ -207,27 +180,3 @@ GRADLE_CMD="$(type -P "$gradle_name")" || {
 }
 
 "$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal :moq:publishToMavenLocal
-
-# Each published archive must carry its libraries' notices where notices() staged them;
-# the AAR's Java resources ride in its classes.jar.
-check_notices() {
-    python3 - "$1" <<'PY'
-import io, pathlib, sys, zipfile
-
-path = pathlib.Path(sys.argv[1])
-entry = "META-INF/moq-ffi/THIRD-PARTY-NOTICES"
-if not path.is_file():
-    sys.exit(f"Error: {path} was not published")
-archive = zipfile.ZipFile(path)
-if path.suffix == ".aar":
-    archive = zipfile.ZipFile(io.BytesIO(archive.read("classes.jar")))
-if entry not in archive.namelist() or not archive.read(entry):
-    sys.exit(f"Error: {path} lacks {entry}")
-PY
-}
-if [[ ${#JVM_SLICES[@]} -gt 0 ]]; then
-    check_notices "$MAVEN_LOCAL/dev/moq/moq-ffi-jvm/$VERSION/moq-ffi-jvm-$VERSION.jar"
-fi
-if [[ ${#ANDROID_SLICES[@]} -gt 0 ]]; then
-    check_notices "$MAVEN_LOCAL/dev/moq/moq-ffi-android/$VERSION/moq-ffi-android-$VERSION.aar"
-fi

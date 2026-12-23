@@ -11,8 +11,9 @@ dynamic = ["version"]
 description = "Raw UniFFI bindings for the Media over QUIC Rust crates. Most callers want the ergonomic `moq` wrapper instead."
 readme = "py/moq-ffi/README.md"
 license = "MIT OR Apache-2.0"
-# The release wheel job adds its target's generated notices to this list.
-license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+# The wheel links Opus (kodecs-opus), jpeg-encoder's IJG code, and OpenH264, whose
+# notices binary redistributions must carry.
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-OPUS", "LICENSE-IJG", "LICENSE-OPENH264"]
 requires-python = ">=3.11"
 authors = [{ name = "Luke Curley", email = "kixelated@gmail.com" }]
 keywords = ["quic", "http3", "webtransport", "media", "live", "streaming"]

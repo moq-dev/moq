@@ -73,8 +73,8 @@ class QueryTests(unittest.TestCase):
         shell.chmod(0o755)
         for script in (
             "large-files.sh",
+            "license-notices.sh",
             "migrate.sh",
-            "notices.sh",
             "text.sh",
         ):
             path = self.repo / "sh" / script
@@ -311,7 +311,6 @@ class QueryTests(unittest.TestCase):
             "xml2rfc",
             "zig",
             "cargo-deny",
-            "cargo-about",
             "rumdl",
         ):
             path = self.bin / tool

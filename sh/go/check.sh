@@ -48,10 +48,6 @@ if ! command -v uniffi-bindgen-go >/dev/null 2>&1; then
     echo "  install: cargo install uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.3+v0.32.0 --locked" >&2
     exit 0
 fi
-if ! command -v cargo-about >/dev/null 2>&1; then
-    echo "go check: no cargo-about on PATH" >&2
-    exit 1
-fi
 
 # Stage into the workspace's dist/ (gitignored at repo root).
 STAGE_PARENT="$WORKSPACE_DIR/dist"

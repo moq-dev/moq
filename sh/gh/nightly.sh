@@ -56,33 +56,16 @@ if [[ $report == rust ]]; then
     # shellcheck source=bench/lock.sh
     source "$(dirname "${BASH_SOURCE[0]}")/../../bench/lock.sh"
     bench_lock "$0" "$@"
-    # Removed on exit: fixtures, and the builds that tell why a pair failed, which a group's labels share.
-    scratch=$(mktemp -d)
-    trap 'rm -rf "$scratch"' EXIT
 fi
 
 if [[ -n $report ]]; then
     root=$(git rev-parse --show-toplevel)
     out=${BENCH_RESULTS:-$root/target/bench/nightly/$1}
     mkdir -p "$out"
-    rm -rf "$out/report.json" "$out/paired.json" "$out/unpaired" "$out/rebuilt" "$out/raw" "$out/swole" "$out/commit"
+    rm -rf "$out/report.json" "$out/paired.json" "$out/unpaired" "$out/raw" "$out/swole" "$out/commit"
     mkdir -p "$out/raw" "$out/swole"
     # The commit measured, for the report to label its times with however the checkout moves.
     git -C "$root" rev-parse HEAD >"$out/commit"
-fi
-
-# swole can't run a base built with another swole, so such a base is paired as a commit holding
-# this tree's, which `rebuilt` maps back to the base for the report (see bench/swole_base.py).
-tools=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../bench" && pwd)
-pair=$base
-if [[ -n $base ]]; then
-    if ! pair=$(python3 "$tools/swole_base.py" commit "$base"); then
-        echo "nightly: cannot give $base this commit's swole; pairing it with its own" >&2
-        pair=$base
-    elif [[ $pair != "$base" ]]; then
-        echo "nightly: pairing with $pair, which is $base with this commit's swole"
-        echo "$pair $base" >"$out/rebuilt"
-    fi
 fi
 
 # shellcheck source=sh/checks.sh
@@ -91,8 +74,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 # Time one label's benchmarks with swole, paired with the base when there is one, keeping
 # every measure in its report (see bench/README.md). When a pair fails, as when the base's
 # benchmark panics, the head is timed alone: if that passes, the label is listed in
-# `unpaired` so the night keeps its trend points and the gate fails after the upload. A base
-# whose benchmarks compile with its own swole but not with this commit's is listed as `swole`.
+# `unpaired` so the night keeps its trend points and the gate fails after the upload.
 swole() {
     local label=$1
     shift
@@ -105,19 +87,13 @@ swole() {
     # A base before the rename to `_fuzz` names the feature `fuzz` (see bench/legacy_fuzz.py).
     local paired=() previous=
     for arg in "${args[@]}"; do
-        if [[ $previous == --features ]]; then arg=$(python3 "$tools/legacy_fuzz.py" "$base" "$arg"); fi
+        if [[ $previous == --features ]]; then arg=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../bench/legacy_fuzz.py" "$base" "$arg"); fi
         paired+=("$arg") previous=$arg
     done
-    "${bench[@]}" "$pair" "${paired[@]}" && return
+    "${bench[@]}" "$base" "${paired[@]}" && return
     echo "nightly: $label failed paired with $base; timing its head alone"
     if "${bench[@]}" "${args[@]}"; then
-        local reason=failed
-        # The Cargo arguments follow `--report <file> --`.
-        if python3 "$tools/swole_base.py" mismatch "$scratch" "$base" "${paired[@]:3}"; then
-            reason=swole
-            echo "nightly: $label's pair was skipped: $base cannot build with this commit's swole"
-        fi
-        echo "$base $label $reason" >>"$out/unpaired"
+        echo "$base $label" >>"$out/unpaired"
     else
         failed+=("${bench[*]} ${args[*]}")
     fi
@@ -250,7 +226,9 @@ case "$1" in
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
         # One fixture for every process on both sides, so each verifies the same keys and
         # tokens and none regenerates them.
-        export VERIFY_FIXTURE=$scratch/verify
+        fixture=$(mktemp -d)
+        trap 'rm -rf "$fixture"' EXIT
+        export VERIFY_FIXTURE=$fixture/verify
         swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify --bench jwt
         ;;
     rust-uring)
