@@ -114,18 +114,12 @@ struct Side {
 
 impl Side {
 	fn split(self) -> anyhow::Result<(Profile, Options)> {
-		// Whether datagrams can overtake each other depends on the model as soon
-		// as their delays differ, so a file has to say which it means rather
-		// than inherit whichever is the default.
 		let varies = !self.jitter.is_zero()
 			|| self
 				.steps
 				.iter()
 				.any(|step| step.delay.is_some() || step.jitter.is_some_and(|jitter| !jitter.is_zero()));
-		anyhow::ensure!(
-			self.jitter_model.is_some() || !varies,
-			"the delay varies, so name a jitter_model: \"uniform\" lets a datagram overtake the one in front, \"gaussian\" never does"
-		);
+		let jitter_model = Jitter::named(self.jitter_model, varies, "jitter_model")?;
 
 		let profile = Profile {
 			delay: self.delay,
@@ -135,7 +129,7 @@ impl Side {
 			rate: self.rate,
 		};
 		let options = Options {
-			jitter_model: self.jitter_model.unwrap_or_default(),
+			jitter_model,
 			batch: self.batch,
 			steps: self.steps,
 		};
