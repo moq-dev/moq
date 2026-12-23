@@ -604,8 +604,7 @@ async fn export_emits_blocks_for_each_frame() {
 		.await
 		.expect("catalog consumer");
 	let mut exporter = crate::container::mkv::Export::new(crate::source::announced(&consumer).await, catalog_stream)
-		// Use per-frame clustering so each frame is observable as its own
-		// Cluster chunk; batching is exercised in a dedicated test below.
+		// A cluster per frame; sharing one is exercised in a dedicated test below.
 		.with_fragment_duration(std::time::Duration::ZERO)
 		.with_delay(
 			crate::container::Delay::default()
@@ -911,30 +910,201 @@ async fn zero_fragment_duration_emits_without_successor() {
 	assert_eq!(count_blocks(&header, &cluster), 1, "the cluster carries the live frame");
 }
 
+/// A cap set while a cluster is open applies from the next frame.
 #[tokio::test(start_paused = true)]
-async fn reconfigured_zero_duration_drains_open_cluster() {
+async fn reconfigured_zero_duration_opens_a_cluster_per_frame() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(33_000, false)).unwrap();
 
-	// Default per-GOP clustering: both frames land in one open cluster.
 	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
-	let header = chunk_now(&mut exporter).await;
-	kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next())
-		.await
-		.expect_err("the GOP cluster must stay open while the producer is live");
+	let mut mkv = drain_now(&mut exporter).await.unwrap();
+	assert_eq!(
+		clusters(&mkv),
+		[(0, vec![0, 33])],
+		"both frames share the GOP's cluster"
+	);
 
 	let mut exporter = exporter.with_fragment_duration(std::time::Duration::ZERO);
 	live.track.write(video_frame(66_000, false)).unwrap();
+	live.track.write(video_frame(100_000, false)).unwrap();
+	mkv.extend(drain_now(&mut exporter).await.unwrap());
+	assert_eq!(clusters(&mkv), [(0, vec![0, 33]), (66, vec![0]), (100, vec![0])]);
+}
 
-	let leftover = chunk_now(&mut exporter).await;
-	let per_frame = chunk_now(&mut exporter).await;
-	assert_eq!(count_blocks(&header, &leftover), 2, "the open GOP cluster rolls first");
-	assert_eq!(
-		count_blocks(&header, &per_frame),
-		1,
-		"the live frame gets its own cluster"
+/// Every frame of a live audio-only export goes out as it arrives, all in one cluster.
+#[tokio::test(start_paused = true)]
+async fn audio_only_emits_each_block_as_it_arrives() {
+	let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
+	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+	let mut live = Live::audio(config);
+	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+	let mut mkv = chunk_now(&mut exporter).await.to_vec();
+	for index in 0..4 {
+		live.track.write(raw_frame(index * 20_000, b"aac", true)).unwrap();
+		mkv.extend(chunk_now(&mut exporter).await);
+		assert_eq!(blocks(mkv.clone()).len() as u64, index + 1);
+	}
+	assert_eq!(clusters(&mkv), [(0, vec![0, 20, 40, 60])]);
+}
+
+/// Video goes out mid-GOP, and only a keyframe opens another cluster. Audio ahead of the first
+/// keyframe shares that GOP's cluster.
+#[tokio::test(start_paused = true)]
+async fn video_emits_blocks_mid_gop() {
+	let mut live = declared_avc();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = None;
+	}
+	let mut audio = add_aac(&mut live);
+	let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+	let mut mkv = chunk_now(&mut exporter).await.to_vec();
+	audio.write(raw_frame(0, b"aac", true)).unwrap();
+	mkv.extend(chunk_now(&mut exporter).await);
+	for index in 0..6 {
+		live.track
+			.write(video_frame(10_000 + index * 40_000, index % 3 == 0))
+			.unwrap();
+		mkv.extend(chunk_now(&mut exporter).await);
+		assert_eq!(blocks(mkv.clone()).len() as u64, index + 2);
+	}
+	assert_eq!(clusters(&mkv), [(0, vec![0, 10, 50, 90]), (130, vec![0, 40, 80])]);
+}
+
+/// A block past the cap, or past what the block-relative timestamp can state, opens a cluster.
+#[tokio::test(start_paused = true)]
+async fn clusters_roll_over_on_the_cap_and_on_overflow() {
+	use std::time::Duration;
+	type Clusters = Vec<(u64, Vec<i16>)>;
+	let cases: [(Option<Duration>, &[u64], Clusters); 4] = [
+		(
+			None,
+			&[5, 32_772, 32_773, 32_793],
+			vec![(5, vec![0, 32_767]), (32_773, vec![0, 20])],
+		),
+		// A cap past the overflow still rolls over on it.
+		(
+			Some(Duration::from_secs(60)),
+			&[0, 32_767, 32_768],
+			vec![(0, vec![0, 32_767]), (32_768, vec![0])],
+		),
+		(
+			Some(Duration::from_millis(40)),
+			&[0, 20, 40, 60, 80],
+			vec![(0, vec![0, 20]), (40, vec![0, 20]), (80, vec![0])],
+		),
+		(
+			Some(Duration::ZERO),
+			&[0, 20, 40],
+			vec![(0, vec![0]), (20, vec![0]), (40, vec![0])],
+		),
+	];
+	for (cap, timestamps, expected) in cases {
+		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
+		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+		let mut live = Live::audio(config);
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
+			.with_fragment_duration(cap);
+		let mut mkv = chunk_now(&mut exporter).await.to_vec();
+		for timestamp in timestamps {
+			live.track.write(raw_frame(timestamp * 1000, b"aac", true)).unwrap();
+			mkv.extend(chunk_now(&mut exporter).await);
+		}
+		assert_eq!(clusters(&mkv), expected, "cap={cap:?}");
+	}
+}
+
+/// A real clip with B-frames and audio, exported under each kind of cluster rollover, imports back
+/// whole and decodes in ffmpeg without complaint. ffmpeg reads the packets the blocks state.
+#[tokio::test(start_paused = true)]
+async fn importer_and_ffmpeg_read_unknown_size_clusters() {
+	use std::time::Duration;
+
+	let data = include_bytes!("../ts/test_data/bbb5s_cbr.ts");
+	let mut payloads = Vec::new();
+	for cap in [None, Some(Duration::from_millis(300)), Some(Duration::ZERO)] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode_at(&bytes::BytesMut::from(&data[..]), None).unwrap();
+		let _finished = import.finish().unwrap();
+		catalog.finish().unwrap();
+		let stream = crate::catalog::Consumer::<()>::new(&consumer, crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let mut exporter = crate::container::mkv::Export::new(crate::source::announced(&consumer).await, stream)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_fragment_duration(cap);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let mut packets: Vec<i64> = clusters(&mkv)
+			.into_iter()
+			.flat_map(|(start, blocks)| blocks.into_iter().map(move |rel| start as i64 + i64::from(rel)))
+			.collect();
+		packets.sort();
+		assert!(packets.len() > 200, "cap={cap:?}: {} blocks", packets.len());
+
+		let probed = ffmpeg_tool("ffprobe", &["-show_entries", "packet=pts", "-of", "csv=p=0"], &mkv);
+		let mut probed: Vec<i64> = probed
+			.lines()
+			.map(|line| line.trim_end_matches(',').parse().unwrap())
+			.collect();
+		probed.sort();
+		assert_eq!(probed, packets, "cap={cap:?}");
+		ffmpeg_tool("ffmpeg", &["-xerror", "-f", "null", "-"], &mkv);
+
+		let catalog = reimport(&mkv);
+		assert_eq!((catalog.video.renditions.len(), catalog.audio.renditions.len()), (1, 1));
+		payloads.push((packets, blocks(mkv)));
+	}
+	assert!(
+		payloads.windows(2).all(|pair| pair[0] == pair[1]),
+		"the cap only moves cluster boundaries"
 	);
+}
+
+/// What an ffmpeg `tool` prints reading `mkv` from a pipe, which it must do without a warning.
+fn ffmpeg_tool(tool: &str, args: &[&str], mkv: &[u8]) -> String {
+	use std::io::Write;
+	use std::process::Stdio;
+
+	let mut child = std::process::Command::new(tool)
+		.args(["-v", "warning", "-i", "pipe:0"])
+		.args(args)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("ffmpeg is in the dev shell");
+	let mut stdin = child.stdin.take().unwrap();
+	let mkv = mkv.to_vec();
+	let writer = std::thread::spawn(move || stdin.write_all(&mkv));
+	let output = child.wait_with_output().unwrap();
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(output.status.success() && stderr.is_empty(), "{tool}: {stderr}");
+	writer.join().unwrap().unwrap();
+	String::from_utf8(output.stdout).unwrap()
+}
+
+/// Each cluster's timestamp and its blocks' relative ones, in file order.
+fn clusters(mkv: &[u8]) -> Vec<(u64, Vec<i16>)> {
+	let mut clusters = Vec::new();
+	for tag in WebmIterator::new(&mut Cursor::new(mkv), &[]) {
+		match tag.unwrap() {
+			MatroskaSpec::Timestamp(start) => clusters.push((start, Vec::new())),
+			MatroskaSpec::SimpleBlock(data) => {
+				let block = SimpleBlock::try_from(&data).unwrap();
+				clusters
+					.last_mut()
+					.expect("a block in a cluster")
+					.1
+					.push(block.timestamp);
+			}
+			_ => {}
+		}
+	}
+	clusters
 }
 
 /// The next chunk, required to be ready without another frame arriving.
@@ -994,7 +1164,7 @@ async fn a_moved_rendition_continues_on_its_new_track() {
 			out.extend(drain_now(&mut exporter).await.unwrap());
 		}
 
-		let expected: Vec<u8> = [vec![0xa1; 45], vec![0xb1; 30]].concat();
+		let expected: Vec<u8> = [vec![0xa1; 45], vec![0xb1; 60]].concat();
 		assert_eq!(marks(&out), expected, "moved to {track} in {broadcast:?}");
 		let numbers: std::collections::HashSet<u64> = WebmIterator::new(&mut Cursor::new(out), &[])
 			.filter_map(|tag| match tag {
@@ -2073,7 +2243,6 @@ async fn display_aspect_round_trips() {
 			config.display_aspect_height = aspect.map(|(_, height)| height);
 		}
 		live.track.write(video_frame(0, true)).unwrap();
-		// An H.264 rendition publishes from its first keyframe, so the cluster has to close.
 		live.track.finish_in_place().unwrap();
 		live.catalog.finish().unwrap();
 		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);

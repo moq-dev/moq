@@ -28,11 +28,11 @@ const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 /// for any Matroska-aware consumer (ffplay, libwebm, browser MSE for WebM).
 ///
 /// Use [`poll_next`](Self::poll_next) to pull byte chunks. The first chunk is the file
-/// header (EBML + unknown-size Segment + Info + Tracks); subsequent chunks are
-/// complete Cluster elements. By default a Cluster contains one GOP (rolled
-/// over on each video keyframe, or on i16 timestamp overflow);
-/// [`with_fragment_duration`](Self::with_fragment_duration) caps Cluster
-/// duration for downstream consumers that throttle by fragment rate.
+/// header (EBML + unknown-size Segment + Info + Tracks); each subsequent chunk is
+/// one frame's SimpleBlock, emitted as soon as the frame is released and preceded by
+/// an unknown-size Cluster header when it opens a Cluster. By default a Cluster
+/// contains one GOP (rolled over on each video keyframe, or on i16 timestamp overflow);
+/// [`with_fragment_duration`](Self::with_fragment_duration) caps Cluster duration.
 /// Returns `None` when the broadcast ends.
 ///
 /// ## Annex-B sources
@@ -60,8 +60,6 @@ pub struct Export<S: Stream> {
 	catalog: Option<S>,
 	delay: crate::container::Delay,
 	jitter: crate::jitter::Buffer<String, Frame>,
-	/// An already released frame waiting for the previous cluster to be returned.
-	held: Option<(String, Frame)>,
 	fragment_duration: Option<Duration>,
 
 	tracks: HashMap<String, MkvTrack>,
@@ -78,8 +76,8 @@ pub struct Export<S: Stream> {
 	/// Whether the file header has been emitted.
 	header_emitted: bool,
 
-	/// Currently-open cluster, accumulating frames until it's time to flush.
-	cluster: Option<ClusterBuilder>,
+	/// The cluster the last block went out in, which the next one joins unless it rolls over.
+	cluster: Option<Cluster>,
 }
 
 struct MkvTrack {
@@ -303,90 +301,14 @@ enum TrackKind {
 	Audio,
 }
 
-struct ClusterBuilder {
+/// A Cluster whose unknown-size header went out, still open to blocks.
+struct Cluster {
 	/// Cluster.Timestamp in ticks (ms).
 	start_ticks: u64,
-	/// The frames so far, copied once into the finished cluster.
-	blocks: Vec<SimpleBlock>,
-	/// Highest frame timestamp seen in this cluster.
-	max_ticks: u64,
-	/// Whether the cluster has at least one video frame appended. Audio-only
-	/// content shouldn't trigger a GOP-boundary rollover on the first video
-	/// keyframe (audio that arrived ahead of the keyframe gets folded into
-	/// this cluster instead of a stale one).
+	/// Whether the cluster has at least one video frame. Audio-only content
+	/// shouldn't trigger a GOP-boundary rollover on the first video keyframe
+	/// (audio that arrived ahead of the keyframe shares its cluster).
 	has_video: bool,
-}
-
-impl ClusterBuilder {
-	fn new(start_ticks: u64) -> Self {
-		Self {
-			start_ticks,
-			blocks: Vec::new(),
-			max_ticks: start_ticks,
-			has_video: false,
-		}
-	}
-
-	fn append(
-		&mut self,
-		track_number: u64,
-		frame_ticks: u64,
-		keyframe: bool,
-		payload: Bytes,
-		is_video: bool,
-	) -> Result<()> {
-		let rel = (frame_ticks as i64)
-			.checked_sub(self.start_ticks as i64)
-			.ok_or(Error::ClusterUnderflow)?;
-		let rel: i16 = rel.try_into().map_err(|_| Error::BlockTimestampOverflow)?;
-
-		self.blocks.push(SimpleBlock {
-			track_number,
-			rel_ts: rel,
-			keyframe,
-			payload,
-		});
-
-		if frame_ticks > self.max_ticks {
-			self.max_ticks = frame_ticks;
-		}
-		if is_video {
-			self.has_video = true;
-		}
-		Ok(())
-	}
-
-	/// Returns true if a frame at the given timestamp can still fit in this cluster
-	/// without overflowing the i16 block-relative-timestamp field.
-	fn fits(&self, frame_ticks: u64) -> bool {
-		match (frame_ticks as i64).checked_sub(self.start_ticks as i64) {
-			Some(rel) => i16::try_from(rel).is_ok(),
-			None => false,
-		}
-	}
-
-	/// Build the full Cluster element bytes, in one buffer of their exact size.
-	fn finish(self) -> Bytes {
-		let ts_bytes = encode_uint(self.start_ticks);
-		let ts_len = element_len(ID_TIMESTAMP, ts_bytes.len());
-		let body_len = ts_len
-			+ (self.blocks.iter())
-				.map(|block| element_len(ID_SIMPLEBLOCK, block.len()))
-				.sum::<usize>();
-
-		let len = element_len(ID_CLUSTER, body_len);
-		let mut out = BytesMut::with_capacity(len);
-		write_tag_id(&mut out, ID_CLUSTER);
-		write_vint(&mut out, body_len as u64);
-		write_tag_id(&mut out, ID_TIMESTAMP);
-		write_vint(&mut out, ts_bytes.len() as u64);
-		out.extend_from_slice(&ts_bytes);
-		for block in &self.blocks {
-			block.write(&mut out);
-		}
-		debug_assert_eq!(out.len(), len, "the cluster is the size computed for it");
-		out.freeze()
-	}
 }
 
 impl<S: Stream> Export<S> {
@@ -402,7 +324,6 @@ impl<S: Stream> Export<S> {
 			catalog: Some(catalog),
 			delay: crate::container::Delay::default(),
 			jitter: crate::jitter::Buffer::new(Duration::ZERO),
-			held: None,
 			fragment_duration: None,
 			tracks: HashMap::new(),
 			spares: HashSet::new(),
@@ -435,9 +356,9 @@ impl<S: Stream> Export<S> {
 	///
 	/// By default Clusters roll over only on video keyframes (one cluster per GOP)
 	/// or i16 timestamp overflow. Setting this caps each Cluster to roughly
-	/// `duration` of frames, useful for downstream consumers that throttle by
-	/// fragment rate. [`Duration::ZERO`] emits one Cluster per frame; otherwise
-	/// the cap applies in addition to GOP / overflow rollover.
+	/// `duration` of frames, in addition to GOP / overflow rollover, and
+	/// [`Duration::ZERO`] opens one per frame. Frames are emitted as they are
+	/// released either way, never held for their Cluster to end.
 	///
 	/// Accepts either `Duration` or `Option<Duration>` (where `None` restores
 	/// the per-GOP default).
@@ -484,45 +405,13 @@ impl<S: Stream> Export<S> {
 			return Poll::Pending;
 		}
 
-		// A frame released into the open cluster returns nothing, yet may be what kept its track
-		// from reading on: read again, since a track whose end already arrived wakes nothing.
-		let mut released = false;
-		loop {
-			let (name, frame) = match self.held.take() {
-				Some(held) => held,
-				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => {
-						let ready = ready?;
-						(ready.track, ready.item)
-					}
-					Poll::Pending if std::mem::take(&mut released) => {
-						self.fill(waiter)?;
-						continue;
-					}
-					Poll::Pending => break,
-				},
-			};
-			released = true;
-			if let Some(chunk) = self.feed_frame(&name, frame)? {
-				return Poll::Ready(Ok(Some(chunk)));
-			}
-		}
-		if !self.jitter.is_empty() {
-			return Poll::Pending;
+		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
+			let ready = ready?;
+			return Poll::Ready(self.feed_frame(&ready.track, ready.item).map(Some));
 		}
 
-		// 6. End-of-stream: flush any open cluster when every subscribed track
-		// has finished. We don't require catalog EOS here - a long-lived
-		// producer may keep the catalog open even after every active track has
-		// ended, and we'd rather flush the cluster than hold the last frames.
-		if !self.tracks.is_empty() && self.tracks.values().all(MkvTrack::finished) {
-			if let Some(cluster) = self.cluster.take() {
-				return Poll::Ready(Ok(Some(cluster.finish())));
-			}
-			if self.catalog.is_none() {
-				return Poll::Ready(Ok(None));
-			}
-		} else if self.catalog.is_none() && self.tracks.is_empty() {
+		// An open cluster has an unknown size, so the end of the stream closes it.
+		if self.jitter.is_empty() && self.catalog.is_none() && self.tracks.values().all(MkvTrack::finished) {
 			return Poll::Ready(Ok(None));
 		}
 
@@ -986,12 +875,10 @@ impl<S: Stream> Export<S> {
 		Ok(Bytes::from(dest.into_inner()))
 	}
 
-	/// Route an already-transformed frame through the cluster builder. Returns
-	/// a chunk if the cluster rolled over (the returned chunk is the
-	/// *previous* cluster; the new frame becomes the first block of a new
-	/// open cluster).
-	fn feed_frame(&mut self, name: &str, frame: Frame) -> Result<Option<Bytes>> {
-		let track = self.tracks.get_mut(name).ok_or(Error::MissingTrack)?;
+	/// Encode an already-transformed frame as a SimpleBlock, behind the header of a new cluster
+	/// when the open one can't or shouldn't take it.
+	fn feed_frame(&mut self, name: &str, frame: Frame) -> Result<Bytes> {
+		let track = self.tracks.get(name).ok_or(Error::MissingTrack)?;
 		let track_number = track.track_number;
 		let is_video = track.kind == TrackKind::Video;
 		// Every audio frame is a seek point; its keyframe bit only marks where a group starts.
@@ -1005,49 +892,58 @@ impl<S: Stream> Export<S> {
 			.try_into()
 			.map_err(|_| Error::TimestampU64)?;
 
-		// A zero cap means one cluster per frame. Emit immediately instead of
-		// holding the frame until its successor rolls the cluster.
-		if self.fragment_duration == Some(Duration::ZERO) {
-			// A reconfiguration can leave a cluster open. Roll it out first and
-			// retry this frame on the next poll.
-			if let Some(open) = self.cluster.take() {
-				self.held = Some((name.to_string(), frame));
-				return Ok(Some(open.finish()));
+		// The block's offset into the open cluster, or `None` to start a new one.
+		let rel_ts = self.cluster.as_ref().and_then(|cluster| {
+			// Roll on a video keyframe only once the cluster already has video
+			// frames in it - otherwise audio that arrived before the first
+			// keyframe would split into its own (un-renderable) cluster.
+			let gop_boundary = is_video && keyframe && cluster.has_video;
+			let too_long = self
+				.fragment_duration
+				.is_some_and(|d| u128::from(frame_ticks.saturating_sub(cluster.start_ticks)) >= d.as_millis());
+			if gop_boundary || too_long {
+				return None;
 			}
-			let mut cluster = ClusterBuilder::new(frame_ticks);
-			cluster.append(track_number, frame_ticks, keyframe, frame.payload, is_video)?;
-			return Ok(Some(cluster.finish()));
+			let rel_ts = (frame_ticks as i64).checked_sub(cluster.start_ticks as i64)?;
+			i16::try_from(rel_ts).ok()
+		});
+
+		let block = SimpleBlock {
+			track_number,
+			rel_ts: rel_ts.unwrap_or(0),
+			keyframe,
+			payload: frame.payload,
+		};
+		let block_len = element_len(ID_SIMPLEBLOCK, block.len());
+
+		let cluster = match &mut self.cluster {
+			Some(cluster) if rel_ts.is_some() => {
+				cluster.has_video |= is_video;
+				None
+			}
+			cluster => {
+				*cluster = Some(Cluster {
+					start_ticks: frame_ticks,
+					has_video: is_video,
+				});
+				Some(encode_uint(frame_ticks))
+			}
+		};
+		// Both cases copy the payload once, into a buffer of the chunk's exact size.
+		let cluster_len = cluster.as_ref().map_or(0, |timestamp| {
+			CLUSTER_HEADER.len() + element_len(ID_TIMESTAMP, timestamp.len())
+		});
+		let len = cluster_len + block_len;
+		let mut out = BytesMut::with_capacity(len);
+		if let Some(timestamp) = cluster {
+			out.extend_from_slice(&CLUSTER_HEADER);
+			write_tag_id(&mut out, ID_TIMESTAMP);
+			write_vint(&mut out, timestamp.len() as u64);
+			out.extend_from_slice(&timestamp);
 		}
-
-		let roll_over = match &self.cluster {
-			None => true,
-			Some(cluster) => {
-				let overflow = !cluster.fits(frame_ticks);
-				// Roll on a video keyframe only once the cluster already has video
-				// frames in it - otherwise audio that arrived before the first
-				// keyframe would split into its own (un-renderable) cluster.
-				let gop_boundary = is_video && keyframe && cluster.has_video;
-				let too_long = self
-					.fragment_duration
-					.is_some_and(|d| frame_ticks.saturating_sub(cluster.start_ticks) >= d.as_millis() as u64);
-				overflow || gop_boundary || too_long
-			}
-		};
-
-		let emit = if roll_over {
-			let finished = self.cluster.take().map(|c| c.finish());
-			self.cluster = Some(ClusterBuilder::new(frame_ticks));
-			finished
-		} else {
-			None
-		};
-
-		self.cluster
-			.as_mut()
-			.unwrap()
-			.append(track_number, frame_ticks, keyframe, frame.payload, is_video)?;
-
-		Ok(emit)
+		block.write(&mut out);
+		debug_assert_eq!(out.len(), len, "the chunk is the size computed for it");
+		Ok(out.freeze())
 	}
 }
 
@@ -1292,9 +1188,12 @@ pub(super) fn build_audio_track_entry(track_number: u64, config: &AudioConfig) -
 }
 
 /// EBML tag IDs we hand-encode.
-const ID_CLUSTER: u32 = 0x1F43B675;
 const ID_TIMESTAMP: u32 = 0xE7;
 const ID_SIMPLEBLOCK: u32 = 0xA3;
+
+/// A Cluster's ID and unknown size (in eight bytes, as the Segment's is), which ends it at the next
+/// Cluster or the end of the stream.
+const CLUSTER_HEADER: [u8; 12] = [0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
 /// A SimpleBlock element, whose body on the wire is:
 ///   <track-number VINT> <timestamp i16 BE> <flags u8> <frame data>

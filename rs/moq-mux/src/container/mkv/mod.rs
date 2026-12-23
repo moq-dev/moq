@@ -188,11 +188,11 @@ pub enum Error {
 	#[error("H.265 track missing HEVCDecoderConfigurationRecord")]
 	MissingH265Hvcc,
 
-	/// The block timestamp offset from its cluster overflows.
+	/// No longer returned: a block out of its cluster's range opens a new cluster.
 	#[error("cluster underflow")]
 	ClusterUnderflow,
 
-	/// The block timestamp does not fit the signed 16-bit relative field.
+	/// No longer returned: a block out of its cluster's range opens a new cluster.
 	#[error("block timestamp doesn't fit in i16")]
 	BlockTimestampOverflow,
 
