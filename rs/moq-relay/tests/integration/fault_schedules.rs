@@ -109,7 +109,7 @@ const KNOWN: [(&str, &str); 6] = [
 	),
 	(
 		"an ordered reader never waits for the track's end",
-		"https://github.com/moq-dev/moq/issues/13077",
+		"https://github.com/moq-dev/moq/issues/13199",
 	),
 	(
 		"an ordered reader never stops for good",
