@@ -3675,9 +3675,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21e4fd03a0e417ddfad7a36bb0da1db851dddea51b7bb3147b226d495012084"
+checksum = "df4c95e731cbcb0cb8f70bd03c8371a1a0ca3a48223a93f2631f198acac0403c"
 dependencies = [
  "bitflags 2.13.2",
  "libc",

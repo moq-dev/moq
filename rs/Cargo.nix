@@ -15904,9 +15904,9 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.3.2";
+        version = "0.3.3";
         edition = "2021";
-        sha256 = "111006ax89mj8wqvpdsixbfiv1fvl46vndksmpgpsh8f7b84y7n2";
+        sha256 = "0g20q358l68zcgr96fi290xcm851f61krl0byyw0rjyb67krak6z";
         libName = "kodecs_v4l";
         dependencies = [
           {
