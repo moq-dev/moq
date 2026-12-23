@@ -1049,8 +1049,9 @@ const EDGE_SLACK: usize = 64;
 /// lowest priority first, as delivery ranks a track (its subscriber's priority, then its
 /// publisher's), and among equals the edge that moved longest ago, so the cost stays with
 /// the session causing it. Each edge first sheds the frames its readers took, then
-/// everything; the one being written keeps its newest frame. The default is unbounded and
-/// costs nothing.
+/// everything; the one being written keeps its newest frame. Where no handler refills a
+/// track, as for a local publisher's, a taken frame is gone for later readers too, so its
+/// session's edges nobody reads go before it. The default is unbounded and costs nothing.
 ///
 /// The session's floors bill here too: before shedding any live edge, a session past its
 /// limit gives up its floors' protection, leaving their groups to eviction.
@@ -1061,9 +1062,25 @@ pub(crate) struct Edges {
 	link: Link,
 }
 
-/// Where a live edge pays in its session's order: its track's rank, lowest first, then the
-/// session's count of edge moves when it last moved, oldest first.
-type EdgeKey = (i64, u64);
+/// Where a live edge pays in its session's order, lowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeKey {
+	turn: Turn,
+	// The track's rank.
+	rank: i64,
+	// The session's count of edge moves when the edge last moved, so the oldest pays first.
+	seq: u64,
+}
+
+/// Which whole-edge pass of a reclaim sheds a live edge, the first one first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+	/// No handler refills the track and nobody reads it: pays before the frames readers took
+	/// of such tracks, which nothing brings back for a later reader.
+	Unread,
+	/// Pays once no taken frame is left.
+	Owed,
+}
 
 struct EdgesInner {
 	limit: u64,
@@ -1081,7 +1098,7 @@ struct EdgesInner {
 	// The tracks whose readers took a frame their groups still hold, in the order their edges
 	// pay, each listed once until a reclaim visits it: what a reclaim's first pass sheds,
 	// without looking at an edge that has nothing taken. A track's entry moves with its
-	// rank and age, under this lock.
+	// rank and age, under this lock. The tracks a handler refills come first.
 	taken: Mutex<BTreeMap<TakenKey, Weak<Track>>>,
 	// Held through a reclaim, so one that finds no taken frame listed never sheds a whole
 	// edge while another is still shedding the taken frames it popped.
@@ -1094,9 +1111,10 @@ struct EdgesInner {
 	started: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// A track's place among its session's edges with taken frames: its [`EdgeKey`], then its
-/// account's id, which keeps two tracks at one key apart.
-type TakenKey = (EdgeKey, Id);
+/// A track's place among its session's edges with taken frames: whether nothing refills it,
+/// its rank and age as in its [`EdgeKey`], then its account's id, which keeps two tracks at one
+/// key apart.
+type TakenKey = (bool, i64, u64, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
@@ -1218,12 +1236,19 @@ impl Edges {
 		used.checked_sub(inner.limit).filter(|excess| *excess > 0)
 	}
 
-	/// Pay the session's excess with its floors' protection, then its live edges in order,
-	/// lowest rank and oldest first, in two passes. The first sheds the frames readers took, which no reader is owed,
-	/// visiting only the edges a reader took one of since a reclaim last visited them. Only
-	/// once none is left does the second shed every frame of an edge (aborting a copy still
-	/// receiving one), which then leaves the order until it grows again. `writer`'s edge,
-	/// being written, instead sheds its older frames in its turn and stays queued.
+	/// Pay the session's excess with its floors' protection, then its live edges, each step
+	/// lowest rank and oldest first and only once the last left nothing to shed:
+	///
+	/// 1. The frames readers took of tracks a handler refills, which cost no reader for good.
+	/// 2. Every frame of the edges nobody reads on tracks nothing refills.
+	/// 3. The frames readers took of those tracks.
+	/// 4. Every frame of any edge.
+	///
+	/// A taken step visits only the edges a reader took a frame of since a reclaim last visited
+	/// them. A whole-edge step aborts a copy still receiving a frame, and the edge then leaves
+	/// the order until it grows again. `writer`'s edge, being written, instead sheds its older
+	/// frames in its turn and stays queued.
+	///
 	/// Takes track locks: call with none held.
 	fn reclaim(&self, writer: &Track) {
 		let Some(inner) = &self.budget else {
@@ -1235,13 +1260,26 @@ impl Edges {
 		let _reclaiming = inner.reclaiming.lock().unwrap_or_else(PoisonError::into_inner);
 		// Floors go first: giving up their protection costs no reader anything now.
 		self.release_floors();
+		self.shed_listed(inner, false);
+		// The writer pays in its turn, or after every queued edge when it has no entry.
+		let mut paid = self.shed_edges(inner, writer, Turn::Unread);
+		self.shed_listed(inner, true);
+		paid |= self.shed_edges(inner, writer, Turn::Owed);
+		if !paid {
+			writer.shed_own(self);
+		}
+	}
+
+	/// Shed the taken frames of the listed tracks while the session is past its budget, only
+	/// those a handler refills unless `all`.
+	fn shed_listed(&self, inner: &EdgesInner, all: bool) {
 		while self.excess().is_some() {
 			let track = {
 				let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
-				let Some((_, track)) = taken.pop_first() else {
+				let Some(first) = taken.first_entry().filter(|first| all || !first.key().0) else {
 					break;
 				};
-				let Some(track) = track.upgrade() else {
+				let Some(track) = first.remove().upgrade() else {
 					continue;
 				};
 				// Unlisted before the shed, so a frame a reader takes during it lists the
@@ -1252,7 +1290,11 @@ impl Edges {
 			};
 			track.shed_taken();
 		}
-		// The writer pays in its turn, or after every queued edge when it has no entry.
+	}
+
+	/// Shed the edges of `turn` in order while the session is past its budget, returning
+	/// whether `writer`'s was among them.
+	fn shed_edges(&self, inner: &EdgesInner, writer: &Track, turn: Turn) -> bool {
 		let mut paid = false;
 		// Each step resumes after the last key, so an entry is visited once. The pass covers
 		// only the edges that last moved before it started: one a publisher moves meanwhile
@@ -1267,18 +1309,33 @@ impl Edges {
 		if let Some(hook) = inner.started.lock().unwrap().take() {
 			hook();
 		}
-		let mut from = Bound::Unbounded;
+		let mut from = Bound::Included(EdgeKey {
+			turn,
+			rank: i64::MIN,
+			seq: 0,
+		});
 		while offers > 0
 			&& self.excess().is_some()
 			&& let Some((key, track, moves)) = self.next(from)
+			&& key.turn == turn
 		{
 			// Moved since the pass started, as has every later edge at its rank.
-			if key.1 >= start {
-				from = Bound::Included((key.0 + 1, 0));
+			if key.seq >= start {
+				from = Bound::Included(EdgeKey {
+					rank: key.rank + 1,
+					seq: 0,
+					..key
+				});
 				continue;
 			}
 			offers -= 1;
 			from = Bound::Excluded(key);
+			// Nothing tells the order as a handler or a reader of the group alone comes, so an
+			// edge is moved out of the unread ones here, once each time it is queued.
+			if turn == Turn::Unread && track.is_read(moves) {
+				self.queue_as(&track, Turn::Owed);
+				continue;
+			}
 			if std::ptr::eq(Arc::as_ptr(&track), writer) {
 				paid = true;
 				writer.shed_own(self);
@@ -1295,9 +1352,7 @@ impl Edges {
 			track.queued.store(false, Ordering::Relaxed);
 			state.shed_edge_all(moves);
 		}
-		if !paid {
-			writer.shed_own(self);
-		}
+		paid
 	}
 
 	/// List `track` as having taken frames to shed, or with `again`, move its entry to its
@@ -1310,16 +1365,16 @@ impl Edges {
 		};
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		let mut listed = track.listed.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = track.id;
 		match (*listed, again) {
 			(Some(key), true) => {
-				taken.remove(&(key, at));
+				taken.remove(&key);
 			}
 			(None, false) => {}
 			_ => return,
 		}
-		let key = (track.rank(), track.seq.load(Ordering::Relaxed));
-		taken.insert((key, at), Arc::downgrade(track));
+		let EdgeKey { rank, seq, .. } = track.key();
+		let key = (!track.refill.any(), rank, seq, track.id);
+		taken.insert(key, Arc::downgrade(track));
 		*listed = Some(key);
 		track.taken.store(true, Ordering::SeqCst);
 		drop(listed);
@@ -1348,13 +1403,19 @@ impl Edges {
 	/// Queue `track`'s live edge at its rank and last move, replacing nothing: an entry it
 	/// left at another rank or move turns stale.
 	fn queue(&self, track: &Arc<Track>) {
+		self.queue_as(track, track.turn());
+	}
+
+	/// [`Self::queue`] in `turn`, which turns an entry in the other stale.
+	fn queue_as(&self, track: &Arc<Track>, turn: Turn) {
 		let Some(inner) = &self.budget else {
 			return;
 		};
 		let mut order = inner.order.lock().unwrap_or_else(PoisonError::into_inner);
 		// Read under the lock a move updates them under, so the two always match.
 		let moves = track.moves.load(Ordering::Relaxed);
-		let key = (track.rank(), track.seq.load(Ordering::Relaxed));
+		track.unread.store(turn == Turn::Unread, Ordering::Relaxed);
+		let key = track.key();
 		order.insert(key, (Arc::downgrade(track), moves));
 		// Each move or rank change leaves its track's earlier entry behind: drop those once
 		// they clearly outnumber the current ones, which costs a constant per change.
@@ -1396,7 +1457,7 @@ impl Edges {
 		}
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(key) = track.listed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-			taken.remove(&(key, track.id));
+			taken.remove(&key);
 		}
 		track.taken.store(false, Ordering::SeqCst);
 	}
@@ -1544,6 +1605,11 @@ pub(super) struct Track {
 	// publisher's: the track's rank in `edges`, as delivery ranks it.
 	subscriber: AtomicI8,
 	publisher: AtomicI8,
+	// Whether any subscriber asks for the track, whatever its priority.
+	subscribed: AtomicBool,
+	// Whether the live edge's entry in its session's order is [`Turn::Unread`], changed only
+	// under the order's lock.
+	unread: AtomicBool,
 	// Whether the live edge has an entry in its session's order, so one that a reclaim shed
 	// queues again once it grows.
 	queued: AtomicBool,
@@ -1552,7 +1618,7 @@ pub(super) struct Track {
 	taken: AtomicBool,
 	// Where the session lists this track among its edges with taken frames, if it does.
 	// Changed only under that list's lock.
-	listed: Mutex<Option<EdgeKey>>,
+	listed: Mutex<Option<TakenKey>>,
 
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
@@ -1566,9 +1632,28 @@ pub(super) struct Track {
 	// without the track lock.
 	spans: Mutex<track::Spans>,
 
-	// Whether a fill handler can refly part of a live group, kept by the track's fills: what
-	// the cache sheds of one is then a performance choice, which it makes more freely.
-	refly: Arc<AtomicBool>,
+	// What the track's fill handlers bring back once shed, kept by the track's fills.
+	refill: Arc<Refill>,
+}
+
+/// What a track's fill handlers bring back once the cache sheds it, read without the track lock.
+#[derive(Default)]
+pub(super) struct Refill {
+	any: AtomicBool,
+	partial: AtomicBool,
+}
+
+impl Refill {
+	/// Record whether `any` handler serves the track's fills, and one of them `partial` groups.
+	pub(super) fn set(&self, any: bool, partial: bool) {
+		self.any.store(any, Ordering::Relaxed);
+		self.partial.store(partial, Ordering::Relaxed);
+	}
+
+	/// Whether a handler fetches a shed group again, as a relay's does from its upstream.
+	fn any(&self) -> bool {
+		self.any.load(Ordering::Relaxed)
+	}
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1786,6 +1871,8 @@ impl Track {
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
+			subscribed: AtomicBool::new(false),
+			unread: AtomicBool::new(false),
 			queued: AtomicBool::new(false),
 			taken: AtomicBool::new(false),
 			listed: Mutex::default(),
@@ -1804,7 +1891,7 @@ impl Track {
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			spans: Mutex::default(),
-			refly: Arc::default(),
+			refill: Arc::default(),
 		})
 	}
 
@@ -1834,15 +1921,16 @@ impl Track {
 		self.spans.try_lock().is_err()
 	}
 
-	/// The flag the track's fills keep [`Self::reflyable`] in.
-	pub(super) fn refly_flag(&self) -> Arc<AtomicBool> {
-		self.refly.clone()
+	/// What the track's fills keep up to date as their handlers come and go.
+	pub(super) fn refill(&self) -> Arc<Refill> {
+		self.refill.clone()
 	}
 
 	/// Whether a fill handler can refly part of a live group: an origin's own, or a relay's
-	/// over a wire that asks for part of one.
+	/// over a wire that asks for part of one. What the cache sheds of one is then a performance
+	/// choice, which it makes more freely.
 	pub(super) fn reflyable(&self) -> bool {
-		self.refly.load(Ordering::Relaxed)
+		self.refill.partial.load(Ordering::Relaxed)
 	}
 
 	/// Leave room for one unsettled batch of writes and the double debt a stale track
@@ -1942,6 +2030,7 @@ impl Track {
 
 	/// The most urgent priority the track's subscribers ask with now, `None` with none.
 	pub(super) fn set_subscriber(self: &Arc<Self>, priority: Option<i8>) {
+		self.subscribed.store(priority.is_some(), Ordering::Relaxed);
 		self.rerank(&self.subscriber, priority.unwrap_or(i8::MIN));
 	}
 
@@ -1966,9 +2055,39 @@ impl Track {
 		i64::from(self.subscriber.load(Ordering::Relaxed)) * 256 + i64::from(self.publisher.load(Ordering::Relaxed))
 	}
 
+	/// The turn the live edge queues in, as far as the track tells: [`Self::is_read`] also
+	/// asks the edge itself.
+	fn turn(&self) -> Turn {
+		match self.refill.any() || self.subscribed.load(Ordering::Relaxed) {
+			true => Turn::Owed,
+			false => Turn::Unread,
+		}
+	}
+
+	/// Where the live edge sits in its session's order, in the turn it was last queued in.
+	fn key(&self) -> EdgeKey {
+		EdgeKey {
+			turn: match self.unread.load(Ordering::Relaxed) {
+				true => Turn::Unread,
+				false => Turn::Owed,
+			},
+			rank: self.rank(),
+			seq: self.seq.load(Ordering::Relaxed),
+		}
+	}
+
 	/// Whether the live edge still sits at `key` after its `moves`th move.
 	fn queued_at(&self, key: EdgeKey, moves: u64) -> bool {
-		self.edge_is(moves) && self.rank() == key.0
+		self.edge_is(moves) && self.key() == key
+	}
+
+	/// Whether a handler refills the track, or a reader follows it or holds the live edge its
+	/// `moves`th move queued. Takes the track lock: call with none held.
+	fn is_read(&self, moves: u64) -> bool {
+		self.turn() == Turn::Owed
+			|| self
+				.track()
+				.is_some_and(|state| state.read().edge_copies(moves).any(group::Handle::owed))
 	}
 
 	/// Pay the session's excess with this track's own live edge, being written: its older

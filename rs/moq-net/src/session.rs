@@ -1691,7 +1691,8 @@ pub struct Limits {
 	/// session sheds its own live edges in delivery's priority order, the lowest-priority
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
-	/// written keeps its newest frame. Defaults to 256 MiB; `None` leaves them unbounded, as
+	/// written keeps its newest frame. A track nothing refills, as one published in process,
+	/// gives up its taken frames only after every such edge nobody reads. Defaults to 256 MiB; `None` leaves them unbounded, as
 	/// a relay does for its trusted peers.
 	///
 	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here

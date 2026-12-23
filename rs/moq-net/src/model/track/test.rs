@@ -16903,6 +16903,77 @@ fn taken_frames_pay_before_owed_ones() {
 	);
 }
 
+/// A high-priority catalog a viewer read, then more unread media than a 25 kB session holds,
+/// returning whether a late viewer still reads the catalog and how many media frames are left.
+/// `refill` serves every track's fills, and `stays` keeps the first viewer subscribed.
+#[cfg(feature = "async")]
+fn catalog_then_media(refill: bool, stays: bool) -> (bool, usize) {
+	const FRAME: usize = 10_000;
+	let pool = cache::Pool::unbounded();
+	let broadcast = session_broadcast(&pool, Some(25_000));
+	let track = |name: &str, priority| {
+		let producer = Producer::new(broadcast.clone(), name, Info::timed().with_priority(priority));
+		let requests = refill.then(|| producer.requests());
+		(producer, requests)
+	};
+	let kept = |producer: &Producer| {
+		let mut group = producer.consume().peek_group(0).expect("the edge stays cached");
+		match group.read_frame().now_or_never() {
+			Some(Ok(Some(_))) => true,
+			Some(Err(Error::Stream(StreamError::Evicted))) => false,
+			// Shed too: the read waits on a handler to bring the frame back.
+			None if refill => false,
+			read => panic!("{read:?}"),
+		}
+	};
+
+	let (mut catalog, _requests) = track("catalog", 100);
+	finished_group(&mut catalog, FRAME);
+	let mut viewer = catalog.subscribe(live_join());
+	let mut group = viewer.assert_group();
+	assert!(matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))));
+	drop(group);
+	let _viewer = stays.then_some(viewer);
+
+	let mut media = [track("a", 0), track("b", 0), track("c", 0), track("d", 0)];
+	// Two media frames past the catalog's exceed the budget once, before any late reader.
+	for (producer, _) in &mut media[..2] {
+		finished_group(producer, FRAME);
+	}
+	assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
+	if !refill {
+		// Every further track pays with the oldest unread one, never the catalog.
+		for (producer, _) in &mut media[2..] {
+			finished_group(producer, FRAME);
+			assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
+		}
+	}
+	let left = media
+		.iter()
+		.filter(|(producer, _)| producer.consume().peek_group(0).is_some() && kept(producer))
+		.count();
+	(kept(&catalog), left)
+}
+
+/// A local publisher past its live-edge budget gives up media nobody reads before the catalog
+/// its viewer took, which nothing upstream could bring back for a later viewer, whether or not
+/// that viewer is still there.
+#[test]
+#[cfg(feature = "async")]
+fn a_local_publisher_keeps_its_catalog_last() {
+	for stays in [true, false] {
+		assert_eq!(catalog_then_media(false, stays), (true, 1), "stays: {stays}");
+	}
+}
+
+/// A copy a handler refills, as a relay's of its client's track is, keeps shedding what its
+/// readers took first: a late viewer has the catalog fetched again.
+#[test]
+#[cfg(feature = "async")]
+fn a_refilled_copy_sheds_its_taken_catalog_first() {
+	assert_eq!(catalog_then_media(true, true), (false, 2));
+}
+
 /// Shedding a received compressed edge whose plain copy a reader started inflates nothing
 /// just to drop it: the plain copy goes with the slices, decoder included, a plain read of
 /// them is evicted, and the edge bills only its fixed bookkeeping after.

@@ -5134,7 +5134,7 @@ impl Handle {
 	}
 
 	/// Whether a reader holds the group, gave it back unread, or may still take it first.
-	fn owed(&self) -> bool {
+	pub(super) fn owed(&self) -> bool {
 		let state = self.state.read();
 		if state.returned.get().is_some_and(kio::Producer::wanted) || self.state.wanted() {
 			return true;

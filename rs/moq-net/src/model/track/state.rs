@@ -3365,7 +3365,7 @@ impl TrackState {
 		let mut new = state.write().ok().expect("a new track is open");
 		new.cache.attach(state.downgrade());
 		let cache = new.cache.clone();
-		new.data.fills.lock().share_refly(cache.refly_flag());
+		new.data.fills.lock().share_refill(cache.refill());
 		new.data.drops.bill = cache.extra();
 		new.data.production.arrivals_bill = cache.extra();
 		new.data.eviction.lost_bill = cache.extra();
@@ -4070,7 +4070,7 @@ impl TrackState {
 
 	/// The copies of the live edge its session queued at its `moves`th move, if it is still
 	/// the edge.
-	pub(super) fn edge_copies(&self, moves: u64) -> impl Iterator<Item = &group::Handle> {
+	pub(in super::super) fn edge_copies(&self, moves: u64) -> impl Iterator<Item = &group::Handle> {
 		self.data
 			.latest_group
 			.filter(|latest| self.cache.edge_is(moves) && self.protects(*latest))

@@ -2550,11 +2550,11 @@ impl Routed {
 }
 
 /// A session at its live-edge budget, for benches: `quiet` edges that moved first, each
-/// holding one frame nobody read, and one edge written a frame at a time, which a reader
+/// refilled by a handler, as a relay's are, and holding one frame nobody read, and one edge written a frame at a time, which a reader
 /// takes as it lands. Each write past the budget reclaims.
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct EdgesBench {
-	pub(super) _quiet: Vec<(Producer, group::Producer)>,
+	pub(super) _quiet: Vec<(Producer, group::Producer, Requests)>,
 	pub(super) written: Producer,
 	pub(super) group: group::Producer,
 	pub(super) reader: group::Consumer,
@@ -2604,13 +2604,14 @@ impl EdgesBench {
 		broadcast: &Arc<broadcast::Info>,
 		name: &str,
 		frame: &bytes::Bytes,
-	) -> (Producer, group::Producer) {
+	) -> (Producer, group::Producer, Requests) {
 		let producer = Producer::new(broadcast.clone(), name, Info::timed());
+		let requests = producer.requests();
 		let mut group = producer.append_next().expect("open");
 		group
 			.write_frame(frame::Frame::new(Self::time(&group), frame.clone()))
 			.expect("open");
-		(producer, group)
+		(producer, group, requests)
 	}
 
 	/// Where `group` starts on a millisecond track, so groups start in key order.

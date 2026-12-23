@@ -837,7 +837,7 @@ fn unread_window_shrinks_with_retained_content() {
 	for mark in [Mark::Held, Mark::Floor] {
 		let pool = bounded(4 << 20);
 		let track = Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		track.refly_flag().store(true, Ordering::Relaxed);
+		track.refill().set(true, true);
 		let mut live = group::Producer::new(group::Info { start: 0 }, track::Info::timed(), track);
 		let handle = live.handle();
 		handle.cache_promote();
