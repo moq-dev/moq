@@ -3822,7 +3822,8 @@ impl Publisher {
 				accepted: false,
 				queued: false,
 				pending: Some(NamespacePending::Writing { _auth: None }),
-				waiter: None,
+				waker: ns.woken.waker(suffix),
+				park: kio::Park::default(),
 			},
 		);
 		Ok(Refused::No)
@@ -3971,38 +3972,40 @@ impl Publisher {
 			let Some(request) = requests.get_mut(&suffix) else {
 				continue;
 			};
-			// Kept on the request, so its registrations outlive this pass.
-			let request_waiter = request
-				.waiter
-				.get_or_insert_with(|| kio::Waiter::new(woken.waker(suffix.clone())));
-			let written = request.stream.writer.poll_flush(request_waiter);
-			if matches!(&written, Poll::Ready(Ok(())))
-				&& matches!(request.pending, Some(NamespacePending::Writing { .. }))
-			{
-				let deadline = now.saturating_add(ADVERTISE_TIMEOUT);
-				request.pending = Some(NamespacePending::Answer(deadline));
-				inflight.push_back((deadline, suffix.clone()));
-			}
-			let answer = match written {
-				Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-				Poll::Ready(Ok(())) if request.answer.is_some() => Poll::Ready(Ok(request.answer.take())),
-				_ => loop {
-					let answer = request.messages.poll_next(&mut request.stream.reader, request_waiter);
-					match answer {
-						Poll::Ready(Ok(Some(_))) if request.answer.is_some() => {
-							break Poll::Ready(Err(request.messages.failed(Error::UnexpectedMessage)));
+			// Parked on the request, so its registrations outlive this pass while it waits.
+			let cx = std::task::Context::from_waker(&request.waker);
+			let answer = request.park.poll(&cx, |waiter| {
+				let written = request.stream.writer.poll_flush(waiter);
+				if matches!(&written, Poll::Ready(Ok(())))
+					&& matches!(request.pending, Some(NamespacePending::Writing { .. }))
+				{
+					let deadline = now.saturating_add(ADVERTISE_TIMEOUT);
+					request.pending = Some(NamespacePending::Answer(deadline));
+					inflight.push_back((deadline, suffix.clone()));
+				}
+				match written {
+					Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+					Poll::Ready(Ok(())) if request.answer.is_some() => Poll::Ready(Ok(request.answer.take())),
+					_ => loop {
+						let answer = request.messages.poll_next(&mut request.stream.reader, waiter);
+						match answer {
+							Poll::Ready(Ok(Some(_))) if request.answer.is_some() => {
+								break Poll::Ready(Err(request.messages.failed(Error::UnexpectedMessage)));
+							}
+							Poll::Ready(Ok(Some(framed)))
+								if written.is_pending() && framed.0 == ietf::RequestOk::ID =>
+							{
+								// An early OK must not admit another update or replacement behind
+								// this blocked write. Keep one, while still reading peer terminals.
+								request.answer = Some(framed);
+							}
+							answer => break answer,
 						}
-						Poll::Ready(Ok(Some(framed))) if written.is_pending() && framed.0 == ietf::RequestOk::ID => {
-							// An early OK must not admit another update or replacement behind
-							// this blocked write. Keep one, while still reading peer terminals.
-							request.answer = Some(framed);
-						}
-						answer => break answer,
-					}
-				},
-			};
+					},
+				}
+			});
 			if let Poll::Ready(answer) = answer {
-				// The rest stay woken for the next pass.
+				// The rest stay woken for the next pass, and so does this one, whose park let go.
 				woken.suffixes.lock().unwrap().append(&mut suffixes);
 				let answer = answer.and_then(|answer| {
 					if answer.is_some() && request.pending.is_none() {
@@ -8780,7 +8783,9 @@ struct NamespaceRequest {
 	/// The one message still writing or awaiting an answer.
 	pending: Option<NamespacePending>,
 	/// Marks this request woken when its stream can write or has an answer.
-	waiter: Option<kio::Waiter>,
+	waker: std::task::Waker,
+	/// Keeps `waker` registered on the stream between passes.
+	park: kio::Park,
 }
 
 /// A message's answer deadline begins only once its bytes reach the transport.
