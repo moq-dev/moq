@@ -2,6 +2,7 @@ use anyhow::Context;
 use moq_mux::container::{flv, fmp4, mp4, ts};
 
 mod file;
+mod sniff;
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -1269,6 +1270,8 @@ struct Identity {
 /// The input read so far, and the import's counters logged as they move.
 struct Reader<R> {
 	started: bool,
+	/// Fails the import when its opening bytes are another format.
+	sniffer: sniff::Sniffer,
 	input: R,
 	buffer: bytes::BytesMut,
 	// Counters reported so far, so only the change is logged. A live feed is
@@ -1303,6 +1306,7 @@ async fn decode(
 		linger,
 		sections,
 	} = publication;
+	let sniffer = sniff::Sniffer::new(&decoder);
 	let mut identity = Identity {
 		decoder,
 		catalog,
@@ -1313,6 +1317,7 @@ async fn decode(
 	};
 	let mut reader = Reader {
 		started: false,
+		sniffer,
 		input,
 		// An empty BytesMut grows to only 64 bytes and clearing it keeps that capacity.
 		// Stdin dispatches every read to a blocking thread, so those tiny reads can
@@ -1345,7 +1350,8 @@ async fn decode(
 			break Err(err);
 		}
 	};
-	identity.end(result, &mut reader.log, linger, stop).await
+	let ended = identity.end(result, &mut reader.log, linger, stop).await;
+	ended.map_err(|err| reader.sniffer.explain(err))
 }
 
 impl Identity {
@@ -1369,6 +1375,7 @@ impl Identity {
 					return Ok(None); // EOF
 				}
 				reader.started = true;
+				reader.sniffer.push(&reader.buffer)?;
 				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}
