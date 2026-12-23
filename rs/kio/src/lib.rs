@@ -16,10 +16,6 @@
 //! clone-able handles, bounded or unbounded, with separate wake lists for the
 //! push and pop sides.
 //!
-//! [`log`] is an append-only log whose readers take committed entries by index
-//! without a lock by default. Disable the `unsafe` feature to use a mutex and
-//! reference-counted entries throughout the log instead.
-//!
 //! [`Bridge`] lets many waiters poll one `Context`-based handle, the inverse of [`Park`].
 //!
 //! [`coop`] bounds the passes a loop makes per poll, so one that always finds
@@ -53,6 +49,8 @@
 
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
+// The test harness names `log`'s own tests from the crate root.
+#![cfg_attr(test, expect(deprecated, reason = "log stays tested until 0.8 removes it"))]
 // Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
 // Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
@@ -75,6 +73,7 @@ mod waiter;
 
 pub mod clock;
 pub mod coop;
+#[deprecated(note = "removed in kio 0.8: keep the entries behind a lock of your own")]
 #[cfg_attr(not(feature = "unsafe"), path = "log/safe.rs")]
 pub mod log;
 #[cfg(feature = "model")]

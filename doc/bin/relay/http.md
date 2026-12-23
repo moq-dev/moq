@@ -48,7 +48,9 @@ Key metrics to watch and alert on:
 - **Traffic & sessions**: payload bytes/frames/groups, `moq_relay_sessions_connected{tier,state="active"|"idle"}`, `moq_relay_wire_tx_bytes_total` / `rx`, `moq_relay_wire_lost_bytes_total`, and `moq_relay_stale_bytes_total` (dropped past latency budget).
 - **Cache**: `moq_relay_cache_used_bytes`, `moq_relay_cache_pinned_bytes`, and `moq_relay_cache_capacity_bytes`.
 - **Health & errors**: `moq_relay_accept_failures_total`, `moq_relay_sessions_refused_total{reason}`, `moq_relay_sessions_failed_total{kind}`, `moq_relay_draining_sessions`, and `moq_relay_panics_total`.
+- **TLS certificates**: `moq_relay_tls_certificate_not_after_seconds{listener,index,name}` is each served certificate's expiry in Unix seconds, and `moq_relay_tls_reload_failures_total{listener}` counts reloads that failed and kept the old certificate. `listener` is `quic`, `https`, or `cluster` (`tcp` when TLS over TCP runs without QUIC), and `index` is the certificate's place in the config. An expired certificate is still served, with a warning in the log. Alert before expiry with `moq_relay_tls_certificate_not_after_seconds - time() < 7 * 86400`. The counter follows file changes, not rotations: writing files in place, or the certificate and key one at a time, can count failures before the reload succeeds. Certificates an embedder's custom resolver serves are not listed.
 - **Flow control & routing**: `moq_relay_credit_stalls_total`, `moq_relay_cwnd_blocked_microseconds_total`, and `moq_relay_route_*` counters for cluster health.
+- **Build**: `moq_relay_build_info{version}` is always `1`; join on it to compare versions during a rollout.
 
 ### GET /sessions
 
@@ -57,6 +59,16 @@ Lists live sessions on this node. Filter with query parameters matching auth req
 ```bash
 curl 'http://127.0.0.1:9101/sessions?prefix=demo'
 ```
+
+Each established session carries its transport's counters under `stats`, which `/metrics` never breaks out per session (other fields trimmed here):
+
+```json
+{ "sessions": [{ "id": "00ff", "path": "/demo", "stats": { "sampled_seconds_ago": 0.08, "rtt_seconds": 0.025, "estimated_send_rate": 8000000, "bytes_sent": 48210, "bytes_received": 1932, "bytes_lost": 0, "packets_sent": 61, "packets_received": 40, "packets_lost": 0, "streams_evicted": 0, "credit_stalls": 0, "credit_stalled_seconds": 0.0, "datagrams_unrouted": 0 } }] }
+```
+
+- Counters are totals since the session connected, and `estimated_send_rate` is bits per second.
+- A missing field is one the transport does not report, not a zero. `stats` is missing until the session is established and once it closed.
+- A listing returns the latest sample and requests a new one, so the first read of a session can be old. Check `sampled_seconds_ago`, or list again after 100 ms.
 
 ### POST /sessions/revalidate
 

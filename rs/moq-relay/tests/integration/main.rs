@@ -32,6 +32,9 @@ mod drain;
 mod drain_dialed;
 mod egress;
 mod embed;
+// `kio::clock::sim::Replay` seeds each case through glibc's `getrandom`.
+#[cfg(all(feature = "test-support", target_os = "linux", target_env = "gnu"))]
+mod fault_schedules;
 #[cfg(feature = "test-support")]
 mod federation;
 #[cfg(feature = "test-support")]
@@ -62,10 +65,16 @@ mod startup;
 #[cfg(feature = "test-support")]
 mod stats_cache;
 mod tenant_matrix;
+// Rotations are awaited through the OS file watcher, whose timing only Linux keeps short.
+#[cfg(target_os = "linux")]
+mod tls_metrics;
 #[cfg(feature = "test-support")]
 mod transport_peer_history;
 mod upstream_links;
 mod wire_stats;
+
+#[cfg(all(feature = "test-support", target_os = "linux", target_env = "gnu"))]
+kio::clock::sim::replayable!();
 
 /// A certificate handle for a web stack, which only reads it to publish fingerprints.
 fn certificates() -> moq_tokio::tls::Certificates {
@@ -103,8 +112,11 @@ fn timed() -> moq_net::track::Info {
 }
 
 /// A self-signed `localhost` certificate on disk, returning its certificate and key paths.
+///
+/// Ed25519, whose signatures never vary in length as ECDSA's do: a handshake a byte longer moves
+/// a simulated schedule, which then no longer replays.
 fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
 	params.serial_number = Some(1u64.into());
 	let cert = params.self_signed(&key).expect("self-signed cert");

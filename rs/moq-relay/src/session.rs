@@ -11,14 +11,15 @@ use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use moq_auth::{Peer, Request, Role, Transport};
 use moq_net::Prefix;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{DurationSecondsWithFrac, serde_as};
 
 /// The live sessions on this node, cloned into every connection and the
 /// internal listener.
@@ -47,7 +48,12 @@ struct Entry {
 
 enum Phase {
 	Admitted,
-	Established(Arc<activity::Live>),
+	Established {
+		/// Weak, so the table never keeps a finished session's transport open.
+		session: Weak<moq_net::Session>,
+		/// Absent when nothing took [`Relay::activity`](crate::Relay::activity) first.
+		observed: Option<Arc<activity::Live>>,
+	},
 	Closed(Wall),
 }
 
@@ -88,7 +94,12 @@ pub struct Registration {
 
 impl Sessions {
 	fn unindex(&mut self, key: u64, phase: Phase) -> Option<moq_net::stats::Changes> {
-		let Phase::Established(live) = phase else { return None };
+		let Phase::Established {
+			observed: Some(live), ..
+		} = phase
+		else {
+			return None;
+		};
 		let keys = self.roots.get_mut(&live.root)?;
 		keys.remove(&key);
 		if keys.is_empty() {
@@ -163,22 +174,35 @@ impl Registry {
 	}
 
 	/// The sessions matching `filter`, as the list route returns them.
+	///
+	/// Reads each live session's latest transport sample without waiting for a new one, and
+	/// asks its driver to refresh it for the next call.
 	pub fn list(&self, filter: &Filter) -> Vec<View> {
-		self.inner
+		// Sample after releasing the lock: a read takes the session's own lock, and
+		// dropping the upgraded handle can be what closes the session.
+		let matched: Vec<_> = self
+			.inner
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.entries
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
 			.map(|entry| {
-				View::from_session(
-					&entry.request,
-					entry.started,
-					match entry.phase {
-						Phase::Closed(at) => Some(at),
-						_ => None,
-					},
-				)
+				let (session, closed) = match &entry.phase {
+					Phase::Admitted => (None, None),
+					Phase::Established { session, .. } => (Some(session.clone()), None),
+					Phase::Closed(at) => (None, Some(*at)),
+				};
+				(View::from_session(&entry.request, entry.started, closed), session)
+			})
+			.collect();
+		matched
+			.into_iter()
+			.map(|(mut view, session)| {
+				view.stats = session
+					.and_then(|session| session.upgrade())
+					.map(|session| Stats::new(session.stats()));
+				view
 			})
 			.collect()
 	}
@@ -505,7 +529,8 @@ impl IntoResponse for Error {
 }
 
 /// One live session as the list route returns it: a subset of the request the server
-/// saw, never its credentials (`query` and `token`), plus its admission and close times.
+/// saw, never its credentials (`query` and `token`), plus its admission and close times
+/// and its transport stats.
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -539,6 +564,8 @@ pub struct View {
 	/// When supervision observed the session closed, as unix seconds, absent while open.
 	#[serde_as(as = "Option<kio::clock::serde::UnixSeconds>")]
 	pub closed: Option<Wall>,
+	/// The latest transport sample, absent until the session is established and once it closed.
+	pub stats: Option<Stats>,
 }
 
 impl View {
@@ -557,6 +584,71 @@ impl View {
 			identity: request.identity.clone(),
 			started,
 			closed,
+			stats: None,
+		}
+	}
+}
+
+/// One session's transport counters since it connected, as its driver last sampled them.
+///
+/// An absent field is one the transport does not report, not a zero. See
+/// [`moq_net::session::Stats`] for what each one measures.
+#[serde_as]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// How old the sample was when listed. Listing asks for a new one rather than waiting,
+	/// so the first read of an idle session can be old. `datagrams_unrouted` is always current.
+	#[serde_as(as = "DurationSecondsWithFrac<f64>")]
+	#[serde(rename = "sampled_seconds_ago")]
+	pub age: Duration,
+	/// Smoothed round-trip time, in seconds on the wire.
+	#[serde_as(as = "Option<DurationSecondsWithFrac<f64>>")]
+	#[serde(rename = "rtt_seconds")]
+	pub rtt: Option<Duration>,
+	/// The congestion controller's send estimate, in bits per second.
+	pub estimated_send_rate: Option<u64>,
+	/// Bytes sent, including retransmissions and overhead.
+	pub bytes_sent: Option<u64>,
+	/// Bytes received, including duplicates and overhead.
+	pub bytes_received: Option<u64>,
+	/// Bytes detected as lost.
+	pub bytes_lost: Option<u64>,
+	/// Transport datagrams sent.
+	pub packets_sent: Option<u64>,
+	/// Transport datagrams received.
+	pub packets_received: Option<u64>,
+	/// Transport datagrams detected as lost.
+	pub packets_lost: Option<u64>,
+	/// Receive streams evicted because incomplete messages exhausted the receive window.
+	pub streams_evicted: Option<u64>,
+	/// Times sending blocked with all the peer's connection-level credit spent.
+	pub credit_stalls: Option<u64>,
+	/// Total time spent in `credit_stalls`, in seconds on the wire.
+	#[serde_as(as = "Option<DurationSecondsWithFrac<f64>>")]
+	#[serde(rename = "credit_stalled_seconds")]
+	pub credit_stalled: Option<Duration>,
+	/// MoQ datagrams received that matched no subscription.
+	pub datagrams_unrouted: Option<u64>,
+}
+
+impl Stats {
+	fn new(stats: moq_net::session::Stats) -> Self {
+		Self {
+			age: kio::clock::now().saturating_duration_since(stats.at),
+			rtt: stats.rtt,
+			estimated_send_rate: stats.estimated_send_rate.map(|rate| rate.as_bps()),
+			bytes_sent: stats.bytes_sent,
+			bytes_received: stats.bytes_received,
+			bytes_lost: stats.bytes_lost,
+			packets_sent: stats.packets_sent,
+			packets_received: stats.packets_received,
+			packets_lost: stats.packets_lost,
+			streams_evicted: stats.streams_evicted,
+			credit_stalls: stats.credit_stalls,
+			credit_stalled: stats.credit_stalled,
+			datagrams_unrouted: stats.datagrams_unrouted,
 		}
 	}
 }

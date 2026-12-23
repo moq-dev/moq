@@ -20,6 +20,7 @@ harness_browser_tests := '''
     ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
+    ./decoder-recovery.browser.ts
     ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
@@ -130,6 +131,12 @@ smoke *args:
 # Paint a short-side transcode rung from a coded portrait through moq-watch.
 portrait:
     ./portrait/run.sh
+
+# Transcode live broadcasts between real gateways and grade what comes out. With no rows, the
+# three that need no GPU. See transcode/README.md.
+[positional-arguments]
+transcode *rows:
+    ./transcode/run.sh "$@"
 
 # Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
 cc608:
@@ -393,6 +400,10 @@ route-bench:
 # Race a lite-07 relay's session tasks in seeded orders from a fresh replayable seed.
 route-race:
     bash ../sh/local.sh bash route-race.sh
+
+# Run fault schedules against a simulated cluster from a fresh replayable seed.
+fault-schedules:
+    bash ../sh/local.sh bash fault-schedules.sh
 
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which

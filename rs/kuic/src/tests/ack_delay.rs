@@ -209,13 +209,19 @@ fn ack_never_displaces_a_full_datagram() {
 /// Full DATAGRAMs leave the peer's ACK-only packets pending until its PING needs an ACK.
 #[test]
 fn ping_ack_covers_deferred_lazy_ack() {
-	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config());
+	// Keep the ACK-only phase shorter than half the server's probe interval. A bundled
+	// liveness PING would solicit the very ACK this test defers until the explicit PING.
+	const COUNT: usize = 256;
+	let (mut client, mut server) = (client_config(), server_config());
+	// One no shorter than the idle timeout would be replaced by a shorter one.
+	(client.transport.idle_timeout, server.transport.idle_timeout) = (None, None);
+	server.transport.limits.ping_interval = Some(4 * COUNT as u32 * DEFAULT_DELAY);
+	let mut pair = Pair::new(Default::default(), server);
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client);
 	pair.drive();
 	pair.server.capture_inbound_packets = true;
 	let acks = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
 	// Cross the lazy threshold and let skipped packet numbers grow the ACK across ranges.
-	const COUNT: usize = 256;
 	for _ in 0..COUNT {
 		let max = pair.client_datagrams(client_ch).max_size().unwrap();
 		pair.client_datagrams(client_ch)

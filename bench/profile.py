@@ -37,6 +37,11 @@ FREQUENCY = 999
 # per-thread ring buffers exceed the locked-memory limit unless paranoid is -1.
 SETUP = "sudo sysctl -w kernel.perf_event_paranoid=-1"
 SNAPSHOTS = ["before", "steady-start", "steady-end", "teardown"]
+# How long an idle workload's connection count must hold before it is measured, and the churn
+# window at the end of that. RSS is flat 3 s after the last connect; past the relay's 10 s idle
+# timeout, every connection counted has also proven itself alive.
+SETTLE = 15
+IDLE_WINDOW = 5
 
 
 class Ambiguous(ValueError):
@@ -425,6 +430,63 @@ def snapshot(pid, directory, labels, delay, interval, settled=None):
             log.write(f"{label}\t{at}\n")
 
 
+def resident(pid):
+    """RSS from walking the page tables; /proc status batches its counters per CPU, off by megabytes."""
+    rollup = (Path("/proc") / str(pid) / "smaps_rollup").read_text()
+    return int(re.search(r"^Rss:\s+(\d+) kB$", rollup, re.M).group(1)) * 1024
+
+
+def established(stats):
+    """The generator's (timestamp_ms, live connection count) samples, without a line it is still writing."""
+    lines = stats.read_text().splitlines(keepends=True) if stats.exists() else []
+    rows = [json.loads(line) for line in lines if line.endswith("\n")]
+    return [(row["timestamp_ms"], row["connections"]["established"]) for row in rows]
+
+
+def held(samples):
+    """The latest connection count, when it was reached, and the seconds since; none yet is no hold."""
+    if not samples or not samples[-1][1]:
+        return 0, None, 0
+    at, count = samples[-1]
+    since = at
+    for earlier, value in reversed(samples):
+        if value != count:
+            break
+        since = earlier
+    return count, since, (at - since) / 1000
+
+
+def idle(pid, directory, stats, url, dumps=None):
+    """Measure the relay once the last connect has settled, over the connections it really holds.
+
+    With DUMPS, the heap snapshot directory, also bound a churn window ending at the measurement.
+    """
+    path = directory / "idle.json"
+    report = json.loads(path.read_text())
+    # The ramp is 10 s; a count still moving a minute later never settles.
+    deadline = time.monotonic() + 60 + SETTLE
+    dumped = None
+    while (hold := held(established(stats)))[2] < SETTLE:
+        count, since, seconds = hold
+        if time.monotonic() > deadline:
+            raise ValueError(f"the connection count never held for {SETTLE} s (last {count})")
+        # A late connect starts a new hold, whose window must not count that handshake as churn.
+        if dumps and seconds >= SETTLE - IDLE_WINDOW and dumped != since:
+            snapshot(pid, dumps, ["steady-start"], 0, 0)
+            dumped = since
+        time.sleep(0.25)
+    # Ahead of the dump and the session list, which both allocate.
+    report["rss_bytes"]["steady-end"] = resident(pid)
+    if dumps:
+        snapshot(pid, dumps, ["steady-end"], 0, 0)
+    live, (count, _, seconds) = sessions(url), held(established(stats))
+    if live != count or seconds < SETTLE:
+        raise ValueError(f"connections changed while measuring: the relay holds {live}, the generator {count}")
+    rss = report["rss_bytes"]
+    report.update(connections=live, rss_bytes_per_connection=(rss["steady-end"] - rss["before"]) / live)
+    path.write_text(json.dumps(report, indent=2) + "\n")
+
+
 def jeprof(binary, dump, *args):
     return subprocess.run(["jeprof", *args, str(binary), str(dump)], capture_output=True, text=True, check=True).stdout
 
@@ -439,12 +501,18 @@ def total(binary, dump, *args):
     """jeprof's total for one sample type, scaled up from jemalloc's sampled allocations."""
     output = jeprof(binary, dump, "--text", "--show_bytes", *args)
     if not (match := re.search(r"^Total: (\d+)", output, re.M)):
+        # It prints none when the base cancels every sample, as an idle relay's window may.
+        if any(arg.startswith("--base=") for arg in args):
+            return 0
         raise ValueError(f"jeprof printed no total for {dump}:\n{output}")
     return int(match.group(1))
 
 
-def heap(binary, directory):
-    """Report retained bytes at each snapshot and allocation churn across the steady window."""
+def heap(binary, directory, connections=None):
+    """Report retained bytes at each snapshot and allocation churn across the steady window.
+
+    With CONNECTIONS, the count an idle workload held, also report what each one retained.
+    """
     times = dict(line.split("\t") for line in (directory / "snapshots.tsv").read_text().splitlines())
     if missing := [label for label in SNAPSHOTS if label not in times]:
         raise ValueError(f"missing heap snapshots: {', '.join(missing)}")
@@ -452,16 +520,17 @@ def heap(binary, directory):
     seconds = (int(times["steady-end"]) - int(times["steady-start"])) / 1e9
     base = f"--base={dump['steady-start']}"
     churn = collapsed(binary, dump["steady-end"], "--alloc_space", base)
-    if not RESOLVED.search(churn):
+    grown = f"--base={dump['before']}"
+    growth = collapsed(binary, dump["steady-end"], "--inuse_space", grown) if connections else None
+    # An idle relay may allocate nothing in the window; what its connections hold must still resolve.
+    if not RESOLVED.search(churn if growth is None else growth):
         raise ValueError(
             "no allocation stack has resolved MoQ frames; build with the profiling profile and frame pointers"
         )
     (directory / "churn.folded").write_text(churn)
     (directory / "retained.folded").write_text(collapsed(binary, dump["steady-end"], "--inuse_space"))
     # What the load left behind once its sessions closed: a leak candidate when it grows.
-    (directory / "teardown.folded").write_text(
-        collapsed(binary, dump["teardown"], "--inuse_space", f"--base={dump['before']}")
-    )
+    (directory / "teardown.folded").write_text(collapsed(binary, dump["teardown"], "--inuse_space", grown))
     result = {
         "version": 1,
         "window_s": seconds,
@@ -470,6 +539,12 @@ def heap(binary, directory):
         "churn_allocs_per_s": total(binary, dump["steady-end"], "--alloc_objects", base) / seconds,
         "scope": "jemalloc's sampled estimate (lg_prof_sample); churn spans the steady window",
     }
+    if growth is not None:
+        (directory / "growth.folded").write_text(growth)
+        result["connections"] = connections
+        result["heap_bytes_per_connection"] = (
+            result["retained_bytes"]["steady-end"] - result["retained_bytes"]["before"]
+        ) / connections
     (directory / "heap.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
@@ -496,9 +571,19 @@ def main():
     dumps.add_argument("--delay", type=float, default=0)
     dumps.add_argument("--interval", type=float, default=0)
     dumps.add_argument("--settled", help="the relay's /sessions URL, to wait until it holds no session")
+    baseline = commands.add_parser("baseline", help="record the RSS of PID in DIRECTORY before an idle workload dials")
+    baseline.add_argument("pid", type=int)
+    baseline.add_argument("directory", type=Path)
+    hold = commands.add_parser("idle", help="measure PID against its baseline once its connections settle")
+    hold.add_argument("pid", type=int)
+    hold.add_argument("directory", type=Path)
+    hold.add_argument("stats", type=Path, help="the generator's --output")
+    hold.add_argument("sessions", help="the relay's /sessions URL, which counts the connections it holds")
+    hold.add_argument("--heap", type=Path, help="also dump the steady heap snapshots here")
     report = commands.add_parser("heap", help="report the snapshots in DIRECTORY against BINARY")
     report.add_argument("binary", type=Path)
     report.add_argument("directory", type=Path)
+    report.add_argument("--idle", type=Path, help="the idle.json holding the connection count to divide by")
     args = parser.parse_args()
     try:
         if args.command == "check":
@@ -509,8 +594,13 @@ def main():
             cpu(args.pid, args.delay, args.duration, args.directory)
         elif args.command == "snapshot":
             snapshot(args.pid, args.directory, args.labels, args.delay, args.interval, args.settled)
+        elif args.command == "baseline":
+            rss = {"rss_bytes": {"before": resident(args.pid)}}
+            (args.directory / "idle.json").write_text(json.dumps(rss) + "\n")
+        elif args.command == "idle":
+            idle(args.pid, args.directory, args.stats, args.sessions, args.heap)
         else:
-            heap(args.binary, args.directory)
+            heap(args.binary, args.directory, json.loads(args.idle.read_text())["connections"] if args.idle else None)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"profile: {error}\n")
 

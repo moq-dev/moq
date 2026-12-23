@@ -39,7 +39,7 @@ const watch = {
 				error: new Signal(undefined),
 			},
 		},
-		out: { stalled: new Signal(video) },
+		out: { stalled: new Signal(video), error: new Signal(undefined) },
 	},
 	broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
 	get paused() {

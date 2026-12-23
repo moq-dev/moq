@@ -25,11 +25,18 @@ Context: today `moq-relay` publishes one global `<prefix>/node/<node>` broadcast
   - Ensure this node's stats view under `<prefix>/.stats/...` remains read-only (no session can publish over this node's stats) and excluded from media totals.
 - **Registry cardinality bounds (`rs/moq-net/src/stats.rs`, `rs/moq-stats/src/produce.rs`, `rs/moq-relay/src/stats.rs`)**:
   - Bound per-broadcast entry cardinality inside `moq_net::stats::Registry` automatically via per-prefix entry caps with parent-prefix overflow rollup (matching `moq.pro`'s prefix-level rollup model), so ephemeral trailing path segments cannot grow memory or blow past the 32 MiB stats frame limit while keeping tier/prefix totals exact and monotonic with minimal config.
+- **Security scan (2026-12-15)**: build a level's view only when someone reads it, as [stats-root-views](/quest/0.22.0/oss-scan/stats-root-views.md) does for `stats.roots`. A bucket whose track ended can start again under a new epoch at any depth (ANT-2026-2X7Z6BIO).
 - **Verification**:
   - Unit and integration tests in `rs/moq-net`, `rs/moq-stats`, and `rs/moq-relay` verifying (1) a session scoped to `<prefix>` reads only `<prefix>`'s broadcasts through `<prefix>/.stats/...` and cannot read unauthorized subpaths or publish over this node's stats, (2) per-level `.stats` does not shadow sibling subtrees under `<prefix>/.stats` (such as `<prefix>/.stats/fn/...`) or other nodes' stats (`<prefix>/.stats/node/<other>`) when an embedder admits peers or uplinks under a root or sub-root, and (3) ephemeral high-cardinality subpaths stay bounded in `Registry` and frames via parent-prefix overflow rollup without losing total traffic counts.
   - Update `doc/concept/stats.md` and `doc/bin/relay/config.md` for the `0.23` layout and removal of `stats.roots`, and mark the PR title with `!` documenting migration from global `.stats`/`stats.roots`.
 
 Public API & wire: breaking in `0.23` (`phase = "breaking"`): removes `stats.roots` and replaces the global `.stats/node/<node>` layout with opt-in per-level `<prefix>/.stats/...` views, plus automatic per-prefix entry cap and parent-prefix overflow rollup in `moq_net::stats::Registry`.
+
+Include in the commit message and the PR description:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-2X7Z6BIO.
+```
 
 ## Closes
 

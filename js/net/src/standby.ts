@@ -184,8 +184,13 @@ export class Feed {
 		const drain = async (group: Meta.Group) => {
 			try {
 				for (;;) {
-					const header = await group.nextHeader();
-					if (!header || this.#closed) return;
+					const header = await group.nextFrame();
+					if (this.#closed) return;
+					if (!header) {
+						// A timing publisher may list no frames, but every finished group has a first.
+						if (group.index === 0) report(group.start, 0);
+						return;
+					}
 					report(group.start, group.index - 1);
 				}
 			} catch {

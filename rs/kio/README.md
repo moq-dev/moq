@@ -13,8 +13,7 @@ macros.
 
 Every wait is a `poll_*` method first, so the default build compiles no `async` code;
 the `async` feature adds `async fn` wrappers that await them. Producers and consumers share state and park on predicates over it,
-alongside a FIFO queue, an append-only log with lock-free reads by default, and
-a poll-driven task set. `clock` is the time those waits run on, and its `sim` feature
+alongside a FIFO queue and a poll-driven task set. `clock` is the time those waits run on, and its `sim` feature
 runs a test on a deterministic executor whose time jumps instead of sleeping. The
 `model` feature checks a pure state machine by visiting every state it can reach. For
 example (`cargo add --dev kio --features sim`):
@@ -30,7 +29,7 @@ kio::clock::sim::run(async {
 });
 ```
 
-With `default-features = false`, the log uses a mutex and reference-counted
+With `default-features = false`, the deprecated `log` uses a mutex and reference-counted
 entries. The default `unsafe` feature also enables the Linux exact-replay hook. Without it,
 `sim` still supports seeded runs, but excludes `Replay` and `replayable!`.
 

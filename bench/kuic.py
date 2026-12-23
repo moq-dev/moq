@@ -46,11 +46,17 @@ NEGOTIATED_SUFFIX = re.compile(r"_negotiated4?(?:_backup)?(?=\[|$)")
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then reported like any other row.
 CONTROLS = {
-    "streams.rs::schedule::": ("rs/kuic/src/connection/streams/schedule.rs",),
+    "streams.rs::schedule::": (
+        "rs/kuic/src/connection/streams/schedule.rs",
+        "rs/kuic/benches/streams.rs",
+    ),
     "sent_packets.rs::": (
         "rs/kuic/src/connection/sent_packets.rs",
+        # Each sent packet stores its stream metadata inline.
+        "rs/kuic/src/frame.rs",
         "rs/kuic/src/connection/slots.rs",
         "rs/kuic/src/connection/spaces.rs",
+        "rs/kuic/benches/sent_packets.rs",
     ),
 }
 # What builds every bench: dependencies, the release profile (LTO, codegen units), the toolchain, and the count.
@@ -59,8 +65,16 @@ BUILD_INPUTS = (
     "Cargo.toml",
     "rust-toolchain.toml",
     "flake.lock",
+    ".cargo/config.toml",
+    "flake.nix",
     "rs/kuic/Cargo.toml",
     "sh/rs/instructions.sh",
+)
+BUILD_DIRS = (
+    "rs/kio/",
+    "rs/kongest/",
+    "rs/moq-crypto/",
+    "rs/workspace-hack/",
 )
 
 # Where a binary's pages land moved cycles per instruction by up to 9%, and refills by up to 12%,
@@ -160,7 +174,7 @@ def bench_only(paths):
 
 def touched_controls(paths):
     """The control prefixes whose code, or the build that compiles it, the change touched."""
-    if any(path in BUILD_INPUTS for path in paths):
+    if any(path in BUILD_INPUTS or path.startswith(BUILD_DIRS) for path in paths):
         return set(CONTROLS)
     return {prefix for prefix, sources in CONTROLS.items() if any(source in paths for source in sources)}
 
@@ -897,6 +911,7 @@ def main(argv=None):
     parser.add_argument("--repetitions", type=int, default=10, help="perf stat runs of each copy and row (default 10)")
     parser.add_argument("--cpu", type=int, help="the CPU every hardware run pins to (default: the last of the fastest)")
     parser.add_argument("--out", type=Path, help="also write the Markdown here")
+    parser.add_argument("--landing-report", type=Path, help="write count results for the landing workflow")
     args = parser.parse_args(argv)
     if args.copies < 2 or args.repetitions < 3:
         parser.error("an A/A needs at least 2 copies a side and 3 repetitions")
@@ -955,6 +970,24 @@ def main(argv=None):
         if args.out:
             args.out.write_text(text)
         misses = len(missed) + hardware_misses + sum(c[5] for c in relays)
+        if args.landing_report:
+            # A missing report distinguishes a refused count from a measured control miss.
+            args.landing_report.write_text(
+                json.dumps(
+                    {
+                        "head": sides.head,
+                        "base": sides.base,
+                        "rows": [
+                            {"name": local(r.name), "base": r.base, "head": r.head, "miss": r.miss}
+                            for r in counted
+                            if r.rose or r.miss
+                        ],
+                        "functions": [
+                            (title, changes) for title, changes in attribution if title.startswith("Instructions")
+                        ],
+                    }
+                )
+            )
         if misses:
             log(f"{misses} figure(s) outside their bound")
             return 1

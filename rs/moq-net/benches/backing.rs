@@ -411,28 +411,11 @@ fn backing(mut input: Receiving) -> Receiving {
 	input
 }
 
-/// Runs the deferred frees the group log has queued, which it frees through epoch-based
-/// reclamation.
-fn reclaim() {
-	#[cfg(feature = "unsafe")]
-	for _ in 0..64 {
-		crossbeam_epoch::pin().flush();
-	}
-}
-
-/// A case to evict, once the frees the previous call's cache deferred have run: run during the
-/// call, they would count against what it retains.
-fn evicting(case: Case) -> Receiving {
-	reclaim();
-	receiving(case)
-}
-
-/// Receives a case and evicts its oldest video groups, then runs the cache's deferred frees, so
-/// `retained_bytes` is what the cache still keeps once the evicted groups are gone.
-#[bench(args = cases(&KEEP), setup = evicting, bytes = Case::cached)]
+/// Receives a case and evicts its oldest video groups, so `retained_bytes` is what the cache
+/// still keeps once the evicted groups are gone.
+#[bench(args = cases(&KEEP), setup = receiving, bytes = Case::cached)]
 fn evicted(mut input: Receiving) -> Receiving {
 	input.cache.run(&input.media, input.case.backing, input.case.keep);
-	reclaim();
 	input
 }
 

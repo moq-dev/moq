@@ -14,11 +14,11 @@
 //! replacement is published under a fresh name, because a name always means the
 //! same content (see [`catalog::Names`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use hang::catalog::{Reference, Video, VideoConfig};
 
-use crate::catalog::{self, Names, Published};
+use crate::catalog::{self, Names, Published, Withheld};
 use crate::feed::{self, Feed};
 use crate::{Config, Error, active, decoded, rung, warm};
 
@@ -162,6 +162,9 @@ pub(crate) struct Pipeline {
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
 	probed: VecDeque<Published>,
+	/// The rungs the last resolve withheld for their frame rate cap, by unrevised name, so each
+	/// is warned about once until it is offered or withheld for another reason.
+	withheld: BTreeMap<String, Withheld>,
 	/// What the ladder holds for each rung name, from when it is published warm or first
 	/// asked for until it retires. Keyed by name rather than reaped when a task exits, since
 	/// the entry a name maps to is always the newest task for it and a signal sent to one
@@ -234,6 +237,7 @@ impl Pipeline {
 			names: Names::default(),
 			context: catalog::Context::default(),
 			probed: VecDeque::new(),
+			withheld: BTreeMap::new(),
 			serving: HashMap::new(),
 			ending: rung::Retire::channel(),
 			warmer,
@@ -313,7 +317,7 @@ impl Pipeline {
 	///
 	/// Nothing is committed here: an error leaves the ladder exactly as it was. The
 	/// probes that succeeded are remembered regardless, since they describe the
-	/// encoder rather than the ladder.
+	/// encoder rather than the ladder, and so are the rungs warned about as withheld.
 	async fn resolve(
 		&mut self,
 		source_name: &str,
@@ -321,16 +325,42 @@ impl Pipeline {
 		carry: &[Published],
 	) -> Result<Vec<Published>, Error> {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
-		let resolved: Vec<_> = catalog::resolve_rungs_with_fallback(
+		let mut resolved = Vec::new();
+		let mut withheld = BTreeMap::new();
+		for (configured, rung) in catalog::resolve_configured(
 			&self.config.ladder,
 			self.config.deinterlace,
 			self.config.codec_fallback,
 			source_name,
 			source,
-		)?
-		.into_iter()
-		.filter(|rung| catalog::paces(rung, self.context.interval))
-		.collect();
+		)? {
+			let reason = match rung {
+				Ok(rung) if catalog::paces(&rung, self.context.interval) => {
+					resolved.push(rung);
+					continue;
+				}
+				Ok(_) => Withheld::ShortGroups,
+				Err(reason) => reason,
+			};
+			let name = catalog::name(configured.output_codec(), configured.short_side, 1);
+			if self.withheld.get(&name) != Some(&reason) {
+				match reason {
+					Withheld::UnknownRate => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						"withholding a rung with a frame rate cap: the source declares no frame rate"
+					),
+					Withheld::ShortGroups => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						interval = ?self.context.interval,
+						"withholding a rung with a frame rate cap: the source's groups are too short to meet it"
+					),
+				}
+			}
+			withheld.insert(name, reason);
+		}
+		self.withheld = withheld;
 
 		let mut published = Vec::new();
 		let mut refused = None;
@@ -722,6 +752,9 @@ pub(crate) fn timescale(
 		Ok(info.timescale.unwrap_or(hang::container::TIMESCALE))
 	}
 }
+
+#[cfg(test)]
+mod withheld_test;
 
 #[cfg(test)]
 mod tests {

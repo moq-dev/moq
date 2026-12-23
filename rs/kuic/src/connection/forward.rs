@@ -617,13 +617,15 @@ impl Connection {
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
-	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
-	/// closes it.
+	/// for twice the interval, and live again on the next packet heard. QUIC also asks for an ACK
+	/// at least once per interval, on one of its own when it only receives, and turns stale once
+	/// two intervals pass with sends unacknowledged, until the peer acknowledges something sent
+	/// since. Only the idle timeout closes a quiet connection.
 	pub fn probes(&self) -> bool {
 		route!(&self.inner, c => c.probes())
 	}
 
-	/// Whether the peer went unheard for twice the probe interval; see [`Self::probes`]
+	/// Whether either direction has gone stale. See [`Self::probes`]
 	pub fn is_stale(&self) -> bool {
 		route!(&self.inner, c => c.is_stale())
 	}

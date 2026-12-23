@@ -12,7 +12,7 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
-# version = ["moq-lite-07"]          # Restrict accepted protocol versions.
+# version = ["moq-lite-07"]          # Restrict accepted protocol versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake + auth deadline ("none" waits forever).
 
 [listen.tls]
@@ -107,8 +107,7 @@ listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /f
 
 [web.https]
 listen = "[::]:443"                  # HTTPS, wss:// fallback, and tls:// cluster links.
-cert = "cert.pem"
-key = "key.pem"
+# Uses the [listen.tls] certificate and key unless you set both here.
 
 [internal]
 listen = "127.0.0.1:9101"            # Unauthenticated /health, /ready, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
@@ -146,9 +145,9 @@ url = "https://api.example.com/peers"                # Live JSON peer list (HTTP
 
 [cluster.listen]                                     # Dedicated mTLS-only QUIC port for cluster peers.
 bind = "[::]:4443"
-cert = ["cluster.pem"]
+cert = ["cluster.pem"]                               # Omit both cert and key to reuse the [listen.tls] pair.
 key = ["cluster.key"]
-root = ["cluster-ca.pem"]
+root = ["cluster-ca.pem"]                            # Required. Only this CA admits cluster peers.
 
 [cluster.lan]                                        # Automatic mDNS peer discovery on a LAN.
 enabled = true

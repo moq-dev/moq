@@ -76,7 +76,7 @@ enum Step {
 /// is skipped anyway once the next falls due. Making room then keeps a
 /// stalled window from stalling decode without dropping a picture a live one
 /// would show.
-fn vacancy(queue: &VecDeque<Picture>, presentation: &Presentation) -> Option<Instant> {
+fn vacancy(queue: &VecDeque<Picture>, presentation: &moq_mux::sync::VideoSchedule) -> Option<Instant> {
 	if queue.len() < MAX_FRAMES {
 		return None;
 	}
@@ -202,12 +202,44 @@ impl<O: Output> Video<O> {
 	}
 
 	/// Play `track` through `decoder`, starting with `first`, already read from it.
-	pub async fn resume<D: Decoder>(
+	pub fn resume<D: Decoder>(
+		mut self,
+		first: Option<Read>,
+		track: Track,
+		decoder: D,
+		estimate: kio::Lock<Target>,
+	) -> impl Future<Output = anyhow::Result<()>> {
+		// Take over the target before the outgoing rendition stops, even
+		// though its decoder must release the picture queue before we run.
+		let role = self.presentation.track(moq_mux::container::Kind::Video);
+		let delay = *self.delay.borrow_and_update();
+		self.target(&role, &estimate.lock(), delay);
+		self.play(first, track, decoder, estimate, role)
+	}
+
+	fn target(&self, role: &moq_mux::sync::Track, estimate: &Target, delay: Option<Duration>) {
+		if !estimate.is_auto() {
+			return;
+		}
+		let total = estimate.playout(delay);
+		let network = estimate.delay().min(total);
+		let delay = moq_mux::sync::Delay {
+			network,
+			extra: total.saturating_sub(network),
+		};
+		if role.set_estimated_delay(delay, Duration::ZERO, Instant::now()) {
+			self.changed.notify_one();
+			self.output.send(Event::Wake);
+		}
+	}
+
+	async fn play<D: Decoder>(
 		self,
 		mut first: Option<Read>,
 		mut track: Track,
 		mut decoder: D,
 		estimate: kio::Lock<Target>,
+		role: moq_mux::sync::Track,
 	) -> anyhow::Result<()> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
@@ -224,7 +256,6 @@ impl<O: Output> Video<O> {
 		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
 		// Signalled when a segment behind the front becomes the front, or the front gives up a frame.
 		let advanced = tokio::sync::Notify::new();
-		let role = self.presentation.track(moq_mux::container::Kind::Video);
 		let receive = async {
 			let mut encoder = self.delay.clone();
 			let auto = estimate.lock().is_auto();
@@ -235,20 +266,7 @@ impl<O: Output> Video<O> {
 				let budget: Duration = self.max_delay.saturating_add(held);
 				if auto { budget.max(DECODE_AHEAD) } else { budget }
 			};
-			let target = |delay| {
-				let estimate = estimate.lock();
-				let total = estimate.playout(delay);
-				let network = estimate.delay().min(total);
-				let delay = moq_mux::sync::Delay {
-					network,
-					extra: total.saturating_sub(network),
-				};
-				if auto && role.set_delay(delay) {
-					self.changed.notify_one();
-					self.output.send(Event::Wake);
-				}
-			};
-			target(*encoder.borrow_and_update());
+			let target = |delay| self.target(&role, &estimate.lock(), delay);
 			// Every budget follows the shared delay, whichever track set it, or media
 			// the later schedule still waits for would be evicted first.
 			let schedule = self.presentation.consume();
@@ -451,7 +469,7 @@ impl<O: Output> Video<O> {
 				}
 				let step = {
 					let mut queue = self.frames.lock().unwrap();
-					let presentation = &self.presentation;
+					let presentation = &self.presentation.consume().video();
 					let now = Instant::now();
 					let mut placed = false;
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
@@ -727,6 +745,62 @@ pub(crate) mod tests {
 		}
 		let _finished = producer.finish().unwrap();
 		moq_mux::container::Consumer::new(subscriber, format)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cold_audio_join_keeps_video_moving() {
+		let delay = Duration::from_millis(100);
+		let media = media(delay);
+		let audio = media.presentation.track(moq_mux::container::Kind::Audio);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = broadcast
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let subscriber = source
+			.consume()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+		let mut producer = moq_mux::container::Producer::new(source, format());
+		let stream = moq_mux::container::Consumer::new(subscriber, format());
+		let task = tokio::spawn(playback(&media, delay).run(stream, Buffered::new(0)));
+		let mut last = None;
+		let mut longest = Duration::ZERO;
+		for at in 0..=4400 {
+			if at % 36 == 0 {
+				producer.write(frame(at, true)).unwrap();
+			}
+			tokio::task::yield_now().await;
+			if media.output.present(&media).is_some() {
+				let now = Instant::now();
+				if let Some(previous) = last.replace(now) {
+					longest = longest.max(now.duration_since(previous));
+				}
+			}
+			if at == 496 {
+				assert!(last.is_some());
+				let output = Duration::from_millis(250);
+				audio.set_estimated_delay(
+					moq_mux::sync::Delay {
+						network: delay,
+						extra: output,
+					},
+					output,
+					Instant::now(),
+				);
+			}
+			tokio::time::advance(Duration::from_millis(1)).await;
+		}
+		task.abort();
+		assert_eq!(longest, Duration::from_millis(40));
 	}
 
 	#[tokio::test(start_paused = true)]

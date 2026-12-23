@@ -18,8 +18,11 @@ pub(super) async fn pull(client: &Client, pull: super::Pull<'_>) -> Result<()> {
 	use moq_mux::catalog::Stream as _;
 
 	let options = moq_net::origin::RouteOptions::hidden().with_identity(pull.identity, 0);
-	let route = pull.publisher.route(&pull.broadcast, options)?;
 	let ingest = pull.ingest;
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (ingest.live_edges).map(|limit| pull.publisher.clone().with_live_edges(Some(limit)));
+	let publisher = limited.as_ref().unwrap_or(pull.publisher);
+	let route = publisher.route(&pull.broadcast, options)?;
 	let sink = IngestSink::routed(route.clone(), ingest.catalog())?;
 	let mut updates = sink.catalog.consume()?;
 	let mut session = tokio::select! {

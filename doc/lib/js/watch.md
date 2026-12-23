@@ -28,7 +28,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | Attribute | Purpose |
 | --- | --- |
 | `url`, `name` | Relay URL (with `?jwt=` if needed) and broadcast name. |
-| `paused`, `muted`, `volume` | Playback controls. |
+| `paused`, `muted`, `volume`, `speed` | Playback controls. `speed` (default `1`, any positive finite number) sets the pace of [DVR playback](#playback-speed), silent at any speed but `1`. |
 | `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
@@ -45,6 +45,10 @@ Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends 
 ## WebGPU or Canvas2D
 
 `backend="auto"` uses WebGPU (zero-copy `VideoFrame` import with proper sRGB/Display P3 color handling) where available and falls back to Canvas2D otherwise. Lost GPU contexts recover automatically.
+
+## Decoder errors
+
+A failed video decoder restarts at the next keyframe. If it fails again, automatic quality moves to another rendition, while a pinned one (`target.name`) stays selected. Once nothing is left to try, `el.video.out.error` is set and `<moq-watch-ui>` shows a Retry button. An audio decoder error is final until another source or rendition is selected.
 
 ## Feedback
 
@@ -166,6 +170,17 @@ For worker rendering, subscribe to `player.video.frames.subscribe(scope)`, trans
 ## Catching up
 
 See [Audio jitter](/concept/audio-jitter) for how `delay="auto"` and `stretch` handle stalls and latency recovery.
+
+## Playback speed
+
+In DVR mode, `speed` on `<moq-watch>` (or passed to `Watch.Player`) sets how fast the playhead moves, without jumping when it changes. Audio downloads and plays only at `1`.
+
+- **Up to 4x** plays every picture, reading further ahead and taking a lighter rendition when bandwidth or the decoder falls short.
+- **Faster, or when even the lightest rendition can't keep up,** shows up to four pictures a second along the playhead: stills from the catalog's `thumbnail` track, or keyframes of the lightest rendition where no still covers it.
+
+A fast playhead that reaches the live edge, or the end of a finished recording, continues at normal speed with audio. `speed` keeps the value you set, and applies again after a seek, another broadcast or a new `speed`.
+
+Fast playback expects `moq-lite-07` (the default). An older relay can't send timestamps without their media, so finding the live edge there also downloads media the playhead passes over.
 
 ## Buffered playback
 

@@ -27,7 +27,8 @@ pub struct Args {
 	/// bitrate or deinterlacing, unless `--codec-fallback` makes a codec other than
 	/// the source's a fallback ranked below the source. The fps cap is
 	/// whole frames per second. A faster source is divided down to the fps
-	/// cap (60 to 30, 50 to 25). The codec defaults to H.264 and the fps to the
+	/// cap (60 to 30, 50 to 25). A rung with an fps cap is left out while the source
+	/// catalog declares no frame rate. The codec defaults to H.264 and the fps to the
 	/// source's. Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
@@ -287,13 +288,17 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		.context("`transcode` requires a relay: pass --connect <url>")?;
 	let publish = moq_tokio::origin::spawn();
 	let remote = moq_tokio::origin::spawn();
-	let session = net
+	let dialing = net
 		.client(&moq)?
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
-		.connect(url)
-		.await
-		.context("failed to connect")?;
+		.connect(url);
+	let check = crate::enforce_publish_grant(
+		dialing.clone(),
+		moq.target.tokens.clone(),
+		vec![crate::ExplicitPublish::Broadcast(output_path.clone())],
+	);
+	let session = dialing.await.context("failed to connect")?;
 
 	// Point the derivative catalog at the source renditions so players fetch them from the
 	// source directly. An empty reference would name the derivative broadcast itself, which
@@ -311,11 +316,12 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		config,
 	};
 	// The follower stops once the session closes, whose error is the verdict.
-	following
-		.run(async {
+	tokio::select! {
+		result = following.run(async {
 			let _ = session.closed().await;
-		})
-		.await?;
+		}) => result?,
+		result = check => result?,
+	}
 	Ok(session.closed().await?)
 }
 

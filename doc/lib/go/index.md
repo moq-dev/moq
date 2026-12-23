@@ -69,8 +69,9 @@ import (
 
 // Publish encoded frames, or raw pixels with the codec inside the binding.
 // opusInit, packets, pts (90 kHz ticks), and rgba come from your encoder or capture source.
-// Hidden until the catalog is filled; keep the route reachable while publishing.
+// Hidden until the catalog is filled.
 route, _ := client.Route("my-stream.hang", moq.RouteOptions{Hidden: true})
+defer route.Cancel() // Keeps the route reachable: once collected, it is retracted.
 broadcast := route.Broadcast()
 audio, _ := moqmedia.NewAudioTrackProducer(broadcast, moqmedia.Named{}, moqmedia.AudioInit{Format: moqmedia.OpusAudioFormat(), Data: opusInit})
 for i, packet := range packets { // 20 ms of Opus each
@@ -103,6 +104,7 @@ See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/l
 
 - **Context & lifecycle**: cancelling `ctx` cancels the underlying native work. Keep `Route` and `Claim` handles reachable while they should stay announced (GC reclamation withdraws them). Call `Close()` promptly on decoded `video.DecodedFrame` values. Any goroutine may `Close()` a producer or encoder: calls that race or follow it return `moq.ErrClosed`. Make one video encoder call at a time (`moq.ErrBusy` on overlap).
 - **Timestamps**: exact `moq.Timestamp` (`TimestampFromScale`, `TimestampFromDuration`, or `moq.Unscaled(key)` on untimed tracks); use `CatalogProducer.Now()` for the broadcast clock.
+- **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: `TrackInfo{MaxAgeUnlimited: true}` on the publisher and one `moq.Range{Start: &start}` in `Subscription.Ranges`, with `start := moq.Unscaled(0)`, on the subscriber, a range starting at time 0 on any track. Read every frame of each group from `NextGroup` or `Groups` for publish order: the track's `ReadFrame` returns only a group's first frame, and `RecvGroup` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
 - **Stats**: `Session().Stats()` reports `Version`, `RTT`, `EstimatedSendRateBps`, `BytesSent`, `BytesReceived`, `BytesLost`, `PacketsSent`, `PacketsReceived`, `PacketsLost`, and `DatagramsUnrouted` (`nil` when unavailable). Use `Session().RecvBandwidth()` or `Session().Viewers()` for receive-rate estimates.
 - **Errors**: check `moq.IsAuth(err)` and `moq.RetryOf(err)` (`RetrySame`, `RetryReroute`, `RetryNever`). Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKindTooManyRequests`.
 

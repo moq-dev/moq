@@ -154,7 +154,10 @@ impl Handle {
 		let live: Vec<_> = {
 			let sessions = self.sessions.inner.lock().unwrap_or_else(PoisonError::into_inner);
 			let established = |key, entry: &super::Entry| {
-				let Phase::Established(live) = &entry.phase else {
+				let Phase::Established {
+					observed: Some(live), ..
+				} = &entry.phase
+				else {
 					return None;
 				};
 				Some((Id(key), entry.request.role, entry.started, live.clone()))
@@ -261,7 +264,10 @@ impl Handle {
 	pub async fn stats(&self, id: Id) -> Option<moq_net::session::Stats> {
 		let sample = {
 			let sessions = self.sessions.inner.lock().unwrap_or_else(PoisonError::into_inner);
-			let Phase::Established(live) = &sessions.entries.get(&id.0)?.phase else {
+			let Phase::Established {
+				observed: Some(live), ..
+			} = &sessions.entries.get(&id.0)?.phase
+			else {
 				return None;
 			};
 			if live.link.is_some() {
@@ -298,25 +304,32 @@ pub(super) struct Live {
 impl super::Registration {
 	pub(crate) fn established(&self, session: &Arc<Session>, lease: &crate::auth::Lease) {
 		let sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
-		let Some(changes) = sessions.changes.clone() else {
-			return;
-		};
+		let changes = sessions.changes.clone();
 		drop(sessions);
-		session.observe(self.key, changes.clone());
-		let live = Arc::new(Live {
-			session: Arc::downgrade(session),
-			admission: Grant {
-				publish: lease.granted().publish.path.clone(),
-				subscribe: lease.granted().subscribe.path.clone(),
-			},
-			root: lease.granted().root.clone(),
-			link: lease.granted().link,
+		let observed = changes.as_ref().map(|changes| {
+			session.observe(self.key, changes.clone());
+			Arc::new(Live {
+				session: Arc::downgrade(session),
+				admission: Grant {
+					publish: lease.granted().publish.path.clone(),
+					subscribe: lease.granted().subscribe.path.clone(),
+				},
+				root: lease.granted().root.clone(),
+				link: lease.granted().link,
+			})
 		});
 		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
-		sessions.roots.entry(live.root.clone()).or_default().insert(self.key);
+		if let Some(live) = &observed {
+			sessions.roots.entry(live.root.clone()).or_default().insert(self.key);
+		}
 		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
-		entry.phase = Phase::Established(live);
+		entry.phase = Phase::Established {
+			session: Arc::downgrade(session),
+			observed,
+		};
 		drop(sessions);
-		changes.notify();
+		if let Some(changes) = changes {
+			changes.notify();
+		}
 	}
 }

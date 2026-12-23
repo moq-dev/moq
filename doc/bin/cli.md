@@ -48,6 +48,7 @@ moq --connect https://relay.example.com/rooms/1 --connect-token "$TOKEN" --broad
 
 - **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
 - **RTSP (`import rtsp`)**: pulls H.264/H.265 + AAC from IP cameras over outbound RTSP without re-encoding and reconnects automatically on drops. See [IP camera dashboards](/concept/use-case/cameras).
+- **Gateway memory**: each publisher a gateway takes (RTMP, SRT, RTSP, WebRTC, or HLS) holds at most 256 MiB, plus the frame being written, across the newest groups of its tracks. Past that it loses its own cached frames, never another publisher's, and keeps publishing.
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast camera.hang \
@@ -117,17 +118,43 @@ Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM o
 
 ## Transcode
 
-Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` referencing the source rendition and encoding additional rungs on demand only while someone subscribes. Add `--audio-rung codec=aac` for HLS on Safari and for RTMP, which need AAC-LC:
+Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang`, which references the source renditions and adds rungs that are encoded only while someone subscribes:
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
-moq ... transcode --rung size=1080,bitrate=8000000,codec=h264,fps=30 --codec-fallback
 moq ... transcode --rung size=720,bitrate=1500000,codec=av1 --rung 360:600000
+
+# HEVC 1080p60 for players that only decode H.264, plus 720p30
+moq ... transcode --codec-fallback --rung size=1080,bitrate=8000000,codec=h264 \
+    --rung size=720,bitrate=2500000,codec=h264,fps=30
+
+# 1080i with AC-3 to progressive 720p, with AAC and Opus
+moq ... transcode --rung 720:2500000 --audio-rung codec=aac --audio-rung codec=opus
+
+# Audio only: no video decoder or encoder is opened
 moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=mono
 ```
 
-Rung sizes refer to the short side (preserving portrait/landscape orientation). AV1 encoding, here and in `import capture --codec av1`, needs a Linux VA-API GPU that supports it; a rung the host can't encode is left out. Use `--encoder-sessions N` to cap concurrent hardware encoder sessions on shared GPUs.
+**Video rungs** (`--rung size:bitrate`, or `size=,bitrate=` with optional `codec=` and `fps=`):
+
+- `size` is the short side, preserving portrait or landscape. Rungs never upscale.
+- `codec` is `h264` (the default), `h265` or `av1`. A rung the host can't encode is left out. AV1 encoding, here and in `import capture --codec av1`, needs a Linux VA-API GPU that supports it.
+- `--codec-fallback` keeps rungs in a codec other than the source's at any size up to the source's and any bitrate, ranked below the source. Without it, a rung must undercut the source's bitrate when that is known, and a rung at the source's own size is offered only if it does or if it deinterlaces.
+- `fps` caps the frame rate by dividing it evenly (60 to 30, 50 to 25). The rung is left out while the source catalog declares no frame rate. Over MPEG-TS, H.264 and H.265 declare one only with their fixed-rate flag set (`hrd=1` in x265), and interlaced H.264 never does. RTMP can also declare one in its metadata.
+
+**Audio rungs** (`--audio-rung codec=opus|aac`, optional `bitrate=` and `layout=mono|stereo`) decode AAC, Opus, AC-3 and E-AC-3 without FFmpeg. Audio wider than stereo is downmixed. A source already in the requested codec serves the target itself, unless it misses the requested layout or bitrate. HLS on Safari and RTMP need `codec=aac`, WebRTC needs `codec=opus`, and none is added by default.
+
+**Deinterlacing** (`--deinterlace auto|off|always`) runs once before scaling and keeps one frame per source frame, so 1080i at 60 fields per second becomes 30 fps without an `fps` cap. Use `always` for combed video marked progressive. On Linux, interlaced H.264 needs NVDEC.
+
+Use `--encoder-sessions N` to cap concurrent encoder sessions on shared GPUs.
+
+To serve the result from a gateway, give the gateway the source's path, which covers both broadcasts, and play the nested one:
+
+```bash
+moq ... --broadcast cam.hang export hls --hls-listen 0.0.0.0:8080
+# http://localhost:8080/cam.hang/transcode.hang/master.m3u8
+```
 
 ## Announced
 
@@ -188,7 +215,7 @@ moq --cluster-lan --cluster-lan-secret /etc/moq/cluster.key import capture
 
 ```bash
 moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
-moq auth sign --key private.jwk --root rooms/123 --publish alice --subscribe '' > alice.jwt
+moq auth sign --key private.jwk --root rooms/123 --publish alice.hang --subscribe '' > alice.jwt
 moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --listen 127.0.0.1:4440 --key-dir keys/ --public-subscribe anon
 moq auth sessions --internal-url http://127.0.0.1:9101
@@ -197,9 +224,11 @@ moq auth revalidate --internal-url http://127.0.0.1:9101 --prefix demo
 
 See [Authentication](/bin/relay/auth).
 
+On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outside the session grant exits non-zero and names the broadcast. Optional viewer feedback from `play --echo` or `export --echo` logs a warning and keeps the operation running when its feedback publish is uncovered.
+
 ## Retention and latency
 
-- **`import --max-age`** (default `30s`): how long relays keep superseded groups fresh for late joiners and HLS. Does not add playback latency.
+- **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
 - **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, and device or `--loop` capture take no linger.
 - **`export --max-delay`** (default `500ms`, for `fmp4`/`mp4`/`h264`/`h265`): skips groups that fall further behind live.
 - **`export --delay`** (default `1s` for `ts`, `500ms` for `flv`/`mkv`/`rtmp`): release buffer behind source time so frames emit in decode order; `--delay 0` emits immediately without deadline drops.

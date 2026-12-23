@@ -40,7 +40,7 @@ import dev.moq.media.*
 import kotlinx.coroutines.flow.collect
 
 // connect() wires up an internal origin and returns a live connection.
-Moq.connect("https://relay.example.com").use { moq ->
+Moq.connect("https://relay.example.com") { moq ->
     moq.announced(AnnounceConfig(prefix = "demos")).updates().collect { event ->
         // The listing reports each path once while it stays present, even as its publisher
         // restarts; `moq.follow(path)` hands out each new run, or null once it goes offline.
@@ -57,7 +57,7 @@ Moq.connect("https://relay.example.com").use { moq ->
 }
 ```
 
-`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq` you can `use {}`. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised, except that cancelling `requestedBroadcasts()` while it waits retracts the claim, as in every binding.
+`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq`. Given a block, it drains finished tracks before returning, unless the block throws or is cancelled; `Moq.connect(...).use {}` and `Moq.close()` cancel immediately, so they are safe on a UI thread. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised, except that cancelling `requestedBroadcasts()` while it waits retracts the claim, as in every binding.
 
 ### What the wrapper adds
 

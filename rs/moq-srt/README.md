@@ -79,8 +79,16 @@ let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), 
 
 Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
 publisher sends. SRT has no receiver backpressure, so a publisher past the cap
-plus its burst is closed with `Error::RateLimited`. The limit is live: changing
-it applies to every session that shares it.
+plus its burst is closed with `Error::RateLimited`.
+
+Set `Export::rate` to cap the media a player pulls or a dial-out restream sends,
+retransmissions included. A group that starts past the cap plus its burst is
+skipped whole, and one that started is paced to its end. MPEG-TS, SRT, and UDP
+overhead is not counted, except that a passthrough multiplex counts whole TS
+packets. Traffic stats still count a skipped group; `Export::wire` counts what
+was sent.
+
+Either limit is live: changing it applies to every session that shares it.
 
 ### Encryption
 

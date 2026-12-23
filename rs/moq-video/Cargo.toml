@@ -63,7 +63,7 @@ nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
-# release builds and CI's test jobs enable it; hardware-only builds leave it off.
+# release builds and CI's test jobs enable it; other builds fall back to the slower kodecs-h264.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
 # Software VP8 and VP9 decode through libvpx, on every platform. Off by default
 # because libvpx comes from the build host: libvpx-native-sys finds it through
@@ -142,8 +142,8 @@ kodecs-h265 = { workspace = true }
 libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Vendored, statically linked software H.264 fallback (no system dependency).
-# Hardware encoders are preferred, but an `openh264` build falls back when
+# Vendored, statically linked software H.264 fallback (no system dependency),
+# faster than kodecs-h264. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }
 # For the raw `ENCODER_OPTION_BITRATE` set_option: openh264 takes a bitrate only

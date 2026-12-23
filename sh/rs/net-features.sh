@@ -29,9 +29,6 @@ done
 run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features async --tests
 # The canonical storage allocation counter, on the safe chain storage it weighs.
 run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features _fuzz --test canonical_charge
-# A native sibling can turn on just kio's lock-free log through Cargo unification.
-run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features kio/unsafe --lib \
-    -E 'test(frame_slots_are_charged_and_released) | test(an_admitted_reader_survives_a_full_window) | test(unread_window_) | test(frames_shed_only_what_a_growing_log_needs)'
 for trace in log model; do
     run diff -u "$traces/default/$trace" "$traces/safe/$trace"
 done

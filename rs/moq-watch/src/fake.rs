@@ -61,7 +61,7 @@ impl Recorder {
 		let mut video = media.video.lock().unwrap();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
-		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp()), now) {
+		if let Some(index) = presentation.present_video(video.iter().map(|frame| frame.timestamp()), now) {
 			for _ in 0..=index {
 				shown = video.pop_front().map(|frame| frame.timestamp());
 			}

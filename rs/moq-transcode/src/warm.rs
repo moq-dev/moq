@@ -79,7 +79,8 @@ impl Slot {
 	}
 
 	/// Leave a session's encoder for the next one, handing it back when the slot takes none.
-	pub(crate) fn park(&self, sink: Sink, color: Color) -> Result<(), Sink> {
+	#[must_use]
+	pub(crate) fn park(&self, sink: Sink, color: Color) -> Option<Sink> {
 		self.fill(sink, color, |state| matches!(state, State::Vacant))
 	}
 
@@ -95,7 +96,8 @@ impl Slot {
 	}
 
 	/// End [`Self::begin`] with the encoder opened, handing it back if the rung retired meanwhile.
-	pub(crate) fn opened(&self, sink: Sink, color: Color) -> Result<(), Sink> {
+	#[must_use]
+	pub(crate) fn opened(&self, sink: Sink, color: Color) -> Option<Sink> {
 		self.fill(sink, color, |state| matches!(state, State::Opening))
 	}
 
@@ -110,7 +112,7 @@ impl Slot {
 		});
 	}
 
-	fn fill(&self, sink: Sink, color: Color, takes: impl FnOnce(&State) -> bool) -> Result<(), Sink> {
+	fn fill(&self, sink: Sink, color: Color, takes: impl FnOnce(&State) -> bool) -> Option<Sink> {
 		let mut sink = Some(sink);
 		self.0.send_if_modified(|state| {
 			let takes = takes(state);
@@ -119,7 +121,7 @@ impl Slot {
 			}
 			takes
 		});
-		sink.map_or(Ok(()), Err)
+		sink
 	}
 
 	/// Keep none from here on, handing back the idle one for the caller to close.
@@ -269,7 +271,7 @@ async fn run(work: Arc<watch::Sender<Work>>) {
 			}
 			Some(Job::Encoder(slot, Encoder { config, color })) => match Sink::open(&config).await {
 				Ok(sink) => {
-					if let Err(sink) = slot.opened(sink, color) {
+					if let Some(sink) = slot.opened(sink, color) {
 						blocking(move || drop(sink)).await;
 					}
 				}

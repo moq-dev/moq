@@ -206,6 +206,10 @@ impl Client {
 	/// renditions, then tears down the session whenever no media track is wanted. Demand for
 	/// any rendition resumes the camera on the same tracks and clock, at fresh keyframes.
 	///
+	/// The broadcast's route fixes what the camera may hold in cache: open it on an origin handle
+	/// from [`with_live_edges`](moq_net::origin::Producer::with_live_edges) to bound the newest
+	/// groups of all its tracks.
+	///
 	/// Never retries a failure or server close. The caller owns the broadcast and decides
 	/// whether to retry, using a fresh broadcast and catalog after [`End::Jumped`].
 	/// Dropping the future stops the session and finishes its tracks; a failure aborts them.

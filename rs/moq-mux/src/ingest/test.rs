@@ -20,3 +20,11 @@ async fn a_stop_reaches_every_clone_and_stays_fired() {
 	};
 	assert!(ingest.clone().stop.is_stopped());
 }
+
+/// A gateway's publisher is bounded as a native session is, with no number of its own to drift.
+#[test]
+fn live_edges_default_to_a_sessions() {
+	let limit = moq_net::session::Limits::default().live_edges;
+	assert!(limit.is_some());
+	assert_eq!(Ingest::default().live_edges, limit);
+}

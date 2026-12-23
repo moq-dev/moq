@@ -9,7 +9,8 @@
 //! - `/metrics` - this node's own traffic counters as OpenMetrics text
 //!   exposition, plus the accept-loop health of its TCP listeners
 //!   ([`with_listeners`](Internal::with_listeners)) and the per-worker health of
-//!   its io_uring runtime, what the group cache holds, and the
+//!   its io_uring runtime, the expiry of the TLS certificates it serves
+//!   ([`with_certificates`](Internal::with_certificates)), what the group cache holds, and the
 //!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
 //!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
 //!   atomics, but a different transport and audience (an ops scraper, not a
@@ -47,7 +48,7 @@ use axum_server::accept::Accept;
 use prometheus_client::{
 	collector::Collector,
 	encoding::{DescriptorEncoder, EncodeGaugeValue, EncodeLabelSet, EncodeMetric},
-	metrics::{MetricType, counter::ConstCounter, gauge::ConstGauge},
+	metrics::{MetricType, counter::ConstCounter, gauge::ConstGauge, info::Info},
 };
 
 /// One io_uring worker's counters, as `Internal::with_uring` takes them.
@@ -100,6 +101,7 @@ pub struct Internal {
 	sessions: crate::session::Registry,
 	health: moq_tokio::accept::Health,
 	listeners: Vec<moq_tokio::accept::Health>,
+	certificates: Vec<(&'static str, moq_tokio::tls::Certificates)>,
 	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
@@ -116,6 +118,7 @@ struct InternalState {
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	listeners: Vec<moq_tokio::accept::Health>,
+	certificates: Vec<(&'static str, moq_tokio::tls::Certificates)>,
 	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
@@ -146,6 +149,7 @@ impl Internal {
 			sessions: crate::session::Registry::new(),
 			health,
 			listeners,
+			certificates: Vec::new(),
 			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
@@ -183,7 +187,8 @@ impl Internal {
 		if let Some(listen) = self.config.listen
 			&& self.listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind internal listener")?;
+			let listener = moq_tokio::bind::tcp(listen)
+				.with_context(|| format!("failed to bind internal listener at {listen}"))?;
 			self.listening(listener)?;
 		}
 		Ok(self)
@@ -237,6 +242,29 @@ impl Internal {
 				continue;
 			}
 			self.listeners.push(health);
+		}
+		self
+	}
+
+	/// Report the certificates each named TLS listener serves at `/metrics`: when they
+	/// expire and how many reloads have failed.
+	///
+	/// Register only listeners that serve TLS, as for [`with_listeners`](Self::with_listeners).
+	pub fn with_certificates(
+		mut self,
+		certificates: impl IntoIterator<Item = (&'static str, moq_tokio::tls::Certificates)>,
+	) -> Self {
+		for (listener, certificates) in certificates {
+			// Dropped loudly for the reason a duplicate in `with_listeners` is.
+			if self.certificates.iter().any(|(seen, _)| *seen == listener) {
+				tracing::warn!(
+					listener,
+					"ignoring a second listener registered under a name already in use; \
+					 its certificates will not be reported"
+				);
+				continue;
+			}
+			self.certificates.push((listener, certificates));
 		}
 		self
 	}
@@ -301,6 +329,7 @@ impl Internal {
 				pool: self.pool.clone(),
 				sessions: self.sessions.clone(),
 				listeners: self.listeners.clone(),
+				certificates: self.certificates.clone(),
 				tokio: self.tokio.clone(),
 				uring: self.uring.clone(),
 				demux: self.demux.clone(),
@@ -475,6 +504,7 @@ async fn serve_ready(State(state): State<InternalState>) -> Response {
 /// counts (`open - closed`).
 async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	let mut scrape = Scrape::new(state.stats.snapshot(), &state.listeners, &state.uring);
+	scrape.certificates = state.certificates;
 	scrape.tokio = state.tokio;
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
@@ -612,6 +642,7 @@ pub(crate) fn single(
 struct Scrape {
 	stats: moq_net::stats::Snapshot,
 	listeners: Vec<moq_tokio::accept::Health>,
+	certificates: Vec<(&'static str, moq_tokio::tls::Certificates)>,
 	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
@@ -685,6 +716,7 @@ impl Scrape {
 		Self {
 			stats,
 			listeners: listeners.to_vec(),
+			certificates: Vec::new(),
 			tokio: Vec::new(),
 			uring: uring.to_vec(),
 			demux: None,
@@ -700,9 +732,20 @@ impl Scrape {
 	}
 
 	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
+		// An info metric's name leaves off `_info`, which the encoder appends.
+		single(
+			encoder,
+			"moq_relay_build",
+			"The relay build serving this endpoint.",
+			Info::new([("version", env!("CARGO_PKG_VERSION"))]),
+		)?;
+
 		self.encode_traffic(encoder)?;
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
+		if !self.certificates.is_empty() {
+			encode_certificates(encoder, &self.certificates)?;
+		}
 		if !self.tokio.is_empty() {
 			counter(
 				encoder,
@@ -1073,6 +1116,41 @@ fn encode_accepts(encoder: &mut DescriptorEncoder, listeners: &[moq_tokio::accep
 				health.stalled().unwrap_or_default().as_secs_f64(),
 			)
 		}),
+	)
+}
+
+/// When each listener's certificates expire, and how many reloads kept the old ones.
+///
+/// `index` is the certificate's place in the configuration: it keeps two certificates for
+/// one name apart, and unlike a fingerprint it holds still across a rotation.
+fn encode_certificates(
+	encoder: &mut DescriptorEncoder,
+	listeners: &[(&'static str, moq_tokio::tls::Certificates)],
+) -> std::fmt::Result {
+	gauge(
+		encoder,
+		"moq_relay_tls_certificate_not_after_seconds",
+		"When a served TLS certificate expires, in Unix seconds.",
+		listeners.iter().flat_map(|(listener, certificates)| {
+			let served = certificates.served().into_iter().enumerate();
+			served.filter_map(move |(index, cert)| {
+				let not_after = cert.expiry?.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
+				let labels = [
+					("listener", listener.to_string()),
+					("index", index.to_string()),
+					("name", cert.name.unwrap_or_default()),
+				];
+				Some((labels, not_after.as_secs()))
+			})
+		}),
+	)?;
+	counter(
+		encoder,
+		"moq_relay_tls_reload_failures",
+		"Failed TLS certificate reloads on a listener, each of which kept the previous certificates.",
+		listeners
+			.iter()
+			.map(|(listener, certificates)| ([("listener", *listener)], certificates.reload_failures())),
 	)
 }
 
@@ -1495,6 +1573,7 @@ mod tests {
 				pool: None,
 				sessions: crate::session::Registry::new(),
 				listeners: Vec::new(),
+				certificates: Vec::new(),
 				tokio: Vec::new(),
 				uring: Vec::new(),
 				demux,
@@ -1730,6 +1809,7 @@ mod tests {
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			certificates: Vec::new(),
 			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
@@ -1751,6 +1831,7 @@ mod tests {
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			certificates: Vec::new(),
 			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
@@ -1796,6 +1877,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			certificates: Vec::new(),
 			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
@@ -2118,6 +2200,21 @@ mod tests {
 		);
 	}
 
+	/// A fixed certificate handle listing one certificate per name, all expiring on 2033-05-18.
+	fn fixed_certificates(names: &[&str]) -> moq_tokio::tls::Certificates {
+		let pem: String = names
+			.iter()
+			.map(|name| {
+				let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+				let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+				params.serial_number = Some(1u64.into());
+				params.not_after = rcgen::date_time_ymd(2033, 5, 18);
+				params.self_signed(&key).unwrap().pem()
+			})
+			.collect();
+		moq_tokio::tls::Certificates::from_pem(pem.as_bytes()).unwrap()
+	}
+
 	/// Every family header and sample in an exposition, as `# TYPE family kind` and
 	/// `kind name{labels} value`, sorted, so the comparison holds across text formats:
 	/// only a renamed, relabeled, retyped, or revalued series changes it. Labels
@@ -2143,7 +2240,10 @@ mod tests {
 			let (sample, value) = line.rsplit_once(' ').unwrap();
 			let (name, labels) = sample.split_once('{').unwrap_or((sample, ""));
 			let kind = std::iter::once(name)
-				.chain(["_total", "_bucket", "_sum", "_count"].map(|suffix| name.strip_suffix(suffix).unwrap_or(name)))
+				.chain(
+					["_total", "_info", "_bucket", "_sum", "_count"]
+						.map(|suffix| name.strip_suffix(suffix).unwrap_or(name)),
+				)
 				.find_map(|family| types.get(family))
 				.unwrap_or_else(|| panic!("no TYPE for {name}"));
 
@@ -2206,6 +2306,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
+			certificates: vec![("quic", fixed_certificates(&["a.invalid", "b.invalid"]))],
 			tokio: Vec::new(),
 			#[cfg(uring)]
 			uring: vec![moq_uring::metrics::Metrics::default()],
@@ -2230,6 +2331,11 @@ mod tests {
 		#[cfg(uring)]
 		expected.extend(EXPECTED_URING_SERIES.trim().lines().map(str::to_string));
 		expected.extend(EXPECTED_DEMUX_SERIES.trim().lines().map(str::to_string));
+		expected.push("# TYPE moq_relay_build info".to_string());
+		expected.push(format!(
+			"info moq_relay_build_info{{version=\"{}\"}} 1",
+			env!("CARGO_PKG_VERSION")
+		));
 		expected.sort();
 		assert_eq!(actual, expected, "{body}");
 	}
@@ -2276,6 +2382,8 @@ mod tests {
 # TYPE moq_relay_stale_groups_total counter
 # TYPE moq_relay_subscriptions_closed_total counter
 # TYPE moq_relay_subscriptions_opened_total counter
+# TYPE moq_relay_tls_certificate_not_after_seconds gauge
+# TYPE moq_relay_tls_reload_failures_total counter
 # TYPE moq_relay_viewers_closed_total counter
 # TYPE moq_relay_viewers_opened_total counter
 # TYPE moq_relay_wire_lost_bytes_total counter
@@ -2334,6 +2442,9 @@ counter moq_relay_sessions_refused_total{reason="membership"} 0
 counter moq_relay_sessions_refused_total{reason="refused"} 0
 counter moq_relay_sessions_refused_total{reason="request"} 0
 counter moq_relay_sessions_refused_total{reason="unavailable"} 1
+counter moq_relay_tls_reload_failures_total{listener="quic"} 0
+gauge moq_relay_tls_certificate_not_after_seconds{index="0",listener="quic",name="a.invalid"} 1999987200
+gauge moq_relay_tls_certificate_not_after_seconds{index="1",listener="quic",name="b.invalid"} 1999987200
 counter moq_relay_stale_bytes_total{role="publisher",tier="edge"} 0
 counter moq_relay_stale_bytes_total{role="subscriber",tier="edge"} 0
 counter moq_relay_stale_frames_total{role="publisher",tier="edge"} 0

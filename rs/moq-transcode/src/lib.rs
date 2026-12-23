@@ -30,8 +30,8 @@
 //! before padded terminal packets.
 //!
 //! Video uses `moq-video`: hardware where available (NVDEC + NVENC on
-//! Linux, VideoToolbox on macOS, Media Foundation on Windows), with the opt-in
-//! `openh264` feature providing H.264 software fallback. NVDEC can deinterlace
+//! Linux, VideoToolbox on macOS, Media Foundation on Windows), with an H.264
+//! software fallback, faster with the opt-in `openh264` feature. NVDEC can deinterlace
 //! before scaling and pass CUDA frames directly to NVENC. Other decoders
 //! use a CPU filter when deinterlacing. Set [`Config::output`] to `Output::Cpu`
 //! to always decode to CPU pixels and resize there.

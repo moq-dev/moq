@@ -15,11 +15,11 @@
 //!
 //! Playback trails the reference by the largest target a live track holds
 //! ([`Track::set_delay`]), or by the delay passed to [`Producer::new`] while
-//! none holds one. Give a [`Consumer`] to a presenter: [`Consumer::present`]
+//! none holds one. Give a [`Consumer`] to a presenter: [`Consumer::present_video`]
 //! selects the newest due picture without waiting, so a canvas can repeat its
 //! previous picture. A presenter that sleeps until its next picture is due
-//! reads the [`Schedule`] it sleeps on and wakes when
-//! [`Consumer::poll_changed`] reports that it moved.
+//! reads the [`VideoSchedule`] it sleeps on and wakes when
+//! [`Consumer::poll_video_changed`] reports that it moved.
 //!
 //! Timestamps keep moving forward across a declared end, so the clock has no
 //! notion of one: media after it lands on the same schedule. A track whose
@@ -146,6 +146,64 @@ fn moved(before: Option<Anchor>, after: Option<Anchor>) -> bool {
 	}
 }
 
+/// As in @moq/watch, a larger gap would leave video ahead for too long.
+const MAX_EASE: Duration = Duration::from_millis(500);
+
+/// Video slowing to 90% speed since `at`, from the schedule it ran on then.
+///
+/// That schedule keeps its own reference, so the clock handing its reference to another track
+/// leaves the picture where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rise {
+	at: Instant,
+	from: Schedule,
+	cold: bool,
+}
+
+impl Rise {
+	/// The schedule the picture reaches by `now`.
+	fn reached(self, now: Instant) -> Schedule {
+		Schedule {
+			delay: self.from.delay.saturating_add(now.duration_since(self.at) / 10),
+			..self.from
+		}
+	}
+}
+
+/// Picture deadlines while video slows to 90% speed onto a higher target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoSchedule {
+	target: Schedule,
+	rise: Option<Rise>,
+}
+
+impl VideoSchedule {
+	/// How far the picture trails `reference` at `now`. An earlier reference can pay for the
+	/// entire rise in inferred pipeline delay.
+	fn depth(&self, reference: Anchor, now: Instant) -> Duration {
+		let target = self.target.behind(reference);
+		self.rise
+			.map_or(target, |rise| rise.reached(now).behind(reference).min(target))
+	}
+
+	/// When this picture is due, or `None` before the first anchor or for an unscaled timestamp.
+	pub fn due(&self, timestamp: Timestamp) -> Option<Instant> {
+		let target = self.target.due(timestamp)?;
+		let Some(rise) = self.rise else { return Some(target) };
+		let steady = rise.from.due(timestamp)?;
+		// Nine ticks of media take ten ticks of wall time until the two lines meet.
+		Some(target.min(steady.saturating_add(steady.duration_since(rise.at) / 9)))
+	}
+
+	fn present(&self, timestamps: impl IntoIterator<Item = Timestamp>, now: Instant) -> Option<usize> {
+		timestamps
+			.into_iter()
+			.take_while(|timestamp| self.due(*timestamp).is_none_or(|at| at <= now))
+			.count()
+			.checked_sub(1)
+	}
+}
+
 /// One track's hold on the clock.
 #[derive(Clone, Copy, Default)]
 struct Part {
@@ -154,6 +212,10 @@ struct Part {
 	anchor: Option<Anchor>,
 	/// The delay this track asks playback to hold.
 	delay: Option<Delay>,
+	/// Device latency included in the estimated delay.
+	output: Duration,
+	/// The stretch bound of audio handed to the speaker, zero for unaltered audio, and when it runs dry.
+	sounding: Option<(Duration, Instant)>,
 	/// The window of arrivals that decides whether the anchor follows a lasting step later.
 	window: Option<Window>,
 	/// Keep the completed minimum as a schedule so a reference handoff rebases it.
@@ -188,6 +250,7 @@ struct State {
 	/// The schedule the last track to go left behind, which what it already
 	/// queued still presents against until any track anchors again.
 	left: Option<Anchor>,
+	rise: Option<Rise>,
 }
 
 impl State {
@@ -197,6 +260,7 @@ impl State {
 			parts: HashMap::new(),
 			next: 0,
 			left: None,
+			rise: None,
 		}
 	}
 
@@ -280,18 +344,22 @@ impl State {
 		});
 		part.follow(arrival, half);
 		self.left = None;
-		before != self.schedule()
+		let after = self.schedule();
+		self.retarget(before, after, now, Duration::ZERO);
+		before != after
 	}
 
 	/// End track `id`'s timeline, reporting whether that moved the schedule.
 	fn reset(&mut self, id: Id) -> bool {
-		let before = self.schedule();
+		let before = self.video();
 		let part = self.parts.entry(id).or_default();
 		*part = Part {
 			delay: part.delay,
+			output: part.output,
 			..Part::default()
 		};
-		before != self.schedule()
+		self.settle();
+		before != self.video()
 	}
 
 	/// Release track `id` as it goes.
@@ -300,13 +368,95 @@ impl State {
 		if self.parts.values().all(|part| part.anchor.is_none()) {
 			self.left = part.anchor.or(self.left);
 		}
+		self.settle();
 	}
 
-	/// Hold `delay` for track `id`, reporting whether that moved the schedule.
-	fn set_delay(&mut self, id: Id, delay: Delay) -> bool {
-		let before = self.delay();
-		self.parts.entry(id).or_default().delay = Some(delay);
-		before != self.delay()
+	/// The most video may ease at once.
+	fn allowance(&self, cold: bool) -> Duration {
+		let bounds = self.parts.values().filter_map(|part| part.sounding);
+		match bounds.map(|(stretch, _)| stretch).min() {
+			Some(stretch) if !cold => stretch.min(MAX_EASE),
+			_ => MAX_EASE,
+		}
+	}
+
+	/// End a rise once the target moved back to where it began, or so far past that it belongs to
+	/// another timeline.
+	fn settle(&mut self) {
+		let target = self.schedule();
+		self.rise = self.rise.filter(|rise| {
+			let Some(began) = rise.from.reference.filter(|_| target.reference.is_some()) else {
+				return false;
+			};
+			let gap = target.behind(began).saturating_sub(rise.from.delay);
+			!gap.is_zero() && gap <= self.allowance(rise.cold)
+		});
+	}
+
+	fn set_delay(&mut self, id: Id, delay: Delay, estimate: Option<(Duration, Instant)>) -> bool {
+		let before = self.schedule();
+		// Overlapping renditions share one output device.
+		let output = |state: &State| state.parts.values().map(|part| part.output).max().unwrap_or_default();
+		let previous = output(self);
+		let part = self.parts.entry(id).or_default();
+		part.delay = Some(delay);
+		part.output = estimate.map_or(Duration::ZERO, |(output, _)| output);
+		let after = self.schedule();
+		if let Some((_, now)) = estimate {
+			self.retarget(before, after, now, output(self).saturating_sub(previous));
+		} else if self.rise.take().is_some() {
+			return true;
+		}
+		before != after
+	}
+
+	fn retarget(&mut self, before: Schedule, after: Schedule, now: Instant, step: Duration) {
+		if before.delay == after.delay {
+			self.settle();
+			return;
+		}
+		let previous = VideoSchedule {
+			target: before,
+			rise: self.rise.take(),
+		};
+		if before.reference.is_none() {
+			return;
+		}
+		let Some(reference) = after.reference else { return };
+		let mut delay = previous.depth(reference, now);
+		if delay.is_zero() {
+			return;
+		}
+		// Audio that ran dry has nothing left to stretch, so video eases as if none had joined.
+		for part in self.parts.values_mut() {
+			part.sounding = part.sounding.filter(|(_, until)| now < *until);
+		}
+		// The opening packets can refine a cold join after the first write.
+		// Keep its allowance until video catches up, even with stretch off.
+		let cold = self.parts.values().all(|part| part.sounding.is_none())
+			|| previous
+				.rise
+				.is_some_and(|rise| rise.cold && delay < before.behind(reference));
+		// Established audio renders further ahead on a slower device. Only
+		// the remaining network or catalog rise can be stretched.
+		if !cold {
+			delay = delay.saturating_add(step);
+		}
+		let gap = after.delay.saturating_sub(delay);
+		if !gap.is_zero() && gap <= self.allowance(cold) {
+			let from = Schedule {
+				reference: Some(reference),
+				delay,
+			};
+			self.rise = Some(Rise { at: now, from, cold });
+		}
+	}
+
+	fn video(&self) -> VideoSchedule {
+		VideoSchedule {
+			target: self.schedule(),
+			rise: self.rise,
+		}
 	}
 
 	/// The media position the clock will reach at `at`.
@@ -352,6 +502,18 @@ impl Schedule {
 	/// How far behind the reference playback runs.
 	pub fn delay(&self) -> Duration {
 		self.delay
+	}
+
+	/// How far behind another `reference` this schedule runs, zero when it runs ahead of it.
+	fn behind(&self, reference: Anchor) -> Duration {
+		let Some(own) = self.reference else {
+			return Duration::ZERO;
+		};
+		self.delay
+			.saturating_add(own.at.duration_since(Instant::ZERO))
+			.saturating_add(reference.media)
+			.saturating_sub(reference.at.duration_since(Instant::ZERO))
+			.saturating_sub(own.media)
 	}
 
 	/// When `timestamp` is due on this schedule, or `None` before the first anchor or for an
@@ -422,7 +584,34 @@ impl Track {
 	/// target up to [`crate::container::DELAY_MAX`]. Hold a fixed target on
 	/// a separate track without arrivals.
 	pub fn set_delay(&self, delay: Delay) -> bool {
-		let moved = self.clock.state.lock().unwrap().set_delay(self.id, delay);
+		self.update_delay(delay, None)
+	}
+
+	/// Set an automatic target, easing video onto bounded rises. `output` is the
+	/// device latency already counted in `delay.extra`. Returns whether the target moved.
+	pub fn set_estimated_delay(&self, delay: Delay, output: Duration, now: Instant) -> bool {
+		self.update_delay(delay, Some((output, now)))
+	}
+
+	/// Report that the audio handed to the speaker sounds until `until` unless more follows, and that
+	/// it can stretch by up to `stretch`, zero when it plays unaltered.
+	pub fn set_sounding(&self, stretch: Duration, until: Instant) {
+		self.sound(Some((stretch, until)));
+	}
+
+	/// Report that this track's audio is cold or declared silent, as before the first
+	/// [`set_sounding`](Self::set_sounding).
+	pub fn set_silent(&self) {
+		self.sound(None);
+	}
+
+	fn sound(&self, sounding: Option<(Duration, Instant)>) {
+		let mut state = self.clock.state.lock().unwrap();
+		state.parts.entry(self.id).or_default().sounding = sounding;
+	}
+
+	fn update_delay(&self, delay: Delay, estimate: Option<(Duration, Instant)>) -> bool {
+		let moved = self.clock.state.lock().unwrap().set_delay(self.id, delay, estimate);
 		if moved {
 			self.clock.wake();
 		}
@@ -578,6 +767,26 @@ impl Consumer {
 	/// before the call do not.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_changed(&self, waiter: &kio::Waiter, seen: Schedule) -> Poll<Schedule> {
+		self.poll_schedule(waiter, seen, State::schedule)
+	}
+
+	/// Snapshot the current picture deadlines, including any rise in progress.
+	pub fn video(&self) -> VideoSchedule {
+		self.current.lock().unwrap().state.lock().unwrap().video()
+	}
+
+	/// Select the newest picture due on the video schedule, in timestamp order.
+	pub fn present_video(&self, timestamps: impl IntoIterator<Item = Timestamp>, now: Instant) -> Option<usize> {
+		self.video().present(timestamps, now)
+	}
+
+	/// Wait for a change to picture deadlines, including cancellation of a rise.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_video_changed(&self, waiter: &kio::Waiter, seen: VideoSchedule) -> Poll<VideoSchedule> {
+		self.poll_schedule(waiter, seen, State::video)
+	}
+
+	fn poll_schedule<T: PartialEq>(&self, waiter: &kio::Waiter, seen: T, read: fn(&State) -> T) -> Poll<T> {
 		loop {
 			let clock = self.current.lock().unwrap().clone();
 			let mut changed = None;
@@ -587,7 +796,7 @@ impl Consumer {
 				if !Arc::ptr_eq(&self.current.lock().unwrap(), &clock) {
 					return Poll::Ready(());
 				}
-				let schedule = clock.state.lock().unwrap().schedule();
+				let schedule = read(&clock.state.lock().unwrap());
 				if schedule == seen {
 					return Poll::Pending;
 				}
@@ -600,7 +809,8 @@ impl Consumer {
 		}
 	}
 
-	/// The newest due picture's index in presentation order, or `None` to repeat the previous one.
+	/// The newest picture due on the target schedule, or `None` to repeat the previous one.
+	/// For automatic playback use [`Self::present_video`] to ease rises.
 	///
 	/// Pass queued timestamps in ascending order and discard entries through the
 	/// returned index after showing that picture. This stores no frames and leaves
@@ -608,13 +818,11 @@ impl Consumer {
 	/// schedule move, which [`poll_changed`](Self::poll_changed) reports; a cached
 	/// deadline can become stale.
 	pub fn present(&self, timestamps: impl IntoIterator<Item = Timestamp>, now: Instant) -> Option<usize> {
-		let clock = self.current.lock().unwrap();
-		let state = clock.state.lock().unwrap();
-		timestamps
-			.into_iter()
-			.take_while(|timestamp| state.due(*timestamp).is_none_or(|at| at <= now))
-			.count()
-			.checked_sub(1)
+		VideoSchedule {
+			target: self.schedule(),
+			rise: None,
+		}
+		.present(timestamps, now)
 	}
 }
 

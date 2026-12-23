@@ -8,6 +8,11 @@ type Source = {
 	};
 };
 
+/** Why video stopped, unless the publisher has since withdrawn or muted it. */
+export function videoError(effect: Effect, { video }: Pick<MoqWatch, "video">): Error | undefined {
+	return effect.get(video.source.out.config) && effect.get(video.out.error);
+}
+
 /** Video speaks for the broadcast unless the reachability filter left no video renditions. */
 export function primary(
 	effect: Effect,

@@ -1318,14 +1318,7 @@ async fn audio_groups(data: &[u8]) -> Vec<(u64, Vec<u128>, Option<u64>)> {
 	let _finished = importer.finish().unwrap();
 	let snapshot = catalog.snapshot();
 	let name = snapshot.audio.renditions.keys().next().unwrap();
-	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(std::time::Duration::from_secs(3600)),
-			max: Some(std::time::Duration::from_secs(3600)),
-		},
-	)
-	.with_order(moq_net::track::Order::Ascending)]);
-	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
 	let mut groups = Vec::new();
 	while let Some(mut group) = track.recv_group().await.unwrap() {
 		let mut frames = Vec::new();
@@ -1891,59 +1884,210 @@ fn block_group(
 	MatroskaSpec::BlockGroup(Master::Full(children))
 }
 
-/// A video Block streams when what decides its group precedes it: a ReferenceBlock, or its group's
-/// end. Any child after it is refused before the Block publishes, since a ReferenceBlock could follow.
-#[tokio::test(start_paused = true)]
-async fn video_block_groups_stream_only_when_their_group_is_known() {
-	use MatroskaSpec::{BlockDuration, ReferenceBlock};
-	let accepted = || {
-		vec![
-			block_group(1, 0, b"key", vec![], vec![]),
-			block_group(1, 33, b"delta", vec![ReferenceBlock(-33)], vec![BlockDuration(33)]),
-			block_group(1, 66, b"key", vec![BlockDuration(33)], vec![]),
-		]
-	};
-	let data = MkvBuilder::new()
+/// A VP9 file whose one cluster holds `blocks`.
+fn vp9_file(blocks: Vec<MatroskaSpec>) -> Vec<u8> {
+	MkvBuilder::new()
 		.header("webm")
 		.segment_start()
 		.info(1_000_000)
 		.track_video(1, "V_VP9", 16, 16)
-		.cluster(0, accepted)
+		.cluster(0, || blocks)
 		.segment_end()
-		.build();
-	for chunk in [1, 5, data.len()] {
-		let imported = import_chunked(&data, chunk).await;
-		assert!(imported.refused.is_none(), "{:?}", imported.refused);
-		assert_eq!(imported.published.values().next().unwrap(), &[0, 33_000, 66_000]);
-	}
+		.build()
+}
 
-	for after in [vec![BlockDuration(33)], vec![ReferenceBlock(-33)]] {
-		let data = MkvBuilder::new()
-			.header("webm")
-			.segment_start()
-			.info(1_000_000)
-			.track_video(1, "V_VP9", 16, 16)
-			.cluster(0, || {
-				vec![
-					simple_block(1, 0, true, b"key"),
-					block_group(1, 33, b"refused", vec![], after.clone()),
-				]
-			})
-			.segment_end()
-			.build();
-		for chunk in [1, 5, data.len()] {
-			let imported = import_chunked(&data, chunk).await;
-			assert!(
-				matches!(
-					imported.refused,
-					Some(crate::Error::Mkv(super::Error::TrailingReference))
-				),
-				"{:?}",
-				imported.refused
-			);
-			assert_eq!(imported.published.values().next().unwrap(), &[0]);
+/// The groups an import of `data` published on its one video track, each frame as its microseconds
+/// and payload, and why a chunk was refused, if one was.
+async fn video_groups(data: &[u8], chunk: usize) -> (Vec<Vec<(u128, Vec<u8>)>>, Option<crate::Error>) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut mkv = super::Import::new(broadcast, catalog.reserve());
+	let refused = data.chunks(chunk).find_map(|piece| mkv.decode(piece).err());
+	// Subscribe first: a finish that fails, as on input cut short, retires the rendition.
+	let snapshot = catalog.snapshot();
+	let mut reader = None;
+	if let Some((name, config)) = snapshot.video.renditions.iter().next() {
+		let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(config).unwrap();
+		reader = Some(crate::container::Consumer::new(track, wire));
+	}
+	let finished = mkv.finish();
+	let refused = refused.or(finished.as_ref().err().cloned());
+
+	let mut groups = Vec::new();
+	if let Some(mut reader) = reader {
+		while let Some(frame) = reader.read_frame().await.unwrap() {
+			if frame.keyframe {
+				groups.push(Vec::new());
+			}
+			let group = groups.last_mut().expect("a track opens with a keyframe");
+			group.push((frame.timestamp.as_micros().unwrap(), frame.payload.to_vec()));
 		}
 	}
+	(groups, refused)
+}
+
+/// A video Block's BlockGroup decides whether it starts a group, whether its ReferenceBlock comes
+/// before the Block or after, and whatever other fields surround it.
+#[tokio::test(start_paused = true)]
+async fn video_block_groups_follow_their_reference_block() {
+	use MatroskaSpec::{BlockDuration, ReferenceBlock};
+	let data = vp9_file(vec![
+		block_group(1, 0, b"key0", vec![], vec![]),
+		block_group(1, 10, b"delta1", vec![ReferenceBlock(-10)], vec![BlockDuration(10)]),
+		block_group(1, 20, b"delta2", vec![], vec![ReferenceBlock(-10)]),
+		block_group(1, 30, b"key3", vec![], vec![BlockDuration(40)]),
+		block_group(1, 70, b"delta4", vec![], vec![BlockDuration(10), ReferenceBlock(-40)]),
+		block_group(1, 80, b"delta5", vec![], vec![ReferenceBlock(-10), BlockDuration(5)]),
+		block_group(1, 85, b"key6", vec![BlockDuration(5)], vec![]),
+		simple_block(1, 90, false, b"delta7"),
+	]);
+	let frame = |ms: u128, payload: &[u8]| (ms * 1_000, payload.to_vec());
+	for chunk in [1, 5, data.len()] {
+		let (groups, refused) = video_groups(&data, chunk).await;
+		assert!(refused.is_none(), "{refused:?}");
+		assert_eq!(
+			groups,
+			[
+				vec![frame(0, b"key0"), frame(10, b"delta1"), frame(20, b"delta2")],
+				vec![frame(30, b"key3"), frame(70, b"delta4"), frame(80, b"delta5")],
+				vec![frame(85, b"key6"), frame(90, b"delta7")],
+			],
+			"chunk {chunk}"
+		);
+	}
+}
+
+/// `ffmpeg -c copy` remuxes variable-frame-rate video into BlockGroups whose BlockDuration and
+/// ReferenceBlock follow the Block. The groups and times are the ones ffprobe lists.
+#[tokio::test(start_paused = true)]
+async fn ffmpeg_variable_frame_rate_remux_imports() {
+	let data = include_bytes!("test_data/vfr.mkv");
+	for chunk in [1, 1000, data.len()] {
+		let (groups, refused) = video_groups(data, chunk).await;
+		assert!(refused.is_none(), "{refused:?}");
+		let times: Vec<Vec<u128>> = groups
+			.iter()
+			.map(|group| group.iter().map(|(micros, _)| micros / 1_000).collect())
+			.collect();
+		assert_eq!(
+			times,
+			[
+				vec![0u128, 167, 100, 200, 300, 333],
+				vec![400, 600, 500, 700, 667, 800],
+				vec![833, 900]
+			],
+			"chunk {chunk}"
+		);
+	}
+}
+
+/// A held laced Block spaces its frames by the BlockDuration after it.
+#[tokio::test(start_paused = true)]
+async fn held_laced_video_uses_a_trailing_block_duration() {
+	use MatroskaSpec::{BlockDuration, ReferenceBlock};
+	use webm_iterable::matroska_spec::{BlockLacing, Frame};
+	for lacing in [BlockLacing::Xiph, BlockLacing::Ebml, BlockLacing::FixedSize] {
+		let laced = |timestamp, after: Vec<MatroskaSpec>| {
+			let mut block = SimpleBlock::new_uncheked(&[], 1, timestamp, false, Some(lacing), false, false);
+			block.set_frame_data(&vec![Frame { data: b"one" }, Frame { data: b"two" }]);
+			let MatroskaSpec::SimpleBlock(raw) = block.into() else {
+				unreachable!()
+			};
+			let mut children = vec![MatroskaSpec::Block(raw)];
+			children.extend(after);
+			MatroskaSpec::BlockGroup(Master::Full(children))
+		};
+		let data = vp9_file(vec![
+			block_group(1, 0, b"key", vec![], vec![]),
+			laced(10, vec![BlockDuration(40), ReferenceBlock(-10)]),
+		]);
+		for chunk in [1, data.len()] {
+			let (groups, refused) = video_groups(&data, chunk).await;
+			assert!(refused.is_none(), "{refused:?}");
+			assert_eq!(
+				groups,
+				[vec![
+					(0, b"key".to_vec()),
+					(10_000, b"one".to_vec()),
+					(30_000, b"two".to_vec())
+				]],
+				"{lacing:?}, chunk {chunk}"
+			);
+		}
+
+		let data = vp9_file(vec![laced(0, vec![ReferenceBlock(-10)])]);
+		let (groups, refused) = video_groups(&data, data.len()).await;
+		assert!(
+			matches!(refused, Some(crate::Error::Mkv(super::Error::LacingDuration))),
+			"{refused:?}"
+		);
+		assert!(groups.is_empty());
+	}
+}
+
+/// A Block too large to hold is refused at its header, but streams when nothing after it matters.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_held_block_is_refused_before_its_payload() {
+	use MatroskaSpec::{BlockDuration, ReferenceBlock};
+	let size = crate::container::fmp4::MAX_HELD_BYTES + 1;
+	let payload = vec![0xab; size];
+	let refused = |before, after| {
+		let mut data = vp9_file(vec![block_group(1, 0, &payload, before, after)]);
+		// Only the headers arrive.
+		let start = data.windows(8).position(|bytes| bytes == [0xab; 8]).unwrap();
+		data.truncate(start);
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		super::Import::new(broadcast, catalog.reserve()).decode(&data).err()
+	};
+	for after in [vec![BlockDuration(33)], vec![ReferenceBlock(-33)]] {
+		let err = refused(vec![], after);
+		assert!(
+			matches!(err, Some(crate::Error::Mkv(super::Error::HeldBlockTooLarge(bytes))) if bytes == size as u64),
+			"{err:?}"
+		);
+	}
+	// Streamed, so only the frame's own bound applies.
+	let err = refused(vec![ReferenceBlock(-33)], vec![BlockDuration(33)]);
+	assert!(
+		!matches!(err, Some(crate::Error::Mkv(super::Error::HeldBlockTooLarge(_)))),
+		"{err:?}"
+	);
+}
+
+/// A held Block publishes only once its BlockGroup ends well formed.
+#[tokio::test(start_paused = true)]
+async fn a_held_block_waits_for_its_block_group_to_end() {
+	use MatroskaSpec::BlockDuration;
+	let key = || simple_block(1, 0, true, b"key");
+	let published = [vec![(0, b"key".to_vec())]];
+
+	// The input ends inside the BlockGroup, past the Block.
+	let mut data = vp9_file(vec![
+		key(),
+		block_group(1, 33, b"held", vec![], vec![BlockDuration(33)]),
+	]);
+	data.pop();
+	let (groups, refused) = video_groups(&data, 5).await;
+	assert!(
+		matches!(refused, Some(crate::Error::Mkv(super::Error::Truncated))),
+		"{refused:?}"
+	);
+	assert_eq!(groups, published);
+
+	// A second Block can't displace the first.
+	let MatroskaSpec::BlockGroup(Master::Full(second)) = block_group(1, 40, b"second", vec![], vec![]) else {
+		unreachable!()
+	};
+	let data = vp9_file(vec![key(), block_group(1, 33, b"first", vec![], second)]);
+	let (groups, refused) = video_groups(&data, 5).await;
+	assert!(
+		matches!(refused, Some(crate::Error::Mkv(super::Error::InvalidBlock))),
+		"{refused:?}"
+	);
+	assert_eq!(groups, published);
 }
 
 /// Audio ignores a BlockGroup's trailing fields, so its Block streams whatever follows it.
@@ -2098,6 +2242,15 @@ fn projection_and_stereo_mode_the_catalog_cannot_describe_are_refused() {
 		("yawed", equirectangular([0; 4], [90.0, 0.0, 0.0])),
 		("pitched", equirectangular([0; 4], [0.0, -10.0, 0.0])),
 		("rolled", equirectangular([0; 4], [0.0, 0.0, f64::NAN])),
+		("a quarter turn of a sphere", equirectangular([0; 4], [0.0, 0.0, 90.0])),
+		(
+			"yawed and flat",
+			Projection(Master::Full(vec![ProjectionPoseYaw(180.0), ProjectionPoseRoll(90.0)])),
+		),
+		(
+			"pitched and flat",
+			Projection(Master::Full(vec![ProjectionPosePitch(1.0)])),
+		),
 		(
 			"short private data",
 			Projection(Master::Full(vec![ProjectionType(1), ProjectionPrivate(short)])),
@@ -2431,16 +2584,18 @@ async fn audio_block_duration_overrides_the_default() {
 	}
 }
 
+/// A subscription to a track's whole history, from its first group.
+fn replay() -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: Some(std::time::Duration::from_secs(3600)),
+		max: Some(std::time::Duration::from_secs(3600)),
+	})
+	.with_order(moq_net::track::Order::Ascending)])
+}
+
 /// Each group's start and frame count, replaying the track's whole history.
 async fn groups(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(u64, usize)> {
-	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(std::time::Duration::from_secs(3600)),
-			max: Some(std::time::Duration::from_secs(3600)),
-		},
-	)
-	.with_order(moq_net::track::Order::Ascending)]);
-	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
 	let mut groups = Vec::new();
 	while let Some(mut group) = track.recv_group().await.unwrap() {
 		let mut frames = 0;
@@ -2812,4 +2967,45 @@ fn undecodable_language_keeps_the_track() {
 		let catalog = run(&data);
 		assert_eq!(catalog.audio.renditions.values().next().unwrap().lang, None);
 	}
+}
+
+/// The catalog holds one rotation for every video track, so tracks that disagree are refused, in
+/// either order.
+#[test]
+fn video_tracks_must_share_one_rotation() {
+	use MatroskaSpec::*;
+	let track = |number, roll: Option<f64>| {
+		let mut video = vec![PixelWidth(320), PixelHeight(240)];
+		video.extend(roll.map(|roll| Projection(Master::Full(vec![ProjectionPoseRoll(roll)]))));
+		TrackEntry(Master::Full(vec![
+			TrackNumber(number),
+			TrackType(1),
+			CodecID("V_VP9".into()),
+			Video(Master::Full(video)),
+		]))
+	};
+	let import = |rolls: [Option<f64>; 2]| {
+		try_run(
+			&MkvBuilder::new()
+				.header("webm")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![track(1, rolls[0]), track(2, rolls[1])])
+				.segment_end()
+				.build(),
+		)
+	};
+	for rolls in [[None, Some(90.0)], [Some(90.0), None], [Some(90.0), Some(-90.0)]] {
+		assert!(
+			matches!(
+				import(rolls),
+				Err(crate::Error::Mkv(crate::container::mkv::Error::RotationMismatch))
+			),
+			"{rolls:?}"
+		);
+	}
+	// Both name the same half turn.
+	let catalog = import([Some(180.0), Some(-180.0)]).unwrap();
+	assert_eq!(catalog.video.rotation, Some(180.0));
+	assert_eq!(import([None, Some(0.0)]).unwrap().video.rotation, None);
 }

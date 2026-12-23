@@ -38,7 +38,7 @@ use moq_net::origin;
 use moq_net::transport::Wire;
 use tokio::sync::watch;
 
-use crate::rate::Meter;
+use crate::rate::{self, Credit, Meter};
 use crate::srt::{Connection, Incoming, Listener};
 use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
 
@@ -785,6 +785,23 @@ pub struct Export<'a> {
 	/// The encryption used by the connection. A listener refuses a caller whose AES key is
 	/// shorter than its [`Encryption::key_size`].
 	pub encryption: Option<Encryption>,
+	/// A live cap on the media sent, retransmissions included, or `None` (the default) to never
+	/// cap it.
+	///
+	/// It counts elementary stream bytes, so leave headroom for MPEG-TS, SRT, and UDP overhead.
+	/// [`passthrough`](Self::passthrough) counts whole TS packets, whose muxing the publisher
+	/// chose, and a retransmission counts its whole payload.
+	///
+	/// A group that starts past the cap plus its burst is skipped. One that started goes out to
+	/// its end, paced to the cap, so a frame larger than the burst arrives late rather than cut.
+	/// Audio waits behind such a video group, up to a burst of it. A retransmission without spare
+	/// credit is not sent. A zero cap pauses the media. A burst shorter than one full SRT data
+	/// packet at the cap's rate stretches to fit one. Clones share the cap, with independent
+	/// credit for each session.
+	///
+	/// A skipped group still counts in the viewer's [`Traffic`](moq_net::stats::Traffic), which is
+	/// taken as the media is muxed. [`wire`](Self::wire) counts what was sent.
+	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
 #[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
@@ -800,6 +817,7 @@ impl<'a> Export<'a> {
 			wire: Wire::new(),
 			passphrase: None,
 			encryption: None,
+			rate: None,
 		}
 	}
 
@@ -860,13 +878,16 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
 	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
-	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (import.ingest.live_edges).map(|limit| import.publisher.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(import.publisher);
+	let mut publisher = crate::ts::Publisher::new(origin, path, import.ingest.catalog(), selection)?;
 	let mut limit = import.rate;
 	let mut meter = Meter::new(limit.as_mut().and_then(|limit| limit.get()), Instant::now());
 	loop {
 		let next = tokio::select! {
 			biased;
-			cap = crate::rate::changed(&mut limit) => {
+			cap = rate::changed(&mut limit) => {
 				meter.set(cap, Instant::now());
 				continue;
 			}
@@ -893,11 +914,12 @@ pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> R
 	let latency = socket.settings().send_tsbpd_latency;
 	let statistics = socket.statistics();
 	let max_payload = socket.max_payload();
+	let credit = socket.credit();
 	let (sender, closed) = socket.into_egress();
 	settled(
 		statistics,
 		export.wire.clone(),
-		forward(export, latency, max_payload, sender, closed),
+		forward(export, latency, max_payload, credit, sender, closed),
 	)
 	.await
 }
@@ -906,6 +928,7 @@ async fn forward(
 	export: Export<'_>,
 	latency: Duration,
 	max_payload: usize,
+	credit: Credit,
 	sender: tokio::sync::mpsc::Sender<(Instant, bytes::Bytes)>,
 	closed: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -915,6 +938,9 @@ async fn forward(
 		stitch: export.stitch,
 		passthrough: export.passthrough,
 	};
+	if let Some(limit) = export.rate {
+		credit.cap(limit, Instant::now());
+	}
 	let send = async {
 		let Some(mut subscriber) =
 			crate::ts::Subscriber::new(export.subscriber, export.broadcast.as_str(), options).await?
@@ -922,14 +948,35 @@ async fn forward(
 			return Ok(());
 		};
 		let mut egress = Egress::new(export.passthrough, max_payload);
-		while let Some(frame) = subscriber.next().await? {
-			for payload in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
+		let mut paced = rate::Egress::new(credit, export.passthrough);
+		// The end of the media, reported once what waits for credit has gone out.
+		let mut ended = None;
+		loop {
+			while let Some(payload) = paced.ready() {
 				if sender.send(payload).await.is_err() {
 					return Ok(());
 				}
 			}
+			if paced.is_empty()
+				&& let Some(ended) = ended
+			{
+				return ended;
+			}
+			tokio::select! {
+				next = subscriber.next(), if ended.is_none() && !paced.is_full() => match next {
+					Ok(Some(frame)) => {
+						let now = Instant::now();
+						let mut starts = frame.keyframe;
+						for (at, payload) in egress.push(&frame, subscriber.discontinuity(), now) {
+							paced.push(at, payload, std::mem::take(&mut starts), now);
+						}
+					}
+					Ok(None) => ended = Some(Ok(())),
+					Err(err) => ended = Some(Err(err)),
+				},
+				() = paced.wait() => {}
+			}
 		}
-		Ok(())
 	};
 	tokio::select! {
 		biased;
@@ -998,5 +1045,7 @@ pub(crate) fn parse_stream_id(
 	Some((name, mode))
 }
 
+#[cfg(test)]
+mod pull_test;
 #[cfg(test)]
 mod test;

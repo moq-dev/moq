@@ -23,6 +23,7 @@ type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf
  * SETUP. @internal
  */
 export const VERSIONS: Record<string, Version> = {
+	"moq-lite-08-wip": { alpn: Lite.ALPN_08_WIP, lite: Lite.Version.DRAFT_08 },
 	"moq-lite-07": { alpn: Lite.ALPN_07, lite: Lite.Version.DRAFT_07 },
 	"moq-lite-06": { alpn: Lite.ALPN_06, lite: Lite.Version.DRAFT_06 },
 	"moq-lite-05": { alpn: Lite.ALPN_05, lite: Lite.Version.DRAFT_05 },
@@ -58,7 +59,7 @@ export type SessionProps = {
 	publish?: OriginConsumer;
 	/** The auth handle the session is built on, or undefined for one of its own. */
 	handle?: Auth.Handle;
-	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
+	/** Whether this side dialed; only the dialing side reports a publication its grant does not cover. */
 	client: boolean;
 	/** The connection credential SETUP presents, on versions that carry one. */
 	token?: string | Ietf.Token;

@@ -1218,9 +1218,9 @@ fn a_not_found_rejection_reads_as_absent() {
 	assert!(query.refusal().is_some_and(|refusal| !refusal.is_absent()));
 
 	// Nothing serves a name with no handler, which a lookup knows at once.
-	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Absent)));
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Absent)));
 	producer.close();
-	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Ended)));
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Ended)));
 }
 
 /// The interleave every unused-driven teardown has to survive: a wire subscriber
@@ -2612,7 +2612,7 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 	let consumer = broadcast
 		.consume()
 		.with_stats(session.egress(crate::Path::from_static("live")));
-	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
+	let _meta = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
 	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 	let _group = video
 		.append_group(Frame::new(crate::Timestamp::ZERO, vec![0; 10]))

@@ -188,10 +188,15 @@ function orientedRenditions(
 	return kept.length > 0 ? Object.fromEntries(kept) : renditions;
 }
 
+/** Whether the target names a rendition it can have, which overrides automatic selection. */
+export function pinned(available: Record<string, Catalog.VideoConfig>, target: Target | undefined): boolean {
+	return !!target?.name && Object.hasOwn(available, target.name);
+}
+
 /** Whether the receive rate steers selection: not with nothing to select, or a pinned rendition or bitrate. */
 export function steers(available: Record<string, Catalog.VideoConfig>, target: Target | undefined): boolean {
 	if (Object.keys(available).length === 0) return false;
-	return !(target?.name && Object.hasOwn(available, target.name)) && target?.bitrate === undefined;
+	return !pinned(available, target) && target?.bitrate === undefined;
 }
 
 // Pick among the enabled renditions, given the receive rate, the rates each rendition's media was
