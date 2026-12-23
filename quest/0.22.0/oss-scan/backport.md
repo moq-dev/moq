@@ -29,7 +29,6 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-N6WFDVH9.
 
 ## Required
 
-- [kuic bounds](/quest/0/oss-scan/kuic-bounds.md)
 - [WebTransport accept](/quest/0/oss-scan/webtransport-accept.md)
 - [Capsule bump](/quest/0/oss-scan/capsule-bump.md)
 - [Namespace waiter](/quest/0/oss-scan/namespace-waiter.md)
