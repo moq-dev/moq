@@ -53,7 +53,7 @@ export const PrefixListSchema = z
  * spelled that way, `foo/**` or `**`, reads back as its prefix. Any other wildcard is still
  * refused, and nothing else takes the alias: `Key.sign`'s claims and the CLI's flags stay strict.
  *
- * Deleted in two steps (`quest/m4/grant-alias-delete.md`): the first version migration after
+ * Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first version migration after
  * 0.22 writes bare prefixes, and the one after it deletes the read, once tokens and key scopes
  * minted with `/**` have expired or been re-minted.
  */

@@ -26,4 +26,4 @@ Note on `moq-e2ee` and `js/clock`: [delete-e2ee](/quest/0.23/delete-e2ee.md) (de
 
 - [#12466](https://github.com/moq-dev/moq/issues/12466) - tracking issue for `rust2-wasm` browser cutover and JS protocol port retirement
 - [Delete moq-e2ee, js/e2ee, and the E2EE draft](/quest/0.23/delete-e2ee.md) - removes `rs/moq-e2ee` and `js/e2ee` in `0.23`
-- [Drop lite-01 through lite-04 in js/net](/quest/m4/js-drop-legacy-lite.md) - legacy hand-written `js/net` cleanup superseded once `js/net` retires
+- [Drop lite-01 through lite-04 in js/net](/quest/0.23/js-drop-legacy-lite.md) - legacy hand-written `js/net` cleanup superseded once `js/net` retires

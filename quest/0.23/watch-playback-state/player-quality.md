@@ -16,7 +16,7 @@ Verified state on `main` (`792f1317d2`):
 - `js/watch/src/player.ts:354-358` exposes `player.feedback()` and tells callers to parse it with transport counters through `Hang.Echo.SnapshotSchema` and grade two consecutive snapshots with `Hang.Health.viewer` (`js/hang/src/health.ts:218`), leaving every consumer to assemble rates, buffer depth, A/V skew, startup latency, and health verdicts itself.
 - `js/watch/src/ui/stats.ts:8-145` polls every 250 ms and computes its own bitrate, FPS, stalls, underruns, skips, late frames, and RTT from raw `video.out.stats`, `audio.out.stats`, `audio.out.stalled`, and `connection.probe`.
 - `test/interop/clients/js/src/probe.ts:190-245`, `test/interop/clients/js/media.ts`, and `test/audio-quality/clients/js/src/probe.ts:80-120` each independently read raw decoder/sync/renderer signals (`audio.out.stalled`, `audio.out.timestamp`, `video.out.stats`, `sync.out.delay`, even `@internal` `renderer.painted`) and compute stall/playout/skew metrics with separate definitions.
-- `js/clock/src/types.ts:44` (`Duration`) is strictly nonnegative, throws on `JSON.stringify`, and stores fields under symbols that `postMessage` drops, so plain numbers with explicit units (`*Ms`, `*Bps`) are required for signed A/V skew and worker compatibility (`/quest/m4/plan-watch-worker.md`).
+- `js/clock/src/types.ts:44` (`Duration`) is strictly nonnegative, throws on `JSON.stringify`, and stores fields under symbols that `postMessage` drops, so plain numbers with explicit units (`*Ms`, `*Bps`) are required for signed A/V skew and worker compatibility (`/quest/0.24/plan-watch-worker.md`).
 
 Implementation guidance:
 - **Single-definition `PlayerQuality` snapshot (`js/watch/src/quality.ts`, `js/watch/src/player.ts`, `js/watch/src/element.ts`)**:
@@ -45,7 +45,7 @@ Public API: breaking (`PlayerQuality` type, `PlayerOutput.quality: Getter<Player
 
 ## Related
 
-- [Plan: where the watch worker lives and who spawns it](/quest/m4/plan-watch-worker.md) - `player.out.quality` stays plain serializable data and demand-driven for worker transport
+- [Plan: where the watch worker lives and who spawns it](/quest/0.24/plan-watch-worker.md) - `player.out.quality` stays plain serializable data and demand-driven for worker transport
 
 ## Closes
 

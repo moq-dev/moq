@@ -35,4 +35,4 @@ Implementation guidance:
 
 ## Related
 
-- [Typecheck remaining JS benches in check scripts](/quest/m4/bun-check.md) - removes remaining non-build `tsc` references
+- [Typecheck remaining JS benches in check scripts](/quest/0.22.0/bun-check.md) - removes remaining non-build `tsc` references

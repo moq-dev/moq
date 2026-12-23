@@ -11,7 +11,7 @@ Non-goals: `player.out.quality` telemetry (next quest), `player.echo`, failed-jo
 Decided 2026-12-22 (maintainer, `/quest-import` of [moq-dev/moq#12923](https://github.com/moq-dev/moq/issues/12923) and [moq-dev/moq#12926](https://github.com/moq-dev/moq/issues/12926)):
 - ✅ Split combined playback state (`player.out.state`) as child 2 after `audio.out.blocked` and before `player.out.quality` (rejected: all-at-once; combined state alone without quality).
 - ✅ Fold the `#12926` "`LIVE` badge while paused/rewound" bullet here (`## Related` to `#12926`; the resize+docs quest in another PR owns `## Closes` for `#12926`).
-- ✅ Report a failed catalog as failed (`"error"` with `broadcast.out.error` set) rather than offline, and design `player.out.state` as plain serializable data (no `Error` instances or DOM nodes) ready for `/quest/m4/plan-watch-worker.md`, able to absorb retry/error display from `#12920`/`#12922`.
+- ✅ Report a failed catalog as failed (`"error"` with `broadcast.out.error` set) rather than offline, and design `player.out.state` as plain serializable data (no `Error` instances or DOM nodes) ready for `/quest/0.24/plan-watch-worker.md`, able to absorb retry/error display from `#12920`/`#12922`.
 - ✅ Model `PlayerState` as a discriminated union whose variants carry their own data (per `AGENTS.md`), rejected: a flat bag of independent booleans/strings (permits impossible states like `offline && buffering`) or keeping orthogonal UI flags (`audioBlocked`, `live`, `videoHidden`) on separate side-signals (violates driving the built-in UI solely from `player.out.state`).
 - ✅ Add an optional `connection` input on `PlayerInput` (a narrow structural `Getter` slice of `Moq.Connection` covering `url`, `status`, `error`, `failure`, `probe`, `sample`, and `transport`, wired from `<moq-watch>`'s `out.connection`): keeps `0.22` additive, gives headless `Player` callers full connection/retry state and transport quality, and degrades cleanly to origin/broadcast/media state when omitted (rejected: keeping `Player` connection-free and overlaying in `<moq-watch>` only).
 
@@ -60,4 +60,4 @@ Public API: breaking (`Audio.DecoderOutput.blocked: Getter<boolean>`, `PlayerOut
 ## Related
 
 - [#12926](https://github.com/moq-dev/moq/issues/12926) - owns the `LIVE` badge while paused or rewound bullet; resize and docs stay with the quest closing `#12926`
-- [Plan: where the watch worker lives and who spawns it](/quest/m4/plan-watch-worker.md) - `player.out.state` stays plain serializable data so it can cross a worker signal bridge
+- [Plan: where the watch worker lives and who spawns it](/quest/0.24/plan-watch-worker.md) - `player.out.state` stays plain serializable data so it can cross a worker signal bridge

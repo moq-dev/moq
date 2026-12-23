@@ -38,7 +38,7 @@ Ported since the fork point:
 - Not carried: The stream write refactors ending at `e929410e` and the public `write_limit` have no counterpart in kuic's one-call `poll_write`, and `RecvStream::set_window` is `recv::Stream::set_window`. `Connection::ping`, the rustls types in `HandshakeData`, and the `RttEstimator` re-export are API nothing here needs; `30f2fdc8` and `73a49848` refactor code the fork does not have.
 
 Dependency bumps are not ported. The `0.11.x` accept refactors are already covered by this fork's split acceptance and CID routing.
-[`2697de1e`](https://github.com/quinn-rs/quinn/commit/2697de1e1314cb9f98502b7323acd5bdd836b582)'s batched datagram API is not carried: the current WebTransport reader consumes one at a time, and [slab-pooled zero-copy kuic](../../quest/m4/relay-fast-path/quic-engine.md) covers driver batching.
+[`2697de1e`](https://github.com/quinn-rs/quinn/commit/2697de1e1314cb9f98502b7323acd5bdd836b582)'s batched datagram API is not carried: the current WebTransport reader consumes one at a time, and [slab-pooled zero-copy kuic](../../quest/0.24/relay-fast-path/quic-engine.md) covers driver batching.
 
 Checked through quinn `main` at [`d20d5fbe`](https://github.com/quinn-rs/quinn/commit/d20d5fbe3b335d77533d07fc5aa62fba0369c62d), and the `0.11.x` branch through [`71e4f567`](https://github.com/quinn-rs/quinn/commit/71e4f567f7c52c4671d59fbd8efc68fb2b9d2030) (2026-12-13), with no security advisory newer than 2026-09-30; start the next sync there.
 

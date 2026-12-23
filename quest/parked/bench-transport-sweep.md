@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Benchmark sources](/quest/m4/bench-sources.md) - feeds these series into the regression table
+- [Benchmark sources](/quest/0.24/bench-sources.md) - feeds these series into the regression table

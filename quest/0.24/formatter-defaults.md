@@ -74,4 +74,4 @@ evaluation and committing to Biome).
 
 ## Related
 
-- [Typecheck with bun check](/quest/m4/bun-check.md) - the same Bun toolchain
+- [Typecheck with bun check](/quest/0.22.0/bun-check.md) - the same Bun toolchain

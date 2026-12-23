@@ -30,4 +30,4 @@ Decided 2026-12-22 (maintainer, 0.22 release audit): `#12845` is reverted to `0.
 
 ## Related
 
-- [Keep cold transcode rungs off the GPU](/quest/m4/transcode-cold-rungs.md) - idle resource release
+- [Keep cold transcode rungs off the GPU](/quest/0.24/transcode-cold-rungs.md) - idle resource release

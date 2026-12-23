@@ -8,7 +8,7 @@ Non-goals: multi-buffer payload AEAD (owned by [AF_XDP QUIC](/quest/parked/quic-
 
 ## Plan
 
-Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic research): ✅ cover both TX GSO trains and RX GRO bursts in a separate quest blocked on `/quest/m4/relay-fast-path/quic-engine.md` and upstream [kixel-ai/rind#1938](https://github.com/kixel-ai/rind/issues/1938) (rejected: TX-only; folding into `quic-engine.md` and blocking it on `rind`).
+Decided 2026-12-13 (maintainer, `/quest-plan` from MsQuic research): ✅ cover both TX GSO trains and RX GRO bursts in a separate quest blocked on `/quest/0.24/relay-fast-path/quic-engine.md` and upstream [kixel-ai/rind#1938](https://github.com/kixel-ai/rind/issues/1938) (rejected: TX-only; folding into `quic-engine.md` and blocking it on `rind`).
 
 Background: encrypting one 16-byte AES-ECB header-protection sample per packet stalls on serial AES round latency. Collecting up to 8 contiguous 16-byte samples across a GSO train (or GRO receive burst) and calling one multi-block `mask_batch` lets hardware AES pipelines process 4–8 independent blocks in parallel.
 
@@ -25,7 +25,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - replaces `dyn HeaderKey` with concrete `rind` 1-RTT keys and introduces borrowed `&mut [u8]` RX slices in `Endpoint::handle`
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/0.24/relay-fast-path/quic-engine.md) - replaces `dyn HeaderKey` with concrete `rind` 1-RTT keys and introduces borrowed `&mut [u8]` RX slices in `Endpoint::handle`
 
 ## Related
 

@@ -78,10 +78,10 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audience-scale simulated-QUIC event benchmark](/quest/m4/scale-sim/README.md) - complementary virtual-time audience-ceiling suite
-- [Archive reads count their store round trips](/quest/m4/archive-store-bench.md) - complementary store round-trip count test
-- [Restore the remaining retained-heap benches on swole](/quest/m4/bench-retained-counters.md) - existing retained-heap counter restorations
-- [Separate catch-up join age and measure delta-frame latency in moq-bench](/quest/m4/bench-latency-accounting.md) - complementary `moq-bench` latency accounting
+- [Audience-scale simulated-QUIC event benchmark](/quest/0.24/scale-sim/README.md) - complementary virtual-time audience-ceiling suite
+- [Archive reads count their store round trips](/quest/0.24/archive-store-bench.md) - complementary store round-trip count test
+- [Restore the remaining retained-heap benches on swole](/quest/0.24/bench-retained-counters.md) - existing retained-heap counter restorations
+- [Separate catch-up join age and measure delta-frame latency in moq-bench](/quest/0.24/bench-latency-accounting.md) - complementary `moq-bench` latency accounting
 - [Session benches sweep transport and version](/quest/parked/bench-transport-sweep.md) - parked transport x version matrix
 - [Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay](/quest/0.22.x/kixel-net/unicast-stream.md) - owns 2-hop `kixel-net` unicast stream benchmarks
 - [Add Service::Datagram unicast forwarding to kixel-net, @kixel/net, and moq-relay](/quest/0.23/kixel-net/unicast-datagram.md) - owns 2-hop `kixel-net` unicast datagram benchmarks

@@ -196,7 +196,7 @@ The controllers' target rate already reaches moq-cli and moq-ffi encoders
 through `bandwidth_estimate` → `estimated_send_rate` → `set_bitrate`.
 `moqsink` only exposes a read-only `estimated-send-rate` and never retunes
 the upstream encoder, so a GStreamer pipeline at a fixed bitrate still queues
-when capacity drops; [its own quest](/quest/m4/moqsink-feedback.md)
+when capacity drops; [its own quest](/quest/0.24/moqsink-feedback.md)
 owns that feedback. The comparison and shipping `Gcc` and `Scream` do not wait
 on it.
 

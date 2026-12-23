@@ -4,7 +4,7 @@
 
 FLV, MKV, and fMP4 exports share one internal `moq-mux` export reader owning `ExportSource` subscriptions, jitter buffering, late-frame/empty-track policies, and track failover/successor matching, leaving each format to supply only its in-band config-change compatibility rule and byte writing.
 
-Non-goals: folding MPEG-TS into this reader (TS has its own PCR schedule and multi-program SI, and [Simplify TS export Program handoff and CLI runner](/quest/m4/ts-simplify-export.md) covers TS/CLI cleanup separately); changing any public API or container output format.
+Non-goals: folding MPEG-TS into this reader (TS has its own PCR schedule and multi-program SI, and [Simplify TS export Program handoff and CLI runner](/quest/0.24/ts-simplify-export.md) covers TS/CLI cleanup separately); changing any public API or container output format.
 
 ## Plan
 
@@ -34,4 +34,4 @@ Public API: none (internal refactor only). Wire: none.
 
 ## Related
 
-- [Simplify TS export Program handoff and CLI runner](/quest/m4/ts-simplify-export.md) - separate TS/CLI runner cleanup; TS stays outside this shared reader
+- [Simplify TS export Program handoff and CLI runner](/quest/0.24/ts-simplify-export.md) - separate TS/CLI runner cleanup; TS stays outside this shared reader

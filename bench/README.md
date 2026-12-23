@@ -618,7 +618,7 @@ from other host work.
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
 perf counters, swole timing, and paired QUIC relay rounds) are not required
-per PR. A nightly kuic hardware series is planned (`quest/m4/perf/kuic-series.md`);
+per PR. A nightly kuic hardware series is planned (`quest/0.24/perf/kuic-series.md`);
 until that dedicated runner is active, pre-release runs (`RELEASE.md`) provide
 kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
 hardware sampling is never skipped when counts and `.text` are unchanged; keep

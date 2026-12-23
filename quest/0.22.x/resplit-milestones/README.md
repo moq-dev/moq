@@ -1,4 +1,4 @@
-# Re-split legacy m3-m5 quests into version-named milestones
+# [M] Re-split legacy m3-m5 quests into version-named milestones
 
 ## Goal
 
