@@ -2221,7 +2221,7 @@ impl Request for TrackInfoServe {
 		broadcast: crate::broadcast::Consumer,
 	) -> Result<Self, Error> {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
-		match broadcast.lookup(track, false) {
+		match broadcast.lookup(track, None) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
 			Err(unserved) => Ok(Self::Datagrams(Legacy::datagrams(legacy, unserved.into())?)),
 		}
@@ -2466,7 +2466,7 @@ impl Request for SubscribeServe {
 			Legacy::new(shared.version, &broadcast, track).map(|legacy| legacy.adopting(&shared.held_datagrams));
 		// A metadata subscription reads the copy apart for it where the broadcast keeps one,
 		// so payload crosses no hop for it.
-		let track = match broadcast.lookup(track, msg.meta) {
+		let track = match broadcast.lookup(track, shared.version.meta_format().filter(|_| msg.meta)) {
 			Ok(track) => track,
 			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
@@ -3534,7 +3534,10 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	};
 	// Lite-07 leads with the size plus one, leaving 0 for GROUP_END.
 	let length_first = version.has_length_first();
-	if length_first {
+	if !payload && version.meta_format() == Some(crate::meta::Format::Times) {
+		// FRAME, distinct from GROUP_END even on untimed tracks and frame zero.
+		writer.buffer_varint(1)?;
+	} else if length_first {
 		let length = size
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
@@ -7590,6 +7593,7 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	writer: &mut Writer<W, Version>,
 	version: Version,
 	records: bool,
+	meta: bool,
 	group: &group::Consumer,
 	clock: &lite::Clock,
 ) -> Result<Option<u64>, Error> {
@@ -7599,8 +7603,8 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	let Some(end) = group.end().filter(|_| group.index() >= group.frame_count() as u64) else {
 		return Ok(None);
 	};
-	// A stream from frame 0 ends after one frame at least: a group starts at its first frame.
-	if group.index() == 0 {
+	// Only lite-08 metadata may omit the entire frame prefix.
+	if group.index() == 0 && !(meta && version.meta_format() == Some(crate::meta::Format::Times)) {
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
@@ -8098,6 +8102,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {
@@ -8170,6 +8175,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {

@@ -3384,7 +3384,7 @@ impl TrackState {
 	/// The account holds a [`kio::Weak`] back to this state: a group must be able to
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
-	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
+	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: Option<crate::meta::Format>) -> kio::Producer<Self> {
 		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
@@ -3425,8 +3425,8 @@ impl TrackState {
 			check.group(info.start);
 		}
 		let group = match self.meta {
-			true => group::Producer::new_meta(info, track, self.cache.clone()),
-			false => group::Producer::new(info, track, self.cache.clone()),
+			Some(format) => group::Producer::new_meta(info, track, self.cache.clone(), format),
+			None => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let mut group = group.with_meter(self.data.ingress.meter());
 		if live {

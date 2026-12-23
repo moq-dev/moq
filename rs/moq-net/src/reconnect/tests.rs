@@ -2301,5 +2301,5 @@ async fn a_signed_attempt_waits_for_its_own_auth_streams() {
 		grants.push(request.accept(auth::Grant::all()));
 	}
 	set.answered().await.unwrap();
-	assert_eq!(watch.peek().grant, Some(auth::Grant::all()));
+	assert_eq!(watch.peek().grant, Some(auth::Grant::moq()));
 }

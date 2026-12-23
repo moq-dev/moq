@@ -35,7 +35,12 @@ impl Writer<'_> {
 	/// starts the group at its key: refused before the group exists, so a refused frame leaves
 	/// no group behind. That includes a start inside a neighbor's span, which frame 0 checks
 	/// again as it lands.
-	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<Timestamp> {
+	pub(super) fn first_frame(
+		&self,
+		timestamp: Timestamp,
+		size: u64,
+		meta: Option<crate::meta::Format>,
+	) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
@@ -55,7 +60,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, None)?;
 		let group = self.create_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})?;
@@ -63,7 +68,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn claim_group(&self, mut frame: frame::Frame) -> Result<Option<group::Producer>> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, false)?;
+		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64, None)?;
 		match self.claim_unopened(group::Info {
 			start: frame.timestamp.value(),
 		})? {
@@ -73,7 +78,7 @@ impl Writer<'_> {
 	}
 
 	pub(super) fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.size, false)?;
+		let timestamp = self.first_frame(frame.timestamp, frame.size, None)?;
 		let group = self.create_unopened(group::Info {
 			start: timestamp.value(),
 		})?;
@@ -460,16 +465,21 @@ impl Producer {
 		name: impl Into<Arc<str>>,
 		info: impl Into<Option<Info>>,
 	) -> Self {
-		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), false)
+		Self::create(broadcast, name.into(), info.into().unwrap_or_default(), None)
 	}
 
 	/// [`Self::new`] for a metadata copy, which a test reads a metadata Group Stream into.
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn new_meta(broadcast: Arc<broadcast::Info>, name: impl Into<Arc<str>>, info: Info) -> Self {
-		Self::create(broadcast, name.into(), info, true)
+		Self::create(broadcast, name.into(), info, Some(crate::meta::Format::Sizes))
 	}
 
-	pub(super) fn create(broadcast: Arc<broadcast::Info>, name: Arc<str>, info: Info, meta: bool) -> Self {
+	pub(crate) fn create(
+		broadcast: Arc<broadcast::Info>,
+		name: Arc<str>,
+		info: Info,
+		meta: Option<crate::meta::Format>,
+	) -> Self {
 		let state = TrackState::spawn(broadcast.clone(), meta);
 		state.write().ok().expect("a new track is open").publish(info.clone());
 		let alive = Alive::new(name.clone(), state.clone());
@@ -603,7 +613,7 @@ impl Producer {
 	/// This includes first frames committed through [`Self::append_frame`]. Rewinds are
 	/// reported once per publication. Release builds keep no such history.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, false)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64, None)?;
 		frame.timestamp = timestamp;
 		#[cfg(debug_assertions)]
 		let reuse = self.state.read().reuse.get().cloned();
@@ -621,14 +631,27 @@ impl Producer {
 	/// frame's header. The timestamp and plain byte length must match the payload frame.
 	/// Write subsequent headers with [`group::Producer::write_header`].
 	pub fn append_header(&self, header: frame::Info) -> Result<group::Producer> {
-		let (group, timestamp) = self.append_first(header.timestamp, header.size, true)?;
+		let (group, timestamp) = self.append_first(header.timestamp, header.size, Some(crate::meta::Format::Sizes))?;
 		open_header(group, frame::Info { timestamp, ..header })
+	}
+
+	/// Open a metadata group at its payload group's start. Write only the prefix
+	/// of frame timestamps known to match the payload, the first at `start`, possibly none, then
+	/// [finish at the payload group's end](group::Producer::finish_at).
+	/// See [`broadcast::Producer::serve_timestamps`].
+	pub fn append_metadata(&self, start: Timestamp) -> Result<group::Producer> {
+		let state = self.modify()?;
+		if state.meta != Some(crate::meta::Format::Times) {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let start = self.info.rescale(start)?;
+		Ok(self.append_locked(state, start.value(), Some(start))?.keyed())
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, false)?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size, None)?;
 		// It ends the group itself when it refuses the frame.
 		let frame = group.create_frame(frame::Info { timestamp, ..frame })?;
 		#[cfg(debug_assertions)]
@@ -637,7 +660,12 @@ impl Producer {
 	}
 
 	/// Validate the first frame and reserve its group with one track lock.
-	fn append_first(&self, timestamp: Timestamp, size: u64, meta: bool) -> Result<(group::Producer, Timestamp)> {
+	fn append_first(
+		&self,
+		timestamp: Timestamp,
+		size: u64,
+		meta: Option<crate::meta::Format>,
+	) -> Result<(group::Producer, Timestamp)> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
@@ -692,7 +720,7 @@ impl Producer {
 			&& let Err(err) = state.cache.spans().neighbors(start).admit(start)
 		{
 			// Only payload frames feed the ingress meter.
-			if !state.meta {
+			if state.meta.is_none() {
 				state
 					.data
 					.ingress
@@ -1927,11 +1955,20 @@ impl Requests {
 	/// Its first header follows [`Producer::append_header`]'s rules.
 	pub fn create_header(&self, header: frame::Info) -> Result<group::Producer> {
 		let writer = self.writer()?;
-		let timestamp = writer.first_frame(header.timestamp, header.size, true)?;
+		let timestamp = writer.first_frame(header.timestamp, header.size, Some(crate::meta::Format::Sizes))?;
 		let group = writer.create_unopened(group::Info {
 			start: timestamp.value(),
 		})?;
 		open_header(group, frame::Info { timestamp, ..header })
+	}
+
+	/// Open a metadata group at any start without skipping earlier history.
+	/// It otherwise follows [`Producer::append_metadata`]'s rules.
+	pub fn create_metadata(&self, start: Timestamp) -> Result<group::Producer> {
+		let writer = self.writer()?;
+		let start = writer.first_frame(start, 0, Some(crate::meta::Format::Times))?;
+		let group = writer.create_unopened(group::Info { start: start.value() })?;
+		Ok(group.keyed())
 	}
 
 	/// [`Self::create_group`], unless another live group already holds the start: then

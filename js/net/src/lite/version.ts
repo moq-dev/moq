@@ -14,6 +14,9 @@ export const Version = {
 	/// Lite-07.
 	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
+	/// Work-in-progress lite-08, only negotiated when explicitly offered.
+	/// Metadata frames carry timestamps without lengths.
+	DRAFT_08: 0xff0dad08,
 } as const;
 
 export type Version = (typeof Version)[keyof typeof Version];
@@ -419,6 +422,11 @@ export function hasCompression(version: Version): boolean {
  * alone. Added in lite-07; an earlier subscription always carries the payload.
  */
 export function hasMeta(version: Version): boolean {
+	return metaFormat(version) !== undefined;
+}
+
+/** Lite-07 requires the plain size, later versions carry only frame timing. */
+export function metaFormat(version: Version): "sizes" | "times" | undefined {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -427,9 +435,11 @@ export function hasMeta(version: Version): boolean {
 		case Version.DRAFT_04:
 		case Version.DRAFT_05:
 		case Version.DRAFT_06:
-			return false;
+			return undefined;
+		case Version.DRAFT_07:
+			return "sizes";
 		default:
-			return true;
+			return "times";
 	}
 }
 
@@ -485,6 +495,9 @@ export const ALPN_06 = "moq-lite-06";
 /// The ALPN string for Draft07.
 export const ALPN_07 = "moq-lite-07";
 
+/// The ALPN string for the work-in-progress Draft08, offered only when a caller names it.
+export const ALPN_08_WIP = "moq-lite-08-wip";
+
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_01]: "moq-lite-01",
 	[Version.DRAFT_02]: "moq-lite-02",
@@ -493,6 +506,7 @@ const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_05]: "moq-lite-05",
 	[Version.DRAFT_06]: "moq-lite-06",
 	[Version.DRAFT_07]: "moq-lite-07",
+	[Version.DRAFT_08]: "moq-lite-08-wip",
 };
 
 export function versionName(v: Version): string {

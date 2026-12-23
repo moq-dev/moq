@@ -228,7 +228,7 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 
 ## Retention and latency
 
-- **`import --max-age`** (default `30s`): how long relays keep superseded groups fresh for late joiners and HLS. Does not add playback latency.
+- **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
 - **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, and device or `--loop` capture take no linger.
 - **`export --max-delay`** (default `500ms`, for `fmp4`/`mp4`/`h264`/`h265`): skips groups that fall further behind live.
 - **`export --delay`** (default `1s` for `ts`, `500ms` for `flv`/`mkv`/`rtmp`): release buffer behind source time so frames emit in decode order; `--delay 0` emits immediately without deadline drops.

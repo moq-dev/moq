@@ -11,7 +11,7 @@ use super::*;
 pub struct Consumer {
 	pub(super) name: Arc<str>,
 	// Whether a broadcast lookup resolves the metadata copy rather than the payload one.
-	pub(super) meta: bool,
+	pub(super) meta: Option<crate::meta::Format>,
 	// The broadcast this track belongs to, so a catalog track can name the path its
 	// relative references resolve against. Rebound by `broadcast::Consumer::track` to
 	// that handle's view, which may name the broadcast differently than its producer did.

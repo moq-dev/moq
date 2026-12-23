@@ -34,7 +34,7 @@ informative:
 
 moq-lite is a real-time 1-to-N live content delivery protocol over QUIC, WebTransport, and QMux.
 It splits data into Broadcasts, Tracks, Groups, and Frames so relays can fan out, cache, prioritize, and drop stale content without head-of-line blocking or inspecting application payloads.
-Version 07 adds timestamp-addressed groups, multi-range subscriptions, path-vector relay routing, in-band authorization grants, track listings, per-group DEFLATE compression, and datagram tracks.
+Metadata subscriptions carry group boundaries and frame timing independently of payload encoding.
 
 --- note_Note_to_Readers
 
@@ -121,7 +121,7 @@ A partial Group is delivered only when requested by a Position Anchor (or a Join
 # Session and Transports
 
 ## Version and Setup Negotiation
-The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07` for this draft), negotiated via:
+The moq-lite version identifier is `moq-lite-xx` (`moq-lite-08-wip` for this draft), negotiated via:
 
 - **QUIC**: TLS ALPN token.
 - **WebTransport over HTTP/3**: `WT-Available-Protocols` / `WT-Protocol` CONNECT headers (QUIC ALPN remains `h3`).
@@ -275,7 +275,7 @@ Each endpoint MAY open one unidirectional Announce Stream (`0x3`) carrying all d
 
 ### Group {#group-stream}
 Opened by a publisher per Group served to a Subscribe Stream: `GROUP`, its `FRAME`s, and `GROUP_END` + `FIN` if finished (`FIN` alone if closed, or reset if aborted).
-A stream from `Frame Start = 0` carries at least frame 0 before `GROUP_END` (one without is a malformed Track); a stream from a later `Frame Start` MAY send `GROUP_END` immediately (e.g., to learn the Group's `End`).
+Except on a [metadata subscription](#metadata), a stream from `Frame Start = 0` carries at least frame 0 before `GROUP_END` (one without is a malformed Track); a stream from a later `Frame Start` MAY send `GROUP_END` immediately (e.g., to learn the Group's `End`).
 A publisher MUST NOT send `GROUP_END` for an unfinished Group or open two Group Streams for the same Group Start on one subscription; bytes after `GROUP_END` are a malformed Track.
 
 When resetting a Group Stream after sending `GROUP`, a publisher SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with `Reliable Size` covering the `GROUP` message whenever the peer negotiated it over QUIC or QMux.
@@ -427,13 +427,16 @@ A subscriber that already read the complete Group through `GROUP_END` + `FIN` ke
 A metadata subscription (`SUBSCRIBE.Meta = 0x1`) asks for a Track's progress without its payloads, e.g., a standby watching a feed it may take over, or an index of a recording.
 Its mode is fixed when the `SUBSCRIBE` opens: `SUBSCRIBE_UPDATE`, `GROUP`, and `DATAGRAMS` carry none.
 
-The publisher serves it with the same Ranges, priority, `Group Order`, Group Streams, `GROUP_END`, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` as a payload one, but each [FRAME](#frame-message) is its header alone; a compressed frame names its inflated size from its stored header, without inflating.
+The publisher serves it with the same Ranges, priority, `Group Order`, Group Streams, `GROUP_END`, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` as a payload one, but each [FRAME](#frame-message) carries only its record type and timestamp information.
+The Group Starts, frame ordinals, timestamps, and Group Ends it reports MUST match those of the payload subscription.
+A metadata Group Stream MAY stall or omit a suffix of frames, including all frames, and MAY send `GROUP_END` immediately.
+Its `GROUP_END` declares the Group's timing only. A reader MUST NOT infer the payload frame count or any missing payload frames from the end of a metadata stream.
 
 A metadata frame is not the frame: it never satisfies a payload reader, never fills a cache as a complete frame, and never advances where a subscriber resumes the payload.
 A subscriber moving to the payload opens its own payload subscription from its first missing frame with a `Position` or `Joined` Start, so it is sent no frame it holds.
 
 A relay asks upstream for what a metadata subscription needs with a metadata subscription, so payload crosses no hop no reader needs it on; it MAY instead serve any part from a payload copy that proves upstream would answer it the same way.
-Only where its upstream session cannot carry the mode (e.g., an earlier version) does it serve its metadata readers from the Track's payload subscription and copy, dropping the payloads for them; it MUST NOT open a second payload subscription upstream for them.
+Only where its upstream session cannot provide the required metadata (e.g., an earlier downstream version requires frame lengths) does it serve its metadata readers from the Track's payload subscription and copy, dropping the payloads for them; it MUST NOT open a second payload subscription upstream for them.
 A relay never serves a payload reader from what a metadata subscription delivered.
 
 
@@ -1050,7 +1053,7 @@ GROUP Message {
 ### FRAME {#frame-message}
 ~~~
 FRAME Message {
-  Payload Length opt(i),  ; wire payload bytes + 1 (0 = GROUP_END); metadata: inflated size + 1
+  Record (i),             ; 0 = GROUP_END, metadata = 1, payload = wire payload bytes + 1
   [Timestamp Delta (i)],  ; unsigned; omitted on frame 0 and if Timescale == 0
   [Inflated Size (i)],    ; present iff Track Compression != none and not metadata
   [Payload (..)],         ; absent on a metadata subscription
@@ -1063,14 +1066,15 @@ A receiver treats a delta that leaves the timestamp range as malformed.
 When compressed, receivers MUST check `Inflated Size` against resource limits before inflating.
 If the inflated length differs, the receiver MUST abandon the Group and reset its Group Stream with `WRONG_SIZE` (`0x37`) if still open.
 A receiver MAY inflate a payload incrementally, and MUST stop as soon as its output passes `Inflated Size`, without inflating the rest.
-On a [metadata subscription](#metadata)'s Group Stream, a `FRAME` carries no `Inflated Size` and no `Payload`, and its `Payload Length` is the inflated size + 1, so an empty frame still reads `1` and `GROUP_END` keeps `0`.
+On a [metadata subscription](#metadata)'s Group Stream, a `FRAME` carries no length, `Inflated Size`, or `Payload`.
+Its `Record` MUST be `1`, even for frame 0 and on a scale-less Track. A receiver treats any value above `1` as malformed.
 
 ### GROUP_END {#group-end}
 Shares `FRAME`'s leading varint using the reserved value `0`:
 
 ~~~
 GROUP_END Message {
-  Payload Length (i) = 0,
+  Record (i) = 0,
   End Delta (i),          ; delta from the last stream frame's timestamp (or Group Start if none/scale-less)
 }
 ~~~
@@ -1097,6 +1101,8 @@ This document has no IANA actions.
 
 # Appendix A: Changelog
 {:numbered="false"}
+
+- In `moq-lite-08-wip`, removed the plain byte length from metadata frames. Their leading varint identifies `FRAME` (1) or `GROUP_END` (0). A metadata stream can omit any suffix of frames.
 
 ## moq-lite-07
 {:numbered="false"}

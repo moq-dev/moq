@@ -3020,7 +3020,7 @@ mod tests {
 				token = Some(added.await.unwrap().expect("granted"));
 			}
 			let mut grant = token.as_ref().unwrap().grant();
-			while grant.peek() != Some(moq_net::auth::Grant::all()) {
+			while grant.peek() != Some(moq_net::auth::Grant::moq()) {
 				kio::clock::timeout(WAIT, grant.changed()).await.unwrap().unwrap();
 			}
 			outlast_fast().await;

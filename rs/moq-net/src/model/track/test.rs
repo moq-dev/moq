@@ -2192,7 +2192,7 @@ async fn a_conflicting_copy_is_reclaimed_at_once() {
 /// telling the track, whose lock its maker holds.
 #[test]
 fn a_fresh_group_refused_under_the_track_lock_tells_nothing() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let mut guard = state.write().ok().unwrap();
 	for bounds in [
 		group::Bounds { start: 2, end: Some(1) },
@@ -3541,7 +3541,7 @@ fn only_a_whole_backfill_clears_an_unscoped_drop() {
 /// refuse history an unlimited publisher still serves.
 #[test]
 fn a_fill_before_metadata_claims_no_max_age() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let _group = state
 		.write()
 		.ok()
@@ -3558,7 +3558,7 @@ fn a_fill_before_metadata_claims_no_max_age() {
 /// joins the eviction order, so pool pressure and idle expiry can still reclaim it.
 #[test]
 fn a_refusal_releases_the_live_edge_a_fill_cached() {
-	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), None);
 	let mut guard = state.write().ok().unwrap();
 	let _group = guard
 		.insert_group_request(0, group::Bounds::default(), None)

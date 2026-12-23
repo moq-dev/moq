@@ -4324,17 +4324,25 @@ for (const [kind, local, carried, makeFailure] of [
 			// Handled before they settle; each is asserted below.
 			for (const read of [next, finished]) read.catch(() => {});
 			const failure = makeFailure();
-			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
+			// A route asked again answers with a fresh copy, whichever read asks it.
+			let again: ReturnType<typeof copy> | undefined;
+			const fail = [
+				() => hooks.abortGroup(open, failure),
+				() => {
+					hooks.abortTrack(first.producer, failure);
+					if (carried && !local) again = copy(a);
+				},
+			];
 			for (const step of groupFirst ? fail : fail.reverse()) {
 				step();
 				await settle();
 			}
 
 			if (carried && !local) {
-				// The track waits for the route asked again, which the cursor's read asks.
+				// The track waits for the route asked again.
 				expect(await isPending(finished)).toBe(true);
 				expect(sub.closed.peek()).toBeUndefined();
-				const again = copy(a);
+				if (!again) throw new Error("the route has no fresh copy");
 				const recv = sub.recvGroup();
 				again.write(1n);
 				again.producer.finish();

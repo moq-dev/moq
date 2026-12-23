@@ -1288,7 +1288,7 @@ impl Front {
 
 	/// The routes `track`'s standby takes turns on, in turn; see [`Self::standby_route`].
 	fn standby_routes(&self, name: &track::Key, track: &Track) -> Vec<u64> {
-		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
+		if !self.standby || name.meta.is_some() || !track.wanted || track.ended.is_some() || self.serving_closing {
 			return Vec::new();
 		}
 		let Some(serving) = self.serving_route() else {
