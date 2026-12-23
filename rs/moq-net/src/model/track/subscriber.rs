@@ -855,6 +855,20 @@ impl Subscriber {
 		}
 	}
 
+	/// Take back everything this front's copy settled in `run`, which the front discarded: each
+	/// group it handed out is owed again while cached, each verdict is reported again, and
+	/// what it gave up is judged again. What it still asks a fill for stays asked. The caller
+	/// rescans the drops once for every run; see [`Self::rescan_drops`].
+	pub(in super::super) fn take_back(&mut self, run: ops::Range<u64>) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.take_back(run),
+			Inner::Resume(resume, logical) => {
+				logical.record.take_back(run.clone());
+				resume.take_back(run);
+			}
+		}
+	}
+
 	/// Record `key` as handed out. An ordered read never goes back, and any reader
 	/// stops expecting what is past its budget, so only the gaps within it cost memory.
 	pub(super) fn hand_out(&mut self, key: u64, ordered: bool) {

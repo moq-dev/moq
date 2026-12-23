@@ -962,6 +962,8 @@ export interface ResumeSource {
 	 * for it again reports it again. Mirrors the Rust `Reader::untell`.
 	 */
 	untell(start: bigint, end: bigint): void;
+	/** Take back what every copy settled in `runs`; see `hooks.takeBack`. */
+	takeBack(runs: readonly Run[]): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
 	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
@@ -1855,6 +1857,12 @@ interface Hooks {
 	fold: (subscriber: Subscriber, at: bigint) => void;
 	/** Forget what a route copy reported of `[start, end)`, which its reader's wire was never told. */
 	untell: (subscriber: Subscriber, start: bigint, end: bigint) => void;
+	/**
+	 * Take back everything a front's copy settled in `runs`, which the front discarded: each group it
+	 * handed out is owed again while cached, each verdict is reported again, and what it gave up is
+	 * judged again. Mirrors the Rust `Subscriber::take_back`.
+	 */
+	takeBack: (subscriber: Subscriber, runs: readonly Run[]) => void;
 	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
 	maxAgeBound: (subscriber: Subscriber) => number | undefined;
 	/**

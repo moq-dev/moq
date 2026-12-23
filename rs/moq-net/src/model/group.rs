@@ -5124,7 +5124,6 @@ impl Handle {
 	}
 
 	/// Keep this copy owed until the cursor takes it again or passes it.
-	#[cfg(feature = "async")]
 	pub(super) fn give_back(&self) -> kio::Consumer<()> {
 		self.state
 			.read()

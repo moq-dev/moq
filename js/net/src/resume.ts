@@ -1936,6 +1936,8 @@ class Reader implements ResumeSource {
 				break;
 			}
 		}
+		// A copy placing a range this pass takes back what it offered before: read that first.
+		if (this.#reopenFolded(delivered)) return this.tryGroup(ordered, delivered, dispositions, admit);
 		const resumed = this.#resumed;
 		// Nothing to hand out, so a group a copy was left to drain and no longer drains is asked of
 		// the serving route now, as a cursor asks a fill only once it holds nothing to read: a
@@ -1986,7 +1988,7 @@ class Reader implements ResumeSource {
 		if (!serving) return false;
 		// The reader's own window, as its copies placed it: the subscriber's leaves its anchors to them.
 		const window = this.#window();
-		delivered.reopen(window);
+		this.#reopenFolded(delivered);
 		const end = window.end();
 		if (end === undefined || window.pending) return false;
 		const gaps = window.runs(window.floor() ?? 0n, end).flatMap((run) => [...delivered.gaps(run.start, run.end)]);
@@ -3219,8 +3221,26 @@ class Reader implements ResumeSource {
 	// Take back what a fold counted as handed out in `delivered` before any range held it, which the
 	// reader's ranges, as its copies placed them so far, now owe. Each read does so before it judges
 	// what the copies hold, since the copies place a range only once a group arrives for it.
-	#reopenFolded(delivered: Delivered): void {
-		delivered.reopen(this.#window());
+	//
+	// Each copy takes back what it settled there too. While the anchor was awaited the fold covered
+	// these keys, so a group a copy offered or a verdict it reported was discarded here, and a copy
+	// that kept them as settled would never offer or report them again: the reader would wait on
+	// them until the track ends. Returns whether any key was taken back. Mirrors the Rust
+	// `Reader::reopen_folded`.
+	#reopenFolded(delivered: Delivered): boolean {
+		const reopened = delivered.reopen(this.#window());
+		if (reopened.length > 0) this.takeBack(reopened);
+		return reopened.length > 0;
+	}
+
+	takeBack(runs: readonly Run[]): void {
+		if (this.#drops.first) this.#drops = new Queue(subtractRuns([...this.#drops], runs));
+		for (const copy of this.#copies) {
+			hooks.takeBack(copy.sub, runs);
+			// One that ran out holds what it took back.
+			if (typeof copy.done === "number") copy.done = undefined;
+		}
+		this.rescanDrops();
 	}
 
 	untell(start: bigint, end: bigint): void {

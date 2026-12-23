@@ -286,6 +286,21 @@ impl Subscriber {
 		self.disarm();
 	}
 
+	/// Take back what every copy settled in `run`; see [`track::Subscriber::take_back`].
+	pub(in super::super) fn take_back(&mut self, run: std::ops::Range<u64>) {
+		{
+			let mut reader = self.reader();
+			reader.remove_drop(run.clone());
+			for copy in &mut reader.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.take_back(run.clone());
+				}
+				copy.reopen();
+			}
+		}
+		self.disarm();
+	}
+
 	/// Forget the gaps in `delivered` below each group past the reader's budget, as
 	/// [`Self::forget_past`] does; see [`track::Subscriber::forget_past_budget`].
 	pub(in super::super) fn forget_past_budget(&self, delivered: &mut Delivered) {
@@ -834,7 +849,7 @@ impl Subscriber {
 	/// Settle `record` under a single lock of the resume reader, borrowing its settled
 	/// range cover without cloning. `reports` says whether the reader polls drops.
 	pub(in super::super) fn settle_record(
-		&self,
+		&mut self,
 		handed: Option<u64>,
 		held: Option<u64>,
 		reports: bool,
@@ -842,6 +857,8 @@ impl Subscriber {
 		account: impl FnOnce() -> Arc<super::super::cache::Track>,
 	) {
 		let mut guard = self.reader();
+		// Before the record reopens what a placed range now owes on its own, which no copy hears of.
+		let reopened = guard.reopen_folded(&mut record.delivered);
 		let _ = guard.window();
 		let from = guard.window.start().map_or(0, |start| start.max(guard.groups.0));
 		let ranges = guard
@@ -868,6 +885,11 @@ impl Subscriber {
 		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
 		if guard.copies.iter().any(exceeded) {
 			record.exceed();
+		}
+		drop(guard);
+		// The group read parked before the copies took anything back walks them again.
+		if reopened {
+			Idle::reopen(&mut self.idle);
 		}
 	}
 
