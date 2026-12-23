@@ -17,6 +17,8 @@ pub struct Ingest {
 	/// Sessions publish cumulative stats when this handle receives a transport sample.
 	pub report: Option<crate::report::Reports>,
 	/// Relative path at which each session solicits viewer feedback.
+	#[deprecated(note = "Replaced by `feedback` over `LISTEN`/`PUBLISH` in 0.23.0.")]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub echo: Option<hang::catalog::Echo>,
 
 	/// How long a superseded group of an ingested media track stays fresh, or `None` for no
@@ -55,6 +57,7 @@ pub struct Ingest {
 
 impl Ingest {
 	/// The catalog config the ingested tracks are minted under.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub fn catalog(&self) -> crate::catalog::Config {
 		let mut config = crate::catalog::Config::default()
 			.with_max_age(self.max_age)
@@ -66,6 +69,7 @@ impl Ingest {
 }
 
 impl Default for Ingest {
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn default() -> Self {
 		Self {
 			report: None,

@@ -35,14 +35,8 @@ impl<T: serde::Serialize> Writer<T> {
 		})
 	}
 
-	/// Whether a reader currently subscribes to the report track.
-	pub fn wanted(&self) -> bool {
+	fn wanted(&self) -> bool {
 		self.track.as_ref().is_some_and(|track| track.demand().wanted())
-	}
-
-	/// A passive handle that reports whether this track has a subscriber.
-	pub fn demand(&self) -> Option<moq_net::track::Demand> {
-		self.track.as_ref().map(|track| track.demand())
 	}
 
 	/// Publish `value`, unless nobody subscribes.
@@ -228,6 +222,7 @@ mod tests {
 	use super::*;
 	/// A gateway keeps the live report and the final sample separate for each catalog.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn gateway_catalogs_report_only_their_own_renditions() {
 		let reports = Reports::default();
 		let ingest = crate::Ingest {

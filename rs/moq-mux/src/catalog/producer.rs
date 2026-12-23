@@ -619,6 +619,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 #[derive(Clone)]
 pub struct Config<E: CatalogExt = ()> {
 	pub(crate) report: Option<crate::report::Reports>,
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub(crate) echo: Option<hang::catalog::Echo>,
 	catalog: Catalog<E>,
 	max_age: Option<std::time::Duration>,
@@ -747,6 +748,7 @@ impl<E: CatalogExt> Producer<E> {
 		} else {
 			None
 		};
+		#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 		if let Some(echo) = config.echo {
 			catalog.echo = Some(echo);
 		}

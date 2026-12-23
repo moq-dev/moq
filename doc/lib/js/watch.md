@@ -38,7 +38,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `follow` | Follow announcements and publisher restarts (default on). |
 | `catalog-format` | `"hang"`, `"msf"`, or `"manual"` (auto-detected from name by default). |
 | `versions` | Comma-separated protocol version override. |
-| `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. |
+| `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. Deprecated: 0.23.0 replaces it with `feedback`. |
 
 Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens). Check `el.broadcast.out.status` (`connecting`, `offline`, `loading`, `live`, `error`, `unsupported`) and `el.video.out.error` / `el.audio.out.error` for state.
 

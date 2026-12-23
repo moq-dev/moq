@@ -6,7 +6,6 @@ import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
-import { EchoBandwidth } from "./echo-bandwidth.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
@@ -26,9 +25,6 @@ export type BroadcastInput = {
 	 * origin announce the broadcast, and it survives their reconnects.
 	 */
 	origin: Getter<Moq.Origin.Table | undefined>;
-
-	/** The uplink allocator shared by this broadcast's encoders. */
-	bandwidth?: Getter<Moq.Bandwidth.Handle | undefined>;
 
 	/** Whether to create the broadcast. Defaults to true. */
 	enabled: Getter<boolean>;
@@ -97,9 +93,10 @@ export type BroadcastInput = {
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
 	 * reference is: from `room/live`, `viewers` is `room/viewers`. Sets the catalog's `echo` section,
-	 * and subscribes there to cap bandwidth for a single reporting viewer. Undefined solicits none.
-	 * A path that walks above the root from
+	 * which solicits it; undefined (the default) solicits none. A path that walks above the root from
 	 * the broadcast name is left out of the catalog with a warning, since every viewer would refuse it.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
 	 */
 	echoPath: Getter<Moq.Path.Relative | undefined>;
 
@@ -115,8 +112,6 @@ export type BroadcastProps = Inputs<BroadcastInput>;
 
 /** Signals the broadcast derives. */
 export type BroadcastOutput = {
-	/** The uplink allocator composed with the viewer `.echo` cap, when configured. */
-	bandwidth?: Getter<Moq.Bandwidth.Handle | undefined>;
 	/**
 	 * The underlying network broadcast, recreated when the name, enabled state, or maxAge changes,
 	 * and is `undefined` in between. It lives in the origin rather than any session, so it spans
@@ -196,7 +191,6 @@ export class Broadcast {
 	readonly #renditions = new Signal<ReadonlyMap<string, Rendition<unknown>>>(new Map());
 
 	readonly #out = {
-		bandwidth: new Signal<Moq.Bandwidth.Handle | undefined>(undefined),
 		active: new Signal<Moq.Broadcast.Producer | undefined>(undefined),
 		join: new Signal<Duration | undefined>(undefined),
 		// Every Rendition is the RenditionInfo of its own kind, which the map's erased config hides.
@@ -228,7 +222,6 @@ export class Broadcast {
 	constructor(props?: BroadcastProps) {
 		this.in = {
 			origin: getter(props?.origin),
-			bandwidth: getter(props?.bandwidth),
 			enabled: getter(props?.enabled ?? true),
 			announce: getter(props?.announce ?? true),
 			name: getter(props?.name ?? Moq.Path.empty()),
@@ -246,23 +239,6 @@ export class Broadcast {
 
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runEcho.bind(this));
-		const cap = this.#signals.computed((effect) => {
-			const path = effect.get(this.in.echoPath);
-			if (path === undefined || !effect.get(this.in.enabled)) return;
-			const origin = effect.get(this.in.origin);
-			const prefix = Moq.Path.tryResolve(effect.get(this.in.name), path);
-			if (!origin || prefix === undefined) return;
-			const echo = new EchoBandwidth(origin, prefix);
-			effect.cleanup(() => echo.close());
-			return echo.allocator;
-		});
-		this.#signals.run((effect) => {
-			const uplink = this.in.bandwidth && effect.get(this.in.bandwidth);
-			const viewer = effect.get(cap);
-			this.#out.bandwidth.set(
-				uplink && viewer ? Moq.Bandwidth.Allocator.capped(uplink, viewer) : (uplink ?? viewer),
-			);
-		});
 		this.#signals.run(this.#run.bind(this));
 
 		const device = this.#signals.computed((effect) => {

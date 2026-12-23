@@ -76,7 +76,6 @@ Public API (breaking): removes deprecated `0.22` `.echo` APIs and renames `echo`
 
 ## Related
 
-- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - deprecates `0.22` `.echo` APIs ahead of this `0.23.0` replacement
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - re-introduces sole-viewer encoder bitrate adaptation on top of this quest
 - [Make 0.22.x telemetry fields required in @moq/watch, @moq/publish, and @moq/room](/quest/0.23/js-telemetry-fields-required.md) - aligns `LocalInput` required telemetry fields with `LocalInput.feedbackPath`
 - [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - `0.23` deprecated-API sweep (this quest removes the `0.22` `.echo` deprecations together with their replacement)

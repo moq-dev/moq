@@ -73,6 +73,8 @@ pub struct Catalog<E = ()> {
 	pub stats: Option<crate::catalog::Stats>,
 
 	/// The optional prefix soliciting viewer feedback broadcasts.
+	#[deprecated(note = "Replaced by `hang::feedback` over `LISTEN`/`PUBLISH` in 0.23.0.")]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub echo: Option<crate::catalog::Echo>,
 
 	/// Whole broadcasts listed for explicit, lazy selection, keyed by include ID.
@@ -93,6 +95,10 @@ pub struct Catalog<E = ()> {
 	/// Filled when a catalog is decoded and never written.
 	pub skipped: crate::catalog::Skipped,
 }
+
+// Named once here, since the serde derive repeats a field's type where no lint attribute reaches.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
+type Echo = crate::catalog::Echo;
 
 /// The wire shape of [`Catalog`]: its sections, without the root `version`.
 ///
@@ -159,7 +165,7 @@ struct Wire<E> {
 	stats: Option<crate::catalog::Stats>,
 
 	#[serde(default, deserialize_with = "crate::catalog::deserialize_some")]
-	echo: Option<crate::catalog::Echo>,
+	echo: Option<Echo>,
 
 	#[serde(
 		default,
@@ -210,6 +216,7 @@ fn serialize_ext<E: Serialize, S: serde::Serializer>(ext: &E, serializer: S) -> 
 
 // Exhaustive on both sides, so a `Catalog` field missing from `Wire` fails to compile.
 impl<E> From<Wire<E>> for Catalog<E> {
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn from(wire: Wire<E>) -> Self {
 		let Wire {
 			video,
@@ -393,6 +400,7 @@ impl<E> Catalog<E> {
 	}
 
 	/// Copy every section into a catalog with no application extension.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub fn without_ext(&self) -> Catalog<()> {
 		// Destructured without `..`, so a new field fails to compile until it is carried over.
 		let Catalog {

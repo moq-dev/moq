@@ -867,11 +867,14 @@ export default class MoqWatch extends HTMLElement {
 	 * Each element publishes its own: a second element on one connection that resolves the same
 	 * feedback path publishes nothing and warns until the first one leaves, so give each its own
 	 * name. One visible path segment: a `/` or a leading `.` is refused.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedback` over `LISTEN`/`PUBLISH`.
 	 */
 	get echo(): string | undefined {
 		return this.#echo.peek();
 	}
 
+	/** @deprecated 0.23.0 replaces `.echo` broadcasts with `feedback` over `LISTEN`/`PUBLISH`. */
 	set echo(value: string | undefined) {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");

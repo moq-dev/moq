@@ -107,6 +107,8 @@ Grants are delimiter-aware path prefixes relative to `root` (`""` means everythi
 | **Viewer with playback feedback** | `/live/acme` | `live/acme` | `["viewers/alice.echo"]` | `["show-1"]` |
 | **Isolated robot / IoT device** | `/fleet/bot-7` | `fleet/bot-7` | `["cam", "telemetry"]` | `["cmd"]` |
 
+The `.echo` feedback grant is deprecated: 0.23.0 replaces `.echo` broadcasts with `feedback` over `LISTEN`/`PUBLISH`.
+
 With `root: "rooms/42"`, a client dialing `/rooms/42` publishes `alice/camera.hang` and cannot see or subscribe to `/rooms/99`. Use [`@moq/room`](/lib/js/room)'s `claims(room, identity)` helper to generate conferencing claims automatically.
 
 ## Live token rotation (zero disconnects)

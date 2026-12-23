@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Duration, type Installed, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
@@ -2754,49 +2753,5 @@ test("simulcast shares one upright thumbnail across encoder removal", async () =
 		first.close();
 		second.close();
 		broadcast.close();
-	}
-});
-
-test("the broadcast's sole viewer caps a video encoder and the second releases it", async () => {
-	using _videoEncoder = installFakeVideoEncoder();
-	const origin = new Moq.Origin.Producer();
-	const uplink = new Moq.Bandwidth.Allocator(new Signal<number | undefined>(10_000_000));
-	const broadcast = new Broadcast({
-		origin,
-		bandwidth: uplink,
-		name: Moq.Path.from("room/live.hang"),
-		echoPath: Moq.Path.normalizeRelative("viewers"),
-	});
-	const capture = {
-		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
-		out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(undefined) },
-	};
-	const encoder = new Encoder("video", { enabled: true, broadcast, capture: capture as never });
-	try {
-		await settle();
-		const active = broadcast.out.active.peek();
-		if (!active) throw new Error("expected a network broadcast");
-		const sub = active.track("video").subscribe();
-		await settle();
-		const initial = encoder.out.resolved.peek()?.bitrate;
-		expect(initial).toBeGreaterThan(200_000);
-		const route = origin.route(Moq.Path.from("room/viewers/one.echo"));
-		const track = route.broadcast.createTrack(Echo.TRACK);
-		if (!track) throw new Error("missing feedback track");
-		const snapshots = new Json.Snapshot.Producer({ track });
-		snapshots.update({ transport: { rate: 200_000 } }, Moq.Time.Timestamp.unscaled(0n));
-		await settle();
-		expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
-		const second = origin.route(Moq.Path.from("room/viewers/two.echo"));
-		await settle();
-		expect(encoder.out.resolved.peek()?.bitrate).toBe(initial);
-		second.close();
-		sub.close();
-		route.close();
-	} finally {
-		encoder.close();
-		broadcast.close();
-		uplink.close();
-		origin.close();
 	}
 });

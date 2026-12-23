@@ -35,13 +35,13 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 | `backend` | Canvas preview renderer (`"auto"`, `"webgpu"`, `"2d"`); see [WebGPU or Canvas2D](/lib/js/watch#webgpu-or-canvas2d). |
 | `announce` | `"source"` (default: announce once media is live) or `"always"`. |
 | `versions` | Comma-separated protocol version override. |
-| `stats`, `echo-path` | Publish publisher stats (`stats.json`), and adapt to a single viewer reporting [feedback](/concept/stats#media-reports) under this relative path. |
+| `stats`, `echo-path` | Publish publisher stats (`stats.json`), and solicit viewer [feedback](/concept/stats#media-reports) under this relative path. `echo-path` is deprecated: 0.23.0 replaces it with `feedback-path`. |
 
 Every attribute mirrors a reactive JS property. Removing `<moq-publish>` suspends it; call `el.close()` to release devices and connections permanently. Assign `el.connection = sharedConnection` to reuse an existing `Moq.Connection`. `el.sources.video` and `el.sources.audio` are signals holding the selected source: `el.sources.video.peek()?.out.state.peek().kind` is `off`, `prompting`, `live`, or `ended`. After a selected camera or microphone fails, call its `retry()`. If the camera fails to start, the element clears `source` and sets `cameraError`, so set `source` to `"camera"` again.
 
 ## Stats and feedback
 
-Add `stats` to publish a live `stats.json` track (frames, bytes, keyframes, encoder skips, target bitrate, RTT) and `echo-path="viewers"` to invite `<moq-watch echo="alice">` viewers to publish feedback under `<parent>/viewers/alice.echo`. Grant viewers publish access and the publisher subscribe access under that prefix. A sole reporter's receive rate caps encoder bandwidth until it leaves, its estimate goes stale, or another reporter appears; viewers who send no feedback do not count.
+Add `stats` to publish a live `stats.json` track (frames, bytes, keyframes, encoder skips, target bitrate, RTT) and `echo-path="viewers"` to invite `<moq-watch echo="alice">` viewers to publish feedback under `<parent>/viewers/alice.echo`. Grant viewers publish access under that prefix. `.echo` feedback is deprecated: 0.23.0 replaces it with `feedback` over `LISTEN`/`PUBLISH`.
 
 ## Encoding
 

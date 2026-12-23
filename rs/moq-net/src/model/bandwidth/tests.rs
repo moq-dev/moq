@@ -701,46 +701,6 @@ fn a_following_session_marks_reservations_probed() {
 	assert!(!estimate.consume().probed(), "a whole estimate is never probed");
 }
 
-/// A viewer cap limits the grant without hiding the uplink probe state.
-#[test]
-#[cfg(feature = "async")]
-fn capped_allocator_preserves_probed() {
-	let connection = Connection::new(2_000_000);
-	let cap = Producer::new();
-	cap.set(Some(bps(500_000))).unwrap();
-	let allocator = connection.allocator.capped(&Allocator::new(cap.consume()));
-	let (_broadcast, producer) = track(VIDEO);
-	let _sub = watched_by(&producer, connection.audience);
-	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
-	let mut grant = reservation.consume();
-	let _target = connection.allocator.target();
-	let waiter = kio::Waiter::noop();
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(500_000)));
-	assert_eq!(grant.peek(), Some(bps(500_000)));
-	assert!(grant.probed(), "the cap must not clear the uplink probe state");
-	cap.set(None).unwrap();
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
-	allocator.set_target(Some(Rate::ZERO));
-	assert!(!grant.probed());
-}
-
-#[test]
-fn releasing_a_cap_restores_the_ceiling_without_an_uplink_estimate() {
-	let cap = Producer::new();
-	cap.set(Some(bps(500_000))).unwrap();
-	let allocator = Allocator::unlimited().capped(&Allocator::new(cap.consume()));
-	let (_broadcast, producer) = track(VIDEO);
-	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
-	let mut grant = reservation.consume();
-	let waiter = kio::Waiter::noop();
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(500_000)));
-	cap.set(None).unwrap();
-	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(4_000_000)));
-	reservation.update(bps(2_000_000));
-	assert_eq!(grant.peek(), Some(bps(2_000_000)));
-	assert!(!grant.probed());
-}
-
 /// The override replaces the sum for every clone until it is cleared.
 #[test]
 fn an_override_replaces_the_sum() {
