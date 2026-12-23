@@ -1515,6 +1515,110 @@ async fn export_undeclared_bframes_decode_before_they_present() {
 	assert_eq!(timings[0][10..], timings[1][..]);
 }
 
+/// An H.264 rendition at level 3.0 under an SPS declaring no VUI, omitting the coded size, which
+/// only its avcC or, when `in_band`, its first keyframe carries.
+fn unsized_config(in_band: bool) -> VideoConfig {
+	use crate::codec::h264::fixtures::{PPS, SPS_NO_VUI};
+
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x64,
+		constraints: 0,
+		level: 0x1e,
+		in_band,
+	});
+	if !in_band {
+		let (sps, pps) = (Bytes::from_static(SPS_NO_VUI), Bytes::from_static(PPS));
+		config.description = Some(crate::codec::h264::build_avcc(&[sps], &[pps]).unwrap());
+	}
+	config
+}
+
+/// Export one group of B-frames under an SPS declaring no VUI, with a catalog that omits the coded
+/// size, checking that each decodes at or before it presents. The opening pictures reorder nothing
+/// and are read before the catalog `update`, so only the level bounds the B-frames after it.
+async fn unsized_decodes_before_it_presents(in_band: bool, update: impl FnOnce(&mut VideoConfig)) {
+	use crate::codec::h264::fixtures::{PPS, SPS_NO_VUI};
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut config = unsized_config(in_band);
+	let mut publish = |config: &VideoConfig| {
+		let mut guard = catalog.modify(None).unwrap();
+		guard.video.renditions.insert("video".into(), config.clone());
+	};
+	publish(&config);
+
+	let mut video = Producer::new(track, HangWire::legacy(Kind::Video));
+	// 40 ms pictures, a second in.
+	let mut write = |index: u64| {
+		let nals: &[&[u8]] = match (index, in_band) {
+			(0, true) => &[SPS_NO_VUI, PPS, &[0x65, 0xab, 0xcd]],
+			(0, false) => &[&[0x65, 0xab, 0xcd]],
+			_ => &[&[0x41, 0xab, 0xcd]],
+		};
+		let payload = if in_band { annexb(nals) } else { length_prefixed(nals) };
+		video
+			.write(Frame {
+				timestamp: Timestamp::from_millis(1_000 + 40 * index).unwrap(),
+				decode: None,
+				duration: None,
+				payload,
+				keyframe: index == 0,
+			})
+			.unwrap();
+	};
+
+	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
+		.await
+		.unwrap()
+		.with_replay();
+	(0..8).for_each(&mut write);
+	let mut frames = drain_frames(&mut export).await;
+	update(&mut config);
+	publish(&config);
+	frames.extend(drain_frames(&mut export).await);
+	// P B B in decode order.
+	for next in (8..23).step_by(3) {
+		[next + 2, next, next + 1].into_iter().for_each(&mut write);
+	}
+	video.finish_in_place().unwrap();
+	catalog.finish().unwrap();
+	frames.extend(drain_frames(&mut export).await);
+
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let timing = video_pes_timing(&bytes);
+	assert_eq!(timing.len(), 23, "every picture went out");
+	for &(pts, dts) in &timing {
+		assert!(dts <= pts, "{timing:?}");
+	}
+}
+
+/// A catalog that omits the coded size still bounds the reordering by the level, at the size in
+/// the catalog's avcC.
+#[tokio::test(start_paused = true)]
+async fn an_unsized_avc1_decodes_before_it_presents() {
+	unsized_decodes_before_it_presents(false, |_| {}).await;
+}
+
+/// An in-band track learns its size only from its first keyframe, after the catalog was read.
+#[tokio::test(start_paused = true)]
+async fn an_unsized_avc3_decodes_before_it_presents() {
+	unsized_decodes_before_it_presents(true, |_| {}).await;
+}
+
+/// A catalog update after the first keyframe, still omitting the size, keeps the one it carried.
+#[tokio::test(start_paused = true)]
+async fn a_catalog_update_keeps_the_resolved_size() {
+	for in_band in [false, true] {
+		let jitter = |config: &mut VideoConfig| config.jitter = Some(Duration::from_millis(80));
+		unsized_decodes_before_it_presents(in_band, jitter).await;
+	}
+}
+
 /// Export, padded, a rendition declaring a reorder depth of two whose two [`PYRAMID`] groups of
 /// `frame` ms frames present from `start`, in ms, with [`Export::clock`] after each frame.
 async fn export_declared_pyramid(start: u64, frame: u64) -> (Vec<Frame>, Vec<Timestamp>) {
