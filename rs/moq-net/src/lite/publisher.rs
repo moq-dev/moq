@@ -4850,11 +4850,14 @@ impl Unstarted {
 					})
 				}
 			},
-			_ if resolved.floored && (self.history() || matches!(placer, Placer::Upstream(_))) => Some(resolved.start),
-			Placer::Upstream(feed) => match feed {
+			_ if resolved.floored && (self.history() || matches!(placer, Placer::Upstream { .. })) => {
+				Some(resolved.start)
+			}
+			Placer::Upstream { feed, declared } => match feed {
 				// Nothing feeds the copy any more, so it asks for what this range misses itself.
 				Poll::Ready(None) if self.oldest => Some(resolved.start),
-				Poll::Ready(source) => Some(self.reach(resolved).max(source.unwrap_or(from))),
+				Poll::Ready(Some(source)) if declared => Some(self.reach(resolved).max(source)),
+				Poll::Ready(source) => Some(self.reach(resolved).max(source.map_or(from, |fill| fill.min(from)))),
 				Poll::Pending if finished => Some(resolved.start.max(from)),
 				Poll::Pending => return Poll::Pending,
 			},
@@ -4890,8 +4893,9 @@ enum Placer {
 	Source,
 	/// A relay's copy placing each range only where its upstream would (see
 	/// [`TrackRun::per_range`]), with where its feed starts, polled once per batch of answers
-	/// (see [`track::Subscriber::poll_start`]).
-	Upstream(Poll<Option<u64>>),
+	/// (see [`track::Subscriber::poll_start`]), and whether its source `declared` that, rather
+	/// than only a fill it waits on, which says nothing of the groups already delivered.
+	Upstream { feed: Poll<Option<u64>>, declared: bool },
 	/// Any other copy, placing ranges from whatever groups it holds.
 	Held,
 }
@@ -5621,7 +5625,14 @@ impl TrackRun {
 		}
 		let placer = self.placer(waiter);
 		let ranges = self.answer.ranges().expect("lite-07");
-		if !ranges.feed.is_empty() && !matches!(placer, Placer::Upstream(Poll::Pending)) {
+		if !ranges.feed.is_empty()
+			&& !matches!(
+				placer,
+				Placer::Upstream {
+					feed: Poll::Pending,
+					..
+				}
+			) {
 			ranges.due.append(&mut ranges.feed);
 		}
 		if ranges.due.is_empty() {
@@ -6629,7 +6640,10 @@ impl TrackRun {
 	/// upstream does (see [`Self::per_range`]) starts its feed, registering `waiter`.
 	fn placer(&mut self, waiter: &kio::Waiter) -> Placer {
 		match self.per_range(waiter) {
-			true => Placer::Upstream(self.track.poll_start(waiter)),
+			true => Placer::Upstream {
+				feed: self.track.poll_start(waiter),
+				declared: matches!(self.track.poll_declared_start(waiter), Poll::Ready(Some(_))),
+			},
 			false if self.track.reads_source(waiter) => Placer::Source,
 			false => Placer::Held,
 		}
