@@ -117,8 +117,9 @@ pub struct Config {
 	/// How long a bucket's stats track stays listed after the bucket's last
 	/// session and traffic leave, e.g. "5m" or "30s". Defaults to 5 minutes. A
 	/// bucket that returns within it keeps its track and counters; one that
-	/// returns after it is a new track instance counted from zero. Only applies
-	/// at `depth` 1 or more. See [`moq_stats::produce::Config::linger`].
+	/// returns after it is a new track instance counted from zero. Applies to
+	/// buckets at `depth` 1 or more, and to a `roots` view being read once its
+	/// root's last session leaves. See [`moq_stats::produce::Config::linger`].
 	#[usage(long = "stats-linger", env = "MOQ_STATS_LINGER", setting = "stats.linger")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub linger: Option<moq_tokio::cli::Duration>,
@@ -130,7 +131,8 @@ pub struct Config {
 	/// paths and the sessions scoped to it or beneath it, and nothing of any other
 	/// root. The relay publishes it at [`moq_stats::root_prefix`] and mounts it there
 	/// read-only, so no session can publish at `<root>/<prefix>` and reading it counts
-	/// as no root's traffic. Requires full publishing.
+	/// as no root's traffic. Each view's tracks are built only while someone reads
+	/// them. Requires full publishing.
 	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
 	pub roots: bool,
 }

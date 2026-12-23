@@ -55,6 +55,25 @@ impl Driver {
 		self.drain.task.roots = true;
 	}
 
+	/// Read every root view's totals and buckets, so every tick encodes them. Keep the returned
+	/// subscribers: a view nobody reads encodes nothing.
+	pub fn hold_roots(&mut self) -> Vec<track::Subscriber> {
+		let stamp = self.drain.stamp(self.now);
+		let mut held = Vec::new();
+		for node in self.drain.roots.values_mut().filter_map(|view| view.node.as_mut()) {
+			node.adopt_totals(None, stamp);
+			let totals = node.totals.output.as_ref().unwrap();
+			held.push(totals.snapshot.track.as_ref().unwrap().subscribe(None));
+			let buckets: Vec<String> = node.buckets.keys().cloned().collect();
+			for bucket in buckets {
+				node.adopt_bucket(&bucket, None, stamp);
+				let snapshot = node.buckets[&bucket].snapshot.as_ref().unwrap();
+				held.push(snapshot.track.as_ref().unwrap().subscribe(None));
+			}
+		}
+		held
+	}
+
 	/// Drain the registry and encode every track once, one interval after the last tick.
 	pub fn tick(&mut self) -> FrameBytes {
 		self.now = self.now.saturating_add(self.drain.task.interval);
