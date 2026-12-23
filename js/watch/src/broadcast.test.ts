@@ -65,15 +65,6 @@ const videoRenditions = (source: Broadcast): string[] =>
 const video = (codec: string, broadcast?: string): Catalog.VideoConfig =>
 	({ codec, container: { kind: "legacy" }, broadcast }) as Catalog.VideoConfig;
 
-// A track reader outside @moq/watch can use the same resolver as the built-in readers.
-function externalTrackBroadcast(
-	effect: Effect,
-	source: Broadcast,
-	rel: Path.Relative | undefined,
-): Moq.Broadcast.Consumer | undefined {
-	return source.relativeBroadcast(effect, rel);
-}
-
 describe("unsupported catalog", () => {
 	it("reports an inline catalog needing a newer player and clears on replacement or disable", async () => {
 		const logged = spyOn(console, "error").mockImplementation(() => {});
@@ -783,64 +774,6 @@ describe("refusal", () => {
 });
 
 describe("cross-broadcast renditions", () => {
-	it("lets an external track reader share the origin, announcement gate, and refusal handling", async () => {
-		const owner = new Origin.Producer();
-		const source = new Broadcast({
-			origin: owner,
-			name: Path.from("public/catalog.hang"),
-			enabled: true,
-			follow: true,
-			catalogFormat: "manual",
-		});
-		const effect = new Effect();
-		const rel = Path.normalizeRelative("../private/source");
-		const active = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
-		const refused = new Signal(false);
-		const warning = spyOn(console, "warn").mockImplementation(() => refused.set(true));
-		try {
-			effect.run((run) => {
-				active.set(externalTrackBroadcast(run, source, rel));
-			});
-			// No announcement means no blind request for a follower.
-			expect(active.peek()).toBeUndefined();
-
-			const resolved = active.changed();
-			const published = publish(owner, Path.from("private/source"));
-			await resolved;
-			expect(active.peek()?.path).toBe(Path.from("private/source"));
-			expect(source.in.origin.peek()).toBe(owner);
-			published.close();
-
-			// A reader using the same public method gets the normal synchronous refusal too.
-			const refusedOwner = new Origin.Producer();
-			const refusedSource = new Broadcast({
-				origin: refusedOwner.scope(Path.empty(), Path.Prefixes.parse(["public/catalog.hang"])),
-				name: Path.from("public/catalog.hang"),
-				enabled: true,
-				follow: false,
-				catalogFormat: "manual",
-			});
-			const refusedEffect = new Effect();
-			const warningSeen = refused.changed();
-			refusedEffect.run((run) => externalTrackBroadcast(run, refusedSource, Path.normalizeRelative("./source")));
-			await warningSeen;
-			expect(warning).toHaveBeenCalledTimes(1);
-			expect(warning).toHaveBeenCalledWith(
-				"broadcast reference refused",
-				Path.from("public/source"),
-				expect.any(Error),
-			);
-			refusedEffect.close();
-			refusedSource.close();
-			refusedOwner.close();
-		} finally {
-			warning.mockRestore();
-			effect.close();
-			source.close();
-			owner.close();
-		}
-	});
-
 	it("isolates a refused rendition from playable media", async () => {
 		onTestFinished(new Manual().install().close);
 		using _support = stubSupport({ video: () => true });

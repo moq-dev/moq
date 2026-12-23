@@ -60,6 +60,7 @@ import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
+import type { Count } from "../util/count.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
@@ -84,6 +85,7 @@ import {
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
+	placedAt,
 	policyOf,
 	positionFrames,
 	positionStops,
@@ -1019,6 +1021,11 @@ export class Publisher {
 	#answer?: Answer;
 	#answering?: Promise<void>;
 
+	// What the session carries, and our hold there once we announced a broadcast: nothing says when
+	// a session replacing this one has announced it too.
+	#work?: Count;
+	#announced?: Dispose;
+
 	// TRACK_INFO is immutable per track, so resolve it from the application once
 	// (via a throwaway subscribe whose info() resolves when the app calls accept)
 	// and reuse it for every later TRACK request of the same track. Keyed by the
@@ -1056,8 +1063,10 @@ export class Publisher {
 		publish?: OriginConsumer,
 		auth?: { grant: Getter<Grant | undefined>; ready: Promise<void> },
 		audience?: Audience,
+		work?: Count,
 	) {
 		this.#quic = quic;
+		this.#work = work;
 		this.#audience = audience;
 		this.#grant = auth?.grant;
 		this.#gate = new Gate(auth?.grant);
@@ -1076,6 +1085,7 @@ export class Publisher {
 				ready: this.#ready,
 				closing: this.#withdrawal.closing,
 				stream: AnnounceStream.of(quic, version),
+				announced: () => this.#announce(),
 			});
 		}
 
@@ -1110,6 +1120,10 @@ export class Publisher {
 		// The session is ending under it, or its Announce Stream broke, which closes it: its close
 		// says why.
 		this.#answering.catch((err: unknown) => console.debug("announce stream failed:", err));
+	}
+
+	#announce(): void {
+		this.#announced ??= this.#work?.hold();
 	}
 
 	/**
@@ -1157,6 +1171,7 @@ export class Publisher {
 
 		const announce = async (suffix: Path.Valid, route: WireRoute) => {
 			console.debug(`announce: broadcast=${suffix} active=true identity=${route.identity}`);
+			this.#announce();
 			if (hasAnnounceId(this.version)) announceIds.set(suffix, nextAnnounceId++);
 			await encodeAnnounceBroadcast(
 				stream.writer,
@@ -1259,6 +1274,7 @@ export class Publisher {
 				case Version.DRAFT_02: {
 					for (const suffix of active.keys()) {
 						console.debug(`announce: broadcast=${suffix} active=true`);
+						this.#announce();
 					}
 					const init = new AnnounceInit([...active.keys()]);
 					await init.encode(stream.writer, this.version);
@@ -1658,7 +1674,7 @@ export class Publisher {
 					// A placed join or exact-group Position range stays placed where it was.
 					const placed = new Map<bigint, bigint>();
 					for (const [id, range] of [...replaced, ...added]) {
-						const at = range.start?.joined?.absolute ?? range.start?.absolute;
+						const at = placedAt(range);
 						if (at !== undefined) placed.set(id, at);
 					}
 					for (const id of retired) exact.delete(id);
@@ -2023,10 +2039,6 @@ export class Publisher {
 		// Lite-07: the ranges no SUBSCRIBE_START answered yet, by Range ID, each as it was asked.
 		const unstarted = new Map<bigint, Asked>();
 		// Lite-07: placed Range IDs still to check against cached whole spans (mirrors Rust `TrackRun::skip_spanned`).
-		const placedStart = (range: WireRange): bigint | undefined => {
-			if (isEmpty(requestedRange(range))) return undefined;
-			return range.start?.joined?.absolute ?? range.start?.absolute;
-		};
 		const spannedPending = new Set<bigint>();
 		const spannedCovered = new Set<bigint>();
 		const spannedOpen = new Set<Getter<unknown>>();
@@ -2035,7 +2047,7 @@ export class Publisher {
 				const range = controls.range(id);
 				if (range) {
 					unstarted.set(id, asked(range));
-					if (placedStart(range) !== undefined) spannedPending.add(id);
+					if (placedAt(range) !== undefined) spannedPending.add(id);
 				}
 			}
 		}
@@ -2606,7 +2618,7 @@ export class Publisher {
 					done.push(id);
 					continue;
 				}
-				const at = placedStart(range);
+				const at = placedAt(range);
 				if (at === undefined) {
 					done.push(id);
 					continue;
@@ -2712,7 +2724,7 @@ export class Publisher {
 								}
 								for (const [id, range] of control.applied.added) {
 									unstarted.set(id, asked(range));
-									if (placedStart(range) !== undefined) spannedPending.add(id);
+									if (placedAt(range) !== undefined) spannedPending.add(id);
 								}
 								for (const id of spannedCovered) spannedPending.add(id);
 								spannedCovered.clear();

@@ -69,10 +69,6 @@ resizes) that:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#12988](https://github.com/moq-dev/moq/pull/12988) merges (fixes five other bullets of `#12926` and edits `js/watch/src/element.ts` and `js/watch/src/element.test.ts`); check with `gh pr view 12988 -R moq-dev/moq`
-
 ## Closes
 
 - [#12926](https://github.com/moq-dev/moq/issues/12926)

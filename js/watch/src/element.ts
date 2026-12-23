@@ -50,13 +50,6 @@ function parseVolume(value: string | null): number {
 	throw invalidAttribute("volume", value, "a number from 0 to 1");
 }
 
-function parseSpeed(value: string | null): number {
-	if (value === null) return 1;
-	const speed = Number(value.trim());
-	if (value.trim() && Number.isFinite(speed) && speed > 0) return speed;
-	throw invalidAttribute("speed", value, "a positive finite number");
-}
-
 /** The attributes the element observes. */
 const OBSERVED = [
 	"url",
@@ -78,7 +71,7 @@ const OBSERVED = [
 	"echo",
 ] as const;
 
-type Attribute = (typeof OBSERVED)[number] | "mode" | "speed";
+type Attribute = (typeof OBSERVED)[number] | "mode";
 
 // Parse visibility, with the default only when the attribute is absent.
 function parseVisible(value: string | null): Video.Visible {
@@ -275,7 +268,6 @@ export default class MoqWatch extends HTMLElement {
 	#catalogFormat = new Signal<CatalogFormat | undefined>(undefined);
 	#catalog = new Signal<Catalog.Root | undefined>(undefined);
 	#echo = new Signal<string | undefined>(undefined);
-	#speed = new Signal(1);
 
 	// The canvas element to render into.
 	#canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
@@ -334,7 +326,6 @@ export default class MoqWatch extends HTMLElement {
 			catalog: this.#catalog,
 			...this.controls,
 			mode: this.#mode,
-			speed: this.#speed,
 			video: {
 				...this.controls.video,
 				canvas: this.signals.computed((effect) =>
@@ -381,7 +372,6 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
 		this.#mirror("paused", this.controls.paused, (value) => (value ? "" : undefined));
 		this.#mirror("volume", this.controls.audio.volume, (value) => value.toString());
-		this.#mirror("speed", this.#speed, (value) => value.toString());
 		this.#mirror("visible", this.controls.video.visible, (value) => value);
 		this.#mirror("backend", this.controls.video.backend, (value) => value);
 		this.#mirror("video-priority", this.controls.video.priority, (value) => value.toString());
@@ -392,11 +382,8 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("echo", this.#echo, (value) => value);
 		// The published observedAttributes tuple is fixed until the next breaking cut.
 		// Then move mode into OBSERVED and remove this separate observer.
-		const observer = new MutationObserver(() => {
-			this.#attribute("mode", this.getAttribute("mode"));
-			this.#attribute("speed", this.getAttribute("speed"));
-		});
-		observer.observe(this, { attributes: true, attributeFilter: ["mode", "speed"] });
+		const observer = new MutationObserver(() => this.#attribute("mode", this.getAttribute("mode")));
+		observer.observe(this, { attributes: true, attributeFilter: ["mode"] });
 		this.signals.cleanup(() => observer.disconnect());
 		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
@@ -489,7 +476,6 @@ export default class MoqWatch extends HTMLElement {
 		}
 		// Parse after mounting so a later correction also has a complete element.
 		if (this.hasAttribute("mode")) this.#attribute("mode", this.getAttribute("mode"));
-		if (this.hasAttribute("speed")) this.#attribute("speed", this.getAttribute("speed"));
 	}
 
 	/** Called by the browser when the element leaves its document. */
@@ -520,7 +506,6 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "name") this.name = newValue ?? "";
 			else if (name === "paused") this.paused = parseBoolean(newValue, false);
 			else if (name === "volume") this.volume = parseVolume(newValue);
-			else if (name === "speed") this.speed = parseSpeed(newValue);
 			else if (name === "muted") this.muted = parseBoolean(newValue, false);
 			else if (name === "visible") this.visible = parseVisible(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
@@ -645,20 +630,6 @@ export default class MoqWatch extends HTMLElement {
 	/** Whether playback is paused, mirrored by the `paused` attribute. */
 	get paused(): boolean {
 		return this.controls.paused.peek();
-	}
-
-	/**
-	 * How fast DVR playback moves, mirrored by the `speed` attribute: `1` (the default) is normal, and
-	 * the only speed with audio. A fast playhead continues at normal speed once it reaches the live edge.
-	 */
-	get speed(): number {
-		return this.#speed.peek();
-	}
-
-	set speed(value: number) {
-		if (!Number.isFinite(value) || value <= 0) throw invalidAttribute("speed", value, "a positive finite number");
-		this.#speed.set(value);
-		this.#accept("speed");
 	}
 
 	set paused(value: boolean) {

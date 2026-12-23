@@ -4,10 +4,12 @@
 //! certificate is reported to whoever decides as a fact.
 
 mod caps;
+mod metadata;
 mod refresh;
 
 pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
+pub use metadata::Metadata;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -412,6 +414,8 @@ pub struct Lease {
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
+	/// Each live credential's metadata, for [`metadata`](Self::metadata).
+	metadata: metadata::Live,
 }
 
 /// What [`Lease::outcome`] watches.
@@ -470,10 +474,13 @@ impl Lease {
 		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
 			pacer.pace(caps);
 		}
+		let metadata = metadata::Live::default();
+		metadata.set([(&grant.dial, &Arc::new(grant.metadata.clone()))]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
 			token,
+			metadata,
 			expires: grant.deadline(),
 			consumer,
 			session: None,
@@ -527,6 +534,11 @@ impl Lease {
 			Watch::Refresh(refresh) => refresh.granted(),
 			Watch::Lease | Watch::Drained => &self.token,
 		}
+	}
+
+	/// Whose metadata a tunnel this session dials carries, as a handle that outlives this borrow.
+	pub fn metadata(&self) -> Metadata {
+		self.metadata.handle()
 	}
 
 	/// The caps the connection is held to: the union of its live credentials once
@@ -585,7 +597,10 @@ impl Lease {
 				self.watch = Watch::Drained;
 				Ended::Drain
 			}
-			reason => Ended::Close(Verdict::of(reason, &self.consumer)),
+			reason => {
+				self.metadata.set([]);
+				Ended::Close(Verdict::of(reason, &self.consumer))
+			}
 		}
 	}
 
@@ -674,6 +689,7 @@ impl Lease {
 							self.token.label = fresh.label;
 						}
 						self.expires = grant.deadline();
+						self.metadata.set([(&self.token.dial, &Arc::new(grant.metadata))]);
 					},
 					Err(reason) => return reason,
 				},
@@ -1063,6 +1079,9 @@ impl Auth {
 		// Build the token from the grant the admission checked: re-reading it could
 		// pick up an update that skipped the check.
 		let (consumer, grant) = self.decide(request.clone()).await?;
+		if !grant.metadata.is_empty() {
+			tracing::debug!(id = %request.id, metadata = ?grant.metadata, "session admitted with metadata");
+		}
 		let mut lease = Lease::from_grant(&request.path, &grant, consumer, pacer)?;
 		lease.source = self.in_band.then(|| {
 			Box::new(Source {

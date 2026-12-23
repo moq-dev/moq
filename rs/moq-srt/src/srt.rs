@@ -498,7 +498,7 @@ impl Listener {
 	pub fn feed(srt: moq_tokio::quic::demux::Srt, options: SocketOptions) -> io::Result<Self> {
 		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 		// Its task runs on the caller's runtime, which a synchronous constructor can't assume.
-		tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+		udp::spawnable()?;
 		Self::start(Socket::Fed(srt), settings)
 	}
 

@@ -35,6 +35,8 @@ pub(crate) struct SessionStart {
 	pub datagrams_unrouted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 	/// Direct single-session broadcast handle served by the subscriber driver.
 	pub direct: crate::session::Direct,
+	/// How many announce snapshots the subscriber has yet to land, for [`crate::Session::poll_synced`].
+	pub synced: kio::Consumer<usize>,
 }
 
 /// Server: reads the peer's single SETUP message off its Setup Stream before starting
@@ -314,7 +316,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_live_edges(limits.live_edges);
 	let direct_params = subscribe.direct_params();
+	// Tagged before discovery takes its first snapshots, so none goes uncounted.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.with_landing(landing);
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
+	let ranges = limits.ranges.map(crate::session::Slots::new).unwrap_or_default();
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
@@ -361,6 +367,10 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// signal), the protocol tasks below hold the other. Only the server may
 	// name a redirect URI.
 	let (goaway_handle, goaway) = crate::goaway::Handle::new(!client);
+	let goaway_handle = match routing {
+		true => goaway_handle.with_relay(peer_setup.relay()),
+		false => goaway_handle,
+	};
 
 	// Read out before the setup machine takes ownership below.
 	let our_cost = our_setup.cost;
@@ -387,6 +397,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		peer_grant,
 		client,
 		subscriptions,
+		ranges,
 	});
 	let peer_target = publisher.peer_target();
 	let subscriber = Subscriber::new(SubscriberConfig {
@@ -474,6 +485,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		peer_implementation,
 		datagrams_unrouted,
 		direct,
+		synced,
 	})
 }
 

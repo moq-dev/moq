@@ -18971,7 +18971,7 @@ rec {
             name = "moq-watch";
             packageId = "moq-watch";
             usesDefaultFeatures = false;
-            features = [ "test-support" ];
+            features = [ "_test" ];
           }
           {
             name = "mp4-atom";
@@ -19737,6 +19737,7 @@ rec {
           {
             name = "m3u8-rs";
             packageId = "m3u8-rs";
+            optional = true;
           }
           {
             name = "moq-crypto";
@@ -19816,6 +19817,10 @@ rec {
             packageId = "klaw";
           }
           {
+            name = "m3u8-rs";
+            packageId = "m3u8-rs";
+          }
+          {
             name = "moq-archive";
             packageId = "moq-archive";
           }
@@ -19863,6 +19868,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -19893,6 +19904,7 @@ rec {
           "_fuzz" = [
             "async"
             "moq-mux/_fuzz"
+            "dep:m3u8-rs"
             "dep:tempfile"
           ];
           "async" = [
@@ -20529,6 +20541,10 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_model" = [
+            "async"
+            "test-support"
+          ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20546,6 +20562,7 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_model"
           "_relay"
           "async"
           "default"
@@ -21520,6 +21537,12 @@ rec {
             ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -21902,6 +21925,12 @@ rec {
           {
             name = "log";
             packageId = "log";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            usesDefaultFeatures = false;
+            features = [ "_model" ];
           }
           {
             name = "moq-shaper";
@@ -23099,12 +23128,12 @@ rec {
           "vpx" = [ "moq-video/vpx" ];
         };
         resolvedDefaultFeatures = [
+          "_test"
           "default"
           "mediacodec"
           "nvidia"
           "openh264"
           "speaker"
-          "test-support"
           "v4l2"
           "vaapi"
           "vpx"

@@ -57,6 +57,8 @@ kuic = { path = "../kuic", features = ["sim"] }
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # The benches bind on the simulated network, and the tests cover the shared port.
 moq-srt = { path = ".", features = ["_sim", "demux"] }
+# The shared port's QUIC listener on the simulated network.
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 swole = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }

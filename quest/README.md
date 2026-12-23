@@ -23,7 +23,7 @@ order, digits before letters), so finished version directories retire with
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
   `quest land` reads the kuic push head's `kuic-landing` artifact via
   `[land.landing_checks.kuic]`. File unreported regressions or failed counts
-  manually during [rollout](/quest/0.22.0/landing-counts/landing.md).
+  manually during rollout.
   Before queueing any cut, backport, or `release-plz` patch into `release`,
   confirm that `main`'s `quest/0/` holds no quest (see
   [Releases](/RELEASE.md#releases)). Porting a fix onto `release` is release
@@ -71,7 +71,7 @@ order, digits before letters), so finished version directories retire with
 Empty `m0`, `m1`, and `m2` are retired; legacy `m3` (parked and blocked on
 `resplit-milestones` so `quest-run` never starts unclassified legacy quests),
 `m4`, and `m5` are being drained and retired by
-[resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) (decoupled
+[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) (decoupled
 from the post-publication `0.22.0` cut PR
 [moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), which skips the
 legacy re-split). Place every new quest directly in the versioned milestones
@@ -85,17 +85,15 @@ and the canonical versioned-milestone rollover rules, and the
 Test flakes are planned without asking (decided 2026-11-05, maintainer), and
 where one goes depends on what found it. A flake a release check or a Nightly
 batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/0.22.0/ci/release-checks.md) lists) is filed
+another member [release checks](/quest/0.24/release-checks.md) lists) is filed
 in `0`, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
-signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
-the active fixes and velocity milestone (currently `0.22.0`, with `0.22.x/test-flakes-6`
-moving into `0.22.0` once [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238)
-merges), or of a fresh one carrying the last epic's rules from git history when
-none is open (the last,
+signal-only suite (including Interop) finds, becomes a child of the open
+`test-flakes-N` epic in the active fixes and velocity milestone (currently
+[test-flakes-6](/quest/0.22.0/test-flakes-6/README.md)), or of a fresh one
+carrying the last epic's rules from git history when none is open (the last,
 [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md),
-closed 2026-12-05 with no children left), except that an Interop flake goes to
-[interop green](/quest/0.22.0/interop-green/README.md). Skills that plan follow-ups
+closed 2026-12-05 with no children left). Skills that plan follow-ups
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.
 

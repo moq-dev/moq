@@ -77,6 +77,13 @@ macro_rules! opaque {
 #[cfg(any(test, feature = "_fuzz"))]
 opaque!((), u8, u32, u64);
 
+/// A tag no other session in this process holds, for [`node::Node::connect`]. The streams of one
+/// session share it.
+pub fn session_tag() -> u64 {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A relay's routing identity.
 pub type Id = crate::NodeId;
 

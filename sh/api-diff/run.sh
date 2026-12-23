@@ -150,8 +150,8 @@ compare() {
 #
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
-# one is documented again alone on both sides without it: in the shared builds, a
-# dependent that enables it would unify it in. A released feature `X` that the current
+# one is documented alone on both sides without it (sh/api-diff/isolated.py): in the shared
+# builds, a dependent that enables it would unify it in. A released feature `X` that the current
 # crate has made private as `_X`, and no longer defines publicly, is left off the baseline
 # too, so the hooks it gated don't read as removed.
 rust() {
@@ -186,7 +186,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     target=$(jq --binary -r .target_directory <<<"$workspace")
     flags="-Z unstable-options --output-format json"
     rustdoc_version=$(rustdoc -Vv)
-    script_hash=$(git hash-object sh/api-diff/run.sh)
+    script_hash=$(git hash-object sh/api-diff/run.sh sh/api-diff/isolated.py)
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
     mkdir -p "$cache" "$target/api-diff-baseline/cached"
     find "$cache" -maxdepth 1 -type f -mtime +30 -delete
@@ -324,10 +324,11 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     if ((${#baseline[@]})); then
         CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
     fi
+    local jobs=()
     for i in "${!isolated[@]}"; do
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
-        cargo doc --locked --no-deps --features "${isolated[$i]}" -p "${ids[$i]}"
+        jobs+=("${libs[$i]//-/_}"$'\t'"$target/doc"$'\t'--locked$'\t'--no-deps$'\t'"--features=${isolated[$i]}"$'\t'-p$'\t'"${ids[$i]}")
         [[ -n "${versions[$i]}" && ! -v "baseline_json[i]" ]] || continue
         dir=$out/rust/baseline-${crates[$i]}
         mkdir -p "$dir/src"
@@ -336,9 +337,12 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             "${crates[$i]}" "${versions[$i]}" "${isolated_released[$i]}" >"$dir/Cargo.toml"
         # The same resolved versions, without unifying private features from dependents.
         cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
-        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$dir/Cargo.toml" --no-deps \
-            -p "${crates[$i]}@${versions[$i]}"
+        lib=${released["${crates[$i]} ${versions[$i]}"]}
+        jobs+=("${lib//-/_}"$'\t'"$target/api-diff-baseline/doc"$'\t'--manifest-path$'\t'"$dir/Cargo.toml"$'\t'--no-deps$'\t'-p$'\t'"${crates[$i]}@${versions[$i]}")
     done
+    if ((${#jobs[@]})); then
+        printf '%s\n' "${jobs[@]}" | python3 sh/api-diff/isolated.py "$target/api-diff-lanes"
+    fi
     unset RUSTC_BOOTSTRAP RUSTDOCFLAGS
 
     for i in "${!crates[@]}"; do

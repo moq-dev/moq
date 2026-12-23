@@ -16,7 +16,6 @@ questions to a harness. For builds and CI selection, see the
 | [browser media](interop/README.md) | `just test media` | browser capture and playback deliver video and audio through publication lifecycle changes |
 | [HLS playback](video/hls.browser.ts) | `just test hls-player` | nightly Chrome playback with hls.js loads whole segments from LL-HLS playlists, issues blocking reloads, adapts to a bottleneck and plays through a resolution change and long GOPs |
 | macOS audio priming | `just test priming-macos` | Chrome and Safari decode published AAC and Opus, and Firefox published Opus, at the capture timestamp. Requires installed Chrome, Firefox, and Safari with remote automation enabled (`sudo safaridriver --enable`). |
-| [macOS audio playout](interop/README.md#audio-playout-on-real-devices) | `just test playout-macos` | installed Chrome and Safari, or an attached iPhone, play Opus and AAC on their own output at the right pitch, length, and channels, in sync at any output latency, after one gesture |
 | WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
 | [transcode](transcode/README.md) | `just test transcode` | RTMP, WHIP and MPEG-TS broadcasts come out of `moq transcode` and a real gateway with the right codec, size, frame rate and lip sync |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |

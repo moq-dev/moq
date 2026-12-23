@@ -65,7 +65,7 @@ before shipping.
   the NVIDIA device nodes and the host driver's libraries bound in, as
   [GPU runners](/quest/m3/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/0.22.0/ci/README.md)'s choice of kernel
+  conflicts with the CI epic's choice of kernel
   sandboxing over a VM). The container-over-VM choice still holds; the
   2026-12-06 entry replaces only which runner it is.
 - Decided 2026-11-30 (maintainer, /quest-run,
@@ -110,8 +110,8 @@ before shipping.
   brings the class up.
 
 - Decided 2026-12-07 (maintainer, `/quest-import` of [#11060](https://github.com/moq-dev/moq/issues/11060), carrying forward retired `dotfiles` `nixos-slots.md` checks from `kixel-ai/dotfiles#720`): ✅ before turning the NVIDIA merge-queue job into a required gate, verify and record (1) `mq-nvidia`'s first real workflow job after `kixel-ai/dotfiles#707` allowlists the reusable workflow, and (2) that the full NVIDIA test suite passes on `mq-nvidia` while both `kixel.ai` nightly and the CARLA demo container are active concurrently on `nixos` (confirming VRAM and concurrent GPU load coexistence alongside `kixel-ai/dotfiles#738`'s NVENC session-cap patch; rejected: a separate quest).
-- Decided 2026-12-15 (maintainer, `/quest-back` + `quest advise` verdict `keep`): ✅ **Fast `main` + full `release` gates**, reversing the earlier instruction to make `NVIDIA gate / Tests` a required `main` merge-queue gate (superseding the 2026-10-20, 2026-12-06, and 2026-12-07 `main`-gating target; rejected: requiring `NVIDIA gate / Tests` on `main`). Keep `main` fast (`Merge queue / CI` on `azure-x64` Linux) with `NVIDIA` (`.github/workflows/queue-nvidia.yml` on `public-nvidia`) running post-land on `push: [main]` (landed in [moq-dev/moq#11989](https://github.com/moq-dev/moq/pull/11989)) and posting failures to Discord `#alerts` via `.github/workflows/alert.yml`. Move mandatory NVIDIA hardware gating to `release` (via [moq's release checks](/quest/0.22.0/ci/release-checks.md)) before shipping, keeping `nixos`'s `public-nvidia` runner class and the 2026-12-07 concurrent GPU load coexistence check (`kixel.ai` nightly + CARLA demo container on `nixos`) as a prerequisite before making NVIDIA mandatory on `release`.
-- Release gating steps (once [moq's release checks](/quest/0.22.0/ci/release-checks.md) has landed and the `## Waiting` coexistence check below is verified):
+- Decided 2026-12-15 (maintainer, `/quest-back` + `quest advise` verdict `keep`): ✅ **Fast `main` + full `release` gates**, reversing the earlier instruction to make `NVIDIA gate / Tests` a required `main` merge-queue gate (superseding the 2026-10-20, 2026-12-06, and 2026-12-07 `main`-gating target; rejected: requiring `NVIDIA gate / Tests` on `main`). Keep `main` fast (`Merge queue / CI` on `azure-x64` Linux) with `NVIDIA` (`.github/workflows/queue-nvidia.yml` on `public-nvidia`) running post-land on `push: [main]` (landed in [moq-dev/moq#11989](https://github.com/moq-dev/moq/pull/11989)) and posting failures to Discord `#alerts` via `.github/workflows/alert.yml`. Move mandatory NVIDIA hardware gating to `release` (via [moq's release checks](/quest/0.24/release-checks.md)) before shipping, keeping `nixos`'s `public-nvidia` runner class and the 2026-12-07 concurrent GPU load coexistence check (`kixel.ai` nightly + CARLA demo container on `nixos`) as a prerequisite before making NVIDIA mandatory on `release`.
+- Release gating steps (once [moq's release checks](/quest/0.24/release-checks.md) has landed and the `## Waiting` coexistence check below is verified):
   - Wire `.github/workflows/queue-nvidia.yml` into `.github/workflows/release-checks.yml` as a mandatory release member alongside native Linux ARM, macOS, and Windows.
   - Widen `.github/workflows/queue-nvidia.yml:31`'s `workflow_call` guard to admit `release` merge-queue candidates and verified `main`-contained direct cuts (keeping the repository/ref checks strict so untrusted PRs never reach `public-nvidia`).
 
@@ -121,7 +121,7 @@ Public API: none. Wire: none.
 
 - Maintainer (action): before making `NVIDIA` (`queue-nvidia.yml` on
   `public-nvidia`) a mandatory `release` gate in
-  [moq's release checks](/quest/0.22.0/ci/release-checks.md), verify and record
+  [moq's release checks](/quest/0.24/release-checks.md), verify and record
   that `mq-nvidia` (`public-nvidia`) runs a real post-land `NVIDIA` workflow
   job cleanly on `push: [main]` and that the full `just rs nvidia` suite passes
   on it while both the `kixel.ai` nightly and the CARLA demo container are
@@ -130,7 +130,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Every release candidate runs moq's release checks](/quest/0.22.0/ci/release-checks.md) - creates `.github/workflows/release-checks.yml` where mandatory NVIDIA gating is wired before shipping
+- [Every release candidate runs moq's release checks](/quest/0.24/release-checks.md) - creates `.github/workflows/release-checks.yml` where mandatory NVIDIA gating is wired before shipping
 
 ## Closes
 

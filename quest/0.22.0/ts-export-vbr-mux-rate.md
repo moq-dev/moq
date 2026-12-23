@@ -47,7 +47,7 @@ catalog field; closing the TS 2 s wait as intended).
   where waiting for `muxRate` before subscribing misses media published during
   the measurement window.
 - **Upstream carry-forward**:
-  [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) must carry
+  [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) must carry
   the `mux_rate.rs` update upstream into `moq-dev/kodecs` (`kodecs-mpegts`)
   during its sync audit before deleting local pure-TS modules.
 - Add unit/integration tests verifying `muxRate: 0` publication on VBR and
@@ -66,4 +66,4 @@ deployed `0.22` exporters already accept `0` as unpadded and skip the wait).
 ## Related
 
 - [Stream MKV export blocks in unknown-size clusters](/quest/0.22.0/mkv-export-streaming-clusters.md) - sibling quest for `#12944`
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - must carry the `mux_rate.rs` change upstream to `kodecs-mpegts` before deleting local modules
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - must carry the `mux_rate.rs` change upstream to `kodecs-mpegts` before deleting local modules

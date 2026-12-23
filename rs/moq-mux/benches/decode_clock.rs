@@ -132,8 +132,8 @@ fn decode_clock_read(run: Run) {
 		}
 		most = most.max(held);
 	}
-	// What arrives in the deepest lookahead and the delay, a frame a millisecond.
-	assert!(most <= 2_501, "{}: {most} held", run.shape);
+	// The most a drained clock holds, and the frame just read.
+	assert!(most <= decode::MAX_HELD_FRAMES as u64 + 1, "{}: {most} held", run.shape);
 }
 
 fn main() {

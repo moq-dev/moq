@@ -178,6 +178,9 @@ pub struct Policy {
 	/// empty refuses it.
 	pub mtls: Permissions,
 	/// The cluster-link role granted only to sessions presenting a verified certificate.
+	///
+	/// It covers every certificate no rule names, and a link marks another relay: give a
+	/// device that is not one its own rule with [`RuleLink::None`].
 	pub mtls_link: Option<Link>,
 	/// Rules for particular certificates, keyed by the fingerprint of a certificate in a
 	/// session's [`chain`](crate::Peer::chain). The rule naming the certificate nearest

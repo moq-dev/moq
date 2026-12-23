@@ -338,7 +338,12 @@ impl Copy {
 				}
 			}
 		}
-		let edit = track::Edit { retire, add, placed };
+		let edit = track::Edit {
+			retire,
+			add,
+			placed,
+			feed: reader.feed,
+		};
 		// Each live join as the reader added it, noted before the copy's window places it, so
 		// an answer the copy recorded since places it.
 		let since = reader.stamps();

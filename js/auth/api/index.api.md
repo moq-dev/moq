@@ -7,6 +7,7 @@ import { Prefixes } from "@moq/net/prefix";
 import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCatch } from "zod/mini";
+import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
@@ -147,6 +148,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		peer: "peer";
 		upstream: "upstream";
 	}>>;
+	metadata: ZodMiniOptional<ZodMiniCustom<Record<string, string>, Record<string, string>>>;
 	mounts: ZodMiniOptional<ZodMiniRecord<ZodMiniString<string>, ZodMiniString<string>>>;
 	peer: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	publish: ZodMiniOptional<ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
@@ -181,6 +183,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
+	metadata?: Record<string, string> | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | undefined | {
@@ -201,6 +204,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	expires?: number | undefined;
 	label?: string | undefined;
 	link?: "peer" | "upstream" | undefined;
+	metadata?: Record<string, string> | undefined;
 	mounts?: Record<string, string> | undefined;
 	peer?: boolean | undefined;
 	publish?: string[] | undefined | {

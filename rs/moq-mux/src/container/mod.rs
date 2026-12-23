@@ -18,6 +18,8 @@ mod declared;
 pub use declared::ReorderError;
 pub(crate) mod decode;
 #[cfg(test)]
+mod decode_test;
+#[cfg(test)]
 mod end_test;
 mod group;
 mod input;

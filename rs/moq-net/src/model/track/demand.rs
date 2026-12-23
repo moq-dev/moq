@@ -803,6 +803,8 @@ pub(crate) struct Edit {
 	/// The group each live join among `add` was already placed at, by its key: see
 	/// [`Subscription::placed`].
 	pub placed: BTreeMap<u64, u64>,
+	/// Whether the subscriber needs the live feed from here on: see [`Subscription::feed`].
+	pub feed: bool,
 }
 
 /// A subscriber's preferences as the model holds them: the ranges by the key each was given,
@@ -1338,6 +1340,7 @@ impl Preferences {
 		if edit.retire.is_empty() && edit.add.is_empty() {
 			return Ok(());
 		}
+		value.feed = edit.feed;
 		let tick = join_tick();
 		let mut gone = Vec::new();
 		let mut came = Vec::new();

@@ -32,7 +32,3 @@ remove, and an insert, about four `BTreeMap` descents where an unmerged insert t
   `rangemap`, and checks every query and the run count (which `Record` bills) agree.
 - Re-measure `annexb-export-queued-groups/64/1` and `annexb-export-bytes/1tracks-64frames/4096`
   before and after on one pinned core, as the bench README's paired comparison does.
-
-## Related
-
-- [Nightly](/quest/0.22.0/ci/nightly/README.md) - the 11-30 paired regressions this came from

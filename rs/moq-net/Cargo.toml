@@ -44,6 +44,10 @@ _relay = []
 # left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
+# The reconnect model's inputs newer than the published `Event`, which is exhaustive, so a
+# variant without this feature would break it. Private to moq-tokio's lifecycle checks.
+_model = ["async", "test-support"]
+
 [dependencies]
 arrayvec = "0.7"
 bytes = { workspace = true }

@@ -777,11 +777,29 @@ impl Stream {
 
 	/// Edit what this node asks the peer for, which never forwards for it.
 	pub fn ask(&self, edit: relay::Edit) -> Result<(), Error> {
-		let mut state = self.node.lock();
+		self.edit_asks(&mut self.node.lock(), edit)
+	}
+
+	fn edit_asks(&self, state: &mut State, edit: relay::Edit) -> Result<(), Error> {
 		state.router.ask(self.key, edit)?;
 		state.note(Some(self.key));
 		state.flush(&self.node);
 		Ok(())
+	}
+
+	/// As [`Self::ask`], unless `check` refuses what this node would then ask for, all under
+	/// one lock.
+	pub(crate) fn ask_if<E: From<Error>>(
+		&self,
+		edit: relay::Edit,
+		check: impl FnOnce(&BTreeSet<Path>) -> Result<(), E>,
+	) -> Result<(), E> {
+		let mut state = self.node.lock();
+		let mut asking = state.router.asking(self.key);
+		edit.remove.iter().for_each(|path| _ = asking.remove(path));
+		asking.extend(edit.add.iter().cloned());
+		check(&asking)?;
+		Ok(self.edit_asks(&mut state, edit)?)
 	}
 
 	/// What this node asks the peer for, once the peer answers every edit.
@@ -800,6 +818,17 @@ impl Stream {
 		let now = self.now(&state);
 		state.router.clock(now);
 		state.router.goaway(self.key);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
+	/// This side is leaving the session: every route over it, either way, ranks below
+	/// everything else, without naming either node draining to the mesh.
+	pub fn leave(&self) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.leave(self.key);
 		state.note(Some(self.key));
 		state.flush(&self.node);
 	}

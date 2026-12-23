@@ -28,14 +28,14 @@ openh264 = ["moq-video/openh264"]
 # device stack links libasound through cpal; pulled PCM (`audio::Output::Pcm`)
 # and decoded pictures need no device.
 speaker = ["moq-audio/playback"]
-# Playback of test streams without a video codec.
-test-support = []
 # Intel/AMD VAAPI decode (Linux; libva dlopen'd at runtime).
 vaapi = ["moq-video/vaapi"]
 # The V4L2 M2M decoders of an ARM SoC (Linux).
 v4l2 = ["moq-video/v4l2"]
 # VP8/VP9 decode through libvpx, which comes from the build host.
 vpx = ["moq-video/vpx"]
+# Internal: playback of test streams without a video codec, for workspace tests.
+_test = []
 
 [dependencies]
 anyhow = { workspace = true }

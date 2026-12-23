@@ -12,7 +12,7 @@ Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ re-introduce sole-viewer pub
 
 ### 1. Passive cap composition and demand-gated receive estimates (`rs/moq-net`, `rs/moq-tokio`, `js/net`)
 
-- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with `Allocator::lowest` and dynamic `bandwidth::Lowest` from [dynamic-allocator-lowest.md](/quest/0.22.x/dynamic-allocator-lowest.md)) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts` (or inherit the Rust API directly if `js/net` has retired to `rust2-wasm`): a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
+- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with static `Allocator::lowest`) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts` (or inherit the Rust API directly if `js/net` has retired to `rust2-wasm`): a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
 - Re-introduce `Connecting::recv_bandwidth_weak` and `Connection::recv_bandwidth_weak` in `rs/moq-tokio/src/connection.rs` plus `moq_mux::report::Writer::{wanted, demand}` in `rs/moq-mux/src/report.rs` so `moq play --feedback` holds a receive-bandwidth `PROBE` consumer only while a downstream listener wants its pushed `feedback.json` track. Container `export --feedback` continues to omit `recv_bandwidth` so an application-limited export cannot hold an encoder down.
 
 ### 2. Sole-viewer feedback bandwidth policy (`rs/moq-mux`, `js/publish`)
@@ -34,7 +34,7 @@ Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ re-introduce sole-viewer pub
 - Add integration tests in `rs/moq-cli/src/integration/adapt.rs`:
   - `--connect` + `--listen` + `import --feedback-path ... capture` with a publish-only uplink grant proves a listening viewer's pushed feedback adapts the publisher without closing the uplink or leaking to other viewers (regression coverage for the `#13113` topology).
   - Capped simulcast sheds the upper rung while preserving live uplink probing.
-- Add shaped-network acceptance test `rs/moq-cli/src/integration/feedback_shaped.rs` (`just rs feedback-shaped`, wired into `rs/justfile` and `.github/workflows/suite-tests.yml`) proving a `capture --feedback-path` publisher adapts bitrate down and back up through a real relay under receiver-leg bufferbloat over `LISTEN`/`PUBLISH` (reusing `moq_watch::Player::test` behind `test-support`).
+- Add shaped-network acceptance test `rs/moq-cli/src/integration/feedback_shaped.rs` (`just rs feedback-shaped`, wired into `rs/justfile` and `.github/workflows/suite-tests.yml`) proving a `capture --feedback-path` publisher adapts bitrate down and back up through a real relay under receiver-leg bufferbloat over `LISTEN`/`PUBLISH` (reusing `moq_watch::Player::test` behind `_test`).
 - Update `doc/bin/cli.md`, `doc/lib/js/publish.md`, `doc/lib/js/room.md`, and `js/publish/README.md` to document sole-viewer adaptation under `--feedback-path` / `feedback-path` / `feedbackPath` and the publisher's `subscribe` grant requirement on the feedback prefix.
 - Run `just check`, `just rs feedback-shaped`, and JS tests for `@moq/net`, `@moq/publish`, and `@moq/room`.
 
@@ -46,4 +46,4 @@ Public API: additive `Allocator::capped`, `Bandwidth.Allocator.capped`, `Connect
 
 ## Related
 
-- [Dynamic Allocator::lowest membership for listeners in moq-net and moq-cli](/quest/0.22.x/dynamic-allocator-lowest.md) - complementary listener-side dynamic `Allocator::lowest` that `Allocator::capped` composes with
+- [Event-driven listener rate adaptation without bandwidth::Lowest](/quest/0.23/dynamic-allocator-lowest.md) - complementary listener-side event-driven rate adaptation in `moq-cli`

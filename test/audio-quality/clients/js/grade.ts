@@ -121,7 +121,6 @@ const VIDEO_COLUMNS: [string, string][] = [
 	["cadence max", "video_cadence_ms_max"],
 	["bursts/min", "video_bursts_per_min"],
 	["late/min", "video_late_per_min"],
-	["video skew p5", "video_skew_ms_p5"],
 	["video skew p50", "video_skew_ms_p50"],
 	["video skew p95", "video_skew_ms_p95"],
 	["video recover ms", "video_recover_ms_max"],

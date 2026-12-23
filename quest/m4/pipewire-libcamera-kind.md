@@ -24,7 +24,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Move PipeWire onto kodecs-pipewire](/quest/0.22.x/video-pipewire-kodecs.md) - touches PipeWire capture
+- [Move PipeWire onto kodecs-pipewire](/quest/parked/video-pipewire-kodecs.md) - touches PipeWire capture
 
 ## Closes
 

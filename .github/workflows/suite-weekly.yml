@@ -399,7 +399,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Twenty-eight rows at a minute each and twelve A/V rows at 85 s, plus the relay, CLI, and
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
     # shaper built from source.
     timeout-minutes: 90
     steps:
@@ -571,7 +571,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe, kixel_wire, kixel_link, kixel_claims]
         # A whole session or gateway ingest runs at 50 to 300 inputs a second, and its
         # coverage still climbs after five minutes, so it gets fifteen.
         include:
@@ -590,6 +590,10 @@ jobs:
           - target: rtsp
             seconds: 900
           - target: rtsp_describe
+            seconds: 900
+          - target: kixel_link
+            seconds: 900
+          - target: kixel_claims
             seconds: 900
     steps:
       - name: Checkout

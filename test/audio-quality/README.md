@@ -96,8 +96,7 @@ fallback cannot connect: the session is WebTransport through the shaper, or the 
 
 ## Native rows
 
-Outside the [A/V rows](#native-av-rows), the `native` runtime is the shipped binary,
-`moq play --video off`, through the same shaper on the same
+The `native` runtime is the shipped binary, `moq play --video off`, through the same shaper on the same
 profiles, writing [`--metrics`](../../doc/bin/cli.md#play) samples in the `Sample` shape below, which
 the same analyzer reduces and the same budget file grades. It plays through the production
 ALSA/cpal output into a private PulseAudio null sink ([`../lib/pulse.py`](../lib/pulse.py)), one per
@@ -126,11 +125,10 @@ players' target series, so a difference in totals alone says nothing about the e
 `--av` plays audio beside video through an impaired downlink instead of the tone alone: whether audio
 outlives video's congestion, how the picture freezes, recovers, and climbs down and back up its
 ladder, and how smooth video cadence stays under Wi-Fi jitter while NetEQ moves the shared target.
-Four profiles, each in both codecs. The native player plays the first two, [into files](#native-av-rows):
+Three profiles, each in both codecs, in the browser only (the native player plays no video):
 
 | Profile | Downlink, timed from shaper startup | Delay |
 | --- | --- | --- |
-| `av-steady` | 4 Mbit/s behind a 1 s queue throughout: the control | auto |
 | `av-bloat` | 4 Mbit/s behind a 1 s queue, 450 kbit/s from 30 s to 45 s | auto |
 | `av-staircase` | 4 Mbit/s behind a 1 s queue, then 1 Mbit/s at 30 s, 450 kbit/s at 42 s, 1 Mbit/s at 54 s, 4 Mbit/s at 66 s | auto |
 | `av-wifi` | unthrottled 8 ms + 12 ms gaussian jitter with 8-datagram / 40 ms clumping, spiking to 40 ms jitter from 30 s to 45 s | auto |
@@ -165,7 +163,7 @@ the advertised height nearest its own. From those (`src/video.ts`):
 - `video_late`: the player's own count of video frames received past their playout deadline across
   the window.
 - `video_skew_ms`: each picture's gap to audio as it went up, the audio playhead minus its timestamp.
-  Positive is video behind, and `p5` is the most it led.
+  Positive is video behind.
 - `video_recover_ms`: after each rise in the rate, until video first played two seconds without a
   freeze; one that never did before the next change lasts to it.
 - `video_downgrade_ms`: after each fall that leaves no room for the rung playing plus audio, until the
@@ -180,21 +178,6 @@ the advertised height nearest its own. From those (`src/video.ts`):
 A rate change before the graded window voids the row, since nothing measured what it did. The
 weekly job runs these rows reporting only. `budgets.json` has no A/V row until seven scheduled runs have
 measured one by its note's rule, and an A/V row with no budget would fail an enforced run.
-
-### Native A/V rows
-
-A native A/V row is `moq play --output-video --output-audio`, which paces pictures and sound into files on
-the player's own clock, so it needs no display or audio device and runs on any host. What it grades is
-read back out of those files (`src/lipsync.ts`) rather than taken from the player: the frame number
-painted in each picture says what media it shows, the tone's steps say what media is sounding, and
-`video_skew_ms` compares the two at the instant each picture went up. An edge between steps is placed
-within 2 ms. A picture beside a skip, or a silence that hides an edge, has no sound to compare with
-and counts no skew.
-
-A Y4M file holds one picture size, so the player cannot step down the ladder. The row pins the 500 kbit/s
-rung, which `av-bloat`'s 450 kbit/s cannot carry, so its queue fills and video freezes until the rate
-returns: its `video_downgrade_ms` always lasts the whole collapse and says nothing. The files carry no
-device latency, target, or player counters, so those metrics are unmeasured.
 
 ## Diagnosing live rows
 
@@ -261,8 +244,7 @@ while unmuted, the context reports 250 ms more `outputLatency`, and `getOutputTi
 what sounds now 250 ms earlier to match, as an A2DP sink waking on unmute does. The driver fails
 the row unless its samples saw the latency rise and fall. The native player opens a null sink
 whose latency is its own, so it has no such row. The transitions are unit tested in both players (`js/watch/src/playback.test.ts`,
-`rs/moq-audio/src/playout/tests.rs`), and [`playout-macos`](../interop/README.md#audio-playout-on-real-devices)
-plays real outputs.
+`rs/moq-audio/src/playout/tests.rs`).
 
 The `ptt` row (`ptt.ts --clip`) is the push-to-talk lane's page with the speech clip as Chromium's
 fake microphone: the publisher's voice gate and each release declare silence, so both players play
@@ -629,10 +611,8 @@ clients/js/
   src/analyze.ts           samples to a summary, unit tested
   src/clicks.ts            the click and buzz detector, unit tested on seeded and real fixtures
   src/video.ts             the A/V rows' pictures to their video metrics, unit tested
-  src/lipsync.ts           what a native A/V row's files show and sound, unit tested
   driver.ts                one row in headless Chromium, and its void checks
   native.ts                one row of `moq play --metrics`, and its void checks
-  native-av.ts             one row of `moq play` into files, and its void checks
   recorder.html mic.html   the recorder and the microphone publisher (src/recorder.ts, src/mic.ts)
   record.ts                one trace in headless Chromium
   replay.ts                the replay rows, written as a page's samples

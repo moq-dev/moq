@@ -1,3 +1,5 @@
+use test_env::schedule::{Scenario, Signal};
+
 use super::*;
 
 #[test]
@@ -222,25 +224,159 @@ fn register_is_idempotent_until_the_list_drains() {
 	assert_eq!(list.entries.len(), 1, "a drained waiter must register again");
 }
 
-/// A standalone waiter past its records still skips the lists it recorded, even
-/// after one of them drains, while an unrecorded list appends on every call.
+/// Entries on `list` that wake `waiter`.
+fn held(waiter: &Waiter, list: &WaiterList) -> usize {
+	let shared = Arc::as_ptr(waiter.shared());
+	list.entries.iter().filter(|entry| entry.as_ptr() == shared).count()
+}
+
+/// A standalone waiter past its records is still on each list at most once, whichever
+/// lists it recorded and however many it has seen.
 #[test]
-fn overflow_keeps_recorded_lists_idempotent() {
+fn a_waiter_past_its_records_registers_once_per_list() {
 	let waiter = Waiter::new(Waker::noop().clone());
-	let mut lists: Vec<_> = (0..=PARKED).map(|_| WaiterList::new()).collect();
-	for _ in 0..3 {
-		for list in &mut lists {
-			waiter.register(list);
+	let mut lists: Vec<_> = (0..4 * PARKED).map(|_| WaiterList::new()).collect();
+	for round in 0..3 {
+		for _ in 0..3 {
+			for list in &mut lists {
+				waiter.register(list);
+			}
+		}
+		for list in &lists {
+			assert_eq!(held(&waiter, list), 1, "round {round}");
+		}
+		for list in lists.iter_mut().step_by(3) {
+			list.wake();
 		}
 	}
-	lists[0].wake();
-	for _ in 0..3 {
-		waiter.register(&mut lists[0]);
+}
+
+/// One task waiting on two values with a waiter that has already seen many lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Worn {
+	/// Park on this many lists that then go away, before the first poll.
+	Wear(usize),
+	/// Write a value and wake its list.
+	Write(usize),
+	/// Write a value, wake its list, and put a new list in its place.
+	Swap(usize),
+	/// The woken task registers on both lists, twice, then reads both values.
+	Poll,
+}
+
+/// Writes to each value.
+const WRITES: usize = if cfg!(miri) { 1 } else { 2 };
+
+impl Scenario for Worn {
+	fn replay(trace: &[Self], enabled: &mut Vec<Self>) -> bool {
+		use Worn::*;
+		let (task, waker) = Signal::new();
+		let waiter = Waiter::new(waker);
+		let other = Waiter::new(Waker::noop().clone());
+		let mut lists = [WaiterList::new(), WaiterList::new()];
+		let mut values = [0; 2];
+		let mut seen = [0; 2];
+		let mut started = false;
+		for &step in trace {
+			match step {
+				Wear(count) => {
+					for _ in 0..count {
+						waiter.register(&mut WaiterList::new());
+					}
+				}
+				Write(i) | Swap(i) => {
+					let parked = held(&waiter, &lists[i]) > 0;
+					values[i] += 1;
+					let mut list = match step {
+						Swap(_) => std::mem::take(&mut lists[i]),
+						_ => lists[i].take(),
+					};
+					list.wake();
+					let woken = task.take();
+					assert!(woken || !parked, "a parked task missed a wake");
+					if woken {
+						waiter.waker().wake_by_ref();
+					}
+				}
+				Poll => {
+					assert_eq!(task.take(), started, "polled without a wake");
+					started = true;
+					for list in &mut lists {
+						other.register(list);
+						waiter.register(list);
+						waiter.register(list);
+						assert_eq!(held(&waiter, list), 1);
+					}
+					seen = values;
+				}
+			}
+		}
+		if trace.is_empty() {
+			// Every record free, one left, none left, and every list presumed seen before.
+			enabled.extend([0, PARKED - 1, PARKED, PARKED + 32].map(Wear));
+			return false;
+		}
+		for (i, &value) in values.iter().enumerate() {
+			if value < WRITES {
+				enabled.extend([Write(i), Swap(i)]);
+			}
+		}
+		if !started || task.take() {
+			enabled.push(Poll);
+		}
+		seen == [WRITES; 2]
 	}
-	for list in &lists[..PARKED] {
-		assert_eq!(list.entries.len(), 1, "a recorded list stacked a duplicate");
+}
+
+#[test]
+fn a_worn_waiter_misses_no_wake() {
+	use Worn::*;
+	let mut path = vec![Wear(PARKED), Poll];
+	for _ in 0..WRITES {
+		path.extend([Swap(0), Write(1), Poll]);
 	}
-	assert_eq!(lists[PARKED].entries.len(), 3, "an unrecorded list cannot skip");
+	Worn::check(&path, &[]);
+}
+
+/// Threads registering one waiter on lists of their own never cost each other an entry
+/// or a wake, as the records they share run out.
+#[test]
+fn threads_share_a_waiter_past_its_records() {
+	struct Tally(AtomicU64);
+	impl std::task::Wake for Tally {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	const THREADS: usize = 3;
+	const ROUNDS: usize = if cfg!(miri) { 8 } else { 200 };
+	let tally = Arc::new(Tally(AtomicU64::new(0)));
+	let waiter = Waiter::new(Waker::from(tally.clone()));
+	std::thread::scope(|scope| {
+		for _ in 0..THREADS {
+			scope.spawn(|| {
+				let mut kept = WaiterList::new();
+				for round in 0..ROUNDS {
+					let mut fresh = WaiterList::new();
+					for list in [&mut kept, &mut fresh] {
+						waiter.register(list);
+						waiter.register(list);
+						assert_eq!(held(&waiter, list), 1);
+					}
+					fresh.wake();
+					// Mostly left parked, for the other threads to take its record.
+					if round % 4 == 3 {
+						kept.wake();
+					}
+				}
+			});
+		}
+	});
+	assert_eq!(
+		tally.0.load(Ordering::Relaxed),
+		(THREADS * (ROUNDS + ROUNDS / 4)) as u64
+	);
 }
 
 /// A task parks on a few lists, one of them wakes it, and the rest stay quiet.
@@ -436,7 +572,7 @@ fn wait_output_need_not_be_unpin() {
 
 #[test]
 fn pending_reuses_registration() {
-	let waker = Waker::from(Arc::new(Count(Default::default())));
+	let waker = Waker::noop().clone();
 	let cx = Context::from_waker(&waker);
 	let mut park = Park::default();
 	let mut list = WaiterList::new();

@@ -47,6 +47,13 @@ klaw = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
+
 # Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

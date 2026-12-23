@@ -10,6 +10,12 @@ use crate::{Access, Rate};
 /// could round to the zero a relay would spin on.
 pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 
+/// The most entries [`Grant::metadata`] may hold.
+const MAX_METADATA_ENTRIES: usize = 64;
+
+/// The most UTF-8 bytes the keys and values of [`Grant::metadata`] may hold together.
+const MAX_METADATA_BYTES: usize = 4096;
+
 /// What a session may do, as the auth server answered.
 ///
 /// A 2xx carrying one of these admits; anything else refuses. A grant that names
@@ -72,8 +78,30 @@ pub struct Grant {
 	/// The literal path this session's stats record under, independent of its root. Absent records under the empty label.
 	pub label: Option<String>,
 
-	/// How the session, another relay, links into the cluster; absent for a client. A
-	/// client certificate alone is not a link.
+	/// What the auth server says about the connection, as named text entries of its own
+	/// choosing: a user, a device, or an ID to look up.
+	///
+	/// A tunnel the session dials carries the entries to whoever accepts it, and the relay
+	/// writes them to debug logs; it interprets none and adds none of its own. An empty set
+	/// says nothing about the connection, so never read it as internal or trusted. Never put
+	/// a credential in one, since whoever reads it could use it: send the token's ID, or the
+	/// facts it proved. A server may copy in [`Request::id`](crate::Request::id), to match a
+	/// tunnel's logs on every relay to the connection that opened it.
+	///
+	/// At most 64 entries and 4,096 bytes of keys and values, counted as UTF-8. Keys are not
+	/// empty, and neither keys nor values hold control characters. More refuses the whole
+	/// grant, and on a re-check ends the credential, so trim it before answering.
+	///
+	/// Every relay up to 0.22.4 lacks it, and a 0.22 one refuses the grant: send it only when
+	/// [`Request::relay`](crate::Request::relay) names a release that carries it.
+	pub metadata: BTreeMap<String, String>,
+
+	/// How the session, another relay, links into the cluster. Never set it for a client, or
+	/// for a device that is not a relay; a client certificate alone is not a link.
+	///
+	/// It lifts the session to the relay's limits for peers, shows it hidden routes, and
+	/// drains it after the clients at shutdown. With [`dial`](Self::dial), its word is also
+	/// taken on who opened each tunnel it carries for others.
 	///
 	/// Written beside `peer: true`, which a relay before 0.22 reads in its place, as a plain peer
 	/// even for an upstream: refuse a request with no [`Request::relay`](crate::Request::relay)
@@ -223,7 +251,8 @@ impl Grant {
 
 	/// Refuse a grant that admits nothing (no publish, subscribe, dial, or accept paths), asks
 	/// to be revalidated without a bound or at no interval, names an invalid stats tier
-	/// or label, names a root or mount a relay cannot resolve, or has already expired.
+	/// or label, holds malformed or too much metadata, names a root or mount a relay cannot
+	/// resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
 		if [&self.publish.path, &self.subscribe.path, &self.dial, &self.accept]
 			.into_iter()
@@ -243,6 +272,7 @@ impl Grant {
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
 		}
+		self.validate_metadata()?;
 		// The paths a relay resolves the session at, refused here as the relay would.
 		let path = |what: &str, path: &str| {
 			moq_net::Path::new(path)
@@ -258,6 +288,27 @@ impl Grant {
 		}
 		if self.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
 			return Err(crate::Error::GrantExpired);
+		}
+		Ok(())
+	}
+
+	/// Check [`metadata`](Self::metadata), naming only the rule broken and never what broke it.
+	fn validate_metadata(&self) -> crate::Result<()> {
+		let refuse = |rule| Err(crate::Error::InvalidMetadata(rule));
+		if self.metadata.len() > MAX_METADATA_ENTRIES {
+			return refuse("more than 64 entries");
+		}
+		let bytes: usize = self.metadata.iter().map(|(key, value)| key.len() + value.len()).sum();
+		if bytes > MAX_METADATA_BYTES {
+			return refuse("more than 4096 bytes of keys and values");
+		}
+		for (key, value) in &self.metadata {
+			if key.is_empty() {
+				return refuse("an empty key");
+			}
+			if key.chars().chain(value.chars()).any(char::is_control) {
+				return refuse("a control character");
+			}
 		}
 		Ok(())
 	}
@@ -285,6 +336,7 @@ mod tests {
 			revalidate: Some(Duration::from_secs(60)),
 			tier: Some("websocket".into()),
 			label: Some("project/key/123".into()),
+			metadata: BTreeMap::from([("user".into(), "alice".into())]),
 			link: Some(Link::Upstream),
 		}
 	}
@@ -329,7 +381,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
 		);
 	}
 
@@ -441,6 +493,34 @@ mod tests {
 			r#"{"dial":{"path":["svc"],"rate":1000}}"#,
 		] {
 			assert!(serde_json::from_str::<Grant>(json).is_err(), "{json}");
+		}
+	}
+
+	/// Unreadable metadata refuses the grant without repeating any of it, since the message
+	/// is logged above debug level.
+	#[test]
+	fn refused_metadata_is_never_echoed() {
+		for metadata in [
+			r#""secret""#,
+			r#"["secret"]"#,
+			r#"{"secret":["secret"]}"#,
+			r#"{"user":"secret","user":"secret"}"#,
+			"31337",
+			r#"{"user":31337}"#,
+			"null",
+		] {
+			let json = format!(r#"{{"publish":[""],"metadata":{metadata}}}"#);
+			let err = serde_json::from_str::<Grant>(&json).unwrap_err().to_string();
+			assert!(err.contains("metadata"), "{metadata}: {err}");
+			assert!(!err.contains("secret") && !err.contains("31337"), "{metadata}: {err}");
+		}
+
+		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
+		for (key, value) in [("", "secret"), ("secret\n", ""), ("user", "secret\u{85}")] {
+			grant.metadata = BTreeMap::from([(key.into(), value.into())]);
+			let err = grant.validate().unwrap_err();
+			assert!(err.is_final_grant());
+			assert!(!err.to_string().contains("secret"), "{err}");
 		}
 	}
 

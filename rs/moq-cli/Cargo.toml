@@ -153,8 +153,8 @@ moq-relay = { path = "../moq-relay", default-features = false, features = ["test
 moq-rtsp = { path = "../moq-rtsp", features = ["test-support"] }
 # Applies the finite bufferbloat queue to redundant-ingest acceptance tests.
 moq-shaper = { path = "../moq-shaper" }
-# The shaped echo test plays synthetic video through the real player.
-moq-watch = { path = "../moq-watch", default-features = false, features = ["test-support"] }
+# The file playback tests play synthetic video through the real player.
+moq-watch = { path = "../moq-watch", default-features = false, features = ["_test"] }
 # Reads back the boxes of an exported MP4.
 mp4-atom = { workspace = true }
 # Writes the PAT and PMTs, CRCs included, of the two-program input `import ts --program all` splits.

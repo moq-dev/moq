@@ -44,12 +44,12 @@ export type Clock = "viewer" | "render" | "media" | "publisher" | "relay";
  *
  * - `total`: summed over the graded window.
  * - `per_min`: `total` divided by the graded window's length in minutes.
- * - `p5`, `p50`, `p95`: nearest-rank percentile of the window's samples.
+ * - `p50`, `p95`: nearest-rank percentile of the window's samples.
  * - `max`: the largest value in the window.
  * - `share`: the fraction of the window for which the condition held.
  * - `last`: the value at the end of the window.
  */
-export type Aggregation = "total" | "per_min" | "p5" | "p50" | "p95" | "max" | "share" | "last";
+export type Aggregation = "total" | "per_min" | "p50" | "p95" | "max" | "share" | "last";
 
 /** What one metric is: enough to read a number off a summary without guessing. */
 export type MetricSpec = {
@@ -223,9 +223,9 @@ export const METRICS = {
 	video_skew_ms: {
 		unit: "ms",
 		clock: "media",
-		aggregations: ["p5", "p50", "p95"],
+		aggregations: ["p50", "p95"],
 		description:
-			"Each picture's gap to audio as it went up: the audio playhead minus the picture's timestamp. Positive is video behind audio, so `p5` is the most it led.",
+			"Each picture's gap to audio as it went up: the audio playhead minus the picture's timestamp. Positive is video behind audio.",
 	},
 	video_recover_ms: {
 		unit: "ms",

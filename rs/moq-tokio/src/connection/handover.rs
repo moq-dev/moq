@@ -1,3 +1,13 @@
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+use moq_net::{
+	bandwidth::Rate,
+	transport::{memory, poll},
+};
+
 use super::*;
 
 /// A monitor can run on another thread as soon as Shared releases its write lock,
@@ -35,14 +45,205 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 			identity: None,
 			watch: None,
 		},
+		None,
 	);
-	shared.migrating(&session, now, Estimates::default());
+	shared.migrating(&session, now);
 	assert!(matches!(monitor.state().phase, Phase::Migrating { .. }));
 	session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 	shared.retired();
 	assert!(matches!(monitor.state().phase, Phase::Disconnected { .. }));
 	assert!(monitor.snapshot().is_none());
 	assert_eq!(monitor.presence().sessions_ended, 1);
+}
+
+/// One end of an in-memory link whose send estimate the test sets.
+struct Rated {
+	inner: memory::Session,
+	rate: Arc<AtomicU64>,
+}
+
+struct Estimate(u64);
+
+impl moq_net::transport::Metrics for Estimate {
+	fn estimated_send_rate(&self) -> Option<Rate> {
+		Some(Rate::from_bps(self.0))
+	}
+}
+
+impl poll::Session for Rated {
+	type SendStream = <memory::Session as poll::Session>::SendStream;
+	type RecvStream = <memory::Session as poll::Session>::RecvStream;
+	type Error = memory::Error;
+
+	fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<Self::RecvStream, Self::Error>> {
+		self.inner.poll_accept_uni(waiter)
+	}
+
+	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
+		self.inner.poll_accept_bi(waiter)
+	}
+
+	fn poll_open_uni(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<Self::SendStream, Self::Error>> {
+		self.inner.poll_open_uni(waiter, options)
+	}
+
+	fn poll_open_bi(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
+		self.inner.poll_open_bi(waiter, options)
+	}
+
+	fn send_group(&self, priority: i64) -> Option<poll::Ungrouped> {
+		self.inner.send_group(priority)
+	}
+
+	fn send_datagram(
+		&self,
+		payload: bytes::Bytes,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Result<(), Self::Error> {
+		self.inner.send_datagram(payload, options)
+	}
+
+	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, Self::Error>> {
+		self.inner.poll_recv_datagram(waiter)
+	}
+
+	fn max_datagram_size(&self) -> usize {
+		self.inner.max_datagram_size()
+	}
+
+	fn protocol(&self) -> Option<&str> {
+		self.inner.protocol()
+	}
+
+	fn address(&self) -> moq_net::transport::Address {
+		self.inner.address()
+	}
+
+	fn close(&self, code: u32, reason: &str) {
+		self.inner.close(code, reason);
+	}
+
+	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Self::Error> {
+		self.inner.poll_closed(waiter)
+	}
+
+	fn metrics(&self) -> impl moq_net::transport::Metrics {
+		Estimate(self.rate.load(Ordering::SeqCst))
+	}
+}
+
+/// The connection's send estimate follows the session serving: one it left keeps updating it for
+/// as long as it serves, a replacement takes over once it establishes, and the one left gives it
+/// again when that replacement closes.
+#[tokio::test(start_paused = true)]
+async fn the_send_estimate_follows_the_serving_session() {
+	const WAIT: Duration = Duration::from_secs(120);
+	// Marks no initial set, so the session left lasts its whole window under a replacement.
+	let version: Version = "moq-lite-04".parse().unwrap();
+	let config = crate::connect::Config {
+		version: vec![version],
+		..Default::default()
+	};
+	let mut client = config
+		.init(Default::default())
+		.unwrap()
+		.with_subscriber(crate::origin::spawn());
+	let rates: [Arc<AtomicU64>; 2] = [1_000_000, 5_000_000].map(|rate| Arc::new(AtomicU64::new(rate)));
+	let (accepted, mut servers) = tokio::sync::mpsc::unbounded_channel();
+	// The first dial falls back to WebSocket. Every later one fails until `up`.
+	let up = Arc::new(AtomicBool::new(false));
+	let dialed = AtomicBool::new(false);
+	client.dialer = Some(Arc::new({
+		let (rates, up) = (rates.clone(), up.clone());
+		move |_: crate::connect::Addr, moq: moq_net::Client, _| {
+			let first = !dialed.swap(true, Ordering::SeqCst);
+			let rate = rates[usize::from(!first)].clone();
+			let (accepted, up) = (accepted.clone(), up.clone());
+			Box::pin(async move {
+				if !first && !up.load(Ordering::SeqCst) {
+					return Err(Error::ConnectFailed);
+				}
+				let mut config = memory::Config::default();
+				config.protocol = Some(version.alpn().to_string());
+				let (inner, server) = memory::pair(config);
+				let now = moq_net::clock::Instant::now();
+				let serve = moq_net::Server::new().with_versions(version.into());
+				let ((session, driver), (server, serving)) =
+					tokio::try_join!(moq.connect(now, Rated { inner, rate }), serve.accept(now, server))?;
+				tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
+				tokio::spawn(crate::runtime::boxed(moq_net::clock::run(serving)));
+				accepted.send(server).unwrap();
+				let transport = match first {
+					true => crate::Transport::WebSocket,
+					false => crate::Transport::Quic,
+				};
+				Ok(crate::client::Dialed::new(session, transport, None))
+			})
+		}
+	}));
+	// The probe reaches a peer that never answers the MoQ handshake.
+	let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+	client.prober = Some(Arc::new(move |_: crate::connect::Addr| {
+		let held = held.clone();
+		Box::pin(async move {
+			let (client, server) = tests::qmux_pair().await;
+			held.lock().unwrap().push(server);
+			Ok(client)
+		})
+	}));
+
+	let url = "https://estimates.test/".parse::<url::Url>().unwrap();
+	let connection = kio::clock::timeout(WAIT, client.connect(url)).await.unwrap().unwrap();
+	let _first = servers.recv().await.unwrap();
+	let mut estimate = connection.send_bandwidth();
+	let mut reads = async |bps| {
+		kio::clock::timeout(
+			WAIT,
+			kio::wait(|waiter| {
+				while estimate.peek() != Some(Rate::from_bps(bps)) {
+					std::task::ready!(estimate.poll_changed(waiter)).unwrap();
+				}
+				Poll::Ready(())
+			}),
+		)
+		.await
+		.unwrap_or_else(|_| panic!("never read {bps}: {:?}", estimate.peek()));
+	};
+	reads(1_000_000).await;
+
+	let monitor = connection.monitor();
+	let reaches = async |wanted: fn(&Phase) -> bool| {
+		let mut state = monitor.state();
+		while !wanted(&state.phase) {
+			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
+				.await
+				.unwrap()
+				.unwrap();
+		}
+	};
+	reaches(|phase| matches!(phase, Phase::Migrating { .. })).await;
+	kio::clock::sleep(Duration::from_secs(30)).await;
+	rates[0].store(2_000_000, Ordering::SeqCst);
+	reads(2_000_000).await;
+
+	up.store(true, Ordering::SeqCst);
+	reads(5_000_000).await;
+	assert_eq!(connection.connects(), 2);
+
+	rates[0].store(3_000_000, Ordering::SeqCst);
+	let second = servers.recv().await.unwrap();
+	second.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	up.store(false, Ordering::SeqCst);
+	reads(3_000_000).await;
+	assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
 }
 
 use klaw::{Disabled, Explore, Fair, Machine, Property};
@@ -77,12 +278,16 @@ impl Machine for Connection {
 		if let Some(write) = self.policy.step(event) {
 			out.push(write);
 			match write {
-				Write::Established(id) => self
-					.state
-					.connected(id, id, Some(address(id)), kio::clock::Instant::ZERO),
+				Write::Established(id) => self.state.connected(
+					id,
+					id,
+					Some(address(id)),
+					self.policy.deadline(),
+					kio::clock::Instant::ZERO,
+				),
 				Write::Migrating(id, deadline) => {
-					self.state
-						.migrating(&id, deadline, Estimates::default(), Some(address(id)));
+					let fixed = self.policy.expiring() == Some(id);
+					self.state.migrating(&id, deadline, fixed, Some(address(id)));
 				}
 				Write::Retired => {
 					self.state.retired();
@@ -116,6 +321,13 @@ impl Machine for Connection {
 		}
 		if serving.is_some_and(|live| live.observed_address != Some(address(live.session))) {
 			return Err("ServingAddress");
+		}
+		// Closing the connection holds a session still serving to its deadline only while that runs.
+		if let Some(old) = lifecycle.predecessor()
+			&& serving.is_some_and(|live| live.session == old.session)
+			&& old.fixed != (self.policy.expiring() == Some(old.session))
+		{
+			return Err("ServingDeadline");
 		}
 		self.policy.check(
 			serving.map(|live| (live.session, live.migrating.is_some())),
@@ -163,8 +375,10 @@ fn check_handover(init: Connection, restart: Restart) {
 	for id in 0..2 {
 		properties.push(Property::leads_to(
 			"HandoverCompletes",
-			move |m: &Connection| m.policy.predecessor() == Some(id),
-			move |m| m.policy.predecessor() != Some(id),
+			// One this side left serves on until a successor is established, and again if that
+			// successor closes, so only a running cap promises an end.
+			move |m: &Connection| m.policy.expiring() == Some(id),
+			move |m| m.policy.expiring() != Some(id),
 		));
 		if restart == Restart::Handoff {
 			properties.push(Property::leads_to(
@@ -309,9 +523,16 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		[Write::Migrating(0, _), Write::Retrying]
 	));
 	assert_eq!(returned.state.lifecycle.live().unwrap().info, 0);
-	let mut drained = second.clone();
+	// An idle predecessor closes only once its successor has synced, so a successor lost
+	// before then hands serving back.
+	assert!(matches!(
+		second.clone().walk(&[Idle, Poll, Close(1), Poll, Poll])[..],
+		[Write::Migrating(0, _), Write::Retrying]
+	));
 	assert_eq!(
-		drained.walk(&[Idle, Poll, Close(1), Poll, Close(0), Poll]),
+		second
+			.clone()
+			.walk(&[Idle, Synced, Poll, Close(1), Poll, Close(0), Poll]),
 		[Write::Offline, Write::Retired]
 	);
 	assert!(matches!(
@@ -321,6 +542,24 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 	assert_eq!(second.policy.predecessor(), Some(1));
 	assert_eq!(second.walk(&[Retire, Poll]), [Write::Retired]);
 	assert_eq!(second.policy.predecessor(), None);
+
+	// A handover asked for keeps the session serving, uncapped, until its successor does, and
+	// again once that successor closes.
+	let mut asked = start.clone();
+	asked.walk(&[CONNECT, Accept, Poll]);
+	assert!(matches!(
+		asked.walk(&[Healthy, Handover, Poll])[..],
+		[Write::Migrating(0, _)]
+	));
+	assert_eq!((asked.policy.predecessor(), asked.policy.expiring()), (Some(0), None));
+	asked.dial(dials);
+	assert_eq!(asked.walk(&[CONNECT, Accept, Poll]), [Write::Established(1)]);
+	assert_eq!(asked.policy.expiring(), Some(0));
+	assert!(matches!(
+		asked.walk(&[Close(1), Poll, Poll])[..],
+		[Write::Migrating(0, _), Write::Retrying]
+	));
+	assert_eq!((asked.policy.predecessor(), asked.policy.expiring()), (Some(0), None));
 
 	// A successful fallback probe starts the handshake. A late redirect
 	// overrides its destination and requires fresh credentials.

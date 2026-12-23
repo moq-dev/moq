@@ -104,6 +104,10 @@ test("the shared fixture has cases", () => {
 });
 
 for (const c of cases) {
+	// `Moq.Track.Range` addresses track ticks/keys directly, so unscaled tracks do not fail on
+	// timescale conversion in `Consumer`.
+	const expected = c.read;
+	if (expected === null) continue;
 	test(`shared read fixture: ${c.name}`, async () => {
 		const { Timescale, Timestamp } = Moq.Time;
 		const broadcast = new Moq.Broadcast.Producer();
@@ -117,19 +121,19 @@ for (const c of cases) {
 		}
 		if (c.finished) track.finish();
 
-		const range = c.range
-			? {
-					start: Timestamp.fromMillis(c.range.start),
-					end: c.range.end === null ? undefined : Timestamp.fromMillis(c.range.end),
-				}
-			: undefined;
+		const range: Moq.Track.Range | undefined =
+			c.range && timescale !== null
+				? {
+						start: BigInt(Moq.Time.floorAt(Timestamp.fromMillis(c.range.start), timescale)),
+						end:
+							c.range.end === null
+								? undefined
+								: BigInt(Moq.Time.floorAt(Timestamp.fromMillis(c.range.end), timescale)),
+					}
+				: undefined;
 		const consumer = new Consumer(broadcast.consume().track("thumbnail"), range);
 		try {
-			if (c.read === null) {
-				await expect(consumer.next()).rejects.toThrow(RangeError);
-				return;
-			}
-			for (const at of c.read) {
+			for (const at of expected) {
 				const still = await consumer.next();
 				expect(still?.payload).toEqual(bytes(String(at)));
 				expect(still?.timestamp.value).toBe(at);
@@ -150,13 +154,57 @@ for (const c of cases) {
 	});
 }
 
-test("closing a range still waiting on the track's timescale ends its read", async () => {
+test("closing a ranged read while waiting for stills ends its read", async () => {
 	const broadcast = new Moq.Broadcast.Producer();
-	// Nothing answers for the track, so its timescale never arrives.
-	const consumer = new Consumer(broadcast.consume().track("thumbnail"), { start: Moq.Time.Timestamp.fromMillis(0) });
+	defined(broadcast.createTrack("thumbnail", { timescale: Moq.Time.Timescale.MILLI, maxAge: null }));
+	const consumer = new Consumer(broadcast.consume().track("thumbnail"), { start: 0n });
 	const read = consumer.next();
 	consumer.close();
 	expect(await read).toBeUndefined();
+	broadcast.close();
+});
+
+test("supports omitted start, live start, and range options from Track.Range", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack("thumbnail", { timescale: Moq.Time.Timescale.MILLI, maxAge: null }));
+	const at = (ms: number) => Moq.Time.Timestamp.fromMillis(ms);
+	track.writeFrame({ payload: bytes("1000"), timestamp: at(1000) });
+	track.writeFrame({ payload: bytes("3000"), timestamp: at(3000) });
+	track.writeFrame({ payload: bytes("5000"), timestamp: at(5000) });
+	track.finish();
+
+	const all = new Consumer(broadcast.consume().track("thumbnail"), {});
+	expect((await all.next())?.payload).toEqual(bytes("1000"));
+	expect((await all.next())?.payload).toEqual(bytes("3000"));
+	expect((await all.next())?.payload).toEqual(bytes("5000"));
+	expect(await all.next()).toBeUndefined();
+	all.close();
+
+	const live = new Consumer(broadcast.consume().track("thumbnail"), {
+		start: { live: { min: Duration.millis(2500), max: Duration.secs(10) } },
+		priority: -5,
+	});
+	expect((await live.next())?.payload).toEqual(bytes("1000"));
+	expect((await live.next())?.payload).toEqual(bytes("3000"));
+	expect((await live.next())?.payload).toEqual(bytes("5000"));
+	expect(await live.next()).toBeUndefined();
+	live.close();
+
+	// Explicit undefined order still defaults history ranges to ascending, while explicit descending sticks.
+	const captureOrder = (range: Moq.Track.Range) => {
+		const raw = broadcast.consume().track("thumbnail");
+		let sub: Moq.Track.Subscription | undefined;
+		const orig = raw.subscribe.bind(raw);
+		raw.subscribe = (s) => {
+			sub = s;
+			return orig(s);
+		};
+		const c = new Consumer(raw, range);
+		c.close();
+		return sub?.ranges?.[0]?.order;
+	};
+	expect(captureOrder({ start: 0n, order: undefined })).toBe("ascending");
+	expect(captureOrder({ start: 0n, order: "descending" })).toBe("descending");
 	broadcast.close();
 });
 
@@ -168,7 +216,7 @@ test("a range ignores any frame past a group's image", async () => {
 	group.writeFrame({ payload: bytes("extra"), timestamp: at(1) });
 	group.finish();
 	track.writeFrame({ payload: bytes("two"), timestamp: at(10) });
-	const consumer = new Consumer(broadcast.consume().track("thumbnail"), { start: at(0), end: at(10) });
+	const consumer = new Consumer(broadcast.consume().track("thumbnail"), { start: 0n, end: 10n });
 	expect((await consumer.next())?.payload).toEqual(bytes("one"));
 	expect((await consumer.next())?.payload).toEqual(bytes("two"));
 	expect(await consumer.next()).toBeUndefined();

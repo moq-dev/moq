@@ -1,5 +1,4 @@
-//! Pulls under an [`Export::rate`], as a player sees them on the wire: on the simulated network,
-//! or on real sockets where the port is shared with QUIC.
+//! Pulls under an [`Export::rate`], as a player sees them on the wire of the simulated network.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -263,6 +262,25 @@ fn host(network: &kuic::sim::udp::Network, last: u8) -> crate::sim::Host {
 	}
 }
 
+/// An SRT listener on the port of a QUIC listener at `addr` on `network`, which holds the port
+/// while it lives.
+async fn shared_port(network: &kuic::sim::udp::Network, addr: SocketAddr) -> (Server, moq_tokio::Listener) {
+	let demux = moq_tokio::quic::demux::Demux::default();
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.demux = demux.clone();
+	config.sim = Some(moq_tokio::quic::driver::sim::Network::from_udp(network.clone()).host(addr.ip()));
+	let listener = config.init().unwrap().listen().await.unwrap();
+	let config = Config {
+		latency: LATENCY,
+		..Config::default()
+	};
+	let server = Server::feed(demux.srt().unwrap(), config).unwrap();
+	assert_eq!(server.local_addr(), addr);
+	(server, listener)
+}
+
 /// Accept every play of `live` from `consumer`, the nth caller under the nth rate, whichever order
 /// they arrive in: a caller names its own as its resource.
 async fn serve(mut server: Server, consumer: origin::Consumer, rates: Vec<Option<Limit>>) {
@@ -444,29 +462,37 @@ fn a_player_reporting_everything_lost_stays_under_its_cap() {
 
 /// On the port shared with QUIC, a player reporting everything lost stays under its cap while
 /// another on the same socket gets the whole broadcast as it airs.
-#[tokio::test]
-async fn a_capped_pull_on_the_quic_port_delays_no_other() {
+#[test]
+fn a_capped_pull_on_the_quic_port_delays_no_other() {
 	const FRAMES: u64 = 2 * GROUP;
 	let size = |_| 8_000;
-	let (server, quic) = super::test::shared_port().await;
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
 	let cap = Cap::new(Rate::from_kbps(200)).with_burst(Duration::from_millis(200));
 	let sent = Sent::default();
-	let start = Instant::now();
-	let socket = Network::Host.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-	let relayed = socket.local_addr().unwrap();
-	let consumer = origin.consume();
-	let capped = play(&Network::Host, relayed, 0);
-	let free = play(&Network::Host, quic, 1);
-	let played = tokio::select! {
-		() = serve(server, consumer, vec![Some(Limit::new(cap)), None]) => unreachable!(),
-		() = lose_everything(socket, quic, sent.clone()) => panic!("the relay failed"),
-		() = publish(origin, FRAMES, size, None) => panic!("published for good"),
-		// It has eight seconds of its first group to pace, long after the other has everything.
-		_ = capped => panic!("the capped pull kept up"),
-		played = free => played,
-	};
+	let log = sent.clone();
+	let (start, played) = sim::run_seeded(1, async move {
+		let network = kuic::sim::udp::Network::new(1);
+		let (origin, driver) = origin::Producer::new(origin::Config::default());
+		drop(sim::spawn(moq_net::clock::run(driver)));
+		let quic = host(&network, 1).bind;
+		let (server, _listener) = shared_port(&network, quic).await;
+		let start = Instant::now();
+		let relay = host(&network, 10);
+		let relayed = relay.bind;
+		let socket = Network::Sim(relay).bind(relayed).await.unwrap();
+		let consumer = origin.consume();
+		let players = [20, 21].map(|last| Network::Sim(host(&network, last)));
+		let capped = play(&players[0], relayed, 0);
+		let free = play(&players[1], quic, 1);
+		let played = tokio::select! {
+			() = serve(server, consumer, vec![Some(Limit::new(cap)), None]) => unreachable!(),
+			() = lose_everything(socket, quic, log) => panic!("the relay failed"),
+			() = publish(origin, FRAMES, size, None) => panic!("published for good"),
+			// It has eight seconds of its first group to pace, long after the other has everything.
+			_ = capped => panic!("the capped pull kept up"),
+			played = free => played,
+		};
+		(start, played)
+	});
 	let sent = sent.lock().unwrap();
 	assert!(within(cap, start, &sent) > 0);
 	assert!(

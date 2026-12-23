@@ -31,6 +31,7 @@ Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `
 ## Required
 
 - [Wire browser WebTransport, WebSocket, and fetch adapters onto rust2-web-transport](/quest/0.23/rust2-wasm/browser-transport-adapter.md) - supplies browser `WebTransport`, `WebSocket`/QMux, and `fetch`/reconnect dialing
+- [Add moq-auth to the wasm32-wasip1 guard and Clippy check](/quest/0.23/rust2-wasm/moq-auth-wasi-guard.md) - ensures `moq-auth` compiles cleanly to `wasm32-wasip1` without `js-sys` before generating `@moq/auth`
 
 ## Closes
 

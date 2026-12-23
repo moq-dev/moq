@@ -1511,6 +1511,21 @@ async fn a_permit_change_after_finish_files_nothing() {
 	assert!(reachable(&consumer).await.is_empty());
 }
 
+/// A peer that leaves before its initial set is in releases the origin's readers, but the
+/// session never reads as holding that set.
+#[kio::test]
+async fn a_peer_leaving_first_never_syncs_the_session() {
+	let (mut subscriber, _consumer) = exact(&["room"]);
+	let (landing, unsynced) = crate::model::Landing::new();
+	subscriber.origin = subscriber.origin.clone().with_landing(landing);
+	let mut routed = asking(&subscriber, &Permit::default());
+	assert_eq!(*unsynced.read(), 1);
+	routed.finish();
+	routed.finish();
+	routed.release();
+	assert_eq!(*unsynced.read(), 1);
+}
+
 /// A claim of `identity` at `path` from the peer.
 fn started_as(path: &str, identity: &Identity, claim: Claim<Attr>) -> Wire {
 	Wire::Start {

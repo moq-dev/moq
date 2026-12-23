@@ -528,7 +528,7 @@ struct MtlsRules {
 	#[usage(name = "mtls-subscribe", long = "mtls-subscribe", setting = "mtls.subscribe")]
 	subscribe: Vec<Prefix>,
 
-	/// The role verified certificates have on cluster links: peer or upstream.
+	/// The role verified certificates have on cluster links: peer or upstream. It covers every certificate and marks another relay, so give a device that is not one its own rule with `link = "none"`.
 	#[usage(
 		name = "mtls-link",
 		long = "mtls-link",

@@ -1,14 +1,16 @@
-# [M] Root a prefix set without copying the root into each member
+# [XS] Bound the prefix count in a grant
 
 ## Goal
 
-Rooting a grant's prefixes validates the root once, whatever the number of prefixes.
+A grant's prefix set is bounded in size at validation so rooting it never causes excessive copying, with zero regression on the normal single-prefix case.
 
 ## Plan
 
 From the 2026-12-15 security scan (ANT-2026-Z665I0UL).
 
-`Prefixes::rooted` (`rs/kixel-net/src/path/prefix.rs`) maps the root over every member, in the relay, `moq-auth`'s claims, and `js/net/src/prefix.ts`. Keep the shared root once beside relative members, and compare scopes by rebasing one side. Benchmark over root length and prefix count. Public API: none beyond `Prefixes`' private layout. Wire: none.
+Decided 2026-12-22 (maintainer, 0.22 release audit after closing [moq-dev/moq#13216](https://github.com/moq-dev/moq/pull/13216)): ✅ replace the boxed lazy-materialized root cache (which regressed the normal single-prefix case by +7-13% for grants coming from a trusted auth server) with a simple grant prefix-count bound at validation in Rust (`moq-auth` / `kixel-net`) and JS (`js/auth` / `js/net`).
+
+Public API: none. Wire: none.
 
 Include in the commit message and the PR description:
 

@@ -36,3 +36,19 @@ test("the public path namespace exposes only normalize", async () => {
 		expect(PublicPath.normalize(input)).toBe(expected);
 	}
 });
+
+// Every ordered pair of `path-parts.json`, which `moq-auth`, `kixel-net`, and `@moq/net` replay
+// too. Joining the parts left over loses a lone empty one, as `stripPrefix` does.
+test("stripPrefix matches the Rust parity fixture", async () => {
+	const cases: [string, string[]][] = await Bun.file(
+		new URL("../../../rs/moq-auth/tests/path-parts.json", import.meta.url),
+	).json();
+	expect(cases).not.toBeEmpty();
+	for (const [path, pathParts] of cases) {
+		for (const [prefix, prefixParts] of cases) {
+			const matches = prefixParts.every((part, i) => part === pathParts[i]);
+			const want = matches ? pathParts.slice(prefixParts.length).join("/") : undefined;
+			expect(InternalPath.stripPrefix(path, prefix), JSON.stringify({ path, prefix })).toBe(want);
+		}
+	}
+});

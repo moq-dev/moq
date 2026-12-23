@@ -1448,7 +1448,7 @@ impl Answer {
 			view_local: false,
 			role: relay::Role::Scoped(Vec::new()),
 		};
-		let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
+		let main = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
 		Self::new(Arc::new(origin), auth, Arc::new(main), false)
 	}
 

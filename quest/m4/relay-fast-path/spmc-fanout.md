@@ -8,7 +8,7 @@ Non-goals: changing wire protocols or public API; eliminating session/transport 
 
 ## Plan
 
-Follows the measured architecture validated in [the spike](/quest/0.22.x/relay-fast-path-spike.md).
+Decided 2026-12-22 (maintainer, 0.22 release audit): ✅ closed the standalone `relay-fast-path-spike` PR ([moq-dev/moq#13172](https://github.com/moq-dev/moq/pull/13172)) rather than running a separate speculative spike during `0.22`. When `m4` opens, start this quest with a small before/after benchmark prototype verifying the target wins below before committing to the full rewrite.
 
 Core design:
 
@@ -26,10 +26,6 @@ Acceptance:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/0.22.x/relay-fast-path-spike.md) - proves the win across chat, fanout, and video-heavy before implementation
-
 ## Related
 
-- [Track lock passes](/quest/0.22.x/relay-track-lock.md) - earlier pull-path lock reduction
+- [Track lock passes](/quest/0.24/relay-track-lock.md) - earlier pull-path lock reduction

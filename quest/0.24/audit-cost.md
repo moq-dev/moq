@@ -13,7 +13,7 @@ on azure-arm (Linux aarch64, Rust 1.98.1, Bun 1.4.4), CPUs 0–15 for
 timings. Keep runner time, test slot time, instructions and elapsed time
 separate. Recheck feature sets, toolchains, host and cache state before
 drawing trends. Runner and cache infrastructure belongs to
-[CI cost and latency](/quest/0.22.0/ci/README.md).
+CI cost and latency.
 
 ### CI and tests
 

@@ -48,7 +48,7 @@ date times at the end of the wall clock's range. See
 directly.
 
 moq-mux's `fmp4` target covers the segment parser alone, and its `mux_export` the fMP4,
-Matroska, and FLV exporters; these cover the playlists (m3u8-rs) and what each gateway does with
+Matroska, and FLV exporters; these cover the playlists and what each gateway does with
 them.
 
 ## What the targets assert

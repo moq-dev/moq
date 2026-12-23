@@ -16,6 +16,15 @@ pub(crate) const MAX_REORDER_SPAN: Duration = Duration::from_nanos(MAX_REORDER *
 /// The most frames any supported codec reorders: H.264's and H.265's 16-picture DPB.
 const MAX_REORDER_FRAMES: usize = 16;
 
+/// The most pictures any H.264 or H.265 level allows in a second: 960, for H.265 High tier at
+/// level 7 and up (Rec. ITU-T H.265 (07/2024) Table A.13, `fR` in A.4.2). H.264 allows at most
+/// 344, the fields of 172 frames (Rec. ITU-T H.264 (08/2024) Table A-6, `fR` in A.3.1).
+const MAX_PICTURE_RATE: u64 = 960;
+
+/// The most frames a decode clock holds once drained: the pictures a conforming stream presents
+/// within the longest reorder span.
+pub(crate) const MAX_HELD_FRAMES: usize = (MAX_REORDER / 90_000 * MAX_PICTURE_RATE) as usize;
+
 /// How long a [`DecodeClock`] holds a frame before its slot is settled, and how early it decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
@@ -85,7 +94,7 @@ pub(crate) enum Settle {
 /// ([`Self::poll_overdue`]). A burst read at once never makes a frame overdue, so the frame
 /// held longest is also settled once the clock holds the export's byte budget and more frames
 /// than any codec reorders: no frame still to come can then belong before it, however large one
-/// frame is.
+/// frame is. It is settled likewise past [`MAX_HELD_FRAMES`], whatever the frames cost.
 ///
 /// That settling, and a delay that only grows, depend on everything read before, so two
 /// exporters that joined or lost frames at different points can clock the same frame apart.
@@ -101,8 +110,13 @@ pub(crate) struct DecodeClock<T> {
 	/// The held frames' PTS, ascending: the slots they decode in, in turn.
 	slots: VecDeque<u64>,
 	/// How many leading slots, paired with the held frame of the same rank, already bound the
-	/// delay, so draining a backlog scans each pair once.
+	/// delay, so each pair is scanned once. A frame read later joins at the last rank and moves
+	/// the slots after its own up one, so a pair already scanned keeps its frame and only ever
+	/// gets an earlier slot, which bounds the delay less.
 	bounded: usize,
+	/// How many pairs [`Self::pop`] has examined.
+	#[cfg(test)]
+	examined: usize,
 	/// The highest PTS read.
 	high: Option<u64>,
 	/// The furthest a frame was presented below the highest PTS read before it, plus a tick.
@@ -124,6 +138,8 @@ impl<T> Default for DecodeClock<T> {
 			bytes: 0,
 			slots: VecDeque::new(),
 			bounded: 0,
+			#[cfg(test)]
+			examined: 0,
 			high: None,
 			reach: 0,
 			delay: 0,
@@ -154,7 +170,6 @@ impl<T> DecodeClock<T> {
 			self.step = Some(self.step.map_or(step, |least| least.min(step)));
 		}
 		self.slots.insert(at, pts);
-		self.bounded = self.bounded.min(at);
 		let cost = bytes + std::mem::size_of::<(T, u64, Instant, usize)>();
 		self.bytes += cost;
 		self.held.push_back((item, pts, arrived, cost));
@@ -187,6 +202,10 @@ impl<T> DecodeClock<T> {
 		let mut delay = self.delay.max(floor.min(MAX_REORDER));
 		let mut bounded = self.bounded;
 		for (&slot, (_, pts, ..)) in self.slots.range(bounded..).zip(self.held.range(bounded..)) {
+			#[cfg(test)]
+			{
+				self.examined += 1;
+			}
 			if !settled(bounded, slot) {
 				break;
 			}
@@ -210,11 +229,13 @@ impl<T> DecodeClock<T> {
 
 	/// What [`Self::pop`] settles short of a flush: [`Settle::Front`] once the frame held
 	/// longest is overdue by the `latest` arrival read ([`Self::overdue`]), else [`Settle::Due`].
-	/// Once the clock holds `max_bytes` in more frames than any codec reorders, [`Settle::All`]:
+	/// Once the clock holds `max_bytes` in more frames than any codec reorders, or more than
+	/// [`MAX_HELD_FRAMES`] of any size, [`Settle::All`]:
 	/// the frame held longest goes out, and the delay counts every frame held, as the B-frames
 	/// already read may be what sets it.
 	pub(crate) fn settle(&self, bound: Bound, latest: Instant, delay: Duration, max_bytes: usize) -> Settle {
-		if self.bytes >= max_bytes && self.held.len() > MAX_REORDER_FRAMES {
+		let held = self.held.len();
+		if held > MAX_HELD_FRAMES || (self.bytes >= max_bytes && held > MAX_REORDER_FRAMES) {
 			return Settle::All;
 		}
 		match self.overdue(bound, delay).is_some_and(|overdue| latest >= overdue) {
@@ -281,6 +302,19 @@ impl<T> DecodeClock<T> {
 	#[cfg(test)]
 	pub(crate) fn len(&self) -> usize {
 		self.held.len()
+	}
+
+	/// How many pairs of a slot and a held frame [`Self::pop`] has examined.
+	#[cfg(test)]
+	pub(crate) fn examined(&self) -> usize {
+		self.examined
+	}
+
+	/// Make the next [`Self::pop`] scan every pair held again, the reference a single scan of
+	/// each is tested against.
+	#[cfg(test)]
+	pub(crate) fn rescan(&mut self) {
+		self.bounded = 0;
 	}
 
 	/// How far past a slot the highest PTS must be to settle it under `bound`: for

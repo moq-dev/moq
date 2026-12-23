@@ -114,7 +114,6 @@ export class Broadcast {
 	readonly in: Readonlys<BroadcastInput>;
 	include(effect: Effect, id: string): Broadcast;
 	readonly out: Readonlys<BroadcastOutput>;
-	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): import("@moq/net").Broadcast.Consumer | undefined;
 }
 
 export type BroadcastInput = {
@@ -194,7 +193,6 @@ export type PlayerInput = {
 	name: Getter<Path.Valid>;
 	origin: Getter<Origin.Reader | undefined>;
 	paused: Getter<boolean>;
-	speed?: Getter<number>;
 	stretch: Getter<Duration>;
 	text: {
 		container: Getter<HTMLElement | undefined>;
@@ -231,7 +229,6 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
 	seek(timestamp: Duration): void;
-	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean>;
 }
 
 export type SyncInput = {

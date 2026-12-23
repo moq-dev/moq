@@ -30,4 +30,4 @@ Public API: breaking across `moq-net`, `moq-tokio`, `moq-ffi`, all retained bind
 
 ## Related
 
-- [Clean up moq-net session and reconnect internal state](/quest/m3/net-connection-cleanups.md) - internal half of the same audit; both rewrite `reconnect.rs` and land after [the session handover](/quest/0.22.x/leave-session-keeps-readers.md), so whichever lands second rebases
+- [Clean up moq-net session and reconnect internal state](/quest/m3/net-connection-cleanups.md) - internal half of the same audit; both rewrite `reconnect.rs`, so whichever lands second rebases

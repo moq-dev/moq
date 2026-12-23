@@ -18,7 +18,7 @@ After publication, a maintainer with npm rights runs:
 
 Decided 2026-11-08 (maintainer, /quest-unblock): ✅ freeze at the cut
 (rejected: freeze now; skip), alongside
-[qmux-rs-retire](/quest/0.22.0/release/qmux-rs-retire.md). The freeze is a PR
+qmux-rs-retire. The freeze is a PR
 an agent opens; only merging it and the npm deprecation need the maintainer.
 
 ## Waiting

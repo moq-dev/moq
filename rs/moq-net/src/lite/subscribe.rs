@@ -1170,6 +1170,11 @@ impl LiveRanges {
 			})
 	}
 
+	/// How many ranges are live beyond the first, which `session::Limits::ranges` bounds.
+	pub fn extra(&self) -> usize {
+		self.live.len().saturating_sub(1)
+	}
+
 	/// The Range ID the next range added takes.
 	pub fn next(&self) -> u64 {
 		self.next

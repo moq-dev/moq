@@ -1,0 +1,73 @@
+"""Document crates apart from each other, several at once, for `sh/api-diff/run.sh`.
+
+Usage: python3 sh/api-diff/isolated.py LANES_DIR < JOBS
+
+Each JOBS line is tab-separated: the library, the directory its rustdoc JSON goes in, and the
+`cargo doc` arguments that document it alone.
+
+Each crate needs a command of its own, since Cargo unifies features across the packages one
+command selects. Selecting only crates that leave each other's private features off is not
+enough: their public ones pull more crates into a shared dependency, whose blanket impls
+then show on every type. Cargo locks a target directory for a whole build, so each lane has one,
+kept under LANES_DIR for the next run.
+"""
+
+import os
+import queue
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# Each lane keeps its own copy of the dependencies, so a small host gets one, as a hosted runner
+# has little disk. On 24 CPUs, more lanes than six finished no sooner.
+CPUS_PER_LANE = 4
+LANES = 6
+
+
+def main():
+    root = Path(sys.argv[1])
+    jobs = [line.split("\t") for line in sys.stdin.read().splitlines()]
+    cpus = os.cpu_count() or 1
+    count = max(1, min(LANES, cpus // CPUS_PER_LANE, len(jobs)))
+    # The lanes together start no more compilers than one Cargo would.
+    parallel = f"-j{cpus // count}"
+    lanes = queue.SimpleQueue()
+    for lane in range(count):
+        lanes.put(root / str(lane))
+
+    def document(job):
+        library, output, *arguments = job
+        lane = lanes.get()
+        try:
+            # Both sides' versions write the same file, so only what this command writes may be copied.
+            shutil.rmtree(lane / "doc", ignore_errors=True)
+            done = subprocess.run(
+                ["cargo", "doc", parallel, *arguments],
+                env={**os.environ, "CARGO_TARGET_DIR": str(lane)},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            # In one write, so the lanes' logs don't interleave.
+            sys.stderr.buffer.write(done.stdout)
+            sys.stderr.buffer.flush()
+            done.check_returncode()
+            Path(output).mkdir(parents=True, exist_ok=True)
+            shutil.copy(lane / "doc" / f"{library}.json", output)
+        finally:
+            lanes.put(lane)
+
+    with ThreadPoolExecutor(count) as pool:
+        running = [pool.submit(document, job) for job in jobs]
+        try:
+            for job in running:
+                job.result()
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+
+if __name__ == "__main__":
+    main()

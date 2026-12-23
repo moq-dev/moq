@@ -206,7 +206,12 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 
 		// Hidden and covering routes are mirrored too; each local reader opts in on its own.
 		const interest: Interest = {
-			announced: conn.wireRoutes(prefix, { hidden: true, covering: true, claims: true }),
+			announced: conn.wireRoutes(prefix, {
+				hidden: true,
+				covering: true,
+				claims: true,
+				announcing: session.announcing,
+			}),
 			reported: new Map(),
 			held: new Map(),
 		};

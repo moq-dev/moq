@@ -119,6 +119,10 @@ struct Running {
 	streams: Vec<Arc<node::Stream>>,
 	routed: Routed,
 	answer: Answer,
+	/// Whether the route layer heard of the peer's GOAWAY.
+	peer_left: bool,
+	/// Whether the route layer heard that this side is leaving.
+	leaving: bool,
 	/// Whether the route layer last heard the peer is stale.
 	stale: bool,
 	stall: Stall,
@@ -142,6 +146,9 @@ pub(super) struct RouteStream {
 	/// Held until this side's routes are ended, so a draining session waits for that.
 	withdrawing: Option<crate::session::Withdrawing>,
 	open: crate::transport::open::Open,
+	/// Held until the peer answers every token and the route layer applied what they grant: until
+	/// then a prefix answered may still have more to show.
+	owed: Option<crate::model::Owed>,
 	/// What the origin wanted before the route layer started.
 	wants: BTreeMap<Path, crate::model::Snapshot>,
 	state: State,
@@ -159,6 +166,7 @@ impl RouteStream {
 	pub(super) fn new(subscriber: Subscriber, publish: Publish) -> Self {
 		Self {
 			withdrawing: Some(publish.withdrawal.register()),
+			owed: Some(subscriber.origin.owe()),
 			subscriber,
 			publish,
 			open: Default::default(),
@@ -188,7 +196,12 @@ impl RouteStream {
 			self.withdrawing = None;
 		}
 		match res {
-			Poll::Ready(Err(err)) => Poll::Ready(err),
+			Poll::Ready(Err(err)) => {
+				// Dropping this releases what the peer never delivered, before the session's close
+				// says why.
+				self.subscriber.origin.unsync();
+				Poll::Ready(err)
+			}
 			Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
 		}
 	}
@@ -225,7 +238,13 @@ impl RouteStream {
 					self.state = State::Running(Box::new(running));
 				}
 				State::Running(running) => {
-					return running.poll(&self.subscriber, &self.publish, waiter);
+					// Read before the grant is, so the last answer's grant is applied by the release.
+					let answered = self.owed.is_some() && self.publish.auth.poll_answered(waiter).is_ready();
+					let res = running.poll(&self.subscriber, &self.publish, waiter);
+					if answered && res.is_pending() {
+						self.owed = None;
+					}
+					return res;
 				}
 			}
 		}
@@ -320,6 +339,8 @@ impl RouteStream {
 			streams,
 			routed,
 			answer,
+			peer_left: false,
+			leaving: false,
 			stale: false,
 			stall: Stall::default(),
 			budget: kio::coop::Budget::new(32),
@@ -329,10 +350,18 @@ impl RouteStream {
 
 impl Running {
 	fn poll(&mut self, subscriber: &Subscriber, publish: &Publish, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		// A draining peer usually stops announcing, so react to the GOAWAY itself.
-		// Idempotent, since the signal stays set.
-		if subscriber.draining.going_away.poll(waiter).is_ready() {
+		// A draining peer usually stops announcing, so react to the GOAWAY itself. Each
+		// signal stays set, so each is taken once rather than locking the node every poll.
+		let going_away = &subscriber.draining.going_away;
+		if !self.peer_left && going_away.poll(waiter).is_ready() {
+			self.peer_left = true;
 			self.routed.goaway();
+		}
+		// Our leaving demotes only this session's routes, both ways: the peer is healthy, so the
+		// mesh is told nothing, and a successor session to it ranks as usual.
+		if !self.leaving && going_away.poll_sent(waiter).is_ready() {
+			self.leaving = true;
+			self.routed.leave();
 		}
 		// A stale peer's routes rank as draining until it is live again, without the
 		// GOAWAY's lasting word to the mesh.

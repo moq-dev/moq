@@ -13,7 +13,7 @@
 use crate::{Access, Link};
 use moq_net::{InvalidPrefix, Path, Prefix, Prefixes};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{DurationSeconds, serde_as};
+use serde_with::{DurationSeconds, MapPreventDuplicates, serde_as};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -342,6 +342,8 @@ pub(crate) struct Grant {
 	tier: Option<String>,
 	#[serde(deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(skip_serializing_if = "Metadata::is_empty")]
+	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
 	link: Option<Link>,
 	// TEMPORARY(0.22): the boolean every relay before 0.22 reads in place of `link`.
@@ -363,6 +365,7 @@ impl From<crate::Grant> for Grant {
 			revalidate: grant.revalidate,
 			tier: grant.tier,
 			label: grant.label,
+			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
 			// TEMPORARY(0.22): every link is a peer to a relay that predates `link`.
 			peer: grant.link.map(|_| true),
@@ -381,6 +384,7 @@ impl TryFrom<Grant> for crate::Grant {
 			(Some(link), Some(true)) => Some(link),
 			(Some(link), Some(false)) => return Err(format!("`link` is {link} but `peer` is false")),
 		};
+		let Metadata::Entries(metadata) = wire.metadata;
 		Ok(Self {
 			publish: wire.publish.0,
 			subscribe: wire.subscribe.0,
@@ -392,8 +396,33 @@ impl TryFrom<Grant> for crate::Grant {
 			revalidate: wire.revalidate,
 			tier: wire.tier,
 			label: wire.label,
+			metadata,
 			link,
 		})
+	}
+}
+
+/// A grant's metadata, refusing a repeated key rather than keeping either value.
+///
+/// Untagged only for its error: serde's own quote the value they refuse, and this one never
+/// says more than `expecting`.
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, expecting = "metadata must be an object of text values, each key once")]
+enum Metadata {
+	Entries(#[serde_as(as = "MapPreventDuplicates<_, _>")] BTreeMap<String, String>),
+}
+
+impl Metadata {
+	fn is_empty(&self) -> bool {
+		let Self::Entries(entries) = self;
+		entries.is_empty()
+	}
+}
+
+impl Default for Metadata {
+	fn default() -> Self {
+		Self::Entries(Default::default())
 	}
 }
 

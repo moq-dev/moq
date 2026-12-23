@@ -247,6 +247,17 @@ export interface Established {
 	 * synchronously before those routes end, or at once if it already left.
 	 */
 	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
+	/**
+	 * What closing the session would cut short: the subscriptions and fetches it carries, in either
+	 * direction, and this side's announcements, for good once it made any.
+	 */
+	readonly work: import("./util/count.ts").Count;
+	/**
+	 * The announce requests whose initial set the session has yet to deliver, for as long as they
+	 * last on a version that never says it did, and on lite-07 the tokens presented at setup until
+	 * the peer answers them all, since an answer may show more.
+	 */
+	readonly announcing: import("./util/count.ts").Count;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.

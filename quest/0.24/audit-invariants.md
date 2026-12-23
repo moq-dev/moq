@@ -24,7 +24,7 @@ The [audit PR](https://github.com/moq-dev/moq/pull/11834) records the checks and
   are documented here. Then sample one sealed test recording per backend in
   one region through the archive consumer with object LIST and GET only.
   Report aggregate results only.
-- Check the [formal invariants epic](/quest/0.22.0/formal-invariants/README.md)
+- Check the [formal invariants epic](/quest/0.24/formal-invariants/README.md)
   for code-level `klaw` replacements first. Compare stale-copy recovery, live
   subscription settlement and receive credit with current Rust before relying
   on any remaining standalone models. The baseline used `StaleRecover.cfg`,

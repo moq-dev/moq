@@ -118,6 +118,26 @@ fn test_strip_prefix() {
 	assert!(Path::empty().strip_prefix(&p("foo")).is_none());
 }
 
+// Every ordered pair of the shared fixture that `Path::new` accepts.
+#[test]
+fn test_strip_prefix_parity_fixture() {
+	let cases: Vec<(String, Vec<String>)> =
+		serde_json::from_str(include_str!("../../../moq-auth/tests/path-parts.json")).expect("a malformed fixture");
+	let valid: Vec<_> = cases
+		.iter()
+		.filter_map(|(raw, parts)| Some((Path::new(raw).ok()?, parts)))
+		.collect();
+	assert!(!valid.is_empty());
+	for (path, path_parts) in &valid {
+		for (prefix, prefix_parts) in &valid {
+			let want = path_parts
+				.strip_prefix(prefix_parts.as_slice())
+				.map(|rest| p(&rest.join("/")));
+			assert_eq!(path.strip_prefix(prefix), want, "{prefix:?} from {path:?}");
+		}
+	}
+}
+
 #[test]
 fn test_head() {
 	let path = p("foo/bar/baz");

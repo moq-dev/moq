@@ -54,6 +54,7 @@ import type * as track from "../track.ts";
 import { raceAborted, untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
+import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { isAbandoned, unwanted } from "../util/demand.ts";
 import { max, min, RESERVED, UNBOUNDED } from "../util/key.ts";
@@ -491,10 +492,14 @@ export class Subscriber {
 	// stream on the peer having advertised Probe >= Report.
 	#peerSetup?: Signal<Setup | undefined>;
 
-	// Settles when the peer sends GOAWAY, after which no PROBE opens.
+	// Settles when the session departs (the peer's GOAWAY or our leaving), after which no PROBE opens.
 	#goaway?: GetPromise<Received>;
-	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	// Whether this session's routes rank last: the session departs or its peer went stale.
 	#draining: Getter<boolean>;
+	// The session's subscriptions and fetches, which the ones this side asks for join.
+	#work: Count;
+	// The announce requests whose initial set the peer has yet to deliver.
+	#announcing: Count;
 
 	// Our price and rank for this link; see {@link Link}.
 	#link: Link;
@@ -519,11 +524,13 @@ export class Subscriber {
 	 * @param origin - Hop id shared with the Publisher
 	 * @param probe - Optional sink for the peer's PROBE estimates
 	 * @param peerSetup - Optional peer SETUP slot for capability gating (lite-05+)
-	 * @param goaway - Settles when the peer sends GOAWAY
+	 * @param goaway - Settles when the session departs: the peer sends GOAWAY, or we leave
 	 * @param grant - The union of our tokens' grants, which bounds what we subscribe to
 	 * @param limits - How many live requests the peer may hold
 	 * @param link - Our price and rank for this link
 	 * @param liveness - The peer's liveness, on a transport that probes it: stale ranks routes last
+	 * @param work - The session's subscriptions and fetches, which the ones this side asks for join
+	 * @param announcing - The announce requests whose initial set the peer has yet to deliver
 	 *
 	 * @internal
 	 */
@@ -539,9 +546,13 @@ export class Subscriber {
 		auth?: AuthSession,
 		link: Link = { cost: Cost.link, priority: 0 },
 		liveness?: Getter<Liveness>,
+		work?: Count,
+		announcing?: Count,
 	) {
 		this.#quic = quic;
 		this.#link = link;
+		this.#work = work ?? new Count();
+		this.#announcing = announcing ?? new Count();
 		void quic?.closed?.then(
 			() => this.#quicClosed.set(true),
 			() => this.#quicClosed.set(true),
@@ -569,6 +580,8 @@ export class Subscriber {
 				priority: link.priority,
 				draining: this.#draining,
 				grant,
+				answered: auth?.answered,
+				announcing: this.#announcing,
 				send: (msg) => stream.send(msg),
 			});
 		}
@@ -596,8 +609,8 @@ export class Subscriber {
 		return this.#linkCost;
 	}
 
-	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
-	// session's route outranks this one.
+	// Whether the session departs: the peer sent GOAWAY, or we left for a replacement. Requests
+	// keep opening here until a replacement session's route outranks this one.
 	#goingAway(): boolean {
 		return this.#goaway?.peek() !== undefined;
 	}
@@ -628,7 +641,7 @@ export class Subscriber {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
-		const announced = new announce.Producer(this.#routed ? options : undefined);
+		const announced = new announce.Producer(this.#routed ? options : { announcing: options?.announcing });
 		// The wire speaks announce interest by prefix, and echoes suffixes beneath it.
 		const consumer = announced.consume();
 		// The last reader leaving ends the stream, which cancels the request.
@@ -713,6 +726,7 @@ export class Subscriber {
 		// every route it advertised, not the next message. Lite before 07 carries no drain of its
 		// own, so a route drains exactly while the session does.
 		let drain = this.#draining.peek();
+		let unmarked: Dispose | undefined;
 		const stopDrain = this.#draining.subscribe(() => {
 			const now = this.#draining.peek();
 			if (now === drain || announced.closed.peek() !== undefined) return;
@@ -796,6 +810,11 @@ export class Subscriber {
 					}
 					break;
 				}
+				case Version.DRAFT_03:
+				case Version.DRAFT_04:
+					// Nothing says when the initial set is in, so the request owes it for as long as it lasts.
+					unmarked = this.#announcing.hold();
+					break;
 				default:
 					// Draft03+: no AnnounceInit, initial state comes via Announce messages.
 					break;
@@ -1053,6 +1072,7 @@ export class Subscriber {
 			for (const [path, identity] of minted) this.#minted.release(path, identity, false);
 			minted.clear();
 			stopDrain();
+			unmarked?.();
 		}
 	}
 
@@ -1122,7 +1142,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
-				void this.#runSubscribe(path, consumed, request, consumer);
+				void this.#work.track(this.#runSubscribe(path, consumed, request, consumer));
 			}
 		})();
 
@@ -1130,7 +1150,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagramRequest(path, consumed, consumer, request);
+				void this.#work.track(this.#runDatagramRequest(path, consumed, consumer, request));
 			}
 		})();
 
@@ -1156,7 +1176,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
-				void this.#runSubscribe(path, consumed, request, consumer);
+				void this.#work.track(this.#runSubscribe(path, consumed, request, consumer));
 			}
 		})();
 
@@ -1164,7 +1184,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagramRequest(path, consumed, consumer, request);
+				void this.#work.track(this.#runDatagramRequest(path, consumed, consumer, request));
 			}
 		})();
 		return this.#consumes.insert(path, identity, consumer);
@@ -2328,10 +2348,10 @@ export class Subscriber {
 			const group = new netGroup.Producer(key);
 			hooks.startGroup(group, frameStart);
 			consumer = group.mirror();
-			entry = {
-				group,
-				accepted: this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group),
-			};
+			const accepted = this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group);
+			// Counted beside, so what waits on `accepted` sees it settle no later than before.
+			this.#work.track(accepted).catch(() => {});
+			entry = { group, accepted };
 			this.#fetches.set(slot, entry);
 			void group.closed.then(() => {
 				if (this.#fetches.get(slot)?.group === group) this.#fetches.delete(slot);
@@ -2619,7 +2639,8 @@ export class Subscriber {
 		}
 		if (!group) return;
 		// Its riders see how it ends through the copy itself.
-		void this.#runFetchSubscribe(broadcast, consumed, copy.track.name, key, priority, group).catch(() => {});
+		const flight = this.#runFetchSubscribe(broadcast, consumed, copy.track.name, key, priority, group);
+		void this.#work.track(flight).catch(() => {});
 	}
 
 	// Settle `fills` as their inputs change, until the copy closes, asking what they owe through
@@ -3781,6 +3802,8 @@ export class Subscriber {
 			}
 			target.taken = true;
 			target.arrived();
+			// The fetch's own hold ends with `arrived`; the session stays busy while its frames land.
+			const working = this.#work.hold();
 			const counted = entry.tail.open(group.key);
 			try {
 				const format = {
@@ -3805,6 +3828,7 @@ export class Subscriber {
 				stream.stop(e);
 			} finally {
 				counted.done();
+				working();
 			}
 			return;
 		}

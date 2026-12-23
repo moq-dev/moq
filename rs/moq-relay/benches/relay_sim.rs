@@ -16,6 +16,9 @@
 //! - `join_ramp`: viewers of every broadcast joining all at once across one relay, swept over
 //!   broadcasts and subscriptions per connection. A group from a subscription's live floor on
 //!   is lost while the join ramps up at most; once it settles, none is.
+//! - `listed_ranges`: one viewer whose subscription lists many ranges beside one following
+//!   the live edge, swept over the ranges, up to `limits.client.ranges`, and what they ask
+//!   for. Every group a range names must arrive whole.
 //!
 //! Beside swole's compute and memory measures, each call records the shared
 //! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
@@ -1227,6 +1230,165 @@ mod ramp {
 		}
 		assert_eq!(steady, 0, "groups lost once the join settled");
 		drop(routes);
+		outcomes
+	}
+}
+
+mod listed {
+	//! One subscription listing many ranges beside a viewer following the live edge.
+
+	use super::*;
+
+	/// The track's groups: one 100-byte frame every 10 ms.
+	const INTERVAL: Duration = Duration::from_millis(10);
+	const FRAME: usize = 100;
+	/// Groups published once the ranges are asked for, on a track still live.
+	const LIVE: u64 = 50;
+
+	/// What each range asks for.
+	#[derive(Clone, Copy, PartialEq)]
+	enum Ask {
+		/// One group from before the relay's copy starts, on a live track.
+		History,
+		/// The same, once the track has ended.
+		Ended,
+		/// The live edge, each with a max age and an end of its own.
+		Joins,
+	}
+
+	#[derive(Clone, Copy)]
+	struct Case {
+		seed: u64,
+		ask: Ask,
+		ranges: u64,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			let ask = match self.ask {
+				Ask::History => "history",
+				Ask::Ended => "ended",
+				Ask::Joins => "joins",
+			};
+			write!(f, "{ask}-{}ranges-seed{}", self.ranges, self.seed)
+		}
+	}
+
+	/// The last count is the most a client may list: `limits.client.ranges` past the first.
+	fn cases() -> Vec<Case> {
+		let seed = seed();
+		let most = moq_relay::limits::Client::default().ranges as u64 + 1;
+		[Ask::History, Ask::Ended, Ask::Joins]
+			.into_iter()
+			.flat_map(|ask| [1, 10, 100, most].map(|ranges| Case { seed, ask, ranges }))
+			.collect()
+	}
+
+	fn setup(case: Case) -> Fixture<Case> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// Records each group's delivery to the viewer listing the ranges: from its SUBSCRIBE for
+	/// history, and from its publication for a live join.
+	#[swole::bench(args = cases(), setup = setup)]
+	fn listed_ranges(Fixture { case, tls }: Fixture<Case>) -> cluster::Cluster {
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relay = Relay::start(&network, &tls, relay_ip(1), &[]).await;
+			let outcomes = within("listed_ranges", scenario(&network, &tls, &relay, case)).await;
+			(outcomes, relay.cluster)
+		})
+	}
+
+	async fn scenario(network: &Network, tls: &moq_tokio::tls::Serve, relay: &Relay, case: Case) -> Outcomes {
+		for client in 0..3 {
+			link(
+				network,
+				relay.addr,
+				SocketAddr::new(client_ip(client), CLIENT_PORT),
+				None,
+			);
+		}
+		let interval = INTERVAL.as_millis() as u64;
+		let origin = moq_tokio::origin::spawn();
+		let route = origin.route("live", Default::default()).expect("route");
+		let track = route.broadcast().create_track("video", timed(0)).expect("track");
+		route.announce().expect("announce");
+		let _publisher = relay
+			.client(network, client_ip(0), tls)
+			.with_publisher(&origin)
+			.connect(relay.url());
+
+		// A group apart, so no two ranges are one run.
+		let history = case.ranges * 2;
+		for group in 0..=history {
+			write_group(&track, group, group * interval, 1, Duration::ZERO, FRAME).await;
+		}
+
+		let watch = async |client: usize, subscription: Subscription| {
+			let remote = moq_tokio::origin::spawn();
+			let session = relay
+				.client(network, client_ip(client), tls)
+				.with_subscriber(remote.clone())
+				.connect(relay.url());
+			let broadcast = request(&remote, "live").await;
+			let reader = broadcast.track("video").unwrap().subscribe(subscription).await;
+			(session, remote, reader.expect("subscribe"))
+		};
+		// The relay's copy starts at this viewer's join, past the history.
+		let (_edge, _edge_origin, mut edge) = watch(1, live(None)).await;
+		let joined = edge.recv_group().await.expect("live").expect("the newest group");
+		assert_eq!(joined.start, history * interval);
+		if case.ask == Ask::Ended {
+			let _finished = track.clone().finish().expect("finish");
+			assert!(edge.recv_group().await.expect("ended").is_none());
+		}
+
+		let asked = kio::clock::now();
+		let ranges = (0..case.ranges).map(|index| match case.ask {
+			Ask::History | Ask::Ended => {
+				let start = index * 2 * interval;
+				Range::from(Start::Time(start)).with_end(start)
+			}
+			Ask::Joins => Range::from(Start::Live {
+				min: Some(Duration::ZERO),
+				max: Some(Duration::from_millis(1_000 + index)),
+			})
+			.with_end((history + LIVE + 1 + index) * interval),
+		});
+		let (_viewer, _viewer_origin, viewer) = watch(2, Subscription::default().with_ranges(ranges)).await;
+
+		let start = kio::clock::now();
+		let write = async {
+			if case.ask == Ask::Ended {
+				return;
+			}
+			for group in 1..=LIVE {
+				let sequence = history + group;
+				write_group(&track, sequence, sequence * interval, 1, Duration::ZERO, FRAME).await;
+				kio::clock::sleep_until(start.saturating_add(INTERVAL * group as u32)).await;
+			}
+			let _finished = track.clone().finish().expect("finish");
+		};
+		let (read, ()) = futures::join!(read_track(viewer, INTERVAL, 1, FRAME), write);
+
+		let wanted: Vec<_> = match case.ask {
+			Ask::History | Ask::Ended => (0..case.ranges).map(|index| index * 2).collect(),
+			Ask::Joins => (history..=history + LIVE).collect(),
+		};
+		assert_eq!(
+			read.whole.keys().copied().collect::<Vec<_>>(),
+			wanted,
+			"groups went missing"
+		);
+		let mut outcomes = Outcomes::default();
+		for (sequence, arrived) in read.whole {
+			let from = match sequence > history {
+				true => start.saturating_add(INTERVAL * (sequence - history - 1) as u32),
+				false => asked,
+			};
+			outcomes.delivery.push(arrived - from);
+		}
 		outcomes
 	}
 }
