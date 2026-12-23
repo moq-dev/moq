@@ -230,7 +230,10 @@ export default class MoqWatch extends HTMLElement {
 		stretch: new Signal<Duration>(STRETCH),
 		/** Video controls. */
 		video: {
-			/** The desired video rendition: a rendition ID, or size and bitrate budgets to select by. */
+			/**
+			 * The desired video rendition: a rendition ID, or size and bitrate budgets to select by.
+			 * Selection also fits the element's rendered size, unless `width` or `height` is set here.
+			 */
 			target: new Signal<Video.Target | undefined>(undefined),
 			/** When video is downloaded relative to the canvas position. See {@link Video.Visible}. */
 			visible: new Signal<Video.Visible>("20%"),
@@ -271,6 +274,9 @@ export default class MoqWatch extends HTMLElement {
 
 	// The canvas element to render into.
 	#canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
+
+	// The element's rendered size in device pixels, or undefined while unmounted or not yet laid out.
+	#size = new Signal<{ width: number; height: number } | undefined>(undefined);
 
 	// The overlay element captions are drawn into, created lazily on connect (custom elements may not
 	// touch children in their constructor). Positioned to fill the element, above the canvas.
@@ -328,6 +334,12 @@ export default class MoqWatch extends HTMLElement {
 			mode: this.#mode,
 			video: {
 				...this.controls.video,
+				// An explicit width or height replaces the rendered size whole: mixing them would skew the box.
+				target: new Derived([this.controls.video.target, this.#size], (target, size) =>
+					size && target?.width === undefined && target?.height === undefined
+						? { ...target, ...size }
+						: target,
+				),
 				canvas: this.signals.computed((effect) =>
 					effect.get(this.#enabled) ? effect.get(this.#canvas) : undefined,
 				),
@@ -421,16 +433,12 @@ export default class MoqWatch extends HTMLElement {
 			canvas?.replaceWith(canvas.cloneNode());
 		});
 
-		// Track the element's rendered size and feed it into the rendition picker,
-		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
+		// Track the element's rendered size for the rendition picker, scaled by devicePixelRatio so
+		// high-DPI screens still get sharp renditions.
 		const updateDimensions = (width: number, height: number) => {
 			if (width <= 0 || height <= 0) return;
 			const dpr = window.devicePixelRatio || 1;
-			this.controls.video.target.update((prev) => ({
-				...prev,
-				width: Math.round(width * dpr),
-				height: Math.round(height * dpr),
-			}));
+			this.#size.set({ width: Math.round(width * dpr), height: Math.round(height * dpr) });
 		};
 
 		const resizeObserver = new ResizeObserver((entries) => {
@@ -440,6 +448,7 @@ export default class MoqWatch extends HTMLElement {
 		});
 		resizeObserver.observe(this);
 		scope.cleanup(() => resizeObserver.disconnect());
+		scope.cleanup(() => this.#size.set(undefined));
 
 		// Seed with the current size in case the observer doesn't fire immediately
 		// (e.g. the element is still 0x0 when we attach).
