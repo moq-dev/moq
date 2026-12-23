@@ -1,7 +1,6 @@
 //! The publishing half: drain a [`Registry`] on an interval into stats tracks.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use std::task::{Poll, ready};
@@ -172,29 +171,26 @@ impl Config {
 /// bucket's viewers returned 46 to 112 seconds after the last one left.
 const DEFAULT_LINGER: Duration = Duration::from_secs(300);
 
-/// Keeps the publish task alive: the task holds only a `Weak` to this, so it
-/// exits once the last [`Producer`] clone drops.
-struct Keepalive;
-
 /// Publishes a [`Registry`]'s counters as a stats broadcast, or nothing when [`disabled`](Self::disabled). Cheap to clone.
 ///
 /// [`Producer::new`] builds the registry itself (wiring the config's prefix as
 /// its exclude prefix) and returns the [`Publisher`] to run; hand sessions
 /// tier-scoped handles via [`Registry::tier`] on [`Producer::registry`]. The
 /// publisher drains the registry every interval and writes a frame per changed
-/// track, running until the last [`Producer`] clone is dropped.
+/// track, running until [`Producer::finish`] or the last [`Producer`] clone is dropped.
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// Present only when this producer keeps a publisher alive.
-	_keepalive: Option<Arc<Keepalive>>,
+	/// Whether [`Self::finish`] was called. Present only with a publisher, which exits once this
+	/// closes with the last clone.
+	finished: Option<kio::Producer<bool>>,
 }
 
 impl Producer {
 	/// Build a producer from `config`, with the [`Publisher`] its caller runs.
 	///
 	/// The publisher announces the stats broadcast once it runs, and publishes
-	/// until the last [`Producer`] clone is dropped. Spawning it is the caller's,
+	/// until [`Self::finish`] or the last [`Producer`] clone is dropped. Spawning it is the caller's,
 	/// so the caller decides what a panic in it ends.
 	///
 	/// Returns [`Error::ShortInterval`](crate::Error::ShortInterval) if `config.interval` is under a
@@ -230,7 +226,7 @@ impl Producer {
 			registry = registry.with_exclude_rooted(prefix);
 		}
 		let registry = Registry::new(registry);
-		let keepalive = Arc::new(Keepalive);
+		let finished = kio::Producer::new(false);
 		let task = Task {
 			registry: registry.clone(),
 			origin,
@@ -241,14 +237,10 @@ impl Producer {
 			interval,
 			roots,
 		};
-		let publisher = Publisher(Run::Idle(
-			Box::new(task),
-			Arc::downgrade(&keepalive),
-			tracing::Span::current(),
-		));
+		let publisher = Publisher(Run::Idle(Box::new(task), finished.consume(), tracing::Span::current()));
 		let producer = Self {
 			registry,
-			_keepalive: Some(keepalive),
+			finished: Some(finished),
 		};
 		Ok((producer, publisher))
 	}
@@ -264,7 +256,20 @@ impl Producer {
 	pub fn from_registry(registry: Registry) -> Self {
 		Self {
 			registry,
-			_keepalive: None,
+			finished: None,
+		}
+	}
+
+	/// Publish the final counters at once, without waiting for the interval, then end the
+	/// stats broadcasts, even while clones of this producer live.
+	///
+	/// Does nothing without a [`Publisher`], or once finished. One not yet running announces
+	/// nothing. The registry keeps counting afterwards, but nothing publishes or drains it.
+	pub fn finish(&self) {
+		if let Some(finished) = &self.finished
+			&& let Ok(mut finished) = finished.write()
+		{
+			*finished = true;
 		}
 	}
 
@@ -283,7 +288,7 @@ pub struct Publisher(Run);
 /// Where a [`Publisher`] is in its run.
 enum Run {
 	/// Not polled yet: announces on the first poll.
-	Idle(Box<Task>, Weak<Keepalive>, tracing::Span),
+	Idle(Box<Task>, kio::Consumer<bool>, tracing::Span),
 	Running(Box<Running>),
 	Done,
 }
@@ -292,21 +297,22 @@ enum Run {
 struct Running {
 	drain: Drain,
 	ticker: kio::clock::Interval,
-	weak: Weak<Keepalive>,
+	/// Set by [`Producer::finish`], and closed once every [`Producer`] clone is dropped.
+	finished: kio::Consumer<bool>,
 	span: tracing::Span,
 }
 
 impl Publisher {
-	/// Publish until the last [`Producer`] clone drops.
+	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	///
 	/// The broadcast is announced on the first poll and ends when this resolves or
 	/// the publisher drops.
 	pub fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Run::Idle(..) = self.0 {
-			let Run::Idle(task, weak, span) = std::mem::replace(&mut self.0, Run::Done) else {
+			let Run::Idle(task, finished, span) = std::mem::replace(&mut self.0, Run::Done) else {
 				unreachable!("matched above");
 			};
-			if let Some(running) = Running::start(*task, weak, span) {
+			if let Some(running) = Running::start(*task, finished, span) {
 				self.0 = Run::Running(Box::new(running));
 			}
 		}
@@ -321,7 +327,7 @@ impl Publisher {
 		Poll::Ready(())
 	}
 
-	/// Publish until the last [`Producer`] clone drops.
+	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	/// See [`Self::poll_run`].
 	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
@@ -330,12 +336,12 @@ impl Publisher {
 }
 
 impl Running {
-	/// Announce the stats broadcast, unless every [`Producer`] clone is already
-	/// gone or the origin refused it.
-	fn start(task: Task, weak: Weak<Keepalive>, span: tracing::Span) -> Option<Self> {
-		// A publisher first run after its last producer dropped announces nothing,
-		// so it cannot replace a newer producer's broadcast on the same path.
-		if weak.strong_count() == 0 {
+	/// Announce the stats broadcast, unless the producer already finished, every
+	/// [`Producer`] clone is gone, or the origin refused it.
+	fn start(task: Task, finished: kio::Consumer<bool>, span: tracing::Span) -> Option<Self> {
+		// A publisher first run after its producer ended announces nothing, so it
+		// cannot replace a newer producer's broadcast on the same path.
+		if finished.is_closed() || *finished.read() {
 			return None;
 		}
 		let (drain, ticker) = span.in_scope(|| {
@@ -348,27 +354,39 @@ impl Running {
 		Some(Self {
 			drain,
 			ticker,
-			weak,
+			finished,
 			span,
 		})
 	}
 
-	/// Write a frame per drain, until every [`Producer`] clone is dropped.
+	/// Write a frame per drain, until [`Producer::finish`], which writes a last one, or until
+	/// every [`Producer`] clone is dropped.
 	fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		let _entered = self.span.enter();
 		loop {
+			let finished = self.finished.poll(waiter, |finished| match **finished {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			});
+			// Closing without a finish leaves the exit to the next tick.
+			let finished = matches!(finished, Poll::Ready(Ok(())));
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
 			let tick = self.ticker.poll_tick(&mut waiter.context());
 			self.drain.node.outcomes.retain(|label, track| {
-				if let Err(error) = track.publish(waiter, tick.is_ready()) {
+				if let Err(error) = track.publish(waiter, finished || tick.is_ready()) {
 					tracing::warn!(%error, %label, "failed to publish session outcome");
 					return false;
 				}
 				true
 			});
+			if finished {
+				self.drain.collect();
+				self.drain.publish_final(kio::clock::now());
+				return Poll::Ready(());
+			}
 			let scheduled = ready!(tick);
-			if self.weak.upgrade().is_none() {
+			if self.finished.is_closed() {
 				return Poll::Ready(());
 			}
 			self.drain.collect();
@@ -404,6 +422,8 @@ struct Drain {
 	/// An instant and its wall time since the MoQ epoch, which timestamps and intervals count
 	/// from.
 	base: (Instant, Duration),
+	/// The newest drain's stamp, which the final drain has to pass.
+	last: Option<Stamp>,
 }
 
 /// One drain's instant, its timestamp, and the publish interval it falls in, which lets a
@@ -455,6 +475,7 @@ impl Drain {
 			report: Report::default(),
 			tick: 0,
 			base: (now, since_epoch(now)),
+			last: None,
 		})
 	}
 
@@ -549,7 +570,26 @@ impl Drain {
 	/// Write every pending frame, end bucket tracks that have lingered empty,
 	/// and serve consumer track requests.
 	fn publish(&mut self, now: Instant) {
-		let stamp = self.stamp(now);
+		self.publish_at(self.stamp(now));
+	}
+
+	/// [`Self::publish`] the producer's last frames, off the interval: stamped past the last
+	/// drain's timestamp and interval, so every track can still open a group.
+	fn publish_final(&mut self, now: Instant) {
+		let mut stamp = self.stamp(now);
+		if let Some(last) = self.last {
+			let next = moq_net::Timestamp::from_millis(1).expect("a millisecond fits");
+			let next = last.timestamp.checked_add(next).expect("both in milliseconds");
+			if stamp.timestamp < next {
+				stamp.timestamp = next;
+			}
+			stamp.group = stamp.group.max(last.group + 1);
+		}
+		self.publish_at(stamp);
+	}
+
+	fn publish_at(&mut self, stamp: Stamp) {
+		self.last = Some(stamp);
 		self.node.flush(self.tick, stamp, self.task.depth, self.task.linger);
 		// A label's presence track and a prefix's track exist only while
 		// requested. See `serve_requests`.
@@ -613,7 +653,7 @@ impl<V: Serialize> Serialize for Frame<V> {
 /// cached, and drops what it holds below its first group rather than skipping it:
 /// a relay may still serve the predecessor's groups there. A track opens at most
 /// one group per interval: a snapshot due in an interval that already has one
-/// waits for the next.
+/// waits for the next, or for the final drain, which counts as an interval of its own.
 ///
 /// The interval rule is why this wraps the encoder rather than a
 /// `moq_json::snapshot::Producer`, which opens a group whenever the encoder asks.
@@ -1969,7 +2009,7 @@ impl NodePublisher {
 	}
 }
 
-/// The publish task ending, when the last producer drops or when its future is
+/// The publish task ending, when the producer finishes or its last clone drops, or when its future is
 /// cancelled, is a deliberate end of the broadcast, never a dropped track.
 impl Drop for NodePublisher {
 	/// Finish every track, then close the broadcast.
@@ -2024,6 +2064,7 @@ pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 
 #[cfg(test)]
 mod tests {
+	mod finish;
 	mod path_lifetime;
 	mod root_views;
 

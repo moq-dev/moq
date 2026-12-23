@@ -559,6 +559,7 @@ pub fn supervise(
 		serving.accepted_link();
 	}
 	let mut lease = lease.authorizing(&session);
+	let stats = lease.stats.clone();
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
 	// as a local, and this future lives as long as the session.
@@ -615,6 +616,8 @@ pub fn supervise(
 		};
 		// Abort requests are executed by the driver, so observe the transport close first.
 		session.closed().await;
+		// Before the drain sees the session leave, which may publish the final stats.
+		stats.disconnect();
 		serving.closed();
 		if let Some(registration) = &registration {
 			registration.closed();

@@ -213,7 +213,7 @@ See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/
 drain_timeout = "10s"                # Top-level key (--drain-timeout / MOQ_DRAIN_TIMEOUT).
 ```
 
-On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately.
+On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. Its own [stats](/concept/stats) broadcast ends with its final counters once the last accepted session leaves, so a collector reading it over a cluster link does not hold up the exit. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately.
 
 ## \[handoff]
 

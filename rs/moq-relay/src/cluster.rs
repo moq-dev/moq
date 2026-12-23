@@ -1902,10 +1902,11 @@ pub(crate) struct Shared {
 	pub(crate) critical: crate::critical::Critical,
 
 	/// Keeps the stats publisher alive while any cluster handle lives and its
-	/// driver runs. The publisher holds only a `Weak` to its producer, so it stops
-	/// when the last [`moq_stats::Producer`] clone drops; parking one here means
-	/// serving and publishing end together.
-	pub(crate) stats_producer: moq_stats::Producer,
+	/// driver runs. The publisher stops when the last [`moq_stats::Producer`] clone
+	/// drops, and the driver holds only a `Weak` to this one; parking it here means
+	/// serving and publishing end together. The driver finishes it sooner on a drain,
+	/// once the accepted sessions have left.
+	pub(crate) stats_producer: Arc<moq_stats::Producer>,
 
 	/// Where the relay's own stats publisher writes, when enabled.
 	stats_paths: Option<StatsPaths>,
@@ -2285,7 +2286,8 @@ impl Cluster {
 	/// it. Poll it for as long as the cluster serves, whether or not
 	/// [`start`](Self::start) (the mesh half) is ever called;
 	/// [`Relay::run`](crate::Relay::run) does. Dropping it tears the origin down
-	/// and stops publishing stats. A stats publisher panic ends the driver like
+	/// and stops publishing stats, which a drain of [`Options::shutdown`] also does once
+	/// every accepted session has left. A stats publisher panic ends the driver like
 	/// its other work. Needs no Tokio runtime.
 	///
 	/// The origin takes a fresh random Hop ID on every call.
@@ -2346,13 +2348,30 @@ impl Cluster {
 		}));
 		// Publish through the same origin cluster peers read from.
 		let (stats_producer, publisher) = stats.build(origin.clone())?;
+		let stats_producer = Arc::new(stats_producer);
+		let shutdown = shutdown.unwrap_or_else(crate::shutdown::Observer::disabled);
 		if let Some(publisher) = publisher {
+			let producer = Arc::downgrade(&stats_producer);
+			let accepted_left = shutdown.clone().accepted_left();
 			work.push(Child::new("stats publisher", async move {
-				if let Some(hold) = stats_hold {
-					// A dropped sender releases it as well as a send.
-					let _ = hold.await;
+				let mut publishing = std::pin::pin!(async move {
+					if let Some(hold) = stats_hold {
+						// A dropped sender releases it as well as a send.
+						let _ = hold.await;
+					}
+					publisher.run().await;
+				});
+				tokio::select! {
+					biased;
+					() = &mut publishing => return,
+					() = accepted_left => {}
 				}
-				publisher.run().await;
+				// A neighbour's collector reads these stats over a dialed link, which the
+				// drain holds while anything reads through it.
+				if let Some(producer) = producer.upgrade() {
+					producer.finish();
+				}
+				publishing.await;
 			}));
 		}
 		let stats = stats_producer.registry().clone();
@@ -2376,7 +2395,7 @@ impl Cluster {
 				handoff: false,
 				dialer: None,
 				dialers: Dialers::new(),
-				shutdown: shutdown.unwrap_or_else(crate::shutdown::Observer::disabled),
+				shutdown,
 				advertise: None,
 				lan_auth: Arc::new(std::sync::OnceLock::new()),
 				nodes,
@@ -4412,7 +4431,48 @@ mod tests {
 		);
 	}
 
-	/// The publish task holds only a `Weak` to its producer, so it stops when the
+	/// Stats end with the last accepted session of the final drain: an external drain
+	/// ahead of it ends nothing, nor does the final one while either still has a session.
+	#[tokio::test(start_paused = true)]
+	async fn stats_end_once_the_final_drain_has_no_accepted_session() {
+		use futures::FutureExt;
+
+		let (trigger, external) = crate::shutdown::Observer::new(Duration::from_secs(600));
+		let (final_trigger, peers) = crate::shutdown::Observer::new(Duration::from_secs(600));
+		let peers = peers.with_external(&external);
+		let options = Options {
+			stats: crate::stats::Config {
+				mode: Some(crate::stats::Mode::Full),
+				node: Some("test".to_string()),
+				..Default::default()
+			},
+			shutdown: Some(peers.clone()),
+			..Default::default()
+		};
+		let cluster = Cluster::spawn(options).expect("cluster");
+		let mut follow = cluster.origin.consume().follow(".stats/node/test", None).unwrap();
+		let stats = moq_stats::Consumer::new(follow.available().await.unwrap().expect("announced"));
+		let mut totals = stats.totals().unwrap();
+		let mut ended = async || {
+			// Several intervals, so stats still running have ticked.
+			kio::clock::sleep(Duration::from_secs(5)).await;
+			std::iter::from_fn(|| totals.next().now_or_never()).any(|frame| frame.unwrap().is_none())
+		};
+
+		let _link = peers.serve_link();
+		trigger.start();
+		assert!(!ended().await, "the external drain alone ended the stats");
+		let client = external.serve();
+		let peer = peers.serve();
+		final_trigger.start();
+		assert!(!ended().await);
+		drop(peer);
+		assert!(!ended().await, "a client was still accepted");
+		drop(client);
+		assert!(ended().await, "the stats outlived the accepted sessions");
+	}
+
+	/// The publish task ends once every clone of its producer drops, so it stops when the
 	/// last `moq_stats::Producer` clone drops. The cluster must therefore hold the
 	/// producer itself: a relay that keeps serving while silently publishing
 	/// nothing is exactly the class of failure this rules out.

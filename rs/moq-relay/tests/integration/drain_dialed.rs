@@ -25,6 +25,9 @@ struct Node {
 	port: u16,
 	stats: Registry,
 	origin: moq_net::origin::Producer,
+	cluster: moq_relay::cluster::Cluster,
+	/// An embedder's clone, which must not keep the stats broadcast going.
+	_producer: moq_stats::Producer,
 	trigger: shutdown::Trigger,
 	shutdown: shutdown::Observer,
 	running: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -68,6 +71,8 @@ impl Node {
 		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
 		let origin = relay.cluster().origin.clone();
+		let cluster = relay.cluster().clone();
+		let producer = relay.stats().clone();
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
 		let ready = relay.ready();
@@ -77,6 +82,8 @@ impl Node {
 			port,
 			stats,
 			origin,
+			cluster,
+			_producer: producer,
 			trigger,
 			shutdown,
 			running,
@@ -374,5 +381,128 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 	);
 
 	c.stop().await;
+	a.stop().await;
+}
+
+/// Drain L, which publishes a client's broadcast over the link it dialed to A, while a
+/// collector at A reads L's stats over that link. The stats last until the client leaves,
+/// then end with its final counters, which frees the link for L to exit. The client closes
+/// cleanly, or `crashes`.
+async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration, crashes: bool) {
+	// Only its first frame is published on the interval, which outlasts the test.
+	let mut stats = a.origin.consume().follow(".stats/node/l", None).unwrap();
+	let stats = kio::clock::timeout(TIMEOUT, stats.available())
+		.await
+		.expect("A never learned L's stats")
+		.expect("resolves")
+		.expect("announced");
+	let mut totals = moq_stats::consume::Consumer::new(stats).totals().unwrap();
+	kio::clock::timeout(TIMEOUT, totals.next())
+		.await
+		.expect("no first frame")
+		.expect("the read failed")
+		.expect("the stats ended");
+
+	let (publisher, _broadcast) = publisher(l.port, "p").await;
+	a.learns("p").await;
+
+	let started = kio::clock::now();
+	l.trigger.start();
+	let early = kio::clock::timeout(Duration::from_millis(500), totals.next()).await;
+	assert!(early.is_err(), "the stats moved under a publisher: {early:?}");
+
+	match crashes {
+		true => publisher.abort(moq_net::Error::Session(moq_net::SessionError::Internal)),
+		false => publisher.close().await.expect("publisher closes"),
+	}
+	let last = kio::clock::timeout(TIMEOUT, async {
+		let mut last = None;
+		while let Some(frame) = totals.next().await.expect("the read failed") {
+			last = Some(frame);
+		}
+		last
+	})
+	.await
+	.expect("the stats never ended")
+	.expect("no final frame");
+	let mut sessions = moq_net::stats::Presence::default();
+	for totals in last.values() {
+		sessions.add(totals.sessions);
+	}
+	// The link and the publisher, which has left.
+	assert_eq!((sessions.sessions_started, sessions.sessions_ended), (2, 1), "{last:?}");
+	let failed = sessions.sessions_failed;
+	let failed = failed.idle_timeout + failed.transport + failed.application + failed.expired;
+	assert_eq!(failed, u64::from(crashes), "{last:?}");
+
+	let observer = l.shutdown.clone();
+	l.stop().await;
+	assert!(started.elapsed() < drain, "L held its link to the deadline");
+	assert_eq!(observer.drained().await.forced, 0, "the stats held the link");
+}
+
+/// A neighbour's stats collector holds no link the relay dialed past its accepted sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stats_collector_frees_a_dialed_link() {
+	const DRAIN: Duration = Duration::from_secs(600);
+	kio::clock::host_time(); // real relays on real sockets
+	moq_tokio::crypto::install_default();
+
+	let a = Node::start("a", &[], Duration::ZERO).await;
+	let l = Node::start("l", &[a.port], DRAIN).await;
+	stats_end_with_the_accepted_sessions(&a, l, DRAIN, true).await;
+	a.stop().await;
+}
+
+/// Nor one its embedder dialed, here over the in-memory transport.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stats_collector_frees_an_embedder_dialed_link() {
+	use moq_auth::Link;
+	use moq_net::transport::memory;
+
+	const DRAIN: Duration = Duration::from_secs(600);
+	kio::clock::host_time(); // real relays on real sockets
+	moq_tokio::crypto::install_default();
+
+	let a = Node::start("a", &[], Duration::ZERO).await;
+	let l = Node::start("l", &[], DRAIN).await;
+
+	let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+	let mut config = memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (dialing, accepting) = memory::pair(config);
+
+	let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+	grant.link = Some(Link::Peer);
+	let lease = moq_relay::auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+	let request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
+	let admitted = a.cluster.scope(lease, &request).unwrap();
+	let served = tokio::spawn(async move {
+		let handshake = moq_net::Server::new()
+			.with_versions(version.into())
+			.handshake(moq_net::clock::Instant::now(), accepting)
+			.await
+			.unwrap();
+		admitted.serve(handshake, None).await
+	});
+
+	let mut dialing = Some(dialing);
+	let link = l.cluster.peer_link(Link::Peer);
+	let link = tokio::spawn(link.run(Default::default(), move |client| {
+		let dialing = dialing.take();
+		async move {
+			let dialing = dialing.ok_or_else(|| anyhow::anyhow!("the link redialed"))?;
+			let (session, driver) = client
+				.with_versions(version.into())
+				.connect(moq_net::clock::Instant::now(), dialing)
+				.await?;
+			tokio::spawn(moq_net::clock::run(driver));
+			Ok(session)
+		}
+	}));
+
+	stats_end_with_the_accepted_sessions(&a, l, DRAIN, false).await;
+	link.await.expect("link task").expect("link drained");
+	let _ = served.await.expect("served");
 	a.stop().await;
 }

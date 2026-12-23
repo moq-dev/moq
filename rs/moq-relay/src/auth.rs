@@ -428,7 +428,7 @@ pub struct Lease {
 	/// restarts the countdown.
 	expires: Option<kio::clock::Instant>,
 	/// The session's stats context, moved to a re-checked tier.
-	stats: moq_net::stats::Session,
+	pub(crate) stats: moq_net::stats::Session,
 	/// What holds the connection to its grant's caps, or `None` on a transport that
 	/// cannot, which refuses any capped grant.
 	pacer: Option<Pacer>,

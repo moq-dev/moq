@@ -552,7 +552,8 @@ impl Relay {
 
 	/// The stats producer, for publishing extra counters through the same registry.
 	/// The cluster holds it, so publishing lasts as long as the cluster and its
-	/// driver do, whether or not this handle is cloned.
+	/// driver do, whether or not this handle is cloned, or until the relay's final
+	/// drain finds every accepted session gone.
 	pub fn stats(&self) -> &moq_stats::Producer {
 		&self.cluster.shared.stats_producer
 	}

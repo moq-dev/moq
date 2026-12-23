@@ -1896,6 +1896,7 @@ impl Handle {
 		let traffic = Arc::new(SessionTraffic {
 			current: Mutex::new(Current {
 				failure: None,
+				disconnected: false,
 				tier: self.tier.clone(),
 				label,
 				presence,
@@ -2217,6 +2218,8 @@ struct SessionInner {
 /// The tier and label a [`Session`] records under right now.
 struct Current {
 	failure: Option<Failure>,
+	/// The session's end is counted, so nothing counts it or moves it again.
+	disconnected: bool,
 	tier: Tier,
 	label: Path,
 	/// The presence gauge for `(tier, label)`, or `None` for a disabled registry.
@@ -2473,12 +2476,21 @@ impl Session {
 			.failure = Failure::of(err);
 	}
 
+	/// Count the session's end now rather than once its last clone drops, which a broadcast
+	/// it published can delay past its close. For a context that never reconnects.
+	#[cfg(feature = "_relay")]
+	pub fn disconnect(&self) {
+		if let Some(inner) = &self.inner {
+			inner.disconnect();
+		}
+	}
+
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
 		let label = label.into();
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
-		if current.tier == tier && current.label == label {
+		if current.disconnected || (current.tier == tier && current.label == label) {
 			return;
 		}
 		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
@@ -2735,11 +2747,21 @@ impl SessionInner {
 
 impl Drop for SessionInner {
 	fn drop(&mut self) {
+		self.disconnect();
+	}
+}
+
+impl SessionInner {
+	/// Count the session's end, once.
+	fn disconnect(&self) {
 		// Meters may outlive the session; the ended session is neither idle nor active.
 		if let Some(payload) = &self.traffic.payload {
 			payload.connected.store(false, Ordering::Relaxed);
 		}
-		let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		if std::mem::replace(&mut current.disconnected, true) {
+			return;
+		}
 		if self.connected
 			&& let Some(presence) = &current.presence
 		{

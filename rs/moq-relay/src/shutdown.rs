@@ -369,6 +369,13 @@ impl Observer {
 		}
 	}
 
+	/// Resolve the first time this drain has started with no accepted session left, on
+	/// the external drain either. Never resolves for [`disabled`](Self::disabled) handles.
+	pub(crate) async fn accepted_left(mut self) {
+		self.started().await;
+		self.wait_accepted(false).await;
+	}
+
 	/// The sessions counted so far.
 	pub fn tally(&self) -> Tally {
 		self.state.borrow().tally
