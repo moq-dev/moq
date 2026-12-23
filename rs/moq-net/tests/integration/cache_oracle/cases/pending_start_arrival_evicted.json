@@ -1,0 +1,335 @@
+{
+	"pace": {
+		"Racing": {
+			"secs": 0,
+			"nanos": 16000000
+		}
+	},
+	"relays": 1,
+	"latency": {
+		"secs": 0,
+		"nanos": 23000000
+	},
+	"max_age": null,
+	"capacity": 20000,
+	"twin": false,
+	"history": true,
+	"steps": [
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 700
+						},
+						"priority": 1
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Dropped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": {
+							"group": 0,
+							"past": 0
+						},
+						"end": {
+							"group": 0,
+							"past": 5
+						},
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 0
+						},
+						"priority": 2
+					}
+				}
+			}
+		},
+		{
+			"Write": {
+				"group": 0,
+				"size": 16
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 40000,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 1,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 4,
+							"past": 5
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Open",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Evict": {
+				"hop": 0
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 6,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 4,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Cancel": {
+				"read": 8
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 40000,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Dropped"
+			}
+		},
+		"Drain",
+		{
+			"Update": {
+				"read": 0,
+				"tune": {
+					"priority": 0,
+					"ascending": false,
+					"max_age": null,
+					"widen": false
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 700
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 14,
+							"past": 5
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": {
+							"group": 14,
+							"past": 0
+						},
+						"end": {
+							"group": 0,
+							"past": 700
+						},
+						"tune": {
+							"priority": 1,
+							"ascending": false,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Closed",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Evict": {
+				"hop": 0
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 40000,
+				"end": "Closed",
+				"hole": "Dropped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 0,
+							"nanos": 0
+						},
+						"history": {
+							"group": 11,
+							"past": 0
+						},
+						"tune": {
+							"priority": 0,
+							"ascending": true,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Insert": {
+				"at": 4,
+				"end": "Closed"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		}
+	]
+}

@@ -1980,6 +1980,12 @@ impl Misses {
 				let mut idle = Idle::start(slot, &task);
 				idle.with_waiter(|parked| {
 					let (stale, arrived) = self.expired(state, drift, parked, &mut expiry.fresh);
+					// No longer owed by a fill, though judging may not run again before it is evicted.
+					if !arrived.is_empty()
+						&& let Some(inbox) = &self.inbox
+					{
+						inbox.saw(state.data.cached);
+					}
 					expiry.wall = expiry.fresh.wall.first().map(|(at, _)| *at);
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);

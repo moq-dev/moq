@@ -20946,6 +20946,37 @@ fn a_group_evicted_before_its_reader_took_it_is_refilled() {
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing was given up");
 }
 
+/// A group asked of a fill that arrives live while the feed's start is pending, evicted
+/// before its reader took it, is asked again once the start resolves: nothing else owes it.
+#[test]
+#[cfg(feature = "async")]
+fn an_arrival_that_settled_a_fill_is_refilled_once_evicted() {
+	let mut producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.start_at(0).unwrap();
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(Subscription::default().with_range(0..).with_max(None));
+	for key in 0..3 {
+		write_group(&producer, key);
+	}
+	evict(&producer, 1);
+	assert_eq!(drain_groups(&mut subscriber), [2, 0]);
+	let ask = |why: &str| match dynamic.poll_requested_fill(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(fill))) => fill,
+		_ => panic!("{why}"),
+	};
+	let stalled = ask("group 1 is a miss");
+	assert_eq!((stalled.start().group, stalled.end()), (1, 2));
+	producer.request_start(None).unwrap();
+	write_group(&producer, 1);
+	assert!(drained_drops(&mut subscriber).is_empty(), "group 1 arrived");
+	evict(&producer, 1);
+	producer.start_at(0).unwrap();
+	assert!(drain_groups(&mut subscriber).is_empty());
+	let again = ask("group 1 is a miss again");
+	assert_eq!((again.start().group, again.end()), (1, 2));
+}
+
 /// A filled group evicted before its reader took it is passed over when finding the lowest
 /// it holds unread, as a lite publisher's start does, so the filled group above it counts.
 #[test]
