@@ -1523,6 +1523,49 @@ fn a_group_the_next_route_gives_up_is_a_gap_below_what_it_held_back() {
 	}
 }
 
+/// The replacing route gives one of two lost groups up while there is nothing to hand out yet, and
+/// the reader polls: the gap still goes out before the next group does.
+#[test]
+fn a_gap_given_up_before_the_next_group_outlives_its_copy() {
+	for case in 0..4 {
+		let (arrived, refused) = (case & 1 != 0, case & 2 != 0);
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 2);
+			unread().await;
+			model.join(0, HISTORY).await.unwrap();
+			model.write(0, 2, 0, usize::MAX);
+			model.settle().await.unwrap();
+			model.up(0, 0);
+			model.settle().await.unwrap();
+			if arrived {
+				model.write(0, 2, 1, 1);
+			}
+			model.write(0, 2, 2, 1);
+			model.down(0, 2);
+			let standby = model.identities[0].routes[0].as_mut().unwrap();
+			standby.track.start_resolved(2).unwrap();
+			if !refused {
+				standby.track.give_up(1..2, track::Hole::Drop);
+			}
+			standby.given_up.insert(1);
+			for _ in 0..3 {
+				unread().await;
+				model.fill();
+				model.poll(0).unwrap();
+			}
+			model.write(0, 0, 2, usize::MAX);
+			model.settle().await.unwrap();
+			let reader = model.readers[0].as_ref().unwrap();
+			assert_eq!(reader.handed, [0, 2], "arrived {arrived}, refused {refused}");
+			assert!(
+				reader.dropped.contains(&1),
+				"arrived {arrived}, refused {refused}: no gap"
+			);
+		});
+	}
+}
+
 /// With no route left to ask, what the last one held whole still goes out before its error.
 #[test]
 fn the_last_route_to_die_hands_out_what_it_holds() {

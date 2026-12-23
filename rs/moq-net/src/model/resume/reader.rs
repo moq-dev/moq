@@ -1997,29 +1997,35 @@ impl Reader {
 		}
 		// What a backfill of the serving route gave up, that route's own feed never names: it
 		// starts above. The read passes those keys, so no copy still feeding them delivers one.
-		let skipped = self.skipped_in(0..below, &kio::Waiter::noop());
-		let mut refused = RangeSet::new();
+		let mut refused = Vec::new();
+		let mut passed = RangeSet::new();
 		for copy in (self.copies.iter_mut()).filter(|copy| copy.fills && Some(copy.generation) == serving) {
 			let Sub::Ready(sub) = &mut copy.sub else { continue };
 			let route_failed = sub.route_failed();
-			let passed = (sub.refused_below(below).iter())
-				.flat_map(|run| skipped.gaps(run))
-				.map(|run| (run, track::Hole::Drop))
-				.collect::<Vec<_>>();
-			for (run, hole) in passed.into_iter().chain(sub.take_queued_drops(below)) {
+			if !route_failed {
+				refused.extend(sub.refused_below(below));
+			}
+			for (run, hole) in sub.take_queued_drops(below) {
 				if hole == track::Hole::Drop && route_failed {
 					continue;
 				}
 				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				refused.insert(run.clone());
+				passed.insert(run.clone());
 				given_up.push((run, hole, received));
+			}
+		}
+		// A refusal says nothing of a key another route declared skipped.
+		for run in refused {
+			for open in self.skipped_in(run.clone(), &kio::Waiter::noop()).gaps(&run) {
+				passed.insert(open.clone());
+				given_up.push((open, track::Hole::Drop, false));
 			}
 		}
 		for (run, hole, received) in given_up {
 			self.insert_drop(run, hole, received);
 		}
 		let mut feeding = self.feeding();
-		for run in refused.iter() {
+		for run in passed.iter() {
 			feeding.remove(run.clone());
 		}
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
