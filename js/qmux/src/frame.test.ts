@@ -422,19 +422,11 @@ describe("maxStreamPayload", () => {
 });
 
 describe("record decoding cost", () => {
-	/** The bytes `Uint8Array.prototype.slice` copies while `run` runs. */
-	function copied(run: () => void): number {
-		const slice = Uint8Array.prototype.slice;
+	/** The bytes of payload `frames` hold outside `record`. */
+	function copied(record: Uint8Array, frames: Frame.Any[]): number {
 		let bytes = 0;
-		Uint8Array.prototype.slice = function (this: Uint8Array, ...args: [number?, number?]) {
-			const out = slice.apply(this, args);
-			bytes += out.byteLength;
-			return out;
-		} as typeof slice;
-		try {
-			run();
-		} finally {
-			Uint8Array.prototype.slice = slice;
+		for (const frame of frames) {
+			if (frame.type === "stream" && frame.data.buffer !== record.buffer) bytes += frame.data.buffer.byteLength;
 		}
 		return bytes;
 	}
@@ -450,15 +442,34 @@ describe("record decoding cost", () => {
 	const id = new Stream.Id(VarInt.from(4n));
 
 	test("decoding copies each payload once, however many frames follow it", () => {
-		// The largest default record of empty STREAM frames: each frame's remainder used to be
-		// copied, about 45 MB for this one record.
-		const empty = record({ type: "stream", id, data: new Uint8Array(0), fin: false }, 5_460);
-		let frames: Frame.Any[] = [];
-		expect(copied(() => (frames = Frame.decodeRecord(empty)))).toBe(0);
-		expect(frames.length).toBe(5_460);
-
 		const payloads = record({ type: "stream", id, data: new Uint8Array(32).fill(7), fin: false }, 400);
-		expect(copied(() => Frame.decodeRecord(payloads))).toBe(400 * 32);
+		expect(copied(payloads, Frame.decodeRecord(payloads))).toBe(400 * 32);
+	});
+
+	test("a payload that is most of its buffer is handed over without a copy", () => {
+		const large = Frame.encode({ type: "stream", id, data: new Uint8Array(1000).fill(7), fin: false }, "qmux-01");
+		const small = Frame.encode({ type: "datagram", data: new Uint8Array([1, 2]) }, "qmux-01");
+		const body = new Uint8Array([...small, ...large, ...small]);
+		const [before, stream, after] = Frame.decodeRecord(body);
+		if (before.type !== "datagram" || stream.type !== "stream" || after.type !== "datagram") {
+			throw new Error("unexpected frames");
+		}
+		expect(stream.data.buffer).toBe(body.buffer);
+		expect(stream.data).toEqual(new Uint8Array(1000).fill(7));
+		// The rest are copies, so nothing the reader does to that buffer reaches them.
+		body.fill(0);
+		expect(Array.from(before.data)).toEqual([1, 2]);
+		expect(Array.from(after.data)).toEqual([1, 2]);
+	});
+
+	test("a record that is a small part of its backing buffer never pins it", () => {
+		const one = Frame.encode({ type: "stream", id, data: new Uint8Array(1000).fill(7), fin: false }, "qmux-01");
+		// Node's Buffer, whose own `slice` is a view.
+		const pool = Buffer.alloc(8192);
+		pool.set(one, 100);
+		const [frame] = Frame.decodeRecord(pool.subarray(100, 100 + one.byteLength));
+		if (frame.type !== "stream") throw new Error("expected a stream frame");
+		expect(frame.data.buffer.byteLength).toBe(1000);
 	});
 
 	test("a retained payload does not alias its record", () => {

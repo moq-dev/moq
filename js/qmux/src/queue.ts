@@ -14,13 +14,21 @@ export class Queue<T> {
 		this.#items.push(item);
 	}
 
+	/** The oldest item, if any, without removing it. */
+	peek(): T | undefined {
+		return this.#items[this.#head];
+	}
+
 	/** Remove and return the oldest item, if any. */
 	shift(): T | undefined {
 		if (this.#head === this.#items.length) return undefined;
 		const item = this.#items[this.#head];
 		this.#items[this.#head++] = undefined;
 		// Reclaim the consumed prefix once it is at least half the array, keeping the copy amortized O(1).
-		if (this.#head * 2 >= this.#items.length) {
+		if (this.#head === this.#items.length) {
+			this.#items.length = 0;
+			this.#head = 0;
+		} else if (this.#head * 2 >= this.#items.length) {
 			this.#items = this.#items.slice(this.#head);
 			this.#head = 0;
 		}

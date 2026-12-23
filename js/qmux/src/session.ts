@@ -22,6 +22,7 @@ import { VarInt } from "./varint.ts";
 import {
 	openWebSocketStream,
 	type Socket,
+	type Transport,
 	type WebSocketLike,
 	WebSocketStream,
 	type WebSocketStreamLike,
@@ -210,7 +211,7 @@ class SessionDatagrams implements Datagrams {
 
 	#incomingHighWaterMark = 1024;
 	#incoming!: ReadableStreamDefaultController<Uint8Array>;
-	#pending: Uint8Array[] = [];
+	#pending = new Queue<Uint8Array>();
 	#pullResolve?: () => void;
 	#closed = false;
 	// Resolved from the peer's transport parameters once the handshake completes;
@@ -235,7 +236,7 @@ class SessionDatagrams implements Datagrams {
 				},
 				cancel: () => {
 					this.#closed = true;
-					this.#pending = [];
+					this.#pending.clear();
 					this.#resolvePull();
 				},
 			},
@@ -324,7 +325,7 @@ class SessionDatagrams implements Datagrams {
 		if (this.#closed) return;
 		this.#closed = true;
 		if (err) {
-			this.#pending = [];
+			this.#pending.clear();
 			this.#incoming.error(err);
 		} else if (this.#pending.length === 0) {
 			this.#incoming.close();
@@ -544,7 +545,10 @@ export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBuff
 	protocol?: string;
 }
 
-/** Default send-buffer high-water mark (bytes). */
+/** Default send-buffer high-water mark (bytes).
+ *
+ *  `bench/upload.ts`: this fills a link up to about 50 Mbps, past which the ponyfill's 10 ms
+ *  poll starves it. A larger mark delays urgent frames on every slower link in proportion. */
 const DEFAULT_SEND_BUFFER_SIZE = 64 * 1024;
 
 /** How long a closing session waits for a backed-up socket to take its close
@@ -730,7 +734,7 @@ export class Session {
 	// The transport: a native `WebSocketStream` when the platform has one,
 	// otherwise the `WebSocketStream` ponyfill over a plain `WebSocket`. Either
 	// way, one API.
-	#wss?: WebSocketStreamLike;
+	#wss?: Transport;
 	#scheduler?: SendScheduler;
 	// Counts the send backlog of any transport but the ponyfill, which counts its own.
 	#backlog?: BacklogSink;
@@ -953,7 +957,7 @@ export class Session {
 	}
 
 	/** Drive the session off an opened transport, whichever way we got it. */
-	#attach(wss: WebSocketStreamLike) {
+	#attach(wss: Transport) {
 		this.#wss = wss;
 
 		wss.opened.then(
@@ -1020,11 +1024,9 @@ export class Session {
 					});
 					return;
 				}
-				// `openWebSocketStream` normalizes the native API's ArrayBuffer chunks,
-				// but a transport handed straight to the constructor or [[accept]]
-				// hasn't been through it - and Chromium's WebSocketStream yields
-				// ArrayBuffer. Normalize here so every inbound path reaches the decoder
-				// as a Uint8Array.
+				// Chromium's WebSocketStream yields ArrayBuffer, whether we dialed it or
+				// were handed it. Normalize here so every inbound path reaches the
+				// decoder as a Uint8Array.
 				this.#onData(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
 			}
 		} catch (err) {
@@ -1068,6 +1070,8 @@ export class Session {
 				this.#end({ clean: false, cause: err });
 			},
 			pending: () => this.#nextUpdate(),
+			// Draft-00 has no records, so each message carries one frame.
+			maxRecordSize: usesRecords(version) ? () => this.#maxRecordSize() : undefined,
 		});
 
 		// Exchange transport parameters before granting send credit.
@@ -1738,6 +1742,14 @@ export class Session {
 		return this.#paramsReceived ? this.#peerParams.maxRecordSize : Frame.DEFAULT_MAX_RECORD_SIZE;
 	}
 
+	/** The largest record to pack frames into: what the peer accepts, up to the most one
+	 *  STREAM frame carries, so a peer advertising more can't make a single write commit an
+	 *  unbounded backlog ahead of later, higher-priority data. */
+	#maxRecordSize(): number {
+		const budget = this.#sendFrameBudget();
+		return budget < BigInt(Frame.MAX_FRAME_SIZE) ? Number(budget) : Frame.MAX_FRAME_SIZE;
+	}
+
 	/** The largest payload we may send in one STREAM frame at `offset`.
 	 *
 	 * This respects the peer's frame budget and the send-only compatibility
@@ -1767,15 +1779,25 @@ export class Session {
 		}
 	}
 
-	/** Encode and enqueue a stream-data/fin frame, resolving once it hits the wire.
-	 *  Refuses once `signal` aborts: its listener drops only what is already queued. */
-	async #enqueueStreamFrame(streamId: bigint, frame: Frame.Data, signal?: AbortSignal) {
+	#encodeStream(frame: Frame.Data): Uint8Array {
+		const bytes = Frame.encode(frame, this.#version);
+		this.#validateRecordSize(bytes);
+		return bytes;
+	}
+
+	/** Enqueue an encoded stream-data/fin frame and those `next` returns after it, resolving
+	 *  once the last is on the socket. Refuses once `signal` aborts: its listener drops only
+	 *  what is already queued. */
+	async #enqueueStream(
+		streamId: bigint,
+		bytes: Uint8Array,
+		signal?: AbortSignal,
+		next?: () => Uint8Array | undefined,
+	) {
 		signal?.throwIfAborted();
 		const scheduler = this.#scheduler;
 		if (!scheduler) throw this.#closed ?? new Error("session not open");
-		const bytes = Frame.encode(frame, this.#version);
-		this.#validateRecordSize(bytes);
-		await scheduler.enqueueStream(streamId, bytes);
+		await scheduler.enqueueStream(streamId, bytes, next);
 	}
 
 	async #sendStreamData(
@@ -1785,30 +1807,39 @@ export class Session {
 		signal: AbortSignal,
 		stats: SendStreamStats,
 	) {
-		const streamId = id.value.value;
 		stats.bytesWritten += data.byteLength;
+		// How much of `data` the socket has, and the size of the frame queued after that.
+		let sent = 0;
+		let queued = 0;
 
-		for (let offset = 0; offset < data.byteLength; ) {
-			const remaining = BigInt(data.byteLength - offset);
-			// Size from the peer's frame budget and this frame's actual header, then
-			// apply the compatibility ceiling for released receivers.
-			const start = send.offset;
-			const payloadMax = this.#maxStreamPayload(id, start);
-			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
+		// Size from the peer's frame budget and the next frame's actual header, then
+		// apply the compatibility ceiling for released receivers.
+		const desired = () => {
+			const remaining = BigInt(data.byteLength - sent);
+			const max = this.#maxStreamPayload(id, send.offset);
+			return max < remaining ? max : remaining;
+		};
+		// The frame for the `size` bytes just claimed, which `send.offset` already counts.
+		const encode = (size: bigint) => {
+			queued = Number(size);
+			const chunk = data.subarray(sent, sent + queued);
+			return this.#encodeStream({ type: "stream", id, offset: send.offset - size, data: chunk, fin: false });
+		};
+		// The scheduler took the queued frame: count it, and queue another while credit lasts.
+		const next = () => {
+			sent += queued;
+			stats.bytesSent += queued;
+			stats.bytesAcknowledged = stats.bytesSent;
+			if (sent === data.byteLength) return undefined;
+			const size = send.tryClaim(desired(), this.#connCredit);
+			return size > 0n ? encode(size) : undefined;
+		};
 
-			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));
+		while (sent < data.byteLength) {
+			const size = await send.claim(desired(), this.#connCredit, signal);
 			// A STOP_SENDING may have reset the half while this resumed.
 			send.throwIfReset();
-			const chunk = data.subarray(offset, offset + sendable);
-			await this.#enqueueStreamFrame(
-				streamId,
-				{ type: "stream", id, offset: start, data: chunk, fin: false },
-				signal,
-			);
-
-			offset += sendable;
-			stats.bytesSent += sendable;
-			stats.bytesAcknowledged = stats.bytesSent;
+			await this.#enqueueStream(id.value.value, encode(size), signal, next);
 		}
 	}
 
@@ -1954,13 +1985,11 @@ export class Session {
 					const offset = send.finish();
 					// Routed through the stream's own queue so it stays ordered after that
 					// stream's data (not via the control lane, which would jump ahead).
-					await this.#enqueueStreamFrame(streamId, {
-						type: "stream",
-						id,
-						offset,
-						data: new Uint8Array(),
-						fin: true,
-					});
+					const data = new Uint8Array();
+					await this.#enqueueStream(
+						streamId,
+						this.#encodeStream({ type: "stream", id, offset, data, fin: true }),
+					);
 				} catch (e) {
 					// An abort during close drops the queued FIN, and WritableStream never
 					// runs `abort` once an in-flight close fails, so reset here instead.

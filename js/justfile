@@ -100,6 +100,16 @@ qmux-datagrams-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun qmux/bench/datagrams.ts
 
+# Sweep QMux stream sending over concurrent streams x payload size (median of 7 runs).
+qmux-send-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/send.ts
+
+# Sweep QMux uploads over link rate x send buffer size, for throughput against urgent-frame latency.
+qmux-upload-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/upload.ts
+
 # Sweep CMAF fragment decode over mdat bytes x declared sample count, including a hostile count.
 cmaf-bench:
     uv run --no-project python ../sh/js/install.py frozen

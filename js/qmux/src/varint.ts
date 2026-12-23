@@ -17,82 +17,89 @@ export class VarInt {
 
 	size(): number {
 		const x = this.value;
-		if (x < 2n ** 6n) return 1;
-		if (x < 2n ** 14n) return 2;
-		if (x < 2n ** 30n) return 4;
-		if (x < 2n ** 62n) return 8;
-		throw new Error("VarInt value too large");
+		if (x < 64n) return 1;
+		if (x < 16384n) return 2;
+		if (x < 1073741824n) return 4;
+		return 8;
 	}
 
-	// Append to the provided buffer
-	encode<T extends ArrayBuffer>(dst: Uint8Array<T>): Uint8Array<T> {
-		const x = this.value;
-
+	/** Write to `dst` at `offset`, returning the offset past it. The caller sizes `dst` with {@link size}. */
+	write(dst: Uint8Array, offset: number): number {
 		const size = this.size();
-		if (dst.byteOffset + dst.byteLength + size > dst.buffer.byteLength) {
-			throw new Error("destination buffer too small");
+		if (offset + size > dst.byteLength) throw new Error("destination buffer too small");
+		if (size === 8) {
+			writeUint32(dst, offset, Number(this.value >> 32n) | 0xc0000000);
+			writeUint32(dst, offset + 4, Number(this.value & 0xffffffffn));
+			return offset + 8;
 		}
-
-		const view = new DataView(dst.buffer, dst.byteOffset + dst.byteLength, size);
-
+		const x = Number(this.value);
 		if (size === 1) {
-			view.setUint8(0, Number(x));
+			dst[offset] = x;
 		} else if (size === 2) {
-			view.setUint16(0, (0b01 << 14) | Number(x), false);
-		} else if (size === 4) {
-			view.setUint32(0, (0b10 << 30) | Number(x), false);
-		} else if (size === 8) {
-			view.setBigUint64(0, (0b11n << 62n) | x, false);
+			dst[offset] = 0x40 | (x >> 8);
+			dst[offset + 1] = x;
 		} else {
-			throw new Error("VarInt value too large");
+			writeUint32(dst, offset, x | 0x80000000);
 		}
+		return offset + size;
+	}
+}
 
-		return new Uint8Array(dst.buffer, dst.byteOffset, dst.byteLength + size);
+function writeUint32(dst: Uint8Array, offset: number, x: number): void {
+	dst[offset] = x >>> 24;
+	dst[offset + 1] = x >>> 16;
+	dst[offset + 2] = x >>> 8;
+	dst[offset + 3] = x;
+}
+
+/** Reads wire values off the front of a buffer in place, so only a payload costs a view. */
+export class Cursor {
+	readonly #buffer: Uint8Array;
+	#offset = 0;
+
+	constructor(buffer: Uint8Array) {
+		this.#buffer = buffer;
 	}
 
-	static decode(buffer: Uint8Array): [VarInt, Uint8Array] {
-		if (buffer.byteLength < 1) {
+	/** The bytes left to read. */
+	get remaining(): number {
+		return this.#buffer.byteLength - this.#offset;
+	}
+
+	/** Read a varint, rejecting truncated input. */
+	varint(): bigint {
+		const buffer = this.#buffer;
+		const at = this.#offset;
+		// Past the end reads as undefined, which the size check below rejects.
+		const first = buffer[at] ?? 0;
+		const size = 1 << (first >> 6);
+		if (size > this.remaining) {
 			throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Unexpected end of buffer");
 		}
-
-		const view = new DataView(buffer.buffer, buffer.byteOffset);
-		const firstByte = view.getUint8(0);
-		const tag = firstByte >> 6;
-
-		let value: bigint;
-		let bytesRead: number;
-
-		switch (tag) {
-			case 0b00:
-				value = BigInt(firstByte & 0b00111111);
-				bytesRead = 1;
-				break;
-			case 0b01:
-				if (2 > buffer.length) {
-					throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Unexpected end of buffer");
-				}
-				value = BigInt(view.getUint16(0, false) & 0x3fff);
-				bytesRead = 2;
-				break;
-			case 0b10:
-				if (4 > buffer.length) {
-					throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Unexpected end of buffer");
-				}
-				value = BigInt(view.getUint32(0, false) & 0x3fffffff);
-				bytesRead = 4;
-				break;
-			case 0b11:
-				if (8 > buffer.length) {
-					throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Unexpected end of buffer");
-				}
-				value = view.getBigUint64(0, false) & 0x3fffffffffffffffn;
-				bytesRead = 8;
-				break;
-			default:
-				throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Invalid VarInt tag");
-		}
-
-		const remaining = new Uint8Array(buffer.buffer, buffer.byteOffset + bytesRead, buffer.byteLength - bytesRead);
-		return [new VarInt(value), remaining];
+		this.#offset = at + size;
+		if (size === 1) return BigInt(first);
+		if (size === 2) return BigInt(((first & 0x3f) << 8) | buffer[at + 1]);
+		const high = readUint32(buffer, at) & 0x3fffffff;
+		if (size === 4) return BigInt(high);
+		return (BigInt(high) << 32n) | BigInt(readUint32(buffer, at + 4));
 	}
+
+	/** Read `len` bytes as a view of the buffer, rejecting truncated input, which
+	 *  `subarray` alone would clamp to short data. A payload that outlives the
+	 *  record must not pin it. */
+	take(len: number): Uint8Array {
+		if (this.remaining < len) {
+			throw new TransportError(
+				TransportCode.FRAME_ENCODING_ERROR,
+				`frame truncated: need ${len} bytes, have ${this.remaining}`,
+			);
+		}
+		const start = this.#offset;
+		this.#offset += len;
+		return this.#buffer.subarray(start, this.#offset);
+	}
+}
+
+function readUint32(src: Uint8Array, offset: number): number {
+	return ((src[offset] << 24) | (src[offset + 1] << 16) | (src[offset + 2] << 8) | src[offset + 3]) >>> 0;
 }
