@@ -1695,12 +1695,36 @@ async fn decode_order_is_independent_of_cross_track_arrival_order() {
 
 #[tokio::test(start_paused = true)]
 async fn reordered_video_uses_decode_deadlines_but_keeps_block_pts() {
-	use crate::container::test_util::{Live, raw_frame, video_frame};
-	use hang::catalog::{AAC, AudioConfig, Container};
+	let timestamps = export_reordered(Live::avc3(), crate::codec::h264::fixtures::SPS_IPB).await;
+	assert_eq!(timestamps, [1000, 1120, 1040, 1060, 1080]);
+}
+
+/// A catalog that omits the coded size still bounds the reordering by the level, at the size the
+/// SPS carries.
+#[tokio::test(start_paused = true)]
+async fn a_level_bounds_reordering_without_a_catalog_size() {
 	let mut live = Live::avc3();
 	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
-		config.jitter = Some(std::time::Duration::from_millis(120));
+		config.codec = hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1e,
+			in_band: true,
+		}
+		.into();
+		(config.coded_width, config.coded_height) = (None, None);
+		config.framerate = None;
 	}
+	// Level 3.0 holds six pictures of this size, so every frame decodes before the audio is due.
+	let timestamps = export_reordered(live, crate::codec::h264::fixtures::SPS_NO_VUI).await;
+	assert_eq!(timestamps, [1000, 1120, 1040, 1080, 1060]);
+}
+
+/// The PTS in ms of each block exported of B-frames under `sps` on `live`, beside an audio frame
+/// at 1060.
+async fn export_reordered(mut live: Live, sps: &'static [u8]) -> Vec<i64> {
+	use crate::container::test_util::{raw_frame, sps_frame};
+	use hang::catalog::{AAC, AudioConfig, Container};
 	let mut audio = live.add_track("audio", |catalog, name| {
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
@@ -1708,7 +1732,7 @@ async fn reordered_video_uses_decode_deadlines_but_keeps_block_pts() {
 		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	for (index, timestamp) in [1000, 1120, 1040, 1080].into_iter().enumerate() {
-		live.track.write(video_frame(timestamp * 1000, index == 0)).unwrap();
+		live.track.write(sps_frame(sps, timestamp * 1000, index == 0)).unwrap();
 	}
 	audio.write(raw_frame(1_060_000, b"audio", true)).unwrap();
 	live.track.finish_in_place().unwrap();
@@ -1738,7 +1762,36 @@ async fn reordered_video_uses_decode_deadlines_but_keeps_block_pts() {
 			}
 		}
 	}
-	assert_eq!(timestamps, [1000, 1120, 1040, 1060, 1080]);
+	timestamps
+}
+
+/// A `jitter` as long as a source's 2 s fragments, on video that declares no `reorder`, holds no
+/// frame past the export's delay.
+#[tokio::test(start_paused = true)]
+async fn a_batch_jitter_holds_no_video() {
+	use crate::container::test_util::{Live, video_frame};
+	let (step, delay) = (
+		std::time::Duration::from_millis(40),
+		std::time::Duration::from_millis(100),
+	);
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.jitter = Some(std::time::Duration::from_secs(2));
+	}
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
+		.with_fragment_duration(std::time::Duration::ZERO);
+	live.track.write(video_frame(0, true)).unwrap();
+	chunk_now(&mut export).await;
+	for index in 1..100 {
+		tokio::time::advance(step).await;
+		live.track.write(video_frame(index * 40_000, false)).unwrap();
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			chunk.unwrap().unwrap();
+		}
+		// What arrived within the delay, the frame just read, and one due to go out.
+		assert!(export.buffered() <= 4, "frame {index}: {} buffered", export.buffered());
+	}
 }
 
 /// A backlog the source already holds, as after the sink stalls, goes out a frame at a time
@@ -1853,30 +1906,29 @@ async fn disabled_renditions_stay_out_of_the_header_and_idle_after_it() {
 
 /// Video whose PTS stops advancing past the reorder lookahead in an open group: the export
 /// holds no more than what arrives within the lookahead and the delay. Flat PTS waits the
-/// catalog `jitter`; PTS running backward reads as reordering up to the deepest supported.
+/// SPS's depth in time; PTS running backward reads as reordering up to the deepest supported.
 #[tokio::test(start_paused = true)]
 async fn stalled_presentation_time_keeps_the_export_bounded() {
+	use crate::codec::h264::fixtures::SPS_PYRAMID;
+	use crate::container::test_util::sps_frame;
 	use std::time::Duration;
 	let step = Duration::from_millis(20);
 	let delay = Duration::from_millis(100);
-	let jitter = Duration::from_millis(120);
+	let declared = Duration::from_millis(160);
 	let deepest = Duration::from_secs(2);
 	let flat: fn(u64) -> u64 = |_| 10_000_000;
 	let backward: fn(u64) -> u64 = |index| 10_000_000 - index * 10_000;
-	for (name, pts, lookahead) in [("flat", flat, jitter), ("backward", backward, deepest)] {
+	for (name, pts, lookahead) in [("flat", flat, declared), ("backward", backward, deepest)] {
 		let mut live = Live::avc3();
-		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
-			config.jitter = Some(jitter);
-		}
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 			.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay))
 			.with_fragment_duration(Duration::ZERO);
-		live.track.write(video_frame(pts(0), true)).unwrap();
+		live.track.write(sps_frame(SPS_PYRAMID, pts(0), true)).unwrap();
 		export.next().await.unwrap().unwrap();
 		let mut most = 0;
 		for index in 1..500 {
 			tokio::time::advance(step).await;
-			live.track.write(video_frame(pts(index), false)).unwrap();
+			live.track.write(sps_frame(SPS_PYRAMID, pts(index), false)).unwrap();
 			while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
 				chunk.unwrap().unwrap();
 			}
@@ -1892,12 +1944,11 @@ async fn stalled_presentation_time_keeps_the_export_bounded() {
 /// bound on what the decode clock holds never cuts a valid reorder short.
 #[tokio::test(start_paused = true)]
 async fn live_reordered_video_keeps_every_frame() {
+	use crate::codec::h264::fixtures::SPS_PYRAMID;
+	use crate::container::test_util::sps_frame;
 	use std::time::Duration;
 	let frame = 40_000;
 	let mut live = Live::avc3();
-	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
-		config.jitter = Some(Duration::from_millis(120));
-	}
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(
 			crate::container::Delay::default()
@@ -1910,7 +1961,7 @@ async fn live_reordered_video_keeps_every_frame() {
 	let order: Vec<u64> = (0..10u64)
 		.flat_map(|group| pyramid.map(|i| 1_000_000 + (group * 9 + i) * frame))
 		.collect();
-	live.track.write(video_frame(order[0], true)).unwrap();
+	live.track.write(sps_frame(SPS_PYRAMID, order[0], true)).unwrap();
 	export.next().await.unwrap().unwrap();
 	let mut blocks = 0;
 	let mut count = |chunk: Bytes| {
@@ -1921,7 +1972,7 @@ async fn live_reordered_video_keeps_every_frame() {
 	};
 	for (index, &pts) in order.iter().enumerate().skip(1) {
 		tokio::time::advance(Duration::from_micros(frame)).await;
-		live.track.write(video_frame(pts, index % 9 == 0)).unwrap();
+		live.track.write(sps_frame(SPS_PYRAMID, pts, index % 9 == 0)).unwrap();
 		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
 			count(chunk.unwrap().unwrap());
 		}

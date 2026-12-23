@@ -22,10 +22,6 @@ Decided 2026-12-22 (maintainer, 0.22 release audit): ✅ do NOT add an overlappi
 
 Public API: additive auto-delay configuration on `moq_mux::container::{flv,mkv,ts}::Export`. Wire: none.
 
-## Required
-
-- [Derive exporter reorder bounds without catalog jitter](/quest/0.22.0/mux-export-reorder-not-jitter.md) - exporters must stop reading catalog jitter as B-frame reorder depth before batch spans are advertised for all video and used to size export delay
-
 ## Closes
 
 - [#12942](https://github.com/moq-dev/moq/issues/12942)

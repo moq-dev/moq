@@ -28,9 +28,8 @@ pub(crate) const MAX_HELD_FRAMES: usize = (MAX_REORDER / 90_000 * MAX_PICTURE_RA
 /// How long a [`DecodeClock`] holds a frame before its slot is settled, and how early it decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bound {
-	/// Until the highest PTS read is `lookahead` ticks past the slot (the catalog `jitter`, or the
-	/// sequence header's depth at its picture period), each frame decoding at least `floor` ticks
-	/// before its slot.
+	/// Until the highest PTS read is `lookahead` ticks past the slot (the sequence header's depth
+	/// at its picture period), each frame decoding at least `floor` ticks before its slot.
 	Ticks { floor: u64, lookahead: u64 },
 	/// Until more than this many frames held follow the slot in presentation order, for a stream
 	/// that declares no timing: one reordering no more pictures than that presents no frame still
@@ -75,16 +74,14 @@ pub(crate) enum Settle {
 /// when that is more). On a source muxed that way this is its DTS, frame for frame.
 ///
 /// A frame's slot is settled once no frame still to come can be presented before it. A later
-/// frame decodes after this one, and is presented at most the `jitter` its publisher declares in
-/// the catalog after it decodes, so the slot is settled once the highest PTS read is that far
-/// past it. Frames wait here until then, as long as the reordering spans and well inside the
-/// jitter buffer's delay.
-/// Without a `jitter`, the SPS's depth at its picture period bounds it, and so does how far a
-/// frame was presented below the highest PTS read before it. With no timing at all, a count of
-/// pictures does ([`Bound::Pictures`]). A frame that still comes in below a settled slot
-/// (reordering deeper than all of those) is nudged one tick past the last DTS, so the clock
-/// stays strictly increasing until the end of the tick range, where only a publisher's bogus
-/// timestamps reach and it holds.
+/// frame decodes after this one, and is presented no longer after it decodes than the SPS's
+/// depth at its picture period allows, so the slot is settled once the highest PTS read is that
+/// far past it. Frames wait here until then, as long as the reordering spans and well inside the
+/// jitter buffer's delay. How far a frame was presented below the highest PTS read before it
+/// bounds it too. With no timing at all, a count of pictures does ([`Bound::Pictures`]). A frame
+/// that still comes in below a settled slot (reordering deeper than all of those) is nudged one
+/// tick past the last DTS, so the clock stays strictly increasing until the end of the tick range,
+/// where only a publisher's bogus timestamps reach and it holds.
 ///
 /// A source whose PTS stops advancing would hold every frame after it here, so a frame that
 /// has waited longer than its bound allows is overdue, and settled at once ([`Self::overdue`]):

@@ -187,6 +187,21 @@ impl Reorder {
 	/// holds more than 16 frames (H.264 A.3.1, HEVC A.4.2).
 	pub(crate) const MAX_DEPTH: u32 = 16;
 
+	/// What the first (base-layer) SPS in `codec`'s avcC or hvcC `description` declares.
+	fn declared(codec: &hang::catalog::VideoCodec, description: &[u8]) -> Option<Self> {
+		use hang::catalog::VideoCodec;
+
+		match codec {
+			VideoCodec::H264(_) => {
+				crate::codec::h264::sps_reorder(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+			}
+			VideoCodec::H265(_) => crate::codec::h265::sps_reorder(
+				crate::codec::h265::base_sps(&crate::codec::h265::Hvcc::parse(description).ok()?.sps).ok()??,
+			),
+			_ => None,
+		}
+	}
+
 	/// The longest a picture waits to be presented once decoded: the depth in picture periods. `None`
 	/// when nothing reorders, or no fixed rate says how long a picture lasts.
 	pub(crate) fn jitter(self) -> Option<std::time::Duration> {
@@ -214,15 +229,30 @@ impl Reorder {
 		(delay, lookahead)
 	}
 
+	/// [`Self::bound`] for a rendition read under `config` and its avcC or hvcC `description`.
+	pub(crate) fn inferred(
+		config: &hang::catalog::VideoConfig,
+		description: Option<&[u8]>,
+	) -> crate::container::decode::Bound {
+		let declared = description.and_then(|description| Self::declared(&config.codec, description));
+		let fields = description
+			.filter(|_| matches!(config.codec, hang::catalog::VideoCodec::H264(_)))
+			.and_then(|description| {
+				crate::codec::h264::sps_interlaced(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
+			})
+			.unwrap_or(false);
+		Self::bound(declared, fields, CatalogTiming::new(config))
+	}
+
 	/// How an inferred decode clock bounds the reordering of a rendition whose sequence header
 	/// declares `declared`, for one with no catalog `reorder`.
 	///
-	/// The depth at the header's picture period, or else at the catalog `framerate`, and the
-	/// catalog `jitter` bound it in time, as the publisher declares them. Without any, a picture
-	/// still reorders no deeper than the header declares, or than its level allows at its coded
-	/// size, so the clock counts that many pictures, twice as many and one more for `fields`
-	/// coded apart, which a depth in frames counts in pairs. A depth of zero reorders nothing.
-	/// With no bound at all, only the reordering the clock has seen bounds it.
+	/// The depth at the header's picture period, or else at the catalog `framerate`, bounds it in
+	/// time. Without either, a picture still reorders no deeper than the header declares, or than
+	/// its level allows at its coded size, so the clock counts that many pictures, twice as many
+	/// and one more for `fields` coded apart, which a depth in frames counts in pairs. A depth of
+	/// zero reorders nothing. With no bound at all, only the reordering the clock has seen bounds
+	/// it. The catalog `jitter` never does: it also covers batching, which reorders nothing.
 	pub(crate) fn bound(
 		declared: Option<Self>,
 		fields: bool,
@@ -231,10 +261,8 @@ impl Reorder {
 		use crate::container::decode::{Bound, MAX_REORDER};
 
 		let (floor, lookahead) = declared.map_or((0, 0), |reorder| reorder.timing(catalog.framerate));
-		let lookahead = lookahead.max(catalog.jitter.unwrap_or(0));
-		let timed = lookahead > 0 || catalog.jitter.is_some();
 		match declared.map(|reorder| reorder.depth).or(catalog.level_reorder) {
-			Some(depth) if !timed && depth > 0 => Bound::Pictures(match fields {
+			Some(depth) if lookahead == 0 && depth > 0 => Bound::Pictures(match fields {
 				true => depth.min(Self::MAX_DEPTH) * 2 + 1,
 				false => depth.min(Self::MAX_DEPTH),
 			}),
@@ -251,8 +279,6 @@ impl Reorder {
 pub(crate) struct CatalogTiming {
 	/// The `framerate`: the picture period for a sequence header that declares no fixed rate.
 	pub framerate: Option<f64>,
-	/// The `jitter` in 90 kHz ticks: the most any frame decodes before it is presented.
-	pub jitter: Option<u64>,
 	/// The deepest reordering the codec and level allow at the coded size, when they bound it
 	/// ([`max_reorder`]) and the profile has B slices: H.264 Baseline reorders nothing in practice.
 	pub level_reorder: Option<u32>,
@@ -262,9 +288,6 @@ impl CatalogTiming {
 	pub(crate) fn new(config: &hang::catalog::VideoConfig) -> Self {
 		Self {
 			framerate: config.framerate.filter(|fps| fps.is_finite() && *fps > 0.0),
-			jitter: config
-				.jitter
-				.map(|jitter| (jitter.as_nanos() * 90_000 / 1_000_000_000) as u64),
 			level_reorder: level_reorder(config)
 				.filter(|_| !matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.profile == 66)),
 		}

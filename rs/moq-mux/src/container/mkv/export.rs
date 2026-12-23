@@ -246,23 +246,8 @@ impl MkvTrack {
 		}
 		let Some(config) = &self.config else { return Ok(()) };
 		let bound = *self.reorder.get_or_insert_with(|| {
-			let description = self.source.description();
-			let declared = description.and_then(|description| match config.codec {
-				VideoCodec::H264(_) => {
-					crate::codec::h264::sps_reorder(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
-				}
-				VideoCodec::H265(_) => crate::codec::h265::sps_reorder(
-					crate::codec::h265::base_sps(&crate::codec::h265::Hvcc::parse(description).ok()?.sps).ok()??,
-				),
-				_ => None,
-			});
-			let fields = description
-				.filter(|_| matches!(config.codec, VideoCodec::H264(_)))
-				.and_then(|description| {
-					crate::codec::h264::sps_interlaced(crate::codec::h264::Avcc::parse(description).ok()?.sps.first()?)
-				})
-				.unwrap_or(false);
-			crate::codec::video::Reorder::bound(declared, fields, crate::codec::video::CatalogTiming::new(config))
+			let config = self.source.video_config(config).unwrap_or_else(|| config.clone());
+			crate::codec::video::Reorder::inferred(&config, self.source.description().map(|record| record.as_ref()))
 		});
 		loop {
 			let settle = match flush {
@@ -730,7 +715,7 @@ impl<S: Stream> Export<S> {
 					let timing_changed = track
 						.config
 						.as_ref()
-						.is_some_and(|old| old.jitter != config.jitter || old.framerate != config.framerate);
+						.is_some_and(|old| old.framerate != config.framerate);
 					track.config = Some(config.clone());
 					if timing_changed {
 						track.reorder = None;

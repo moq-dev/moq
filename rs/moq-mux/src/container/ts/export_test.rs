@@ -1023,7 +1023,7 @@ async fn export_bframe_video_authors_dts() {
 	// The exporter authored a decode timeline (the decode clock trails the PTS).
 	assert!(authored > 0, "no DTS authored for a B-frame stream");
 	// Strictly increasing (removes the `+igndts` requirement) and never after presentation
-	// (the catalog jitter bounds how far ahead the decode clock looks).
+	// (the SPS's depth bounds how far ahead the decode clock looks).
 	for (i, win) in effective.windows(2).enumerate() {
 		assert!(win[1] > win[0], "DTS not strictly increasing at frame {i}: {win:?}");
 	}
@@ -1981,16 +1981,15 @@ async fn export_pcr_wraps_below_zero_at_start() {
 	}
 }
 
-/// Every rendition decodes after the clock, not just the PCR track, whatever `jitter` each
-/// declares.
+/// Every rendition decodes after the clock, not just the PCR track, whatever reorder
+/// depth each declares.
 #[tokio::test(start_paused = true)]
 async fn export_pcr_respects_every_rendition() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
-	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap();
-	let mut make = |name: &str, jitter: Option<Duration>| {
+	let mut make = |name: &str, sps: &'static [u8]| {
 		let track = broadcast
 			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
@@ -2001,8 +2000,8 @@ async fn export_pcr_respects_every_rendition() {
 			in_band: false,
 		});
 		cfg.container = Container::Legacy;
-		cfg.description = Some(avcc.clone());
-		cfg.jitter = jitter;
+		cfg.description =
+			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
 			.modify(None)
 			.unwrap()
@@ -2011,9 +2010,9 @@ async fn export_pcr_respects_every_rendition() {
 			.insert(name.to_string(), cfg);
 		Producer::new(track, HangWire::legacy(crate::container::Kind::Data))
 	};
-	// "a" gets the lowest PID and so carries the PCR; "b" declares a 100 ms `jitter`.
-	let mut a = make("a.avc1", None);
-	let mut b = make("b.avc1", Some(Duration::from_millis(100)));
+	// "a" gets the lowest PID and so carries the PCR; "b" decodes two 25 fps frames early.
+	let mut a = make("a.avc1", SPS);
+	let mut b = make("b.avc1", SPS_PYRAMID);
 
 	let idr = [0x65u8; 32];
 	for i in 0..25u64 {
@@ -8783,8 +8782,6 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 			in_band: true,
 		});
 		cfg.container = Container::Legacy;
-		// Each DTS is an earlier frame's PTS.
-		cfg.jitter = Some(Duration::from_millis(80));
 		catalog
 			.modify(None)
 			.unwrap()
@@ -8806,8 +8803,9 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 				// ffmpeg's 1.4 s start, on a slot boundary like every fifth frame after it.
 				timestamp: Timestamp::from_micros(1_400_000 + i * 40_000).unwrap(),
 				duration: None,
+				// Each DTS is an earlier frame's PTS.
 				payload: if keyframe {
-					annexb(&[SPS, PPS, &nal])
+					annexb(&[SPS_PYRAMID, PPS, &nal])
 				} else {
 					annexb(&[&nal])
 				},
@@ -9454,8 +9452,8 @@ async fn export_pcr_is_its_byte_position_at_the_rate() {
 }
 
 // The decode clock follows the stream's reordering: its delay comes from the depth the SPS
-// declares and the reordering muxed so far, its lookahead also from the catalog `jitter`, and it
-// keeps following all three after the program tables are written.
+// declares and the reordering muxed so far, never from the catalog `jitter`, and it keeps
+// following both after the program tables are written.
 
 /// Display offsets within a group, in decode order: a closed GOP with one B-frame per reference.
 /// A B-frame lands one frame below the high-water mark.
@@ -9714,7 +9712,7 @@ fn after(a: u64, b: u64) -> bool {
 	ahead != 0 && ahead < WRAP / 2
 }
 
-/// With no `jitter`, an SPS that declares its reorder depth at a fixed frame rate sizes the
+/// An SPS that declares its reorder depth at a fixed frame rate sizes the
 /// reorder delay from the first keyframe: every B-frame decodes at or before it is presented
 /// from the start, and an exporter whose B-frames arrive behind the audio covering them renders
 /// the same bytes as one that sees each tick whole.
@@ -9889,12 +9887,13 @@ async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 	}
 }
 
-/// A `jitter` bounds how far ahead the decode clock looks, not how early it decodes: published
-/// after the program tables, it leaves the encoder's spacing alone, and the running exporter
-/// renders what a joiner that found it in its first catalog renders.
+/// A `jitter` as long as a source's 2 s fragments, on video that declares no `reorder`, says
+/// nothing of how it reorders: published after the program tables, it leaves the encoder's spacing
+/// alone, no frame is held for it past the export's 500 ms delay, and the running exporter renders
+/// what a joiner that found it in its first catalog renders.
 #[tokio::test(start_paused = true)]
-async fn jitter_published_after_the_tables_keeps_the_encoders_clock() {
-	let jitter = Duration::from_millis(80);
+async fn a_batch_jitter_leaves_the_decode_clock_alone() {
+	let jitter = Duration::from_secs(2);
 	let (runner, joiner) = export_reordered(SPS, PPS, &[], Some((2 * GOP, jitter))).await;
 	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
 	super::fixture::assert_same_packets(&runner, &joiner, keyframes[1]);
@@ -12353,6 +12352,8 @@ async fn a_follower_carries_on_into_a_return_while_it_plays_out() {
 	assert_eq!((dropped, discontinuity), (0, 0), "none late, no break");
 }
 
+use crate::codec::h264::fixtures::{SPS_IPB, SPS_PYRAMID};
+
 /// Every frame decodes no later than it presents, each after the last, and the sorted PTS in ms of
 /// those that went out, counted from `first`, the least presented.
 fn decoded_in_order(timing: &[(u64, u64)], first: u64) -> Vec<u64> {
@@ -12383,7 +12384,7 @@ fn kept(groups: &[u64], dropped: &[u64]) -> Vec<u64> {
 async fn a_return_mid_group_never_decodes_inferred_video_after_it_presents() {
 	// Three groups of an I, P, and three B-frames, 40 ms apart, in decode order.
 	let pts = [0, 160, 80, 40, 120, 200, 360, 280, 240, 320, 400, 560, 480, 440, 520];
-	let presented = decoded_in_order(&return_mid_group(&pts).await, 0);
+	let presented = decoded_in_order(&return_after(&pts, &[7], Some(SPS_PYRAMID)).await, 0);
 	for pts in [0, 40, 80, 120, 160, 200, 360, 400, 440, 480, 520, 560] {
 		assert!(presented.contains(&pts), "{pts} goes out: {presented:?}");
 	}
@@ -12398,9 +12399,9 @@ async fn a_return_mid_group_cuts_inferred_video_that_first_reorders_after_it() {
 	assert_eq!(presented, kept(&pts, &[240, 280, 360]));
 }
 
-/// The same with no catalog `jitter`, so only the timestamps bound the inferred clock's lookahead.
+/// The same with no depth in the SPS, so only the timestamps bound the inferred clock's lookahead.
 #[tokio::test(start_paused = true)]
-async fn a_return_mid_group_cuts_inferred_video_with_no_jitter() {
+async fn a_return_mid_group_cuts_inferred_video_with_no_depth() {
 	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
 	let presented = decoded_in_order(&return_after(&pts, &[7], None).await, 0);
 	for pts in [0, 40, 80, 120, 160, 200, 320, 400, 440, 480, 520, 560] {
@@ -12408,7 +12409,7 @@ async fn a_return_mid_group_cuts_inferred_video_with_no_jitter() {
 	}
 }
 
-/// Leaving with no catalog `jitter` after the clock gave out a P-frame but held the B-frames
+/// Leaving with no depth in the SPS after the clock gave out a P-frame but held the B-frames
 /// before it settles them on the way out, past the P-frame's DTS: those are checked as a return's
 /// would be, so they cut the group there, and the next group recovers.
 #[tokio::test(start_paused = true)]
@@ -12488,13 +12489,16 @@ async fn an_unselected_track_reselected_mid_group_never_decodes_after_it_present
 }
 
 /// A reorder that shows only after the return, with every frame read above the last DTS given out:
-/// the clock gives PTS 320 the slot at 280, which leaves PTS 280 none at or below it, so 280 cuts
-/// the rest of the group.
+/// with no depth in the SPS, the clock gives PTS 320 its own slot before PTS 280 is read, which
+/// leaves PTS 280 none at or below it, so 280 cuts the rest of the group. An SPS that declares the
+/// depth leaves it one, so every frame goes out.
 #[tokio::test(start_paused = true)]
 async fn a_return_mid_group_cuts_a_reorder_that_shows_later() {
 	let pts = [0, 40, 80, 120, 160, 200, 240, 320, 280, 440, 480, 520, 560, 600, 640];
-	let presented = decoded_in_order(&return_after(&pts, &[7], Some(Duration::from_millis(160))).await, 0);
-	assert_eq!(presented, kept(&pts, &[280, 440]));
+	for (sps, dropped) in [(None, &[280, 440][..]), (Some(SPS_IPB), &[])] {
+		let presented = decoded_in_order(&return_after(&pts, &[7], sps).await, 0);
+		assert_eq!(presented, kept(&pts, dropped));
+	}
 }
 
 /// A second return before the next keyframe keeps the cut: the group's tail read after it never
@@ -12502,7 +12506,7 @@ async fn a_return_mid_group_cuts_a_reorder_that_shows_later() {
 #[tokio::test(start_paused = true)]
 async fn a_cut_holds_across_a_second_return() {
 	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
-	let presented = decoded_in_order(&return_after(&pts, &[7, 9], Some(Duration::from_millis(160))).await, 0);
+	let presented = decoded_in_order(&return_after(&pts, &[7, 9], Some(SPS_IPB)).await, 0);
 	assert_eq!(presented, kept(&pts, &[240, 280, 360]));
 }
 
@@ -12531,7 +12535,7 @@ async fn a_return_into_a_joined_open_gop_trims_only_its_leading_pictures() {
 	let pts = [
 		480, 400, 440, 560, 520, 600, 640, 680, 720, 760, 800, 840, 880, 920, 960,
 	];
-	let presented = decoded_in_order(&return_after(&pts, &[2], Some(Duration::from_millis(160))).await, 480);
+	let presented = decoded_in_order(&return_after(&pts, &[2], Some(SPS_IPB)).await, 480);
 	assert_eq!(presented, kept(&pts, &[400, 440]));
 }
 
@@ -12544,33 +12548,32 @@ async fn a_return_mid_group_keeps_inferred_video_that_never_reorders() {
 	assert_eq!(presented, pts, "every frame goes out once");
 }
 
-/// Publish three groups of five H.264 frames at `pts` ms in decode order, with a 160 ms `jitter`
-/// and no `reorder`, the same identity leaving and returning after the second group's first two
+/// Publish three groups of five H.264 frames at `pts` ms in decode order, under an SPS that
+/// declares a depth of one at 25 fps and no catalog `reorder`, the same identity leaving and returning after the second group's first two
 /// frames, and return each video PES's (PTS, DTS) the follower exported.
 async fn return_mid_group(pts: &[u64]) -> Vec<(u64, u64)> {
-	return_after(pts, &[7], Some(Duration::from_millis(160))).await
+	return_after(pts, &[7], Some(SPS_IPB)).await
 }
 
-/// [`return_mid_group`], the route going after each of the first `leaves` frames, under `jitter`.
-async fn return_after(pts: &[u64], leaves: &[usize], jitter: Option<Duration>) -> Vec<(u64, u64)> {
-	return_with(pts, leaves, jitter, false).await
+/// [`return_mid_group`], the route going after each of the first `leaves` frames, under `sps`, or one that
+/// declares no reordering.
+async fn return_after(pts: &[u64], leaves: &[usize], sps: Option<&'static [u8]>) -> Vec<(u64, u64)> {
+	return_with(pts, leaves, sps, false).await
 }
 
 /// [`return_after`], the publisher first aborting the open group on the way out when `abort`.
-async fn return_with(pts: &[u64], leaves: &[usize], jitter: Option<Duration>, abort: bool) -> Vec<(u64, u64)> {
+async fn return_with(pts: &[u64], leaves: &[usize], sps: Option<&'static [u8]>, abort: bool) -> Vec<(u64, u64)> {
 	let origin = crate::source::produce_origin();
 	let route = moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
 	let rendition = |route: &moq_net::origin::Route, catalog: &mut crate::catalog::Producer<()>| {
 		let track = h264_rendition(&mut route.broadcast().clone(), catalog, "v.avc1");
 		// No `reorder` depth: the export infers the decode clock.
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("v.avc1")
-			.unwrap()
-			.jitter = jitter;
+		if let Some(sps) = sps {
+			let mut catalog = catalog.modify(None).unwrap();
+			let config = catalog.video.renditions.get_mut("v.avc1").unwrap();
+			config.description =
+				Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap());
+		}
 		track
 	};
 	let write = |track: &mut Producer<HangWire>, index: usize| {
@@ -13090,28 +13093,25 @@ async fn a_backlog_stays_in_the_source_until_due() {
 
 /// Video whose PTS stops advancing past the reorder lookahead in an open group: the export
 /// holds no more than what arrives within the lookahead and the delay. Flat PTS waits the
-/// catalog `jitter`; PTS running backward reads as reordering up to the deepest supported.
+/// SPS's depth in time; PTS running backward reads as reordering up to the deepest supported.
 #[tokio::test(start_paused = true)]
 async fn stalled_presentation_time_keeps_the_export_bounded() {
-	use crate::container::test_util::{Live, video_frame};
+	use crate::container::test_util::{Live, sps_frame};
 
 	let step = Duration::from_millis(20);
 	let delay = Duration::from_millis(100);
-	let jitter = Duration::from_millis(120);
+	let declared = Duration::from_millis(160);
 	let deepest = Duration::from_secs(2);
 	let flat: fn(u64) -> u64 = |_| 10_000_000;
 	let backward: fn(u64) -> u64 = |index| 10_000_000 - index * 10_000;
-	for (name, pts, lookahead) in [("flat", flat, jitter), ("backward", backward, deepest)] {
+	for (name, pts, lookahead) in [("flat", flat, declared), ("backward", backward, deepest)] {
 		let mut live = Live::avc3();
-		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
-			config.jitter = Some(jitter);
-		}
 		let mut export = open_export(live.source().await, delay).await.unwrap();
-		live.track.write(video_frame(pts(0), true)).unwrap();
+		live.track.write(sps_frame(SPS_PYRAMID, pts(0), true)).unwrap();
 		let mut most = 0;
 		for index in 1..500 {
 			tokio::time::advance(step).await;
-			live.track.write(video_frame(pts(index), false)).unwrap();
+			live.track.write(sps_frame(SPS_PYRAMID, pts(index), false)).unwrap();
 			poll_frames(&mut export);
 			most = most.max(export.buffered());
 		}
