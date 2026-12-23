@@ -884,6 +884,24 @@ impl TrackState {
 		}
 	}
 
+	/// What this track says of `gap`, a run of keys between two that a reader settled.
+	pub(super) fn judge_gap(&self, gap: &ops::Range<u64>) -> Gap {
+		// A verdict still held reaches the reader through its drop scan, and a group lost unread
+		// or dropped by the subscription alone is asked for again.
+		if self.data.lookup.range(gap.clone()).next().is_some()
+			|| self.data.eviction.lost.holds(gap.start..=gap.end - 1)
+			|| (self.data.drops.cover(gap.start)).is_some_and(|run| gap.end <= run.end)
+		{
+			return Gap::Held;
+		}
+		// Without a handle to create it, a track's own publisher never fills a start it passed.
+		let filled = self.data.upstream.anchors.received() || (self.final_key().is_none() && self.fills_fetches());
+		match !filled || self.data.production.arrivals.covers(gap.clone()) {
+			true => Gap::Given,
+			false => Gap::Open,
+		}
+	}
+
 	/// Skip `groups`, replacing any drop of them, final or stale: "never produced" is the most
 	/// authoritative verdict on a key. A reader a drop already ended stays ended, and a relay
 	/// forwards the skip over the drop it reported. A cached group no copy finished whole (one

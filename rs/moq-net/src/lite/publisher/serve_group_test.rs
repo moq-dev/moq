@@ -8682,3 +8682,44 @@ async fn lite07_frame_resume_interop() {
 		assert!(frame == payload);
 	}
 }
+
+/// A subscription whose track never accounts for the starts between its groups ends with a
+/// retryable error past the reader's limit, on served groups and, while a group waits for stream
+/// credit and no group is read, on the drops it forwards alone.
+#[kio::test]
+async fn unnamed_gaps_past_the_limit_end_the_subscription() {
+	let limit = crate::ledger::MAX_RUNS as u64;
+	for credit in [true, false] {
+		let gate = kio::Producer::new(credit);
+		let track = track_producer("test");
+		track.received();
+		track.proven();
+		let subscriber = track.subscribe(track::Subscription::default().with_max(None));
+		let (mut run, mut writer, _) = lite07_run(SinkSession::gated_open_uni(gate.consume()), subscriber);
+		let mut ended = None;
+		for n in 0..2 * limit {
+			let key = 2 * n;
+			match credit || n == 0 {
+				true => {
+					let frame = Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+					track.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+				}
+				false => track.drop_groups(key..key + 1),
+			}
+			ended = loop {
+				match run.poll_step(&mut writer, &kio::Waiter::noop()) {
+					Poll::Ready(Ok(ControlFlow::Continue(()))) => kio::clock::sim::yield_now().await,
+					Poll::Ready(Ok(ControlFlow::Break(()))) => panic!("credit={credit}: ended cleanly"),
+					Poll::Ready(Err(err)) => break Some((n, err)),
+					Poll::Pending => break None,
+				}
+			};
+			if ended.is_some() {
+				break;
+			}
+		}
+		let (n, err) = ended.unwrap_or_else(|| panic!("credit={credit}: the subscription never ended"));
+		assert!(err.transient(), "credit={credit}: {err}");
+		assert!(n >= limit, "credit={credit}: ended after {n} groups");
+	}
+}

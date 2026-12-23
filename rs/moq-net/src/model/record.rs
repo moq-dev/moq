@@ -11,6 +11,8 @@ use super::delivered::Delivered;
 use super::skipped::Skipped;
 use super::subscription::{Accounted, Cover, minus};
 use super::track::Hole;
+use crate::ledger::MAX_RUNS;
+use crate::{Error, StreamError};
 
 /// Heap a record keeps per run: its widest entry, doubled for half-full `BTreeMap` nodes as
 /// the cache's own overheads are. Billed to the pool, so a peer fragmenting what a reader
@@ -20,6 +22,10 @@ pub(super) const RUN_OVERHEAD: u64 = 2 * size_of::<(Range<u64>, Pending)>() as u
 /// Runs a reporting reader's record holds before it folds what can never change without a
 /// debt, so an unpressed pool still bounds a long-lived reader.
 const FOLD_RUNS: u64 = 64;
+
+/// [`Gap::Open`] gaps between the keys a reader settled past which it ends. A publisher that names
+/// what it skips leaves none.
+pub(super) const MAX_GAPS: usize = MAX_RUNS;
 
 /// One reader's record of every key it settled, as runs.
 #[derive(Default)]
@@ -54,9 +60,42 @@ pub(crate) struct Record {
 	/// Run count at which a reporting reader next folds what can never change without a debt
 	/// (twice what the last such fold left, so a record that cannot fold pays O(1) amortized).
 	fold_at: u64,
+	/// Settles under a debt left before the next fold for it: one per [`FOLD_RUNS`] runs the last
+	/// such fold walked, so a debt no fold can pay costs each settle a bounded walk.
+	fold_wait: u64,
+	/// Whether the reader is still within [`MAX_GAPS`].
+	room: Room,
 	/// Conservative hint that `reported` may hold a `Report::Stale` entry, letting hot reads
 	/// skip scanning `reported` when none exists.
 	stale_reports: bool,
+}
+
+/// What a reader's track says of a gap between two keys the reader settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gap {
+	/// Nothing accounts for it: a group may still land there, so no fold closes it.
+	Open,
+	/// The reader gave it up, or the track accounted for it, forgot the verdict before the reader
+	/// heard it, and has no fill to ask: nothing more is owed.
+	Given,
+	/// Held for the reader elsewhere: a group it has yet to read or ask a fill for, or a verdict
+	/// it has yet to report.
+	Held,
+}
+
+/// Whether a reader's record is within [`MAX_GAPS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+	/// It was when last counted. The gaps are counted again once it holds this many runs.
+	Within { count_at: usize },
+	/// It passed the limit, which ends the reader for good.
+	Exceeded,
+}
+
+impl Default for Room {
+	fn default() -> Self {
+		Self::Within { count_at: MAX_GAPS }
+	}
 }
 
 /// A run a reader has yet to report, and whether it was copied from the track's runs, which a
@@ -367,9 +406,10 @@ impl Record {
 	/// left its readers, pay what it can by folding what it settled for good into its floor.
 	/// Without one, past [`FOLD_RUNS`], fold only what can never change (see [`Fold::Immutable`]).
 	///
-	/// A record is its reader's owed gaps, not cached media, so it never ends its reader:
+	/// A record is its reader's owed gaps, not cached media, so a debt never ends its reader:
 	/// what is left after both is owed for a moment, a drop not reported yet or a miss still
-	/// asked, or lies in the ranges the reader asks for now.
+	/// asked, or lies in the ranges the reader asks for now. Only more than [`MAX_GAPS`] open
+	/// gaps do (see [`Self::judge_gaps`]).
 	///
 	/// Call with no track lock held: a growing bill settles the track's debt.
 	#[cfg(test)]
@@ -419,14 +459,19 @@ impl Record {
 		let full_compact = non_reporting && self.delivered.runs() >= threshold;
 		let tail_candidate = non_reporting && !full_compact && reader.handed.is_some() && self.delivered.runs() >= 2;
 		let immutable = !owed && !self.reported.is_empty() && self.runs() >= self.fold_at.max(FOLD_RUNS);
-		if !owed && !moved && !full_compact && !tail_candidate && !immutable {
+		let pays = owed && self.fold_wait == 0;
+		if owed && !pays {
+			self.fold_wait -= 1;
+		}
+		if !pays && !moved && !full_compact && !tail_candidate && !immutable {
 			return;
 		}
 		let mut folded = Vec::new();
 		if moved {
 			folded.extend(self.retire(&reader, &*beside));
 		}
-		if owed {
+		if pays {
+			self.fold_wait = (self.runs() + beside.runs()) / FOLD_RUNS;
 			folded.extend(self.fold(&reader, &*beside, Fold::Debt));
 		} else if immutable {
 			folded.extend(self.fold(&reader, &*beside, Fold::Immutable));
@@ -460,6 +505,74 @@ impl Record {
 		self.fold_at = self.fold_at.min(self.runs().saturating_mul(2));
 		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
 		self.bill.as_mut().expect("opened above").set(bytes);
+	}
+
+	/// Whether the record grew enough since its gaps were last counted that they may be past
+	/// [`MAX_GAPS`] now: the caller then looks each of [`Self::gaps`] up for [`Self::judge_gaps`].
+	pub(super) fn crowded(&self) -> bool {
+		match self.room {
+			Room::Within { count_at } => self.runs() > count_at as u64,
+			Room::Exceeded => false,
+		}
+	}
+
+	/// The gaps between the keys this record holds anything of, lowest first, each [`Gap::Open`]
+	/// until looked up.
+	pub(super) fn gaps(&self) -> Vec<(Range<u64>, Gap)> {
+		let end = [
+			self.delivered.end(),
+			self.reported.last_range_value().map(|(run, _)| run.end),
+		]
+		.into_iter()
+		.flatten()
+		.max();
+		let (Some(start), Some(end)) = (self.lowest_settled(self.floor), end) else {
+			return Vec::new();
+		};
+		if start >= end {
+			return Vec::new();
+		}
+		(self.delivered.gaps(start..end))
+			.flat_map(|gap| self.reported.gaps(&gap).collect::<Vec<_>>())
+			.flat_map(|gap| self.pending.gaps(&gap).collect::<Vec<_>>())
+			.flat_map(|gap| self.written_off.gaps(&gap).collect::<Vec<_>>())
+			.flat_map(|gap| self.skipped.gaps(gap.start..=gap.end - 1))
+			.map(|gap| (*gap.start()..*gap.end() + 1, Gap::Open))
+			.collect()
+	}
+
+	/// Settle each of `gaps` that is [`Gap::Given`], as a drop to report when the reader
+	/// `reports`, and end the reader once more than [`MAX_GAPS`] are [`Gap::Open`]. Otherwise
+	/// they are counted again only once the record could hold that many: no sooner than a quarter
+	/// larger, so counting costs O(1) amortized per run.
+	pub(super) fn judge_gaps(&mut self, gaps: Vec<(Range<u64>, Gap)>, reports: bool) {
+		let mut open = 0;
+		for (gap, is) in gaps {
+			match is {
+				Gap::Open => open += 1,
+				Gap::Given if reports => self.pending.insert(gap, Pending::own(Hole::Drop)),
+				Gap::Given => self.delivered.compact_skip(gap),
+				Gap::Held => {}
+			}
+		}
+		let runs = self.runs() as usize;
+		self.room = match MAX_GAPS.checked_sub(open) {
+			Some(left) => Room::Within {
+				count_at: runs + left.max(runs / 4),
+			},
+			None => Room::Exceeded,
+		};
+	}
+
+	/// End the reader, as a route copy it reads through passed [`MAX_GAPS`].
+	pub(super) fn exceed(&mut self) {
+		self.room = Room::Exceeded;
+	}
+
+	/// Why this record ended its reader, if it did: the reader gave up its own bookkeeping, not
+	/// the route or the track, so the same source may serve a fresh subscription.
+	pub(super) fn exceeded(&self) -> Option<Error> {
+		(self.room == Room::Exceeded).then_some(Error::Stream(StreamError::Cancel))
 	}
 
 	/// Retire the gaps the reader's ranges left behind, which nothing settles while they stay

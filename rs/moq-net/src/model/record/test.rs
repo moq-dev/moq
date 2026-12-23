@@ -1546,3 +1546,71 @@ fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
 	assert_eq!(record.reported.get(&3), Some(&Report::Stale(narrow)));
 	assert_eq!(record.reported.get(&7), None);
 }
+
+/// A debt no fold can pay, on a record whose stretches never merge, costs each settle a bounded
+/// walk however long the record grows; once the record can pay it, a fold follows.
+#[test]
+fn an_unpayable_debt_walks_a_bounded_record_per_settle() {
+	use std::cell::Cell;
+
+	/// Holds nothing, and counts the keys a walk looks up in it.
+	#[derive(Default)]
+	struct Walked(Cell<u64>);
+	impl Beside for Walked {
+		fn runs(&self) -> u64 {
+			0
+		}
+		fn given_up_end(&self, _key: u64) -> Option<u64> {
+			self.0.set(self.0.get() + 1);
+			None
+		}
+		fn next_held(&self, _key: u64) -> Option<u64> {
+			None
+		}
+		fn forget(&mut self, _folded: Range<u64>) {}
+	}
+
+	const GROUPS: u64 = 4_000;
+	let (pool, track) = account();
+	let mut record = Record::default();
+	let mut walked = Walked::default();
+	let mut settle = |record: &mut Record| {
+		owe(&track, pool.used().max(RUN_OVERHEAD));
+		record.settle(|| track.clone(), &mut walked, Standing::default());
+		walked.0.get()
+	};
+	let mut total = 0;
+	for n in 1..=GROUPS {
+		record.delivered.insert(2 * n);
+		total = settle(&mut record);
+	}
+	assert!(
+		total <= GROUPS * 4 * FOLD_RUNS,
+		"{total} lookups over {GROUPS} settles of {} runs",
+		record.runs()
+	);
+
+	record.tell(0..2 * GROUPS + 1, Report::Final);
+	for _ in 0..=GROUPS / FOLD_RUNS {
+		settle(&mut record);
+	}
+	assert_eq!(record.runs(), 0, "all of it folded once it could");
+}
+
+/// The gaps of a record are the keys between those it settled that nothing in it names,
+/// whichever way the rest were settled.
+#[test]
+fn gaps_are_what_no_run_names() {
+	let mut record = Record::default();
+	assert_eq!(record.gaps(), []);
+	record.delivered.insert(100);
+	assert_eq!(record.gaps(), [], "nothing lies between one run");
+	record.tell(110..112, Report::Final);
+	record.pending.insert(101..103, Pending::own(Hole::Drop));
+	record.skipped.insert(105, Duration::from_secs(1));
+	record.written_off.insert(107..108);
+	assert_eq!(
+		record.gaps(),
+		[(103..105, Gap::Open), (106..107, Gap::Open), (108..110, Gap::Open)]
+	);
+}

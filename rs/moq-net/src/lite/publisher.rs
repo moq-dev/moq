@@ -5976,6 +5976,10 @@ impl TrackRun {
 			self.recover(Vec::new());
 		}
 		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
+		// Here too, as a group waiting for stream credit holds back the read that reports it.
+		if let Some(err) = self.track.exceeded() {
+			return Poll::Ready(Err(err));
+		}
 		if self.skip_spanned(writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}

@@ -31794,3 +31794,160 @@ fn reuse_ignores_provisional_fill_info() {
 		assert!(events.is_empty(), "{events:?}");
 	}
 }
+
+/// Read and report every group of a received feed whose groups sit two starts apart, naming the
+/// start between each two when `named`, until the reader fails. Returns how many it read, the most
+/// runs its record billed, and why it ended.
+#[cfg(feature = "async")]
+fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>) {
+	let (producer, pool) = pooled_producer(1 << 14);
+	producer.received();
+	producer.proven();
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(None));
+	let mut most = 0;
+	for n in 0..groups {
+		let key = 2 * n;
+		let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+		if named {
+			producer.skip_groups(key + 1..key + 2);
+		}
+		match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, key),
+			Poll::Ready(Err(err)) => return (n, most, Some(err)),
+			_ => panic!("group {key} is unread"),
+		}
+		subscriber.record_mut().tell(key..key + 1, Report::Final);
+		drained_drops(&mut subscriber);
+		most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
+	}
+	(groups, most, None)
+}
+
+/// A reader whose publisher never accounts for the starts between its groups ends with a
+/// retryable error once it remembers more such gaps than its limit, so its record stays
+/// bounded; one whose publisher names them reads on.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_past_the_limit_end_a_reader() {
+	let limit = super::super::record::MAX_GAPS as u64;
+	let (read, most, err) = read_every_other_start(2 * limit, false);
+	let err = err.expect("the reader ends");
+	assert!(err.transient(), "{err} is worth asking the same source again");
+	assert!((limit..=limit + limit / 4).contains(&read), "ended after {read} groups");
+	assert!(most <= 3 * limit, "the record grew to {most} runs");
+
+	let (read, most, err) = read_every_other_start(2 * limit, true);
+	assert_eq!((read, err.is_none()), (2 * limit, true));
+	assert!(most <= 200, "the record grew to {most} runs");
+}
+
+/// A backlog longer than both the reader's limit and the skips its track retains is read whole, in
+/// either order, whether or not the reader reports drops or an upstream has yet to answer its fills: the cache accounts for each group still
+/// unread, and the track for each skip it forgot.
+#[test]
+#[cfg(feature = "async")]
+fn a_long_backlog_leaves_no_open_gap() {
+	// Past the limit by more than a count may lag, and by the skips the track retains.
+	let groups = super::super::record::MAX_GAPS as u64 * 7 / 4;
+	let (producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	for n in 0..groups {
+		let frame = Frame::new(Timestamp::from_millis(2 * n).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(2 * n + 1).unwrap();
+		producer.skip_groups(2 * n + 1..2 * n + 2);
+	}
+	for (order, fills, reports) in [
+		(Order::Descending, false, true),
+		(Order::Ascending, false, false),
+		(Order::Descending, true, false),
+	] {
+		let _unanswered = fills.then(|| producer.requests());
+		let mut subscriber =
+			producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest).with_order(order)]));
+		let mut read = 0;
+		loop {
+			// One drop a group, as a publisher forwards them.
+			if reports {
+				let _ = subscriber.poll_drop(&kio::Waiter::noop());
+			}
+			match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(group))) => {
+					if reports {
+						(subscriber.record_mut()).tell(group.start..group.start + 1, Report::Final);
+					}
+					read += 1;
+				}
+				Poll::Pending => break,
+				Poll::Ready(res) => panic!(
+					"{order:?} fills={fills} reports={reports}: ended after {read} groups: {:?}",
+					res.err()
+				),
+			}
+		}
+		assert_eq!(read, groups, "{order:?} fills={fills} reports={reports}");
+	}
+}
+
+/// A backlog of groups with nothing named between them ends its reader too, whether or not its
+/// upstream ever answers a fill for them.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_in_a_backlog_end_its_reader() {
+	let groups = 3 * super::super::record::MAX_GAPS as u64;
+	let (mut producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	let _unanswered = producer.requests();
+	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest)]));
+	producer.start_at(2 * groups).unwrap();
+	for n in 0..groups {
+		let frame = Frame::new(Timestamp::from_millis(2 * n).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(2 * n + 1).unwrap();
+	}
+	let mut read = 0;
+	let err = loop {
+		let _ = subscriber.poll_drop(&kio::Waiter::noop());
+		match subscriber.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(_))) => read += 1,
+			Poll::Ready(Err(err)) => break err,
+			_ => panic!(
+				"the reader never ended: {read} groups, {} runs",
+				subscriber.record().runs()
+			),
+		}
+	};
+	assert!(err.transient(), "{err}");
+	assert!(read < groups, "ended after {read} groups");
+}
+
+/// The track accounts for a gap only once nothing there is still owed: a group evicted unread, or
+/// one its subscription alone dropped, is asked for again, and a verdict it holds is reported.
+#[test]
+#[cfg(feature = "async")]
+fn a_gap_is_given_only_once_nothing_there_is_owed() {
+	let (producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	producer.proven();
+	for key in [0, 10] {
+		let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+		producer.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+	}
+	producer.skip_groups(1..3);
+	let mut state = producer.state.write().ok().unwrap();
+	let now = state.cache.pool().now_wall();
+	state.data.production.arrivals.account(3..9, now);
+	state.data.eviction.lost.evicted(5, now, 1);
+	state.data.eviction.lost.dropped(7..8, now);
+	for (gap, is) in [
+		(1..3, Gap::Held),
+		(3..5, Gap::Given),
+		(5..6, Gap::Held),
+		(7..8, Gap::Held),
+		(9..10, Gap::Open),
+		(10..11, Gap::Held),
+	] {
+		assert_eq!(state.judge_gap(&gap), is, "{gap:?}");
+	}
+}

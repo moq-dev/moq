@@ -642,6 +642,11 @@ impl Misses {
 		!groups.is_empty() && self.wanted.overlaps(groups)
 	}
 
+	/// Whether this reader gave up all of `gap` for good.
+	pub(super) fn gave_up(&self, gap: &ops::Range<u64>) -> bool {
+		!self.stale.overlaps(gap) && self.given_up.get(&gap.start).is_some_and(|run| gap.end <= run.end)
+	}
+
 	/// The lowest key asked and not answered yet.
 	pub fn lowest_wanted(&self) -> Option<u64> {
 		self.wanted.iter().next().map(|run| run.start)
@@ -3375,7 +3380,6 @@ impl Lost {
 	}
 
 	/// Whether it holds an entry for any key in `groups`, expired or not.
-	#[cfg(test)]
 	pub fn holds(&self, groups: ops::RangeInclusive<u64>) -> bool {
 		let run = *groups.start()..groups.end().saturating_add(1);
 		self.keys.range(groups).next().is_some() || self.dropped.overlaps(&run)

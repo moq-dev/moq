@@ -11056,3 +11056,115 @@ fn mirrored_tallies_match_a_walk() {
 		assert_eq!(mirrored.policy(), track::Policy::of(ranges), "step {step}");
 	}
 }
+
+/// A front's reader ends with a retryable error once its route leaves more starts between its
+/// groups unnamed than a reader may remember, and a new subscription reads on.
+#[test]
+#[cfg(feature = "async")]
+fn unnamed_gaps_past_the_limit_end_a_front_reader() {
+	let limit = crate::model::record::MAX_GAPS as u64;
+	let routes = Producer::new();
+	let logical = track::RouteRequest::new(Arc::new(broadcast::Info::default()), "test", routes.consume())
+		.accept(crate::track::Info::timed());
+	let source = track::Producer::new(
+		Arc::new(broadcast::Info::default()),
+		"test",
+		crate::track::Info::timed(),
+	);
+	source.received();
+	source.proven();
+	routes.serve(source.consume());
+	let subscribe = || match logical
+		.consume()
+		.subscribe(Subscription::default().with_max(None))
+		.poll_ok(&kio::Waiter::noop())
+	{
+		Poll::Ready(Ok(sub)) => sub,
+		_ => panic!("logical subscription should resolve"),
+	};
+	let write = |key| {
+		let frame = Frame::new(ts(key), &b"x"[..]);
+		source.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+	};
+	let mut sub = subscribe();
+	let mut ended = None;
+	for n in 0..2 * limit {
+		write(2 * n);
+		match sub.poll_recv_group(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, 2 * n),
+			Poll::Ready(Err(err)) => {
+				ended = Some((n, err));
+				break;
+			}
+			_ => panic!("group {n} is unread"),
+		}
+	}
+	let (n, err) = ended.expect("the reader ends");
+	assert!(n > limit, "ended after {n} groups");
+	assert!(err.transient(), "{err}");
+
+	let mut again = subscribe();
+	assert!(matches!(
+		again.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(group))) if group.start == 2 * n
+	));
+	write(2 * n + 2);
+	assert!(matches!(
+		again.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(group))) if group.start == 2 * n + 2
+	));
+}
+
+/// Only the serving copy accounts for a gap: once a route failed over, what the old copy counted
+/// as accounted for stays open for the new route to deliver.
+#[test]
+#[cfg(feature = "async")]
+fn only_the_serving_copy_accounts_for_a_gap() {
+	use crate::model::record::Gap;
+	let routes = Producer::new();
+	let logical = track::RouteRequest::new(Arc::new(broadcast::Info::default()), "test", routes.consume())
+		.accept(crate::track::Info::timed());
+	let source = || {
+		let source = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		source.received();
+		source.proven();
+		for key in [0, 10] {
+			let frame = Frame::new(ts(key), &b"x"[..]);
+			source.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+		}
+		source
+	};
+	let first = source();
+	// Skips past what a track retains leave the lowest accounted for, with no verdict held.
+	let last = 100 + 4 * track::MAX_FINAL_RUNS as u64;
+	first.skip_groups(5..6);
+	for key in (100..last).step_by(2) {
+		first.skip_groups(key..key + 1);
+	}
+	routes.serve(first.consume());
+	let mut sub = match logical
+		.consume()
+		.subscribe(Subscription::default().with_max(None))
+		.poll_ok(&kio::Waiter::noop())
+	{
+		Poll::Ready(Ok(sub)) => sub,
+		_ => panic!("logical subscription should resolve"),
+	};
+	let look = |sub: &track::Subscriber| {
+		let mut gaps = [(5..6, Gap::Open)];
+		sub.look_up_gaps(&mut gaps);
+		gaps[0].1
+	};
+	let _ = recv(&mut sub);
+	assert_eq!(look(&sub), Gap::Given);
+
+	let second = source();
+	routes.serve(second.consume());
+	let _newer = second.create_group(Frame::new(ts(20), &b"x"[..])).unwrap();
+	assert_eq!(recv(&mut sub).start, 20);
+	assert_eq!(look(&sub), Gap::Open);
+}
