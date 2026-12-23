@@ -46,6 +46,10 @@ use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::{ExportSource, Frame};
 use moq_net::stats::Bill;
 
+/// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
+/// declares, for network variation and uneven polling.
+const MARGIN: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Before the header, unbind every track the catalog no longer lists (removed, or disabled) or
 /// moved to another track, so the header declares only what the snapshot offers. A single-track
 /// stream also follows the best rendition, so a snapshot that lacks it doesn't fix the pick.
@@ -153,6 +157,8 @@ pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,
 	delay: crate::container::Delay,
+	/// The catalog sizes [`Self::delay`] until the header goes out.
+	auto: bool,
 	/// Frames as tags, encoded only once released.
 	jitter: crate::jitter::Buffer<(u8, usize), Tag>,
 	/// Emit every rendition as an enhanced-RTMP multitrack track, rather than only
@@ -167,6 +173,7 @@ pub struct Export<S: Stream> {
 	/// The latest catalog, where a track that ended after the header finds a rendition to
 	/// continue on.
 	listed: Catalog,
+	disabled: crate::container::auto::Disabled,
 	/// Renditions a track left after theirs ended, never picked again while still listed.
 	replaced: std::collections::HashSet<String>,
 	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
@@ -336,6 +343,17 @@ impl FlvTrack {
 	/// Nothing more is read under this track's own rendition: it ended or failed.
 	fn finished(&self) -> bool {
 		!matches!(self.read, Read::Live)
+	}
+
+	/// Whether the track ended with nothing yet to continue it, or `None` where it owes the output
+	/// nothing. A failed track keeps waiting for a rendition to continue it.
+	fn ended(&self, disabled: &crate::container::auto::Disabled) -> Option<bool> {
+		match self.read {
+			_ if disabled.contains(&self.name) => None,
+			Read::Omitted => None,
+			Read::Live | Read::Lost | Read::Finished { trial: Some(_) } => Some(false),
+			Read::Finished { trial: None } => Some(true),
+		}
 	}
 
 	/// Start a group: queue the last one's frames, settled by `arrived`, the keyframe's arrival,
@@ -519,12 +537,14 @@ impl<S: Stream> Export<S> {
 			source,
 			catalog: Some(catalog),
 			delay: crate::container::Delay::default(),
+			auto: false,
 			jitter: crate::jitter::Buffer::new(std::time::Duration::ZERO),
 			multitrack: false,
 			video: Vec::new(),
 			audio: Vec::new(),
 			header_emitted: false,
 			listed: Catalog::default(),
+			disabled: Default::default(),
 			replaced: Default::default(),
 			shift: 0,
 			rotation: Default::default(),
@@ -545,9 +565,32 @@ impl<S: Stream> Export<S> {
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	/// Whatever the delay, video that may reorder waits until its decode order settles.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
+		self.auto = false;
 		self.delay = delay;
-		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
+		self.jitter = self.jitter.resized(delay.min.unwrap_or_default());
 		self
+	}
+
+	/// Size the delay from the source instead of fixing it: 500 ms past the largest `delay + jitter`
+	/// the catalog declares among the renditions muxed, counting at most a minute of it.
+	///
+	/// A source that hands over its media in bursts, such as HLS segments, declares their span as
+	/// `jitter`, which a shorter fixed delay would drop as late. The delay follows the catalog until
+	/// the header goes out and stays fixed from there. The last of this and
+	/// [`with_delay`](Self::with_delay) wins.
+	pub fn with_auto_delay(mut self) -> Self {
+		self.auto = true;
+		self.resize(MARGIN);
+		self
+	}
+
+	/// Run `delay` behind the source from here on, before any frame reached the jitter buffer.
+	fn resize(&mut self, delay: std::time::Duration) {
+		self.delay = crate::container::Delay::default().with_min(delay).with_max(delay);
+		self.jitter = self.jitter.resized(delay);
+		for track in self.video.iter_mut().chain(&mut self.audio) {
+			track.source.set_delay(self.delay);
+		}
 	}
 
 	/// Mux every rendition as an enhanced-RTMP multitrack track (one FLV stream
@@ -599,6 +642,17 @@ impl<S: Stream> Export<S> {
 			let (kind, index) = ready.track;
 			return Poll::Ready(Ok(Some(self.encode_frame(kind == 0, index, ready.item)?)));
 		}
+		if let Poll::Ready((kind, index)) = self.jitter.poll_starved(waiter, |&(kind, index)| {
+			let tracks = if kind == 0 { &self.video } else { &self.audio };
+			tracks.get(index).and_then(|track| track.ended(&self.disabled))
+		}) {
+			let track = if kind == 0 {
+				&self.video[index]
+			} else {
+				&self.audio[index]
+			};
+			return Poll::Ready(Err(self.empty(track)));
+		}
 		if !self.jitter.is_empty() {
 			return Poll::Pending;
 		}
@@ -606,13 +660,33 @@ impl<S: Stream> Export<S> {
 		// 5. End-of-stream once every subscribed track is drained.
 		if self.has_tracks() && (self.tracks()).all(|t| t.finished() && t.trial().is_none() && t.pending.is_none()) {
 			if self.catalog.is_none() {
-				return Poll::Ready(Ok(None));
+				return Poll::Ready(self.end());
 			}
 		} else if self.catalog.is_none() && !self.has_tracks() {
 			return Poll::Ready(Ok(None));
 		}
 
 		Poll::Pending
+	}
+
+	/// The end of the stream, or the failure of the first track that wrote nothing of what it read.
+	fn end(&self) -> crate::Result<Option<Bytes>> {
+		let keys = (0..self.video.len())
+			.map(|index| (0, index))
+			.chain((0..self.audio.len()).map(|index| (1, index)));
+		match (self.tracks().zip(keys))
+			.find(|(track, key)| track.ended(&self.disabled).is_some() && self.jitter.starved(key))
+		{
+			Some((track, _)) => Err(self.empty(track)),
+			None => Ok(None),
+		}
+	}
+
+	fn empty(&self, track: &FlvTrack) -> crate::Error {
+		crate::Error::EmptyTrack {
+			track: track.name.clone(),
+			delay: self.jitter.delay(),
+		}
 	}
 
 	/// Iterate the subscribed tracks (video first, then audio).
@@ -950,6 +1024,8 @@ impl<S: Stream> Export<S> {
 	}
 
 	fn update_catalog(&mut self, mut catalog: Catalog) -> crate::Result<()> {
+		let tracks = self.video.iter().chain(&self.audio);
+		(self.disabled).update(&catalog, |name| tracks.clone().any(|track| track.name == name));
 		self.source.retain_selectable(&mut catalog);
 
 		// A single-track FLV stream binds one rendition of each kind; multitrack
@@ -1001,6 +1077,17 @@ impl<S: Stream> Export<S> {
 		if !self.header_emitted {
 			self.bind_video(&catalog)?;
 			self.bind_audio(&catalog)?;
+			if self.auto {
+				let video = self.video.iter().filter_map(|track| track.config.as_ref());
+				let audio = (self.audio.iter()).filter_map(|track| catalog.audio.renditions.get(&track.name));
+				let declared = (video.map(|config| (config.delay, config.jitter)))
+					.chain(audio.map(|config| (config.delay, config.jitter)));
+				let delay = crate::container::auto::delay(MARGIN, declared);
+				if delay != self.jitter.delay() {
+					tracing::info!(?delay, "sized the FLV export delay from the catalog");
+					self.resize(delay);
+				}
+			}
 		} else {
 			self.rebind(&catalog)?;
 			self.replace_ended()?;

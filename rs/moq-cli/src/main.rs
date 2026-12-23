@@ -1260,6 +1260,7 @@ fn spawn_export(
 		let args = SubscribeArgs {
 			format: container.format,
 			max_delay: container.max_delay,
+			delay: container.delay,
 			follow: container.follow,
 			stitch: container.stitch,
 			fragment_duration: container.fragment_duration,

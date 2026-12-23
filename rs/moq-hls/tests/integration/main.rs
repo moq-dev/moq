@@ -3,6 +3,7 @@
 
 #![cfg(feature = "server")]
 
+mod burst;
 mod conformance;
 mod disconnect;
 mod finish;

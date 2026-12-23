@@ -76,6 +76,14 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
+	/// An empty buffer like this one was built, at another `delay`.
+	pub fn resized(&self, delay: Duration) -> Self {
+		let mut resized = Self::new(delay);
+		resized.active.replay = self.active.replay;
+		resized.active.max_bytes = self.active.max_bytes;
+		resized
+	}
+
 	#[cfg(test)]
 	pub fn replay(mut self) -> Self {
 		self.active = self.active.replay();
@@ -721,6 +729,8 @@ pub(crate) struct Engine<K, T> {
 	/// reaches it, and a step that does not hear that track still measures against it.
 	leads: BTreeMap<K, Leads>,
 	timer: Option<Pin<Box<Sleep>>>,
+	/// Wakes [`Self::poll_starved`] once a track that ended has been empty for its grace.
+	starve_timer: Option<Pin<Box<Sleep>>>,
 	dropped: u64,
 	trimmed: u64,
 	/// Steps at which the source's clock ran further off ours than the clock may follow, though
@@ -1299,7 +1309,44 @@ struct Track<T> {
 	/// When its unbroken run of frames missing their deadline began, while the last one did, since
 	/// its timeline last moved.
 	late: Option<Instant>,
+	/// What it dropped for its deadline, while no frame of it has gone out.
+	starved: Option<Starved>,
 }
+
+/// What a track dropped before any frame of it went out ([`Engine::poll_starved`]).
+#[derive(Clone, Copy)]
+struct Starved {
+	/// When the first and the last of it were read.
+	since: Instant,
+	last: Instant,
+	/// How many of them were sync frames, each one a start the track missed.
+	syncs: u32,
+}
+
+impl Starved {
+	/// Count a dropped frame read at `read`.
+	fn count(starved: &mut Option<Self>, read: Instant, sync: bool) {
+		let starved = starved.get_or_insert(Self {
+			since: read,
+			last: read,
+			syncs: 0,
+		});
+		starved.last = starved.last.max(read);
+		starved.syncs = starved.syncs.saturating_add(u32::from(sync));
+	}
+
+	/// Whether the track keeps missing its start under `delay` rather than riding out its join or
+	/// a stall: it missed [`STARTS`] over the time a lag may grow ([`growth`]), or everything for a
+	/// [`RATE_WINDOW`], as video refreshed without keyframes, which gets no other start.
+	fn sustained(&self, delay: Duration) -> bool {
+		let span = self.last.saturating_duration_since(self.since);
+		(self.syncs >= STARTS && span >= growth(delay)) || span >= Duration::from_secs_f64(RATE_WINDOW)
+	}
+}
+
+/// How many sync frames a track misses before it counts as [starved](Starved::sustained): the one a
+/// joiner is handed already old, one a stall may cost, and one neither explains.
+const STARTS: u32 = 3;
 
 impl<K: Ord + Clone, T> Engine<K, T> {
 	pub fn new(delay: Duration) -> Self {
@@ -1318,6 +1365,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			steer: Steer::default(),
 			leads: BTreeMap::new(),
 			timer: None,
+			starve_timer: None,
 			dropped: 0,
 			trimmed: 0,
 			out_of_tolerance: 0,
@@ -1896,6 +1944,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			started: false,
 			lost: false,
 			late: None,
+			starved: None,
 		});
 		track.restart = arrival.restart;
 		track.decode = arrival.decode;
@@ -1970,6 +2019,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			_ if track.admit != Admit::Waiting => self.trimmed += 1,
 			_ => {
 				self.trimmed += 1 + track.queue.len() as u64;
+				Starved::count(&mut track.starved, arrival.read, arrival.sync);
 				track.queue.clear();
 				track.bytes = 0;
 				if let Some((queued, key)) = opening {
@@ -2538,11 +2588,62 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			}
 			match track.started {
 				true => self.dropped += lost,
-				false => self.trimmed += lost,
+				false => {
+					self.trimmed += lost;
+					Starved::count(&mut track.starved, kio::clock::now(), false);
+				}
 			}
 			track.admit = admit;
 		}
 		self.rescan();
+	}
+
+	/// Whether every frame of `key` dropped for its deadline so far, with none waiting to go out.
+	pub fn starved<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+	where
+		K: Borrow<Q>,
+	{
+		let starved = |track: &Track<T>| !track.started && track.starved.is_some();
+		self.tracks.get(key).is_some_and(starved) && !self.holds(key)
+	}
+
+	/// The first track to write nothing for good: every start it was given missed its deadline for
+	/// longer than a join or a stall explains ([`Starved::sustained`]), or it ended and nothing
+	/// continued it within [`growth`]. `ended` says whether a track ended, or `None` for one that
+	/// may stay empty.
+	pub fn poll_starved(&mut self, waiter: &kio::Waiter, ended: impl Fn(&K) -> Option<bool>) -> Poll<K> {
+		loop {
+			let now = kio::clock::now();
+			let mut wake: Option<Instant> = None;
+			for (key, track) in &self.tracks {
+				let Some(starved) = track.starved.filter(|_| self.starved(key)) else {
+					continue;
+				};
+				let Some(ended) = ended(key) else {
+					continue;
+				};
+				let end = starved.last.saturating_add(growth(self.delay));
+				if starved.sustained(self.delay) || (ended && now >= end) {
+					return Poll::Ready(key.clone());
+				}
+				if ended {
+					wake = Some(wake.map_or(end, |wake| wake.min(end)));
+				}
+			}
+			let Some(wake) = wake else {
+				self.starve_timer = None;
+				return Poll::Pending;
+			};
+			let timer = self
+				.starve_timer
+				.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(wake)));
+			if timer.deadline() != wake {
+				timer.as_mut().reset(wake);
+			}
+			if waiter.poll_future(timer.as_mut()).is_pending() {
+				return Poll::Pending;
+			}
+		}
 	}
 
 	/// The frame `key` releases next, if it has one queued.

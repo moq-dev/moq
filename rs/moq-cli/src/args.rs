@@ -440,7 +440,7 @@ impl Invocation {
 				moq_mux::container::ts::rtp::Packetizer::new(rate, 0)?;
 				crate::subscribe::rtp_destination(url)?;
 				anyhow::ensure!(
-					!Duration::from(ts.delay).is_zero(),
+					!ts.delay.is_some_and(|delay| Duration::from(delay).is_zero()),
 					"--rtp needs a --delay: without one no clock paces the datagrams"
 				);
 			}
@@ -1319,6 +1319,7 @@ impl ExportSink {
 		let container = |format, container: &Container| ContainerSink {
 			format,
 			max_delay: container.max_delay.into(),
+			delay: None,
 			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
@@ -1330,7 +1331,8 @@ impl ExportSink {
 		};
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
-			max_delay: args.delay.into(),
+			max_delay: Duration::ZERO,
+			delay: args.delay.map(Into::into),
 			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
@@ -1356,7 +1358,8 @@ impl ExportSink {
 			},
 			Self::Ts(args) => ContainerSink {
 				format: SubscribeFormat::Ts,
-				max_delay: args.delay.into(),
+				max_delay: Duration::ZERO,
+				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
 				stitch: args.stitch,
 				fragment_duration: None,
@@ -1381,9 +1384,11 @@ impl ExportSink {
 /// A container sink's format and the options that apply to it.
 pub struct ContainerSink {
 	pub format: SubscribeFormat,
-	/// The staleness budget, also the FLV/MKV release delay and how far behind the source `ts`
-	/// runs (`--delay`).
+	/// The staleness budget (`--max-delay`) of a format without a release delay.
 	pub max_delay: Duration,
+	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`), or `None` to size it from
+	/// the source.
+	pub delay: Option<Duration>,
 	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
 	/// Follow a replacement as a program switch (`ts` only).
@@ -1437,8 +1442,10 @@ pub struct Buffered {
 	/// late are dropped, while a source that pauses past it re-anchors the output a delay behind
 	/// its frames after the pause. The same delay bounds source staleness. Zero writes each frame as soon as it is read and
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
-	#[usage(long, default = "500ms")]
-	pub delay: moq_tokio::cli::Duration,
+	/// Omit it to wait as long as the source needs: 500ms past the largest `delay` and `jitter` its
+	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	#[usage(long)]
+	pub delay: Option<moq_tokio::cli::Duration>,
 	/// An older spelling of the staleness setting.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -1481,8 +1488,11 @@ pub struct Transport {
 	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
 	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
 	/// stalled group is skipped once it falls this far behind the newest content.
-	#[usage(long, default = "1s")]
-	pub delay: moq_tokio::cli::Duration,
+	/// Omit it to wait as long as the source needs: 1s past the largest `delay` and `jitter` its
+	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	/// `--passthrough` waits 1s.
+	#[usage(long)]
+	pub delay: Option<moq_tokio::cli::Duration>,
 
 	/// How long to wait for the same publisher identity, or with `--stitch` a replacement, to
 	/// come back once the broadcast ends (e.g. `10s`), then carry on with the same stream.
@@ -1719,10 +1729,11 @@ mod tests {
 			let Command::Export(export) = &cli.stages[0] else {
 				panic!("not an export");
 			};
-			export.sink.container().unwrap().max_delay
+			export.sink.container().unwrap().delay
 		};
-		assert_eq!(stdout(&[]), Duration::from_secs(1));
-		assert_eq!(stdout(&["--delay", "2s"]), Duration::from_secs(2));
+		assert_eq!(stdout(&[]), None, "sized from the source");
+		assert_eq!(stdout(&["--delay", "2s"]), Some(Duration::from_secs(2)));
+		assert_eq!(stdout(&["--delay", "0s"]), Some(Duration::ZERO));
 		for old in ["--max-age", "--latency-max"] {
 			let Err(err) = parse(&[old, "1s"]) else {
 				panic!("{old} must not start a run");
@@ -1989,7 +2000,7 @@ mod tests {
 		};
 		let stdout = export.sink.container().unwrap();
 		assert!(stdout.passthrough);
-		assert_eq!(stdout.max_delay, Duration::from_secs(2));
+		assert_eq!(stdout.delay, Some(Duration::from_secs(2)));
 		assert!(
 			parse(&["--mux-rate", "20000000"]).is_err(),
 			"--mux-rate must not start a run"
@@ -3191,14 +3202,15 @@ mod tests {
 			let Command::Export(export) = &cli.stages[0] else {
 				panic!("expected export")
 			};
-			export.sink.container().unwrap().max_delay
+			let container = export.sink.container().unwrap();
+			(container.max_delay, container.delay)
 		};
 
 		for format in ["fmp4", "h264", "h265"] {
-			assert_eq!(stdout(&[format]), Duration::from_millis(500), "{format}");
+			assert_eq!(stdout(&[format]), (Duration::from_millis(500), None), "{format}");
 			assert_eq!(
 				stdout(&[format, "--max-delay", "2s"]),
-				Duration::from_secs(2),
+				(Duration::from_secs(2), None),
 				"{format}"
 			);
 			let Err(err) = export(&[format, "--max-age", "2s"]) else {
@@ -3208,8 +3220,8 @@ mod tests {
 		}
 
 		for format in ["flv", "mkv"] {
-			assert_eq!(stdout(&[format]), Duration::from_millis(500));
-			assert_eq!(stdout(&[format, "--delay", "2s"]), Duration::from_secs(2));
+			assert_eq!(stdout(&[format]).1, None);
+			assert_eq!(stdout(&[format, "--delay", "2s"]).1, Some(Duration::from_secs(2)));
 			for old in ["--max-age", "--latency-max"] {
 				let Err(err) = export(&[format, old, "2s"]) else {
 					panic!("{old} must be refused")
@@ -3221,7 +3233,7 @@ mod tests {
 			}
 		}
 
-		assert_eq!(stdout(&["ts", "--delay", "2s"]), Duration::from_secs(2));
+		assert_eq!(stdout(&["ts", "--delay", "2s"]).1, Some(Duration::from_secs(2)));
 		assert!(export(&["ts", "--max-delay", "2s"]).is_err(), "ts spells it --delay");
 
 		let rtmp = |flag: &str| export(&["rtmp", "--connect", "rtmp://example.com/live/key", flag, "2s"]);

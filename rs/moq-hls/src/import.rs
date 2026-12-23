@@ -685,7 +685,10 @@ impl TrackState {
 				continue;
 			}
 			if let Some(map) = map {
-				self.ensure_map(fetcher, map, base, sequence, discontinuity_seq).await?;
+				// Up to a target duration of media, listed for up to another before the next reload.
+				let jitter = Duration::from_secs(playlist.target_duration).saturating_mul(2);
+				self.ensure_map(fetcher, map, base, jitter, sequence, discontinuity_seq)
+					.await?;
 			}
 			self.push_segment(fetcher, &segment, base, sequence, discontinuity_seq)
 				.await?;
@@ -697,12 +700,14 @@ impl TrackState {
 
 	/// Point this track at `map`'s init segment, replacing the importer if it changed.
 	///
-	/// `sequence` and `discontinuity_sequence` belong to the segment that needs `map`.
+	/// `jitter` is what its tracks declare, as each segment is imported whole at the first reload
+	/// that lists it. `sequence` and `discontinuity_sequence` belong to the segment that needs `map`.
 	async fn ensure_map(
 		&mut self,
 		fetcher: &Fetcher,
 		map: Map<'_>,
 		base: &Url,
+		jitter: Duration,
 		sequence: u64,
 		discontinuity_sequence: u64,
 	) -> Result<()> {
@@ -720,7 +725,7 @@ impl TrackState {
 
 		// Held whole, so a transfer that fails part way leaves the current generation untouched.
 		let bytes = fetcher.open(&resource).await?.hold(MAX_INIT_BYTES).await?;
-		let mut importer = self.sink.importer(&self.select);
+		let mut importer = self.sink.importer(&self.select).with_jitter(jitter);
 		if let Some(lang) = &self.audio_lang {
 			importer = importer.with_audio_lang(lang);
 		}
@@ -962,6 +967,7 @@ impl Import {
 			// Keyed on renditions that ingested, not on segments written: a healthy live playlist
 			// with nothing new this pass writes no segments, and reading that as a failure would end
 			// a multi-rendition import over one dead variant the others were covering for.
+			let began = kio::clock::now();
 			let stepped = match self.step(OnError::Warn).await {
 				Ok(StepOutcome {
 					ok: 0,
@@ -1016,7 +1022,9 @@ impl Import {
 				"HLS import step complete"
 			);
 
-			kio::clock::sleep(delay).await;
+			// From when the playlist load began (RFC 8216 6.3.4): counting from its end would add the
+			// time each step took, so the import would fall ever further behind its source.
+			kio::clock::sleep_until(began.saturating_add(delay)).await;
 		}
 	}
 
@@ -1346,6 +1354,7 @@ mod tests {
 	mod bitrate;
 	mod held;
 	mod languages;
+	mod reload;
 	mod segments;
 	use super::fuzz::fmp4_parts;
 	use super::*;

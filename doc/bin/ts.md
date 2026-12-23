@@ -47,7 +47,7 @@ PMT stream additions/removals and PAT updates are followed automatically. If the
 ### Export
 
 - Select specific streams with repeatable `--track` (`video`, `audio`, `teletext`, `scte35`, `pid=...`, `lang=...`, `name=...`).
-- `--delay` (default `1s`) controls the release buffer ahead of decode time (`--delay 0` emits immediately).
+- `--delay` controls the release buffer ahead of decode time (`--delay 0` emits immediately). By default it is `1s` past the largest `delay + jitter` the source catalog declares, so sources that arrive in bursts (HLS segments, one fMP4 fragment per GOP) export whole. An export fails if a track's frames all miss an explicit `--delay`.
 - Constant-bitrate sources are padded by default to their measured mux rate plus about 60 kb/s of framing (more for AAC when `--delay` is under 50 ms), so leave headroom on a fixed-rate link or set `--mux-rate <bps>`. Exports with `--track`, variable-rate sources, and `--mux-rate 0` are unpadded.
 - Send the 7-packet runs through UDP tools such as `tsp --realtime --max-input-packets 7 -I file - -O ip HOST:PORT`.
 

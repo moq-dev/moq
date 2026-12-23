@@ -124,6 +124,18 @@ pub enum Error {
 	#[error("io: {0}")]
 	Io(std::sync::Arc<std::io::Error>),
 
+	/// An export subscribed to a track and dropped every frame of it as later than the export's
+	/// delay, so the output would be missing the track.
+	#[error(
+		"track '{track}' wrote nothing: every frame arrived too late to go out {delay:?} behind the source; raise the delay"
+	)]
+	EmptyTrack {
+		/// The catalog rendition or track name.
+		track: String,
+		/// The delay the export ran at.
+		delay: std::time::Duration,
+	},
+
 	/// Unknown media format.
 	#[error("unknown format: {0}")]
 	UnknownFormat(String),

@@ -61,6 +61,9 @@ use super::schedule::{self, Buffer, Pace, Schedule};
 mod select;
 pub use select::{TrackFilter, TrackKind};
 
+/// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
+/// declares, for the send-ahead that comes out of the delay, network variation and uneven polling.
+const MARGIN: Duration = Duration::from_secs(1);
 /// PID of the single program's PMT.
 const PMT_PID: u16 = 0x1000;
 /// First elementary-stream PID; each track gets the next one.
@@ -233,6 +236,10 @@ where
 	S::Ext: catalog::Catalog,
 {
 	program: Program<S>,
+	/// The catalog sizes the delay until the first program's tables are built.
+	auto: bool,
+	/// A program's tables were built, so the delay is fixed.
+	anchored: bool,
 	jitter: jitter::Buffer<TrackKey, Queued>,
 	held: Option<jitter::Ready<TrackKey, Queued>>,
 	pending: Option<Box<Program<S>>>,
@@ -378,6 +385,9 @@ where
 	/// Frames dropped before the jitter buffer: ahead of the first video keyframe, or of their
 	/// codec config.
 	trimmed: u64,
+	disabled: crate::container::auto::Disabled,
+	/// The first track retired with nothing written of what it read, which fails the export's end.
+	empty: Option<String>,
 	/// Each elementary stream's access units and silence on the PCR returned ([`Export::stats`]).
 	liveness: super::import::Liveness,
 	/// Warns while the video is rotated.
@@ -639,6 +649,24 @@ impl Track {
 			largest: 0,
 			origin,
 		}
+	}
+
+	/// Whether the track ended cleanly, or `None` where it owes the output nothing: a sparse track,
+	/// such as SCTE-35, may only ever have had what a joiner is handed too late, and one the catalog
+	/// or the track selection dropped may have had no time to start. A failed track keeps waiting
+	/// for the catalog to move it.
+	fn ended(&self, disabled: &crate::container::auto::Disabled) -> Option<bool> {
+		match self.read {
+			_ if disabled.contains(&self.key.name) || !self.continuous() => None,
+			Read::Withdrawn | Read::Unselected => None,
+			Read::Live | Read::Stale => Some(false),
+			Read::Ended => Some(!self.failed()),
+		}
+	}
+
+	/// Whether its source sends it throughout, rather than now and then as data.
+	fn continuous(&self) -> bool {
+		self.kind.class() != super::stats::Class::Data || self.buffer.is_some()
 	}
 
 	fn failed(&self) -> bool {
@@ -1938,6 +1966,18 @@ where
 		stamp(nanos(clock).saturating_sub(self.schedule.origin().as_nanos())).unwrap_or(clock)
 	}
 
+	/// Run at `delay`, before the tables are built. Tracks already subscribed at another start over.
+	fn resize(&mut self, delay: Duration) {
+		if self.delay == delay {
+			return;
+		}
+		self.delay = delay;
+		self.schedule = Schedule::new(delay);
+		self.schedule.set_rate(self.mux_rate);
+		self.tracks.clear();
+		self.si.clear();
+	}
+
 	fn new(mut source: crate::Source, catalog: S, delay: Duration) -> Self {
 		source.isolate();
 		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
@@ -1984,6 +2024,8 @@ where
 			video_start: None,
 			video_out: None,
 			trimmed: 0,
+			disabled: Default::default(),
+			empty: None,
 			mux_rate: None,
 			mux_rate_override: None,
 			led_rate: None,
@@ -2052,6 +2094,8 @@ where
 		let program = Program::new(source, catalog, delay);
 		Self {
 			program,
+			auto: false,
+			anchored: false,
 			jitter: jitter::Buffer::new(delay),
 			held: None,
 			pending: None,
@@ -2062,6 +2106,46 @@ where
 			caught_up: None,
 			spread: None,
 		}
+	}
+
+	/// Size the delay from the source instead of the one passed to [`new`](Self::new): 1 s past the
+	/// largest `delay + jitter` the catalog declares among the renditions muxed, counting at most a
+	/// minute of it.
+	///
+	/// A source that hands over its media in bursts, such as HLS segments, declares their span as
+	/// `jitter`, which a shorter fixed delay would drop as late. The delay follows the catalog until
+	/// the program tables are built and stays fixed from there, across a
+	/// [followed](Self::follow) broadcast too.
+	pub fn with_auto_delay(mut self) -> Self {
+		self.auto = true;
+		self.resize(MARGIN);
+		self
+	}
+
+	/// Run `delay` behind the source, before any frame reached the jitter buffer.
+	fn resize(&mut self, delay: Duration) {
+		self.program.resize(delay);
+		if self.jitter.delay() != delay {
+			self.jitter = self.jitter.resized(delay);
+		}
+	}
+
+	/// Size an [auto delay](Self::with_auto_delay) from what `catalog` declares, or take the one
+	/// another program already fixed.
+	fn size(&mut self, catalog: &Catalog<S::Ext>) {
+		if !self.auto || self.program.psi.is_some() {
+			return;
+		}
+		if self.anchored {
+			return self.program.resize(self.jitter.delay());
+		}
+		let video = (catalog.video.renditions.values()).map(|config| (config.delay, config.jitter));
+		let audio = (catalog.audio.renditions.values()).map(|config| (config.delay, config.jitter));
+		let delay = crate::container::auto::delay(MARGIN, video.chain(audio));
+		if delay != self.jitter.delay() {
+			tracing::info!(?delay, "sized the TS export delay from the catalog");
+		}
+		self.resize(delay);
 	}
 
 	/// Subscribe only to elementary streams matching any of `filters`, plus all program SI.
@@ -2369,6 +2453,15 @@ where
 			}
 		}
 
+		if !self.jitter.is_committed()
+			&& let Poll::Ready(key) = self.jitter.poll_starved(waiter, |key| {
+				let track = (self.program.tracks.get(&key.name)).filter(|track| track.key == *key)?;
+				let ended = track.ended(&self.program.disabled)?;
+				Some(ended && self.program.id == 0)
+			}) {
+			return Poll::Ready(Err(self.empty(key.name)));
+		}
+
 		let pending_ended = !self.jitter.is_committed()
 			&& self.pending.as_ref().is_some_and(|pending| {
 				let finished = !matches!(pending.feed, Feed::Live(_))
@@ -2390,11 +2483,34 @@ where
 		{
 			return Poll::Ready(match &mut self.program.feed {
 				Feed::Retired(left) => left.take().map_or(Ok(None), Err),
-				Feed::Live(_) | Feed::Ended => Ok(None),
+				Feed::Live(_) | Feed::Ended => self.end(),
 			});
 		}
 
 		Poll::Pending
+	}
+
+	/// The end of the stream, or the failure of the first track that wrote nothing of what it read.
+	///
+	/// A program that replaced another may join too late for its only start, which says nothing of
+	/// the delay, so only a lasting loss fails it ([`jitter::Engine::poll_starved`]).
+	fn end(&self) -> crate::Result<Option<Frame>> {
+		let starved = (self.program.tracks.iter())
+			.filter(|_| self.program.id == 0)
+			.filter(|(_, track)| track.ended(&self.program.disabled).is_some() && self.jitter.starved(&track.key))
+			.min_by_key(|(_, track)| track.pid)
+			.map(|(name, _)| name);
+		match self.program.empty.as_ref().or(starved) {
+			Some(name) => Err(self.empty(name.clone())),
+			None => Ok(None),
+		}
+	}
+
+	fn empty(&self, track: String) -> crate::Error {
+		crate::Error::EmptyTrack {
+			track,
+			delay: self.program.delay,
+		}
 	}
 
 	/// Write the next run, keeping the current slot on its own clock until it has gone out.
@@ -2945,6 +3061,8 @@ where
 	fn update_catalog(&mut self, mut catalog: Catalog<S::Ext>) -> Result<()> {
 		let mut mpegts = catalog.ext.mpegts_mut().map(std::mem::take).unwrap_or_default();
 		mpegts.validate_catalog(&catalog, self.program.source.path())?;
+		let tracks = &self.program.tracks;
+		(self.program.disabled).update(&catalog, |name| tracks.contains_key(name));
 		self.program.source.retain_selectable(&mut catalog);
 		let excluded = if self.program.filters.is_empty() {
 			HashSet::new()
@@ -2961,6 +3079,7 @@ where
 			mpegts.mux_rate = None;
 			excluded
 		};
+		self.size(&catalog);
 		self.program.rotation.check(&catalog.video, "MPEG-TS");
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
 		ensure_supported!(
@@ -3286,7 +3405,7 @@ where
 			.tracks
 			.iter()
 			.filter(|(_, track)| track.read == Read::Live)
-			.filter(|(_, track)| track.kind.class() != super::stats::Class::Data || track.buffer.is_some());
+			.filter(|(_, track)| track.continuous());
 		self.program.expected = continuous.map(|(_, track)| track.key.clone()).collect();
 		self.program.expected_changed = true;
 		Ok(())
@@ -4171,6 +4290,7 @@ where
 
 	/// Build the PAT/PMT once every track's PID and codec is known.
 	fn build_psi(&mut self) -> Result<()> {
+		self.anchored = true;
 		// A track that ended before its codec config never carries a frame, so the PMT leaves it out.
 		for track in self.program.tracks.values_mut() {
 			track.listed = !track.failed() && (track.read == Read::Live || track.source.header_ready());
@@ -4402,6 +4522,10 @@ where
 		let mut changed = false;
 		for name in gone {
 			let track = self.program.tracks.get_mut(&name).expect("collected above");
+			if self.program.id == 0 && track.ended(&self.program.disabled).is_some() && self.jitter.starved(&track.key)
+			{
+				self.program.empty.get_or_insert_with(|| name.clone());
+			}
 			self.jitter.forget(&TrackKey::new(self.program.id, &name));
 			if std::mem::take(&mut track.listed) {
 				self.program.liveness.retire(track.pid);

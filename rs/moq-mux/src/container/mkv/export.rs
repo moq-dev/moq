@@ -20,6 +20,10 @@ use crate::container::{ExportSource, NINETY_KHZ, ticks};
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
 const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 
+/// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
+/// declares, for network variation and uneven polling.
+const MARGIN: Duration = Duration::from_millis(500);
+
 /// Subscribe to a moq broadcast and produce a single Matroska / WebM byte stream.
 ///
 /// Built from a [`Source`](crate::Source), `Export` subscribes to the hang catalog,
@@ -59,6 +63,8 @@ pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,
 	delay: crate::container::Delay,
+	/// The catalog sizes [`Self::delay`] until the header goes out.
+	auto: bool,
 	jitter: crate::jitter::Buffer<String, Frame>,
 	fragment_duration: Option<Duration>,
 
@@ -69,6 +75,7 @@ pub struct Export<S: Stream> {
 	spares: HashSet<String>,
 	/// Renditions a spare replaced after their track failed, ignored while still listed.
 	replaced: HashSet<String>,
+	disabled: crate::container::auto::Disabled,
 	/// Catalog snapshot used to build the header. Retained until header emission;
 	/// subsequent catalog updates only (un)subscribe tracks.
 	catalog_snapshot: Option<Catalog>,
@@ -167,6 +174,17 @@ impl MkvTrack {
 	/// Nothing more is read: the track ended or failed.
 	fn finished(&self) -> bool {
 		self.read != Read::Live
+	}
+
+	/// Whether the track ended cleanly, or `None` where it owes the output nothing. A failed track
+	/// keeps waiting for a spare to continue it.
+	fn ended(&self, disabled: &crate::container::auto::Disabled) -> Option<bool> {
+		match self.read {
+			_ if disabled.contains(&self.rendition) => None,
+			Read::Omitted => None,
+			Read::Live | Read::Lost => Some(false),
+			Read::Finished => Some(true),
+		}
 	}
 
 	/// The TrackEntry declaring this track under its catalog entry in `catalog`.
@@ -308,11 +326,13 @@ impl<S: Stream> Export<S> {
 			source,
 			catalog: Some(catalog),
 			delay: crate::container::Delay::default(),
+			auto: false,
 			jitter: crate::jitter::Buffer::new(Duration::ZERO),
 			fragment_duration: None,
 			tracks: HashMap::new(),
 			spares: HashSet::new(),
 			replaced: HashSet::new(),
+			disabled: Default::default(),
 			catalog_snapshot: None,
 			header_emitted: false,
 			cluster: None,
@@ -332,9 +352,32 @@ impl<S: Stream> Export<S> {
 	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
+		self.auto = false;
 		self.delay = delay;
-		self.jitter = crate::jitter::Buffer::new(delay.min.unwrap_or_default());
+		self.jitter = self.jitter.resized(delay.min.unwrap_or_default());
 		self
+	}
+
+	/// Size the delay from the source instead of fixing it: 500 ms past the largest `delay + jitter`
+	/// the catalog declares among the renditions muxed, counting at most a minute of it.
+	///
+	/// A source that hands over its media in bursts, such as HLS segments, declares their span as
+	/// `jitter`, which a shorter fixed delay would drop as late. The delay follows the catalog until
+	/// the header goes out and stays fixed from there. The last of this and
+	/// [`with_delay`](Self::with_delay) wins.
+	pub fn with_auto_delay(mut self) -> Self {
+		self.auto = true;
+		self.resize(MARGIN);
+		self
+	}
+
+	/// Run `delay` behind the source from here on, before any frame reached the jitter buffer.
+	fn resize(&mut self, delay: Duration) {
+		self.delay = crate::container::Delay::default().with_min(delay).with_max(delay);
+		self.jitter = self.jitter.resized(delay);
+		for track in self.tracks.values_mut() {
+			track.source.set_delay(self.delay);
+		}
 	}
 
 	/// Cap the fragment (Cluster) duration.
@@ -395,14 +438,38 @@ impl<S: Stream> Export<S> {
 			return Poll::Ready(self.feed_frame(&ready.track, ready.item).map(Some));
 		}
 
+		if let Poll::Ready(name) = self.jitter.poll_starved(waiter, |name| {
+			(self.tracks.get(name)).and_then(|track| track.ended(&self.disabled))
+		}) {
+			return Poll::Ready(Err(self.empty(&self.tracks[&name])));
+		}
+
 		// An open cluster has an unknown size, so the end of the stream closes it.
 		if self.jitter.is_empty() && self.catalog.is_none() && self.tracks.values().all(MkvTrack::finished) {
-			return Poll::Ready(Ok(None));
+			return Poll::Ready(self.end());
 		}
 
 		// A finished track keeps its place: the header declared it, and the catalog may still
 		// list it or move it to another track.
 		Poll::Pending
+	}
+
+	/// The end of the stream, or the failure of the first track that wrote nothing of what it read.
+	fn end(&self) -> Result<Option<Bytes>> {
+		let starved = (self.tracks.iter())
+			.filter(|(key, track)| track.ended(&self.disabled).is_some() && self.jitter.starved(key.as_str()))
+			.min_by_key(|(_, track)| track.track_number);
+		match starved {
+			Some((_, track)) => Err(self.empty(track)),
+			None => Ok(None),
+		}
+	}
+
+	fn empty(&self, track: &MkvTrack) -> crate::Error {
+		crate::Error::EmptyTrack {
+			track: track.rendition.clone(),
+			delay: self.jitter.delay(),
+		}
 	}
 
 	#[cfg(test)]
@@ -657,6 +724,8 @@ impl<S: Stream> Export<S> {
 	}
 
 	fn update_catalog(&mut self, mut catalog: Catalog) -> Result<()> {
+		let tracks = &self.tracks;
+		(self.disabled).update(&catalog, |name| tracks.values().any(|track| track.rendition == name));
 		self.source.retain_selectable(&mut catalog);
 
 		// Checked on every listing, so a rendition moved to a CMAF track is refused too.
@@ -760,6 +829,16 @@ impl<S: Stream> Export<S> {
 			let track = MkvTrack::new(name, source, TrackKind::Audio, None, next_track_number);
 			self.tracks.insert(name.clone(), track);
 			next_track_number += 1;
+		}
+
+		if self.auto {
+			let video = (catalog.video.renditions.values()).map(|config| (config.delay, config.jitter));
+			let audio = (catalog.audio.renditions.values()).map(|config| (config.delay, config.jitter));
+			let delay = crate::container::auto::delay(MARGIN, video.chain(audio));
+			if delay != self.jitter.delay() {
+				tracing::info!(?delay, "sized the MKV export delay from the catalog");
+				self.resize(delay);
+			}
 		}
 
 		// Tracks change only before the header, so the clock waits on this set from here on.

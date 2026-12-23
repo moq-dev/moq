@@ -59,6 +59,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
+	/// The least jitter each video and audio track declares.
+	jitter: Option<Duration>,
 
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
@@ -463,6 +465,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			select: None,
 			audio_lang: None,
 			audio_label: None,
+			jitter: None,
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
@@ -543,6 +546,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !label.trim().is_empty() {
 			self.audio_label = Some(label);
 		}
+		self
+	}
+
+	/// Declare at least `jitter` on every video and audio track, for a source handed over in larger
+	/// batches than its fragments say, such as HLS segments read whole. A first fragment that spans
+	/// longer still raises it.
+	pub fn with_jitter(mut self, jitter: Duration) -> Self {
+		self.jitter = Some(jitter).filter(|jitter| !jitter.is_zero());
 		self
 	}
 
@@ -1001,7 +1012,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_video(&mut self, trak: &Trak, moov: &Moov) -> Result<VideoConfig> {
 		let container = self.container(trak, moov)?;
-		super::config::video(super::config::sample_entry(trak)?, container)
+		let mut config = super::config::video(super::config::sample_entry(trak)?, container)?;
+		config.jitter = config.jitter.max(self.jitter);
+		Ok(config)
 	}
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
@@ -1009,6 +1022,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut config = super::config::audio(trak, container)?;
 		config.lang = self.audio_lang.clone().or(config.lang);
 		config.label = self.audio_label.clone().or(config.label);
+		config.jitter = config.jitter.max(self.jitter);
 		Ok(config)
 	}
 

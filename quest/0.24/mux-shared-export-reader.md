@@ -24,10 +24,6 @@ Decided 2026-12-22 (`/quest-import` of [moq-dev/moq#12946](https://github.com/mo
 
 Public API: none (internal refactor only). Wire: none.
 
-## Required
-
-- [Size default export delay from source jitter and fail empty tracks](/quest/0.22.0/mux-export-source-delay.md) - settles source-sized delay and empty-track failure policy before consolidating the three exporters
-
 ## Closes
 
 - [#12946](https://github.com/moq-dev/moq/issues/12946)

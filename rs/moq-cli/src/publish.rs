@@ -3404,7 +3404,8 @@ pub(crate) mod tests {
 				let resolved = following.available().await.unwrap().unwrap();
 				let args = SubscribeArgs {
 					format: SubscribeFormat::Ts,
-					max_delay: Duration::from_secs(1),
+					max_delay: Duration::ZERO,
+					delay: None,
 					follow: FOLLOW,
 					stitch: false,
 					fragment_duration: None,

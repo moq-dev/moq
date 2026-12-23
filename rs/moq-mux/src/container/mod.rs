@@ -12,6 +12,7 @@
 
 use bytes::Bytes;
 
+mod auto;
 pub(crate) mod captions;
 mod consumer;
 mod declared;
