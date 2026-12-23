@@ -1,7 +1,8 @@
 #![cfg(feature = "async")]
 
 //! A lite-07 publisher that resets one group's stream each time it serves it. The viewer
-//! recovers the group once, then gives it up, rather than asking again every round trip.
+//! recovers the group once, then gives it up, rather than asking again every round trip. A
+//! reset that beats the TRACK_INFO its subscription waits for is no different.
 
 use crate::support;
 
@@ -222,4 +223,124 @@ async fn several_groups_reset_every_time_cost_a_recovery_each() {
 			assert_eq!(subscribes(&pair) - asked, cut.len(), "{case}: recoveries");
 		}
 	}
+}
+
+/// How many groups a publisher resets faster than its TRACK_INFO arrives, past any bound on what
+/// a viewer remembers of them.
+const FLOOD: u64 = 5000;
+
+/// A publisher holding groups 0, [`CUT`] and 2000, whose first stream for [`CUT`] is reset before
+/// the viewer reads its TRACK_INFO.
+async fn cut_before_info() -> (origin::Route, Vec<track::Producer>, MockPair, broadcast::Consumer) {
+	let (publisher, viewer) = (origin(1), origin(2));
+	let (route, tracks) = publish(&publisher, "cam", &["video"]);
+	for ms in [0, CUT, 2000] {
+		write(&tracks[0], ms);
+	}
+	let pair = connect(&publisher, &viewer).await;
+	pair.server_transport.cut_group(CUT, 1);
+	let cam = follow(&viewer, "cam").await;
+	(route, tracks, pair, cam)
+}
+
+/// When TRACK_INFO arrives.
+#[derive(Clone, Copy, Debug)]
+enum TrackInfo {
+	/// Before any group.
+	First,
+	/// Long after every group and reset.
+	Last,
+}
+
+/// Deliver one of the TRACK and SUBSCRIBE streams sent together long after the other.
+fn arrive(pair: &MockPair, info: TrackInfo) {
+	let client = pair.client_transport.clone();
+	client.hold_bidis();
+	kio::clock::sim::spawn(async move {
+		kio::clock::sleep(Duration::from_millis(1)).await;
+		match info {
+			TrackInfo::First => client.release_oldest_bidi(),
+			TrackInfo::Last => client.release_newest_bidi(),
+		}
+		kio::clock::sleep(LATENCY * 4).await;
+		client.release_bidis();
+	});
+}
+
+#[kio::test]
+async fn an_ordered_reader_recovers_a_group_reset_before_track_info() {
+	for info in [TrackInfo::First, TrackInfo::Last] {
+		let (_route, _tracks, pair, cam) = cut_before_info().await;
+		arrive(&pair, info);
+		let mut reader = ordered(&cam, "video").await;
+		for ms in [0, CUT, 2000] {
+			assert_eq!(next(&mut reader).await, Ok(ms), "{info:?}");
+		}
+		assert_eq!(pair.server_transport.cuts_left(CUT), 0);
+	}
+}
+
+#[kio::test]
+async fn an_unordered_reader_recovers_a_group_reset_before_track_info() {
+	for info in [TrackInfo::First, TrackInfo::Last] {
+		let (_route, _tracks, pair, cam) = cut_before_info().await;
+		arrive(&pair, info);
+		let all = Subscription::default().with_ranges([Range::ALL]);
+		let mut reader = cam.track("video").unwrap().subscribe(all).await.unwrap();
+		let mut got = Vec::new();
+		for _ in 0..3 {
+			let group = kio::clock::timeout(LATENCY * 20, reader.recv_group()).await;
+			got.push(group.expect("no group goes missing").unwrap().unwrap().start);
+		}
+		got.sort_unstable();
+		assert_eq!(got, [0, CUT, 2000], "{info:?}");
+		assert_eq!(pair.server_transport.cuts_left(CUT), 0);
+	}
+}
+
+/// A fetch whose one group is reset before TRACK_INFO is answered as one reset after it is.
+#[kio::test]
+async fn a_fetch_reset_before_track_info_is_answered() {
+	let mut errors = Vec::new();
+	for info in [TrackInfo::First, TrackInfo::Last] {
+		let (_route, _tracks, pair, cam) = cut_before_info().await;
+		arrive(&pair, info);
+		let track = cam.track("video").unwrap();
+		let fetch = async {
+			let mut group = track.fetch_group(CUT, None).await?;
+			while group.read_frame().await?.is_some() {}
+			Ok::<_, moq_net::Error>(())
+		};
+		let res = kio::clock::timeout(LATENCY * 20, fetch).await.expect("answered");
+		errors.push(res.expect_err("the only copy was reset").to_string());
+		assert_eq!(pair.server_transport.cuts_left(CUT), 0);
+	}
+	assert_eq!(errors[0], errors[1]);
+}
+
+/// Resets return stream credit, so only the viewer bounds how many it remembers. One past the
+/// bound fails the track for its reader, and the session carries on.
+#[kio::test]
+async fn a_flood_of_resets_before_track_info_fails_the_track() {
+	let (publisher, viewer) = (origin(1), origin(2));
+	let (_cam, tracks) = publish(&publisher, "cam", &["video", "audio"]);
+	write(&tracks[1], 0);
+	let pair = connect(&publisher, &viewer).await;
+	for ms in 1..=FLOOD {
+		pair.server_transport.cut_group(ms, 1);
+		write(&tracks[0], ms);
+	}
+	let cam = follow(&viewer, "cam").await;
+	arrive(&pair, TrackInfo::Last);
+	let all = Subscription::default().with_ranges([Range::ALL]);
+	let read = async {
+		let mut reader = cam.track("video").unwrap().subscribe(all).await?;
+		while reader.recv_group().await?.is_some() {}
+		Ok(())
+	};
+	let res = kio::clock::timeout(Duration::from_secs(5), read)
+		.await
+		.expect("answered");
+	assert!(matches!(res, Err(moq_net::Error::TooManyRequests)), "{res:?}");
+	assert_eq!(next(&mut ordered(&cam, "audio").await).await, Ok(0));
 }

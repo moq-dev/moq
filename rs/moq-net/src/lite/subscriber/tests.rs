@@ -6697,8 +6697,8 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 	}
 }
 
-/// A parked stream that fails before taking its group withdraws it: the accept opens none
-/// for it, or the group it opened ends with the stream's error, and the rest still open.
+/// A parked stream that fails before taking its group ends it with the stream's error, whether
+/// the accept opened the group before or after, and the rest still open.
 #[kio::test]
 async fn a_failed_parked_stream_withdraws_its_group() {
 	let version = Version::Lite07;
@@ -6712,7 +6712,11 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let (_early_wait, early) = entry.park(&header(1), now);
 	let (_late_wait, late) = entry.park(&header(2), now);
 	let (_kept_wait, kept) = entry.park(&header(3), now);
-	entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel), false);
+	let failure = |err, evicted| Failure {
+		err: Error::Stream(err),
+		evicted,
+	};
+	entry.withdraw(early, failure(crate::StreamError::Internal, false));
 
 	let track = crate::track::Producer::new(
 		Arc::new(crate::broadcast::Info::default()),
@@ -6739,9 +6743,8 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 		Err(_) => panic!("the entry holds the parked streams"),
 	};
 	opened.sort_unstable();
-	assert_eq!(opened, [late, kept], "nothing opened for the withdrawn header");
-
-	entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted), true);
+	assert_eq!(opened, [late, kept], "no stream is left to take the failed one's group");
+	entry.withdraw(late, failure(crate::StreamError::Evicted, true));
 	let opened = match entry.parked.as_ref().unwrap().write() {
 		Ok(state) => state.opened.keys().copied().collect::<Vec<_>>(),
 		Err(_) => panic!("the entry holds the parked streams"),
@@ -6765,6 +6768,103 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 		entry.tail.read().covers(1..2),
 		"withdrawn parked stream kept its key accounted"
 	);
+}
+
+/// A fill whose stream failed before TRACK_INFO is answered once the info lands, rather than
+/// wait for a stream that is gone.
+#[kio::test]
+async fn a_fill_whose_parked_stream_failed_is_answered() {
+	let hdr = |key| lite::Group {
+		subscribe: 0,
+		key,
+		frame_start: 0,
+	};
+	let now = crate::clock::sim().now();
+	for (evicted, resets) in [(false, 1), (true, 1), (false, MAX_FAILED_PARKED + 1)] {
+		let (track, fetching, fill) = feed_fetch(5);
+		let mut entry = TrackEntry::new(None, Default::default());
+		for key in 5..5 + resets as u64 {
+			let (_wait, ticket) = entry.park(&hdr(key), now);
+			let err = Error::Stream(crate::StreamError::Internal);
+			entry.withdraw(ticket, Failure { err, evicted });
+		}
+		assert!(entry.tail.read().is_reading(), "the fill waits for the info");
+
+		let info = track.info().clone();
+		let framing = lite::Framing::new(&info, Version::Lite07);
+		entry.accept_fill(FillTarget {
+			request: Some(fill.group(5)),
+			info,
+			framing,
+			frame_end: None,
+		});
+		assert!(entry.parked.is_none() && !entry.fill_pending());
+		assert!(!entry.tail.read().is_reading(), "nothing holds the end open");
+		let read = async { fetching.await?.read_frame().await };
+		let err = read.now_or_never().expect("answered").expect_err("the stream failed");
+		// The fetch finds no copy left, except where the subscription failed as a whole.
+		let flooded = resets > MAX_FAILED_PARKED;
+		assert_eq!(
+			matches!(err, Error::TooManyRequests),
+			flooded,
+			"evicted {evicted}, {resets} resets: {err}"
+		);
+	}
+}
+
+/// A reset returns the peer's stream credit, so streams reset before TRACK_INFO keep only so
+/// many headers. Past that the subscription fails, rather than lose a group silently.
+#[kio::test]
+async fn parked_resets_past_the_bound_fail_the_subscription() {
+	let version = Version::Lite07;
+	let now = crate::clock::sim().now();
+	for (resets, fails) in [
+		(MAX_FAILED_PARKED, false),
+		(MAX_FAILED_PARKED + 1, true),
+		(MAX_FAILED_PARKED * 3, true),
+	] {
+		let mut entry = TrackEntry::new(None, Default::default());
+		for key in 0..resets as u64 {
+			let hdr = lite::Group {
+				subscribe: 0,
+				key,
+				frame_start: 0,
+			};
+			let (_wait, ticket) = entry.park(&hdr, now);
+			let failure = Failure {
+				err: Error::Stream(crate::StreamError::Internal),
+				evicted: false,
+			};
+			entry.withdraw(ticket, failure);
+		}
+		let held = match entry.parked.as_ref().unwrap().write() {
+			Ok(state) => state.waiting.len(),
+			Err(_) => panic!("the entry holds the parked streams"),
+		};
+		assert_eq!(held, MAX_FAILED_PARKED, "{resets} resets");
+
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default().with_timescale(Timescale::MILLI),
+		);
+		let framing = lite::Framing::new(track.info(), version);
+		entry.accept(
+			Accepted {
+				recovery: None,
+				producer: track.clone(),
+				framing,
+			},
+			version,
+			now,
+		);
+		assert!(entry.parked.is_none(), "no parked stream is left");
+		assert!(!entry.tail.read().is_reading(), "nothing holds the end open");
+		match track.poll_aborted(&kio::Waiter::noop()) {
+			Poll::Ready(err) => assert!(fails && matches!(err, Error::TooManyRequests), "{resets} resets: {err}"),
+			Poll::Pending => assert!(!fails, "{resets} resets"),
+		}
+	}
 }
 
 /// The front reads whether a source is closing from its broadcast, and takes a failure from a

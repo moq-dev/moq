@@ -328,19 +328,62 @@ impl Accepted {
 	}
 }
 
+/// The most streams that failed while parked a subscription remembers for its accept.
+///
+/// A live parked stream costs the peer stream credit, but a reset one returns it, so nothing
+/// else bounds how many a peer opens and resets before its TRACK_INFO. Each names a group of
+/// its own (see [`TrackEntry::refuse_duplicate`]), and the subscription's tail remembers no
+/// more disjoint groups than this either. A publisher reaches it only by resetting thousands of
+/// groups within the round trip its TRACK_INFO takes.
+const MAX_FAILED_PARKED: usize = crate::ledger::MAX_RUNS;
+
 /// Group streams that beat their subscription's TRACK_INFO, each parked unread after its
 /// header, which flow control bounds. The accept opens their groups at once, in the order
 /// they arrived, so the copy receives them as it would have without the wait, and each
-/// stream then takes its own.
+/// stream then takes its own. One that failed meanwhile keeps its place, so its group opens
+/// and fails with the rest, as it would have without the wait, rather than go missing.
 #[derive(Default)]
 struct Parked {
-	/// The headers still waiting on the accept, by ticket, in arrival order, each already
-	/// holding its [`Reading`] so its group start is accounted for even if reset or evicted
-	/// while parked.
-	waiting: Vec<(u64, lite::Group, Reading)>,
+	/// The headers still waiting on the accept, in arrival order, which is ticket order.
+	waiting: Vec<Waiting>,
+	/// How many of `waiting` failed, at most [`MAX_FAILED_PARKED`].
+	failed: usize,
+	/// Another failed past [`MAX_FAILED_PARKED`]. Its group would go missing, so the accept
+	/// fails the whole subscription instead.
+	flooded: bool,
 	/// What the accept opened for each, until its stream takes it.
 	opened: HashMap<u64, Result<Open, Error>>,
 	next: u64,
+}
+
+/// A group stream's header waiting on the accept.
+struct Waiting {
+	ticket: u64,
+	hdr: lite::Group,
+	/// Opened on arrival, so the group start is accounted for even if the stream fails, and
+	/// held until the accept, so the subscription does not end before the group does.
+	reading: Reading,
+	/// Why the stream already ended, for the accept to end its group with.
+	failed: Option<Failure>,
+}
+
+/// Why a group stream ended before its group did.
+struct Failure {
+	err: Error,
+	/// This side's transport evicted the stream, rather than the peer resetting it.
+	evicted: bool,
+}
+
+impl Failure {
+	/// End the stream's `group`: given up if evicted, so a reader asks for it again.
+	fn end(self, group: crate::recv::Group) {
+		match self.evicted {
+			true => group.evict(),
+			false => {
+				let _ = group.abort(self.err);
+			}
+		}
+	}
 }
 
 /// What a group stream's header opened in its subscription's copy.
@@ -393,8 +436,9 @@ impl Drop for TrackEntry {
 		let Some(parked) = &self.parked else {
 			return;
 		};
-		let opened = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.opened),
+		// Parked streams share the state until they see it closed, so what waits lets go here.
+		let (opened, _waiting) = match parked.write() {
+			Ok(mut state) => (std::mem::take(&mut state.opened), std::mem::take(&mut state.waiting)),
 			Err(_) => return,
 		};
 		for opened in opened.into_values().flatten() {
@@ -445,18 +489,44 @@ impl TrackEntry {
 	/// Give a single-group fill target to the subscription, unparking any waiting group streams.
 	fn accept_fill(&mut self, fill: FillTarget) {
 		self.target = TrackTarget::Fill(fill);
-		let Some(parked) = self.parked.clone() else {
-			return;
-		};
-		let waiting = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.waiting),
-			Err(_) => return,
-		};
-		let opened: Vec<_> = waiting
-			.into_iter()
-			.map(|(ticket, _, reading)| (ticket, Ok(Open::Fill(reading))))
-			.collect();
-		if let Ok(mut state) = parked.write() {
+		let (waiting, flooded) = self.take_waiting();
+		if flooded && let Some(request) = self.take_fill_request() {
+			request.reject(Error::TooManyRequests);
+		}
+		let mut opened = Vec::new();
+		for waiting in waiting {
+			match waiting.failed {
+				None => opened.push((waiting.ticket, Ok(Open::Fill(waiting.reading)))),
+				// No stream will take this one, so its group opens and fails here.
+				Some(failure) => {
+					if let Ok(opened) = self.open_fill(&waiting.hdr, waiting.reading) {
+						failure.end(opened.group);
+					}
+				}
+			}
+		}
+		self.resume_parked(opened);
+	}
+
+	/// Take the headers waiting on the accept, and whether more failed than it remembers.
+	fn take_waiting(&mut self) -> (Vec<Waiting>, bool) {
+		match self.parked.as_ref().map(kio::Producer::write) {
+			Some(Ok(mut state)) => {
+				state.failed = 0;
+				(std::mem::take(&mut state.waiting), state.flooded)
+			}
+			_ => (Vec::new(), false),
+		}
+	}
+
+	/// Hand each parked stream what the accept `opened` for it, by ticket.
+	fn resume_parked(&mut self, opened: Vec<(u64, Result<Open, Error>)>) {
+		if opened.is_empty() {
+			// Every parked stream failed, so none is left to release this.
+			self.parked = None;
+		} else if let Some(parked) = &self.parked
+			&& let Ok(mut state) = parked.write()
+		{
 			state.opened.extend(opened);
 		}
 	}
@@ -495,7 +565,12 @@ impl TrackEntry {
 			Ok(mut state) => {
 				let ticket = state.next;
 				state.next += 1;
-				state.waiting.push((ticket, hdr.clone(), reading));
+				state.waiting.push(Waiting {
+					ticket,
+					hdr: hdr.clone(),
+					reading,
+					failed: None,
+				});
 				ticket
 			}
 			Err(_) => unreachable!("open while the entry holds it"),
@@ -519,24 +594,23 @@ impl TrackEntry {
 
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::clock::Instant) {
-		let waiting = match &self.parked {
-			Some(parked) => match parked.write() {
-				Ok(mut state) => std::mem::take(&mut state.waiting),
-				Err(_) => Vec::new(),
-			},
-			None => Vec::new(),
-		};
-		self.target = TrackTarget::Copy(copy);
-		let Some(parked) = self.parked.clone() else {
-			return;
-		};
-		let opened: Vec<_> = waiting
-			.into_iter()
-			.map(|(ticket, hdr, reading)| (ticket, self.open_with_reading(&hdr, reading, version, now)))
-			.collect();
-		if let Ok(mut state) = parked.write() {
-			state.opened.extend(opened);
+		let (waiting, flooded) = self.take_waiting();
+		if flooded {
+			tracing::warn!("too many groups reset before TRACK_INFO");
+			let _ = copy.producer.clone().abort(Error::TooManyRequests);
 		}
+		self.target = TrackTarget::Copy(copy);
+		let mut opened = Vec::new();
+		for waiting in waiting {
+			let open = self.open_with_reading(&waiting.hdr, waiting.reading, version, now);
+			match (waiting.failed, open) {
+				(None, open) => opened.push((waiting.ticket, open)),
+				(Some(failure), Ok(Open::Group(opened))) => failure.end(opened.group),
+				// Another copy holds the group, or the track refused it.
+				(Some(_), _) => {}
+			}
+		}
+		self.resume_parked(opened);
 	}
 
 	/// Take what the accept opened for the parked stream `ticket`.
@@ -560,28 +634,33 @@ impl TrackEntry {
 		opened
 	}
 
-	/// Withdraw the parked stream `ticket`, which failed before taking its group: a group the
-	/// accept already opened for it ends with `err` rather than waiting for a writer, or is
-	/// given up as the transport `evicted` its stream, so a reader asks for it again.
-	fn withdraw(&mut self, ticket: u64, err: &Error, evicted: bool) {
+	/// Withdraw the parked stream `ticket`, which failed before taking its group: the group ends
+	/// with `failure` rather than waiting for a writer, now if the accept already opened it, else
+	/// once it does.
+	fn withdraw(&mut self, ticket: u64, failure: Failure) {
 		let Some(parked) = &self.parked else {
 			return;
 		};
 		let (opened, done) = match parked.write() {
 			Ok(mut state) => {
-				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
+				let state = &mut *state;
+				if let Ok(at) = state.waiting.binary_search_by_key(&ticket, |waiting| waiting.ticket) {
+					if state.failed < MAX_FAILED_PARKED {
+						state.failed += 1;
+						state.waiting[at].failed = Some(failure);
+					} else {
+						state.flooded = true;
+						state.waiting.remove(at);
+					}
+					return;
+				}
 				let opened = state.opened.remove(&ticket);
 				(opened, state.opened.is_empty() && state.waiting.is_empty())
 			}
 			Err(_) => return,
 		};
 		if let Some(Ok(Open::Group(opened))) = opened {
-			match evicted {
-				true => opened.group.evict(),
-				false => {
-					let _ = opened.group.abort(err.clone());
-				}
-			}
+			failure.end(opened.group);
 		}
 		if done {
 			self.parked = None;
@@ -1841,7 +1920,11 @@ impl GroupRecv {
 		if let (Err(err), Some((_, ticket))) = (&accepted, &parked)
 			&& let Some(entry) = self.subscriber.subscribes.lock().get_mut(&hdr.subscribe)
 		{
-			entry.withdraw(*ticket, err, self.reader.evicted());
+			let failure = Failure {
+				err: err.clone(),
+				evicted: self.reader.evicted(),
+			};
+			entry.withdraw(*ticket, failure);
 		}
 		accepted?;
 
