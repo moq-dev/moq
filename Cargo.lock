@@ -10605,6 +10605,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "indexmap 2.15.0",
+ "kodecs-h264",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",

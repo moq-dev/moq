@@ -138,6 +138,12 @@ A client's dialed URL path sets its **session root**; all broadcast names are re
 | `/` | `""` | `demo` |
 | `/other` | refused | |
 
+| `root` | `publish` | `subscribe` | Effective publish | Effective subscribe |
+| --- | --- | --- | --- | --- |
+| `demo` | `my-stream` | `""` | `demo/my-stream` | `demo` |
+| `demo` | (none) | `""` | nothing | `demo` |
+| `""` | `""` | `""` | everything | everything |
+
 Libraries: [`moq-auth`](/lib/rs/moq-auth) (Rust) and [`@moq/auth`](/lib/js/auth) (TypeScript).
 
 ## Anonymous access
@@ -208,9 +214,17 @@ moq auth serve --listen 127.0.0.1:4440 \
   --tier edge --expires 1d --revalidate 1m --limits-remote 64
 ```
 
+| Presented | `--auth-public` | `--auth-url` to `moq auth serve` |
+| --- | --- | --- |
+| nothing | the public rules | `--public-*`, or refused |
+| a JWT | refused | verified, or refused |
+| a certificate | never requested: a client CA refuses to start | its rule, else `--mtls-*`, or refused |
+| a JWT and a certificate | never requested | refused |
+
 - Keys in `--key`, `--key-dir`, or `--key-set` reload automatically when files change.
 - A bad JWT is always refused; it never falls back to `--public-*`. A JWT and client certificate cannot be combined on one session.
-- Bind non-loopback addresses with `--listen-secret FILE` (sent by the relay as HTTP Basic password in `--auth-url https://relay:<secret>@auth.example.com/`). It serves plain HTTP, so put a TLS-terminating proxy in front of it for a relay on another host.
+- `--expires D` bounds grants without an expiry of their own; `--revalidate D` (minimum `1s`, requires `--expires`) re-checks live grants on that cadence; `--limits-token N` and `--limits-remote N` (require `--revalidate`) cap concurrent sessions per token and per remote address.
+- `--listen unix:///run/moq-auth.sock` serves over a Unix socket. Bind non-loopback addresses with `--listen-secret FILE` (sent by the relay as HTTP Basic password in `--auth-url https://relay:<secret>@auth.example.com/`). It serves plain HTTP, so put a TLS-terminating proxy in front of it for a relay on another host.
 - Run `moq auth serve --help` for all options.
 
 ### Migrating from the relay flags

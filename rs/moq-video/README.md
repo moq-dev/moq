@@ -115,7 +115,7 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
@@ -176,10 +176,11 @@ Public entry points:
 
 The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
 Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
-Every build falls back to the pure-Rust `kodecs-h264` for software H.264, which
-warns when it encodes slower than real time. `openh264` selects a faster
-software H.264 codec at the cost of compiling vendored C++; enable it wherever
-a GPU-less host is expected. `nvidia` and `vaapi` are
+Every build includes the pure-Rust `kodecs-h264` software H.264 decoder.
+Software H.264 encoding is opt-in: `openh264` selects the faster vendored C++
+OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
+`kodecs-h264-encode` enables the slower pure-Rust `kodecs-h264` encoder (which
+warns when it encodes slower than real time). `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
 no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because

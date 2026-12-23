@@ -15,14 +15,16 @@
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
 //! [`Backend`](super::Backend): only candidates that support the requested codec are
-//! considered, hardware (platform-gated) before the software fallbacks: OpenH264
-//! when this build enables it, then the built-in kodecs-h264.
+//! considered, hardware (platform-gated) before the opt-in software fallbacks:
+//! OpenH264 (`openh264` feature), then pure-Rust kodecs-h264 (`kodecs-h264-encode`
+//! feature).
 
 use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
 use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame, Size};
 
+#[cfg(feature = "kodecs-h264-encode")]
 mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
@@ -100,7 +102,15 @@ pub(crate) trait Backend {
 	}
 
 	/// Collect everything ready.
-	#[cfg(test)]
+	#[cfg(all(
+		test,
+		any(
+			feature = "openh264",
+			feature = "kodecs-h264-encode",
+			apple,
+			all(target_os = "linux", feature = "vaapi")
+		)
+	))]
 	fn receive_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		let mut encoded = Vec::new();
 		while let Some(unit) = self.receive()? {
@@ -162,6 +172,13 @@ pub(crate) trait Backend {
 
 /// Whether one NAL unit (header first, no start code) is a keyframe slice: an
 /// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
+#[cfg(any(
+	apple,
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	feature = "kodecs-h264-encode",
+	test
+))]
 fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	let Some(&header) = nal.first() else {
 		return false;
@@ -176,6 +193,12 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 /// Whether an access unit is a keyframe, for a backend whose codec API hands back
 /// only the bytes. Annex-B is decided by the first slice, since every slice of a
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
+#[cfg(any(
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	feature = "kodecs-h264-encode",
+	test
+))]
 fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
 	if codec == Codec::Av1 {
 		return keyframe_obus(annexb);
@@ -198,6 +221,12 @@ fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
 /// Whether an AV1 temporal unit opens a group: its first OBU past the temporal
 /// delimiter is the sequence header every encoder here repeats on each keyframe,
 /// and on nothing else.
+#[cfg(any(
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+	feature = "kodecs-h264-encode",
+	test
+))]
 fn keyframe_obus(unit: &[u8]) -> bool {
 	const TEMPORAL_DELIMITER: [u8; 2] = [2 << 3 | 0b10, 0];
 	const SEQUENCE_HEADER: u8 = 1;
@@ -355,8 +384,8 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 /// Software fallbacks compiled into this build, in preference order. Only H.264
-/// has any: the faster OpenH264 when its feature is enabled, then the pure-Rust
-/// kodecs-h264 every build carries. H.265 and AV1 are hardware-only.
+/// has any: OpenH264 (`openh264` feature), then pure-Rust kodecs-h264
+/// (`kodecs-h264-encode` feature). H.265 and AV1 are hardware-only.
 const SOFTWARE: &[Candidate] = &[
 	#[cfg(feature = "openh264")]
 	Candidate {
@@ -368,6 +397,7 @@ const SOFTWARE: &[Candidate] = &[
 		#[cfg(target_os = "linux")]
 		vulkan: false,
 	},
+	#[cfg(feature = "kodecs-h264-encode")]
 	Candidate {
 		name: kodecs_h264::NAME,
 		codecs: &[Codec::H264],
@@ -1211,13 +1241,33 @@ mod tests {
 				assert!(available.contains(openh264::NAME), "nothing offered: {available}");
 				#[cfg(not(feature = "openh264"))]
 				assert!(!available.contains("openh264"), "disabled backend offered: {available}");
+				#[cfg(feature = "kodecs-h264-encode")]
+				assert!(available.contains(kodecs_h264::NAME), "nothing offered: {available}");
+				#[cfg(not(feature = "kodecs-h264-encode"))]
+				assert!(
+					!available.contains("kodecs-h264"),
+					"disabled backend offered: {available}"
+				);
 			}
 			Err(other) => panic!("expected UnknownEncoder, got {other:?}"),
 			Ok(backend) => panic!("expected UnknownEncoder, opened {}", backend.name()),
 		}
 	}
 
-	#[cfg(not(feature = "openh264"))]
+	#[cfg(all(not(feature = "openh264"), not(feature = "kodecs-h264-encode")))]
+	#[test]
+	fn disabled_software_backend_is_not_selected() {
+		let mut config = config();
+		config.backend = Choice::Software;
+		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
+
+		for name in ["openh264", "kodecs-h264"] {
+			config.backend = Choice::Named(name.to_owned());
+			assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
+		}
+	}
+
+	#[cfg(all(not(feature = "openh264"), feature = "kodecs-h264-encode"))]
 	#[test]
 	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = config();

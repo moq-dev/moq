@@ -1,3 +1,5 @@
+#![cfg(any(feature = "openh264", feature = "kodecs-h264-encode"))]
+
 use super::*;
 
 /// Every rung of a file's ladder encodes only while watched, its own size included: the watched
@@ -13,10 +15,8 @@ async fn unwatched_rungs_publish_nothing() {
 		writer.write(&picture).unwrap();
 	}
 	writer.finish().unwrap();
-	let args = super::super::tests::capture_args(&[
+	let args = super::super::tests::raw_args(&[
 		"--software",
-		"--audio",
-		"off",
 		"--rendition",
 		"sd=0.25",
 		"--rendition",

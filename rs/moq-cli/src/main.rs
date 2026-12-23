@@ -863,7 +863,7 @@ fn spawn_stages(
 					.map(moq_net::path::Relative::new)
 					.transpose()?
 					.map(hang::catalog::Echo::new);
-				if import.source.stdin_format().is_none() && !import.source.is_capture() {
+				if import.source.stdin_format().is_none() && !import.source.is_local_encode() {
 					ingest.echo = echo.clone();
 					if report {
 						let reports = moq_mux::report::Reports::default();
@@ -1173,6 +1173,7 @@ fn spawn_import(
 				);
 				tasks.spawn(archive::import(origin.clone(), name, args, identity));
 			}
+			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
 				warn_if_missing_format(&name);
 				let route = origin
@@ -1181,8 +1182,20 @@ fn spawn_import(
 						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
-				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?
-					.with_linger(ingest.linger);
+				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?;
+				publish.announce()?;
+				local = Some(publish);
+			}
+			ImportSource::Raw(raw) => {
+				warn_if_missing_format(&name);
+				let route = origin
+					.route(
+						&name,
+						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
+					)
+					.context("failed to create broadcast")?;
+				let mut publish =
+					Publish::raw(route, &raw, ingest.bandwidth.clone(), ingest.max_age)?.with_linger(ingest.linger);
 				publish.announce()?;
 				local = Some(publish);
 			}

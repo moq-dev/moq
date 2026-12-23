@@ -538,7 +538,15 @@ mod tests {
 	use moq_net::Timestamp;
 
 	use super::backend::{self, Codec, probe};
-	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
+	use crate::encode::Encoder;
+	#[cfg(any(
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		apple,
+		target_os = "windows",
+		all(target_os = "linux", feature = "vaapi")
+	))]
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
 	use crate::frame::I420;
 	use crate::{Frame, Surface};
 
@@ -642,6 +650,7 @@ mod tests {
 		.expect("openh264 encoder")
 	}
 
+	#[cfg(feature = "kodecs-h264-encode")]
 	fn kodecs_h264_encoder(size: crate::Size) -> Encoder {
 		Encoder::new(&EncodeConfig {
 			backend: EncodeBackend::Named("kodecs-h264".into()),
@@ -664,6 +673,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(feature = "kodecs-h264-encode")]
 	fn kodecs_h264_round_trip() {
 		let decoder = backend::open(
 			&Codec::H264.into(),

@@ -22,9 +22,9 @@
 //!   `capture` feature, which costs the build host nothing on any platform.
 //! - [`encode`] encodes frames with a native backend and publishes them through
 //!   the matching `moq_mux::codec` importer, which handles catalog registration
-//!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (openh264 / kodecs-h264 /
-//!   VideoToolbox / Media Foundation / NVENC / VAAPI / V4L2) or H.265
-//!   (VideoToolbox / Media Foundation / NVENC). Entry points:
+//!   and framing. The codec is chosen via [`encode::Codec`]: H.264 (VideoToolbox /
+//!   Media Foundation / NVENC / VAAPI / V4L2, plus opt-in openh264 or kodecs-h264)
+//!   or H.265 (VideoToolbox / Media Foundation / NVENC). Entry points:
 //!   - `encode::publish_capture` captures a webcam and publishes it (turnkey),
 //!     returning a `Publication` handle and the `Driver` that runs it.
 //!     The track and catalog are advertised up front (the camera opens at

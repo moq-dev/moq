@@ -35,6 +35,7 @@ peers = "/etc/moq/peers.toml"        # Map of `"01" = "10.0.0.1:4443"`; reloaded
 
 [listen.tcp]                         # Optional qmux over TCP (plaintext for local workers, or `tls = true` for `tls://`).
 bind = "127.0.0.1:4444"
+# tls = true                         # Serve TLS using [listen.tls] cert/key and client-cert policy.
 
 [listen.unix]                        # Optional qmux over a Unix socket, gated by OS peer credentials.
 bind = "/run/moq/internal.sock"
@@ -87,7 +88,7 @@ send_window = 67108864
 # ping_interval = "500ms"            # Notice quiet peer links sooner without probing every viewer.
 ```
 
-Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`. A subscription that takes the session past `ranges` is refused with `NOT_SUPPORTED`, and the session stays open. Peers have no `ranges` limit.
+Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`. Exceeding `tracks` fails that track listing alone without closing the session. A subscription that takes the session past `ranges` is refused with `NOT_SUPPORTED`, and the session stays open. Peers have no `ranges` limit.
 
 ## \[runtime]
 
@@ -108,7 +109,10 @@ listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /f
 
 [web.https]
 listen = "[::]:443"                  # HTTPS, wss:// fallback, and tls:// cluster links.
-# Uses the [listen.tls] certificate and key unless you set both here.
+# Uses the [listen.tls] certificate and key unless you set both here:
+# cert = "cert.pem"
+# key = "key.pem"
+# root = ["https-client-ca.pem"]     # Optional client CAs for HTTPS mTLS.
 
 [internal]
 listen = "127.0.0.1:9101"            # Unauthenticated /health, /ready, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
@@ -138,6 +142,8 @@ See [Authentication](/bin/relay/auth).
 connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts}.
 node = "https://us-west.example.com/"                # This relay's own URL (skipped when present in shared peer lists).
 token = "cluster.jwt"                                # Shared JWT file for peers without an inline token.
+# tier = "edge"                                      # Stats tier for dialed links and LAN peers.
+# max_hops = 32                                      # Legacy hop cap on moq-lite-03..06 (1..=32); also drops lite-07 routes from lite-06 whose carried chain plus publisher exceeds it.
 standby = false                                      # Watch a second route per track to fail over past stalled routes or silent publishers.
 
 [cluster.api]
@@ -164,8 +170,10 @@ Settings for outbound cluster and auth dials:
 
 ```toml
 [connect]
+# bind = "[::]:0"                    # Local bind when running without a Tokio QUIC listener (e.g. io_uring).
 timeout = "30s"                      # Dial + handshake timeout.
 tls.root = ["ca.pem"]                # Custom CAs for cluster dials, not auth (replaces system roots unless system_roots = true).
+# tls.system_roots = true            # Keep system roots alongside tls.root.
 tls.cert = "relay.pem"               # Client certificate for mTLS. Reloaded on change.
 tls.key = "relay.key"
 goaway.redirect = "same-host"        # "same-host" (default), "follow", or "ignore".

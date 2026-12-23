@@ -335,10 +335,16 @@ impl Invocation {
 		}
 
 		for command in &self.stages {
+			#[cfg(feature = "capture")]
 			if let Command::Import(import) = command
 				&& let ImportSource::Capture(capture) = &import.source
 			{
 				capture.validate()?;
+			}
+			if let Command::Import(import) = command
+				&& let ImportSource::Raw(raw) = &import.source
+			{
+				raw.validate()?;
 			}
 			if let Command::Import(import) = command
 				&& import.report
@@ -882,7 +888,7 @@ pub struct Import {
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
 	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
-	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import capture`'s
+	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import raw`'s
 	/// `--video-file`/`--audio-file`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
@@ -921,6 +927,7 @@ impl Import {
 		if let ImportSource::Rtc(_) = &self.source {
 			found.flag("import rtc", None, "import webrtc");
 		}
+		#[cfg(feature = "capture")]
 		if let ImportSource::Capture(capture) = &self.source {
 			found.extend(capture.deprecated());
 		}
@@ -958,9 +965,13 @@ pub enum ImportSource {
 	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
 	Archive(crate::archive::ImportArgs),
-	/// Capture a local source (camera, display, window, app, microphone, or Y4M/WAV
-	/// files) and encode natively. Run `moq devices` to list them.
+	/// Capture a local source (camera, display, window, app, microphone) and
+	/// encode natively. Run `moq devices` to list them.
+	#[cfg(feature = "capture")]
 	Capture(crate::publish::CaptureArgs),
+	/// Pace raw YUV4MPEG2 (`.y4m`) and/or 48 kHz WAV (`.wav`) files into the
+	/// native encoders in real time.
+	Raw(crate::publish::RawArgs),
 }
 
 impl ImportSource {
@@ -990,8 +1001,13 @@ impl ImportSource {
 		})
 	}
 
-	pub(crate) fn is_capture(&self) -> bool {
-		matches!(self, Self::Capture(_))
+	/// Whether this source runs a local encode pipeline (`capture` or `raw`) rather than a gateway.
+	pub(crate) fn is_local_encode(&self) -> bool {
+		#[cfg(feature = "capture")]
+		if matches!(self, Self::Capture(_)) {
+			return true;
+		}
+		matches!(self, Self::Raw(_))
 	}
 
 	/// Why this source cannot add a section to its published catalog.
@@ -1013,9 +1029,10 @@ impl ImportSource {
 			// the end of the content, and its finished catalog would tell readers to stop.
 			Self::Rtsp(_) => Some("`import rtsp` redials after every session, so a run's end is not the content's"),
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
-			Self::Capture(capture) if !capture.files() => Some("`import capture` of a device has no clean end"),
-			Self::Capture(capture) if capture.looping => Some("`import capture --loop` has no clean end"),
-			Self::Capture(_) => None,
+			#[cfg(feature = "capture")]
+			Self::Capture(_) => Some("`import capture` has no clean end"),
+			Self::Raw(raw) if raw.looping => Some("`import raw --loop` has no clean end"),
+			Self::Raw(_) => None,
 			Self::H264
 			| Self::Fmp4(_)
 			| Self::Mp4
@@ -2079,11 +2096,10 @@ mod tests {
 	fn media_modes_are_command_specific() {
 		// Each command and the arguments that follow its flags: export's selection flags
 		// come before the sink.
-		let commands = vec![
-			(vec!["export"], vec!["fmp4"]),
-			(vec!["play"], vec![]),
-			(vec!["import", "capture"], vec![]),
-		];
+		let mut commands = vec![(vec!["export"], vec!["fmp4"]), (vec!["play"], vec![])];
+		if cfg!(feature = "capture") {
+			commands.push((vec!["import", "capture"], vec![]));
+		}
 		for (command, rest) in commands {
 			let argv = |flags: &[&'static str]| [vec!["moq"], command.clone(), flags.to_vec(), rest.clone()].concat();
 			for flag in ["--video", "--audio"] {
@@ -2125,6 +2141,7 @@ mod tests {
 	}
 
 	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
+	#[cfg(feature = "capture")]
 	#[test]
 	fn capture_names_the_released_spellings() {
 		for (old, new) in [("--no-video", "--video off"), ("--no-audio", "--audio off")] {
@@ -2352,6 +2369,7 @@ mod tests {
 				&["hls", "http://origin/master.m3u8"],
 				&["rtmp", "--listen", "127.0.0.1:1935"],
 				&["rtsp", "--connect", "rtsp://camera/stream"],
+				&["raw", "--video-file", "in.y4m"],
 			] {
 				import(flags, source).validate().unwrap();
 			}

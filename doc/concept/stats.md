@@ -21,7 +21,34 @@ A publisher can advertise a stats track (`stats: { track }`) and solicit viewer 
 
 ### MPEG-TS sections
 
-MPEG-TS imports add an `mpegts` section with per-PID access-unit counts, quiet times, and ETSI TR 101 290 error counters (`tsSyncLoss`, `continuityCountError`, `pcrRepetitionError`, etc.). TS exports add a `release` section tracking dropped/trimmed frames, source gaps, deadline margin, and clock drift. See `moq_mux::container::ts::stats::Report` for exact field definitions.
+MPEG-TS imports add an `mpegts` section with per-PID rows (`streams`, keyed by decimal PID) carrying `track`, `class`, `units`, `quiet` (ms since last access unit), and loss counters; an SI PID's row uses `track` `.si` once it counts unplaced, damaged, or refused sections. Stream-wide ETSI TR 101 290 counters sit beside `streams`:
+
+| Field | TR 101 290 check |
+| --- | --- |
+| `tsSyncLoss` | 1.1 `TS_sync_loss` |
+| `syncByteError` | 1.2 `Sync_byte_error` |
+| `patError` | 1.3 `PAT_error_2` |
+| `continuityCountError` | 1.4 `Continuity_count_error` |
+| `pmtError` | 1.5 `PMT_error_2` |
+| `transportError` | 2.1 `Transport_error` |
+| `crcError` | 2.2 `CRC_error` (PAT and PMT only; SI counts on its `.si` row) |
+| `pcrRepetitionError` | 2.3a `PCR_repetition_error` |
+| `pcrDiscontinuityIndicatorError` | 2.3b `PCR_discontinuity_indicator_error` |
+| `ptsError` | 2.5 `PTS_error` |
+
+TS exports (and `export ts --passthrough` alone) add a `release` section:
+
+| Field | Meaning |
+| --- | --- |
+| `dropped` | Frames lost after the stream began (missed deadline or dropped waiting for keyframe). |
+| `trimmed` | Frames dropped before the stream's first keyframe went out. |
+| `gaps` | Times the source skipped media it will never deliver (upstream loss, expiry, or resubscription). |
+| `margin` | Gauge (ms): least time any frame arrived before its deadline over the last second (negative if late). |
+| `offset` | Gauge (ms): output clock offset from source clock plus delay (positive holds frames longer). |
+| `drift` | Gauge (ppm): source clock rate against ours (positive running fast). |
+| `outOfTolerance` | Measurements finding the source clock past ISO/IEC 13818-1's 30 ppm limit. |
+
+See `moq_mux::container::ts::stats::Report` for exact field definitions.
 
 ### Health
 
@@ -61,10 +88,44 @@ Counters are split by **tier** (from the auth grant or `--cluster-tier`) and gro
 
 ### Traffic
 
-Each `publisher` (egress) and `subscriber` (ingress) entry reports cumulative counters: `bytes`, `frames`, `groups`, `datagrams`, `announces_started`/`ended`, `broadcasts_started`/`ended` (live viewers = started minus ended), `subscriptions_started`/`ended`, `fetches`, `stale` (skipped past latency budget), and `inflated` (bytes inflated from compressed tracks). Totals and prefix tracks also report ingress `drift`/`stalls`/`timestamp_regressions` and egress `lag`/`dropped` histograms.
+Each `publisher` (egress) and `subscriber` (ingress) entry reports cumulative counters:
+
+| Field | Counts |
+| --- | --- |
+| `announces_started` / `announces_ended` | Announces and unannounces of the broadcast. |
+| `announced_bytes` | Broadcast name length summed over each announce and unannounce (excluded from `bytes`). |
+| `broadcasts_started` / `broadcasts_ended` | Egress only: a session's first subscription to the broadcast and its last closing (live viewers = started minus ended). |
+| `subscriptions_started` / `subscriptions_ended` | Track subscriptions opened and closed. |
+| `fetches` | Group fetches requested, including misses and bounded `moq-lite-07` subscriptions (payload still counts in `bytes`/`frames`/`groups`). |
+| `bytes` / `frames` / `groups` | Payload delivered (`bytes` includes datagram payloads). |
+| `datagrams` | Datagrams of datagram tracks delivered (counted separately from `groups`/`frames`). |
+| `inflated` | Bytes inflated from compressed groups for plain readers (counted once per group; excluded from `bytes`). |
+| `stale` | Payload skipped past a subscriber's latency budget (`bytes`, `frames`, `groups`; disjoint from top-level counters). |
+| `lag` | Egress only (totals and prefix tracks): histogram of live bytes by gap from newest acknowledged frame to newest group's highest timestamp (or stall time). |
+| `dropped` | Egress only (totals and prefix tracks): incomplete frames when a group stream ends (`bytes` counts unacknowledged suffix only). |
+| `drift` | Ingress only (totals and prefix tracks): histogram of complete live frame bytes by arrival lateness against the track's 60 s best pace. |
+| `timestamp_regressions` | Ingress only (totals and prefix tracks): live timed frames whose timestamp regressed below the prior group's newest. |
+| `stalls` | Ingress only (totals and prefix tracks): gaps over 1 s between complete frames on a publisher's active timed tracks. |
+
+`lag` and `drift` histograms count bytes in disjoint buckets keyed by exclusive upper edge (`50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, `inf`); empty buckets are omitted.
 
 ### Presence
 
-Each label or tier reports `sessions_started`/`ended`, live `subscribers`, `requests`, `sent_bytes`/`received_bytes`/`transmitted_bytes`, `wire_tx`/`wire_rx`/`wire_lost`, flow-control stall counters (`credit_stalls`), `sessions_refused`, `sessions_failed`, peak concurrency (`announces_peak`, `subscriptions_peak`, `tracks_peak`), and cluster `routes` counters.
+Each label or tier reports session, wire, and routing counters:
+
+| Field | Counts |
+| --- | --- |
+| `sessions_started` / `sessions_ended` | Connects and disconnects under the tier and label. |
+| `subscribers` | Gauge: connected sessions with an active stream or datagram subscription. |
+| `requests` | Admitted HTTP `/fetch` and `/announced` exchanges (never start or end a session). |
+| `sent_bytes` / `received_bytes` / `transmitted_bytes` | Acknowledged payload sent, payload received, and payload first put on the wire (delta of `wire_tx - transmitted_bytes` is transport overhead). |
+| `wire_tx` / `wire_rx` / `wire_lost` | Transport bytes sent, received, and declared lost by QUIC. |
+| `cwnd_blocked_us` / `pacing_blocked_us` | Microseconds writes waited on congestion window or pacer (omitted while zero). |
+| `credit_stalls` / `credit_stalled_us` | Episodes and microseconds writes blocked on peer connection flow-control credit (`MAX_DATA`). |
+| `credit_held_readers_us` / `credit_held_evicted_us` | Microseconds the receive window was held by lagging or evicted readers. |
+| `sessions_refused` | Pre-admission refusals by reason: `refused`, `unavailable`, `request`, `forbidden`, `membership`, `expired`. |
+| `sessions_failed` | Abnormal closes of admitted sessions by kind: `idle_timeout`, `transport`, `application`, `expired`. |
+| `announces_peak` / `subscriptions_peak` / `tracks_peak` | Highest simultaneous counts held by any single session (compare with `[limits.*]`). |
+| `routes` | Cluster routing counters: `changed`, `rewritten`, `sent`/`received` (`dead`, `drain`), `refused` (`path`, `scope`, `looped`), and `closed` (`stalled`, `malformed`, `role`, `unasked`, `other`). |
 
 All counter tracks are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.

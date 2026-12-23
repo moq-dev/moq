@@ -19031,6 +19031,10 @@ rec {
             "dep:rind-object-store"
           ];
           "jemalloc" = [ "moq-tokio/jemalloc" ];
+          "kodecs-h264-encode" = [
+            "moq-video/kodecs-h264-encode"
+            "moq-transcode?/kodecs-h264-encode"
+          ];
           "nvidia" = [
             "moq-video/nvidia"
             "moq-transcode?/nvidia"
@@ -19082,6 +19086,7 @@ rec {
           "default"
           "gcs"
           "jemalloc"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "pipewire"
@@ -20206,6 +20211,7 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
           }
           {
             name = "kodecs-h265";
@@ -22183,6 +22189,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "moq-video/kodecs-h264-encode" ];
           "nvidia" = [ "moq-video/nvidia" ];
           "openh264" = [ "moq-video/openh264" ];
           "v4l2" = [ "moq-video/v4l2" ];
@@ -22190,6 +22197,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "default"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "v4l2"
@@ -22583,10 +22591,8 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
-            features = [
-              "decode"
-              "encode"
-            ];
+            usesDefaultFeatures = false;
+            features = [ "decode" ];
           }
           {
             name = "kodecs-h265";
@@ -22951,6 +22957,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "kodecs-h264/encode" ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
             "dep:ash"
@@ -22988,6 +22995,7 @@ rec {
         resolvedDefaultFeatures = [
           "capture"
           "default"
+          "kodecs-h264-encode"
           "mediacodec"
           "nvidia"
           "openh264"
@@ -63125,6 +63133,22 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -64621,6 +64645,22 @@ rec {
             name = "indexmap";
             packageId = "indexmap 2.15.0";
             features = [ "serde" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "libc";

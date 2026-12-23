@@ -376,7 +376,7 @@ impl Producer {
 		self.publisher.demand()
 	}
 
-	/// The open encoder's backend name, such as `kodecs-h264` or `vaapi`, or `None` while no
+	/// The open encoder's backend name, such as `openh264` or `vaapi`, or `None` while no
 	/// encoder is open.
 	pub fn name(&self) -> Option<&str> {
 		match &self.encoding {

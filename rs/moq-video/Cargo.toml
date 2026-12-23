@@ -63,8 +63,14 @@ nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
-# release builds and CI's test jobs enable it; other builds fall back to the slower kodecs-h264.
+# release builds and CI's test jobs enable it; other builds have no software
+# H.264 encoder unless `kodecs-h264-encode` is enabled (H.264 decoding still
+# falls back to the pure-Rust `kodecs-h264`).
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# Pure-Rust software H.264 encoder through `kodecs-h264`. Off by default
+# because it is slower than `openh264` and warns when it falls behind real time;
+# `kodecs-h264` decoding stays enabled by default.
+kodecs-h264-encode = ["kodecs-h264/encode"]
 # Software VP8 and VP9 decode through libvpx, on every platform. Off by default
 # because libvpx comes from the build host: libvpx-native-sys finds it through
 # pkg-config (or `VPX_LIB_DIR` + `VPX_VERSION`) and ships pregenerated bindings,
@@ -134,8 +140,10 @@ hang = { workspace = true }
 jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
-# whose backend does not, and the SPS openh264's output order relabels.
-kodecs-h264 = { workspace = true, features = ["decode", "encode"] }
+# whose backend does not, and the SPS openh264's output order relabels;
+# also provides the default pure-Rust software H.264 decoder. Encoding is
+# opt-in behind the `kodecs-h264-encode` feature.
+kodecs-h264 = { workspace = true, features = ["decode"] }
 kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
@@ -143,7 +151,7 @@ libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # Vendored, statically linked software H.264 fallback (no system dependency),
-# faster than kodecs-h264. Hardware encoders are preferred, but a build falls back when
+# faster than `kodecs-h264-encode`. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }
 # For the raw `ENCODER_OPTION_BITRATE` set_option: openh264 takes a bitrate only

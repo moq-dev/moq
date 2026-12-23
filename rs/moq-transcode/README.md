@@ -24,17 +24,19 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
   group N and rendition switches land cleanly.
 
 The codec work is [`moq-video`](../moq-video): hardware where available (NVDEC +
-NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 or
-kodecs-h264 as the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
+NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), with
+`kodecs-h264` as the default software H.264 decoder and opt-in software H.264
+encoding (`openh264` or `kodecs-h264-encode`). H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
 are eligible when a matching decoder is available. NVDEC decodes to CUDA frames
 and NVENC scales them on the device. macOS also resizes on the GPU. Windows
 uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
 
-The features mirror `moq-video`: `nvidia` is on by default and the `openh264`
-software fallback is opt-in. A GPU-less host otherwise encodes with the slower
-pure-Rust `kodecs-h264`, so add `--features openh264` there. A software-only build can use
+The features mirror `moq-video`: `nvidia`, `vaapi`, and `v4l2` are on by default
+along with pure-Rust `kodecs-h264` H.264 decoding, while software H.264 encoding
+is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
+`--features openh264` on a GPU-less host; a software-only build can use
 `--no-default-features --features openh264`.
 
 ## Library

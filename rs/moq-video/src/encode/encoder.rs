@@ -81,8 +81,8 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only, for H.264: OpenH264 when its feature is enabled, otherwise the
-	/// slower built-in kodecs-h264.
+	/// Software only, for H.264: OpenH264 (`openh264` feature), or the slower
+	/// pure-Rust kodecs-h264 (`kodecs-h264-encode` feature).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
 	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, `"openh264"`, or `"kodecs-h264"`.
@@ -189,6 +189,15 @@ impl Applied {
 	}
 
 	/// A report that `preset` took effect through `controls`.
+	#[cfg(any(
+		apple,
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		all(
+			target_os = "linux",
+			any(feature = "nvidia", feature = "vaapi", feature = "vulkan-video")
+		)
+	))]
 	pub(crate) fn new(preset: Preset, controls: impl Into<String>) -> Self {
 		Self {
 			preset: Some(preset),
@@ -216,6 +225,13 @@ impl Applied {
 	}
 
 	/// The same report, stating whether rate control may drop a frame.
+	#[cfg(any(
+		apple,
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
+		test
+	))]
 	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
 		Self { frame_drops, ..self }
 	}

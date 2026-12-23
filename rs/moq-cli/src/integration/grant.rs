@@ -309,6 +309,7 @@ async fn an_echo_waits_for_every_token_before_warning() {
 
 /// An import never reads its viewers' feedback, so its listener refuses it rather than
 /// republishing it through the uplink that shares its origin.
+#[cfg(any(feature = "openh264", feature = "kodecs-h264-encode"))]
 #[tokio::test]
 async fn a_listening_capture_keeps_viewer_feedback_off_its_uplink() {
 	let relay = relay().await;
@@ -323,7 +324,7 @@ async fn a_listening_capture_keeps_viewer_feedback_off_its_uplink() {
 	]
 	.concat();
 	let mut publisher = moq(&relay, "room/live", &args)
-		.args(["capture", "--software", "--audio", "off", "--loop", "--video-file"])
+		.args(["raw", "--software", "--loop", "--video-file"])
 		.arg(&video)
 		.env("RUST_LOG", "info")
 		.stdin(Stdio::null())
