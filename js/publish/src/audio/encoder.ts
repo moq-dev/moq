@@ -350,6 +350,9 @@ export class Encoder {
 	// config is coming until one reruns.
 	#failures = new Signal(0);
 
+	/** @internal Whether the encoder failed, or its settings can't resolve until an input changes. */
+	readonly failed: Computed<boolean>;
+
 	/**
 	 * @internal Whether the catalog config resolved, or can't until something outside the encoder
 	 * changes: a failed encoder or capture, invalid codec settings, or a capture waiting on the page's
@@ -393,9 +396,11 @@ export class Encoder {
 			effect.proxy(this.#out.root, capture.out.root);
 		});
 
+		this.failed = this.#signals.computed(
+			(effect) => effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0,
+		);
 		this.settled = this.#signals.computed((effect) => {
-			if (effect.get(this.#out.catalog) !== undefined) return true;
-			if (effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0) return true;
+			if (effect.get(this.#out.catalog) !== undefined || effect.get(this.failed)) return true;
 			const capture = effect.get(this.in.capture);
 			return capture !== undefined && !!effect.get(capture.blocked);
 		});

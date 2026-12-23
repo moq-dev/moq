@@ -41,7 +41,7 @@ route.announce();
 
 - **Origins outlive sessions**: `new Moq.Connection({ url })` pools connections by URL and reconnects automatically (including following `GOAWAY`). Publish routes on an `Origin.Producer` so broadcasts survive reconnects. Use `{ hidden: true }` while setting up tracks, then call `route.announce()`.
 - **Follow vs request**: use `origin.follow(path)` for players that should seamlessly switch to restarted publishers, or `origin.request(path)` to stay pinned to one stream identity. Use `origin.announced(prefix)` to list live broadcasts and `origin.claim(prefix)` to serve paths on demand. See [Identity and recovery](/concept/identity).
-- **Serve tracks on demand**: open `using requests = broadcast.requests()` before sharing the broadcast, then accept or reject each `await requests.requestedTrack()`.
+- **Serve tracks on demand**: open `using requests = broadcast.requests()` before sharing the broadcast, then accept or reject each `await requests.requestedTrack()`. Call `broadcast.serveTimestamps()` to answer [metadata readers](/concept/moq-lite#subscriptions) without producing the payload when frame lengths are unknown.
 - **Demand**: `broadcast.demand().wanted` is a signal that is true while anyone reads any track, so an on-demand publisher can idle. `broadcast.demandWhere((name) => !name.startsWith(".status"))` counts only the tracks it names.
 - **Ending cleanly**: call `track.finish()` then `track.close()` when content ends; close the broadcast/route once late readers no longer need it.
 - **Timing & durations**: tracks are timed (`timescale`) or untimed (omitted); pass explicit `Time.Timestamp` values on every frame write. All durations (`maxAge`, timeouts, join ranges) use [`@moq/clock`](./clock) (`Moq.Clock.Duration`).

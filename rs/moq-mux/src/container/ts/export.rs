@@ -380,6 +380,8 @@ where
 	trimmed: u64,
 	/// Each elementary stream's access units and silence on the PCR returned ([`Export::stats`]).
 	liveness: super::import::Liveness,
+	/// Warns while the video is rotated.
+	rotation: crate::container::rotation::Unsupported,
 }
 
 struct Loss {
@@ -1958,6 +1960,7 @@ where
 			replay: false,
 			queue: VecDeque::new(),
 			liveness: Default::default(),
+			rotation: Default::default(),
 			video_start: None,
 			video_out: None,
 			trimmed: 0,
@@ -2938,6 +2941,7 @@ where
 			mpegts.mux_rate = None;
 			excluded
 		};
+		self.program.rotation.check(&catalog.video, "MPEG-TS");
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
 		ensure_supported!(
 			self.program.mux_rate_override.is_some() || catalog_rate <= MAX_MUX_RATE - schedule::PACKET,

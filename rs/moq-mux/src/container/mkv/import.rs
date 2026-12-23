@@ -14,6 +14,7 @@ use super::ebml::{self, Event, Header, id};
 use super::hvcc::HvccFilter;
 use crate::container::fmp4::MAX_HELD_BYTES;
 use crate::container::producer::Streamed;
+use crate::container::rotation::{Rotation, Shared};
 
 /// Default Matroska TimestampScale: 1 ms (in nanoseconds).
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -139,6 +140,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	input: crate::container::Input,
 	/// Whether the Tracks element has been processed.
 	tracks_seen: bool,
+	/// The rotation of the video tracks declared so far.
+	rotation: Shared,
 
 	/// Active TimestampScale (nanoseconds per Matroska tick).
 	timestamp_scale_ns: u64,
@@ -372,6 +375,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			hvcc: None,
 			input: crate::container::Input::Open,
 			tracks_seen: false,
+			rotation: Shared::default(),
 			timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS,
 			cluster_timestamp: 0,
 			tracks: HashMap::default(),
@@ -737,6 +741,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			TrackKind::Video => {
 				let mut config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
 				config.container = self.container.clone();
+				if !self
+					.rotation
+					.agrees(matroska_rotation(video_children.as_deref().unwrap_or_default())?)
+				{
+					return Err(Error::RotationMismatch.into());
+				}
+				self.rotation.publish(&mut self.catalog)?;
 				let record = codec_private.as_deref().unwrap_or_default();
 				let captioned = match config.codec {
 					VideoCodec::H264(_) => Some((
@@ -1447,8 +1458,9 @@ fn matroska_aspect(children: &[MatroskaSpec], pixels: (Option<u64>, Option<u64>)
 /// The projection and stereo packing a Matroska `Projection` and `StereoMode` signal, each `None`
 /// for flat or mono video.
 ///
-/// The catalog has no cubemap, mesh, pose, or eye order beyond left-first side by side and top-bottom,
-/// and an absent field claims flat, mono video, so those are refused rather than dropped.
+/// The catalog has no cubemap, mesh, yaw, pitch, or eye order beyond left-first side by side and
+/// top-bottom, and an absent field claims flat, mono video, so those are refused rather than dropped.
+/// [`matroska_rotation`] reads the roll.
 fn matroska_spatial(
 	children: &[MatroskaSpec],
 ) -> Result<(Option<hang::catalog::Projection>, Option<hang::catalog::Stereo>)> {
@@ -1479,23 +1491,22 @@ const EQUI_PRIVATE_LEN: u64 = 20;
 /// The projection a Matroska `Projection` element signals, `None` for a rectangular one.
 fn matroska_projection(fields: &[MatroskaSpec]) -> Result<Option<hang::catalog::Projection>> {
 	let unsupported = Error::UnsupportedSpatial;
-	let (mut kind, mut private) = (0, None);
+	let (mut kind, mut private, mut roll) = (0, None, 0.0);
 	for field in fields {
 		match field {
 			MatroskaSpec::ProjectionType(v) => kind = *v,
 			MatroskaSpec::ProjectionPrivate(v) => private = Some(v.as_slice()),
-			MatroskaSpec::ProjectionPoseYaw(v)
-			| MatroskaSpec::ProjectionPosePitch(v)
-			| MatroskaSpec::ProjectionPoseRoll(v)
-				if *v != 0.0 =>
-			{
-				return Err(unsupported("nonzero ProjectionPose").into());
+			MatroskaSpec::ProjectionPoseYaw(v) | MatroskaSpec::ProjectionPosePitch(v) if *v != 0.0 => {
+				return Err(unsupported("nonzero ProjectionPoseYaw or ProjectionPosePitch").into());
 			}
+			MatroskaSpec::ProjectionPoseRoll(v) => roll = *v,
 			_ => {}
 		}
 	}
 	match kind {
 		0 => Ok(None),
+		// It turns the sphere, where the catalog's rotation turns the flat picture.
+		1 if roll != 0.0 => Err(unsupported("nonzero ProjectionPoseRoll on a sphere").into()),
 		// The private data is an `equi` box's body: version and flags, then the top, bottom, left,
 		// and right bounds. Without it the picture covers the whole sphere, as FFmpeg reads it.
 		1 => {
@@ -1513,6 +1524,21 @@ fn matroska_projection(fields: &[MatroskaSpec]) -> Result<Option<hang::catalog::
 		3 => Err(unsupported("mesh projection").into()),
 		_ => Err(unsupported("ProjectionType").into()),
 	}
+}
+
+/// The rotation a flat picture's `Projection` declares, once [`matroska_projection`] accepted it.
+fn matroska_rotation(children: &[MatroskaSpec]) -> Result<Rotation> {
+	let roll = children
+		.iter()
+		.find_map(|child| match child {
+			MatroskaSpec::Projection(Master::Full(fields)) => fields.iter().find_map(|field| match field {
+				MatroskaSpec::ProjectionPoseRoll(v) => Some(*v),
+				_ => None,
+			}),
+			_ => None,
+		})
+		.unwrap_or(0.0);
+	Rotation::from_roll(roll).ok_or_else(|| Error::UnsupportedSpatial("non-finite ProjectionPoseRoll").into())
 }
 
 /// The colour a Matroska `Colour` element signals. Its code points are H.273's, `Range` counts 0

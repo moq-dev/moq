@@ -1259,6 +1259,139 @@ fn unchanged_routes_keep_groups_owed() {
 	});
 }
 
+/// Polls one reader only when it is woken.
+struct Woken {
+	flag: Arc<Flag>,
+	waiter: kio::Waiter,
+}
+
+impl Woken {
+	/// A reader of `ranges` on `model`'s track.
+	async fn join(model: &Model, ranges: Vec<track::Range>) -> (track::Subscriber, Self) {
+		let reader = (model.consumer.request(PATH, None).await.unwrap())
+			.track("video")
+			.unwrap()
+			.subscribe(track::Subscription::default().with_ranges(ranges))
+			.await
+			.unwrap();
+		let flag = Arc::<Flag>::default();
+		let waiter = kio::Waiter::new(flag.clone().into());
+		(reader, Self { flag, waiter })
+	}
+
+	/// Poll `reader`, then again whenever it is woken until nothing wakes it, returning the
+	/// groups it read in key order.
+	async fn settle(&self, reader: &mut track::Subscriber) -> Vec<u64> {
+		let (mut read, mut quiet) = (Vec::new(), 0);
+		self.flag.0.store(true, Ordering::Relaxed);
+		for _ in 0..1_000 {
+			if self.flag.0.swap(false, Ordering::Relaxed) {
+				quiet = 0;
+				while let Poll::Ready(Some(group)) = reader.poll_recv_group(&self.waiter).map(Result::unwrap) {
+					read.push(group.start);
+				}
+			}
+			quiet += 1;
+			if quiet == 16 {
+				read.sort_unstable();
+				return read;
+			}
+			kio::clock::sim::yield_now().await;
+		}
+		panic!("the reader never parked: something keeps waking it");
+	}
+}
+
+/// A reader whose edited range starts under where the route now serving it resumed asks that
+/// route for the range once, then parks until the route places its start, though every group it
+/// names was read, landed or was skipped: beside a range still waiting for its first group
+/// (`waits`) or alone. The group the reader lacks then arrives.
+fn an_owed_backfill_is_asked_once(waits: bool) {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 0);
+		model.write(0, 0, 6, usize::MAX);
+		model.write(0, 0, 8, usize::MAX);
+		let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(6..)]).await;
+		assert_eq!(woken.settle(&mut reader).await, [6, 8]);
+
+		// A cheaper route takes over, whose wire has yet to say where its feed and each range start.
+		// It holds group 7, but lacks group 6, so it can't place a range from there itself.
+		model.up(0, 1);
+		for group in [7, 8] {
+			model.write(0, 1, group, usize::MAX);
+		}
+		let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+		route.anchored();
+		route.skip_groups(0..6);
+		route.set_idle();
+		assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+		model.down(0, 0);
+
+		let beside = waits.then_some(track::Range::groups(20..));
+		let ranges = std::iter::once(track::Range::groups(6..8)).chain(beside);
+		reader
+			.update(track::Subscription::default().with_ranges(ranges))
+			.unwrap();
+		assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+
+		let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+		route.time_starts([(6, Some(6))]);
+		let largest = track::Position { group: 8, frame: 2 };
+		route.set_live(Some(largest), Some(true), Some(6)).unwrap();
+		assert_eq!(woken.settle(&mut reader).await, [7]);
+	});
+}
+
+#[test]
+fn an_owed_backfill_beside_a_waiting_range_is_asked_once() {
+	an_owed_backfill_is_asked_once(true);
+}
+
+#[test]
+fn an_owed_backfill_alone_is_asked_once() {
+	an_owed_backfill_is_asked_once(false);
+}
+
+/// As above, when the track ended on the route before its wire placed the range, with nothing in
+/// it left to read: the reader parks until the answer, then reads to the end.
+#[test]
+fn an_owed_backfill_of_an_ended_route_is_asked_once() {
+	for waits in [true, false] {
+		kio::clock::sim::run(async {
+			let mut model = Model::new(false);
+			model.up(0, 0);
+			model.write(0, 0, 6, usize::MAX);
+			model.write(0, 0, 8, usize::MAX);
+			let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(6..)]).await;
+			assert_eq!(woken.settle(&mut reader).await, [6, 8]);
+
+			model.up(0, 1);
+			model.write(0, 1, 8, usize::MAX);
+			let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+			route.anchored();
+			route.proven();
+			route.skip_groups(0..6);
+			route.skip_groups(7..8);
+			route.finish_shared().unwrap();
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			model.down(0, 0);
+
+			let beside = waits.then_some(track::Range::groups(20..));
+			let ranges = std::iter::once(track::Range::groups(6..8)).chain(beside);
+			let subscription = track::Subscription::default().with_ranges(ranges);
+			reader.update(subscription).unwrap();
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+
+			let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+			route.time_starts([(6, Some(6)), (20, None)]);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			assert_eq!(reader.resolved_range(0).map(|resolved| resolved.start), Some(6));
+			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
+		});
+	}
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Target {

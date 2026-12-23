@@ -823,6 +823,36 @@ fn backpressure_defers_the_idle_timeout_once() {
 	assert!(matches!(lost(&mut pair.server), Some(ConnectionError::TimedOut)));
 }
 
+/// Running the timers at their deadline always moves it later or closes the session, including
+/// when a send restarts an idle timeout that backpressure already deferred
+#[test]
+fn a_handled_deadline_moves_later_or_closes() {
+	let ms = Duration::from_millis;
+	let start = Instant::now();
+	let mut timer = Timer::new(None, None, start);
+	timer.established(Some(ms(30_000)), Some(ms(1_000)), true, start);
+	timer.set_backpressured(true);
+
+	let mut sent = false;
+	let closed = loop {
+		let now = timer.next().unwrap();
+		let due = timer.poll(now);
+		if due.idle {
+			break now - start;
+		}
+		assert!(timer.next().unwrap() > now, "due again at {:?}", now - start);
+		// The transport takes one record partway through the deferral.
+		if !sent && now - start >= ms(45_000) {
+			timer.set_backpressured(false);
+			timer.on_send(now);
+			timer.set_backpressured(true);
+			sent = true;
+		}
+	};
+	// A full window after that send, which came within one probe of 45 s.
+	assert!((ms(75_000)..=ms(76_000)).contains(&closed), "{closed:?}");
+}
+
 /// Probe every `interval` on `conn`
 fn probe_every(conn: &mut Connection, interval: Duration) {
 	conn.set_limits(Limits {
