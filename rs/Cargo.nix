@@ -19737,6 +19737,7 @@ rec {
           {
             name = "m3u8-rs";
             packageId = "m3u8-rs";
+            optional = true;
           }
           {
             name = "moq-crypto";
@@ -19816,6 +19817,10 @@ rec {
             packageId = "klaw";
           }
           {
+            name = "m3u8-rs";
+            packageId = "m3u8-rs";
+          }
+          {
             name = "moq-archive";
             packageId = "moq-archive";
           }
@@ -19863,6 +19868,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -19893,6 +19904,7 @@ rec {
           "_fuzz" = [
             "async"
             "moq-mux/_fuzz"
+            "dep:m3u8-rs"
             "dep:tempfile"
           ];
           "async" = [

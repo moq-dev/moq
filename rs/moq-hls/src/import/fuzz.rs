@@ -256,6 +256,19 @@ pub(crate) fn seeds() -> Vec<Vec<u8>> {
 	vec![ranges, master, audio]
 }
 
+/// Every playlist the seeds write.
+#[cfg(test)]
+pub(super) fn playlists() -> Vec<Vec<u8>> {
+	let playlists = |seed: Vec<u8>| -> Vec<Vec<u8>> {
+		let files = files(&seed[1..]).into_iter();
+		files
+			.filter(|file| file.name.ends_with(".m3u8"))
+			.map(|file| file.data.to_vec())
+			.collect()
+	};
+	seeds().into_iter().flat_map(playlists).collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
