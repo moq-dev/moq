@@ -1421,6 +1421,54 @@ fn a_dead_route_hands_out_nothing_above_what_it_lost() {
 	}
 }
 
+/// A dead route left a whole group above ones it cut short, and the route replacing it said at
+/// most where its feed starts, having sent no group: it has yet to say what became of the ones
+/// below, so the whole one waits.
+#[test]
+fn a_route_yet_to_send_a_group_owes_what_the_dead_one_lost() {
+	#[derive(Clone, Copy, Debug)]
+	enum Said {
+		Nothing,
+		Asked,
+		Start,
+	}
+	for said in [Said::Nothing, Said::Asked, Said::Start] {
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 2);
+			unread().await;
+			model.join(0, HISTORY).await.unwrap();
+			model.write(0, 2, 0, usize::MAX);
+			model.settle().await.unwrap();
+			model.up(0, 0);
+			model.settle().await.unwrap();
+			model.write(0, 2, 1, 1);
+			model.write(0, 2, 2, usize::MAX);
+			model.down(0, 2);
+			let standby = &mut model.identities[0].routes[0].as_mut().unwrap().track;
+			match said {
+				Said::Nothing => standby.set_idle(),
+				Said::Asked => standby.request_start(Some(2)).unwrap(),
+				Said::Start => standby.start_resolved(2).unwrap(),
+			}
+			unread().await;
+			for _ in 0..3 {
+				model.poll(0).unwrap();
+				unread().await;
+				let handed = &model.readers[0].as_ref().unwrap().handed;
+				assert_eq!(*handed, [0], "{said:?}");
+			}
+			let standby = &mut model.identities[0].routes[0].as_mut().unwrap().track;
+			standby.set_live_ahead(None, None, Some(2)).unwrap();
+			standby.start_resolved(2).unwrap();
+			model.write(0, 0, 1, usize::MAX);
+			model.write(0, 0, 2, usize::MAX);
+			model.settle().await.unwrap();
+			assert_eq!(model.readers[0].as_ref().unwrap().handed, [0, 1, 2], "{said:?}");
+		});
+	}
+}
+
 /// With no route left to ask, what the last one held whole still goes out before its error.
 #[test]
 fn the_last_route_to_die_hands_out_what_it_holds() {

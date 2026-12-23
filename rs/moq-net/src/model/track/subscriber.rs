@@ -650,9 +650,9 @@ impl Subscriber {
 
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
 	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
-	/// before handing out, or one this received copy's live feed owes within its arrival grace
-	/// (see `TrackState::owed`), or any before that feed starts. Parks `waiter` until that grace
-	/// folds. A front's logical track asks the route copies it keeps.
+	/// before handing out, any while the time it reads from is not placed, or one this received
+	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
+	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
 		let cursor = match &self.inner {
 			Inner::Plain(cursor) => cursor,
@@ -669,8 +669,11 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
-		// Its feed has yet to start, so nothing here is accounted for.
-		if !state.readable() && !state.outcome.is_released() {
+		// The time it reads from is not placed yet, so nothing here is asked of a fill.
+		if !state.outcome.is_released()
+			&& cursor.filter.refused.is_none()
+			&& (cursor.filter.window.unresolved_in(..groups.end).next()).is_some()
+		{
 			return true;
 		}
 		// The read parked before the groups it holds from `reached` on, on a key the caller may
