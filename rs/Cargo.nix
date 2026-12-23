@@ -21537,6 +21537,12 @@ rec {
             ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }

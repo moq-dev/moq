@@ -163,6 +163,18 @@ impl Socket {
 	}
 }
 
+/// Fails where [`spawn`] would panic: outside both a tokio runtime and the simulator.
+#[cfg(feature = "demux")]
+pub(crate) fn spawnable() -> io::Result<()> {
+	#[cfg(feature = "_sim")]
+	if kio::clock::sim::is_running() {
+		return Ok(());
+	}
+	tokio::runtime::Handle::try_current()
+		.map(drop)
+		.map_err(io::Error::other)
+}
+
 /// Run `future` in the background: on the simulator inside one, else on the ambient tokio runtime.
 pub(crate) fn spawn<F>(future: F)
 where

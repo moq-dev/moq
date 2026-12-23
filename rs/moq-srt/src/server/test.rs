@@ -2119,7 +2119,7 @@ async fn quic_port() -> (moq_tokio::quic::demux::Srt, SocketAddr) {
 }
 
 /// An SRT listener on a QUIC listener's port.
-pub(super) async fn shared_port() -> (Server, SocketAddr) {
+async fn shared_port() -> (Server, SocketAddr) {
 	let (srt, quic) = quic_port().await;
 	let server = Server::feed(
 		srt,
