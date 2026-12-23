@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A `--listen` publisher's encoders follow the highest send estimate among the sessions it publishes to, so they back off once every viewer is slow instead of encoding at a fixed rate, and one slow viewer affects only itself. With `--connect` too, they follow the uplink alone.
+- A `--listen` publisher's encoders follow the highest send estimate among the sessions it publishes to, so they back off once every viewer receiving media is slow instead of encoding at a fixed rate, and one slow viewer affects only itself. With `--connect` too, they follow the uplink alone.
 - `moq import capture --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop`. `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, and `--metrics` then writes a line per presented picture and a manifest of the transport, codecs, and decoders that played. Both need no device and are in every default build.
 - `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.

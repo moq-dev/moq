@@ -64,6 +64,15 @@ fn a_paused_session_stops_counting() {
 	assert_eq!(estimate.peek(), None, "nothing is measured");
 	fast.measure(Some(104_200));
 	assert_eq!(estimate.peek(), Some(Rate::from_bps(8_000_000)), "it resumed");
+
+	// Traffic from while nothing read the estimate says nothing about the next window.
+	slow.stop();
+	fast.stop();
+	assert_eq!(estimate.peek(), None);
+	slow.set(Some(Rate::from_bps(1_000_000)));
+	slow.measure(Some(200_000));
+	slow.measure(Some(200_200));
+	assert_eq!(estimate.peek(), None, "it only sent keep-alives");
 }
 
 /// A reservation on the publisher's allocator reads its slice of that highest estimate.

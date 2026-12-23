@@ -30,7 +30,7 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 moq <MoQ connection/listen flags> <verb> [options]
 ```
 
-The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, encoders follow the highest send estimate among the sessions they publish to, so a slow viewer affects only itself and quality drops only once every viewer is slow. With `--connect` too, they follow the uplink to the relay alone.
+The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, encoders follow the highest send estimate among the sessions they publish to, so a slow viewer affects only itself and quality drops only once every viewer receiving media is slow. With `--connect` too, they follow the uplink to the relay alone.
 
 ```bash
 # Publish a file via FFmpeg (no re-encoding)

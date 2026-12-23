@@ -83,8 +83,11 @@ impl Inbound {
 			sent: None,
 		};
 		loop {
-			let following = kio::wait(|waiter| follower.poll(&session, waiter));
-			if kio::clock::timeout(WINDOW, following).await.is_err() && follower.source.is_some() {
+			let reading = follower.source.is_some();
+			let changed = kio::wait(|waiter| follower.poll(&session, waiter, reading));
+			if !reading {
+				changed.await;
+			} else if kio::clock::timeout(WINDOW, changed).await.is_err() {
 				follower.measure(session.stats().bytes_sent);
 			}
 		}
@@ -110,19 +113,17 @@ struct Follower {
 }
 
 impl Follower {
-	/// Never ready: follows until dropped.
-	fn poll(&mut self, session: &moq_net::Session, waiter: &kio::Waiter) -> Poll<std::convert::Infallible> {
+	/// Follow the session, ready once whether it reads an estimate differs from `reading`.
+	fn poll(&mut self, session: &moq_net::Session, waiter: &kio::Waiter, reading: bool) -> Poll<()> {
 		// The estimate producer lives as long as the shared state does, so this drains to pending.
 		while let Poll::Ready(Ok(wanted)) = self.demand.poll_wanted_changed(waiter) {
 			self.wanted = wanted;
 		}
 		if !self.wanted {
-			if self.source.take().is_some() {
-				self.set(None);
+			if self.source.is_some() {
+				self.stop();
 			}
-			return Poll::Pending;
-		}
-		if self.source.is_none() {
+		} else if self.source.is_none() {
 			self.source = session.send_bandwidth();
 			tracing::debug!(
 				session = self.id,
@@ -134,14 +135,22 @@ impl Follower {
 			match source.poll_changed(waiter) {
 				Poll::Ready(Ok(rate)) => self.set(rate),
 				// The session closed: its estimate is gone, and its supervisor ends this soon.
-				Poll::Ready(Err(_)) => {
-					self.source = None;
-					self.set(None);
-				}
+				Poll::Ready(Err(_)) => self.stop(),
 				Poll::Pending => break,
 			}
 		}
-		Poll::Pending
+		match self.source.is_some() == reading {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		}
+	}
+
+	/// Stop reading the estimate, so a later read starts over as for a session that just joined.
+	fn stop(&mut self) {
+		self.source = None;
+		self.active = true;
+		self.sent = None;
+		self.set(None);
 	}
 
 	fn set(&mut self, rate: Option<Rate>) {
