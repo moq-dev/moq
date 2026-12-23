@@ -67,21 +67,20 @@ fn the_costlier_subscription_ends() {
 	assert_eq!((raw.used, raw.pinned, pool.proven()), (0, 0, 0));
 }
 
-/// A session spreading its excess over many small tails pays with them, never with another
-/// session's larger one.
+/// One large proof from a direct client ends before the many small ones a cluster link carries,
+/// though they come to more in all.
 #[test]
-fn many_small_tails_never_end_another_sessions() {
+fn a_large_copy_ends_before_a_links_many_small_ones() {
 	const SMALL: u64 = 100;
-	let pool = pool(SMALL + 1, 1500);
-	let honest = Copy::new(&pool, &Edges::new(None), 500);
-	let hostile = Edges::new(None);
-	let copies: Vec<_> = (0..SMALL).map(|_| Copy::new(&pool, &hostile, 20)).collect();
-	assert!(!honest.ended());
-	assert_eq!(
-		copies.iter().filter(|copy| copy.ended()).count(),
-		50,
-		"only the overrun ends"
-	);
+	let pool = pool(SMALL + 1, 2500);
+	let link = Edges::new(None).with_link(Link::Peer);
+	let viewers: Vec<_> = (0..SMALL).map(|_| Copy::new(&pool, &link, 20)).collect();
+	let mut direct = Copy::new(&pool, &Edges::new(None), 500);
+	assert!(!direct.ended(), "all fit");
+	direct.grow(501);
+	assert!(direct.ended(), "the costliest copy ends");
+	assert!(viewers.iter().all(|copy| !copy.ended()), "the link's cheaper ones stay");
+	assert_eq!(pool.proven(), SMALL * 20);
 }
 
 /// A few gaps are part of what a live copy costs: they end nothing, even with no capacity at all.
@@ -124,12 +123,12 @@ fn the_ranking_matches_a_scan() {
 	// Unbounded, so nothing ends but by hand.
 	let pool = Pool::unbounded();
 	let sessions: Vec<_> = (0..4).map(|_| Edges::new(None)).collect();
-	let mut copies: Vec<(usize, u64, Copy)> = Vec::new();
+	let mut copies: Vec<(u64, Copy)> = Vec::new();
 	for _ in 0..if cfg!(miri) { 50 } else { 2000 } {
 		match random(4) {
 			0 => {
 				let (session, excess) = (random(4) as usize, random(50));
-				copies.push((session, excess, Copy::new(&pool, &sessions[session], excess)));
+				copies.push((excess, Copy::new(&pool, &sessions[session], excess)));
 			}
 			1 if !copies.is_empty() => {
 				let at = random(copies.len() as u64) as usize;
@@ -137,39 +136,25 @@ fn the_ranking_matches_a_scan() {
 			}
 			_ if !copies.is_empty() => {
 				let at = random(copies.len() as u64) as usize;
-				copies[at].1 = random(50);
-				let excess = copies[at].1;
-				copies[at].2.grow(excess);
+				let excess = random(50);
+				copies[at].0 = excess;
+				copies[at].1.grow(excess);
 			}
 			_ => {}
 		}
-		let total = |of: usize| {
-			copies
-				.iter()
-				.filter(|copy| copy.0 == of)
-				.map(|copy| copy.1)
-				.sum::<u64>()
-		};
 		let ranking = pool.inner.proofs.lock();
-		assert_eq!(pool.proven(), (0..4).map(total).sum::<u64>());
+		assert_eq!(pool.proven(), copies.iter().map(|copy| copy.0).sum::<u64>());
 		let Some(victim) = ranking.costliest() else {
 			assert_eq!(pool.proven(), 0);
 			continue;
 		};
-		let (session, excess, _) = copies
+		let (excess, _) = copies
 			.iter()
-			.find(|copy| Arc::ptr_eq(&copy.2.proof.track, &victim))
+			.find(|copy| Arc::ptr_eq(&copy.1.proof.track, &victim))
 			.expect("ranks only live copies");
 		assert!(
-			(0..4).all(|other| total(other) <= total(*session)),
-			"the costliest session pays"
-		);
-		assert!(
-			copies
-				.iter()
-				.filter(|copy| copy.0 == *session)
-				.all(|copy| copy.1 <= *excess),
-			"with its costliest copy"
+			copies.iter().all(|copy| copy.0 <= *excess),
+			"the costliest copy pays, whichever session serves it"
 		);
 	}
 }

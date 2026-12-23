@@ -121,6 +121,8 @@ Note (2026-12-06): the tiered live-group cache ([moq-dev/moq#10988](https://gith
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [#11121](https://github.com/moq-dev/moq/issues/11121)): ✅ fold cross-track tier-ordered shedding into this quest's post-`dynamic-tail` mixed-workload measurement (rejected: a standalone quest introducing pool-wide per-tier LRU queues ahead of measurement, which also collides with [moq-dev/moq#2526](https://github.com/moq-dev/moq/pull/2526)'s removal of write-path global locks). Include cross-track tier inversion (an active live track shedding its Tier 2/3 under `pay_debt` while a quiet track keeps Tier 4/5) in the measurement, and propose a lock-free cross-track mechanism only if measurements show real harm.
 
+Decided 2026-12-22 (maintainer, on [moq-dev/moq#13080](https://github.com/moq-dev/moq/pull/13080#issuecomment-7972646338)): when what lite-07 subscriptions keep as proof overruns the pool, ✅ the single costliest subscription ends (rejected: the session with the most excess in total, which makes a cluster link's healthy viewers pay for a direct client's larger one). Known limit, owned here: a client can split its proof over many small tails, so an honest larger one may end first and resume. The measurement covers it, and per-tenant shares should rank proof (`rs/moq-net/src/model/cache/proofs.rs`) as well as cached groups.
+
 Public API: likely a relay cache setting if per-tenant shares need a knob.
 Wire: none.
 

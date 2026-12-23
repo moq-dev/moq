@@ -33,8 +33,8 @@
 //!
 //! A lite-07 copy also bills the runs its publisher accounted for (its proof), which no
 //! eviction can free either. The first few count as pinned; once the rest no longer fits the
-//! capacity beside the pins, the session billing the most of it ends its costliest
-//! subscription, which a fresh one resumes.
+//! capacity beside the pins, the subscription billing the most of it ends, which a fresh one
+//! resumes.
 //!
 //! Expiry is driven by [`Pool::poll`], also called by each origin driver.
 //! Reads and writes clear the expiration timestamp without reading a clock.
@@ -1129,9 +1129,6 @@ const EDGE_SLACK: usize = 64;
 #[derive(Clone, Default)]
 pub(crate) struct Edges {
 	budget: Option<Arc<EdgesInner>>,
-	// The session, whatever its budget, which pays for its own copies' proof; `None` for no
-	// session's.
-	session: Option<Id>,
 	// The link the tracks entered on: only a local one keeps the pool's floor.
 	link: Link,
 }
@@ -1192,7 +1189,6 @@ impl Edges {
 		});
 		Self {
 			budget,
-			session: Some(Id::default()),
 			link: Link::Local,
 		}
 	}
@@ -1539,9 +1535,9 @@ pub(super) const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 /// stale backlogs steadily.
 const EXPIRY_SCAN_TICKS: u64 = 1000 / TICK_MS;
 
-/// A track account's or a session's identity, unique within the process: each one made, the
-/// default included, takes the next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A track account's identity, unique within the process: each one made, the default
+/// included, takes the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Id(u64);
 
 impl Default for Id {

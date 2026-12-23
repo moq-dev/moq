@@ -9,10 +9,11 @@
 //! the live edge the copy keeps anyway, so ordinary reordering neither ranks a copy nor ends it
 //! when the capacity is below the pins. The rest is its excess, the only part that is ranked.
 //!
-//! The session whose copies' excess is largest in all pays, with its costliest copy: a session
-//! spreading its excess over many small tails still pays for them itself.
+//! The copy with the most excess ends, whichever session serves it: a cluster link carries many
+//! viewers' tracks, so its total says nothing about any one of them. This is not fairness between
+//! tenants: a client splitting its excess over many small tails can have a larger one end first.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 use super::*;
 
@@ -33,24 +34,13 @@ pub(super) struct Account {
 	waiters: Mutex<kio::WaiterList>,
 }
 
-/// The copies with excess proof, in the order they end.
+/// The copies with excess proof, by that excess: the last ends first.
 #[derive(Default)]
-pub(super) struct Ranking {
-	sessions: HashMap<Option<Id>, Session>,
-	// Every session above, by what its copies' excess comes to.
-	order: BTreeSet<(u64, Option<Id>)>,
-}
-
-#[derive(Default)]
-struct Session {
-	bytes: u64,
-	// Its copies by their excess.
-	copies: BTreeMap<(u64, Id), Weak<Track>>,
-}
+pub(super) struct Ranking(BTreeMap<(u64, Id), Weak<Track>>);
 
 impl Ranking {
 	/// Move `track` to the excess it bills now, or out once it bills none or was ended.
-	/// Returns the change to the excess ranked in all.
+	/// Returns its excess before and after.
 	fn rank(&mut self, track: &Arc<Track>) -> (u64, u64) {
 		let old = track.proof.ranked.load(Ordering::Relaxed);
 		let new = match track.proof.ended.load(Ordering::Relaxed) {
@@ -61,33 +51,19 @@ impl Ranking {
 		if old == new {
 			return (old, new);
 		}
-		let key = track.edges.session;
-		let session = self.sessions.entry(key).or_default();
-		self.order.remove(&(session.bytes, key));
 		if old > 0 {
-			session.copies.remove(&(old, track.id));
+			self.0.remove(&(old, track.id));
 		}
 		if new > 0 {
-			session.copies.insert((new, track.id), Arc::downgrade(track));
-		}
-		session.bytes = session.bytes - old + new;
-		match session.copies.is_empty() {
-			true => {
-				self.sessions.remove(&key);
-			}
-			false => {
-				self.order.insert((session.bytes, key));
-			}
+			self.0.insert((new, track.id), Arc::downgrade(track));
 		}
 		track.proof.ranked.store(new, Ordering::Relaxed);
 		(old, new)
 	}
 
-	/// The costliest copy of the session with the most excess.
+	/// The copy with the most excess.
 	fn costliest(&self) -> Option<Arc<Track>> {
-		let (_, key) = self.order.last()?;
-		let (_, track) = self.sessions.get(key)?.copies.last_key_value()?;
-		track.upgrade()
+		self.0.last_key_value()?.1.upgrade()
 	}
 }
 
