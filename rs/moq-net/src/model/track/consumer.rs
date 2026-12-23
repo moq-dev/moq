@@ -1045,6 +1045,15 @@ impl Consumer {
 			.unwrap_or(end)
 	}
 
+	/// The runs of `keys` outside the span of every group held whole, where one may still start.
+	pub(in super::super) fn outside_spans(&self, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		if let Some(serving) = self.serving() {
+			return serving.outside_spans(keys);
+		}
+		self.with_state(|state| state.map(|state| state.read().outside_spans(keys.clone())))
+			.unwrap_or_else(|| vec![keys])
+	}
+
 	/// The span of the whole group holding `key` past its start, registering `waiter` on an open
 	/// candidate's outcome; see [`Subscriber::poll_whole_around`].
 	pub(in super::super) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<ops::Range<u64>> {
@@ -1100,6 +1109,15 @@ impl Consumer {
 				.map(|(key, _)| *key)
 				.collect()
 		})
+	}
+
+	/// The lowest key the live feed accounted for on this copy, whether or not it still holds the
+	/// group: one cut off or evicted since counts.
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		if let Some(serving) = self.serving() {
+			return serving.first_arrived();
+		}
+		self.with_state(|state| state?.read().data.production.arrivals.lowest())
 	}
 
 	/// Resolve the track's [`Info`] without subscribing.

@@ -5151,6 +5151,39 @@ fn a_group_landing_during_the_backfill_check_reopens_the_read() {
 	}
 }
 
+/// A front's ordered read parked before handing out 3, since a fill still owes 2, holds 3 back:
+/// an outer front that knows 2 was skipped counts 3 as owed rather than pass it.
+#[test]
+#[cfg(feature = "async")]
+fn a_front_owes_a_group_it_holds_behind_a_fill() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, HOUR);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, true), [0]);
+	for key in 1..4 {
+		write(&a, key);
+	}
+	a.evict_expired_group(2);
+	let mut b = received_copy();
+	let fills = b.requests();
+	b.start_at(3).unwrap();
+	write(&b, 3);
+	routes.serve(b.consume());
+	assert_eq!(drain(&mut sub, true), [1]);
+	assert!(sub.owes(3..4, &fresh()));
+	fills
+		.poll_requested_fill(&fresh())
+		.map(|fill| fill.unwrap().unwrap().drop_groups(2..3))
+		.is_ready()
+		.then_some(())
+		.expect("2 is asked");
+	assert_eq!(drain(&mut sub, true), [3]);
+	assert!(!sub.owes(3..4, &fresh()));
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn an_ordered_read_rechecks_a_drain_lost_to_a_route_failure() {
@@ -11054,6 +11087,250 @@ fn mirrored_tallies_match_a_walk() {
 			"step {step}"
 		);
 		assert_eq!(mirrored.policy(), track::Policy::of(ranges), "step {step}");
+	}
+}
+
+/// An ordered reader of a route that dies once it delivered group 0, part of 1 if `cut`, and all
+/// of 2, having read 0.
+#[cfg(feature = "async")]
+fn died_above_a_lost_group(routes: &Producer, max_delay: Duration, cut: bool) -> (track::Producer, track::Ordered) {
+	let logical = logical(routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, max_delay).ordered();
+	write(&a, 0);
+	assert_eq!(drain_items(&mut sub), ["group 0"]);
+	let mut lost = cut.then(|| a.create_empty(group::Info { start: 1 }).unwrap());
+	if let Some(lost) = &mut lost {
+		lost.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
+	}
+	write(&a, 2);
+	let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+	if let Some(lost) = lost {
+		lost.handle().abort(failure()).unwrap();
+	}
+	a.clone().abort(failure()).unwrap();
+	(a, sub)
+}
+
+/// No route replaces a dead one within the reader's budget: the group it lost is a gap below the
+/// one held back for it.
+#[test]
+#[cfg(feature = "async")]
+fn a_dead_route_the_budget_gives_up_on_leaves_a_gap() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, SHORT, cut);
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}");
+		elapse(&a, 2 * SHORT);
+		assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"], "cut {cut}");
+	}
+}
+
+/// The route replacing a dead one never answers for the group it lost, and the budget runs out:
+/// that is a gap too.
+#[test]
+#[cfg(feature = "async")]
+fn a_backfill_the_budget_gives_up_on_leaves_a_gap() {
+	for looked in [false, true] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, SHORT, true);
+		let mut b = received_copy();
+		let _fills = b.requests();
+		b.start_resolved(2).unwrap();
+		routes.serve(b.consume());
+		if looked {
+			assert_eq!(drain_items(&mut sub), [""; 0]);
+		}
+		write(&b, 2);
+		assert_eq!(drain_items(&mut sub), [""; 0], "looked {looked}");
+		elapse(&a, 4 * SHORT);
+		elapse(&b, 4 * SHORT);
+		assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"], "looked {looked}");
+	}
+}
+
+/// With no route left, a group the last one lost is a gap below what it still held.
+#[test]
+#[cfg(feature = "async")]
+fn the_last_routes_lost_group_is_a_gap() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let (_a, mut sub) = died_above_a_lost_group(&routes, HOUR, cut);
+		routes.end(Err(Error::Stream(StreamError::Session(SessionError::Cancel))));
+		let items = drain_items(&mut sub);
+		assert_eq!(
+			items[..items.len() - 1],
+			["gap 1..2 not found", "group 2"],
+			"cut {cut}: {items:?}"
+		);
+	}
+}
+
+/// A whole group reaches the next one, so no key between them is lost with the route that dies, nor
+/// waited for: not while no route replaces it, not once none is left, and not once the next one
+/// serves, whichever copy the reader still holds.
+#[test]
+#[cfg(feature = "async")]
+fn a_whole_groups_span_is_no_gap_once_its_route_dies() {
+	#[derive(Clone, Copy, Debug)]
+	enum Then {
+		Between,
+		Ended,
+		/// Whether the reader looks before the next route's group lands.
+		Replaced(bool),
+	}
+	for then in [Then::Between, Then::Ended, Then::Replaced(false), Then::Replaced(true)] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let whole = |track: &track::Producer, key| {
+			let mut group = track.create_empty(group::Info { start: key }).unwrap();
+			group.write_frame(Frame::new(ts(key), b"x".as_ref())).unwrap();
+			group.finish_at(key + 10).unwrap();
+		};
+		let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR).ordered();
+		whole(&a, 0);
+		assert_eq!(drain_items(&mut sub), ["group 0"], "{then:?}");
+		if matches!(then, Then::Replaced(_)) {
+			let mut cut = a.create_empty(group::Info { start: 10 }).unwrap();
+			cut.write_frame(Frame::new(ts(10), b"x".as_ref())).unwrap();
+			cut.handle().abort(failure()).unwrap();
+		} else {
+			whole(&a, 10);
+		}
+		a.clone().abort(failure()).unwrap();
+		match then {
+			Then::Between => assert_eq!(drain_items(&mut sub), ["group 10"]),
+			Then::Ended => {
+				routes.end(Err(failure()));
+				let items = drain_items(&mut sub);
+				assert_eq!(items[..items.len() - 1], ["group 10"], "{items:?}");
+			}
+			Then::Replaced(looks) => {
+				drop(a);
+				assert_eq!(drain_items(&mut sub), [""; 0]);
+				let mut b = received_copy();
+				let fills = b.requests();
+				b.start_resolved(10).unwrap();
+				routes.serve(b.consume());
+				for _ in 0..if looks { 3 } else { 0 } {
+					assert_eq!(drain_items(&mut sub), [""; 0]);
+				}
+				whole(&b, 10);
+				let mut items = drain_items(&mut sub);
+				while let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+					items.push(format!("fill {}..{}", fill.start().group, fill.end()));
+					drop(fill);
+					items.extend(drain_items(&mut sub));
+				}
+				assert_eq!(items, ["group 10"]);
+			}
+		}
+	}
+}
+
+/// A route dies before anything was handed out, holding one whole group. A lower one may have been
+/// in flight unseen, which only the next route can say, so the whole one waits for it rather than
+/// be taken for the track's first.
+#[test]
+#[cfg(feature = "async")]
+fn a_first_group_waits_for_the_next_route_to_rule_out_a_lower_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = history(&logical).ordered();
+	write(&a, 6);
+	let failure = Error::Stream(StreamError::Session(SessionError::Cancel));
+	a.clone().abort(failure).unwrap();
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	let b = received_copy();
+	routes.serve(b.consume());
+	b.skip_groups(0..5);
+	write(&b, 5);
+	write(&b, 6);
+	assert_eq!(drain_items(&mut sub), ["group 5", "group 6"]);
+}
+
+/// The last route dies before anything was handed out. The track may just start at the lowest
+/// group it sent, so nothing below that is a gap, while one cut short is.
+#[test]
+#[cfg(feature = "async")]
+fn a_first_group_is_a_gap_only_once_it_arrived() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical).ordered();
+		let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+		if cut {
+			let mut lost = a.create_empty(group::Info { start: 5 }).unwrap();
+			lost.write_frame(Frame::new(ts(5), b"x".as_ref())).unwrap();
+			write(&a, 6);
+			lost.handle().abort(failure()).unwrap();
+		} else {
+			write(&a, 6);
+		}
+		a.clone().abort(failure()).unwrap();
+		routes.end(Err(failure()));
+		let items = drain_items(&mut sub);
+		let expected: &[&str] = match cut {
+			true => &["gap 5..6 not found", "group 6"],
+			false => &["group 6"],
+		};
+		assert_eq!(items[..items.len() - 1], *expected, "cut {cut}: {items:?}");
+	}
+}
+
+/// A route dies having cut short every group it sent, and the reader, handed nothing yet, lets its
+/// copy go. The next route has none of the first group, and says so as the group above lands: the
+/// first is a gap, however the route puts it.
+#[test]
+#[cfg(feature = "async")]
+fn a_first_group_lost_with_its_copy_is_a_gap() {
+	for dropped in [false, true] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical).ordered();
+		let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+		for key in [5, 6] {
+			let mut lost = a.create_empty(group::Info { start: key }).unwrap();
+			lost.write_frame(Frame::new(ts(key), b"x".as_ref())).unwrap();
+			lost.handle().abort(failure()).unwrap();
+		}
+		a.clone().abort(failure()).unwrap();
+		drop(a);
+
+		let mut b = received_copy();
+		b.starts_at_keys();
+		let fills = b.requests();
+		b.start_resolved(6).unwrap();
+		routes.serve(b.consume());
+		for _ in 0..3 {
+			assert_eq!(drain_items(&mut sub), [""; 0], "dropped {dropped}");
+		}
+		let mut asked = Vec::new();
+		while let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+			asked.push(fill);
+		}
+		assert!(!asked.is_empty(), "dropped {dropped}: the lost group is asked for");
+		for fill in asked {
+			if dropped {
+				fill.drop_groups(5..6);
+			}
+		}
+		write(&b, 6);
+		assert_eq!(
+			drain_items(&mut sub),
+			["gap 5..6 not found", "group 6"],
+			"dropped {dropped}"
+		);
 	}
 }
 

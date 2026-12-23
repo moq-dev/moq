@@ -648,6 +648,8 @@ pub(super) struct Cursor {
 	pub(super) next_key: u64,
 	/// The absolute arrival index [`Self::late`] has read up to.
 	pub(super) late: usize,
+	/// The key the last [`Self::late`] looked below.
+	pub(super) late_below: u64,
 	/// Exclusive upper key bound for `next_group` and `recv_group`. `None` means no
 	/// cap. Set by `set_range`;
 	/// can be raised, lowered, or unset at any time. Groups at or past the cap stay in
@@ -705,6 +707,10 @@ pub(super) struct Cursor {
 	pub(super) spare: Option<Box<Option<Peeked>>>,
 	/// Cache count when the ordered scan began, for an outer front's backfill check.
 	pub(super) ordered_seen: Option<u64>,
+	/// The group the ordered read last reached, handed out or not: it may have parked there, as
+	/// while a fill still owes a key below it. Until it is delivered the read still holds it; see
+	/// [`Subscriber::owes`] and [`Subscriber::has_unread_group`].
+	pub(super) reached: Option<u64>,
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
 	/// wake: one the track has not changed since skips the lock. Made on the first poll.
 	pub(super) finished: Option<Box<kio::Watch<TrackState>>>,
@@ -1418,6 +1424,7 @@ impl Cursor {
 			index: 0,
 			next_key: 0,
 			late: 0,
+			late_below: 0,
 			end_key: None,
 			// Uncapped, the servable groups are the window's.
 			servable: published.servable.clone(),
@@ -1437,6 +1444,7 @@ impl Cursor {
 			idle: None,
 			spare: None,
 			ordered_seen: None,
+			reached: None,
 			finished: None,
 			asked: Asked::default(),
 		};
@@ -1560,20 +1568,21 @@ impl Cursor {
 		next
 	}
 
-	/// The keys that landed in this cursor's window since it last looked, below `below`: a key
-	/// cursor already read past them, so it never hands them out.
+	/// The keys that landed in this cursor's window and `below` has passed since it last looked: a
+	/// key cursor already read past them, so it never hands them out. One landed at or above
+	/// `below` is found in the cache once passed, since a front may hold its reader below it across
+	/// a switch: a reader waiting there keeps nothing per group landing above it.
 	pub(super) fn late(&mut self, below: u64) -> Vec<u64> {
 		let state = self.state.read();
-		let from = self.late;
-		self.late = state.data.next_arrival;
-		// Nothing lies below key 0, so there is nothing to walk.
-		if below == 0 {
-			return Vec::new();
-		}
-		state
-			.arrivals_from(from)
-			.map(|entry| entry.key)
-			.filter(|key| *key < below && self.filter.window.contains(*key))
+		let from = std::mem::replace(&mut self.late, state.data.next_arrival);
+		let passed = std::mem::replace(&mut self.late_below, below).min(below);
+		let behind = (state.arrivals_from(from).map(|entry| entry.key)).filter(|key| *key < passed);
+		let since = (state.data.lookup.range(passed..below))
+			.filter(|(_, slot)| slot.visible)
+			.map(|(key, _)| *key);
+		behind
+			.chain(since)
+			.filter(|key| self.filter.window.contains(*key))
 			.collect()
 	}
 
@@ -2695,43 +2704,10 @@ impl Cursor {
 		if self.filter.window.is_settled() || self.filter.window.unresolved_in(times.clone()).next().is_none() {
 			return Poll::Ready(false);
 		}
-		let window = &self.filter.window;
 		let waited = std::cell::RefCell::new(Vec::new());
 		let closed = self
 			.poll(waiter, |state| {
-				waited.borrow_mut().clear();
-				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
-				let grace = state.arrival_grace();
-				for time in window.unresolved_in(floor..times.end) {
-					if state.answered_empty(time) {
-						continue;
-					}
-					// A verdict or drift can rule out later arrivals, but cannot place a time
-					// past an unread group we already hold. Only the last start by it can match.
-					if let Some((&key, slot)) = state.data.lookup.range(floor..=time).next_back()
-						&& slot.serves_end()
-					{
-						let end = slot.end().or_else(|| state.key_after(key));
-						if end.is_none_or(|end| end > time) && window.may_hold(key, end) {
-							waited.borrow_mut().push(time);
-							continue;
-						}
-					}
-					if state.data.upstream.anchors.received() {
-						let keys = floor..time.saturating_add(1);
-						let Some(folds) = state.unaccounted(keys, drift, grace, self.misses.as_deref()) else {
-							continue;
-						};
-						if let Some(folds) = folds {
-							state.cache.watch_wall(folds, waiter);
-						}
-					}
-					if state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter) {
-						continue;
-					}
-					waited.borrow_mut().push(time);
-				}
+				*waited.borrow_mut() = self.waiting_times(state, times.clone(), drift, waiter);
 				Poll::<Result<()>>::Pending
 			})
 			.is_ready();
@@ -2749,6 +2725,63 @@ impl Cursor {
 			return Poll::Ready(true);
 		}
 		Poll::Pending
+	}
+
+	/// The time starts in `times` a read from `times.start` waits on, as [`Self::poll_time_start`]
+	/// describes. Parks `waiter` on the grace or the budget giving one up.
+	fn waiting_times(
+		&self,
+		state: &TrackState,
+		times: ops::Range<u64>,
+		drift: &Drift,
+		waiter: &kio::Waiter,
+	) -> Vec<u64> {
+		let window = &self.filter.window;
+		// An unjudgeable old gap cannot hold a finite read, as for an owed group.
+		let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
+		let grace = state.arrival_grace();
+		let mut waited = Vec::new();
+		for time in window.unresolved_in(floor..times.end) {
+			if state.answered_empty(time) {
+				continue;
+			}
+			// A verdict or drift can rule out later arrivals, but cannot place a time
+			// past an unread group we already hold. Only the last start by it can match.
+			if let Some((&key, slot)) = state.data.lookup.range(floor..=time).next_back()
+				&& slot.serves_end()
+			{
+				let end = slot.end().or_else(|| state.key_after(key));
+				if end.is_none_or(|end| end > time) && window.may_hold(key, end) {
+					waited.push(time);
+					continue;
+				}
+			}
+			if state.data.upstream.anchors.received() {
+				let keys = floor..time.saturating_add(1);
+				let Some(folds) = state.unaccounted(keys, drift, grace, self.misses.as_deref()) else {
+					continue;
+				};
+				if let Some(folds) = folds {
+					state.cache.watch_wall(folds, waiter);
+				}
+			}
+			if state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter) {
+				continue;
+			}
+			waited.push(time);
+		}
+		waited
+	}
+
+	/// Whether an ordered read here waits on a time start below `end`, which is not placed yet, so
+	/// no group it covers is asked of a fill.
+	pub(super) fn awaits_time(&self, state: &TrackState, end: u64, waiter: &kio::Waiter) -> bool {
+		if self.filter.refused.is_some() || state.outcome.is_released() || self.filter.window.is_settled() {
+			return false;
+		}
+		let from = self.next_key.max(self.floor());
+		let drift = self.drift(state, &self.servable, self.filter.window.budget());
+		from < end && !self.waiting_times(state, from..end, &drift, waiter).is_empty()
 	}
 
 	/// Pending while a time start below `end` holds a gap there as [`Self::poll_time_start`]
@@ -4112,6 +4145,7 @@ impl Cursor {
 			changed = self.cache.changes().count;
 		}
 		let group = loop {
+			self.reached = None;
 			let window = &self.filter.window;
 			let began = Cell::new(None);
 			let polled = self.poll(waiter, |state| {
@@ -4152,6 +4186,7 @@ impl Cursor {
 				// uncounted with the cursor.
 				return Poll::Ready(self.end_read());
 			};
+			self.reached = Some(producer.start);
 			// In order means a group a fill still owes below this one comes first. Its
 			// answer, or giving it up, wakes us.
 			if self

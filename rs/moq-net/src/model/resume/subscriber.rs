@@ -561,9 +561,14 @@ impl Subscriber {
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
-	/// past where that copy starts and under its cap; see [`track::Subscriber::owes`].
+	/// past where that copy starts and under its cap, or this read parked before handing one out;
+	/// see [`track::Subscriber::owes`].
 	pub(in super::super) fn owes(&self, groups: std::ops::Range<u64>, waiter: &kio::Waiter) -> bool {
-		self.reader().copies.iter().any(|copy| {
+		let reader = self.reader();
+		if reader.withheld.is_some_and(|withheld| groups.contains(&withheld)) {
+			return true;
+		}
+		reader.copies.iter().any(|copy| {
 			let groups = copy.start(groups.start)..groups.end.min(copy.end().unwrap_or(u64::MAX));
 			!groups.is_empty()
 				&& match &copy.sub {
@@ -750,6 +755,27 @@ impl Subscriber {
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		let mut reader = self.reader();
 		reader.poll_drop(record, key_order, probe, waiter)
+	}
+
+	/// The lowest group this reader knows the track to have; see [`Reader::learn_first`].
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		self.reader().learn_first()
+	}
+
+	/// The keys below `below` a fill of the serving route refused; see
+	/// [`track::Subscriber::refused_below`].
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<std::ops::Range<u64>> {
+		let reader = self.reader();
+		(reader
+			.copies
+			.iter()
+			.filter(|copy| Some(copy.generation) == reader.generation))
+		.filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => Some(sub.refused_below(below)),
+			Sub::Pending(_) => None,
+		})
+		.flatten()
+		.collect()
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].

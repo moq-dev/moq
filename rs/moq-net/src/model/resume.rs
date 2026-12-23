@@ -746,6 +746,8 @@ impl Consumer {
 				// A reader normally follows just one route. Each spare slot holds an entire copy.
 				copies: Vec::with_capacity(1),
 				newest: None,
+				first: None,
+				spanned: 0..0,
 				skipped: RangeSet::new(),
 				resumed: None,
 				refused: None,
@@ -753,6 +755,7 @@ impl Consumer {
 				groups: (0, None),
 				capped: kio::WaiterList::new(),
 				groups_read: false,
+				withheld: None,
 				live: Arc::default(),
 				out: Vec::new(),
 				drops: RangeMap::new(),

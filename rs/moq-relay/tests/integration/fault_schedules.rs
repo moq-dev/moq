@@ -98,11 +98,7 @@ const ENOUGH: u64 = 8;
 /// its own schedule, whose later checks never run. Delete each with its issue.
 ///
 /// A livelock names only the session's end that spun, so either end's may be the other's bug.
-const KNOWN: [(&str, &str); 3] = [
-	(
-		"an ordered reader misses no group silently",
-		"https://github.com/moq-dev/moq/issues/13075",
-	),
+const KNOWN: [(&str, &str); 2] = [
 	(
 		"a routing loop across three relays ends with its routes",
 		"https://github.com/moq-dev/moq/issues/13406",

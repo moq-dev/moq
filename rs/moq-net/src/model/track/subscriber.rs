@@ -660,7 +660,10 @@ impl Subscriber {
 	}
 
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
-	/// has yet to answer, one whose head a bounded window asked for, or one this received
+	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
+	/// before handing out, any while the time it reads from is not placed or, on a received copy,
+	/// while nothing landed there or above for a fill to be asked below, unless it asks below
+	/// the feed's start without, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
@@ -679,6 +682,56 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
+		if cursor.awaits_time(&state, groups.end, waiter) {
+			return true;
+		}
+		// A fill asks only for holes below a group that landed here, so until one does it has yet
+		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
+		// read ends asks below the start with no landing: only what it has yet to judge there is
+		// unasked. Below a start that is not resolved it asks only for ranges naming a group there,
+		// as `Misses::judge` does.
+		let upstream = &state.data.upstream;
+		let named = cursor.filter.window.named();
+		let asks = match upstream.start {
+			FeedStart::Resolved(_) => !upstream.fills_from_start,
+			start => start.key().is_none_or(|start| {
+				start <= groups.start || !upstream.fills_from_start && named.is_some_and(|named| named < start)
+			}),
+		};
+		if upstream.anchors.received()
+			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
+			&& !state.outcome.is_released()
+		{
+			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
+			let window = &cursor.filter.window;
+			let asked = (state.fills_below(named).filter(|_| window.end().is_some()))
+				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
+			let mut unasked = Vec::new();
+			let mut from = groups.start;
+			while let Some(run) = window.clip_missable(from..asked) {
+				from = run.end;
+				match &cursor.misses {
+					Some(misses) => unasked.extend(misses.unjudged(&run)),
+					None => unasked.push(run),
+				}
+			}
+			unasked.push(asked..end);
+			let runs = (unasked.into_iter())
+				.filter(|run| !run.is_empty())
+				.map(|run| run.start..=run.end - 1);
+			if first_open(runs, |key| state.hole_end(key, true)).is_some() {
+				return true;
+			}
+		}
+		// The read parked before the groups it holds from `reached` on, on a key the caller may
+		// know was skipped. Its answer wakes the read, which then hands them out or gives them up.
+		if let Some(reached) = cursor.reached.filter(|reached| *reached < groups.end)
+			&& (groups.contains(&reached)
+				|| (state.walk(groups.start, cursor.end_key, &cursor.filter.window).next())
+					.is_some_and(|slot| slot.group.start < groups.end))
+		{
+			return true;
+		}
 		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
@@ -1119,6 +1172,12 @@ impl Subscriber {
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
 			})
 		};
+		// A group a fill brought never arrives, so only a key-order walk reaches it.
+		let ahead = || {
+			cursor.key_order
+				&& (state.walk(floor.max(cursor.next_key), unread.end, &cursor.filter.window))
+					.any(|slot| eligible(slot.group.start))
+		};
 		state.readable()
 			&& (state.arrivals_from(cursor.index).any(|entry| {
 				eligible(entry.key)
@@ -1127,7 +1186,7 @@ impl Subscriber {
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
-			}) || owed())
+			}) || owed() || ahead())
 	}
 
 	/// The keys that landed on this copy since the last call, below `below`.
@@ -1640,6 +1699,28 @@ impl Subscriber {
 				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
 				taken
 			}
+		}
+	}
+
+	/// [`Consumer::first_arrived`], a front's reader counting every copy it has read.
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().data.production.arrivals.lowest(),
+			Inner::Resume(resume, _) => resume.first_arrived(),
+		}
+	}
+
+	/// The keys below `below` a fill here refused, which a front's ordered read is about to pass:
+	/// the live feed may still deliver one, so [`Self::take_queued_drops`] names none of them.
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => match &cursor.misses {
+				Some(misses) => (misses.refused().overlapping(&(0..below)))
+					.map(|run| run.start..run.end.min(below))
+					.collect(),
+				None => Vec::new(),
+			},
+			Inner::Resume(resume, _) => resume.refused_below(below),
 		}
 	}
 
