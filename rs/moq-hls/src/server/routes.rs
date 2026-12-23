@@ -237,6 +237,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 	let child = child_query(query);
 	let query = child.as_deref();
 	let timeout_duration = Duration::from_secs(rendition.target_duration().saturating_mul(3));
+	let deadline = kio::clock::now().saturating_add(timeout_duration);
 	let lazy = rendition.is_lazy();
 	let mut demand = rendition.request(true);
 	let serve = async {
@@ -269,6 +270,14 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			rendition = replacement;
 			demand = rendition.request(true);
 		}
+		// Bytes that stall past one more target duration cost the last segment its parts, not the
+		// player its `EXT-X-ENDLIST`.
+		let last_cut = Duration::from_secs(rendition.target_duration()).min(READY_TIMEOUT);
+		let mut until = kio::clock::now().saturating_add(last_cut);
+		if blocking {
+			until = until.min(deadline);
+		}
+		let _ = kio::clock::timeout_at(until, rendition.last_cut()).await;
 		let siblings = visit.broadcaster.playlists(query, at.route.include.is_some());
 		let hold_back = siblings
 			.iter()
@@ -313,7 +322,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 	// A lazy encode may take longer than catalog discovery. Blocking reloads have
 	// their own deadline of three target durations.
 	if blocking {
-		kio::clock::timeout(timeout_duration, serve)
+		kio::clock::timeout_at(deadline, serve)
 			.await
 			.unwrap_or_else(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "blocking reload timed out"))
 	} else {

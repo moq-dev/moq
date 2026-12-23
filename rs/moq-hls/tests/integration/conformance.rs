@@ -215,7 +215,7 @@ pub(super) async fn encode(dir: &Path, seconds: u32, low: &[&str], high: &[&str]
 	std::fs::read(&ts).expect("read ladder")
 }
 
-async fn ffmpeg<const N: usize>(args: [&[&str]; N]) {
+pub(super) async fn ffmpeg<const N: usize>(args: [&[&str]; N]) {
 	let output = tokio::process::Command::new("ffmpeg")
 		.args(["-hide_banner", "-loglevel", "error", "-y"])
 		.args(args.into_iter().flatten())

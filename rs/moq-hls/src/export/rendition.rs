@@ -1418,8 +1418,9 @@ impl Rendition {
 		// never start its own.
 		self.build.lock().expect("build lock poisoned").take();
 		self.live.clear();
+		// A closed window keeps its rows, so it keeps their parts too: nothing would index them again.
 		#[cfg(feature = "server")]
-		{
+		if !self.live.window().closed {
 			*self.parts.write_any() = Arc::default();
 		}
 		// Its predecessors' rows are the previous run's too.
@@ -1472,6 +1473,9 @@ impl Rendition {
 		watcher.media.take();
 		watcher.parts.take();
 		self.live.cut();
+		// Wakes a reload held for a cut nothing publishes any more, now that the window shows why.
+		#[cfg(feature = "server")]
+		let _ = self.parts.close();
 	}
 
 	/// Fail this rendition's window with `err`.

@@ -5,6 +5,7 @@ use crate::export::playlist::{Part, recent};
 #[derive(Default, PartialEq)]
 pub(super) struct Index {
 	pub(super) resets: u64,
+	/// Whether the window ended and every listed segment is cut, so nothing changes again.
 	finished: bool,
 	caught_up: bool,
 	open: Option<u64>,
@@ -138,6 +139,27 @@ impl Rendition {
 
 	pub(crate) fn resets(&self) -> u64 {
 		self.live.resets()
+	}
+
+	/// Poll until a finished window's last segment is cut, whose bytes may arrive after the end of
+	/// the track. A player never reloads the final playlist, so it must list that segment's parts.
+	/// Those bytes may also never arrive, so the caller bounds the wait.
+	#[kio::wrapper]
+	pub(crate) fn poll_last_cut(&self, waiter: &kio::Waiter) -> Poll<()> {
+		// A failure changes the window, and a takeover closes the index.
+		self.live.observe(waiter);
+		// Without an index still following the window, or a clean end, nothing more is cut.
+		let followed = self.watcher.lock().expect("watcher lock poisoned").parts.is_some();
+		let window = self.live.window();
+		if !followed || !window.ended {
+			return Poll::Ready(());
+		}
+		self.parts
+			.poll_ref(waiter, |index| match index.resets == window.resets && index.finished {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			})
+			.map(|_| ())
 	}
 
 	/// RFC 8216bis 6.2.5.2. A newer part also satisfies the wait, including part zero
@@ -317,7 +339,7 @@ impl kio::Task for Watch {
 		}
 		let mut next = Index {
 			resets: window.resets,
-			finished: window.ended,
+			finished: false,
 			caught_up: rendition.caught_up(window.resets),
 			open: None,
 			..Index::default()
@@ -356,7 +378,9 @@ impl kio::Task for Watch {
 		next.listed = rows.last().map(|row| row.segment);
 		self.readers
 			.retain(|key, _| matches!(next.cuts.get(key), Some(Entry::Cutting(_))));
-		if rendition.generation() == generation && rendition.live.resets() == window.resets {
+		next.finished = window.ended && self.readers.is_empty();
+		// Nothing indexes a closed window again, and a relabel keeps its rows, so publish regardless.
+		if (window.closed || rendition.generation() == generation) && rendition.live.resets() == window.resets {
 			let mut published = rendition.parts.write_any();
 			if Arc::ptr_eq(&published, &prior) && **published != next {
 				*published = Arc::new(next);
