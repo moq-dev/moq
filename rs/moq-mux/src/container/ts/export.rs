@@ -355,17 +355,14 @@ where
 	/// none and the output is unpadded ([`Schedule`]).
 	mux_rate: Option<u64>,
 	mux_rate_override: Option<u64>,
+	/// Replaces a program whose output is already going out unpadded, so a rate waits for its
+	/// first tables, before which video whose HRD outlasts the delay declines it ([`Self::decline_rate`]).
+	joins_unpadded: bool,
 	/// The rate the last program tables carried to the schedule, which pads to it from there.
 	led_rate: Option<u64>,
 	/// What a padded export too short to send audio ahead raises its rate to ([`AudioFloor`]).
 	audio_floor: Option<AudioFloor>,
 	handoff: RateHandoff,
-	/// The newest catalog snapshot while the export waits for the rate a TS import has yet to
-	/// measure: the tracks are subscribed once it ends, so the export joins the media as it is
-	/// then, not on frames that went stale during the wait.
-	held_catalog: Option<Catalog<S::Ext>>,
-	rate_wait: Duration,
-	rate_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// Tune-in point: the first video keyframe's timestamp, captured when the program
 	/// tables are built. Non-video frames before it are dropped so the keyframe leads
 	/// the stream.
@@ -1959,6 +1956,37 @@ where
 		std::mem::replace(&mut self.led_rate, rate) != rate
 	}
 
+	/// How long a video track's HRD needs its pictures sent ahead, if that is past the delay.
+	fn short_of(&self, track: &Track) -> Option<Duration> {
+		let needs = track.timing.buffer_delay()?;
+		(schedule::slot(needs.as_nanos()) > schedule::slot(self.delay.as_nanos())).then_some(needs)
+	}
+
+	/// Leave an output already going out unpadded so when a rate arrives that its video cannot
+	/// be padded to at this delay, rather than end it. Returns whether it did.
+	fn decline_rate(&mut self) -> bool {
+		if self.mux_rate.is_none() || self.led_rate.is_some() || self.psi.is_none() {
+			return false;
+		}
+		let Some((track, needs)) = self
+			.tracks
+			.values()
+			.find_map(|track| Some((track, self.short_of(track)?)))
+		else {
+			return false;
+		};
+		tracing::warn!(
+			pid = track.pid,
+			rate = self.mux_rate,
+			delay = ?self.delay,
+			?needs,
+			"the delay is shorter than the video's HRD buffers, so the output is not padded to its multiplex rate; raise the delay"
+		);
+		self.mux_rate = None;
+		self.audio_floor = None;
+		true
+	}
+
 	/// A time on the schedule's clock as a media timestamp: its origin back, the media's zero
 	/// for a time before it.
 	fn media(&self, clock: Timestamp) -> Timestamp {
@@ -1973,7 +2001,7 @@ where
 		}
 		self.delay = delay;
 		self.schedule = Schedule::new(delay);
-		self.schedule.set_rate(self.mux_rate);
+		self.schedule.set_rate(self.led_rate);
 		self.tracks.clear();
 		self.si.clear();
 	}
@@ -2028,12 +2056,10 @@ where
 			empty: None,
 			mux_rate: None,
 			mux_rate_override: None,
+			joins_unpadded: false,
 			led_rate: None,
 			audio_floor: None,
 			handoff: RateHandoff::Settled,
-			held_catalog: None,
-			rate_wait: super::mux_rate::WAIT,
-			rate_timer: None,
 		}
 	}
 }
@@ -2160,8 +2186,9 @@ where
 
 	/// Pad the output with null packets to `rate` bits per second, whatever the
 	/// catalog records. Without this or a track selection the catalog's `mpegts.muxRate`
-	/// decides, a packet a slot faster for the export's own clock and framing, and a catalog
-	/// without one leaves the output unpadded.
+	/// decides, a packet a slot faster for the export's own clock and framing. The output is
+	/// unpadded until the catalog records one, which a TS import does two seconds into a
+	/// constant-rate source, and for as long as the delay is too short to send audio ahead at it.
 	///
 	/// Use zero for unpadded output. Returns an error for a nonzero rate at or below one PCR
 	/// packet per slot (60,160 b/s) or above 1 Gb/s.
@@ -2177,13 +2204,6 @@ where
 		self.program.lead_rate(rate);
 		self.program.schedule.set_rate(rate);
 		Ok(self)
-	}
-
-	/// Start at once on a catalog that records no rate, for a test whose clock a wait would move.
-	#[cfg(test)]
-	pub(super) fn without_rate_wait(mut self) -> Self {
-		self.program.rate_wait = Duration::ZERO;
-		self
 	}
 
 	/// Read each track from the oldest group the delay still reaches instead of the live
@@ -2664,16 +2684,18 @@ where
 			Feed::Live(loss) => loss.take(),
 			_ => None,
 		};
+		// Only the newest of the snapshots already queued matters.
+		let mut newest = None;
 		while matches!(self.program.feed, Feed::Live(_))
 			&& let Some(catalog) = self.program.catalog.as_mut()
 		{
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
 					if self.program.filters.is_empty() || self.program.cataloged {
-						self.program.held_catalog = Some(snapshot.value);
+						newest = Some(snapshot.value);
 					} else {
-						// Selection never waits for the source rate. Check the first snapshot
-						// before a queued revision can supersede it.
+						// Check a selection against the first snapshot before a queued revision
+						// can supersede it.
 						self.update_catalog(snapshot.value)?;
 					}
 					self.program.cataloged = true;
@@ -2685,12 +2707,8 @@ where
 				Poll::Pending => break,
 			}
 		}
-		if let Some(mut snapshot) = self.program.held_catalog.take() {
-			if self.awaiting_rate(&mut snapshot, waiter) {
-				self.program.held_catalog = Some(snapshot);
-			} else {
-				self.update_catalog(snapshot)?;
-			}
+		if let Some(snapshot) = newest {
+			self.update_catalog(snapshot)?;
 		}
 
 		// The source edit and the ladder it rebuilds can arrive in separate snapshots.
@@ -2798,39 +2816,6 @@ where
 		}
 
 		Ok(true)
-	}
-
-	/// Whether the first catalog waits for the rate a TS import is still measuring, which only a
-	/// padded output reads. The wait ends with the rate or at its deadline, whichever comes first.
-	fn awaiting_rate(&mut self, catalog: &mut Catalog<S::Ext>, waiter: &kio::Waiter) -> bool {
-		let program = &mut self.program;
-		// A catalog that ended gains no rate.
-		if program.mux_rate_override.is_some()
-			|| !program.filters.is_empty()
-			|| program.psi.is_some()
-			|| !program.tracks.is_empty()
-			|| !matches!(program.feed, Feed::Live(_))
-		{
-			return false;
-		}
-		// A catalog without the section came from no TS import.
-		let measuring = catalog
-			.ext
-			.mpegts_mut()
-			.is_some_and(|mpegts| mpegts.mux_rate.is_none() && !mpegts.is_empty());
-		if !measuring {
-			program.rate_timer = None;
-			return false;
-		}
-		let timer = program
-			.rate_timer
-			.get_or_insert_with(|| Box::pin(kio::clock::sleep(program.rate_wait)));
-		// An elapsed deadline is ready on this first poll, so a wait never ends without a waker.
-		if waiter.poll_future(timer.as_mut()).is_ready() {
-			program.rate_timer = None;
-			return false;
-		}
-		true
 	}
 
 	/// The program playing failed with `err`. Only a publisher that left is survivable: its
@@ -3100,7 +3085,11 @@ where
 		};
 		let rate_changed = self.program.mux_rate != mux_rate;
 		self.program.mux_rate = mux_rate;
-		if self.program.psi.is_none() {
+		// Before any audio takes the rate up, which the video would then fail.
+		if rate_changed {
+			self.program.decline_rate();
+		}
+		if self.program.psi.is_none() && !self.program.joins_unpadded {
 			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
 		}
@@ -3440,6 +3429,9 @@ where
 			} => (epoch >= next_epoch, stalled_windows),
 			_ => (false, 0),
 		};
+		// A replacement of an unpadded output has shown no spare before its first frame goes out,
+		// so it starts unpadded too if its rate needs audio sent further ahead.
+		let starting = program.joins_unpadded && program.tracks.values().all(|track| track.released.is_none());
 		let mut newest = None;
 		let mut waiting = false;
 		let mut without_lead = false;
@@ -3454,6 +3446,13 @@ where
 				continue;
 			};
 			let wanted = audio_reach(buffer, program.mux_rate, program.delay);
+			let slots = |reach| schedule::ahead(Some(&Buffer { reach, ..*buffer }), window);
+			if starting {
+				let unpadded = audio_reach(buffer, program.led_rate, program.delay);
+				waiting |= slots(wanted) > slots(unpadded);
+				buffer.reach = unpadded;
+				continue;
+			}
 			let Some((decode, ..)) = track.released else {
 				buffer.reach = wanted;
 				continue;
@@ -3461,7 +3460,6 @@ where
 			if !rate_changed && !retry {
 				continue;
 			}
-			let slots = |reach| schedule::ahead(Some(&Buffer { reach, ..*buffer }), window);
 			let carried = slots(audio_reach(buffer, program.led_rate, program.delay).min(buffer.reach));
 			let target = slots(wanted);
 			if target <= carried {
@@ -3469,11 +3467,12 @@ where
 				continue;
 			}
 			if let Some(margin) = short.filter(|_| rate_changed) {
-				bail_unsupported!(
-					"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames missed their deadlines by {:.0} ms over the last second; raise the delay",
-					program.mux_rate.unwrap_or_default(),
-					program.delay,
-					-margin * 1e3,
+				tracing::warn!(
+					track = %name,
+					rate = program.mux_rate,
+					delay = ?program.delay,
+					short_ms = (-margin * 1e3).round(),
+					"the delay is shorter than the source sends audio ahead, so the output is not padded to its multiplex rate; raise the delay"
 				);
 			}
 			let before = slots(buffer.reach);
@@ -3488,6 +3487,16 @@ where
 			without_lead |= after == carried;
 			buffer.reach = reach;
 			newest = newest.max(Some(nanos(decode)));
+		}
+		if starting {
+			program.handoff = match waiting {
+				true => RateHandoff::WaitingForSpare {
+					next_epoch: epoch + 1,
+					stalled_windows: 0,
+				},
+				false => RateHandoff::Settled,
+			};
+			return Ok(());
 		}
 		if !rate_changed && !retry {
 			return Ok(());
@@ -3943,7 +3952,10 @@ where
 		next.replay = self.program.replay;
 		next.filters = self.program.filters.clone();
 		next.mux_rate_override = self.program.mux_rate_override;
-		next.rate_wait = self.program.rate_wait;
+		next.joins_unpadded = match self.program.psi {
+			Some(_) => self.program.led_rate.is_none(),
+			None => self.program.joins_unpadded,
+		};
 		next
 	}
 
@@ -4116,7 +4128,10 @@ where
 			}
 		}
 		self.program.schedule.clear();
-		self.program.handoff = RateHandoff::Settled;
+		// The keys a drain waited on are gone. A wait for spare still has to prove it.
+		if let RateHandoff::Draining { .. } = self.program.handoff {
+			self.program.handoff = RateHandoff::Settled;
+		}
 		// A break flag queued on a PID that has not gone out yet was just dropped with it.
 		if let Some(flagged) = &mut self.program.flagged {
 			flagged.clear();
@@ -5010,15 +5025,18 @@ where
 				tables
 			}
 		};
+		// A picture may declare its HRD only after the rate arrived.
+		if self.program.decline_rate() {
+			self.advance_audio_lead(true)?;
+		}
 		let track = self.program.tracks.get(name).context("missing track")?;
 		// A padded output cannot burst a picture late, so a CPB that the source may fill to
 		// its declared buffer delay needs that much send-ahead, all of it out of the delay.
 		if self.program.mux_rate.is_some()
-			&& let Some(needs) = track.timing.buffer_delay()
+			&& let Some(needs) = self.program.short_of(track)
 		{
 			let slots = schedule::slot(needs.as_nanos());
-			ensure_supported!(
-				slots <= schedule::slot(self.program.delay.as_nanos()),
+			bail_unsupported!(
 				"MPEG-TS video on PID {pid} declares a {needs:.3?} decoder buffer delay (its HRD's CPB over its bit rate), past what a {:?} delay sends it ahead; raise the delay to {:?}",
 				self.program.delay,
 				PCR_INTERVAL * u32::try_from(slots).unwrap_or(u32::MAX),
@@ -5151,7 +5169,7 @@ where
 		// if the source's clock runs slow.
 		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
 		let now = kio::clock::now();
-		if self.program.mux_rate.is_some() && now.saturating_duration_since(due) <= self.budget() {
+		if self.program.led_rate.is_some() && now.saturating_duration_since(due) <= self.budget() {
 			return;
 		}
 		// The packet schedule can be empty while media still waits in the jitter buffer.
@@ -5186,7 +5204,7 @@ where
 		// buffer behind a decode clock, so shedding them would drop valid input.
 		// Once every source has ended, the tail goes out late if it must.
 		if self.program.delay.is_zero()
-			|| self.program.mux_rate.is_none()
+			|| self.program.led_rate.is_none()
 			|| self.held.is_some()
 			|| self.program.schedule.ended()
 		{

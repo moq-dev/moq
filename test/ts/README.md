@@ -188,10 +188,8 @@ clock rate stays internally consistent and passes them all. `duration-fidelity`
 is the exception: it compares the exported PCR span against the source's
 independent duration, which pins the absolute rate. It runs only on a round-trip
 (where a source exists); `run.sh` passes the source automatically, and
-`--analyze-only` skips it. The import publishes its catalog with its first
-media, but an export that pads waits for the import's two-second mux-rate
-measurement, then joins at a group, so a capture of a few seconds can lose most
-of itself. For a `--source` capture (`--joined-late`), the floor therefore never
+`--analyze-only` skips it. An export starts at a keyframe, so a capture of a few
+seconds can lose most of itself to the GOP before it. For a `--source` capture (`--joined-late`), the floor therefore never
 asks for more than the source after that join, measured from the first video
 PTS of each file. Only a measured prefix inside the source lowers the floor; a
 capture with no video, or a prefix outside the source, keeps the 60–125 % band.
@@ -532,9 +530,13 @@ so a transient biases every interval by the same amount. `run.sh` passes the gen
 clip's rate (`--bitrate`) with `--schedule-pct-min 99`, and lets the grader estimate,
 and only report, for `--source`, a squeezed capture's recovered interval included.
 
-Every PCR interval is graded. Import holds the catalog until its initial two-second
-PCR window has measured a stable rate or established that the input is variable-rate.
-A constant-rate exporter therefore has the rate before it sends its first PCR.
+Every PCR interval is graded unless `--unpadded-s` allows an unpadded start. An export
+that joins as its import starts goes out at once, unpadded until the import's two-second
+PCR window has measured the rate, and takes the rate up once it has the spare to send
+audio ahead. `run.sh` allows 4 s for that and grades from the first null packet on. An unpadded slot times
+none of its packets, so video that fills its transport buffer overflows it there: `--hrd`,
+`--headroom`, `--leak` and `--full` pass the export `--mux-rate`, which pads from the first byte.
+`--export-rate <bps>` does the same for a `--source`: its own rate plus 60,160 b/s.
 
 At the default 10 Mb/s the generated clip compresses to almost nothing, so padding
 dominates and no keyframe outgrows its 31 kB slot. At 2 Mb/s its 13-19 kB keyframes

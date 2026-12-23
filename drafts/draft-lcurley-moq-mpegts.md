@@ -164,8 +164,14 @@ A sub-table is keyed by `table_id_extension`, plus `original_network_id` for SDT
 Short-form sections have no extension or version; each arrival replaces the latest value for that `table_id`.
 
 ## muxRate {#field-mux-rate}
-Constant multiplex bitrate paced by the source PCR clock in bits per second (all PIDs, PSI, and null packets).
-A publisher MUST include `muxRate` only while constant and omit or remove it for variable-rate or unpaced sources.
+Multiplex bitrate paced by the source PCR clock in bits per second (all PIDs, PSI, and null packets), as last measured:
+
+- absent: not yet measured.
+- `0`: measured, with no constant rate (a variable-rate or unpaced source).
+- positive: the constant rate.
+
+A publisher MUST NOT give a positive `muxRate` for a source it has measured as variable-rate, and SHOULD update the catalog when a measurement completes or changes.
+A consumer MUST treat `0` as no rate to pad to.
 
 ## Descriptor {#descriptor}
 ~~~
@@ -304,7 +310,7 @@ A consumer rebuilding a transport stream:
 - MUST re-emit `descriptors` and `programDescriptors` in order; MAY derive implied descriptors (such as SCTE-35 `CUEI` for section-framed `0x86` when `programDescriptors` is absent) only if they do not contradict recorded ones.
 - MUST re-emit each `si` entry's sections verbatim on its PID at least as often as `interval` (when declared), except clock tables (`table_id` `0x70` TDT and `0x73` TOT), which MUST emit only on revisions and never repeat an unchanged snapshot.
 - MUST packetize each `verbatim` frame as one section and each `pesPacket` frame unchanged on its PID, starting no earlier than (and SHOULD be close to) its frame timestamp.
-- SHOULD pad output with null packets to `muxRate` (plus framing headroom) when present.
+- SHOULD pad output with null packets to `muxRate` (plus framing headroom) when positive.
 
 
 # Security Considerations
@@ -373,6 +379,7 @@ A DVB broadcast with decoded video/audio, a verbatim SCTE-35 stream (`0x86`), an
 - MPEG-1/2 video and LATM AAC are named among `pesPacket` streams, and the DSM-CC types 0x0A to 0x0D among section-framed `verbatim` ones. A rebuilt PAT lists the network entry when the NIT is carried.
 - MPEG-1/2 video `pesPacket` frames group from one sequence header to the next, rather than one PES per group.
 - A `passthrough` track unwraps PCRs from its history, clamps extrapolated object times at a forward discontinuity, splices a flagged PCR step, a step back, or an unflagged one over 10 seconds forward rather than ending, and cuts a fallback group after one second. `randomAccess` covers every published group; `muxRate` follows the measured source rate.
+- `muxRate` is `0` once a source is measured as variable-rate, and absent only until it is measured.
 - A `passthrough` track counts no temporal video subset (`0x25`, `0x34`) as a video stream when grouping or setting `randomAccess`.
 - A `tracks` entry is never changed in place: a stream the PMT revises continues under a new name, and one it drops leaves the section. `programDescriptors` follows the PMT; `program`'s `transportStreamId` and `programNumber` do not change.
 - A consumer rebuilding a stream follows the catalog's revisions at the next PMT `version_number`, and carries a stream only while a PMT lists it.

@@ -3521,7 +3521,7 @@ pub(crate) mod tests {
 	/// resolves the broadcast the moment it is announced finds them (#4352).
 	#[tokio::test(start_paused = true)]
 	async fn an_import_announces_once_its_input_declares_its_tracks() {
-		// Longer than the two seconds a live TS catalog waits on to measure its mux rate.
+		// Longer than the two seconds a TS import measures its mux rate over.
 		const TS: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 		const MP4: &[u8] = include_bytes!("../../moq-mux/src/container/mp4/test_data/bframes.mp4");
 		for (format, input) in [
@@ -3619,7 +3619,7 @@ pub(crate) mod tests {
 
 	/// A source whose clock steps back republishes the path under a new identity, announced once
 	/// its catalog goes out, with the sections the first identity's catalog carried. The new
-	/// catalog reuses the first identity's mux rate, so an export of it needn't wait on a fresh
+	/// catalog reuses the first identity's mux rate, so an export of it pads without a fresh
 	/// measurement window.
 	#[tokio::test(start_paused = true)]
 	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]

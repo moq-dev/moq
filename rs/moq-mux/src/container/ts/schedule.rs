@@ -1874,7 +1874,8 @@ impl Schedule {
 		let mut forced: Vec<bool> = self
 			.units
 			.iter()
-			.map(|unit| unit.due <= index && self.release(unit) <= index)
+			.zip(self.dues())
+			.map(|(unit, due)| due <= index && self.release(unit) <= index)
 			.collect();
 		for j in (0..self.units.len()).rev() {
 			if !forced[j] {
@@ -2607,6 +2608,28 @@ impl Schedule {
 		}
 	}
 
+	/// The slot each unit has to go out by for the units behind it to meet theirs. Placed units
+	/// go out in source order, which a decode time does not follow when it is a presentation
+	/// time, as synchronous metadata's beside reordered pictures is.
+	fn dues(&self) -> Vec<u128> {
+		let mut soonest: FxHashMap<u16, u128> = FxHashMap::default();
+		let mut dues: Vec<u128> = self
+			.units
+			.iter()
+			.rev()
+			.map(|unit| {
+				if unit.place.is_none() {
+					return unit.due;
+				}
+				let due = soonest.entry(unit.pid).or_insert(unit.due);
+				*due = unit.due.min(*due);
+				*due
+			})
+			.collect();
+		dues.reverse();
+		dues
+	}
+
 	/// How many of each unit's packets slot `index` carries, at most `budget` in all.
 	///
 	/// Earliest deadline first across PIDs. A PID whose unit stops short (its buffers full,
@@ -2629,7 +2652,8 @@ impl Schedule {
 		// A grid copy of an SI table goes first in its slot, so it takes its PID first: a section
 		// admitted ahead of it would go out inside it.
 		let mut order: Vec<usize> = (0..self.units.len()).collect();
-		order.sort_by_key(|&i| (self.units[i].si.is_none(), self.units[i].due));
+		let dues = self.dues();
+		order.sort_by_key(|&i| (self.units[i].si.is_none(), dues[i]));
 		let mut take = vec![0; self.units.len()];
 		let mut carried: FxHashMap<u16, usize> = FxHashMap::default();
 		let mut stopped: Vec<u16> = Vec::new();
@@ -2834,6 +2858,32 @@ mod tests {
 		);
 		let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&7)).sum();
 		assert_eq!(sent, 200);
+	}
+
+	/// Placed units go out in the order they were pushed though a later one presents sooner, as
+	/// synchronous metadata's do beside reordered pictures, padded or not.
+	#[test]
+	fn placed_units_keep_their_order_whatever_they_present_at() {
+		for rate in [None, Some(RATE)] {
+			let mut schedule = Schedule::new(Duration::from_millis(500));
+			schedule.set_rate(rate);
+			for (i, decode) in [120, 280, 200, 160, 240, 440, 360, 320, 400].into_iter().enumerate() {
+				let mut packet = unit(7, 1);
+				packet[1] |= 0x40;
+				packet[4] = i as u8;
+				let place = ms(40 + 40 * i as u128);
+				schedule
+					.push_placed(7, (place, ms(decode)), 0, packet, false, Vec::new())
+					.unwrap();
+			}
+			let mut sent = Vec::new();
+			while let Some(slot) = schedule.next(None).unwrap() {
+				let packets = slot.packets.as_chunks::<{ TsPacket::SIZE }>().0;
+				let ours = packets.iter().filter(|packet| pid(*packet) == 7);
+				sent.extend(ours.map(|packet| packet[4]));
+			}
+			assert_eq!(sent, (0..9).collect::<Vec<_>>(), "{rate:?}");
+		}
 	}
 
 	/// Tables leading a placed picture that decodes a second out go out by its placement, so

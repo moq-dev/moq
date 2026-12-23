@@ -984,9 +984,9 @@ async fn a_passthrough_without_a_rate_keeps_the_recorded_one() {
 }
 
 /// A rate recorded before the passthrough started is one it measures again, and a variable-rate
-/// multiplex clears it.
+/// multiplex replaces it with zero.
 #[tokio::test(start_paused = true)]
-async fn a_vbr_passthrough_clears_a_recorded_rate() {
+async fn a_vbr_passthrough_zeroes_a_recorded_rate() {
 	let data = include_bytes!("test_data/scte35/bbb5s.ts");
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
@@ -994,7 +994,7 @@ async fn a_vbr_passthrough_clears_a_recorded_rate() {
 		.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
 		.unwrap();
 	let imported = import_onto(broadcast, catalog, data, data.len(), None).await.unwrap();
-	assert_eq!(imported.catalog.ext.mpegts.mux_rate, None);
+	assert_eq!(imported.catalog.ext.mpegts.mux_rate, Some(0));
 	assert_suffix(data, &imported);
 }
 

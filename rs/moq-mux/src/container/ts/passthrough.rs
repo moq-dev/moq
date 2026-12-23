@@ -314,8 +314,8 @@ impl<E: super::Catalog> Passthrough<E> {
 		let Some(mpegts) = snapshot.ext.mpegts_mut() else {
 			return Err(crate::Error::from(crate::container::ts::Error::NoMpegtsSection));
 		};
-		// A rate the catalog already records measured this multiplex; the meter confirms,
-		// replaces, or clears it.
+		// A rate the catalog already records measured this multiplex; the meter confirms or
+		// replaces it.
 		let measured = mpegts.mux_rate;
 		catalog.count_ext_tracks(|ext: &mut E| ext.mpegts_mut().is_some_and(|mpegts| mpegts.has_track()));
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));

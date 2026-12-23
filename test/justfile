@@ -252,10 +252,11 @@ ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
 
 # Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
-# TSDuck grade each round-trip.
+# TSDuck grade each round-trip. Each exports at the capture's own rate plus the 60,160 b/s an
+# export adds, as captures this short mostly go out before the import has measured it.
 ts-captures:
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts --export-rate 2633605
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts --export-rate 2560160
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:

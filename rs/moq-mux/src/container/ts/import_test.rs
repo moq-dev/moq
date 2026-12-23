@@ -363,12 +363,13 @@ fn import_records_a_hardware_mux_rate() {
 }
 
 /// ffmpeg without `-muxrate` writes no stuffing and its PCR intervals carry whatever
-/// the frames weighed, so no rate is ever stable enough to record.
+/// the frames weighed, so no rate is ever stable enough and the catalog records zero.
 #[test]
-fn import_leaves_a_vbr_mux_rate_absent() {
+fn import_records_a_vbr_mux_rate_as_zero() {
 	let data = include_bytes!("test_data/scte35/bbb5s.ts");
 	let catalog = import_ts_ext(data);
-	assert_eq!(catalog.ext.mpegts.mux_rate, None, "a VBR source records no mux rate");
+	assert_eq!(catalog.ext.mpegts.mux_rate, Some(0));
+	assert!(serde_json::to_string(&catalog.ext).unwrap().contains("\"muxRate\":0"));
 }
 
 #[test]

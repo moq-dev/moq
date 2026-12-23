@@ -105,8 +105,8 @@ mod video;
 /// in force.
 ///
 /// With the `mpegts` catalog extension, the catalog goes out with the first media and gains
-/// `mpegts.muxRate` as an update once a two-second PCR window measures a constant rate, which
-/// a variable-rate source never does. An export that pads waits for that update. A restarted
+/// `mpegts.muxRate` as an update once a two-second PCR window measures the source: its constant
+/// rate, or zero for a variable-rate one. An export is unpadded until that update. A restarted
 /// import's catalog carries its predecessor's measurement of the same multiplex
 /// ([`Republish`](super::Republish)), which the measurement then refines as usual.
 ///
@@ -11040,8 +11040,8 @@ pub(super) mod test {
 		p
 	}
 
-	/// The catalog goes out with the first media, and a constant-rate source gains its `muxRate` as
-	/// an update once a window measures it; a variable-rate one never does.
+	/// The catalog goes out with the first media and gains its `muxRate` as an update once a window
+	/// measures it, zero for a variable-rate source.
 	#[test]
 	fn first_ts_catalog_gains_the_mux_rate_as_an_update() {
 		let _clock = crate::clock::mock();
@@ -11087,8 +11087,8 @@ pub(super) mod test {
 			}
 			assert_eq!(
 				latest.map(|update| update.value.ext.mpegts.mux_rate),
-				cbr.then_some(Some(3_760_000)),
-				"a window's rate arrives as an update, a variable one publishes nothing"
+				Some(Some(if cbr { 3_760_000 } else { 0 })),
+				"a window's verdict arrives as an update"
 			);
 		}
 	}
@@ -11139,7 +11139,7 @@ pub(super) mod test {
 	}
 
 	/// The catalog follows the clock: a stable multiplex rate is recorded, a source that
-	/// stops holding it clears the record, a fresh stable window records it again, and a
+	/// stops holding it zeroes the record, a fresh stable window records it again, and a
 	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
@@ -11179,9 +11179,9 @@ pub(super) mod test {
 
 		// The stuffing comes and goes: nothing agrees with the record any more. Windows
 		// are 2 s and the feeds are not aligned to them, so allow one straddling window
-		// (which still holds intervals at the old rate) before the next full one clears.
+		// (which still holds intervals at the old rate) before the next full one zeroes it.
 		feed(&mut import, 4, &|i| if (i / 5) % 2 == 0 { 10 } else { 90 });
-		assert_eq!(rate(), None, "an unstable window clears the record");
+		assert_eq!(rate(), Some(0), "an unstable window zeroes the record");
 
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");

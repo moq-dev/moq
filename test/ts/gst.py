@@ -30,6 +30,9 @@ import tslib
 
 # GStreamer carries the 90 kHz timestamps in nanoseconds, rounded.
 TICK = Fraction(1, 90_000)
+# A one-tick difference as GStreamer reports it: it truncates each time to a nanosecond, and a
+# unit's time is compared through the offset between two others.
+TOLERANCE = TICK + Fraction(2, 1_000_000_000)
 # Coded media GStreamer decodes without FFmpeg, as `media()` names it.
 DECODABLE = {("video/x-h264", None), ("audio/mpeg", "4"), ("audio/x-opus", None)}
 # Caps fields that describe the coded stream rather than how a parser happened to frame it.
@@ -138,11 +141,11 @@ def grade(source, capture):
     report = {"offset_seconds": float(offset), "streams": {}}
     for s, c in pairs:
         kind = s.media()[0]
-        first = next((i for i, t in enumerate(s.times) if abs(t + offset - c.times[0]) <= TICK), None)
+        first = next((i for i, t in enumerate(s.times) if abs(t + offset - c.times[0]) <= TOLERANCE), None)
         if first is None:
             raise Failure("sync", f"the capture's first {kind} unit is at no source time {float(offset):+.6f} s off")
         tail = s.times[first:]
-        if len(tail) != len(c.times) or any(abs(a + offset - b) > TICK for a, b in zip(tail, c.times)):
+        if len(tail) != len(c.times) or any(abs(a + offset - b) > TOLERANCE for a, b in zip(tail, c.times)):
             missing = len(tail) - len(c.times)
             raise Failure(
                 "units", f"the capture's {kind} is not every source unit from its first to the last ({missing:+} short)"

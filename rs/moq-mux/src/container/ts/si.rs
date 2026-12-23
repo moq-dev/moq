@@ -652,7 +652,7 @@ impl Entry {
 /// that withholds its clock to hold SI is held to [`BUDGET`] instead.
 ///
 /// The rate pools every valid interval since the last clock break or PCR PID change, rather
-/// than reading the catalog's `mux_rate`, which a variable-rate source leaves unset. A break
+/// than reading the catalog's `mux_rate`, which a variable-rate source has none of. A break
 /// can join another multiplex (a splice, a restarted encoder), so the new clock measures its
 /// own rate once the interval across the break is charged at the old one.
 #[derive(Default)]

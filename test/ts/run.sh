@@ -119,6 +119,7 @@ PROGRAM=""               # with --mpts: import each program as its own broadcast
 SPLICE=""                # back or forward: splice two encodes on unrelated clocks, as an encoder switch does
 RESTART=""               # seconds into the source to SIGKILL the import, restarted 0.5 s after it exits
 EXPORT=()                # extra `export ts` flags (--delay)
+EXPORT_RATE_FLAG=""      # pad a --source's export to this rate from its first byte, not once the import measures one
 # How far into the run that export starts (5 s under --program): it joins mid-broadcast, on its
 # program's own groups.
 PROGRAM_JOIN=""
@@ -256,6 +257,10 @@ while [[ $# -gt 0 ]]; do
             QUEUE="$2"
             shift 2
             ;;
+        --export-rate)
+            EXPORT_RATE_FLAG="$2"
+            shift 2
+            ;;
         --rtt)
             RTT="$2"
             shift 2
@@ -336,6 +341,11 @@ if [[ -n "$PAIR" ]]; then
 fi
 
 # open-gop.py grades a capture against its source, which only the plain round-trip keeps.
+if [[ -n "$EXPORT_RATE_FLAG" && (-z "$SOURCE" || -n "$SRT$PASSTHROUGH") ]]; then
+    echo "error: --export-rate pads the demultiplexed export of a --source" >&2
+    exit 1
+fi
+
 if [[ -n "$HRD" && -n "$OPEN_GOP$SOURCE$ANALYZE_ONLY" ]]; then
     echo "error: --hrd generates its own clip and cannot be combined with --open-gop, --source, or --analyze-only" >&2
     exit 1
@@ -700,7 +710,10 @@ grade_timing() {
     if [[ ${#SCHEDULE[@]} -gt 0 ]]; then
         echo
         echo "### PCR accuracy (tsp -P pcrverify, +/-500 ns at ${EXPORT_RATE} b/s)"
-        if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --log "$HARNESS_RUN/$1-pcrverify.log"; then
+        # An export of a fresh import is unpadded until the import has measured the rate.
+        local skip=0
+        [[ " ${SCHEDULE[*]} " == *" --unpadded-s "* ]] && skip=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["first_null"] or 0)' "$HARNESS_RUN/$1.json")
+        if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --skip "$skip" --log "$HARNESS_RUN/$1-pcrverify.log"; then
             echo >&2
             echo "error: PCRs stray from their byte position (see $HARNESS_RUN/$1-pcrverify.log)" >&2
             dump_logs
@@ -931,8 +944,11 @@ fi
 # SCHEDULE carries the rate pcr-timing.py's schedule check grades against, and gates
 # on it. The generated clip is muxed at $BITRATE, which is the rate the catalog records.
 # The exporter pads to that plus one packet per 25 ms slot (60,160 b/s, its room for its
-# own clock), and passthrough carries the source's own rate, on a constant-rate schedule
-# from the first PCR: every interval is the bytes the rate implies, to one packet. A
+# own clock), and passthrough carries the source's own rate, on a constant-rate schedule:
+# every interval is the bytes the rate implies, to one packet. Passthrough keeps it from the
+# first PCR. The exporter joins as the import starts, so it is unpadded for the two seconds
+# the import measures the rate over, and the two one-second margin windows it may need to show
+# the spare to send audio ahead. A
 # --source capture's rate is not known here, so for that, recovered interval included, the
 # grader estimates it, says so, and only reports. Neither does a whole --squeeze capture owe
 # one: the path dropped media, and the export, catching up on what the queue held, sends what
@@ -942,6 +958,14 @@ EXPORT_RATE=$((BITRATE + 60160))
 [[ -n "$PASSTHROUGH" ]] && EXPORT_RATE="$BITRATE"
 SCHEDULE=()
 [[ -z "$SOURCE" ]] && SCHEDULE=(--mux-rate "$EXPORT_RATE" --schedule-pct-min 99)
+# Only a padded output times each packet, which a decoder buffer filled this far depends on,
+# so these arms give the export the rate from the first byte rather than wait for the catalog's.
+if [[ -n "$HRD$HEADROOM$LEAK$FULL" && -z "$SRT$PASSTHROUGH" ]]; then
+    EXPORT+=(--mux-rate "$EXPORT_RATE")
+elif [[ -z "$SOURCE$PASSTHROUGH" ]]; then
+    SCHEDULE+=(--unpadded-s 4)
+fi
+[[ -n "$EXPORT_RATE_FLAG" ]] && EXPORT+=(--mux-rate "$EXPORT_RATE_FLAG")
 
 # The PMT/content comparison needs clean delivery as the input clock advances.
 # An explicitly impaired path still measures what the live transport sheds.

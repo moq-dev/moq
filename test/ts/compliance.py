@@ -1975,14 +1975,12 @@ def check_duration_fidelity(
     Every timing check above reads the stream's own PCR, so a PCR emitted on the
     wrong clock rate stays internally consistent and passes them all. Comparing
     the exported PCR span against the source's independent duration is the one
-    check that pins the absolute rate. The import publishes its catalog with its
-    first media, but an export that pads waits for the import's two-second
-    mux-rate measurement and then joins at a group, so the captured span runs up
-    to that window plus a GOP short, never materially long; the band is wide
+    check that pins the absolute rate. An export starts at a keyframe, so the
+    captured span runs up to a GOP short, never materially long; the band is wide
     enough to ignore that yet catch a gross scale error.
 
-    A source only seconds long, such as a short real capture, can lose most of
-    itself to that wait. With `joined_late`, a measured `prefix_s`, the source
+    A source only seconds long, such as a short real capture, can spend most of
+    itself on the GOP before that keyframe. With `joined_late`, a measured `prefix_s`, the source
     video the capture's first picture came after, lowers the floor to the source
     after it. Only a prefix inside the source counts; without one, as for a
     capture with no video, the band holds.
