@@ -124,6 +124,10 @@ H.265), or AV1 OBUs with a sequence header on every keyframe, so the matching
 `moq_mux::codec` importer handles framing and catalog registration directly.
 There is no software H.265 or AV1 encoder (they're hardware-only).
 
+A hardware encoder may refuse a small picture: H.265 under Mesa on RDNA4 has a
+minimum of 384x128. `Auto` moves on to the next encoder, and when none is left
+VA-API's minimum comes back in `Error::BelowMinimum`.
+
 AV1 needs a GPU that encodes it (Intel Arc or Meteor Lake and later, AMD RDNA3
 and later) and fails with `Error::NoEncoder` elsewhere. AV1 cannot crop, so the
 size must be a multiple of the driver's alignment: under Mesa, 8x2 on RDNA4 and

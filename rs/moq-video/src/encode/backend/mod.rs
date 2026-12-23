@@ -288,11 +288,36 @@ pub(crate) fn reads_export(name: &str) -> bool {
 	})
 }
 
+/// The smallest picture a driver encodes. A side it does not name is unknown,
+/// which refuses nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Minimum {
+	width: Option<u32>,
+	height: Option<u32>,
+}
+
+impl Minimum {
+	/// The error for `config`'s picture being below this, once every encoder in
+	/// `tried` refused.
+	pub(crate) fn error(self, config: &Config, tried: String) -> Error {
+		Error::BelowMinimum {
+			codec: config.codec,
+			size: config.size(),
+			min_width: self.width,
+			min_height: self.height,
+			tried,
+		}
+	}
+}
+
 /// A backend constructor: name, the codecs it can emit, an opener, and whether it can always cut.
 struct Candidate {
 	name: &'static str,
 	codecs: &'static [Codec],
 	open: fn(&Config) -> Result<Box<dyn Backend>, Error>,
+	/// Asks the driver, once [`open`](Self::open) has failed, for the minimum the
+	/// picture is below. `None` when it is not, or the backend cannot tell.
+	below: fn(&Config) -> Option<Minimum>,
 	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
 	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
 	#[cfg_attr(
@@ -306,6 +331,13 @@ struct Candidate {
 	vulkan: bool,
 }
 
+/// The [`Candidate::below`] of a backend that cannot read its driver's minimum:
+/// `kodecs-nvenc` has no call for NVENC's, VideoToolbox reports none for a
+/// compression session, and Vulkan Video pads a small picture up to it.
+fn unknown_minimum(_: &Config) -> Option<Minimum> {
+	None
+}
+
 /// Hardware backends, in priority order. Platform-gated so only the ones that
 /// could plausibly work on this target are even listed.
 const HARDWARE: &[Candidate] = &[
@@ -314,6 +346,7 @@ const HARDWARE: &[Candidate] = &[
 		name: videotoolbox::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: videotoolbox::VideoToolbox::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -324,6 +357,7 @@ const HARDWARE: &[Candidate] = &[
 		name: mediafoundation::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediafoundation::MediaFoundation::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -334,6 +368,7 @@ const HARDWARE: &[Candidate] = &[
 		name: mediacodec::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediacodec::MediaCodec::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -344,6 +379,7 @@ const HARDWARE: &[Candidate] = &[
 		name: nvenc::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: nvenc::Nvenc::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Nvidia,
 		#[cfg(target_os = "linux")]
@@ -354,6 +390,7 @@ const HARDWARE: &[Candidate] = &[
 		name: vulkan::NAME,
 		codecs: &[Codec::H264, Codec::H265],
 		open: vulkan::Encoder::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Render,
 		vulkan: true,
@@ -363,6 +400,7 @@ const HARDWARE: &[Candidate] = &[
 		name: vaapi::NAME,
 		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: vaapi::Vaapi::open,
+		below: vaapi::below,
 		cuts: true,
 		drives: Drives::Render,
 		#[cfg(target_os = "linux")]
@@ -376,6 +414,7 @@ const HARDWARE: &[Candidate] = &[
 		name: v4l2::NAME,
 		codecs: &[Codec::H264],
 		open: v4l2::V4l2::open,
+		below: unknown_minimum,
 		cuts: false,
 		drives: Drives::Video,
 		#[cfg(target_os = "linux")]
@@ -392,6 +431,7 @@ const SOFTWARE: &[Candidate] = &[
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -402,6 +442,7 @@ const SOFTWARE: &[Candidate] = &[
 		name: kodecs_h264::NAME,
 		codecs: &[Codec::H264],
 		open: kodecs_h264::KodecsH264::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -418,6 +459,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::NAME,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -427,7 +469,26 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::NO_CUT,
 		codecs: &[Codec::H264],
 		open: probe::Probe::open_no_cut,
+		below: unknown_minimum,
 		cuts: false,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	Candidate {
+		name: probe::MINIMUM,
+		codecs: &[Codec::H264],
+		open: |config| match config.size().width < probe::MIN_WIDTH {
+			true => Err(Error::codec(anyhow::anyhow!("the driver refused"))),
+			false => probe::Probe::open(config),
+		},
+		below: |config| {
+			(config.size().width < probe::MIN_WIDTH).then_some(Minimum {
+				width: Some(probe::MIN_WIDTH),
+				height: None,
+			})
+		},
+		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -437,6 +498,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		name: probe::PIPELINED,
 		codecs: &[Codec::H264],
 		open: probe::Pipelined::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -498,6 +560,16 @@ pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool
 		.collect()
 }
 
+/// The first minimum `config`'s picture is below among the encoders [`open`]
+/// tries, for a caller that opened them itself and saw every one fail.
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
+pub(crate) fn below(config: &Config) -> Option<Minimum> {
+	attempts(config.codec, &config.backend)
+		.iter()
+		.filter(|attempt| config.device.takes(attempt.candidate.drives).unwrap_or(false))
+		.find_map(|attempt| (attempt.candidate.below)(config))
+}
+
 /// The candidates [`open`] tries for `codec` + `kind`, in order.
 fn attempts(codec: Codec, kind: &Choice) -> Vec<Attempt<'static>> {
 	let supports = move |c: &Candidate| c.codecs.contains(&codec);
@@ -529,6 +601,8 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	// machine has none, which is the question being asked.
 	let mut tried: Vec<String> = Vec::new();
 	let mut refused = Vec::new();
+	// The first, so a picture raised to it opens the encoder preferred here.
+	let mut below = None;
 
 	for attempt in attempts {
 		let name = attempt.candidate.name;
@@ -592,8 +666,13 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 				if attempt.hardware {
 					refused.push(format!("{name}: {e}"));
 				}
+				below = below.or_else(|| (attempt.candidate.below)(config));
 			}
 		}
+	}
+
+	if let Some(minimum) = below {
+		return Err(minimum.error(config, tried.join(", ")));
 	}
 
 	// Nothing was tried at all, so no candidate matched. For a named request
@@ -986,6 +1065,7 @@ mod tests {
 		name: "stub",
 		codecs: &[Codec::H264],
 		open: Stub::open,
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -998,11 +1078,79 @@ mod tests {
 		name: "driverless",
 		codecs: &[Codec::H264],
 		open: |_| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
+		below: unknown_minimum,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
 	};
+
+	/// Refuses every picture as too small, for a driver minimum of 384x128.
+	const TOO_SMALL: Candidate = Candidate {
+		name: "wide",
+		codecs: &[Codec::H264, Codec::H265],
+		open: |_| Err(Error::codec(anyhow::anyhow!("the driver refused"))),
+		below: |_| {
+			Some(Minimum {
+				width: Some(384),
+				height: Some(128),
+			})
+		},
+		..WORKING
+	};
+
+	/// Hardware whose minimum the picture is below is passed over like any other
+	/// refusal, for the next hardware or the software fallback.
+	#[test]
+	fn a_picture_below_the_minimum_moves_on() {
+		for next in [Attempt::hardware(&WORKING), Attempt::software(&WORKING)] {
+			let opened = select(vec![Attempt::hardware(&TOO_SMALL), next], &config()).unwrap();
+			assert_eq!(opened.name(), "stub");
+		}
+	}
+
+	/// With nothing left the error carries the minimum of the first encoder that
+	/// has one, whatever order the other refusals come in, and every reason.
+	#[test]
+	fn a_picture_below_every_minimum_names_it() {
+		const NARROWER: Candidate = Candidate {
+			name: "narrower",
+			below: |_| {
+				Some(Minimum {
+					width: Some(330),
+					height: None,
+				})
+			},
+			..TOO_SMALL
+		};
+		let config = Config {
+			codec: Codec::H265,
+			..config()
+		};
+		for attempts in [
+			vec![&TOO_SMALL, &REFUSING, &NARROWER],
+			vec![&REFUSING, &TOO_SMALL, &NARROWER],
+		] {
+			let attempts = attempts.into_iter().map(Attempt::hardware).collect();
+			let err = select(attempts, &config).err().expect("nothing opens");
+			assert!(
+				matches!(
+					&err,
+					Error::BelowMinimum { codec: Codec::H265, size, min_width: Some(384), min_height: Some(128), .. }
+						if *size == Size::new(320, 240)
+				),
+				"{err:?}"
+			);
+			let message = err.to_string();
+			for part in ["320x240", "minimum size of 384x128", "driver libraries not found"] {
+				assert!(message.contains(part), "{message}");
+			}
+		}
+
+		// A side the driver does not name is left out rather than reported as zero.
+		let err = select(vec![Attempt::hardware(&NARROWER)], &config).err().unwrap();
+		assert!(err.to_string().contains("minimum width of 330 (tried"), "{err}");
+	}
 
 	/// Opens like [`WORKING`] but refuses [`FrameDrops::Never`], the way Media
 	/// Foundation and MediaCodec do.

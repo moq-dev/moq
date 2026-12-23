@@ -19,7 +19,9 @@ use crate::{Color, Device, Error, Frame, FrameRate, Size};
 /// Not every codec has a backend on every platform: H.265 and AV1 are
 /// hardware-only. Building an [`Encoder`] returns
 /// [`Error::NoEncoder`](crate::Error::NoEncoder) when nothing can encode the
-/// requested codec on this machine.
+/// requested codec on this machine, or
+/// [`Error::BelowMinimum`](crate::Error::BelowMinimum) when the picture is smaller
+/// than a driver encodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {

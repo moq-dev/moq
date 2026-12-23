@@ -17,7 +17,7 @@
 //! driver), makes `Encoder::new` return an error; under automatic selection
 //! [`backend::open`](super::open) then moves on to openh264, like the NVENC backend.
 //! The render node is the one the decoder and the GPU resize share, unless that
-//! one cannot encode the codec, and `Config::device` can name it; see
+//! one cannot encode the codec or the picture's size, and `Config::device` can name it; see
 //! `frame::vaapi::device`.
 //!
 //! A [`Surface::DmaBuf`] is encoded without touching the CPU. An NV12 buffer at
@@ -52,12 +52,13 @@
 //! and refuses at open.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 
 use bytes::Bytes;
-use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
+use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, Limits, RateControl};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
-use super::{Backend, Encoded, keyframe_unit};
+use super::{Backend, Encoded, Minimum, keyframe_unit};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
 use crate::{Color, Error, Frame, Size, Surface};
@@ -89,38 +90,17 @@ impl Vaapi {
 	fn new(config: &Config) -> Result<Self, Error> {
 		let bitrate = config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32;
 		let interval = config.keyframe_interval();
-		// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
-		// way SD and HD video pair them, so any other pairing is refused.
-		let color = config.resolved_color();
-		let paired = match color.matrix {
-			Matrix::Bt601 => Color::BT601,
-			_ => Color::BT709,
-		};
-		if color != paired.with_range(color.range) {
-			return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
-		}
-		let codec = match config.codec {
-			Codec::H264 => kodecs_vaapi::Codec::H264,
-			Codec::H265 => kodecs_vaapi::Codec::H265,
-			Codec::Av1 => kodecs_vaapi::Codec::Av1,
-		};
-		if config.qp.max == Some(0) {
-			// libva reads a zero ceiling as none at all.
-			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
-		}
+		let color = check(config)?;
+		let codec = va_codec(config.codec);
 		let (min_qp, max_qp) = match config.codec {
 			Codec::Av1 => qindices(config.qp),
 			_ => config.qp.resolve(kodecs_vaapi::encode::DEFAULT_MIN_QP),
 		};
-		let mut device = vaapi::device(codec, config.device.render());
-		let mut size = config.size();
-		if config.codec == Codec::Av1
-			&& config.resize.is_some()
-			&& let Some((node, alignment)) = vaapi::alignment(codec, device.as_deref())
-		{
-			size = align(size, alignment);
-			device = Some(node);
-		}
+		// With no node that takes the picture, open the usual one for its reason.
+		let (device, size) = match place(config, vaapi::encoders(codec, config.device.render())) {
+			Some((node, size)) => (Some(node), size),
+			None => (vaapi::device(codec, config.device.render()), config.size()),
+		};
 		let vaapi = VaapiConfig {
 			codec,
 			width: size.width,
@@ -130,7 +110,7 @@ impl Vaapi {
 			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
 			qp: Some(min_qp..=max_qp),
 			device,
-			color: vaapi::color(color)?,
+			color,
 		};
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
@@ -281,6 +261,75 @@ impl Backend for Vaapi {
 		)
 		.with_frame_drops(FrameDrops::Never)
 	}
+}
+
+fn va_codec(codec: Codec) -> kodecs_vaapi::Codec {
+	match codec {
+		Codec::H264 => kodecs_vaapi::Codec::H264,
+		Codec::H265 => kodecs_vaapi::Codec::H265,
+		Codec::Av1 => kodecs_vaapi::Codec::Av1,
+	}
+}
+
+/// Refuses what no picture size makes VA-API take, and returns the color it signals.
+fn check(config: &Config) -> Result<kodecs_vaapi::Color, Error> {
+	// kodecs-vaapi derives the VUI's primaries and transfer from the matrix, the
+	// way SD and HD video pair them, so any other pairing is refused.
+	let color = config.resolved_color();
+	let paired = match color.matrix {
+		Matrix::Bt601 => Color::BT601,
+		_ => Color::BT709,
+	};
+	if color != paired.with_range(color.range) {
+		return Err(Error::Unsupported(format!("VA-API cannot signal {color:?}")));
+	}
+	if config.qp.max == Some(0) {
+		// libva reads a zero ceiling as none at all.
+		return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
+	}
+	vaapi::color(color)
+}
+
+/// The size a driver with `limits` is asked to encode for `config`.
+fn encoded_size(config: &Config, limits: &Limits) -> Size {
+	match config.codec == Codec::Av1 && config.resize.is_some() {
+		true => align(config.size(), limits.visible_alignment()),
+		false => config.size(),
+	}
+}
+
+/// The first of `encoders` whose driver takes `config`'s picture, and the size it encodes.
+fn place(config: &Config, mut encoders: impl Iterator<Item = (PathBuf, Limits)>) -> Option<(PathBuf, Size)> {
+	encoders.find_map(|(node, limits)| {
+		let size = encoded_size(config, &limits);
+		limits.check(size.width, size.height).is_ok().then_some((node, size))
+	})
+}
+
+/// The minimum that keeps `config`'s picture from the first render node it is too
+/// small for, unless another takes it or [`check`] refuses `config`, since size is then
+/// not why the open failed; see [`Candidate::below`](super::Candidate::below).
+pub(super) fn below(config: &Config) -> Option<Minimum> {
+	check(config).ok()?;
+	let encoders = || vaapi::encoders(va_codec(config.codec), config.device.render());
+	match place(config, encoders()) {
+		Some(_) => None,
+		None => encoders().find_map(|(_, limits)| excluded(config, limits)),
+	}
+}
+
+/// The driver's minimum, when it alone rules out `config`'s picture: `limits` takes
+/// the picture without it. The check compares the coded size, so a picture the
+/// driver pads up to its minimum is not below it.
+fn excluded(config: &Config, limits: Limits) -> Option<Minimum> {
+	let size = encoded_size(config, &limits);
+	let mut unbounded = limits;
+	(unbounded.min_width, unbounded.min_height) = (None, None);
+	let takes = |limits: Limits| limits.check(size.width, size.height).is_ok();
+	(!takes(limits) && takes(unbounded)).then_some(Minimum {
+		width: limits.min_width,
+		height: limits.min_height,
+	})
 }
 
 /// The AV1 floor without a [`Qp::min`]: `kodecs-vaapi`'s own default, which it
