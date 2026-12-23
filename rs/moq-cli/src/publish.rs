@@ -191,13 +191,14 @@ pub struct CaptureArgs {
 	pub system_audio: bool,
 
 	/// Capture one application's audio instead of a microphone, by the id
-	/// `moq devices` reports (an executable's path, or a packaged app's or
-	/// Flatpak's id), including the processes it started. Windows needs exactly
-	/// one copy running; Linux mixes every running copy and ends when the last
-	/// exits (all Wine programs share one id there). When it exits, capture
-	/// reopens like any device, so an app restarted within the retry window is
-	/// picked back up. Windows, and Linux with the `pipewire` feature. It is
-	/// encoded as music.
+	/// `moq devices` reports (a macOS bundle identifier, an executable's path, or
+	/// a packaged app's or Flatpak's id), including the processes it started
+	/// (except, on macOS, one that is an application of its own, such as a game
+	/// from a launcher). Windows needs exactly one copy running; macOS and Linux mix every running
+	/// copy and end when the last exits (all Wine programs share one id on Linux).
+	/// When it exits, capture reopens like any device, so an app restarted within
+	/// the retry window is picked back up. macOS needs the Screen Recording
+	/// permission, and Linux the `pipewire` feature. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
 

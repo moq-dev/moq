@@ -1,10 +1,15 @@
-//! System (desktop) audio capture via ScreenCaptureKit (macOS).
+//! System (desktop) and per-application audio capture via ScreenCaptureKit (macOS).
 //!
-//! macOS has no "loopback" input device, so everything the machine is playing is
+//! macOS has no "loopback" input device, so what the machine is playing is
 //! captured through ScreenCaptureKit: the same API as screen capture, configured
 //! with `capturesAudio` and an audio-only output. The video side of the stream is
 //! still started (SCK has no audio-only mode), so it's pinned to a tiny frame at
 //! a low rate and its samples are dropped.
+//!
+//! The two targets differ only in the `SCContentFilter`: a whole display is every
+//! application's audio, and a display limited to some applications is theirs.
+//! ScreenCaptureKit filters audio by application, so windows on another display
+//! are heard too.
 //!
 //! Like the mic path, buffers arrive on a dispatch queue and are forwarded to a
 //! bounded async channel, so dropping the capture future releases the stream.
@@ -12,11 +17,15 @@
 //! The capture itself isn't covered by tests: it needs the Screen Recording
 //! TCC grant and a real display, so it can't run headless.
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{
+	_dispatch_source_type_proc, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+	dispatch_source_proc_flags_t,
+};
 use moq_net::clock::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -28,14 +37,17 @@ use objc2_core_audio_types::{
 use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-	SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
-	SCStreamOutputType, SCWindow,
+	SCContentFilter, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
+	SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use tokio::sync::oneshot;
 
 use crate::Error;
 
-use super::{Layout, Samples, channel, unstamped};
+use super::{App, Layout, Samples, channel, unstamped};
+
+#[cfg(test)]
+mod test;
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -48,6 +60,20 @@ const IDLE_VIDEO_FPS: i32 = 1;
 const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The level of ordinary windows. The menu bar, the dock, and overlays sit on
+/// others, and their owners are mostly background agents.
+const NORMAL_WINDOW_LAYER: isize = 0;
+
+/// Whose audio a capture records.
+#[derive(Clone, Debug)]
+pub(super) enum Target {
+	/// Everything playing except this process.
+	System,
+	/// Every running copy of one application, by the bundle identifier [`apps`]
+	/// reports.
+	App(String),
+}
+
 /// One delivered buffer: interleaved `f32` PCM plus the channel count SCK
 /// actually used, which `open` checks against the one we asked for.
 struct Buffer {
@@ -59,47 +85,42 @@ struct Buffer {
 	captured: Instant,
 }
 
-/// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
-pub(crate) struct SystemAudio {
+/// An open ScreenCaptureKit audio capture, read buffer-by-buffer via [`read`](Self::read).
+pub(crate) struct Capture {
 	rx: channel::Receiver<Buffer>,
 	/// The first buffer, captured during [`open`](Self::open) so a missing screen
 	/// recording grant is an error rather than a silent hang.
 	pending: Option<Buffer>,
 	layout: Layout,
-	_guard: StreamGuard,
+	guard: StreamGuard,
 }
 
-impl SystemAudio {
-	/// The format system audio will be captured at. SCK resamples to whatever we
-	/// ask for, so this is exactly what `config` requested (or the defaults), and
-	/// needs no open.
-	pub(super) fn format(sample_rate: Option<u32>, channels: Option<u32>) -> Layout {
-		Layout {
+impl Capture {
+	/// Open (and start) capturing `target`, failing here when its application is
+	/// not running. SCK resamples to whatever format is asked for.
+	pub(super) async fn open(target: Target, sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
+		let layout = Layout {
 			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
 			channels: channels.unwrap_or(super::LOOPBACK_CHANNELS),
-		}
-	}
-
-	/// Open (and start) system audio capture.
-	pub(super) async fn open(sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
-		let layout = Self::format(sample_rate, channels);
+		};
 		let (sample_rate, channels) = (layout.sample_rate, layout.channels);
 
 		// Scoped so the listing, which is not `Send`, is released before the next await.
 		let (guard, mut rx) = {
 			let content = shareable_content().await?;
-			build(&content, sample_rate, channels)?
+			build(&content, &target, sample_rate, channels)?
 		};
 		start_capture(&guard.stream).await?;
 
 		let pending = match kio::clock::timeout(FIRST_BUFFER_TIMEOUT, rx.recv()).await {
 			Ok(Some(buffer)) => buffer,
 			Ok(None) => {
-				return Err(Error::Capture("system audio stopped before any samples".into()));
+				return Err(failure(&guard.state)
+					.unwrap_or_else(|| Error::Capture("audio capture stopped before any samples".into())));
 			}
 			Err(_) => {
 				return Err(Error::Capture(format!(
-					"no system audio within {FIRST_BUFFER_TIMEOUT:?} (screen recording permission?)"
+					"no audio from ScreenCaptureKit within {FIRST_BUFFER_TIMEOUT:?} (screen recording permission?)"
 				)));
 			}
 		};
@@ -109,18 +130,23 @@ impl SystemAudio {
 		// wrong-shaped frames. Fail loudly instead.
 		if pending.channels != channels {
 			return Err(Error::Unsupported(format!(
-				"system audio delivered {} channels, not the {channels} requested",
+				"ScreenCaptureKit delivered {} channels, not the {channels} requested",
 				pending.channels
 			)));
 		}
 
-		tracing::info!(sample_rate, channels, "opened system audio (ScreenCaptureKit)");
+		tracing::info!(
+			?target,
+			sample_rate,
+			channels,
+			"opened audio capture (ScreenCaptureKit)"
+		);
 
 		Ok(Self {
 			rx,
 			pending: Some(pending),
 			layout,
-			_guard: guard,
+			guard,
 		})
 	}
 
@@ -129,56 +155,121 @@ impl SystemAudio {
 		self.layout
 	}
 
-	/// Await the next buffer, or `None` once the stream stops. Cancel-safe: drop
-	/// the future to stop reading.
-	pub(super) async fn read(&mut self) -> Option<Samples> {
+	/// Await the next buffer, `None` once the stream stops, or an error once the
+	/// captured application exits. Cancel-safe: drop the future to stop reading.
+	pub(super) async fn read(&mut self) -> Result<Option<Samples>, Error> {
 		if let Some(buffer) = self.pending.take() {
-			return Some(Samples::timed(buffer.samples, false, 0, buffer.captured));
+			return Ok(Some(Samples::timed(buffer.samples, false, 0, buffer.captured)));
 		}
 
-		let buffer = self.rx.recv().await?;
+		let Some(buffer) = self.rx.recv().await else {
+			return match failure(&self.guard.state) {
+				Some(err) => Err(err),
+				None => Ok(None),
+			};
+		};
 		let dropped = self.rx.gap();
-		Some(Samples::timed(
+		Ok(Some(Samples::timed(
 			buffer.samples,
 			dropped.is_some(),
 			dropped.unwrap_or(0),
 			buffer.captured,
-		))
+		)))
 	}
 }
 
-/// Build the system-audio stream for the first display, without starting it.
+/// List the applications with a normal window, on screen or not, so a minimized
+/// player or a game in another Space is offered. `content.applications()` also
+/// reports the background agents.
+pub(super) async fn apps() -> Result<Vec<App>, Error> {
+	let content = shareable_content().await?;
+	let owners = unsafe { content.windows() }
+		.iter()
+		.filter(|window| unsafe { window.windowLayer() } == NORMAL_WINDOW_LAYER)
+		.filter_map(|window| unsafe { window.owningApplication() })
+		// Capturing what this process plays would feed back.
+		.filter(|app| unsafe { app.processID() }.cast_unsigned() != std::process::id())
+		.map(|app| App {
+			id: unsafe { app.bundleIdentifier() }.to_string(),
+			name: unsafe { app.applicationName() }.to_string(),
+		})
+		.collect::<Vec<_>>();
+	Ok(distinct(owners))
+}
+
+/// Each window owner once, in order. A program outside a bundle has no
+/// identifier to select it by.
+fn distinct(mut owners: Vec<App>) -> Vec<App> {
+	let mut seen = HashSet::new();
+	owners.retain(|app| !app.id.is_empty() && seen.insert(app.id.clone()));
+	owners
+}
+
+/// Build the audio stream for `target`, without starting it.
 fn build(
 	content: &SCShareableContent,
+	target: &Target,
 	sample_rate: u32,
 	channels: u32,
 ) -> Result<(StreamGuard, channel::Receiver<Buffer>), Error> {
-	// The filter picks which audio is captured; a display filter means
-	// "everything playing on that screen", i.e. the whole system.
 	let displays = unsafe { content.displays() };
 	if displays.count() == 0 {
-		return Err(Error::Capture("no display to capture system audio from".into()));
+		return Err(Error::Capture("no display to capture audio from".into()));
 	}
 	let display = displays.objectAtIndex(0);
 	let excluded = NSArray::<SCWindow>::new();
-	let filter =
-		unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
+
+	// The filter picks which audio is captured; a display filter means
+	// "everything playing on that screen", i.e. the whole system.
+	let (filter, running) = match target {
+		Target::System => (
+			unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) },
+			HashSet::new(),
+		),
+		Target::App(id) => {
+			let copies: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
+				.iter()
+				.filter(|app| unsafe { app.bundleIdentifier() }.to_string() == *id)
+				.collect();
+			if id.is_empty() || copies.is_empty() {
+				return Err(Error::Device(format!("application {id:?} is not running")));
+			}
+			let running = copies.iter().map(|app| unsafe { app.processID() }).collect();
+			let filter = unsafe {
+				SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+					SCContentFilter::alloc(),
+					&display,
+					&NSArray::from_retained_slice(&copies),
+					&excluded,
+				)
+			};
+			(filter, running)
+		}
+	};
 
 	let configuration = unsafe { SCStreamConfiguration::new() };
 	unsafe {
 		configuration.setCapturesAudio(true);
 		configuration.setSampleRate(sample_rate as isize);
 		configuration.setChannelCount(channels as isize);
-		// Otherwise anything we play back ourselves would feed straight back in.
-		configuration.setExcludesCurrentProcessAudio(true);
+		// Otherwise anything we play back ourselves would feed straight back in. An
+		// application named outright is captured even when it is this one.
+		configuration.setExcludesCurrentProcessAudio(matches!(target, Target::System));
 		configuration.setWidth(IDLE_VIDEO_SIZE);
 		configuration.setHeight(IDLE_VIDEO_SIZE);
 		configuration.setMinimumFrameInterval(CMTime::new(1, IDLE_VIDEO_FPS));
 	}
 
 	let (tx, rx) = channel::bounded::<Buffer>();
-	let delegate = Delegate::new(tx);
-	let dispatch = DispatchQueue::new("dev.moq.audio.system", None);
+	let dispatch = DispatchQueue::new("dev.moq.audio.screencapture", None);
+	// The filter goes quiet rather than stopping when its applications exit.
+	let pids: Vec<i32> = running.iter().copied().collect();
+	let state = Arc::new(Mutex::new(State::Live { tx, running }));
+	let exits = pids
+		.into_iter()
+		.map(|pid| Exit::watch(pid, &state, &dispatch))
+		.collect();
+	let delegate = Delegate::new(state.clone());
 
 	// Registered as the stream's delegate as well as its output, so a stream
 	// that stops on its own (a revoked grant, a display going away) closes the
@@ -200,30 +291,112 @@ fn build(
 
 	let guard = StreamGuard {
 		stream,
+		state,
+		_exits: exits,
 		_delegate: delegate,
 		_dispatch: dispatch,
 	};
 	Ok((guard, rx))
 }
 
+/// Whether the callbacks still have a reader to feed.
+enum State {
+	Live {
+		/// Dropped on leaving this state, which closes the channel, so a parked
+		/// `read` returns instead of hanging.
+		tx: channel::Sender<Buffer>,
+		/// The processes of the captured application still running. Empty for
+		/// system audio, which no exit ends.
+		running: HashSet<i32>,
+	},
+	/// The stream stopped, holding the reason until `read` reports it.
+	Ended(Option<Error>),
+}
+
+impl State {
+	/// Note that `pid` exited, ending the capture with the last one.
+	fn exited(&mut self, pid: i32) {
+		if let Self::Live { running, .. } = self
+			&& running.remove(&pid)
+			&& running.is_empty()
+		{
+			tracing::warn!("the captured application exited");
+			*self = Self::Ended(Some(Error::Capture("the captured application exited".into())));
+		}
+	}
+
+	/// The stream stopped by itself. Keeps an earlier reason.
+	fn stopped(&mut self) {
+		if let Self::Live { .. } = self {
+			*self = Self::Ended(None);
+		}
+	}
+}
+
+/// Why the capture ended, if there is an error to report. Read once the channel
+/// closes, which happens under the lock, so the reason is already set.
+fn failure(state: &Mutex<State>) -> Option<Error> {
+	match &mut *state.lock().unwrap() {
+		State::Live { .. } => None,
+		State::Ended(failure) => failure.take(),
+	}
+}
+
+/// Reports one process's exit to a [`State`] until dropped.
+struct Exit(DispatchRetained<DispatchSource>);
+
+impl Exit {
+	/// Watch `pid` from `queue`. One that already exited is reported at once.
+	fn watch(pid: i32, state: &Arc<Mutex<State>>, queue: &DispatchQueue) -> Self {
+		let state = state.clone();
+		let handler = RcBlock::new(move || state.lock().unwrap().exited(pid));
+		// SAFETY: the type is libdispatch's own process source, which takes a pid and
+		// these flags. The source copies the handler, which owns everything it
+		// captures and may run on any thread (`Arc<Mutex<State>>` is `Send`), before
+		// this frame releases it.
+		let source = unsafe {
+			let source = DispatchSource::new(
+				(&raw const _dispatch_source_type_proc).cast_mut(),
+				pid.cast_unsigned() as usize,
+				dispatch_source_proc_flags_t::DISPATCH_PROC_EXIT.0 as usize,
+				Some(queue),
+			);
+			source.set_event_handler_with_block(RcBlock::as_ptr(&handler));
+			source
+		};
+		// A source must be activated before it is released.
+		source.activate();
+		Self(source)
+	}
+}
+
+impl Drop for Exit {
+	fn drop(&mut self) {
+		self.0.cancel();
+	}
+}
+
 /// Stops the stream when the capture owner is dropped, which ends the delegate
 /// callbacks and so closes the channel.
 struct StreamGuard {
 	stream: Retained<SCStream>,
+	state: Arc<Mutex<State>>,
+	_exits: Vec<Exit>,
 	_delegate: Retained<Delegate>,
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
 
-// SAFETY: invariant: only two calls go through these fields. `SystemAudio::open`
+// SAFETY: invariant: only these calls go through these fields. `Capture::open`
 // calls `startCapture` on `stream` synchronously, in the same poll that `build`
 // created the guard (the returned future holds no reference to it), and `Drop`
-// calls `stopCaptureWithCompletionHandler(None)`. Keep it that way: any new use
-// of a field must itself be safe from any thread. Moving the guard to another
-// thread then only moves the `stopCapture` call and the releases:
+// calls `stopCaptureWithCompletionHandler(None)`, then each `Exit` cancels its
+// dispatch source, which any thread may do. `state` is `Send + Sync`. Keep it
+// that way: any new use of a field must itself be safe from any thread. Moving
+// the guard to another thread then only moves those `Drop` calls and the releases:
 // - `stopCapture` is an asynchronous request that ScreenCaptureKit accepts from
 //   any thread.
 // - `Delegate` is already called on `_dispatch` while the guard lives elsewhere,
-//   and its only state, a `Mutex<Option<Sender>>`, is `Send + Sync`, so its last
+//   and its only state, an `Arc<Mutex<State>>`, is `Send + Sync`, so its last
 //   release (and dealloc) may happen on any thread.
 // - `Retained`/`DispatchRetained` release via atomic reference counts.
 // Only `Send` is claimed, not `Sync`. This keeps the capture future `Send`, so it
@@ -360,10 +533,9 @@ fn plane(buffer: &AudioBuffer) -> Option<&[f32]> {
 }
 
 struct DelegateIvars {
-	/// Dropped when the stream stops, which closes the channel and lets a parked
-	/// `read` return `None` instead of hanging. Behind a lock because the stop and
-	/// the sample callbacks arrive on different queues.
-	tx: Mutex<Option<channel::Sender<Buffer>>>,
+	/// Behind a lock because the stop and the sample callbacks arrive on
+	/// different queues.
+	state: Arc<Mutex<State>>,
 }
 
 define_class!(
@@ -377,9 +549,8 @@ define_class!(
 	unsafe impl SCStreamDelegate for Delegate {
 		#[unsafe(method(stream:didStopWithError:))]
 		unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-			tracing::warn!(error = %error.localizedDescription(), "system audio capture stopped");
-			// Dropping the sender closes the channel, so a parked read returns.
-			self.ivars().tx.lock().unwrap().take();
+			tracing::warn!(error = %error.localizedDescription(), "ScreenCaptureKit audio capture stopped");
+			self.ivars().state.lock().unwrap().stopped();
 		}
 	}
 
@@ -390,12 +561,12 @@ define_class!(
 			if kind.0 != SCStreamOutputType::Audio.0 {
 				return;
 			}
-			// `try_lock` so a delivery never parks: the only contender is the stop
-			// callback, and a buffer that arrives while the stream is stopping is
-			// one we'd drop anyway.
+			// `try_lock` so a delivery never parks: the only contenders are the stop
+			// callback and a reader that saw the end (exits share this queue), and a
+			// buffer that arrives while the stream is stopping is one we'd drop anyway.
 			if let Some(buffer) = samples(sample_buffer)
-				&& let Ok(tx) = self.ivars().tx.try_lock()
-				&& let Some(tx) = tx.as_ref()
+				&& let Ok(state) = self.ivars().state.try_lock()
+				&& let State::Live { tx, .. } = &*state
 			{
 				let len = buffer.samples.len() as u64;
 				tx.push(buffer, len);
@@ -405,15 +576,13 @@ define_class!(
 );
 
 impl Delegate {
-	fn new(tx: channel::Sender<Buffer>) -> Retained<Self> {
-		let this = Self::alloc().set_ivars(DelegateIvars {
-			tx: Mutex::new(Some(tx)),
-		});
+	fn new(state: Arc<Mutex<State>>) -> Retained<Self> {
+		let this = Self::alloc().set_ivars(DelegateIvars { state });
 		unsafe { msg_send![super(this), init] }
 	}
 }
 
-/// Await the async `getShareableContent` to find a display to attach to.
+/// Await the async `getShareableContent`: the displays, windows, and applications.
 async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 	let (tx, rx) = oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
 	// The completion block is not `Send`; scope it so it is released before the await.
@@ -435,7 +604,7 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 		Ok(Ok(Ok(content))) => Ok(content.0),
 		// Let ScreenCaptureKit handle consent first. Only diagnose the permission after it fails.
 		Ok(Ok(Err(msg))) if !objc2_core_graphics::CGPreflightScreenCaptureAccess() => Err(Error::Capture(format!(
-			"allow system audio capture in System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS) ({msg})"
+			"allow audio capture in System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS) ({msg})"
 		))),
 		Ok(Ok(Err(msg))) => Err(Error::Capture(format!("shareable content: {msg}"))),
 		Ok(Err(_)) => Err(Error::Capture("shareable content handler dropped".into())),
@@ -466,9 +635,9 @@ fn start_capture(stream: &SCStream) -> impl Future<Output = Result<(), Error>> +
 	async move {
 		match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 			Ok(Ok(None)) => Ok(()),
-			Ok(Ok(Some(msg))) => Err(Error::Capture(format!("start system audio: {msg}"))),
+			Ok(Ok(Some(msg))) => Err(Error::Capture(format!("start audio capture: {msg}"))),
 			Ok(Err(_)) => Err(Error::Capture("start-capture handler dropped".into())),
-			Err(_) => Err(Error::Capture("timed out starting system audio".into())),
+			Err(_) => Err(Error::Capture("timed out starting audio capture".into())),
 		}
 	}
 }
@@ -484,67 +653,3 @@ fn error_message(error: *mut NSError) -> String {
 /// task. The objc object is reference-counted and safe to move between threads.
 struct SendObj<T>(Retained<T>);
 unsafe impl<T> Send for SendObj<T> {}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn asbd(format: u32, flags: u32, bits: u32) -> AudioStreamBasicDescription {
-		AudioStreamBasicDescription {
-			mSampleRate: 48_000.0,
-			mFormatID: format,
-			mFormatFlags: flags,
-			mBytesPerPacket: bits / 8,
-			mFramesPerPacket: 1,
-			mBytesPerFrame: bits / 8,
-			mChannelsPerFrame: 2,
-			mBitsPerChannel: bits,
-			mReserved: 0,
-		}
-	}
-
-	/// Only native-endian 32-bit float PCM is read as `f32`; integer, 64-bit,
-	/// byte-swapped, or compressed audio is refused rather than misread.
-	#[test]
-	fn reads_only_native_f32() {
-		use objc2_core_audio_types::{
-			kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatMPEG4AAC,
-		};
-
-		let float = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-		assert!(is_f32(&asbd(kAudioFormatLinearPCM, float, 32)));
-		assert!(is_f32(&asbd(
-			kAudioFormatLinearPCM,
-			float | kAudioFormatFlagIsNonInterleaved,
-			32
-		)));
-		assert!(!is_f32(&asbd(kAudioFormatLinearPCM, kAudioFormatFlagIsPacked, 32)));
-		assert!(!is_f32(&asbd(kAudioFormatLinearPCM, float, 64)));
-		assert!(!is_f32(&asbd(kAudioFormatLinearPCM, float, 16)));
-		assert!(!is_f32(&asbd(
-			kAudioFormatLinearPCM,
-			float | kAudioFormatFlagIsBigEndian,
-			32
-		)));
-		assert!(!is_f32(&asbd(kAudioFormatMPEG4AAC, float, 32)));
-	}
-
-	/// A buffer whose data is not `f32`-aligned is refused rather than cast.
-	#[test]
-	fn refuses_misaligned_data() {
-		let samples = [0.25f32, -0.5, 1.0];
-		let buffer = |data: *const u8, bytes: usize| AudioBuffer {
-			mNumberChannels: 1,
-			mDataByteSize: bytes as u32,
-			mData: data.cast_mut().cast(),
-		};
-
-		let aligned = buffer(samples.as_ptr().cast(), size_of_val(&samples));
-		assert_eq!(plane(&aligned), Some(&samples[..]));
-
-		let misaligned = buffer(samples.as_ptr().cast::<u8>().wrapping_add(1), 8);
-		assert_eq!(plane(&misaligned), None);
-
-		assert_eq!(plane(&buffer(std::ptr::null(), 0)), Some(&[][..]));
-	}
-}

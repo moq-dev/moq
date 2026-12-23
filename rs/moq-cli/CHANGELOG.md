@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
 - Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
+- `--app-audio` works on macOS, by the bundle identifier `moq devices` lists.
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
 - `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
 

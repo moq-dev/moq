@@ -29,8 +29,8 @@ default = []
 # Built-in per-source audio filters.
 filter = ["dep:nnnoiseless"]
 # Device capture. Microphones go through cpal (pure-Rust: CoreAudio / WASAPI /
-# ALSA); macOS system audio goes through ScreenCaptureKit, which is where Apple
-# puts it, and Windows system and application audio through WASAPI process
+# ALSA); macOS system and application audio goes through ScreenCaptureKit, which
+# is where Apple puts it, and Windows system and application audio through WASAPI process
 # loopback. On Linux cpal links libasound, the one system build dependency in
 # this crate, which is why `capture` and `playback` are opt-in. On macOS it
 # also pulls AVFoundation for the TCC permission pre-check (the objc deps below
@@ -151,7 +151,7 @@ pipewire = { version = "0.10", optional = true }
 # AVFoundation queries/requests the microphone TCC permission so a denied mic
 # fails fast instead of feeding silence into the capture loop.
 # ScreenCaptureKit (plus CoreMedia/CoreAudioTypes to read the PCM out of its
-# sample buffers) is how macOS exposes system audio.
+# sample buffers) is how macOS exposes system and application audio.
 [target.'cfg(target_os="macos")'.dependencies]
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }

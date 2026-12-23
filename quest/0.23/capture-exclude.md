@@ -102,4 +102,3 @@ quest into m2; a second moq-video break). The exclusion is then additive.
 ## Related
 
 - [The foreground app](/quest/0.23/capture-foreground.md) - names apps by the same identity
-- [Per-app audio on macOS](/quest/0.22.x/capture-app-audio-macos.md) - the same content filter, limiting audio to one app
