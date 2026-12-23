@@ -22,12 +22,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/nix
-      # Pinned: a Kani release changes what its codegen accepts.
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+      # Not the dev shell: Kani brings its own version and toolchain pin (nix/kani.nix).
       - name: Prove
         env:
           CRATE: ${{ matrix.crate }}
-        run: nix develop .#rs --command just rs kani "$CRATE"
+        run: nix develop .#kani --command just rs kani "$CRATE"
