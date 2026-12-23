@@ -526,11 +526,12 @@ impl Connection {
 	/// the path carries. While the controller probes for bandwidth below this target, the sender
 	/// fills the inflight it allows
 	/// ([`probe_inflight`](crate::congestion::Metrics::probe_inflight)) with duplicates
-	/// of STREAM data still in flight, then with padding until the next write, sending no more than
-	/// 5/4 of the target in all, so the probe outruns an estimate just short of it. A controller that paces its own probe
-	/// cluster, which only the `lab` feature's GoogCC does, gets it filled at its pace instead, and
-	/// may aim its probes at the target. Both count against congestion control,
-	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An
+	/// of STREAM data still in flight, then with padding until the next write, so the probe
+	/// measures the path. It sends no more than the target in all, or 5/4 of an estimate already
+	/// that near the target. A controller that paces its own probe cluster, which only the `lab`
+	/// feature's GoogCC does, gets it filled at its pace instead, and may aim its probes at the
+	/// target. Both count against congestion control, as
+	/// [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An
 	/// attempt that misses the target sits out a few seconds before retrying it, and a changed
 	/// target is retried at once. A controller that never probes ([`Self::bandwidth_probes`])
 	/// ignores the target, and zero, the default, never probes.

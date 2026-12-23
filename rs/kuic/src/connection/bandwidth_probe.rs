@@ -369,15 +369,13 @@ impl<R: Route> Conn<R> {
 		// A controller that paces its own probe cluster reads it at the rate it was sent, so the
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = data.current_mtu();
+		let estimate = metrics.bandwidth_estimate.unwrap_or(0);
+		let pace = pace(target, estimate);
 		if !paces_probe(&*data.congestion)
-			&& let Some(at) = self
-				.bandwidth_probe
-				.pacing
-				.delay(pace(target), untracked + segment, mtu, now)
+			&& let Some(at) = self.bandwidth_probe.pacing.delay(pace, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
 		}
-		let estimate = metrics.bandwidth_estimate.unwrap_or(0);
 		if matches!(self.bandwidth_probe.phase, Phase::Idle) {
 			self.bandwidth_probe.phase = Phase::Probing(Attempt::new(estimate, rounds, now));
 		}
@@ -423,9 +421,11 @@ impl<R: Route> Conn<R> {
 	/// The bytes the probe may send now, its credit earned up to `now` as it would be
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
-		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let data = &self.paths[R::data_path(self)].data;
+		let (mtu, estimate) = (data.current_mtu(), data.congestion.metrics().bandwidth_estimate);
 		let probe = &mut self.bandwidth_probe;
-		probe.pacing.delay(pace(probe.target), 0, mtu, now);
+		let pace = pace(probe.target, estimate.unwrap_or(0));
+		probe.pacing.delay(pace, 0, mtu, now);
 		probe.pacing.tokens()
 	}
 
@@ -439,12 +439,13 @@ impl<R: Route> Conn<R> {
 	}
 }
 
-/// The rate a probe to `target` paces at, in bytes per second: past it by BBR3's probing gain
+/// The rate a probe from `estimate` to `target` paces at, in bytes per second: the target, or BBR3's
+/// probing gain over an estimate already within it
 ///
-/// Paced at the target, a probe could not outrun an estimate just short of it, which is what BBR3
-/// takes to tell the path's rate from a burst, so that target would never be reached.
-fn pace(target: u64) -> u64 {
-	target.saturating_add(target / 4)
+/// Paced at a target just above the estimate, a probe could not outrun the estimate, which is what
+/// BBR3 takes to tell the path's rate from a burst, so that target would never be reached.
+fn pace(target: u64, estimate: u64) -> u64 {
+	target.max(estimate.saturating_add(estimate / 4))
 }
 
 /// A token bucket refilled at the rate a probe paces at
@@ -678,6 +679,14 @@ mod tests {
 		probe.handle_timeout(resume);
 		assert_eq!(probe.poll_timeout(), None, "still due once handled");
 		assert!(probe.judge(true, Some(PATH), round(2), resume));
+	}
+
+	/// A probe holds to its target, unless that is within the probing gain of the estimate
+	#[test]
+	fn paces_past_only_a_target_near_the_estimate() {
+		for (estimate, expected) in [(0, 1000), (800, 1000), (900, 1125), (999, 1248)] {
+			assert_eq!(pace(1000, estimate), expected, "from {estimate}");
+		}
 	}
 
 	/// A round that delivered faster than the estimate is no stall, however long BBR3 waits for
