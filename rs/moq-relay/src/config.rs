@@ -880,6 +880,7 @@ mod tests {
 			"MOQ_LIMITS_PEER_ANNOUNCES",
 			"MOQ_LIMITS_CLIENT_TRACKS",
 			"MOQ_LIMITS_PEER_TRACKS",
+			"MOQ_LIMITS_CLIENT_RANGES",
 			"MOQ_LIMITS_CLIENT_LIVE_EDGES",
 			"MOQ_LIMITS_PEER_LIVE_EDGES",
 		])
@@ -896,6 +897,8 @@ mod tests {
 		// Listed tracks keep their own defaults, apart from `announces`.
 		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
 		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 100000);
+		assert_eq!(config.limits.client.resolve().unwrap().ranges, Some(1000));
+		assert_eq!(config.limits.peer.resolve().unwrap().ranges, None);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, Some(256 << 20));
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, None);
@@ -904,6 +907,7 @@ mod tests {
 			path.clone().into(),
 			"--limits-client-announces=0".into(),
 			"--limits-peer-tracks=5".into(),
+			"--limits-client-ranges=3".into(),
 			"--limits-client-live-edges=none".into(),
 			"--limits-peer-live-edges=1024".into(),
 		])
@@ -912,6 +916,7 @@ mod tests {
 		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
 		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
 		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 5);
+		assert_eq!(config.limits.client.resolve().unwrap().ranges, Some(3));
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, None);
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, Some(1024));
 		// The released zero for no bound fails loudly rather than shedding every live edge.

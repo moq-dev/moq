@@ -1647,13 +1647,14 @@ impl Drop for Working {
 ///
 /// Each request holds a stream of its own, so the transport's stream credit bounds those.
 /// A peer that announces past `announces` or `announce_bytes` loses the session, closed with
-/// `TOO_MANY_REQUESTS`; a listing past `tracks` fails alone. The stats sessions rows report
-/// announcement and subscription peaks.
+/// `TOO_MANY_REQUESTS`; a listing past `tracks` or a subscription past `ranges` fails alone.
+/// The stats sessions rows report announcement and subscription peaks.
 ///
 /// ```
 /// let mut limits = moq_net::session::Limits::default();
 /// limits.announces = 1_000;
 /// limits.tracks = 10_000;
+/// limits.ranges = Some(1_000);
 /// limits.announce_bytes = 256 << 10;
 /// limits.live_edges = Some(64 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
@@ -1667,6 +1668,14 @@ pub struct Limits {
 	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every
 	/// broadcast listed.
 	pub tracks: usize,
+
+	/// Ranges the peer's subscriptions may list at once, beyond the first of each.
+	///
+	/// A moq-lite-07 SUBSCRIBE or SUBSCRIBE_UPDATE that takes the session past it ends that
+	/// subscription with [`StreamError::NotSupported`](crate::StreamError::NotSupported); the
+	/// session and its other subscriptions continue. Defaults to `None`, unbounded, as a relay
+	/// subscribes with the ranges of every viewer behind it; set it for ordinary clients.
+	pub ranges: Option<usize>,
 
 	/// Bytes of path the claims a moq-lite-07 peer has announced to us may name in all.
 	///
@@ -1698,6 +1707,7 @@ impl Default for Limits {
 		Self {
 			announces: 100_000,
 			tracks: 100_000,
+			ranges: None,
 			// An average path of about 160 bytes at the full count.
 			announce_bytes: 16 << 20,
 			live_edges: Some(256 << 20),
@@ -1763,6 +1773,14 @@ impl Slots {
 		self.held(held, 1)
 	}
 
+	/// A guard holding no slots yet, for [`Slot::resize`] to grow.
+	pub(crate) fn empty(&self) -> Slot {
+		Slot {
+			live: self.live.clone(),
+			count: 0,
+		}
+	}
+
 	fn held(&self, held: usize, count: usize) -> Slot {
 		if let Some((stats, cap)) = &self.stats {
 			stats.hold(*cap, held as u64);
@@ -1785,6 +1803,28 @@ impl Default for Slots {
 pub(crate) struct Slot {
 	live: Arc<std::sync::atomic::AtomicUsize>,
 	count: usize,
+}
+
+impl Slot {
+	/// How many slots this holds.
+	pub(crate) fn count(&self) -> usize {
+		self.count
+	}
+
+	/// Hold `count` slots of `slots`, which this came from, instead of as many as now.
+	/// [`Error::TooManyRequests`] when growing would run past the cap, holding what it did.
+	pub(crate) fn resize(&mut self, slots: &Slots, count: usize) -> Result<(), Error> {
+		match count.checked_sub(self.count) {
+			// Emptied before it drops, as this one releases what it took.
+			Some(more) => slots.take(more)?.count = 0,
+			None => {
+				self.live
+					.fetch_sub(self.count - count, std::sync::atomic::Ordering::AcqRel);
+			}
+		}
+		self.count = count;
+		Ok(())
+	}
 }
 
 impl Drop for Slot {

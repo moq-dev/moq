@@ -70,6 +70,8 @@ pub(super) struct PublisherConfig {
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
+	/// Bounds the ranges the peer's subscriptions list beyond the first of each.
+	pub ranges: crate::session::Slots,
 }
 
 /// Context shared by every control-stream child.
@@ -105,6 +107,8 @@ struct Shared {
 	owed: AtomicUsize,
 	// The subscriptions the peer holds, counted for the stats peak.
 	subscriptions: crate::session::Slots,
+	// The ranges those list beyond the first of each, up to `session::Limits::ranges`.
+	ranges: crate::session::Slots,
 	/// Holds this session's listings: one per broadcast, the newest replacing the rest.
 	lister: crate::broadcast::Owner,
 	estimate: kio::ProducerPassive<crate::session::Estimate>,
@@ -315,6 +319,7 @@ impl Publisher {
 				peer_grant: config.peer_grant,
 				owed: AtomicUsize::new(0),
 				subscriptions: config.subscriptions,
+				ranges: config.ranges,
 				lister: crate::broadcast::Owner::new(),
 				estimate: config.estimate,
 				peer_target: kio::Producer::new(crate::bandwidth::Rate::ZERO),
@@ -1662,6 +1667,11 @@ trait Request: Sized {
 	/// Note that the requester cleanly FINed its send direction (no further updates will come).
 	fn peer_fin(&mut self) {}
 
+	/// Whether updates wait to apply, the request still asking for what it did before them.
+	fn deferring(&self) -> bool {
+		false
+	}
+
 	/// Write the reply: `Continue` after each unit of work, so the requester is checked
 	/// between them even while work stays ready, and `Break` once all of it is buffered.
 	fn poll(
@@ -1691,6 +1701,11 @@ trait Resolve<M>: for<'a> Decode<'a, Version> + std::fmt::Debug {
 
 	fn state(msg: &M, version: Version) -> Self::State;
 	fn resolve(self, state: &mut Self::State) -> Result<Self::Resolved, DecodeError>;
+
+	/// The ranges the stream lists beyond its first, counted against the session's.
+	fn extra_ranges(_state: &Self::State) -> usize {
+		0
+	}
 
 	/// `earlier` followed by `later`, for updates that wait on the reply to start: by default
 	/// the later replaces the earlier.
@@ -1748,6 +1763,10 @@ impl Resolve<lite::Subscribe<'static>> for lite::SubscribeUpdate {
 		Ok(self.with_ranges(ranges))
 	}
 
+	fn extra_ranges(live: &lite::LiveRanges) -> usize {
+		live.extra()
+	}
+
 	fn then(earlier: LiveUpdate, later: LiveUpdate) -> LiveUpdate {
 		then(earlier, later)
 	}
@@ -1776,8 +1795,8 @@ struct RequestServe<R: Request> {
 	state: RequestState<R::Message, R>,
 	// Counted in `Shared::owed` until the reply is delivered, so a draining close waits for it.
 	owing: bool,
-	// Retain the ID and its slot through Drain, even after the request message is gone.
-	subscription: Option<(u64, crate::session::Slot)>,
+	// Retained through Drain, even after the request message is gone.
+	subscription: Option<Subscribed>,
 	// Holds the session busy while a subscription or fetch is open.
 	_working: Option<crate::session::Working>,
 	// What resolves each update, seeded once the request decodes.
@@ -1797,6 +1816,14 @@ struct RequestServe<R: Request> {
 	// The requester cleanly FINed its send direction (accepted on lite-07 SUBSCRIBE: no further
 	// updates, deliver the requested ranges and FIN once accounted for).
 	peer_fin: bool,
+}
+
+/// What a subscription holds of its session, released on drop.
+struct Subscribed {
+	id: u64,
+	_slot: crate::session::Slot,
+	/// Its ranges beyond the first.
+	ranges: crate::session::Slot,
 }
 
 enum RequestState<M, R> {
@@ -1950,10 +1977,16 @@ impl<R: Request> RequestServe<R> {
 								"duplicate subscription ID",
 							)));
 						}
-						self.subscription = Some((id, self.shared.subscriptions.hold()));
+						self.subscription = Some(Subscribed {
+							id,
+							_slot: self.shared.subscriptions.hold(),
+							ranges: self.shared.ranges.empty(),
+						});
 					}
 					tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %track, request = ?msg, "{} started", R::KIND);
 					self.state = RequestState::Resolve { msg, requesting: None };
+					// Decoded, so a refusal is answered on the stream.
+					self.count_ranges()?;
 				}
 				RequestState::Resolve { msg, requesting } => {
 					if self.gate.is_none() {
@@ -2021,6 +2054,8 @@ impl<R: Request> RequestServe<R> {
 					if step.is_pending() {
 						stream.writer.poll_settle(waiter);
 					}
+					// Any update that waited may have applied.
+					self.count_ranges()?;
 					if ready!(step)?.is_break() {
 						let RequestState::Serve(request) = std::mem::replace(
 							&mut self.state,
@@ -2117,12 +2152,34 @@ impl<R: Request> RequestServe<R> {
 			return Poll::Ready(Ok(None));
 		};
 		let history = self.history.as_mut().expect("seeded by the request");
-		Poll::Ready(
-			update
-				.resolve(history)
-				.map(Some)
-				.map_err(|err| protocol_violation(&self.shared.session, err)),
-		)
+		let update = update
+			.resolve(history)
+			.map_err(|err| protocol_violation(&self.shared.session, err))?;
+		self.count_ranges()?;
+		Poll::Ready(Ok(Some(update)))
+	}
+
+	/// Count the ranges the subscription now lists, refusing it alone when they take the
+	/// session past its limit. Ranges it retired stay counted until the update applies.
+	fn count_ranges(&mut self) -> Result<(), Error> {
+		let (Some(subscription), Some(history)) = (&mut self.subscription, &self.history) else {
+			return Ok(());
+		};
+		let listed = R::Update::extra_ranges(history);
+		let held = subscription.ranges.count();
+		let deferring = match &self.state {
+			RequestState::Resolve { .. } => true,
+			RequestState::Serve(request) => request.deferring(),
+			_ => false,
+		};
+		if listed == held || (deferring && listed < held) {
+			return Ok(());
+		}
+		subscription
+			.ranges
+			.resize(&self.shared.ranges, listed)
+			// `TOO_MANY_REQUESTS` is a session code alone.
+			.map_err(|_| Error::Stream(StreamError::NotSupported))
 	}
 
 	/// Ready with `Old` once a finishing reply's group goes stale while its bytes wait.
@@ -2162,8 +2219,8 @@ impl<R: Request> RequestServe<R> {
 
 impl<R: Request> Drop for RequestServe<R> {
 	fn drop(&mut self) {
-		if let Some((id, _slot)) = self.subscription.take() {
-			self.shared.subscribe_ids.lock().unwrap().remove(&id);
+		if let Some(subscription) = &self.subscription {
+			self.shared.subscribe_ids.lock().unwrap().remove(&subscription.id);
 		}
 		self.settle();
 	}
@@ -2503,6 +2560,10 @@ impl Request for SubscribeServe {
 
 	fn accepts_fin(version: Version) -> bool {
 		version.keeps_subscribe_open()
+	}
+
+	fn deferring(&self) -> bool {
+		matches!(self, Self::Confirm { .. })
 	}
 
 	fn peer_fin(&mut self) {

@@ -320,6 +320,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let (landing, synced) = crate::model::Landing::new();
 	let subscribe = subscribe.with_landing(landing);
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
+	let ranges = limits.ranges.map(crate::session::Slots::new).unwrap_or_default();
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
@@ -396,6 +397,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		peer_grant,
 		client,
 		subscriptions,
+		ranges,
 	});
 	let peer_target = publisher.peer_target();
 	let subscriber = Subscriber::new(SubscriberConfig {

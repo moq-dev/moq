@@ -227,7 +227,10 @@ skips, and datagrams lost after the telemetry subscription was answered. `join_r
 tracks at once, sweeping broadcasts (10, 50, 100) and subscriptions per connection (4, 20, 40)
 around 50 x 20. A subscription owes every group from the live floor its join resolved to, and
 the run fails if one published more than a second after the subscription was requested is
-lost; losses within that second are its `skipped_groups`. Each case runs one
+lost; losses within that second are its `skipped_groups`. `listed_ranges` sweeps the ranges one
+viewer's subscription lists (1, 10, 100, and the most `limits.client.ranges` allows) by what
+they ask for (history on a live track, history once it ended, or live joins), beside a viewer
+at the live edge, and fails unless every group they name arrives. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
