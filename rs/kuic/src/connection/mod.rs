@@ -15,7 +15,7 @@ use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
-use tracing::{debug, error, trace, trace_span, warn};
+use tracing::{debug, error, trace, trace_span};
 
 use crate::{
 	Dir, Duration, Frame, Instant, Limits, LimitsError, MAX_CID_SIZE, MAX_STREAM_COUNT, MAX_TRANSMIT_SIZE,
@@ -91,11 +91,13 @@ mod sent_packets;
 pub use sent_packets::Bench as BenchSentPackets;
 mod slots;
 mod spaces;
+mod state;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use spaces::Retransmits;
 use spaces::{
 	NumberSpace, PacketNumberFilter, PacketSpace, PacketSpaces, SendableFrames, SentPacket, Spaces, ThinRetransmits,
 };
+use state::{Phase, State};
 
 mod stats;
 use stats::Counters;
@@ -315,7 +317,7 @@ impl<R: Route> Conn<R> {
 			crypto: Some(crypto.initial_keys(init_cid, side)),
 			..PacketSpace::new()
 		};
-		let state = State::Handshake(state::Handshake {
+		let state = State::new(state::Handshake {
 			rem_cid_set: side.is_server(),
 			expected_token: Bytes::new(),
 			client_hello: None,
@@ -485,7 +487,13 @@ impl<R: Route> Conn<R> {
 
 	#[must_use]
 	pub fn poll_endpoint_events(&mut self) -> Option<EndpointEvent> {
-		self.endpoint_events.pop_front().map(EndpointEvent)
+		let event = self.endpoint_events.pop_front()?;
+		debug_assert!(
+			!matches!(event, EndpointEventInner::Drained) || self.endpoint_events.is_empty(),
+			"the endpoint heard {:?} after the connection drained",
+			self.endpoint_events,
+		);
+		Some(EndpointEvent(event))
 	}
 
 	#[must_use]
@@ -820,12 +828,12 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Check whether we need to send a close message
-		let close = match self.state {
-			State::Drained => {
+		let close = match *self.state.phase() {
+			Phase::Drained => {
 				self.paths[path].app_limited = true;
 				return None;
 			}
-			State::Draining { send_close } | State::Closed(state::Closed { send_close, .. }) => {
+			Phase::Draining { send_close } | Phase::Closed { send_close, .. } => {
 				// `send_close` is only reset once the associated packet had been
 				// encoded successfully. The close goes on the data path alone.
 				if !send_close || !DATA {
@@ -1410,8 +1418,8 @@ impl<R: Route> Conn<R> {
 					}
 				} else if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
 					let max_frame_size = builder.max_size - buf.len();
-					match &self.state {
-						State::Closed(state::Closed { reason, .. }) => {
+					match self.state.phase() {
+						Phase::Closed { reason, .. } => {
 							if space_id == SpaceId::Data || reason.is_transport_layer() {
 								reason.encode(buf, max_frame_size)
 							} else {
@@ -1423,7 +1431,7 @@ impl<R: Route> Conn<R> {
 								.encode(buf, max_frame_size)
 							}
 						}
-						State::Draining { .. } => frame::ConnectionClose {
+						Phase::Draining { .. } => frame::ConnectionClose {
 							error_code: TransportErrorCode::NO_ERROR,
 							frame_type: None,
 							reason: String::new(),
@@ -2007,11 +2015,7 @@ impl<R: Route> Conn<R> {
 			trace!(timer = ?timer, "timeout");
 			match timer {
 				Timer::Idle => unreachable!("handled ahead of the paths"),
-				Timer::Close => {
-					self.state = State::Drained;
-					self.report_draining();
-					self.endpoint_events.push_back(EndpointEventInner::Drained);
-				}
+				Timer::Close => self.drain(),
 				Timer::Stale => {
 					if let Some(interval) = self.probe_interval() {
 						match self.liveness.stale_deadline(interval) {
@@ -2144,13 +2148,10 @@ impl<R: Route> Conn<R> {
 			// A peer that never answered the handshake will not answer the close either, so
 			// only the close timer would end the connection's activity. The closing period
 			// still answers a late reply; it just no longer holds up a shutdown.
-			let unanswered = matches!(&self.state, State::Handshake(state) if !state.rem_cid_set);
+			let unanswered = matches!(self.state.phase(), Phase::Handshake(state) if !state.rem_cid_set);
 			self.close_common();
 			self.set_close_timer(now);
-			self.state = State::Closed(state::Closed {
-				reason,
-				send_close: true,
-			});
+			self.state.close(reason, true);
 			if unanswered {
 				self.report_draining();
 			}
@@ -2544,7 +2545,7 @@ impl<R: Route> Conn<R> {
 			}
 			if let Some(info) = self.paths[path].spaces[space].sent_packets.remove(packet) {
 				if let Some(acked) = info.largest_acked {
-					if let State::Handshake(state) = &mut self.state {
+					if let Some(state) = self.state.handshake_mut() {
 						state.ack_heard |= space == SpaceId::Handshake;
 					}
 					// Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -3219,10 +3220,10 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
-		let timeout = match &self.state {
-			state if state.is_closed() => None,
-			State::Handshake(_) => Some(self.config.handshake_timeout),
-			_ => self.idle_timeout,
+		let timeout = match self.state.phase() {
+			Phase::Handshake(_) => Some(self.config.handshake_timeout),
+			Phase::Established => self.idle_timeout,
+			Phase::Closed { .. } | Phase::Draining { .. } | Phase::Drained => None,
 		};
 		// A deadline too far out to represent never fires.
 		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
@@ -3260,8 +3261,8 @@ impl<R: Route> Conn<R> {
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout (see [`transport::ping_interval`])
 	fn probe_interval(&self) -> Option<Duration> {
-		match &self.state {
-			State::Established => {
+		match self.state.phase() {
+			Phase::Established => {
 				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
 				// probe timeouts, so a peer advertising a tiny idle timeout can't set the probe rate.
 				// Our PTO counts the peer's max_ack_delay while its idle timer counts ours, so a peer
@@ -3479,12 +3480,10 @@ impl<R: Route> Conn<R> {
 		let path = R::ZERO;
 		self.paths[path].data.total_recvd = len as u64;
 
-		match &mut self.state {
-			State::Handshake(state) => {
-				state.expected_token = packet.header.token.clone();
-			}
-			_ => unreachable!("first packet must be delivered in Handshake state"),
-		}
+		self.state
+			.handshake_mut()
+			.expect("first packet must be delivered in Handshake state")
+			.expected_token = packet.header.token.clone();
 
 		self.on_packet_authenticated(
 			PacketTime::live(now),
@@ -3505,7 +3504,7 @@ impl<R: Route> Conn<R> {
 		)?;
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
-		self.finish_packet(now, path, remote, Ok(()), false, false);
+		self.finish_packet(now, path, remote, Ok(()), false);
 		// A packet coalesced behind may complete the handshake, as a peer's Finished can, which
 		// moves the connection with the rest of the datagram. The path took this datagram's
 		// address, so all of it counts.
@@ -3551,7 +3550,7 @@ impl<R: Route> Conn<R> {
 
 		let end = crypto.offset + crypto.data.len() as u64;
 		if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
-			warn!("received new {:?} CRYPTO data when expecting {:?}", space, expected);
+			debug!("received new {:?} CRYPTO data when expecting {:?}", space, expected);
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"new data at unexpected encryption level",
 			));
@@ -3606,7 +3605,7 @@ impl<R: Route> Conn<R> {
 			}
 			let offset = self.spaces[space].crypto_offset;
 			let outgoing = Bytes::from(outgoing);
-			if let State::Handshake(state) = &mut self.state
+			if let Some(state) = self.state.handshake_mut()
 				&& space == SpaceId::Initial
 				&& offset == 0
 				&& self.side.is_client()
@@ -3808,7 +3807,13 @@ impl<R: Route> Conn<R> {
 
 		let handshaking = self.state.is_handshake();
 		let was_closed = self.state.is_closed();
-		let was_drained = self.state.is_drained();
+		if was_closed && self.state.is_draining() {
+			// The connection reads nothing more, but the peer's reset ends the draining period early
+			if stateless_reset {
+				self.drain();
+			}
+			return Step::Next;
+		}
 
 		let decrypted = match packet {
 			None => Err(None),
@@ -3822,7 +3827,11 @@ impl<R: Route> Conn<R> {
 				Err(Error::Reset)
 			}
 			Err(Some(e)) => {
-				warn!("illegal packet: {}", e);
+				debug!("illegal packet: {}", e);
+				// A closed connection answers only the packets it accepts
+				if was_closed {
+					return Step::Next;
+				}
 				Err(e.into())
 			}
 			Err(None) => {
@@ -3882,14 +3891,14 @@ impl<R: Route> Conn<R> {
 					return Step::Next;
 				} else {
 					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
-						&& let State::Handshake(hs) = &self.state
+						&& let Phase::Handshake(hs) = self.state.phase()
 						&& self.side.is_server()
 						&& token != &hs.expected_token
 					{
 						// Clients must send the same retry token in every Initial. Initial
 						// packets can be spoofed, so we discard rather than killing the
 						// connection.
-						warn!("discarding Initial with invalid retry token");
+						debug!("discarding Initial with invalid retry token");
 						return Step::Next;
 					}
 
@@ -3898,7 +3907,7 @@ impl<R: Route> Conn<R> {
 			}
 		};
 
-		self.finish_packet(now, path, remote, result, was_closed, was_drained);
+		self.finish_packet(now, path, remote, result, was_closed);
 
 		// The handshake completed on this packet, which is authenticated: the one place a
 		// connection becomes established
@@ -3955,7 +3964,6 @@ impl<R: Route> Conn<R> {
 			let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
 			trace!("processing short packet buffered during handshake");
 			let was_closed = self.state.is_closed();
-			let was_drained = self.state.is_drained();
 			// Only path 0 runs during the handshake
 			let arrival = mem::replace(&mut self.arrival, early.arrival);
 			let result = self.process_authenticated_packet(
@@ -3971,7 +3979,7 @@ impl<R: Route> Conn<R> {
 				early.packet,
 			);
 			self.arrival = arrival;
-			self.finish_packet(now, R::ZERO, early.remote, result, was_closed, was_drained);
+			self.finish_packet(now, R::ZERO, early.remote, result, was_closed);
 		}
 	}
 
@@ -4061,6 +4069,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Apply the state transitions that follow processing a packet
+	#[inline(always)]
 	fn finish_packet(
 		&mut self,
 		now: Instant,
@@ -4068,65 +4077,65 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		result: Result<(), Error>,
 		was_closed: bool,
-		was_drained: bool,
+	) {
+		// Almost every packet leaves the connection open, which keeps the rest out of line
+		if result.is_err() || self.state.is_closed() {
+			self.finish_closing(now, path, remote, result, was_closed);
+		}
+	}
+
+	/// [`Self::finish_packet`] for one that closes the connection, or arrived on a closed one
+	#[cold]
+	#[inline(never)]
+	fn finish_closing(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		remote: SocketAddr,
+		result: Result<(), Error>,
+		was_closed: bool,
 	) {
 		// State transitions for error cases
-		if let Err(Error::Reset) = result
-			&& matches!(self.state, State::Closed(_) | State::Draining { .. } | State::Drained)
-		{
-			// Preserve the original close reason once the connection has closed.
-			self.state = State::Drained;
-		} else if let Err(conn_err) = result {
+		if let Err(conn_err) = result {
 			self.lose(conn_err.clone());
-			self.state = match conn_err {
-				Error::ApplicationClosed(reason) => State::closed(reason),
-				Error::ConnectionClosed(reason) => State::closed(reason),
+			match conn_err {
+				Error::ApplicationClosed(reason) => self.state.close(reason, false),
+				Error::ConnectionClosed(reason) => self.state.close(reason, false),
 				Error::Reset
 				| Error::TransportError(TransportError {
 					code: TransportErrorCode::AEAD_LIMIT_REACHED,
 					..
-				}) => State::Drained,
+				}) => self.drain(),
 				Error::TimedOut | Error::HandshakeTimeout => {
 					unreachable!("timeouts aren't generated by packet processing");
 				}
 				Error::TransportError(err) => {
 					debug!("closing connection due to transport error: {}", err);
-					State::closed(err)
+					self.state.close(err, false);
 				}
-				Error::VersionMismatch => State::Draining { send_close: false },
+				Error::VersionMismatch => self.state.start_draining(false),
 				Error::LocallyClosed { .. } => {
 					unreachable!("LocallyClosed isn't generated by packet processing");
 				}
 				Error::CidsExhausted => {
 					unreachable!("CidsExhausted isn't generated by packet processing");
 				}
-			};
+			}
 		}
 
-		if !was_closed && self.state.is_closed() {
+		if !was_closed {
 			self.close_common();
 			if !self.state.is_drained() {
 				self.set_close_timer(now);
 			}
 		}
-		if matches!(self.state, State::Draining { .. } | State::Drained) {
+		if self.state.is_draining() {
 			self.report_draining();
-		}
-		if !was_drained && self.state.is_drained() {
-			self.endpoint_events.push_back(EndpointEventInner::Drained);
-			// Close timer may have been started previously, e.g. if we sent a close and got a
-			// stateless reset in response
-			self.timers.stop(Timer::Close);
 		}
 
 		// Transmit CONNECTION_CLOSE if necessary
-		if !self.state.is_closed() {
-			return;
-		}
 		let on_path = self.paths.get(path).is_some_and(|p| remote == p.data.remote);
-		if let State::Closed(closed) = &mut self.state {
-			closed.send_close = on_path;
-		}
+		self.state.answer(on_path);
 		// The close goes on the data path alone, which may be silent: the path this packet came
 		// on is heard, so the close goes there
 		if on_path
@@ -4147,23 +4156,18 @@ impl<R: Route> Conn<R> {
 		packet: Packet,
 	) -> Result<(), Error> {
 		let now = time.now;
-		if matches!(self.state, State::Closed(_)) {
-			return self.process_closed_packet(packet);
-		}
-		let state = match &mut self.state {
-			State::Established => {
-				match packet.header.space() {
-					SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
-					_ if packet.header.has_frames() => self.process_early_payload(time, path, packet)?,
-					_ => {
-						trace!("discarding unexpected pre-handshake packet");
-					}
+		if self.state.is_established() {
+			match packet.header.space() {
+				SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
+				_ if packet.header.has_frames() => self.process_early_payload(time, path, packet)?,
+				_ => {
+					trace!("discarding unexpected pre-handshake packet");
 				}
-				return Ok(());
 			}
-			State::Closed(_) => unreachable!(),
-			State::Draining { .. } | State::Drained => return Ok(()),
-			State::Handshake(state) => state,
+			return Ok(());
+		}
+		let Some(state) = self.state.handshake_mut() else {
+			return self.process_closed_packet(packet);
 		};
 		// Whether a server Initial was processed or a Retry accepted. Packets the client discards
 		// never count, or a forged Retry would make it ignore the genuine one.
@@ -4242,12 +4246,14 @@ impl<R: Route> Conn<R> {
 					unreachable!("we already short-circuited if we're server");
 				};
 				*token = packet.payload.freeze().split_to(token_len);
-				self.state = State::Handshake(state::Handshake {
-					expected_token: Bytes::new(),
-					rem_cid_set: false,
-					client_hello: None,
-					ack_heard: false,
-				});
+				if let Some(state) = self.state.handshake_mut() {
+					*state = state::Handshake {
+						expected_token: Bytes::new(),
+						rem_cid_set: false,
+						client_hello: None,
+						ack_heard: false,
+					};
+				}
 				Ok(())
 			}
 			Header::Long {
@@ -4302,7 +4308,7 @@ impl<R: Route> Conn<R> {
 				}
 
 				self.streams.waits.connected();
-				self.state = State::Established;
+				self.state.establish();
 				self.liveness = keep_alive::Liveness::new(now);
 				self.report_address(path);
 				// Swap the handshake idle timeout for the negotiated one.
@@ -4314,12 +4320,10 @@ impl<R: Route> Conn<R> {
 			Header::Initial(InitialHeader { src_cid: rem_cid, .. }) => {
 				if !state.rem_cid_set {
 					trace!("switching remote CID to {}", rem_cid);
-					let mut state = state.clone();
 					self.cids[R::ZERO].remote_mut().update_initial_cid(rem_cid);
 					self.rem_handshake_cid = rem_cid;
 					self.orig_rem_cid = rem_cid;
 					state.rem_cid_set = true;
-					self.state = State::Handshake(state);
 				} else if rem_cid != self.rem_handshake_cid {
 					debug!(
 						"discarding packet with mismatched remote CID: {} != {}",
@@ -4368,10 +4372,7 @@ impl<R: Route> Conn<R> {
 	#[cold]
 	#[inline(never)]
 	fn process_closed_packet(&mut self, packet: Packet) -> Result<(), Error> {
-		let State::Closed(closed) = &self.state else {
-			unreachable!()
-		};
-		let send_close = closed.send_close;
+		let send_close = self.state.owes_close();
 		for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 			let frame = match result {
 				Ok(frame) => frame,
@@ -4389,7 +4390,7 @@ impl<R: Route> Conn<R> {
 			}
 			if let Frame::Close(_) = frame {
 				trace!("draining");
-				self.state = State::Draining { send_close };
+				self.state.start_draining(send_close);
 				break;
 			}
 		}
@@ -4434,7 +4435,7 @@ impl<R: Route> Conn<R> {
 				// through to the catch-all arm below.
 				Frame::Close(reason @ Close::Connection(_)) => {
 					self.lose(reason.into());
-					self.state = State::Draining { send_close: false };
+					self.state.start_draining(false);
 					return Ok(());
 				}
 				_ => {
@@ -4455,7 +4456,7 @@ impl<R: Route> Conn<R> {
 			}
 		} else if space == SpaceId::Handshake
 			&& self.side.is_server()
-			&& let State::Handshake(state) = &self.state
+			&& let Phase::Handshake(state) = self.state.phase()
 			&& !state.ack_heard
 			&& !self.paths[path].spaces[space].has_in_flight()
 			&& self.spaces[space].pending.crypto.is_empty()
@@ -4840,7 +4841,7 @@ impl<R: Route> Conn<R> {
 		if let Some(reason) = close {
 			self.lose(reason.into());
 			// Reply with a close of our own, the one packet draining allows (RFC 9000 §10.2.2)
-			self.state = State::Draining { send_close: true };
+			self.state.start_draining(true);
 		}
 
 		// The packet may have abandoned its own path, which then migrates nowhere
@@ -6420,7 +6421,18 @@ impl<R: Route> Conn<R> {
 	fn kill(&mut self, reason: Error) {
 		self.close_common();
 		self.lose(reason);
-		self.state = State::Drained;
+		self.drain();
+	}
+
+	/// Finish the connection, telling the endpoint to free its handle
+	///
+	/// The one place that does, so the endpoint hears it once.
+	fn drain(&mut self) {
+		if !self.state.drain() {
+			return;
+		}
+		// A close sent earlier may have started it
+		self.timers.stop(Timer::Close);
 		self.report_draining();
 		self.endpoint_events.push_back(EndpointEventInner::Drained);
 	}
@@ -6470,12 +6482,12 @@ impl<R: Route> Conn<R> {
 
 impl<R: Route> fmt::Debug for Conn<R> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let state = match &self.state {
-			State::Handshake(_) => "handshake",
-			State::Established => "established",
-			State::Closed(_) => "closed",
-			State::Draining { .. } => "draining",
-			State::Drained => "drained",
+		let state = match self.state.phase() {
+			Phase::Handshake(_) => "handshake",
+			Phase::Established => "established",
+			Phase::Closed { .. } => "closed",
+			Phase::Draining { .. } => "draining",
+			Phase::Drained => "drained",
 		};
 		f.debug_struct("Connection")
 			.field("handshake_cid", &self.handshake_cid)
@@ -6672,90 +6684,6 @@ impl From<Error> for io::Error {
 			TransportError(_) | VersionMismatch | LocallyClosed { .. } | CidsExhausted => io::ErrorKind::Other,
 		};
 		Self::new(kind, x)
-	}
-}
-
-#[derive(Clone)]
-pub(crate) enum State {
-	Handshake(state::Handshake),
-	Established,
-	Closed(state::Closed),
-	Draining {
-		/// A packet with a CONNECTION_CLOSE is due
-		send_close: bool,
-	},
-	/// Waiting for application to call close so we can dispose of the resources
-	Drained,
-}
-
-impl State {
-	fn closed<R: Into<Close>>(reason: R) -> Self {
-		Self::Closed(state::Closed {
-			reason: reason.into(),
-			send_close: false,
-		})
-	}
-
-	/// A CONNECTION_CLOSE went out, so none is due until another packet asks for one
-	fn close_sent(&mut self) {
-		match self {
-			Self::Closed(state::Closed { send_close, .. }) | Self::Draining { send_close } => *send_close = false,
-			Self::Handshake(_) | Self::Established | Self::Drained => {}
-		}
-	}
-
-	fn is_handshake(&self) -> bool {
-		matches!(*self, Self::Handshake(_))
-	}
-
-	fn is_established(&self) -> bool {
-		matches!(*self, Self::Established)
-	}
-
-	fn is_closed(&self) -> bool {
-		matches!(*self, Self::Closed(_) | Self::Draining { .. } | Self::Drained)
-	}
-
-	fn is_drained(&self) -> bool {
-		matches!(*self, Self::Drained)
-	}
-
-	fn owes_close(&self) -> bool {
-		match self {
-			Self::Closed(state::Closed { send_close, .. }) | Self::Draining { send_close } => *send_close,
-			Self::Handshake(_) | Self::Established | Self::Drained => false,
-		}
-	}
-}
-
-mod state {
-	use super::*;
-
-	#[derive(Clone)]
-	pub(crate) struct Handshake {
-		/// Whether the remote CID has been set by the peer yet
-		///
-		/// Always set for servers
-		pub(super) rem_cid_set: bool,
-		/// Stateless retry token received in the first Initial by a server.
-		///
-		/// Must be present in every Initial. Always empty for clients.
-		pub(super) expected_token: Bytes,
-		/// First cryptographic message
-		///
-		/// Only set for clients
-		pub(super) client_hello: Option<Bytes>,
-		/// The peer acknowledged a Handshake packet carrying our ACK, so it knows we validated its
-		/// address and which of its Handshake packets we lack
-		pub(super) ack_heard: bool,
-	}
-
-	#[derive(Clone)]
-	pub(crate) struct Closed {
-		pub(super) reason: Close,
-		/// A packet with a CONNECTION_CLOSE is due: set on closing, and again by each packet the
-		/// peer sends on the current path meanwhile
-		pub(super) send_close: bool,
 	}
 }
 
@@ -7244,7 +7172,7 @@ mod tests {
 		);
 		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
 
-		conn.state = State::Established;
+		conn.state.establish();
 		conn.idle_timeout = Some(Duration::from_secs(10));
 		conn.on_packet_authenticated(
 			PacketTime::live(now),
@@ -7310,10 +7238,7 @@ mod tests {
 			let mut buf = Vec::new();
 			assert!(conn.transmit(now, 1, &mut buf).is_some());
 			assert!(buf.len() <= 1200);
-			assert!(matches!(
-				conn.state,
-				State::Closed(state::Closed { send_close: false, .. })
-			));
+			assert!(matches!(conn.state.phase(), Phase::Closed { send_close: false, .. }));
 
 			let (packet, rest) =
 				PartialDecode::new(buf.as_slice().into(), &FixedLengthConnectionIdParser::new(0), false).unwrap();

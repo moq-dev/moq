@@ -169,7 +169,7 @@ impl Endpoint {
 					self.index.connection_reset_tokens.remove(old_remote, old_token, owner);
 				}
 				if self.index.connection_reset_tokens.insert(remote, token, owner) {
-					warn!("duplicate reset token");
+					debug!("duplicate reset token");
 				}
 			}
 			RetireConnectionId(path, now, seq, allow_more_cids) => {
