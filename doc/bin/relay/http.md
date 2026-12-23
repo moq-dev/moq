@@ -78,6 +78,8 @@ Forces immediate auth re-checking for every session matching the same query filt
 curl -X POST 'http://127.0.0.1:9101/sessions/revalidate?id=00ff'
 ```
 
+The reply names each matching session in `ids`, including one still being admitted, which `/sessions` does not list yet and which re-checks once admitted.
+
 ### GET /nodes
 
 Lists configured outbound cluster peers, their active transport and connection ID, `reconnects`, and time since last connect/disconnect:

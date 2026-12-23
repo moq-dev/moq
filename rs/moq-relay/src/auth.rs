@@ -495,7 +495,7 @@ impl Lease {
 			pacer.pace(caps);
 		}
 		let metadata = metadata::Live::default();
-		metadata.set([(&grant.dial, &Arc::new(grant.metadata.clone()))]);
+		metadata.set([(0, &grant.dial, &Arc::new(grant.metadata.clone()))]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
@@ -578,7 +578,8 @@ impl Lease {
 		}
 	}
 
-	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
+	/// Ask the decider to re-check every credential the session holds now, and each one it is
+	/// still verifying once that is answered. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
 		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
@@ -715,7 +716,7 @@ impl Lease {
 							self.token.label = fresh.label;
 						}
 						self.expires = grant.deadline();
-						self.metadata.set([(&self.token.dial, &Arc::new(grant.metadata))]);
+						self.metadata.set([(0, &self.token.dial, &Arc::new(grant.metadata))]);
 					},
 					Err(reason) => return reason,
 				},

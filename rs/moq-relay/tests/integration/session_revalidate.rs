@@ -35,6 +35,8 @@ struct Script {
 	revalidate: Arc<Mutex<Answer>>,
 	/// The answer to an attached credential's re-check, when it differs from the connection's.
 	attached: Arc<Mutex<Option<Answer>>>,
+	/// Holds each `connect` answer, already decided, until it is `true`.
+	release: Arc<tokio::sync::watch::Sender<bool>>,
 	seen: Arc<Mutex<Vec<Request>>>,
 	/// Bumped as each request arrives, so a test awaits one instead of sleeping.
 	arrived: Arc<tokio::sync::watch::Sender<()>>,
@@ -46,6 +48,7 @@ impl Script {
 			connect: Arc::new(Mutex::new(Answer::Grant(Box::new(grant.clone())))),
 			revalidate: Arc::new(Mutex::new(Answer::Grant(Box::new(grant)))),
 			attached: Arc::new(Mutex::new(None)),
+			release: Arc::new(tokio::sync::watch::Sender::new(true)),
 			seen: Arc::new(Mutex::new(Vec::new())),
 			arrived: Arc::new(tokio::sync::watch::Sender::new(())),
 		}
@@ -114,6 +117,13 @@ impl Script {
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
 		};
+		if matches!(request.event, Event::Connect) {
+			let mut release = script.release.subscribe();
+			release
+				.wait_for(|release| *release)
+				.await
+				.expect("the script outlives its answers");
+		}
 		match answer {
 			Answer::Grant(grant) => Json(*grant).into_response(),
 			Answer::Status(code) => StatusCode::from_u16(code).unwrap().into_response(),
@@ -337,6 +347,36 @@ async fn push_by_id_refuses_inside_the_cadence() {
 
 	assert_eq!(script.end_of(&id).await, moq_auth::lease::Reason::Refused);
 	assert_eq!(script.ends().len(), 1);
+}
+
+/// A push while the auth server's `connect` answer is on its way re-checks the session it admits.
+#[tokio::test]
+async fn a_push_during_admission_rechecks_the_admitted_session() {
+	let _clock = crate::manual();
+	let script = Script::new(grant());
+	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
+	script.release.send_replace(false);
+	let url = fixture.path("/room");
+	let connecting = tokio::spawn(async move {
+		let client = client_at("127.0.0.1:0").with_subscriber(moq_tokio::origin::spawn());
+		// Refused before or after its handshake finishes, whichever the client sees first.
+		if let Ok(session) = client.connect(url).await {
+			let _ = session.closed().await;
+		}
+	});
+	script
+		.until("the connect arrives", |script| !script.events().is_empty())
+		.await;
+	assert!(fixture.list("").await.1.sessions.is_empty(), "listed before admission");
+
+	script.on_revalidate(Answer::Status(401));
+	let (status, nudged) = fixture.revalidate("").await;
+	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+	assert_eq!(nudged.ids.len(), 1);
+	script.release.send_replace(true);
+
+	assert_eq!(script.end_of(&nudged.ids[0]).await, moq_auth::lease::Reason::Refused);
+	connecting.await.unwrap();
 }
 
 /// A re-check that rejects the relay's own secret says nothing about the client, so its session

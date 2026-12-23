@@ -73,7 +73,7 @@ impl Connection {
 		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
 	}
 
-	/// Register this session in the node's live table after it is admitted.
+	/// Register this session in the node's live table, which lists it once it is admitted.
 	/// Without it the session is served but cannot be listed or nudged.
 	pub fn with_sessions(self, sessions: crate::session::Registry) -> Self {
 		self.map(|lifecycle| lifecycle.with_sessions(sessions))
@@ -500,6 +500,9 @@ impl Lifecycle {
 		if request.tls.is_some() {
 			tracing::debug!("client certificate verified; reported to the auth server");
 		}
+		// Before the decider is asked, so a push while it answers is kept for the session.
+		let sessions = self.sessions.as_ref();
+		let registration = sessions.map(|sessions| sessions.admitting(request.clone()));
 		let admitted = self
 			.cluster
 			.admit_session(&self.auth, request.clone(), pacer)
@@ -512,10 +515,9 @@ impl Lifecycle {
 					source: err.into(),
 				}
 			})?;
-		let registration = self
-			.sessions
-			.as_ref()
-			.map(|sessions| sessions.register(request.clone()));
+		if let Some(registration) = &registration {
+			registration.admitted();
+		}
 		Ok((admitted, registration))
 	}
 }
