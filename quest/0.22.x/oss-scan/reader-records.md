@@ -15,7 +15,3 @@ Include in the commit message and the PR description:
 ```
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-1ETX0JR8.
 ```
-
-## Required
-
-- [Proven tail shared budget](/quest/0.22.x/proven-tail-shared-budget.md) - the budget this charges
