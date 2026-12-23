@@ -418,7 +418,7 @@ fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
 	let known = track.is_live() || ends_at_latest(track);
 	let has_reported = track.reported_object().is_some();
 	match !joined && (known || has_reported) {
-		true => live_edge(track).largest,
+		true => held_edge(track).largest,
 		false => None,
 	}
 }
@@ -505,7 +505,7 @@ fn poll_settle(
 	if joined || !track.is_live() {
 		return Poll::Pending;
 	}
-	let live = live_edge(track);
+	let live = held_edge(track);
 	let reported = largest_filter.then(|| track.reported_frame()).flatten();
 	if live
 		.latest
@@ -2265,7 +2265,7 @@ impl Serving {
 							.filter(|_| request.msg.forward && Filter::is_draft20(version))
 							.map(|fill| Fill {
 								run: RunFill::new(
-									fill_range(fill, request.msg.filter, edge.largest),
+									fill_range(fill, request.msg.filter, edge),
 									cache,
 									serve.ranking.request_id,
 								),
@@ -2614,11 +2614,12 @@ impl SubscribeTrack {
 		let fill = msg
 			.fill
 			.filter(|_| msg.forward && Filter::is_draft20(publisher.version))
-			.map(|fill| fill_range(fill, msg.filter, edge.largest));
+			.map(|fill| fill_range(fill, msg.filter, edge));
 		if let Some(next) = range.fill_tail(fill, edge) {
 			range.start = Some(next);
 		}
-		range.request(&mut subscription, msg.filter, edge);
+		let knows_edge = subscribed.knows_edge(&kio::Waiter::noop());
+		range.request(&mut subscription, msg.filter, edge, knows_edge);
 		let _ = subscribed.update(subscription);
 		// Serve the track while reading updates; only abrupt closure cancels on draft-22. A
 		// fill or joining FETCH ranks in the same subscription as the group it carries.
@@ -6380,7 +6381,7 @@ impl TrackStatusOpen {
 						}
 						if let Some(properties) = properties.take() {
 							let ok = ietf::TrackStatusOk {
-								largest: live_edge(track).largest,
+								largest: held_edge(track).largest,
 								properties,
 							};
 							if let Err(err) = stream.writer.buffer_message(ietf::TrackStatusOk::ID, &ok) {
@@ -7275,14 +7276,17 @@ struct DatagramForward {
 impl TrackServe {
 	fn new(
 		session: Transport,
-		track: track::Subscriber,
+		mut track: track::Subscriber,
 		request_id: RequestId,
 		version: Version,
 		range: ServeRange,
 	) -> Self {
 		let floor = match range.start {
 			Some(start) => start.group,
-			None => track.latest_key().unwrap_or(0),
+			None => track
+				.latest_key()
+				.max(track.peek_largest().map(|largest| largest.group))
+				.unwrap_or(0),
 		};
 		let end = range.end.map_or(Bound::Unbounded, |end| Bound::Included(end.group));
 		let track = track.with_range((Bound::Included(floor), end));
@@ -7382,10 +7386,11 @@ impl TrackServe {
 		let mut subscription = self.track.subscription();
 		// Only a new filter moves the request: the edge an old one resolved against has moved.
 		if update.filter.is_some() {
-			range.request(&mut subscription, self.filter, edge);
+			let knows_edge = self.track.knows_edge(&kio::Waiter::noop());
+			range.request(&mut subscription, self.filter, edge, knows_edge);
 		}
 		self.track.update(subscription)?;
-		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge.largest));
+		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge));
 		if let Some(next) = range.fill_tail(fill, edge) {
 			let options = group::Fetch {
 				priority: self.track.subscription().policy().priority,
@@ -9379,19 +9384,69 @@ struct LiveEdge {
 	/// The newest group key, `None` before any group exists.
 	latest: Option<u64>,
 	/// The precise Largest Object: the newest object held, skipping a newest group whose
-	/// frames cannot be read. `None` when no object is held, in which case nothing is
-	/// advertised and no fill is servable.
+	/// frames cannot be read. `None`, advertising nothing, when no object is held or a newer
+	/// group is only `reported`.
 	largest: Option<Location>,
 	/// Where a Next Object subscription begins: one past the Largest Object, or past a
 	/// newest group that cannot be read. When the edge is imprecise this falls back to the
 	/// next group boundary: never below the true Next Object, at worst under-delivering the
 	/// current group's tail.
 	next: Option<Location>,
+	/// The group a moq-lite upstream reported past everything held, when it is `latest`.
+	reported: Option<u64>,
 }
 
-/// Snapshot the live edge of a track in egress Object IDs: moq-timestamp IDs on a timed
-/// track, frame ordinals on an untimed one, or a relayed copy's own.
+impl LiveEdge {
+	/// The current group, and the last location a fill can reach: the Largest Object, or the
+	/// end of the group before a `reported` one, which the subscription takes whole. `None`
+	/// when no fill is servable.
+	fn fill_cap(self) -> Option<(u64, EndLocation)> {
+		match (self.largest, self.reported) {
+			(Some(largest), _) => Some((
+				largest.group,
+				EndLocation {
+					group: largest.group,
+					object: Some(largest.object),
+				},
+			)),
+			(None, Some(group)) => Some((
+				group,
+				EndLocation {
+					group: group.checked_sub(1)?,
+					object: None,
+				},
+			)),
+			(None, None) => None,
+		}
+	}
+}
+
+/// The live edge a subscription joins at: [`held_edge`], or the group a moq-lite upstream
+/// reported past it, whose objects are still in flight to this copy.
+///
+/// That report counts frames, which name no egress Object ID, so nothing is advertised as
+/// Largest Object rather than an older group's, and a Next Object join takes the reported
+/// group whole instead of skipping its head.
 fn live_edge(track: &track::Consumer) -> LiveEdge {
+	let held = held_edge(track);
+	match track.reported_frame() {
+		Some(reported) if held.latest.is_none_or(|latest| reported.group > latest) => LiveEdge {
+			latest: Some(reported.group),
+			largest: None,
+			next: Some(Location {
+				group: reported.group,
+				object: 0,
+			}),
+			reported: Some(reported.group),
+		},
+		_ => held,
+	}
+}
+
+/// Snapshot the newest edge of a track known in egress Object IDs: moq-timestamp IDs on a
+/// timed track, frame ordinals on an untimed one, or a relayed copy's own. A FETCH weighs a
+/// newer moq-lite report against it separately.
+fn held_edge(track: &track::Consumer) -> LiveEdge {
 	let reported = track
 		.reported_object()
 		.map(|(group, object)| Location { group, object });
@@ -9408,6 +9463,7 @@ fn live_edge(track: &track::Consumer) -> LiveEdge {
 				group: largest.group,
 				object: largest.object.saturating_add(1),
 			}),
+			reported: None,
 		},
 		None => cached,
 	}
@@ -9570,6 +9626,7 @@ fn cached_edge(track: &track::Consumer) -> LiveEdge {
 				latest: Some(latest),
 				largest,
 				next: Some(next),
+				reported: None,
 			}
 		}
 		// The newest group cannot be read, such as one aborted when this copy went idle, so
@@ -9582,6 +9639,7 @@ fn cached_edge(track: &track::Consumer) -> LiveEdge {
 				group: latest.saturating_add(1),
 				object: 0,
 			}),
+			reported: None,
 		},
 	}
 }
@@ -9625,7 +9683,7 @@ impl ServeRange {
 	/// Where a fill covering this range's prefix leaves the live tail.
 	fn fill_tail(self, fill: Option<FillServe>, edge: LiveEdge) -> Option<Location> {
 		let next = edge.next?;
-		let largest = edge.largest?;
+		let (_, cap) = edge.fill_cap()?;
 		let requested = self.start.unwrap_or(Location {
 			group: edge.latest.unwrap_or(0),
 			object: 0,
@@ -9644,8 +9702,11 @@ impl ServeRange {
 			_ => return None,
 		};
 		((requested.group, requested.object) >= (start.group, start.object)
-			&& end.group == largest.group
-			&& end.object.is_none_or(|object| object >= largest.object))
+			&& end.group == cap.group
+			&& match cap.object {
+				Some(largest) => end.object.is_none_or(|object| object >= largest),
+				None => end.object.is_none(),
+			})
 		.then_some(next)
 	}
 
@@ -9678,13 +9739,16 @@ impl ServeRange {
 	/// absolute one starting at the latest group or past it stays a [`live_join`], which the
 	/// serve's floor trims to the range: a time start there would also have the route replay
 	/// what it retains. On a track with no group yet it asks from the oldest group, since
-	/// nothing is retained, and a live join would start at whichever group lands first.
-	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge) {
+	/// nothing is retained, and a live join would start at whichever group lands first. Only one
+	/// that `knows_edge` is such a track: until its upstream says where the live edge is, a cold
+	/// copy looks the same, and stays a live join for the upstream to place.
+	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge, knows_edge: bool) {
 		let live = !matches!(filter, Filter::Absolute { .. })
 			&& self.end.is_none()
-			&& edge
-				.latest
-				.is_some_and(|latest| self.start.is_none_or(|start| start.group >= latest));
+			&& match edge.latest {
+				Some(latest) => self.start.is_none_or(|start| start.group >= latest),
+				None => !knows_edge,
+			};
 		match live {
 			true => live_join(subscription),
 			// From time zero rather than with no start: replacing a live join's range with an
@@ -9792,8 +9856,8 @@ enum FillServe {
 }
 
 /// Resolve a fill request using the Fetch rules: relative to Largest Object and never
-/// extending beyond it. An omitted Location Filter inherits the subscription's.
-fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>) -> FillServe {
+/// extending beyond it, or beyond the group before one only reported. An omitted Location Filter inherits the subscription's.
+fn fill_range(fill: ietf::Fill, subscription: Filter, edge: LiveEdge) -> FillServe {
 	// A Range Filter narrows which objects pass, which we do not implement; serving the
 	// unfiltered range instead would deliver objects the peer excluded, so refuse it.
 	if fill.range_filters {
@@ -9803,7 +9867,7 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 
 	// Nothing published (or no precise edge to cap at) means no fill is servable; an
 	// empty range opens no stream.
-	let Some(largest) = largest else {
+	let Some((current, cap)) = edge.fill_cap() else {
 		return FillServe::Empty;
 	};
 
@@ -9814,25 +9878,25 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 		Filter::NextObject => return FillServe::Empty,
 		// Counting further back would be group arithmetic on keys that are starts.
 		Filter::Relative(groups @ (0 | 1)) => Location {
-			group: largest.group.saturating_add(1).saturating_sub(groups),
+			group: current.saturating_add(1).saturating_sub(groups),
 			object: 0,
 		},
 		Filter::Relative(_) => return FillServe::Unsupported,
 		Filter::Absolute { start, .. } => start,
 	};
 
-	// Cap the requested end at Largest Object.
+	// Cap the requested end there. An end with no object is the whole group.
 	let end = match filter {
 		Filter::Absolute { end: Some(end), .. }
-			if end.group < largest.group
-				|| (end.group == largest.group && end.object.is_some_and(|object| object < largest.object)) =>
+			if end.group < cap.group
+				|| (end.group == cap.group
+					&& end
+						.object
+						.is_some_and(|object| cap.object.is_none_or(|largest| object < largest))) =>
 		{
 			end
 		}
-		_ => EndLocation {
-			group: largest.group,
-			object: Some(largest.object),
-		},
+		_ => cap,
 	};
 
 	if start.group > end.group || (start.group == end.group && end.object.is_some_and(|object| object < start.object)) {

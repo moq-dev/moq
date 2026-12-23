@@ -1044,6 +1044,197 @@ async fn a_widening_update_leaves_the_joined_head_to_the_joining_fetch() {
 	assert_eq!(sent(b"head"), 0, "the joining FETCH carries the head");
 }
 
+/// A lite upstream reports its largest group before any of it arrives. A live filter, on the
+/// SUBSCRIBE or an update to it, joins from that group whether this copy is cold or still
+/// holds an older one, and asks upstream for no history.
+#[kio::test]
+async fn a_live_filter_joins_at_a_reported_group_still_in_flight() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		for held in [None, Some(3)] {
+			for (filter, starts_past) in [
+				(Filter::NextObject, 8),
+				(Filter::Relative(1), 8),
+				(Filter::Relative(0), 9),
+			] {
+				for update in [false, true] {
+					// Draft-18 has no tag for the current group.
+					if version == Version::Draft18 && filter == Filter::Relative(1) {
+						continue;
+					}
+					let case = format!("{version} held={held:?} {filter:?} update={update}");
+					let h = serve(version);
+					h.track.received();
+					let write = |key: u64| {
+						let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+						group
+							.write_frame(Frame::new(group.key_time(), format!("group {key}").into_bytes()))
+							.unwrap();
+						group.finish().unwrap();
+					};
+					if let Some(held) = held {
+						write(held);
+					}
+					h.track.report_largest(track::Position::group(9), false);
+
+					let mut request = ScriptedSession::new(Vec::new());
+					request.log = h.log.clone();
+					let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+						.await
+						.unwrap();
+					let first = match update {
+						false => filter,
+						true => Filter::Absolute {
+							start: Location { group: 100, object: 0 },
+							end: None,
+						},
+					};
+					let mut serve =
+						std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, subscribe(first, None)));
+					serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !h.log.trail().is_empty()).await;
+					if update {
+						request.push(&filter_update(version, 4, filter));
+						serve_until(serve.as_mut(), "the update's answer", || {
+							Wire::read(&h.log, version).sent(ietf::RequestOk::ID).is_some()
+						})
+						.await;
+					}
+					// The report names no Object ID, and the held group is no longer the largest.
+					assert_eq!(subscribe_ok(&h.log, version).largest, None, "{case}");
+					let asked = h.track.subscription().expect("subscribed").ranges;
+					let live = track::Start::Live {
+						min: Some(Duration::ZERO),
+						max: None,
+					};
+					assert!(
+						asked.iter().all(|range| range.start == live),
+						"{case}: asked upstream for {asked:?}"
+					);
+
+					// History another reader pulled lands after the answer, then the live edge.
+					let groups = [4, 9, 10];
+					groups.iter().copied().for_each(write);
+					let sent = || -> Vec<u64> {
+						let streams = data_streams(&h.log);
+						let mut sent: Vec<_> = (held.into_iter().chain(groups))
+							.filter(|key| {
+								let payload = Sent::Write(format!("group {key}").into_bytes());
+								streams.values().flatten().any(|sent| *sent == payload)
+							})
+							.collect();
+						sent.sort_unstable();
+						sent
+					};
+					serve_until(serve.as_mut(), "group 10", || sent().contains(&10)).await;
+					for _ in 0..10 {
+						assert!(futures::poll!(serve.as_mut()).is_pending());
+						kio::clock::sleep(Duration::from_millis(1)).await;
+					}
+					let want: Vec<_> = groups.into_iter().filter(|key| *key > starts_past).collect();
+					assert_eq!(sent(), want, "{case}");
+				}
+			}
+		}
+	}
+}
+
+/// A fill of history beside a live join, while the newest group is only reported, carries every
+/// group before that one, and the live tail the rest.
+#[kio::test]
+async fn a_fill_reaches_a_reported_group_still_in_flight() {
+	let start = Location { group: 1, object: 0 };
+	let history = Filter::Absolute { start, end: None };
+	for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+		for filter in [Filter::NextObject, history] {
+			let case = format!("{version} {filter:?}");
+			let h = serve(version);
+			h.track.received();
+			let write = |key: u64| {
+				let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), format!("group {key:02}").into_bytes()))
+					.unwrap();
+				group.finish().unwrap();
+			};
+			(1..=8).for_each(write);
+			h.track.report_largest(track::Position::group(9), false);
+
+			let mut request = ScriptedSession::new(Vec::new());
+			request.log = h.log.clone();
+			let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+				.await
+				.unwrap();
+			let fill = ietf::Fill {
+				group_order: None,
+				filter: Some(history),
+				range_filters: false,
+			};
+			let mut serve = std::pin::pin!(
+				h.publisher
+					.clone()
+					.run_subscribe_stream(stream, subscribe(filter, Some(fill)))
+			);
+			let sent = |key: u64| occurrences(&h.log, format!("group {key:02}").as_bytes());
+			serve_until(serve.as_mut(), "the history", || (1..=8).all(|key| sent(key) > 0)).await;
+			(9..=10).for_each(write);
+			serve_until(serve.as_mut(), "every group", || (1..=10).all(|key| sent(key) > 0)).await;
+			assert_eq!((1..=10).map(sent).collect::<Vec<_>>(), [1; 10], "{case}");
+			assert!(h.log.resets().is_empty(), "{case}");
+		}
+	}
+}
+
+/// A lite copy is accepted before its upstream says where the live edge is. A live filter
+/// resolved in between, on the SUBSCRIBE or an update to it, stays a live join rather than
+/// taking the copy for an empty track and asking for every group upstream retains.
+#[kio::test]
+async fn a_live_filter_before_the_upstream_answers_stays_live() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		for update in [false, true] {
+			for lite07 in [false, true] {
+				let case = format!("{version} update={update} lite07={lite07}");
+				let h = serve(version);
+				h.track.received();
+				match lite07 {
+					true => h.track.await_edge(),
+					false => h.track.edge_from_groups(),
+				}
+				let mut request = ScriptedSession::new(Vec::new());
+				request.log = h.log.clone();
+				let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+					.await
+					.unwrap();
+				let first = match update {
+					false => Filter::NextObject,
+					true => Filter::Absolute {
+						start: Location { group: 100, object: 0 },
+						end: None,
+					},
+				};
+				let mut serve =
+					std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, subscribe(first, None)));
+				serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !h.log.trail().is_empty()).await;
+				if update {
+					request.push(&filter_update(version, 4, Filter::Relative(0)));
+					serve_until(serve.as_mut(), "the update's answer", || {
+						Wire::read(&h.log, version).sent(ietf::RequestOk::ID).is_some()
+					})
+					.await;
+				}
+				assert_eq!(subscribe_ok(&h.log, version).largest, None, "{case}");
+				let asked = h.track.subscription().expect("subscribed").ranges;
+				let live = track::Start::Live {
+					min: Some(Duration::ZERO),
+					max: None,
+				};
+				assert!(
+					asked.iter().all(|range| range.start == live),
+					"{case}: asked upstream for {asked:?}"
+				);
+			}
+		}
+	}
+}
+
 /// A draft-18 subscription an update turned absolute joins nothing when it resumes: the
 /// newest group goes out whole, rather than leaving its head to a joining FETCH the
 /// subscriber has no reason to send.

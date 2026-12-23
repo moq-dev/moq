@@ -118,7 +118,12 @@ async fn every_message_takes_both_sides() {
 				};
 				for late in [false, true] {
 					let got = round(version, relay, late, unlimited.clone(), history()).await;
-					check(&format!("both sides, late={late}"), got, &every);
+					// Lite01/02 can't ask for history, so a late join starts at the newest message.
+					let want = match late && !support::carries_ranges(version) {
+						true => &newest,
+						false => &every,
+					};
+					check(&format!("both sides, late={late}"), got, want);
 				}
 				let got = round(version, relay, true, unlimited, Subscription::default()).await;
 				check("publisher only", got, &newest);

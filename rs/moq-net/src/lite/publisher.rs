@@ -141,15 +141,14 @@ struct PeerTargets {
 ///
 /// Pre-06 wires are the exception: their drafts define an absent `Group Start` as the
 /// latest group, so say so explicitly rather than letting the budget reach back. Lite03-05
-/// carry a `Subscriber Max Age`, but there it is a staleness tolerance only; Lite01/02 additionally get
-/// an unbounded budget so nothing is dropped under them (they carry no max age, which decodes
-/// as none), which must not read as a request to replay the whole cache on join.
+/// carry a `Subscriber Max Age`, but there it is a staleness tolerance only, and Lite01/02
+/// carry none.
 ///
 /// `latest` is the newest group known once the track resolves, which a SUBSCRIBE can beat, as
 /// one a relay serves from a copy still fetching upstream, or on lite-05 one sent alongside its
 /// TRACK. It includes a largest the upstream's answer reported, whether or not the copy already
 /// held a group, so a join starts at the same group warm or cold. A newer group the answer
-/// brings later is not waited for. Lite01/02 keep the newest group on arrival, or a zero floor.
+/// brings later is not waited for.
 fn cursor_floor(version: Version, start_group: Option<u64>, latest: Option<u64>) -> u64 {
 	if version.resolves_start() || start_group.is_some() {
 		return 0;
@@ -2677,12 +2676,9 @@ impl Request for SubscribeServe {
 						meta: msg.meta,
 					};
 
-					let latest = match shared.version {
-						Version::Lite01 | Version::Lite02 => latest,
-						_ => latest
-							.max(track.latest_key())
-							.max(track.peek_largest().map(|largest| largest.group)),
-					};
+					let latest = latest
+						.max(track.latest_key())
+						.max(track.peek_largest().map(|largest| largest.group));
 					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, (steer_tx, steerings));
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
@@ -3965,18 +3961,27 @@ impl Bounds {
 	/// `Subscriber Max Age` bounds the whole subscription; `None` on lite-07, which carries
 	/// one on each live start instead.
 	///
-	/// An absent start takes every group still within that max age, or every group with none,
-	/// as lite01/02 never carry one. Lite-06 resolves it there. Before lite-06 an absent start
-	/// is the latest group, which [`TrackRun::start`] places as the floor once the source's feed
-	/// says where it starts, so a group arriving ahead of an older one doesn't drop it, as a
-	/// live join placed at the first arrival would. A named start with a max age is a live join
+	/// Lite01/02 carry no max age, so theirs joins live with no lag, and its groups expire only
+	/// at the publisher's max age: a range from the oldest group would have a relay's route
+	/// replay everything it retains. Later wires take every group still within their max age, or
+	/// every group with none. Lite-06 resolves it there. On lite03-05 an absent start is the
+	/// latest group, which [`TrackRun::start`] places as the floor once the source's feed says
+	/// where it starts, so a group arriving ahead of an older one doesn't drop it, as a live
+	/// join placed at the first arrival would. A named start with a max age is a live join
 	/// placed there; without one, a history floor bounded by the publisher's max age.
 	fn legacy(version: Version, max_delay: Option<Duration>) -> Option<crate::track::Start> {
 		use crate::track::Start;
 		if version.has_ranges() {
 			return None;
 		}
-		Some(max_delay.map_or(Start::Oldest, Start::within))
+		Some(match (version, max_delay) {
+			(Version::Lite01 | Version::Lite02, _) => Start::Live {
+				min: Some(Duration::ZERO),
+				max: None,
+			},
+			(_, Some(max)) => Start::within(max),
+			(_, None) => Start::Oldest,
+		})
 	}
 
 	/// Whether a subscription to these ranges over `version` is answered once they are
