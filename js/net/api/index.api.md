@@ -113,10 +113,8 @@ export namespace Broadcast {
 		get incarnation(): Origin.Incarnation | undefined;
 		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
-		timestamps(name: string): Meta.Consumer;
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
-		tracksWith(_options: Broadcast.TracksOptions): Broadcast.TracksUpdateCursor;
 	}
 	export class Demand {
 		readonly closed: GetPromise<null>;
@@ -142,7 +140,6 @@ export namespace Broadcast {
 		removeTrack(name: string): void;
 		requests(): Broadcast.Requests;
 		serveMeta(): void;
-		serveTimestamps(): void;
 		track(name: string): Track.Consumer;
 	}
 	export class Requests {
@@ -169,17 +166,6 @@ export namespace Broadcast {
 	} | {
 		kind: "synced";
 	};
-	export type TracksOptions = {
-		resync: true;
-	};
-	export type TracksUpdate = Broadcast.TracksEvent | {
-		kind: "incomplete";
-	};
-	export class TracksUpdateCursor {
-		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksUpdate, void, undefined>;
-		close(): void;
-		next(): Promise<Broadcast.TracksUpdate | undefined>;
-	}
 }
 
 export * as Clock from "@moq/clock";
@@ -532,7 +518,6 @@ export namespace Group {
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
 		writeHeader(info: Frame.Info): void;
-		writeTimestamp(timestamp: Time.Timestamp): void;
 	}
 	export interface ReadOptions {
 		from?: number;
@@ -559,16 +544,11 @@ export namespace Meta {
 		readonly name: string;
 		subscribe(options?: Track.Subscription): Meta.Subscriber;
 	}
-	export interface Frame {
-		size: number | undefined;
-		timestamp: Frame.Info["timestamp"];
-	}
 	export class Group {
 		close(): void;
 		get end(): bigint | undefined;
 		finished(): Promise<number>;
 		get index(): number;
-		nextFrame(): Promise<Meta.Frame | undefined>;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
@@ -924,8 +904,6 @@ export namespace Track {
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
 		appendHeader(info: Frame.Info): Group.Producer;
-		appendMetadata(start: Time.Timestamp): Group.Producer;
-		atOrAfter(timestamp: Time.Timestamp): Time.Timestamp;
 		close(): void;
 		get closed(): GetPromise<Error | null>;
 		demand(): Track.Demand;
@@ -970,7 +948,6 @@ export namespace Track {
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
 		createHeader(info: Frame.Info): Group.Producer;
-		createMetadata(start: Time.Timestamp): Group.Producer;
 		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;

@@ -54,7 +54,7 @@ export class CatalogProducer {
 		if (!changed) return;
 		// One timestamp past every output's newest start, so each opens its group at the same time.
 		let at = Time.Timestamp.now();
-		for (const track of this.#outputs.values()) at = track.atOrAfter(at);
+		for (const track of this.#outputs.values()) at = Json.next(track, at);
 		for (const output of this.#outputs.keys()) output.update(this.#wire, at);
 	}
 
@@ -66,7 +66,7 @@ export class CatalogProducer {
 	// Create the track with `compression: "deflate"`: catalog JSON is small and repetitive.
 	#serve(track: Moq.Track.Producer, effect: Effect): void {
 		const output = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
-		output.update(this.#wire, track.atOrAfter(Time.Timestamp.now()));
+		output.update(this.#wire, Json.next(track, Time.Timestamp.now()));
 
 		this.#outputs.set(output, track);
 		effect.cleanup(() => {

@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
-import { frameTime, refreshTime } from "../time.ts";
+import { frameTime, noteEdit, refreshTime } from "../time.ts";
 import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -126,7 +126,10 @@ export class Producer<T> {
 	// Remember `at` if it is the newest timestamp written, then answer a deferred refresh it may
 	// unblock: a scale-less refresh waits for a key past the open group's.
 	#advance(at: Time.Timestamp): void {
-		if (this.#at === undefined || this.#at.isBefore(at)) this.#at = at;
+		if (this.#at === undefined || this.#at.isBefore(at)) {
+			this.#at = at;
+			noteEdit(this.#track, at);
+		}
 		if (this.#deferred) this.#refresh(this.#track.demand().refresh.peek());
 	}
 

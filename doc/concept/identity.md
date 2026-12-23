@@ -19,11 +19,11 @@ Every announced route carries a **publisher identity** (an opaque UTF-8 string u
 | Situation | Identity | What subscribers see |
 | --- | --- | --- |
 | One broadcast reconnecting | Same generated identity | Same stream; subscriptions resume. |
-| One stream via multiple relays or CDNs | Shared across routes | Seamless failover from the first missing frame (`moq-lite-07` and newer). |
+| One stream via multiple relays or CDNs | Shared across routes | Seamless failover from the first missing frame (`moq-lite-07`). |
 | Restarted or replaced publisher | Fresh identity | Restart event; followers switch to the new stream cleanly. |
 | Independent redundant encoders | One identity each | Two independent streams; see [Redundant ingest](/setup/redundancy). |
 
-Identities travel on `moq-lite-07` and newer. Over older versions or `moq-transport`, the receiving relay mints an identity per announcement, so reconnects and route switches through those hops appear as restarts rather than seamless resumes.
+Identities travel on `moq-lite-07`. Over older versions or `moq-transport`, the receiving relay mints an identity per announcement, so reconnects and route switches through those hops appear as restarts rather than seamless resumes.
 
 ## Choosing a route
 

@@ -309,7 +309,6 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// An unset half gets an empty origin: an empty publish origin announces nothing
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
-	let local_publish = publish.as_ref().and_then(origin::Consumer::local_publish);
 	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
 	let collect = subscribe.is_none();
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
@@ -406,7 +405,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		origin: subscribe,
 		recv_bandwidth: recv_bw_for_sub,
 		version,
-		peer_setup: peer_setup.clone(),
+		peer_setup,
 		peer_node,
 		// Local policy for what pulling from this peer costs. Set only when we
 		// configured a price; otherwise the subscriber charges what the peer declared
@@ -421,14 +420,10 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
 	let direct = crate::session::Direct {
-		local_publish,
 		queue: subscriber.direct.clone(),
-		setup: version
-			.has_setup_stream()
-			.then_some(crate::session::DirectSetup::Lite(peer_setup)),
 		params: direct_params,
 		kinds: version.has_datagram_tracks(),
-		meta: version.meta_format(),
+		meta: version.has_meta(),
 		live: Default::default(),
 		collect,
 	};

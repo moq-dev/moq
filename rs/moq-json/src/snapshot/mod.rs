@@ -121,28 +121,6 @@ mod test {
 		assert_eq!(frame.timestamp, at);
 	}
 
-	/// A clock that repeats, or steps back between the open group's start and its last delta, still
-	/// lands where a delta or a snapshot is taken.
-	#[test]
-	fn a_clock_stamp_passes_the_last_edit() {
-		let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
-		for deltas in [false, true] {
-			let (mut producer, track) = producer_on(cfg(deltas), timed());
-			for (n, clock, stamped) in [(1, 100, 100), (2, 110, 110), (3, 110, 111), (4, 105, 112)] {
-				let stamp = producer.at_or_after(at(clock)).unwrap();
-				assert_eq!(stamp, at(stamped), "deltas={deltas}");
-				producer.update(&json!({ "n": n }), stamp).unwrap();
-			}
-			// A snapshot has to pass the last delta, where a delta could have shared its tick.
-			producer.cut().unwrap();
-			let stamp = producer.at_or_after(at(105)).unwrap();
-			producer.update(&json!({ "n": 5 }), stamp).unwrap();
-			assert_eq!(stamp, at(113));
-			let _finished = producer.finish().unwrap();
-			assert_eq!(drain(track).last(), Some(&json!({ "n": 5 })), "deltas={deltas}");
-		}
-	}
-
 	/// Refused before a replacement group is published, so the last value stays readable.
 	#[test]
 	fn a_timed_track_refuses_a_bare_publish() {

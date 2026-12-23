@@ -2087,7 +2087,7 @@ impl Serving {
 							Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
 						};
 					let datagrams = serving_datagrams(request, &broadcast);
-					let track = broadcast.lookup(&request.msg.track_name, None);
+					let track = broadcast.lookup(&request.msg.track_name, false);
 					self.step = ServingStep::Resolved(Resolved {
 						broadcast,
 						step: ResolvedStep::Subscribe {
@@ -2362,7 +2362,7 @@ impl Serving {
 						}
 						let broadcast = &resolved.broadcast;
 						let datagrams = serving_datagrams(request, broadcast);
-						let track = broadcast.lookup(&request.msg.track_name, None);
+						let track = broadcast.lookup(&request.msg.track_name, false);
 						resolved.step = ResolvedStep::Subscribe {
 							track,
 							subscribe: SubscribeTrack::new(),
@@ -3280,7 +3280,7 @@ impl Publisher {
 			session,
 			self_origin: crate::Hop::from(origin.node()),
 			// Serving the peer is not a local reader asking to discover anything.
-			origin: origin.serving().ingress(peer_node),
+			origin: origin.serving(),
 			control,
 			peer_node,
 			peer_setup,
@@ -6294,7 +6294,7 @@ impl TrackStatusOpen {
 						}
 					};
 					let messages = super::request_stream::Messages::new(self.publisher.session.clone());
-					self.state = match broadcast.lookup(&self.track_name, None) {
+					self.state = match broadcast.lookup(&self.track_name, false) {
 						Ok(track) => TrackStatusState::Info {
 							broadcast,
 							query: track.info(),

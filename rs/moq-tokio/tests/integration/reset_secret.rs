@@ -7,7 +7,7 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use moq_tokio::{listen::Reset, quic::driver};
+use moq_tokio::quic::driver;
 
 const RESET_SECRET: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
@@ -48,16 +48,8 @@ impl Fixture {
 		}
 	}
 
-	/// The shared secret under `label`.
-	fn reset(&self, label: Option<&str>) -> Reset {
-		let mut reset = Reset::default();
-		reset.secret = Some(self.reset_secret.clone());
-		reset.label = label.map(str::to_owned);
-		reset
-	}
-
 	/// Serve on `port` (0 for any) from a runtime of its own, returned with the bound port.
-	fn serve(&self, port: u16, reset: Reset) -> (tokio::runtime::Runtime, u16) {
+	fn serve(&self, port: u16, reset_secret: Option<PathBuf>) -> (tokio::runtime::Runtime, u16) {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(1)
 			.enable_all()
@@ -68,7 +60,7 @@ impl Fixture {
 		config.listen.bind = Some(format!("127.0.0.1:{port}").parse().unwrap());
 		config.listen.tls.cert = vec![self.cert_path.clone()];
 		config.listen.tls.key = vec![self.key_path.clone()];
-		config.listen.reset = reset;
+		config.listen.reset.secret = reset_secret;
 
 		let port = runtime.block_on(async move {
 			let mut listener = config
@@ -92,10 +84,9 @@ impl Fixture {
 	}
 }
 
-/// Connect, crash the server and restart it on the same port, serving with the first
-/// and then the second of `resets`, then report how the client's connection ended once
-/// it next sent something.
-fn restart(resets: impl FnOnce(&Fixture) -> [Reset; 2]) -> Result<driver::connection::Error, kio::clock::Elapsed> {
+/// Connect, crash the server and restart it on the same port, then report how the
+/// client's connection ended once it next sent something.
+fn restart(reset_secret: bool) -> Result<driver::connection::Error, kio::clock::Elapsed> {
 	let _ = rind_rustls::default_provider().install_default();
 	let fixture = Fixture::new();
 	let client = tokio::runtime::Builder::new_current_thread()
@@ -103,8 +94,8 @@ fn restart(resets: impl FnOnce(&Fixture) -> [Reset; 2]) -> Result<driver::connec
 		.build()
 		.expect("client runtime");
 
-	let [before, after] = resets(&fixture);
-	let (server, port) = fixture.serve(0, before);
+	let file = reset_secret.then(|| fixture.reset_secret.clone());
+	let (server, port) = fixture.serve(0, file.clone());
 	let (_endpoint, conn) = client.block_on(async {
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(fixture.cert.clone()).expect("root");
@@ -131,7 +122,7 @@ fn restart(resets: impl FnOnce(&Fixture) -> [Reset; 2]) -> Result<driver::connec
 	});
 
 	drop(server);
-	let (_server, _) = fixture.serve(port, after);
+	let (_server, _) = fixture.serve(port, file);
 
 	client.block_on(async {
 		let mut send = conn.open_uni(Default::default()).await.expect("open");
@@ -145,43 +136,14 @@ fn restart(resets: impl FnOnce(&Fixture) -> [Reset; 2]) -> Result<driver::connec
 
 #[test]
 fn a_restarted_server_resets_its_predecessors_connections() {
-	for label in [None, Some("cluster")] {
-		let closed = restart(|fixture| [fixture.reset(label), fixture.reset(label)]);
-		assert!(
-			matches!(closed, Ok(driver::connection::Error::Reset)),
-			"{label:?}: {closed:?}"
-		);
-	}
-}
-
-/// Listeners of two roles share the secret but not the key.
-#[test]
-fn a_label_keys_its_own_connections() {
-	let closed = restart(|fixture| [fixture.reset(Some("cluster")), fixture.reset(None)]);
-	assert!(closed.is_err(), "{closed:?}");
-}
-
-/// The secret each role derives, computed outside this crate: changing one would leave
-/// the connections open across an upgrade unanswered.
-#[test]
-fn a_role_derives_a_fixed_secret() {
-	let fixture = Fixture::new();
-	for (label, expected) in [
-		(None, RESET_SECRET),
-		(
-			Some("cluster"),
-			"1ce7c3a5a04c7b48a716f8f450d08f8b754aa448972fb37ef08a640f0ca5e76e",
-		),
-	] {
-		let secret = fixture.reset(label).read(&moq_tokio::crypto::provider());
-		assert_eq!(hex::encode(secret.unwrap().unwrap().as_bytes()), expected, "{label:?}");
-	}
+	let closed = restart(true);
+	assert!(matches!(closed, Ok(driver::connection::Error::Reset)), "{closed:?}");
 }
 
 /// The control: a random key per process drops the old connection IDs as invalid,
 /// so no reset comes and the client is left to wait out its idle timeout.
 #[test]
 fn a_restarted_server_without_the_key_leaves_peers_waiting() {
-	let closed = restart(|_| Default::default());
+	let closed = restart(false);
 	assert!(closed.is_err(), "{closed:?}");
 }

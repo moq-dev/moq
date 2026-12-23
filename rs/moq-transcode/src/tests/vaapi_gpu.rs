@@ -12,7 +12,6 @@ fn config() -> Config {
 		decoder: crate::Decoder {
 			backend: moq_video::decode::Backend::Named("vaapi".to_string()),
 			device,
-			..Default::default()
 		},
 		source: None,
 		..Default::default()
@@ -102,7 +101,6 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		decoder: crate::Decoder {
 			backend: moq_video::decode::Backend::Named("vaapi".to_string()),
 			device,
-			..Default::default()
 		},
 		source: None,
 		..Default::default()

@@ -21,10 +21,6 @@ pub enum Error {
 		"the secret must be the path of a file holding it, not the key itself (`openssl rand -hex 32 > secret.key`)"
 	)]
 	Inline,
-
-	/// The crypto provider has no TLS 1.3 SHA-256 suite to derive a role's secret with.
-	#[error("deriving a secret needs SHA-256, which the crypto provider lacks")]
-	NoSha256,
 }
 
 /// A random 32-byte secret.
@@ -53,8 +49,9 @@ impl Secret {
 	}
 
 	/// The secret for one `label`ed role, which reveals neither this one nor another role's.
-	pub(crate) fn derive(&self, provider: &crate::crypto::Provider, label: &str) -> Result<Self, Error> {
-		let sha = crate::crypto::sha(provider).map_err(|_| Error::NoSha256)?;
+	#[cfg(any(feature = "_relay", test))]
+	pub(crate) fn derive(&self, provider: &crate::crypto::Provider, label: &str) -> Result<Self, crate::tls::Error> {
+		let sha = crate::crypto::sha(provider)?;
 		let mut secret = [0; 32];
 		sha.extract(&self.0)
 			.expand_slice(&[b"moq-tokio secret role ", label.as_bytes()], &mut secret)
@@ -163,5 +160,17 @@ mod tests {
 	fn debug_redacts_an_inline_key_only() {
 		assert_eq!(format!("{:?}", Redacted(Path::new(KEY))), "[redacted]");
 		assert_eq!(format!("{:?}", Redacted(Path::new("secret.key"))), "\"secret.key\"");
+	}
+
+	/// The secret a role derives, computed outside this crate: changing it would leave
+	/// connections open across an upgrade unanswered.
+	#[test]
+	fn derive_produces_a_fixed_secret_for_a_role() {
+		let secret = Secret::from([0x5a; 32]);
+		let derived = secret.derive(&crate::crypto::provider(), "cluster").unwrap();
+		assert_eq!(
+			hex::encode(derived.as_bytes()),
+			"1ce7c3a5a04c7b48a716f8f450d08f8b754aa448972fb37ef08a640f0ca5e76e"
+		);
 	}
 }

@@ -82,7 +82,7 @@ import {
 import { grace, Ledger, MAX_RUNS } from "./ledger.ts";
 import { Queue } from "./queue.ts";
 import { rescale } from "./rescale.ts";
-import { floorAt, Timescale, Timestamp } from "./time.ts";
+import { floorAt, Timescale, type Timestamp } from "./time.ts";
 import { checkKey, max, min, UNBOUNDED } from "./util/key.ts";
 import { checkName } from "./util/utf8.ts";
 import {
@@ -1840,8 +1840,6 @@ export class Producer {
 	// One past the highest group this producer received, like the Rust
 	// `max_sequence`, and where the next append lands.
 	#received = 0n;
-	// Whether {@link atOrAfter} moved a timestamp, which it warns of only the first time.
-	#warned = false;
 	#subscribing = new Signal(false);
 	// The aggregate across every subscriber, fetches included but for those in `#apart`: what the
 	// wire asks for.
@@ -2031,7 +2029,7 @@ export class Producer {
 	#fillDrops: Run[] = [];
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
-	#meta?: "sizes" | "times";
+	#meta = false;
 	#withdrawQueued?: () => void;
 	// A returning reader replenishes one retry. A failed handler cannot spin forever.
 	#renewed = false;
@@ -2098,18 +2096,12 @@ export class Producer {
 			released: this.#fillsEnded,
 			createGroup: (frame) => this.#create(frame),
 			createHeader: (info) => {
-				this.#checkFirst(info.size, "sizes");
+				this.#checkFirst(info.size, true);
 				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true, first: true });
 				return opened(group, () => {
 					group.writeHeader(info);
 					return group;
 				});
-			},
-			createMetadata: (start) => {
-				this.#checkTimes();
-				const group = this.#createGroup(this.#keyOf(start), 0, { replace: true, first: true });
-				hooks.keyGroup(group);
-				return group;
 			},
 			createFrame: (info) => {
 				this.#checkFirst(info.size);
@@ -2506,9 +2498,9 @@ export class Producer {
 				throw new Error("track already caches groups");
 			producer.#account = producer.#openAccount(pool);
 		};
-		hooks.metaTrack = (producer, format = "sizes") => {
+		hooks.metaTrack = (producer) => {
 			if (producer.#cache.size > 0 || producer.#received > 0n) throw new Error("track already holds groups");
-			producer.#meta = format;
+			producer.#meta = true;
 		};
 		hooks.subscribing = (producer) => producer.#subscribing;
 		hooks.requested = (producer) => producer.#requested;
@@ -3215,6 +3207,8 @@ export class Producer {
 	}
 
 	/** The timescale from the committed {@link Info}: `null` when scale-less, undefined while its info is pending. */
+	// Read through `Track.Producer`-typed parameters in @moq/hang and @moq/json, which fallow does not link.
+	// fallow-ignore-next-line unused-class-member
 	get timescale(): Timescale | null | undefined {
 		return this.#state.info.peek()?.timescale;
 	}
@@ -4220,7 +4214,7 @@ export class Producer {
 	// A new group of this track: a metadata copy's holds each frame's header alone.
 	#newGroup(key: bigint): GroupProducer {
 		const group = new GroupProducer(key);
-		if (this.#meta) hooks.metaGroup(group, this.#meta);
+		if (this.#meta) hooks.metaGroup(group);
 		return group;
 	}
 
@@ -4257,41 +4251,6 @@ export class Producer {
 	}
 
 	/**
-	 * `timestamp`, or the first tick after everything this track holds when the next append would
-	 * refuse it, for a caller stamping groups from a clock. Mirrors the Rust `at_or_after`.
-	 *
-	 * Two reads of a clock can land in one tick of the track's {@link Info.timescale}, and a clock
-	 * can step back, while every group has to start past the frames of the one before it, at or past
-	 * its declared end ({@link GroupProducer.finishAt}), and past every start already skipped. A
-	 * timestamp that fits comes back unchanged. One that is moved comes back in the track's
-	 * timescale, and the first move on a track logs a warning: a track that writes faster than it
-	 * ticks needs a finer timescale. A track that ended refuses every append, whatever this returns.
-	 *
-	 * An untimed track, whose keys are names rather than times, throws {@link TimestampMismatch}, as
-	 * does a timestamp {@link rescale} refuses. Throws while the track's {@link Info} is pending.
-	 *
-	 * @example
-	 * ```ts
-	 * const timestamp = track.atOrAfter(Moq.Time.Timestamp.now());
-	 * const group = track.appendGroup({ payload, timestamp });
-	 * ```
-	 */
-	atOrAfter(timestamp: Timestamp): Timestamp {
-		const start = this.#keyOf(timestamp);
-		const scale = this.timescale;
-		if (!scale) throw new TimestampMismatch();
-		const next = this.#nextStart(start);
-		if (next === start) return timestamp;
-		if (next > BigInt(Number.MAX_SAFE_INTEGER)) throw new TimestampMismatch();
-		const moved = new Timestamp(Number(next), scale);
-		const message = `track "${this.name}": moved a timestamp past the newest group, from ${timestamp.value}/${timestamp.scale} to ${moved.value}/${scale}`;
-		if (this.#warned) console.debug(message);
-		else console.warn(`${message}: its timescale is too coarse for how often it writes, or its clock stepped back`);
-		this.#warned = true;
-		return moved;
-	}
-
-	/**
 	 * Create the next group, after every group this track holds, whose first frame is `frame`: the
 	 * group starts at its timestamp. Mirrors the Rust `append_group`.
 	 *
@@ -4300,7 +4259,7 @@ export class Producer {
 	 * doesn't match the track, at or before a group this track holds, or at or below the latest
 	 * frame of the group before it or inside that group's finished span ({@link GroupProducer.finishAt})
 	 * throws {@link TimestampMismatch}, like a rewound frame, before the append skips or records
-	 * anything. {@link atOrAfter} moves a clock's timestamp past them.
+	 * anything.
 	 *
 	 * Appending says the producer will not go back, so it skips every start below the new group
 	 * that it never produced or dropped, from just past its previous append (from 0 before the
@@ -4332,24 +4291,12 @@ export class Producer {
 	 * The timestamp and plain byte length must match the corresponding payload frame.
 	 */
 	appendHeader(info: FrameInfo): GroupProducer {
-		this.#checkFirst(info.size, "sizes");
+		this.#checkFirst(info.size, true);
 		const group = this.#appendAt(this.#keyOf(info.timestamp), true);
 		return opened(group, () => {
 			group.writeHeader(info);
 			return group;
 		});
-	}
-
-	/**
-	 * Open a metadata group at its payload group's start. Write only the prefix of frame timestamps
-	 * known to match the payload, the first at `start`, possibly none, then {@link GroupProducer.finishAt} the payload
-	 * group's end.
-	 */
-	appendMetadata(start: Timestamp): GroupProducer {
-		this.#checkTimes();
-		const group = this.#appendAt(this.#keyOf(start), true);
-		hooks.keyGroup(group);
-		return group;
 	}
 
 	/**
@@ -4364,24 +4311,19 @@ export class Producer {
 
 	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
 	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
-	#checkFirst(size: number, meta?: "sizes" | "times"): void {
+	#checkFirst(size: number, meta = false): void {
 		if (this.#meta !== meta) throw new Error("frame does not match the track subscription mode");
 		if (meta) checkHeaderSize(size);
 		else if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 	}
 
-	// Refuse a group opened by its start alone unless this is a metadata copy without sizes.
-	#checkTimes(): void {
-		if (this.#meta !== "times") throw new Error("expected a timestamp metadata track");
-	}
-
 	// Append a group at `key`, past every group held, skipping what it leaves below. With `first`,
 	// its frame 0 lands at its key, checked against its neighbors before the track records anything.
 	#appendAt(key: bigint, first = false): GroupProducer {
-		if (key < this.#received) throw this.#refusedStart(key);
+		if (key < this.#received) throw new TimestampMismatch();
 		this.#writable(key);
 		this.#refuseSkipped(key);
-		if (first && key < (this.#neighbors(key).floor ?? 0n)) throw this.#refusedStart(key);
+		if (first) this.#admitStart(key, key);
 		const group = this.#newGroup(key);
 		this.#bind(group);
 		this.#cap(group);
@@ -4389,28 +4331,6 @@ export class Producer {
 		this.#settleAppend(key);
 
 		return group;
-	}
-
-	// The error for an append at `key`, which doesn't pass the newest group: says what would.
-	#refusedStart(key: bigint): TimestampMismatch {
-		const timed = this.timescale;
-		const next = this.#nextStart(key);
-		const fix = timed ? `atOrAfter() moves a clock's timestamp to ${next}` : `the next free key is ${next}`;
-		return new TimestampMismatch({
-			message: `group start ${key} doesn't pass the newest group on track "${this.name}", which starts at ${this.#received - 1n}: ${fix}`,
-		});
-	}
-
-	// The lowest start at or past `start` that an append takes, wherever the track ends: past every
-	// group and outside the span below, and never skipped. Mirrors the Rust `TrackState::next_start`.
-	#nextStart(start: bigint): bigint {
-		let next = max(start, this.#received);
-		next = max(next, this.#neighbors(next).floor ?? 0n);
-		for (;;) {
-			const skipped = this.#skippedAt(next);
-			if (!skipped) return next;
-			next = skipped.end;
-		}
 	}
 
 	// Skip any `[start, end)`, returning the cached keys it left alone, none for a repeat of the last
@@ -4558,15 +4478,11 @@ export class Producer {
 
 	// Refuse a key the publisher declared skipped: a skip is final.
 	#refuseSkipped(key: bigint): void {
-		if (this.#skippedAt(key)) throw new Skipped(key);
-	}
-
-	// The skipped run holding `key`, if any.
-	#skippedAt(key: bigint): Run | undefined {
-		const declared = this.#state.drops.at(key);
-		if (declared?.reason === "skip") return declared;
-		const retired = this.#retiredSkips[runsFrom(this.#retiredSkips, key)];
-		return retired?.start <= key ? retired : undefined;
+		if (
+			this.#state.drops.at(key)?.reason === "skip" ||
+			this.#retiredSkips[runsFrom(this.#retiredSkips, key)]?.start <= key
+		)
+			throw new Skipped(key);
 	}
 
 	// A group whose first frame is `frame` at its key, below the newest group or not, replacing any

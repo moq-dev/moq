@@ -71,15 +71,6 @@ impl<T> Producer<T> {
 		crate::state::lock(&self.inner).state.demand()
 	}
 
-	/// `timestamp`, or the first tick after everything the track holds when a new group could not
-	/// start there: see [`moq_net::track::Producer::at_or_after`].
-	///
-	/// Any edit may open a group, so one stamped from a clock asks this first. Errors once this
-	/// producer finished or failed.
-	pub fn at_or_after(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
-		crate::state::lock(&self.inner).state.active()?.at_or_after(timestamp)
-	}
-
 	/// The retained checkpoint suffix, oldest first.
 	///
 	/// This is the complete window unless [`Config::checkpoint_records`] is set.

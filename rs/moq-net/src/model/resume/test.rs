@@ -10629,7 +10629,7 @@ fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 	let front = logical(&routes);
 	let a = copy();
 	routes.serve(a.consume());
-	let mut sub = crate::meta::Consumer::new(front.consume(), crate::meta::Format::Sizes)
+	let mut sub = crate::meta::Consumer::new(front.consume())
 		.subscribe(Subscription::default().with_max(HOUR))
 		.now_or_never()
 		.unwrap()

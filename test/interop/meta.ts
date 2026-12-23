@@ -1,4 +1,4 @@
-// moq-lite-07 and lite-08 metadata subscriptions both ways. `serve`: the JS publisher serves a Rust-encoded
+// moq-lite-07 metadata subscriptions both ways. `serve`: the JS publisher serves a Rust-encoded
 // metadata SUBSCRIBE and returns its Group Stream. `read`: JS ingests a Rust publisher's metadata
 // Group Stream into a metadata copy, returning each frame's plain size and timestamp and the
 // group's End.
@@ -18,9 +18,8 @@ import { Producer as TrackProducer } from "../../js/net/src/track.ts";
 // Stdout is the byte channel back to Rust.
 console.debug = console.error;
 console.info = console.error;
-const input: { mode: "serve" | "read"; timesOnly: boolean; bytes: number[]; compression: "deflate" | null } =
-	JSON.parse(process.argv[2]);
-const version = input.timesOnly ? Version.DRAFT_08 : Version.DRAFT_07;
+const input: { mode: "serve" | "read"; bytes: number[]; compression: "deflate" | null } = JSON.parse(process.argv[2]);
+const version = Version.DRAFT_07;
 const bytes = Uint8Array.from(input.bytes);
 
 async function drain(readable: ReadableStream<Uint8Array>): Promise<number[]> {
@@ -70,7 +69,7 @@ if (input.mode === "serve") {
 	const header = await Group.decode(reader, version);
 	// Read through the JS ingest into a metadata copy of a millisecond track, as the Rust one is.
 	const track = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
-	hooks.metaTrack(track, input.timesOnly ? "times" : "sizes");
+	hooks.metaTrack(track);
 	// A received group, as the ingest opens one before its first frame lands.
 	const group = hooks.createEmpty(track, header.key);
 	const end = await readFrames(reader, group, { scale: 1000, lengthFirst: true });
@@ -83,8 +82,8 @@ if (input.mode === "serve") {
 		const read = await hooks.readGroupFrame(consumer, false, 0, true);
 		if (!read) break;
 		if (read.frame.payload.byteLength !== 0) throw new Error("a metadata frame holds no payload");
-		if (input.timesOnly !== !!read.timestampsOnly) throw new Error("wrong metadata format");
-		if (read.inflated !== undefined) sizes.push(read.inflated);
+		if (read.inflated === undefined) throw new Error("a metadata frame declares its size");
+		sizes.push(read.inflated);
 		times.push(read.frame.timestamp.asMillis().toString());
 	}
 	process.stdout.write(JSON.stringify({ key: header.key.toString(), sizes, times, end: end?.toString() }));

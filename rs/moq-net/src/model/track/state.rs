@@ -829,25 +829,6 @@ impl TrackState {
 		self.skipped(key) || c.production.retired_skips.contains(&key)
 	}
 
-	/// The exclusive end of the skipped run [`Self::refuse_skipped`] refuses `key` for, if any.
-	fn refused_end(&self, key: u64) -> Option<u64> {
-		let retired = || self.data.production.retired_skips.get(&key).map(|run| run.end);
-		self.skip_end(key).or_else(retired)
-	}
-
-	/// The lowest start at or past `start` that an append takes, wherever the track ends: past
-	/// every group and earlier append, outside the span below, and never skipped.
-	pub(super) fn next_start(&self, start: u64) -> u64 {
-		let start = start
-			.max(self.next_key())
-			.max(self.data.production.appended.unwrap_or(0));
-		let mut start = start.max(self.cache.spans().neighbors(start).floor());
-		while let Some(end) = self.refused_end(start) {
-			start = end;
-		}
-		start
-	}
-
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
 	pub(super) fn skipped(&self, key: u64) -> bool {
 		self.data.drops.map.get(&key).is_some_and(|hole| *hole == Hole::Skip)
@@ -3410,7 +3391,7 @@ impl TrackState {
 	/// The account holds a [`kio::Weak`] back to this state: a group must be able to
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
-	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: Option<crate::meta::Format>) -> kio::Producer<Self> {
+	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
 		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
@@ -3451,8 +3432,8 @@ impl TrackState {
 			check.group(info.start);
 		}
 		let group = match self.meta {
-			Some(format) => group::Producer::new_meta(info, track, self.cache.clone(), format),
-			None => group::Producer::new(info, track, self.cache.clone()),
+			true => group::Producer::new_meta(info, track, self.cache.clone()),
+			false => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let mut group = group.with_meter(self.data.ingress.meter());
 		if live {

@@ -10,7 +10,7 @@ import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { budget, DEFAULT_BUDGET, live, Standby, type Verdict } from "./standby.ts";
-import { Timescale, Timestamp } from "./time.ts";
+import { Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { wireOf } from "./wire.ts";
 
@@ -83,7 +83,7 @@ function fixture(patience: number) {
 	const clock = manual();
 	const alternate = new Copy();
 	const copy = new Copy();
-	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, patience);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => copy.track);
@@ -267,31 +267,11 @@ test("a standby a sweep waits on reports quiet no sooner than its setup allows",
 test("before the track has a copy, every report is owed", async () => {
 	const clock = manual();
 	const alternate = new Copy();
-	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, 4);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => undefined);
 	alternate.write(0n);
-	await clock.advance(Duration.millis(1_999));
-	expect(verdict()).toBe("pending");
-	await clock.advance(Duration.millis(1));
-	expect(verdict()).toBe("lagged");
-});
-
-// A timing publisher may finish a group without listing a frame, yet the group has a first one.
-test("a group finished without frames owes its first", async () => {
-	const clock = manual();
-	const broadcast = new BroadcastProducer();
-	cleanups.push(() => broadcast.close());
-	broadcast.serveTimestamps();
-	const requests = broadcast.requests();
-	cleanups.push(() => requests.close());
-	const feed = broadcast.consume().timestamps("video").subscribe(live(BUDGET));
-	const writer = defined(await requests.requestedTrack()).accept({ timescale: Timescale.MILLI });
-	const standby = new Standby(feed, BUDGET, 4);
-	cleanups.push(() => standby.close());
-	const verdict = judge(standby, () => undefined);
-	writer.appendMetadata(Timestamp.fromMillis(0)).finishAt(10n);
 	await clock.advance(Duration.millis(1_999));
 	expect(verdict()).toBe("pending");
 	await clock.advance(Duration.millis(1));

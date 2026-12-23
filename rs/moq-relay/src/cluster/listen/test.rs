@@ -75,22 +75,13 @@ fn server_requires_a_certificate_and_drops_the_public_extras() {
 	);
 }
 
-/// Both ports read one secret, yet each keys its resets apart, the same way on every start.
+/// Both ports read one secret, yet the cluster listener tags its reset key with its own role.
 #[test]
 fn the_cluster_listener_keys_its_own_resets() {
-	let dir = tempfile::tempdir().unwrap();
-	let secret = dir.path().join("reset.key");
-	std::fs::write(&secret, "5a".repeat(32)).unwrap();
 	let mut public = moq_tokio::listen::Config::default();
-	public.reset.secret = Some(secret);
-
-	let provider = moq_tokio::crypto::provider();
-	let read = |config: &moq_tokio::listen::Config| config.reset.read(&provider).unwrap().unwrap();
-	// The relay sets no label on the public port, but an embedder may set any.
-	for label in [None, Some("edge"), Some("cluster")] {
-		public.reset.label = label.map(str::to_owned);
-		let cluster = || listen().server(&public).unwrap();
-		assert!(read(&cluster()) != read(&public), "{label:?}");
-		assert!(read(&cluster()) == read(&cluster()), "{label:?}");
-	}
+	public.reset.secret = Some("reset.key".into());
+	let cluster = listen().server(&public).unwrap();
+	assert_eq!(cluster.reset.secret, public.reset.secret);
+	assert_eq!(public.reset.label, None);
+	assert_eq!(cluster.reset.label.as_deref(), Some("cluster"));
 }

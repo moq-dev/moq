@@ -72,12 +72,6 @@ func NewSnapshotProducer(broadcast *moq.BroadcastProducer, track *moq.TrackProdu
 	return &SnapshotProducer{inner: inner}, nil
 }
 
-// AtOrAfter is [moq.TrackProducer.AtOrAfter] on the track this producer took over, for an update
-// stamped from a clock.
-func (p *SnapshotProducer) AtOrAfter(timestamp moq.Timestamp) (moq.Timestamp, error) {
-	return p.inner.AtOrAfter(timestamp)
-}
-
 // Update publishes value at timestamp on the broadcast clock.
 // It is a no-op when unchanged.
 func (p *SnapshotProducer) Update(value any, timestamp moq.Timestamp) error {
@@ -279,12 +273,6 @@ func NewWindowProducer(track *moq.TrackProducer, options WindowOptions) (*Window
 		return nil, err
 	}
 	return &WindowProducer{inner: inner}, nil
-}
-
-// AtOrAfter is [moq.TrackProducer.AtOrAfter] on the track this producer took over, for an edit
-// stamped from a clock.
-func (p *WindowProducer) AtOrAfter(timestamp moq.Timestamp) (moq.Timestamp, error) {
-	return p.inner.AtOrAfter(timestamp)
 }
 
 // Push appends one JSON record at timestamp on the broadcast clock.

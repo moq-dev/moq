@@ -11,7 +11,6 @@ import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { StreamCode } from "../error.ts";
 import { Producer as GroupProducer } from "../group.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -24,7 +23,7 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { InfoInit } from "../track.ts";
 import { trackMetaOf, wireOf } from "../wire.ts";
 import { Subscribe } from "./subscribe.ts";
-import { ALPN_06, ALPN_07, ALPN_08_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const manual = useManualClock();
 
@@ -66,8 +65,7 @@ function tap(): { heard: { version: Version; meta: boolean }[]; payloads: () => 
 // the relay serves the viewer its session's broadcast itself, or the logical front a route of that
 // broadcast lands in.
 async function chain(up: Version, down: Version, via: (typeof VIA)[number], info: InfoInit = {}) {
-	const alpn = (version: Version) =>
-		version === Version.DRAFT_08 ? ALPN_08_WIP : version === Version.DRAFT_07 ? ALPN_07 : ALPN_06;
+	const alpn = (version: Version) => (version === Version.DRAFT_07 ? ALPN_07 : ALPN_06);
 	const upstream = createMockTransportPair(alpn(up));
 	const downstream = createMockTransportPair(alpn(down));
 	const source = new OriginProducer();
@@ -75,8 +73,8 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const table = new OriginProducer();
 	const sessions = await Promise.all([
 		connect({ url, transport: upstream.client, publish: source.consume() }),
-		accept({ versions: [alpn(up)], transport: upstream.server, url }),
-		accept({ versions: [alpn(down)], transport: downstream.server, url, publish: relay.consume() }),
+		accept({ transport: upstream.server, url }),
+		accept({ transport: downstream.server, url, publish: relay.consume() }),
 		connect({ url, transport: downstream.client }),
 	]);
 	const [, ingest, , viewer] = sessions;
@@ -103,7 +101,6 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null, ...info }));
 	const remote = wireOf(viewer).consume(path);
 	return {
-		broadcast,
 		remote,
 		track,
 		// A group at `at` ms, its key, of one big frame and an empty one after it.
@@ -321,7 +318,7 @@ test("a metadata lookup reads the payload copy where none is kept apart", async 
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({ payload: new Uint8Array(9), timestamp: Timestamp.fromMillis(0) });
 	group.finish();
-	const reader = trackMetaOf("video", broadcast.consume(), true).subscribe();
+	const reader = trackMetaOf("video", broadcast.consume()).subscribe();
 	const read = defined(await hooks.readGroupFrame(defined(await reader.recvGroup()), false, 0, true));
 	expect(read.frame.payload.byteLength).toBe(9);
 	reader.close();
@@ -517,108 +514,4 @@ test("a metadata group delivered from a later frame starts its index there", asy
 	expect(group.index).toBe(4);
 	reader.close();
 	broadcast.close();
-});
-
-test.each(VIA)("lite-08 carries timestamps without lengths through a %s", async (via) => {
-	using clock = manual();
-	const { payloads } = tap();
-	const chained = await chain(Version.DRAFT_08, Version.DRAFT_08, via);
-	try {
-		chained.broadcast.serveTimestamps();
-		using handler = chained.broadcast.requests();
-		const pending = handler.requestedTrack();
-		const reader = chained.remote.timestamps("video").subscribe();
-		const request = defined(await clock.drive(timeout(TIMEOUT, pending)));
-		expect(request.meta).toBe(true);
-		const track = request.accept({ timescale: Timescale.MILLI, maxAge: null });
-		const written = track.appendMetadata(Timestamp.fromMillis(10));
-		written.writeTimestamp(Timestamp.fromMillis(10));
-		written.writeTimestamp(Timestamp.fromMillis(11));
-		written.finishAt(12n);
-		const group = defined(await clock.drive(timeout(TIMEOUT, reader.recvGroup())));
-		expect(group.start).toBe(10n);
-		for (const at of [10, 11]) {
-			const frame = defined(await clock.drive(timeout(TIMEOUT, group.nextFrame())));
-			expect(frame.timestamp.value).toBe(at);
-			expect(frame.size).toBeUndefined();
-		}
-		expect(await clock.drive(timeout(TIMEOUT, group.nextFrame()))).toBeUndefined();
-		expect(group.end).toBe(12n);
-		track.appendMetadata(Timestamp.fromMillis(12)).finishAt(14n);
-		const empty = defined(await clock.drive(timeout(TIMEOUT, reader.recvGroup())));
-		expect(empty.start).toBe(12n);
-		expect(await clock.drive(timeout(TIMEOUT, empty.nextFrame()))).toBeUndefined();
-		expect(empty.end).toBe(14n);
-		expect(payloads()).toBe(0);
-		reader.close();
-	} finally {
-		await chained.close();
-	}
-});
-
-test.each(VIA)("a lite-07 reader still gets exact sizes across lite-08 via a %s", async (via) => {
-	using clock = manual();
-	const { payloads } = tap();
-	const chained = await chain(Version.DRAFT_08, Version.DRAFT_07, via);
-	try {
-		chained.broadcast.serveTimestamps();
-		chained.write(0);
-		const reader = chained.remote.meta("video").subscribe();
-		expect(await headers(clock, reader)).toEqual([
-			0n,
-			[
-				[BIG, 0],
-				[0, 1],
-			],
-		]);
-		expect(payloads()).toBe(2);
-		reader.close();
-	} finally {
-		await chained.close();
-	}
-});
-
-// An application reads metadata the same way whatever each hop negotiated: sizes always arrive, from
-// the payload across a lite-08 hop, and timing never crosses the viewer's hop as a payload.
-test.each([
-	[Version.DRAFT_07, Version.DRAFT_07],
-	[Version.DRAFT_08, Version.DRAFT_07],
-	[Version.DRAFT_07, Version.DRAFT_08],
-	[Version.DRAFT_08, Version.DRAFT_08],
-])("metadata reads alike over %p then %p", async (up, down) => {
-	using clock = manual();
-	const { heard } = tap();
-	const sized = await chain(up, down, "front");
-	try {
-		sized.write(0);
-		const reader = sized.remote.meta("video").subscribe();
-		expect(await headers(clock, reader)).toEqual([
-			0n,
-			[
-				[BIG, 0],
-				[0, 1],
-			],
-		]);
-		reader.close();
-	} finally {
-		await sized.close();
-	}
-	const timed = await chain(up, down, "front");
-	try {
-		timed.write(0);
-		heard.length = 0;
-		const reader = timed.remote.timestamps("video").subscribe();
-		const group = defined(await clock.drive(timeout(TIMEOUT, reader.recvGroup())));
-		await expect(group.nextHeader()).rejects.toMatchObject({ code: StreamCode.NotSupported });
-		for (const at of [0, 1]) {
-			const frame = defined(await clock.drive(timeout(TIMEOUT, group.nextFrame())));
-			expect(frame.timestamp.value).toBe(at);
-		}
-		expect(await clock.drive(timeout(TIMEOUT, group.nextFrame()))).toBeUndefined();
-		const viewer = heard.filter((subscribe) => subscribe.version === down);
-		expect(viewer.some((subscribe) => subscribe.meta)).toBe(true);
-		reader.close();
-	} finally {
-		await timed.close();
-	}
 });

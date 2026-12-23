@@ -546,7 +546,7 @@ export class Judge {
 					if (!watch && source) {
 						let feed: Meta.Subscriber | undefined;
 						try {
-							feed = source.timestamps(probe.name).subscribe(live(budget));
+							feed = source.meta(probe.name).subscribe(live(budget));
 						} catch {
 							// A closing source has no feed: the track's watch reports nothing.
 						}

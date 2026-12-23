@@ -119,56 +119,19 @@ async fn connect(
 	}
 }
 
-#[kio::test]
-async fn resolver_requires_a_known_different_peer() {
-	let mut driver = None;
-	let pair = connect("moq-lite-06", &origin(1), &origin(2), |server| driver = Some(server)).await;
-	let target = pair.client.clone();
-	let mut config = crate::origin::Config::default();
-	let identity = crate::Identity::random();
-	config.resolver = Some(crate::origin::Resolver::new(move |request| {
-		request.forward(&target, crate::Path::from_static("cam"), identity.clone());
-	}));
-	let relay = config.produce().with_link(crate::origin::Link::Peer);
-	let from = |hop| relay.consume().excluding(crate::Hop::new(hop).unwrap());
-	// The server driver hasn't sent its SETUP yet.
-	assert!(from(2).request("cam", None).await.is_err());
-	drop(kio::clock::sim::spawn(crate::clock::run(driver.unwrap())));
-	pair.client.peer_implementation().await;
-	assert!(from(2).request("cam", None).await.is_err());
-	assert!(from(3).request("cam", None).await.is_ok());
-}
-
-#[kio::test]
-async fn resolver_shares_direct_sources_only_within_a_pool() {
-	let pair = connect("moq-lite-07", &origin(1), &origin(2), |driver| {
-		drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-	})
-	.await;
-	let identity = crate::Identity::random();
-	let read = |pool| {
-		pair.server
-			.routed(crate::Path::from_static("cam"), identity.clone(), None, pool)
-			.unwrap()
-	};
-	let pool = crate::cache::Pool::default();
-	let first = read(pool.clone());
-	assert!(first.is_clone(&read(pool)));
-	assert!(!first.is_clone(&read(crate::cache::Pool::default())));
-}
-
 /// An empty inventory loses sync across both hops until route news permits a retry.
 #[kio::test]
 async fn parked_listing_recovers_across_two_hops() {
-	use crate::broadcast::{Tracks, TracksEvent, TracksOptions};
+	use crate::broadcast::{Tracks, TracksEvent, TracksUpdate};
 
-	async fn update(reader: &mut Tracks) -> TracksEvent {
+	async fn update(reader: &mut Tracks) -> TracksUpdate {
 		kio::clock::timeout(TIMEOUT, reader.next_update())
 			.await
 			.expect("listing stalled")
 			.unwrap()
 			.expect("listing ended")
 	}
+
 	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
 		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 		config.proxy = true;
@@ -194,22 +157,19 @@ async fn parked_listing_recovers_across_two_hops() {
 			.unwrap()
 			.unwrap();
 		let mut reader = broadcast.tracks().unwrap();
-		assert!(matches!(update(&mut reader).await, TracksEvent::Synced));
+		assert!(matches!(
+			update(&mut reader).await,
+			TracksUpdate::Event(TracksEvent::Synced)
+		));
 		readers.push(reader);
 	}
-	let mut public = readers
-		.last()
-		.unwrap()
-		.broadcast()
-		.tracks_with(TracksOptions { resync: true })
-		.unwrap();
+	let mut public = readers.last().unwrap().broadcast().tracks().unwrap();
 	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
 
 	lister.abort(crate::Error::Stream(crate::StreamError::Unroutable));
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Incomplete));
+		assert!(matches!(update(reader).await, TracksUpdate::Incomplete));
 	}
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Incomplete)));
 	let waiter = kio::Waiter::noop();
 	assert!(public.poll_next(&waiter).is_pending());
 	let _late = source.broadcast().create_track("late", None).unwrap();
@@ -221,81 +181,18 @@ async fn parked_listing_recovers_across_two_hops() {
 
 	source.set_cost(2).unwrap();
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Added { name, .. } if &*name == "late"));
+		assert!(
+			matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Added { name, .. }) if &*name == "late")
+		);
 		assert!(reader.poll_next_update(&waiter).is_pending());
 	}
 	lister.synced();
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Synced));
+		assert!(matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Synced)));
 		assert!(reader.poll_next_update(&waiter).is_pending());
 	}
 	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "late"));
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
 	assert!(public.poll_next(&waiter).is_pending());
-}
-
-/// A two-hop resync reports loss and recovery even when no track names change.
-#[kio::test]
-async fn parked_listing_recovers_without_name_changes_across_two_hops() {
-	use crate::broadcast::{Tracks, TracksEvent, TracksOptions};
-
-	async fn update(reader: &mut Tracks) -> TracksEvent {
-		kio::clock::timeout(TIMEOUT, reader.next_update())
-			.await
-			.expect("listing stalled")
-			.unwrap()
-			.expect("listing ended")
-	}
-
-	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
-		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
-		config.proxy = true;
-		config.produce()
-	});
-	let source = publisher
-		.route("bcast", crate::origin::RouteOptions::default())
-		.unwrap();
-	let lister = source.broadcast().requests().lister().unwrap();
-	let _stable = source.broadcast().create_track("stable", None).unwrap();
-	lister.synced();
-	let spawn = |driver| drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-	let _upstream = connect("moq-lite-07", &publisher, &relay, spawn).await;
-	let _downstream = connect("moq-lite-07", &relay, &subscriber, spawn).await;
-
-	let mut readers = Vec::new();
-	for origin in [&publisher, &relay, &subscriber] {
-		let broadcast = origin
-			.consume()
-			.follow("bcast", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap();
-		let mut reader = broadcast.tracks().unwrap();
-		assert!(matches!(update(&mut reader).await, TracksEvent::Added { name, .. } if &*name == "stable"));
-		assert!(matches!(update(&mut reader).await, TracksEvent::Synced));
-		readers.push(reader);
-	}
-	let mut public = readers
-		.last()
-		.unwrap()
-		.broadcast()
-		.tracks_with(TracksOptions { resync: true })
-		.unwrap();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "stable"));
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
-
-	lister.unsync();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Incomplete)));
-	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Incomplete));
-	}
-	lister.synced();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
-	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Synced));
-	}
 }
 
 /// An announcement alone leaves both ends idle. A subscription keeps the end serving it

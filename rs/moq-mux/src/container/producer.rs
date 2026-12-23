@@ -657,14 +657,14 @@ where
 
 	/// Resolve a timestamp on the broadcast's shared clock: `hint`, or the clock's reading now.
 	///
-	/// A reading comes from the clock rather than media, so one landing on the newest group, as a
-	/// burst of untimed frames can, is moved just past it
-	/// ([`at_or_after`](moq_net::track::Producer::at_or_after)).
+	/// A reading comes from the clock rather than media, so one landing inside the newest group
+	/// (or on its start) is moved past its latest frame and declared end so a keyframe still opens
+	/// a fresh group.
 	pub fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		match hint {
 			Some(pts) => rendition.timestamp(Some(pts)),
-			None => Ok(self.inner.at_or_after(rendition.timestamp(None)?)?),
+			None => Ok(crate::start::next_after(&self.inner, rendition.timestamp(None)?, self.newest, self.ended)?.1),
 		}
 	}
 }

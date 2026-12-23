@@ -712,22 +712,6 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
-    /// A repeated clock reading lands past what the track holds, through the JSON producers too.
-    func testAtOrAfterMovesAClockStamp() throws {
-        let broadcast = try BroadcastProducer()
-        let at = Timestamp(value: 5, scale: 1000)
-        let info = TrackInfo(maxAge: 0, timescale: 1000)
-
-        let raw = try broadcast.publishTrack(name: "raw", info: info)
-        XCTAssertEqual(try raw.atOrAfter(at), at)
-        try raw.appendGroup(Data([1]), timestamp: at).finish(at: 20)
-        XCTAssertEqual(try raw.atOrAfter(at), Timestamp(value: 20, scale: 1000))
-
-        let window = try Json.WindowProducer<Int>(track: broadcast.publishTrack(name: "window", info: info))
-        try window.push(1, timestamp: at)
-        XCTAssertEqual(try window.atOrAfter(at), Timestamp(value: 6, scale: 1000))
-    }
-
     func testCatalogHandleClosesWithBroadcast() throws {
         let broadcast = try BroadcastProducer()
         let catalog = try Media.CatalogProducer(broadcast: broadcast)

@@ -5,7 +5,6 @@
  */
 export {
 	Consumer,
-	type Frame,
 	Group,
 	type Item,
 	Ordered,

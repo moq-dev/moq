@@ -72,12 +72,6 @@ field and interpolates missing rows before sharing the frame. OpenH264 and VA-AP
 open sources advertised as interlaced. Use `always` for combed video marked
 progressive or `off` to leave the decoded rows untouched.
 
-An idle rung holds no codec by default. A GPU driver opens NVDEC decoders and NVENC
-encoders one at a time across every process, so rungs gaining demand together wait for
-each other's. Two options trade GPU memory for that wait: `Config::encoder.warm` keeps
-an encoder open per published rung, which a `Config::sessions` budget rules out, and
-`Config::decoder.pool` reuses NVDEC decoders between the transcoders sharing the pool.
-
 `Config::ladder` is a `Ladder`, built from rungs in any order:
 
 ```rust

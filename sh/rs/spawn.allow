@@ -53,7 +53,6 @@ rs/moq-transcode/src/config.rs 1 an open holds its encoder session permit until 
 rs/moq-transcode/src/feed.rs 1 the shared decode loop, which serves listeners that join and leave independently and runs while any remains
 rs/moq-transcode/src/lib.rs 2 each rung's serve in a `JoinSet`, so rungs keep encoding while the catalog loop awaits encoder probes
 rs/moq-transcode/src/rung.rs 1 each fill in a `JoinSet`, so fills' synchronous decode and encode run in parallel instead of in turn on one owner
-rs/moq-transcode/src/warm.rs 2 each ladder's warmer, whose opens finish while its ladder awaits probes and whose closes finish after the ladder ends, and the blocking driver work it runs
 rs/moq-uring/src/quic/driver/endpoint.rs 1 moq-uring is a runtime: the endpoint's driver and `Handle::spawn` run on its own worker executor
 rs/moq-uring/src/worker.rs 1 moq-uring is a runtime: the endpoint's driver and `Handle::spawn` run on its own worker executor
 rs/moq-video/src/capture/mod.rs 1 blocking capture setup on the blocking pool

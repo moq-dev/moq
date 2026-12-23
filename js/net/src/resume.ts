@@ -277,7 +277,6 @@ class Source {
 	readonly wire: BroadcastWire;
 	/** What a metadata reader reads of it: its metadata copies where it keeps them apart, else `wire`. */
 	readonly meta: BroadcastWire;
-	readonly sized: BroadcastWire;
 	/** The table's handle this was served from, so serving it again is a no-op. */
 	readonly from: broadcast.Consumer;
 	/** The local broadcast rather than a received route: its word on a track is the verdict. */
@@ -295,8 +294,7 @@ class Source {
 		this.#claimLost = claimLost;
 		this.#consumer = from.clone();
 		this.wire = wireOf(this.#consumer);
-		this.meta = metaWireOf(this.#consumer, false);
-		this.sized = metaWireOf(this.#consumer, true);
+		this.meta = metaWireOf(this.#consumer);
 	}
 
 	/**
@@ -322,7 +320,7 @@ class Source {
 class Route {
 	readonly name: string;
 	/** Whether it serves the track's metadata copy, which each source keeps apart or not. */
-	readonly meta: Mode;
+	readonly meta: boolean;
 	/** Bumped whenever `source` changes, so a reader can tell a replacement apart. */
 	generation = 0;
 	/** The serving route's broadcast; undefined between routes or once the front let go. */
@@ -378,14 +376,14 @@ class Route {
 	/** Called once a read strands after the table already moved, to ask again. */
 	again: () => void = () => {};
 
-	constructor(name: string, meta: Mode) {
+	constructor(name: string, meta: boolean) {
 		this.name = name;
 		this.meta = meta;
 	}
 
 	/** The copy of this track `source` serves. */
 	view(source: Source): BroadcastWire {
-		return viewOf(source, this.meta);
+		return this.meta ? source.meta : source.wire;
 	}
 
 	#bump(): void {
@@ -4355,11 +4353,7 @@ interface Watch {
 }
 
 /** A logical track: its name, and whether it is the metadata copy. Mirrors the Rust `track::Key`. */
-function viewOf(source: Source, mode: Mode): BroadcastWire {
-	return mode === "sizes" ? source.sized : mode ? source.meta : source.wire;
-}
-type Mode = false | "times" | "sizes";
-type TrackKey = { name: string; meta: Mode };
+type TrackKey = { name: string; meta: boolean };
 
 /**
  * One broadcast served through one route at a time; see the module docs.
@@ -4375,7 +4369,6 @@ export class Front {
 	#routes = new Map<string, Route>();
 	/** The metadata copies' routes, kept apart so no payload reader is ever handed one. */
 	#metaRoutes = new Map<string, Route>();
-	#sizedRoutes = new Map<string, Route>();
 	/**
 	 * Each track's properties as first committed, and the {@link Source.id} of the source that said
 	 * so: every later copy must match. Kept for the front's lifetime, so it holds no route.
@@ -4853,7 +4846,7 @@ export class Front {
 				}
 				let feed: Meta.Subscriber | undefined;
 				try {
-					feed = source.from.timestamps(route.name).subscribe(live(widest()));
+					feed = source.from.meta(route.name).subscribe(live(widest()));
 				} catch {
 					// A closing source has no feed: the standby reports quiet.
 				}
@@ -5203,15 +5196,10 @@ export class Front {
 	*#everyRoute(): Iterable<Route> {
 		yield* this.#routes.values();
 		yield* this.#metaRoutes.values();
-		yield* this.#sizedRoutes.values();
 	}
 
-	#routesFor(mode: Mode) {
-		return mode === "sizes" ? this.#sizedRoutes : mode ? this.#metaRoutes : this.#routes;
-	}
-
-	#route(name: string, meta: Mode): Route {
-		const routes = this.#routesFor(meta);
+	#route(name: string, meta: boolean): Route {
+		const routes = meta ? this.#metaRoutes : this.#routes;
 		let route = routes.get(name);
 		if (route) return route;
 		route = new Route(name, meta);
@@ -5283,7 +5271,7 @@ export class Front {
 	}
 
 	/** Subscribe the logical track `name`, or its metadata copy when `meta`. */
-	subscribe(name: string, options?: track.Subscription, meta: Mode = false, audience?: Audience): track.Subscriber {
+	subscribe(name: string, options?: track.Subscription, meta = false, audience?: Audience): track.Subscriber {
 		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 		const route = this.#route(name, meta);
 		const subscriber = hooks.resumeSubscriber(
@@ -5385,16 +5373,16 @@ export class Front {
 		}
 	}
 
-	largest(name: string, meta: Mode = false, timescale?: Timescale) {
+	largest(name: string, meta = false, timescale?: Timescale) {
 		const source = this.#source;
-		return source && viewOf(source, meta).largest(name, timescale);
+		return source && (meta ? source.meta : source.wire).largest(name, timescale);
 	}
 
 	async fetchGroup(
 		name: string,
 		key: bigint,
 		options?: track.FetchGroupOptions,
-		meta: Mode = false,
+		meta = false,
 	): Promise<GroupConsumer> {
 		const target = { name, meta };
 		const fetched = await this.#fetch(target, key, options);
@@ -5480,7 +5468,7 @@ export class Front {
 
 	// The newest open copy of `target` a reader holds of `source`'s broadcast, if any.
 	#copyOn(target: TrackKey, source: Source): Copy | undefined {
-		const routes = this.#routesFor(target.meta);
+		const routes = target.meta ? this.#metaRoutes : this.#routes;
 		for (const reader of routes.get(target.name)?.readers ?? []) {
 			const copy = reader.copyOn(source);
 			if (copy) return copy;
@@ -5517,7 +5505,7 @@ export class Front {
 			try {
 				// Asked alongside the check that the source claims the track's recorded properties,
 				// rather than a round trip after it: only handing the group out waits for the check.
-				const fetchGroup = viewOf(source, meta).fetchGroup;
+				const fetchGroup = (meta ? source.meta : source.wire).fetchGroup;
 				const ahead = new AbortController();
 				let reported: Error | undefined;
 				const request: FetchOptions & broadcast.FetchFrom = {
@@ -5603,21 +5591,20 @@ class FrontConsumer extends broadcast.Consumer {
 		};
 		// Each route's source decides which copy a metadata reader gets; the front keeps the two
 		// apart either way. Both copies claim the same properties, so info is asked once.
-		const metadata = (mode: Mode): BroadcastWire => ({
+		const meta: BroadcastWire = {
 			...routed,
-			subscribe: (name, options, audience) => front.subscribe(name, options, mode, audience),
-			largest: (name) => front.largest(name, mode),
-			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, mode),
-		});
+			subscribe: (name, options, audience) => front.subscribe(name, options, true, audience),
+			largest: (name) => front.largest(name, true),
+			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
+		};
 		// Read from the serving source when asked, since the route may change and none serves yet.
 		const serving = (wire: BroadcastWire): BroadcastWire =>
 			Object.defineProperties(wire, {
 				localDatagrams: { get: () => front.localDatagrams, enumerable: true },
 				distinguishesKinds: { get: () => front.distinguishesKinds, enumerable: true },
 			});
-		const times = serving(metadata("times"));
-		const sizes = serving(metadata("sizes"));
-		registerWire(this, serving({ ...routed, meta: (requireSizes) => (requireSizes ? sizes : times) }));
+		serving(meta);
+		registerWire(this, serving({ ...routed, meta: () => meta }));
 	}
 
 	static {

@@ -18,22 +18,7 @@ fn default_versions_prefer_lite_07() {
 fn wip_identifiers_are_unknown() {
 	assert!("moq-lite-07-wip".parse::<Version>().is_err());
 	assert!("moq-lite-06-wip".parse::<Version>().is_err());
-	assert!("moq-lite-08".parse::<Version>().is_err());
 	assert!(!ALPNS.contains(&"moq-lite-07-wip"));
-}
-
-#[test]
-fn lite_08_wip_is_opt_in_only() {
-	let wip = Version::lite(lite::Version::Lite08);
-	assert_eq!(wip.alpn(), "moq-lite-08-wip");
-	assert_eq!(wip.to_string(), "moq-lite-08-wip");
-	assert_eq!("moq-lite-08-wip".parse::<Version>(), Ok(wip));
-	assert_eq!(Version::from_code(wip.code()), Some(wip));
-	assert!(Version::ALL.contains(&wip));
-
-	assert!(!Versions::default().contains(&wip));
-	assert!(!ALPNS.contains(&wip.alpn()));
-	assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
 }
 
 #[test]
@@ -54,6 +39,5 @@ fn pinned_alpns() {
 			_ => assert_eq!(pinned, Some(version)),
 		}
 	}
-	assert_eq!(Version::pinned("moq-lite-08"), None);
 	assert_eq!(Version::pinned("h3"), None);
 }

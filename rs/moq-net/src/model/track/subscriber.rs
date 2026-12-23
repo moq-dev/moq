@@ -3162,7 +3162,7 @@ impl Request {
 	/// Whether this request is for the metadata copy, which takes frame headers alone.
 	/// See [`broadcast::Producer::serve_meta`].
 	pub fn meta(&self) -> bool {
-		self.state.read().meta.is_some()
+		self.state.read().meta
 	}
 }
 

@@ -12,15 +12,7 @@ import type { Consumer as GroupConsumer } from "./group.ts";
 import { type Incarnation, incarnation } from "./hop.ts";
 import type * as Identity from "./identity.ts";
 import { holeError, hooks, type KeptRead } from "./internal.ts";
-import {
-	Listing,
-	listTracks,
-	listUpdates,
-	makeLister,
-	type Tracks,
-	type TracksOptions,
-	type TracksUpdateCursor,
-} from "./listing.ts";
+import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
 import type { Timescale } from "./time.ts";
@@ -38,15 +30,7 @@ import {
 	wireOf,
 } from "./wire.ts";
 
-export {
-	type Kind,
-	type Listed,
-	Tracks,
-	type TracksEvent,
-	type TracksOptions,
-	type TracksUpdate,
-	TracksUpdateCursor,
-} from "./listing.ts";
+export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
 
 let stampProducer: (producer: Producer, path: Path.Valid) => void;
 
@@ -78,7 +62,7 @@ class BroadcastState {
 	metaRequests = new Map<string, track.Producer>();
 	// Whether its request handler fills a metadata copy apart from the payload one; see
 	// `hooks.serveMeta`. Otherwise a metadata reader takes the payload copy's headers.
-	meta?: "sizes" | "times";
+	meta = false;
 	lookups = new WeakMap<track.Producer, Lookups>();
 	// The produced broadcast's tracks someone wants now, requests still queued included, since a
 	// queued request leaves once nobody wants its track.
@@ -109,7 +93,7 @@ function createProducer(state: BroadcastState, name: string, meta = false): trac
 			state.wanted.mutate((tracks) => (wanted ? tracks.add(producer) : tracks.delete(producer)));
 		});
 	}
-	if (meta) hooks.metaTrack(producer, state.meta);
+	if (meta) hooks.metaTrack(producer);
 	return producer;
 }
 
@@ -329,7 +313,7 @@ function logical(
 		throw new Error("broadcast is closed");
 	}
 
-	const copy = meta && !!state.meta;
+	const copy = meta && state.meta;
 	const existing = lookup(state, name, copy, read);
 	if (existing) return { producer: existing, requested: false };
 
@@ -449,7 +433,7 @@ async function resolveTrackInfo(
 
 // The newest frame cached for `name`, without subscribing: undefined when nobody serves it yet.
 function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale) {
-	const producer = lookup(state, name, meta && !!state.meta);
+	const producer = lookup(state, name, meta && state.meta);
 	// One kept after its release serves nothing now, as the Rust `peek` hides it. An inserted track
 	// released finished still serves, as a Rust producer finished but held does (see `lookup`).
 	if (!producer) return undefined;
@@ -474,7 +458,7 @@ async function fetchGroup(
 	options.signal?.throwIfAborted();
 	// A cache-only read of a group nobody holds is a miss now, before a subscription asks upstream.
 	if (options.cached) {
-		const producer = lookup(state, name, meta && !!state.meta);
+		const producer = lookup(state, name, meta && state.meta);
 		if (!producer || !hooks.producerHoldsGroup(producer, key)) throw new NotFound(`group ${key}`);
 	}
 	const range: track.Range = { start: key, end: key };
@@ -575,7 +559,7 @@ function publishes(state: BroadcastState, name: string): boolean {
 
 // What a metadata reader resolves names through where the handler fills metadata copies apart
 // (`state.meta`): undefined elsewhere, where it reads the payload copies through `view` itself.
-function metaView(state: BroadcastState, view: Produced): (requireSizes?: boolean) => Broadcast | undefined {
+function metaView(state: BroadcastState, view: Produced): () => Broadcast | undefined {
 	const meta: Produced = {
 		...view,
 		subscribe: (name, options, audience) => subscribe(state, name, options, true, audience),
@@ -583,7 +567,7 @@ function metaView(state: BroadcastState, view: Produced): (requireSizes?: boolea
 		largest: (name) => largest(state, name, true),
 		fetchGroup: (name, key, options) => fetchGroup(state, name, key, options, true),
 	};
-	return (requireSizes) => (state.meta && (!requireSizes || state.meta === "sizes") ? meta : undefined);
+	return () => (state.meta ? meta : undefined);
 }
 
 // Serve `producer` as the broadcast's track for its name, listed with `info`.
@@ -698,15 +682,7 @@ export class Producer {
 	 * Without this call, metadata readers take headers from the payload track.
 	 */
 	serveMeta(): void {
-		this.#state.meta = "sizes";
-	}
-
-	/**
-	 * Serve metadata with timestamps alone. Call before serving requests. Readers
-	 * requiring exact lengths use the payload copy. See {@link serveMeta}.
-	 */
-	serveTimestamps(): void {
-		this.#state.meta = "times";
+		this.#state.meta = true;
 	}
 
 	/**
@@ -916,8 +892,8 @@ export class Consumer {
 		};
 		hooks.unlisted = (target) => target.#unlisted;
 		hooks.endBroadcast = (target) => closeState(target.#state);
-		hooks.serveMeta = (target, format = "sizes") => {
-			target.#state.meta = format;
+		hooks.serveMeta = (target) => {
+			target.#state.meta = true;
 		};
 		hooks.resolveHeld = (target, name, hold) => {
 			const state = target.#state;
@@ -1008,25 +984,11 @@ export class Consumer {
 	}
 
 	/**
-	 * Get a lazy handle to a track's metadata: its groups and each frame's timestamp and exact
-	 * plain size, without the payload. See {@link Meta}.
-	 *
-	 * A hop or publisher that knows only timestamps, such as any moq-lite-08 session, supplies the
-	 * sizes by sending the payload. Read {@link timestamps} where they are not needed.
+	 * Get a lazy handle to a track's metadata: its groups and each frame's header, without the
+	 * payload. See {@link Meta}.
 	 */
 	meta(name: string): Meta.Consumer {
-		return Meta.consumerOf(trackMetaOf(name, this, true), true);
-	}
-
-	/**
-	 * Get a lazy handle to a track's timing: its groups and the frame timestamps its publisher
-	 * reports, which may omit any suffix of a group's frames. See {@link Meta}.
-	 *
-	 * Read its groups with `Meta.Group.nextFrame`. It asks a publisher that calls
-	 * {@link Producer.serveTimestamps} for no payload.
-	 */
-	timestamps(name: string): Meta.Consumer {
-		return Meta.consumerOf(trackMetaOf(name, this, false), false);
+		return Meta.consumerOf(trackMetaOf(name, this));
 	}
 
 	/**
@@ -1042,11 +1004,6 @@ export class Consumer {
 	 */
 	tracks(): Tracks {
 		return this.#tracks();
-	}
-
-	/** List tracks with completeness loss and recovery events enabled. */
-	tracksWith(_options: TracksOptions): TracksUpdateCursor {
-		return listUpdates(this.#tracks());
 	}
 
 	#tracks(owner?: object): Tracks {

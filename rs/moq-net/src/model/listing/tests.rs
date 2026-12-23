@@ -10,11 +10,17 @@ fn show(event: TracksEvent) -> String {
 		Kind::Datagrams => format!("d:{name}"),
 	};
 	match event {
-		TracksEvent::Incomplete => "incomplete".into(),
 		TracksEvent::Added { name, info } => format!("+{}", named(info.kind(), name)),
 		TracksEvent::Removed { kind, name } => format!("-{}", named(kind, name)),
 		TracksEvent::Finished { kind, name } => format!("~{}", named(kind, name)),
 		TracksEvent::Synced => "synced".into(),
+	}
+}
+
+fn show_update(update: TracksUpdate) -> String {
+	match update {
+		TracksUpdate::Event(event) => show(event),
+		TracksUpdate::Incomplete => "incomplete".into(),
 	}
 }
 
@@ -94,7 +100,7 @@ fn a_readd_after_sync_keeps_synced_behind_queued_changes() {
 	queue.add(key("a"), info());
 	let mut events = Vec::new();
 	while queue.is_ready() {
-		events.push(show(queue.next().unwrap().unwrap()));
+		events.push(show_update(queue.next().unwrap().unwrap()));
 	}
 	assert_eq!(events, ["-a", "+a", "+b", "synced"]);
 }
@@ -114,7 +120,7 @@ fn readds_after_sync_never_postpone_synced() {
 		}
 		queue.remove(&key(name), false);
 		queue.add(key(name), info());
-		events.push(show(queue.next().unwrap().unwrap()));
+		events.push(show_update(queue.next().unwrap().unwrap()));
 	}
 	assert_eq!(events, ["synced"]);
 }
@@ -141,7 +147,7 @@ fn random_churn_keeps_synced_complete_and_prompt() {
 		            seen: &mut BTreeSet<String>,
 		            owed: &mut Option<(BTreeSet<String>, usize)>,
 		            sent: &mut bool| {
-			let event = show(queue.next().unwrap().unwrap());
+			let event = show_update(queue.next().unwrap().unwrap());
 			if event == "synced" {
 				let (throughout, _) = owed.take().expect("SYNCED before the listing synced");
 				assert!(
@@ -769,7 +775,10 @@ fn an_answered_name_survives_its_own_track_being_replaced() {
 	let first = listing.list_own("a".into(), track::Info::default().into());
 	listing.answer_add("a".into(), track::Info::default().into()).unwrap();
 	let (queue, _) = listing.read(None);
-	assert!(matches!(queue.lock().next(), Ok(Some(TracksEvent::Added { .. }))));
+	assert!(matches!(
+		queue.lock().next(),
+		Ok(Some(TracksUpdate::Event(TracksEvent::Added { .. })))
+	));
 	// The new track of the name lists before the earlier one unlists.
 	listing.list_own("a".into(), track::Info::default().into());
 	listing.unlist_own(&(Kind::Track, "a".into()), first, false);
@@ -842,7 +851,8 @@ fn stalled_readers_see_one_loss_before_reconciliation() {
 	let mut updates = broadcast.consume().tracks().unwrap();
 	let mut legacy = broadcast.consume().tracks().unwrap();
 	let read = |reader: &mut Tracks| match reader.poll_next_update(&kio::Waiter::noop()) {
-		Poll::Ready(Ok(Some(event))) => show(event),
+		Poll::Ready(Ok(Some(TracksUpdate::Event(event)))) => show(event),
+		Poll::Ready(Ok(Some(TracksUpdate::Incomplete))) => "incomplete".into(),
 		other => panic!("expected an update, got {other:?}"),
 	};
 	lister.synced();

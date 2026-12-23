@@ -158,7 +158,6 @@ track, _ := broadcast.PublishTrack("status", &moq.TrackInfo{Timescale: &scale, C
 status, _ := moqjson.NewSnapshotProducer(broadcast, track, moqjson.SnapshotOptions{})
 catalog, _ := moqmedia.NewCatalogProducer(broadcast)
 now, _ := catalog.Now()
-now, _ = status.AtOrAfter(now) // moved past the last update if the clock repeats
 _ = status.Update(map[string]any{"viewers": 42}, now)
 _ = route.Announce()
 ```

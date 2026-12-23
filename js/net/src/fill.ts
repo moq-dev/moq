@@ -16,7 +16,6 @@ import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
-import type { Timestamp } from "./time.ts";
 import type { Info, Order } from "./track.ts";
 import { checkEnd, checkKey, max, min } from "./util/key.ts";
 
@@ -59,8 +58,6 @@ export interface FillTrack {
 	createGroup(frame: Frame): GroupProducer;
 	/** Create a metadata group at any key. */
 	createHeader(info: FrameInfo): GroupProducer;
-	/** Open a metadata group without sizes at any key. */
-	createMetadata(start: Timestamp): GroupProducer;
 	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
 	createFrame(info: FrameInfo): FrameProducer;
 	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
@@ -820,12 +817,6 @@ export class Requests {
 	createHeader(info: FrameInfo): GroupProducer {
 		this.#open();
 		return fillOps.track(this.#state).createHeader(info);
-	}
-
-	/** Open a metadata group without skipping earlier history, following the rules of `Track.Producer.appendMetadata`. */
-	createMetadata(start: Timestamp): GroupProducer {
-		this.#open();
-		return fillOps.track(this.#state).createMetadata(start);
 	}
 
 	/**

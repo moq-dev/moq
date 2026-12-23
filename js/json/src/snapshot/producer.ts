@@ -1,7 +1,7 @@
 import type { Time } from "@moq/net";
 import * as Moq from "@moq/net";
 import { MAX_FRAME_BYTES } from "../limits.ts";
-import { frameTime, refreshTime } from "../time.ts";
+import { frameTime, noteEdit, refreshTime } from "../time.ts";
 
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -128,7 +128,10 @@ export class Producer<T> {
 		// stays the last one written, so a refresh restates that rather than the rejection.
 		this.#write(frame, at);
 		frame.commit();
-		if (this.#at === undefined || this.#at.isBefore(at)) this.#at = at;
+		if (this.#at === undefined || this.#at.isBefore(at)) {
+			this.#at = at;
+			noteEdit(this.#track, at);
+		}
 		// A deferred refresh waits for a key past the open group's, which this may be.
 		if (this.#deferred) this.#refresh(this.#track.demand().refresh.peek());
 	}

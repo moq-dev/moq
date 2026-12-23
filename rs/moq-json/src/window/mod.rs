@@ -103,20 +103,6 @@ mod test {
 		}
 	}
 
-	/// A clock that repeats or steps back still lands where a header opens after a cut.
-	#[test]
-	fn a_clock_stamp_passes_the_last_edit() {
-		let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
-		let (mut producer, _track) = producer_on(Config::default(), timed());
-		producer.push(&rec(0), at(100)).unwrap();
-		producer.push(&rec(1), at(110)).unwrap();
-		producer.cut().unwrap();
-		assert!(producer.push(&rec(2), at(105)).is_err());
-		let stamp = producer.at_or_after(at(105)).unwrap();
-		assert_eq!(stamp, at(111));
-		producer.push(&rec(2), stamp).unwrap();
-	}
-
 	/// Refused before the header's group is published, so the window carries on cleanly.
 	#[test]
 	fn a_timed_track_refuses_a_bare_publish() {

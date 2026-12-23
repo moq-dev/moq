@@ -170,15 +170,6 @@ class TrackProducer:
         """Serve fetches for groups that are not currently cached."""
         return TrackRequests(self._inner.requests())
 
-    def at_or_after(self, timestamp: Timestamp) -> Timestamp:
-        """``timestamp``, or the first tick after everything the track holds when a new group can't start there.
-
-        For groups stamped from a clock, which can be read twice in one tick or step back. The first
-        move logs a warning: a track that writes faster than it ticks needs a finer timescale. A
-        scale-less track, whose keys aren't times, is refused.
-        """
-        return Timestamp._from_ffi(self._inner.at_or_after(timestamp._ffi()))
-
     def append_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
         """Start the next group with its first frame; write more frames into it, then finish().
 

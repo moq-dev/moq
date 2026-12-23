@@ -2021,25 +2021,6 @@ test("lite-07 counts a resumed stream's first delta from the group's start", asy
 	}
 });
 
-// Lite-08 metadata may omit any suffix of a group's frames, so a reader resuming past what this copy
-// lists still learns where the group ends. Mirrors the Rust publisher.
-test("lite-08 metadata resumed past a short group still ends it", async () => {
-	const sub = await servedSubscription({
-		version: Version.DRAFT_08,
-		startGroup: 1000n,
-		startFrame: 3,
-		meta: true,
-	});
-	try {
-		const group = hooks.createEmpty(sub.track, 1000n);
-		for (const ms of [1000, 1033]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
-		group.finishAt(1100n);
-		expect(await sub.servedGroup()).toMatchObject({ key: 1000n, frameStart: 3, times: [], end: 1100n });
-	} finally {
-		await sub.close();
-	}
-});
-
 // A declared skip goes out as SUBSCRIBE_SKIP as soon as the publisher learns of it, even below a
 // group it serves. Mirrors the Rust `lite07_skips_a_declared_skip`.
 test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", async () => {

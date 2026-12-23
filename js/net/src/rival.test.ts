@@ -76,9 +76,7 @@ function fixture(budgets: Duration[] = [BUDGET]) {
 	/** Open each track's watch on its rival, as the judge does once its rival answered. */
 	const open = (feed = true) => {
 		for (const t of tracks) {
-			const subscriber = feed
-				? t.rival.broadcast.consume().timestamps("video").subscribe(live(t.budget))
-				: undefined;
+			const subscriber = feed ? t.rival.broadcast.consume().meta("video").subscribe(live(t.budget)) : undefined;
 			t.watch = new Watch(subscriber, t.budget, () => {});
 			const watch = t.watch;
 			cleanups.push(() => watch.close());

@@ -6,8 +6,7 @@ import { Encoder } from "../flate/encoder.ts";
 import { Producer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
-import { Timescale, Timestamp } from "../time.ts";
-import { Producer as TrackProducer } from "../track.ts";
+import { Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
 import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Varint from "../varint.ts";
@@ -321,28 +320,6 @@ test("a resumed lite-07 stream counts its first delta from the group's start", a
 	const fetched = streamOf([lite07(2, 7, 0, 10)], Version.DRAFT_07);
 	expect(((await fetched.decode(decode)) as WireFrame).timestamp?.value).toBe(2000);
 	expect(await fetched.decode(decode)).toEqual({ end: 2010n });
-});
-
-// Lite-08 metadata leads each record with its type, so a stream may end before any frame.
-test("a lite-08 metadata record names its type, not a length", async () => {
-	const read = async (...bytes: number[]) => {
-		const track = new TrackProducer("test", { timescale: Timescale(SCALE), maxAge: null });
-		hooks.metaTrack(track, "times");
-		const group = hooks.createEmpty(track, 10n);
-		return await readFrames(streamOf([Uint8Array.from(bytes)], Version.DRAFT_08), group, {
-			scale: SCALE,
-			lengthFirst: true,
-		});
-	};
-	expect(await read(0, 5)).toBe(15n);
-	expect(await read(1, 0, 5)).toBe(15n);
-	expect(await read(1, 1, 3, 0, 5)).toBe(18n);
-	for (const malformed of [
-		[2, 0, 5],
-		[1, 2, 3, 0, 5],
-	]) {
-		await expect(read(...malformed)).rejects.toMatchObject({ code: StreamCode.MalformedTrack });
-	}
 });
 
 // Lite-07 deltas are unsigned (non-decreasing, including zero ties), so GROUP_END counts from the

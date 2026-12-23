@@ -37,7 +37,6 @@ use tokio::sync::Semaphore;
 use crate::Error;
 use crate::catalog::Resolved;
 use crate::feed::{Feed, Item};
-use crate::warm;
 
 /// Cap on transcode pipelines a single rung builds concurrently for on-demand
 /// group fetches. Each pipeline holds a decoder + encoder session, and hardware
@@ -129,10 +128,6 @@ pub(crate) trait Media: Clone + Send + Sync + Sized + 'static {
 		None
 	}
 	fn start(&self, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self::Session, Error>;
-	/// Let go of a session whose rung waits for demand again, keeping what the next one can reuse.
-	fn park(session: Self::Session) -> impl Future<Output = ()> + Send {
-		async move { drop(session) }
-	}
 	fn item(
 		live: &mut Live<'_, Self>,
 		item: Item<<Self::Source as crate::feed::Source>::Frame>,
@@ -167,8 +162,6 @@ pub(crate) struct Video {
 	pub rendition: crate::active::Rendition,
 	/// Where a capped rung's frame grid is pinned, shared with every other session and fetch.
 	pub anchor: Anchor,
-	/// The encoder this rung keeps open between live sessions, when the transcoder warms them.
-	pub warm: Option<warm::Slot>,
 }
 
 impl Rung {
@@ -208,25 +201,15 @@ impl Rung {
 		Result<moq_video::encode::Sink, Error>,
 		Option<tokio::sync::OwnedSemaphorePermit>,
 	) {
-		let config = encoder_config(&self.media.transcode, &self.media.info, color);
+		let mut config = self.media.transcode.encoder(&self.media.info);
+		config.color = Some(color);
+		// Every source group boundary is a cut; the join is only a backstop
+		// against pathologically long source groups.
+		config.join = std::time::Duration::from_secs(8);
 		let (sink, session) =
 			crate::config::opening(session, async move { moq_video::encode::Sink::open(&config).await }).await;
 		(sink.map_err(Error::from), session)
 	}
-}
-
-/// The encoder configuration serving rung `info`, for frames in `color`.
-pub(crate) fn encoder_config(
-	transcode: &crate::Config,
-	info: &Resolved,
-	color: moq_video::Color,
-) -> moq_video::encode::Config {
-	let mut config = transcode.encoder(info);
-	config.color = Some(color);
-	// Every source group boundary is a cut; the join is only a backstop
-	// against pathologically long source groups.
-	config.join = std::time::Duration::from_secs(8);
-	config
 }
 
 /// `None` is a live group not claimed yet: it is created with its first encoded frame, so
@@ -574,9 +557,8 @@ async fn live<M: Media>(
 		if let Some(ended) = ended {
 			return Ok(ended);
 		}
-		// Releases the shared decode session, when this was the last rung.
-		drop(listener);
-		M::park(live.session).await;
+		// listener and encoder drop here, releasing the shared decode session
+		// (when this was the last rung) and the encoder.
 	}
 }
 
@@ -1045,19 +1027,10 @@ impl Media for Video {
 
 	fn start(&self, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self::Session, Error> {
 		Ok((
-			Encoder {
-				warm: self.warm.clone(),
-				..Encoder::new(permit)
-			},
+			Encoder::new(permit),
 			self.active.attach(&self.rendition),
 			Decimate::new(self.info.cadence, self.anchor.clone()),
 		))
-	}
-
-	async fn park((encoder, active, _): Self::Session) {
-		// Idle from here on, whatever becomes of its encoder.
-		drop(active);
-		encoder.park().await;
 	}
 
 	async fn item(live: &mut Live<'_, Self>, item: Item<Arc<moq_video::Frame>>) -> Result<(), Error> {
@@ -1479,8 +1452,6 @@ pub(crate) struct Encoder {
 	timing: VecDeque<(moq_net::Timestamp, Option<Instant>)>,
 	/// A cut asked for while no encoder was open, applied when one opens.
 	pending_cut: bool,
-	/// Where a live session takes its encoder from, and leaves it.
-	warm: Option<warm::Slot>,
 	/// This encoder's place in the session budget, taken by its owner before the first open
 	/// and kept across a reopen, which closes first. Declared last, so it is released only
 	/// once the encoder has dropped, and lent to each open, which hands it back.
@@ -1567,20 +1538,9 @@ impl Encoder {
 		let sink = match &mut self.open {
 			Some((sink, _)) => sink,
 			None => {
-				let idle = match &self.warm {
-					Some(warm) => warm.claim().await,
-					None => None,
-				};
-				let mut sink = match idle {
-					Some((sink, signalled)) if signalled == color => sink,
-					other => {
-						// Closed before its replacement opens, as on a switch.
-						drop(other);
-						let (sink, session) = rung.encode(color, self.session.take()).await;
-						self.session = session;
-						sink?
-					}
-				};
+				let (sink, session) = rung.encode(color, self.session.take()).await;
+				self.session = session;
+				let mut sink = sink?;
 				rung.media.rendition.opened(sink.applied());
 				// Cleared only once applied: a cut that fails is still owed to the next encoder.
 				if self.pending_cut {
@@ -1604,22 +1564,6 @@ impl Encoder {
 		match &mut self.open {
 			Some((sink, _)) => Ok(sink.receive()?.map(|frame| self.stamp(frame))),
 			None => Ok(None),
-		}
-	}
-
-	/// Leave the open encoder in the rung's slot, emptied for the next session, or close it.
-	async fn park(mut self) {
-		let (Some(warm), Some((mut sink, color))) = (self.warm.take(), self.open.take()) else {
-			return;
-		};
-		let emptied = async {
-			sink.flush().await?;
-			while sink.receive()?.is_some() {}
-			Ok::<_, moq_video::Error>(())
-		};
-		match emptied.await {
-			Ok(()) => drop(warm.park(sink, color)),
-			Err(err) => tracing::warn!(%err, "could not keep an encoder warm"),
 		}
 	}
 

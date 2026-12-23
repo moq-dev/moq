@@ -17,13 +17,17 @@ fn of(
 	Ok((start, scale, track.largest().map(|largest| largest.group)))
 }
 
-/// The start of a group placed at `timestamp` on `track`, and the timestamp to stamp its first
+/// The start of a group stamped at `timestamp` on `track`, and the timestamp to stamp its first
 /// frame with: `timestamp` in the track's timescale, or one unit past the newest start when it
 /// doesn't pass that.
 ///
-/// For media this module places deliberately. A write stamped from a clock takes
-/// [`at_or_after`](moq_net::track::Producer::at_or_after), which warns when it moves one.
-fn next(track: &moq_net::track::Producer, timestamp: moq_net::Timestamp) -> crate::Result<(u64, moq_net::Timestamp)> {
+/// For writes stamped from a clock rather than media, such as a catalog or a table revision, which
+/// can land twice in one unit of the track's timescale: the later one is stamped a unit later
+/// rather than refused.
+pub(crate) fn next(
+	track: &moq_net::track::Producer,
+	timestamp: moq_net::Timestamp,
+) -> crate::Result<(u64, moq_net::Timestamp)> {
 	match of(track, timestamp)? {
 		(start, scale, Some(newest)) if start.value() <= newest => {
 			let bumped = newest
@@ -35,6 +39,24 @@ fn next(track: &moq_net::track::Producer, timestamp: moq_net::Timestamp) -> crat
 		}
 		(start, _, _) => Ok((start.value(), timestamp)),
 	}
+}
+
+/// Like [`next`], also moving strictly past `frame` and at or past `ended`, so a clock reading
+/// behind media written ahead of it still opens a new group rather than landing inside the newest.
+pub(crate) fn next_after(
+	track: &moq_net::track::Producer,
+	timestamp: moq_net::Timestamp,
+	frame: Option<moq_net::Timestamp>,
+	ended: Option<moq_net::Timestamp>,
+) -> crate::Result<(u64, moq_net::Timestamp)> {
+	let (start, scale, _) = of(track, timestamp)?;
+	let floor = floor(track, frame, ended)?;
+	if start.value() < floor {
+		let at = moq_net::Timestamp::new(floor, scale)
+			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+		return next(track, at);
+	}
+	next(track, timestamp)
 }
 
 /// Place a resumed keyframe past the latest frame and marker, and at or past
@@ -52,13 +74,7 @@ pub(crate) fn resume(
 		let floor = moq_net::Timestamp::new(newest, scale).unwrap_or(start);
 		return Err(crate::container::TimestampRewind { timestamp, floor }.into());
 	}
-	let floor = floor(track, frame, ended)?;
-	if start.value() < floor {
-		let at = moq_net::Timestamp::new(floor, scale)
-			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
-		return next(track, at);
-	}
-	next(track, timestamp)
+	next_after(track, timestamp, frame, ended)
 }
 
 /// The first tick strictly past the newest frame and at or past the last declared end.

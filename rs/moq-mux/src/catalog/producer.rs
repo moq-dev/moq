@@ -487,8 +487,8 @@ impl<E: CatalogExt> Tracks<E> {
 					.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 			}
 		}
-		let at = self.hang_track.at_or_after(at)?;
-		Ok(self.msf_track.at_or_after(at)?)
+		let (_, at) = crate::start::next(&self.hang_track, at)?;
+		Ok(crate::start::next(&self.msf_track, at)?.1)
 	}
 
 	/// Emit the catalog to hang and MSF, stamped `at` or else [`next`](Self::next) on `clock`. Neither writes a
@@ -2542,7 +2542,7 @@ mod test {
 	}
 
 	/// A clock reading between the newest group's start and its latest frame, as one behind media
-	/// written ahead of it is, would be refused as a start, so it moves past that frame.
+	/// written ahead of it is, would land inside the open group, so it moves past that frame.
 	#[test]
 	fn a_clock_reading_passes_the_newest_groups_latest_frame() {
 		let _clock = crate::clock::mock();

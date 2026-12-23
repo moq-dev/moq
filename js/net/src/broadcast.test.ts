@@ -5,7 +5,7 @@ import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./
 import * as cache from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { Dropped, NotFound, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
+import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -1208,29 +1208,6 @@ test("abandoned requests leave the queue without consuming a pull", async () => 
 	const pending = handler.requestedTrack();
 	handler.close();
 	expect(await pending).toBeUndefined();
-	broadcast.close();
-});
-
-test("timestamp metadata groups open in any order, each at its first frame", async () => {
-	const broadcast = new BroadcastProducer();
-	broadcast.serveTimestamps();
-	using handler = broadcast.requests();
-	const reader = broadcast.consume().timestamps("video").subscribe();
-	const request = defined(await handler.requestedTrack());
-	const history = request.requests();
-	const track = request.accept({ timescale: Timescale.MILLI });
-	const at = (ms: number) => Timestamp.fromMillis(ms);
-	history.createMetadata(at(20)).finishAt(30n);
-	history.createMetadata(at(10)).finishAt(20n);
-	const group = defined(await reader.recvGroup());
-	expect([group.start, group.end]).toEqual([20n, 30n]);
-	// An append never goes back.
-	expect(() => track.appendMetadata(at(0))).toThrow(TimestampMismatch);
-	// A group starts at its first frame, checked here rather than on the wire.
-	expect(() => history.createMetadata(at(0)).writeTimestamp(at(1))).toThrow(TimestampMismatch);
-	expect(() => track.appendMetadata(at(40)).writeTimestamp(at(41))).toThrow(TimestampMismatch);
-	// Each kind of metadata track refuses the other's groups.
-	expect(() => history.createHeader({ timestamp: at(5), size: 3 })).toThrow();
 	broadcast.close();
 });
 

@@ -1354,8 +1354,6 @@ struct LanAuth {
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Options {
-	/// Select a source when the origin has no route.
-	pub resolver: Option<origin::Resolver>,
 	/// Session limits for ordinary client sessions.
 	pub client: crate::limits::Client,
 	/// Session and QUIC limits for authenticated peers and outbound cluster links.
@@ -2300,7 +2298,6 @@ impl Cluster {
 	/// cache governor.
 	pub fn new(options: Options) -> anyhow::Result<(Self, Driver)> {
 		let Options {
-			resolver,
 			config,
 			cache,
 			client,
@@ -2342,7 +2339,6 @@ impl Cluster {
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
-		origin_config.resolver = resolver;
 		origin_config.standby = config.standby;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		let inspection = driver.inspection();

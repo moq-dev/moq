@@ -204,7 +204,7 @@ async fn embedded_live_prefixes() {
 			}
 			routed(&relay.cluster.origin, "tenant/a/write").await;
 
-			let _token = if matches!(alpn, "moq-lite-07" | "moq-lite-08-wip") {
+			let _token = if matches!(alpn, "moq-lite-07") {
 				for change in ["root", "link", "hidden"] {
 					let mut invalid = grant("b");
 					match change {

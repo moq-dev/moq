@@ -100,10 +100,6 @@ class SnapshotProducer:
         """A watch-only handle to whether this track has subscribers."""
         return TrackDemand(self._inner.demand())
 
-    def at_or_after(self, timestamp: Timestamp) -> Timestamp:
-        """:meth:`moq.TrackProducer.at_or_after` on the track this took over, for an update stamped from a clock."""
-        return Timestamp._from_ffi(self._inner.at_or_after(timestamp._ffi()))
-
     def update(self, value: Any, timestamp: Timestamp) -> None:
         """Publish a new value at ``timestamp`` on the broadcast clock.
 
@@ -239,10 +235,6 @@ class WindowProducer:
     def demand(self) -> TrackDemand:
         """A watch-only handle to whether this track has subscribers."""
         return TrackDemand(self._inner.demand())
-
-    def at_or_after(self, timestamp: Timestamp) -> Timestamp:
-        """:meth:`moq.TrackProducer.at_or_after` on the track this took over, for an edit stamped from a clock."""
-        return Timestamp._from_ffi(self._inner.at_or_after(timestamp._ffi()))
 
     def push(self, value: Any, timestamp: Timestamp) -> None:
         """Append one record to the back of the window at ``timestamp`` on the broadcast clock."""

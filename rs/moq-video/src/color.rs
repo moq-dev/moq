@@ -130,7 +130,7 @@ impl Color {
 	/// Each field comes from the rendition's `color`, else a VP9 or AV1 codec string, else the
 	/// value [`infer`](Self::infer) guesses for the coded size. A rendition with none of them
 	/// gives `None`. A keyframe that signals its own space overrides it.
-	pub fn from_catalog(catalog: &VideoConfig) -> Option<Self> {
+	pub(crate) fn from_catalog(catalog: &VideoConfig) -> Option<Self> {
 		let coded = catalog
 			.coded_width
 			.zip(catalog.coded_height)

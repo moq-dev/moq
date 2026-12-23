@@ -150,7 +150,7 @@ impl Workers {
 			preferred_v4,
 			preferred_v6,
 			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
-			reset,
+			reset_secret,
 			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
@@ -228,7 +228,6 @@ impl Workers {
 			.collect();
 		let quic = quic.resolve();
 		let mut tls = serve.config(alpn)?;
-		let provider = tls.crypto_provider().clone();
 		if let Some(path) = &quic.keylog {
 			let tls = Arc::make_mut(&mut tls);
 			tls.key_log = Arc::new(moq_tokio::tls::KeyLog::open(path)?);
@@ -247,8 +246,10 @@ impl Workers {
 		let mut udp = moq_uring::udp::Config::default();
 		udp.gso = quic.gso.unwrap_or(true);
 
-		let reset_secret = reset
-			.read(&provider)
+		let reset_secret = reset_secret
+			.as_deref()
+			.map(moq_tokio::secret::Secret::read)
+			.transpose()
 			.context("invalid --listen-reset-secret")?
 			.map(|secret| *secret.as_bytes());
 

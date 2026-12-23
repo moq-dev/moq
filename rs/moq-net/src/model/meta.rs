@@ -1,10 +1,10 @@
 //! Metadata subscriptions: a track's group and frame progress without its payload.
 //!
 //! A metadata subscription is a subscription of its own beside any payload subscription to
-//! the same track, with its mode fixed for its life. [`broadcast::Consumer::meta`] reads each
-//! frame's timestamp and exact plain length, and [`broadcast::Consumer::timestamps`] its timestamp
-//! alone. Lite-07 carries both and lite-08 only timestamps. Where the upstream cannot supply the
-//! requested metadata, the reader shares the payload copy and drops its bytes.
+//! the same track, with its mode fixed for its life. Where the hop carries the mode (moq-lite-07),
+//! it travels upstream as a metadata subscription and no payload crosses that hop for it. Over
+//! an older version, which cannot carry the mode, it rides the track's payload subscription and
+//! drops the payload, so it never downloads the payload twice.
 //!
 //! A reader that wants the payload after all opens a payload subscription from the group it
 //! reached and skips to its first missing frame ([`group::Consumer::skip_to`]): nothing changes
@@ -15,39 +15,18 @@ use std::task::{Poll, ready};
 
 use crate::{Result, broadcast, frame, group, track};
 
-/// What a metadata copy can supply. A size-bearing reader cannot use a copy
-/// that carries only timestamps, even when both readers share a relay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Format {
-	Sizes,
-	Times,
-}
-
-/// One metadata frame. An absent size means the publisher sent only its timestamp.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub struct Frame {
-	/// The frame timestamp in the track's timescale.
-	pub timestamp: crate::Timestamp,
-	/// The exact plain byte length when available. An empty payload has size `Some(0)`.
-	pub size: Option<u64>,
-}
-
-/// A lazy handle to a track's metadata, from [`broadcast::Consumer::meta`] or
-/// [`broadcast::Consumer::timestamps`].
+/// A lazy handle to a track's metadata, from [`broadcast::Consumer::meta`].
 ///
 /// Like [`track::Consumer`], holding it requests nothing: only a [`Self::subscribe`] made from
 /// it is demand.
 #[derive(Clone)]
 pub struct Consumer {
 	inner: track::Consumer,
-	format: Format,
 }
 
 impl Consumer {
-	/// Read `inner`, which must be the copy a reader of `format` takes.
-	pub(super) fn new(inner: track::Consumer, format: Format) -> Self {
-		Self { inner, format }
+	pub(super) fn new(inner: track::Consumer) -> Self {
+		Self { inner }
 	}
 
 	/// The track name this handle is bound to.
@@ -57,7 +36,7 @@ impl Consumer {
 
 	/// Clear the stats scope for internal reads, as [`track::Consumer::unmetered`] does.
 	pub fn unmetered(self) -> Self {
-		Self::new(self.inner.unmetered(), self.format)
+		Self::new(self.inner.unmetered())
 	}
 
 	/// The broadcast this track belongs to, as reached through the handle it came from.
@@ -70,7 +49,6 @@ impl Consumer {
 	pub fn subscribe(&self, subscription: impl Into<Option<track::Subscription>>) -> kio::Pending<Subscribing> {
 		kio::Pending::new(Subscribing {
 			inner: self.inner.subscribe(subscription).into_inner(),
-			format: self.format,
 		})
 	}
 }
@@ -78,17 +56,13 @@ impl Consumer {
 /// The pollable state of a [`Consumer::subscribe`]; awaited via the [`kio::Pending`] wrapper.
 pub struct Subscribing {
 	inner: track::Subscribing,
-	format: Format,
 }
 
 impl Subscribing {
 	/// Poll until the publisher confirms the subscription, yielding the [`Subscriber`].
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<Subscriber>> {
 		let inner = ready!(self.inner.poll_ok(waiter))?;
-		Poll::Ready(Ok(Subscriber {
-			inner,
-			format: self.format,
-		}))
+		Poll::Ready(Ok(Subscriber { inner }))
 	}
 
 	/// Change the subscription preferences before (or after) it resolves; see
@@ -109,7 +83,6 @@ impl kio::Task for Subscribing {
 /// A live metadata subscription: [`track::Subscriber`] whose groups hold headers alone.
 pub struct Subscriber {
 	inner: track::Subscriber,
-	format: Format,
 }
 
 impl Subscriber {
@@ -137,7 +110,7 @@ impl Subscriber {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Group>>> {
 		let group = ready!(self.inner.poll_recv_group(waiter))?;
-		Poll::Ready(Ok(group.map(|group| Group::new(group, self.format))))
+		Poll::Ready(Ok(group.map(Group::new)))
 	}
 
 	/// The track's declared end, as [`track::Subscriber::poll_finished`] reports it.
@@ -156,7 +129,6 @@ impl Subscriber {
 	pub fn ordered(self) -> Ordered {
 		Ordered {
 			inner: self.inner.ordered(),
-			format: self.format,
 		}
 	}
 }
@@ -165,7 +137,6 @@ impl Subscriber {
 /// hold headers alone.
 pub struct Ordered {
 	inner: track::Ordered,
-	format: Format,
 }
 
 /// What [`Ordered::poll_next_item`] returns next, as [`track::Item`] does.
@@ -189,8 +160,7 @@ impl Ordered {
 	/// The next group in key order, passing over gaps as [`track::Ordered::poll_next_group`] does.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Group>>> {
-		let group = ready!(self.inner.poll_next_group(waiter))?;
-		Poll::Ready(Ok(group.map(|group| Group::new(group, self.format))))
+		self.inner.poll_next_group(waiter).map_ok(|group| group.map(Group::new))
 	}
 
 	/// Whether the publisher declared this entire range skipped, as [`track::Ordered::is_skipped`] reports.
@@ -230,7 +200,7 @@ impl Ordered {
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
 		let item = ready!(self.inner.poll_next_item(waiter))?;
 		Poll::Ready(Ok(item.map(|item| match item {
-			track::Item::Group(group) => Item::Group(Group::new(group, self.format)),
+			track::Item::Group(group) => Item::Group(Group::new(group)),
 			track::Item::Gap { range, error, landed } => Item::Gap { range, error, landed },
 		})))
 	}
@@ -253,7 +223,6 @@ impl Ordered {
 #[derive(Clone)]
 pub struct Group {
 	inner: group::Consumer,
-	format: Format,
 	// A route may close without GROUP_END while this reader still has unread headers.
 	finishing: Option<Box<group::Consumer>>,
 }
@@ -267,12 +236,11 @@ impl Deref for Group {
 }
 
 impl Group {
-	fn new(inner: group::Consumer, format: Format) -> Self {
+	fn new(inner: group::Consumer) -> Self {
 		// Stored slices carry each frame's plain size beside them, so a header read neither
 		// waits for nor inflates a compressed frame.
 		Self {
 			inner: inner.compressed(),
-			format,
 			finishing: None,
 		}
 	}
@@ -306,38 +274,17 @@ impl Group {
 		}
 	}
 
-	/// The next frame's timing and its plain size when available, or `None` at the group end.
+	/// The next frame's header: its timestamp and declared plain size, without its payload.
+	///
+	/// Returns `None` once the group ends. A real empty frame reads as size 0.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Frame>>> {
+	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
 		self.inner.poll_next_header(waiter).map_ok(|header| {
-			header.map(|header| Frame {
-				size: self
-					.inner
-					.has_sizes()
-					.then_some(header.inflated.unwrap_or(header.info.size)),
+			header.map(|header| frame::Info {
+				size: header.inflated.unwrap_or(header.info.size),
 				timestamp: header.info.timestamp,
 			})
 		})
-	}
-
-	/// The next frame's timestamp and exact plain size, or `None` at the group end.
-	/// A group from [`broadcast::Consumer::timestamps`] returns
-	/// [`crate::StreamError::NotSupported`], as its publisher may not know sizes: read it with
-	/// [`Self::poll_next_frame`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
-		const UNSIZED: crate::Error = crate::Error::Stream(crate::StreamError::NotSupported);
-		// Refused whatever this copy holds, so a reader never works on one peer's version alone.
-		if self.format == Format::Times {
-			return Poll::Ready(Err(UNSIZED));
-		}
-		let Some(frame) = ready!(self.poll_next_frame(waiter))? else {
-			return Poll::Ready(Ok(None));
-		};
-		Poll::Ready(Ok(Some(frame::Info {
-			timestamp: frame.timestamp,
-			size: frame.size.ok_or(UNSIZED)?,
-		})))
 	}
 }
 

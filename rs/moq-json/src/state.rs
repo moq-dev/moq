@@ -217,11 +217,6 @@ impl Rolling {
 		Ok(self.track.info().rescale(timestamp)?)
 	}
 
-	/// [`moq_net::track::Producer::at_or_after`] on this track.
-	pub(crate) fn at_or_after(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
-		Ok(self.track.at_or_after(timestamp)?)
-	}
-
 	/// Write one encoded frame at a timestamp already [rescaled](Self::rescale) to the track,
 	/// rolling a group when `keyframe` is true.
 	pub(crate) fn write(&mut self, timestamp: moq_net::Timestamp, keyframe: bool, payload: bytes::Bytes) -> Result<()> {

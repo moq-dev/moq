@@ -102,7 +102,6 @@ impl Follow {
 /// Each identity serving one path, handed out as it takes over. Created by
 /// [`Consumer::follow`](crate::origin::Consumer::follow).
 pub struct Following {
-	resolver: Option<(super::origin_impl::Watch, u64)>,
 	consumer: Consumer,
 	path: Path,
 	/// The only identity handed out, if pinned.
@@ -149,14 +148,12 @@ enum Handed {
 
 impl Following {
 	pub(super) fn new(consumer: Consumer, path: Path, identity: Option<Identity>, follow: Follow) -> Self {
-		let resolver = consumer.resolver_watch(&path);
 		Self {
-			unseen: resolver.is_some(),
-			resolver,
 			consumer,
 			path,
 			identity,
 			follow,
+			unseen: false,
 			resolving: None,
 			last: None,
 			handed: Handed::Initial,
@@ -198,22 +195,6 @@ impl Following {
 			// so it starts over.
 			if self.settle(waiter)? {
 				self.resolving = None;
-			}
-			if let Some((watch, seen)) = &mut self.resolver
-				&& self.follow.serving().is_none()
-			{
-				if watch.poll_reroute(waiter, seen).is_ready() {
-					self.unseen = true;
-				}
-				if let Some(last) = &self.last
-					&& last.broadcast.poll_closed(waiter).is_ready()
-					&& !last.broadcast.retired()
-				{
-					// The front could only ask for its own identity. An unpinned
-					// follower can now discover a replacement recording.
-					self.unseen |= self.identity.is_none();
-					self.end();
-				}
 			}
 			// Report an end before whatever serves next, so a reader drops the old broadcast first.
 			if self.handed == Handed::Ended {
@@ -344,7 +325,7 @@ impl Following {
 				kind: RouteKind::End | RouteKind::Offline,
 				..
 			} => {
-				self.unseen = self.resolver.is_some();
+				self.unseen = false;
 				self.end();
 			}
 			// After a refusal, another route may answer what the last one refused.

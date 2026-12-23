@@ -10,7 +10,7 @@ use crate::consumer::{MoqBroadcastConsumer, MoqGroupConsumer, MoqOrder, MoqSubsc
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Polled};
-use crate::media::{MoqFrame, MoqTimestamp};
+use crate::media::MoqFrame;
 
 /// A location within a track, mirroring [`moq_net::track::Position`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1138,19 +1138,6 @@ impl MoqTrackProducer {
 		let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
 		let track = raw.subscribe(subscription);
 		Ok(Arc::new(MoqTrackConsumer::new(track, Background::default())))
-	}
-
-	/// `timestamp`, or the first tick after everything this track holds when the next group could
-	/// not start there, for a caller stamping groups from a clock.
-	///
-	/// A timestamp that fits comes back unchanged. One that is moved comes back in the track's
-	/// timescale, and the first move logs a warning: a track that writes faster than it ticks needs
-	/// a finer timescale. An untimed track, or a timestamp that doesn't match the track, is refused
-	/// with [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
-	pub fn at_or_after(&self, timestamp: MoqTimestamp) -> Result<MoqTimestamp, MoqError> {
-		let timestamp = timestamp.try_into()?;
-		let mut phase = self.phase.lock().unwrap();
-		Ok(phase.raw()?.at_or_after(timestamp)?.into())
 	}
 
 	/// Append the next group, whose first frame is `frame`, returning a producer for writing the

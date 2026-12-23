@@ -231,8 +231,6 @@ subscriber waits. `.cut()` draws a group boundary; `.finish()` ends the import.
 `moq.json.StreamProducer.append(value, timestamp)`, and
 `moq.json.WindowProducer.push(value, timestamp)` / `.pop(count, timestamp)` require a capture time
 on the broadcast clock, read with `media.CatalogProducer.now()`, so their track needs a `timescale`.
-Pass a reading through the snapshot or window producer's `at_or_after()` (or a `TrackProducer`'s) so
-two writes in one tick don't collide.
 A window keeps a sliding run of records a reader can join at any point,
 and `.cut()` ends its open group so the next edit opens one restating the window; the catalog has
 no window mode, so `WindowProducer` takes only the track.

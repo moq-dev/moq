@@ -84,7 +84,6 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		media: Video {
 			rendition: active.rendition(&info),
 			anchor: Default::default(),
-			warm: None,
 			info,
 			config,
 			transcode: crate::Config {

@@ -127,8 +127,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the work-in-progress
-	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
+	/// By default, the server accepts every supported version except the partial
+	/// `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -146,7 +146,6 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
-			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -290,43 +289,22 @@ pub struct Reset {
 	pub secret: Option<std::path::PathBuf>,
 
 	/// The role of this listener among those configured with the same secret, or `None`
-	/// for the secret's own key.
-	///
-	/// Each label derives its own key, so a listener resets only the connections of
-	/// listeners sharing both its secret and its label. Changing the label changes the
-	/// key, as changing the secret does.
+	/// for the secret's own key. Exposed via the private `_relay` feature for
+	/// `moq-relay`'s cluster listener.
+	#[cfg(any(feature = "_relay", test))]
 	#[usage(skip)]
 	#[serde(skip)]
 	pub label: Option<String>,
 }
 
-impl Reset {
-	/// Read the secret for this listener's role, or `None` when no file is configured.
-	///
-	/// Without a [`label`](Self::label) this is the file's secret unchanged. With one it
-	/// is derived from both with `provider`'s HKDF-SHA256.
-	pub fn read(
-		&self,
-		provider: &crate::crypto::Provider,
-	) -> Result<Option<crate::secret::Secret>, crate::secret::Error> {
-		let Some(path) = &self.secret else {
-			return Ok(None);
-		};
-		let secret = crate::secret::Secret::read(path)?;
-		Ok(Some(match &self.label {
-			Some(label) => secret.derive(provider, label)?,
-			None => secret,
-		}))
-	}
-}
-
 impl std::fmt::Debug for Reset {
 	/// Redact an inline key: the relay traces its whole resolved config.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Reset")
-			.field("secret", &self.secret.as_deref().map(crate::secret::Redacted))
-			.field("label", &self.label)
-			.finish()
+		let mut s = f.debug_struct("Reset");
+		s.field("secret", &self.secret.as_deref().map(crate::secret::Redacted));
+		#[cfg(any(feature = "_relay", test))]
+		s.field("label", &self.label);
+		s.finish()
 	}
 }
 
@@ -353,10 +331,7 @@ pub struct Resolved {
 	pub preferred_v6: Option<std::net::SocketAddrV6>,
 	/// The QUIC-LB connection-ID encoding.
 	pub lb: LoadBalancer,
-	/// The secret and role the stateless reset key is derived from; see [`Reset::read`].
-	pub reset: Reset,
 	/// The file the stateless reset key is derived from.
-	#[deprecated(note = "use `reset`, whose `label` also selects the key")]
 	pub reset_secret: Option<std::path::PathBuf>,
 }
 
@@ -654,7 +629,9 @@ impl Config {
 			preferred_v4,
 			preferred_v6,
 			lb,
-			reset,
+			reset: Reset {
+				secret: reset_secret, ..
+			},
 			// Served by `Server` on the caller's runtime, never by a QUIC listener.
 			tcp: _,
 			#[cfg(unix)]
@@ -667,7 +644,6 @@ impl Config {
 				pre_handshake: _,
 		} = self;
 
-		#[expect(deprecated, reason = "still filled in for runtimes that read `reset_secret`")]
 		Ok(Resolved {
 			bind: bind.clone(),
 			versions: self.versions(),
@@ -677,8 +653,7 @@ impl Config {
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
 			lb: lb.clone(),
-			reset: reset.clone(),
-			reset_secret: reset.secret.clone(),
+			reset_secret: reset_secret.clone(),
 		})
 	}
 

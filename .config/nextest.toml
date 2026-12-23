@@ -60,7 +60,7 @@ test-group = "nvenc"
 threads-required = 6
 
 [[profile.default.overrides]]
-filter = "test(/::nvidia::(vulkan_cuda_(convert_resize_encode|auto_external_encode)|live_multi_rung_hardware|live_warm_pooled_hardware)$/)"
+filter = "test(/::nvidia::(vulkan_cuda_(convert_resize_encode|auto_external_encode)|live_multi_rung_hardware)$/)"
 test-group = "nvenc"
 threads-required = 2
 

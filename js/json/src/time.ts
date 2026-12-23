@@ -19,14 +19,29 @@ function startsPast(track: Moq.Track.Producer, at: Moq.Time.Timestamp): boolean 
 	return BigInt(Moq.Time.floorAt(at, scale)) > largest.group;
 }
 
+// Track.largest() gives a frame ordinal, so retain the timestamp of the latest JSON edit
+// for callers that ask for a clock stamp before knowing whether the encoder will roll.
+const edits = new WeakMap<Moq.Track.Producer, Moq.Time.Timestamp>();
+
+/** Record a successful snapshot or window edit for the next clock-stamped write. @internal */
+export function noteEdit(track: Moq.Track.Producer, at: Moq.Time.Timestamp): void {
+	if (at.scale !== undefined) edits.set(track, at);
+}
+
 /**
- * `at`, or the first tick after everything `track` holds: {@link Moq.Track.Producer.atOrAfter}, but
- * leaving a scale-less key, or a write before the track's timescale is known, unchanged.
- *
- * @deprecated Use `track.atOrAfter(at)`.
+ * `at`, moved past the latest group start and JSON edit in track ticks when necessary.
+ * Use this for clock-stamped updates that may open a new group in the same tick as a delta.
+ * Leaves scale-less keys and writes before the track's timescale is known unchanged.
  */
 export function next(track: Moq.Track.Producer, at: Moq.Time.Timestamp): Moq.Time.Timestamp {
-	return track.timescale && at.scale !== undefined ? track.atOrAfter(at) : at;
+	const largest = track.largest();
+	const scale = track.timescale;
+	if (largest === undefined || !scale || at.scale === undefined) return at;
+	const edit = edits.get(track);
+	const tick = edit && BigInt(Moq.Time.floorAt(edit, scale));
+	const latest = tick !== undefined && tick > largest.group ? tick : largest.group;
+	if (BigInt(Moq.Time.floorAt(at, scale)) > latest) return at;
+	return new Moq.Time.Timestamp(Number(latest + 1n), scale);
 }
 
 /** A timed edit occupies its tick, while a scale-less op leaves the new key free. */
