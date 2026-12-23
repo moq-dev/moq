@@ -17,6 +17,7 @@ Steps:
 - Bridge `moq-lite-08-wip` edge sessions into `kixel_net::route::Node` alongside `kixel-00-wip`, `moq-lite-07`, and `moq-transport` in `rs/moq-net`, and clearly mark the `moq-lite-07` routing bridge as a temporary `0.22` -> `0.23` migration shim for deletion on the next bump after `0.23`.
 - Clean up the `0.22.x` additive `kixel-net` routing workaround now that `phase = "breaking"` is open: mark `kixel_net::route::node::Attr` `#[non_exhaustive]` and decide whether [`kixel_net::link`](/rs/kixel-net/src/link/mod.rs) keeps one `route::Node` per service or folds them into one service-keyed `Node`.
 - Flip `rs/moq-relay`'s `[kixel]` default to enabled (cluster peer dials offering `kixel-00-wip` first with `moq-lite-07` fallback; edge listeners accepting `kixel-00-wip`, `moq-lite-08-wip`, `moq-lite-07`, and `moq-transport` on the same port). Graduate any `_relay`-gated `moq-tokio` transport-boundary Kixel hooks to their final `0.23` public API if external embedders need them.
+- Once `[kixel]` defaults to on so default `fault_schedules` (`rs/moq-relay/tests/integration/fault_schedules/world.rs:429-433`) runs `kixel-00-wip`, delete the `#13406` `KNOWN` entry (`"a routing loop across three relays ends with its routes"` at `rs/moq-relay/tests/integration/fault_schedules.rs:106-109`, merged in [moq-dev/moq#13416](https://github.com/moq-dev/moq/pull/13416)) and the `Tables::ringed` carve-out (`rs/moq-relay/tests/integration/fault_schedules.rs:169-174` and `rs/moq-relay/tests/integration/fault_schedules/world.rs:92-136`), and verify `MOQ_FAULT_SEED=1 MOQ_FAULT_CASE=1365 MOQ_FAULT_CASES=1 just test fault-schedules` passes under default config.
 - Verify mixed `0.22` (`moq-lite-07`) <-> `0.23` (`kixel-00-wip` falling back to `moq-lite-07`) relay clusters with multi-hop failover, `moq-lite-08-wip` edge clients, gossip-free regional/manual custom routing over `moq-lite-08-wip`, and Rust<->JS interop. Run `just check`, `just drafts check`, and `just test interop --all`.
 
 Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` first with `moq-lite-07` fallback), `moq-net` / `@moq/net` `moq-lite-08-wip` version support, `#[non_exhaustive]` `kixel_net::route::node::Attr` + consolidated multi-service `route::Node`, and graduated `moq-tokio` Kixel transport hooks if exposed. Wire: new `moq-lite-08-wip` draft and default cluster ALPN promotion to `kixel-00-wip`.
@@ -25,6 +26,10 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 
 - [Run hop-by-hop MoQ as a kixel-00-wip service on opt-in 0.22.x relays](/quest/0.22.x/kixel-net/moq-service.md) - provides the `kixel-00-wip` MoQ service and `[kixel]` relay plumbing
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - ensures Rust and JS `@moq/net` / `@kixel/net` interop before promoting defaults
+
+## Closes
+
+- [#13406](https://github.com/moq-dev/moq/issues/13406)
 
 ## Related
 
