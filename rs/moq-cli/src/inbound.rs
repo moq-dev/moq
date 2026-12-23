@@ -18,11 +18,13 @@ use std::time::Duration;
 
 use moq_net::bandwidth::{self, Rate};
 
-/// How often a session is checked for media.
-const WINDOW: Duration = Duration::from_secs(2);
+/// How often a session is checked for media. Two checks in a row must agree to change whether it
+/// counts, so the one catalog that a rendition switching off sends never makes a paused session
+/// count, which would switch it back on.
+const WINDOW: Duration = Duration::from_secs(1);
 /// The least bytes a session carrying media sends in a [`WINDOW`]: below the packet overhead of
-/// the lightest audio, above what keep-alives and an occasional catalog add up to.
-const MEDIA: u64 = 2_000;
+/// the lightest audio, above what keep-alives add up to.
+const MEDIA: u64 = 1_000;
 
 /// Mirrors the live inbound sessions' send estimates into one allocator.
 #[derive(Clone)]
@@ -80,6 +82,7 @@ impl Inbound {
 			source: None,
 			rate: None,
 			active: true,
+			media: true,
 			sent: None,
 		};
 		loop {
@@ -105,9 +108,11 @@ struct Follower {
 	source: Option<bandwidth::Consumer>,
 	/// The latest estimate from `source`, `None` while it has none.
 	rate: Option<Rate>,
-	/// Whether the session carried media over the last [`WINDOW`]. One that just joined counts,
+	/// Whether the session counts, as one carrying media does. One that just joined counts too,
 	/// as its handshake measured the path.
 	active: bool,
+	/// Whether the session carried media over the last [`WINDOW`].
+	media: bool,
 	/// What the session had sent when last checked, `None` on a transport that can't tell.
 	sent: Option<u64>,
 }
@@ -149,6 +154,7 @@ impl Follower {
 	fn stop(&mut self) {
 		self.source = None;
 		self.active = true;
+		self.media = true;
 		self.sent = None;
 		self.set(None);
 	}
@@ -161,14 +167,15 @@ impl Follower {
 
 	/// Check for media once a [`WINDOW`], given the session's total `sent`.
 	fn measure(&mut self, sent: Option<u64>) {
-		let active = match self.sent.zip(sent) {
+		let media = match self.sent.zip(sent) {
 			Some((before, sent)) => sent.saturating_sub(before) >= MEDIA,
 			None => true,
 		};
 		self.sent = sent;
-		if self.active != active {
-			tracing::debug!(session = self.id, active, "counting an inbound send estimate");
-			self.active = active;
+		let agreed = std::mem::replace(&mut self.media, media) == media;
+		if agreed && self.active != media {
+			tracing::debug!(session = self.id, active = media, "counting an inbound send estimate");
+			self.active = media;
 			self.publish();
 		}
 	}

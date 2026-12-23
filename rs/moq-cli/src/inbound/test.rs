@@ -16,6 +16,7 @@ fn follower(inbound: &Inbound) -> Follower {
 		source: None,
 		rate: None,
 		active: true,
+		media: true,
 		sent: None,
 	}
 }
@@ -53,25 +54,41 @@ fn a_paused_session_stops_counting() {
 	fast.set(Some(Rate::from_bps(8_000_000)));
 	slow.set(Some(Rate::from_bps(1_000_000)));
 
-	// The totals each has sent, a window apart: keep-alives or media.
-	fast.measure(Some(100_000));
-	slow.measure(Some(100_000));
+	let mut sent = 100_000;
+	fast.measure(Some(sent));
 	assert_eq!(estimate.peek(), Some(Rate::from_bps(8_000_000)), "both just joined");
-	fast.measure(Some(100_200));
-	slow.measure(Some(104_000));
-	assert_eq!(estimate.peek(), Some(Rate::from_bps(1_000_000)));
-	slow.measure(Some(104_200));
-	assert_eq!(estimate.peek(), None, "nothing is measured");
-	fast.measure(Some(104_200));
-	assert_eq!(estimate.peek(), Some(Rate::from_bps(8_000_000)), "it resumed");
+	// What the fast one sends in each window: keep-alives, a large catalog, or media.
+	let mut windows = |bytes: &[u64]| {
+		for bytes in bytes {
+			sent += bytes;
+			fast.measure(Some(sent));
+		}
+		estimate.peek()
+	};
+	assert_eq!(windows(&[100, 100]), Some(Rate::from_bps(1_000_000)));
+	assert_eq!(
+		windows(&[9_000, 100, 9_000, 100]),
+		Some(Rate::from_bps(1_000_000)),
+		"only catalogs"
+	);
+	assert_eq!(windows(&[4_000, 4_000]), Some(Rate::from_bps(8_000_000)), "it resumed");
+	assert_eq!(
+		windows(&[100, 4_000]),
+		Some(Rate::from_bps(8_000_000)),
+		"a gap is no pause"
+	);
+	assert_eq!(windows(&[100, 100]), Some(Rate::from_bps(1_000_000)));
 
+	for total in [0, 100, 200] {
+		slow.measure(Some(total));
+	}
+	assert_eq!(estimate.peek(), None, "nothing is measured");
 	// Traffic from while nothing read the estimate says nothing about the next window.
 	slow.stop();
-	fast.stop();
-	assert_eq!(estimate.peek(), None);
 	slow.set(Some(Rate::from_bps(1_000_000)));
-	slow.measure(Some(200_000));
-	slow.measure(Some(200_200));
+	for total in [200_000, 200_100, 200_200] {
+		slow.measure(Some(total));
+	}
 	assert_eq!(estimate.peek(), None, "it only sent keep-alives");
 }
 
