@@ -1614,6 +1614,20 @@ impl Subscriber {
 		}
 	}
 
+	/// The keys below `below` a fill here refused, which a front's ordered read is about to pass:
+	/// the live feed may still deliver one, so [`Self::take_queued_drops`] names none of them.
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => match &cursor.misses {
+				Some(misses) => (misses.refused().overlapping(&(0..below)))
+					.map(|run| run.start..run.end.min(below))
+					.collect(),
+				None => Vec::new(),
+			},
+			Inner::Resume(resume, _) => resume.refused_below(below),
+		}
+	}
+
 	/// Whether this subscriber reads the track's own publisher's copy, which holds every group
 	/// it produced and still keeps, so a range resolved here is what the source answers.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]

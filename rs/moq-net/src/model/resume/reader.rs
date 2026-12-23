@@ -1995,10 +1995,33 @@ impl Reader {
 				given_up.push((run, hole, received));
 			}
 		}
+		// What a backfill of the serving route gave up, that route's own feed never names: it
+		// starts above. The read passes those keys, so no copy still feeding them delivers one.
+		let skipped = self.skipped_in(0..below, &kio::Waiter::noop());
+		let mut refused = RangeSet::new();
+		for copy in (self.copies.iter_mut()).filter(|copy| copy.fills && Some(copy.generation) == serving) {
+			let Sub::Ready(sub) = &mut copy.sub else { continue };
+			let route_failed = sub.route_failed();
+			let passed = (sub.refused_below(below).iter())
+				.flat_map(|run| skipped.gaps(run))
+				.map(|run| (run, track::Hole::Drop))
+				.collect::<Vec<_>>();
+			for (run, hole) in passed.into_iter().chain(sub.take_queued_drops(below)) {
+				if hole == track::Hole::Drop && route_failed {
+					continue;
+				}
+				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+				refused.insert(run.clone());
+				given_up.push((run, hole, received));
+			}
+		}
 		for (run, hole, received) in given_up {
 			self.insert_drop(run, hole, received);
 		}
-		let feeding = self.feeding();
+		let mut feeding = self.feeding();
+		for run in refused.iter() {
+			feeding.remove(run.clone());
+		}
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
 		let budget = self.budget().clamped(bound);
 		let (start, end) = self.groups;

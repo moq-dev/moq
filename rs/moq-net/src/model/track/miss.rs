@@ -601,6 +601,11 @@ impl Misses {
 		self.wanted.iter().next().map(|run| run.start)
 	}
 
+	/// The keys a fill refused that the live feed may still deliver, so are not given up yet.
+	pub fn refused(&self) -> &RangeSet<u64> {
+		&self.refused
+	}
+
 	/// Everything given up so far, for a drop cursor created after.
 	pub fn given_up(&self) -> &RangeSet<u64> {
 		&self.given_up

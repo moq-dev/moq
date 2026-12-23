@@ -741,6 +741,22 @@ impl Subscriber {
 		reader.poll_drop(record, key_order, probe, waiter)
 	}
 
+	/// The keys below `below` a fill of the serving route refused; see
+	/// [`track::Subscriber::refused_below`].
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<std::ops::Range<u64>> {
+		let reader = self.reader();
+		(reader
+			.copies
+			.iter()
+			.filter(|copy| Some(copy.generation) == reader.generation))
+		.filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => Some(sub.refused_below(below)),
+			Sub::Pending(_) => None,
+		})
+		.flatten()
+		.collect()
+	}
+
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
 	pub(in super::super) fn take_drops_below(
 		&mut self,

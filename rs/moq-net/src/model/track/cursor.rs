@@ -648,6 +648,8 @@ pub(super) struct Cursor {
 	pub(super) next_key: u64,
 	/// The absolute arrival index [`Self::late`] has read up to.
 	pub(super) late: usize,
+	/// The keys [`Self::late`] read that the reader has yet to pass.
+	pub(super) unpassed: BTreeSet<u64>,
 	/// Exclusive upper key bound for `next_group` and `recv_group`. `None` means no
 	/// cap. Set by `set_range`;
 	/// can be raised, lowered, or unset at any time. Groups at or past the cap stay in
@@ -1422,6 +1424,7 @@ impl Cursor {
 			index: 0,
 			next_key: 0,
 			late: 0,
+			unpassed: BTreeSet::new(),
 			end_key: None,
 			// Uncapped, the servable groups are the window's.
 			servable: published.servable.clone(),
@@ -1565,20 +1568,19 @@ impl Cursor {
 		next
 	}
 
-	/// The keys that landed in this cursor's window since it last looked, below `below`: a key
-	/// cursor already read past them, so it never hands them out.
+	/// The keys that landed in this cursor's window and `below` has passed since it last looked: a
+	/// key cursor already read past them, so it never hands them out. One landed at or above
+	/// `below` is kept until passed, since a front may hold its reader below it across a switch.
 	pub(super) fn late(&mut self, below: u64) -> Vec<u64> {
-		let state = self.state.read();
-		let from = self.late;
-		self.late = state.data.next_arrival;
-		// Nothing lies below key 0, so there is nothing to walk.
-		if below == 0 {
-			return Vec::new();
+		{
+			let state = self.state.read();
+			self.unpassed
+				.extend(state.arrivals_from(self.late).map(|entry| entry.key));
+			self.late = state.data.next_arrival;
 		}
-		state
-			.arrivals_from(from)
-			.map(|entry| entry.key)
-			.filter(|key| *key < below && self.filter.window.contains(*key))
+		let ahead = self.unpassed.split_off(&below);
+		(std::mem::replace(&mut self.unpassed, ahead).into_iter())
+			.filter(|key| self.filter.window.contains(*key))
 			.collect()
 	}
 
