@@ -716,6 +716,32 @@ async fn a_pending_subscription_keeps_the_line_serving() {
 	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
 }
 
+/// A line whose rendition references a broadcast nothing announces ends with the catalog, so it
+/// never holds the peer's session open, but waits for the broadcast until then.
+#[tokio::test(start_paused = true)]
+async fn an_unannounced_reference_ends_with_the_catalog() {
+	let origin = produce_origin();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.broadcast = Some(Relative::new("source").unwrap());
+	let _video = video(&mut broadcast, &mut catalog, "remote", config);
+
+	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
+		.await
+		.unwrap();
+	let mut writes = egress.take_writes();
+	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
+	idle(&mut writes).await;
+
+	catalog.finish().unwrap();
+	egress.end();
+	let end = kio::clock::timeout(Duration::from_secs(1), writes.recv(true))
+		.await
+		.expect("the line outlived its catalog");
+	assert!(end.is_none());
+}
+
 /// An idle line ends with its session rather than holding its subscription.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_an_idle_line() {

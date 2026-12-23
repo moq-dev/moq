@@ -557,7 +557,7 @@ impl Broadcaster {
 
 	/// Ready once the [master playlist](Self::master_playlist) can list the enabled, non-refused
 	/// renditions and every include has settled its catalog and broadcast bindings. An offline
-	/// include waits for an announcement only if nothing else can be listed. Players keep their
+	/// include or referenced broadcast waits for an announcement only if nothing else can be listed. Players keep their
 	/// first master, so serve it once ready or after a bounded wait chosen by the caller.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -565,7 +565,7 @@ impl Broadcaster {
 		let Some(include) = &self.include else { return own };
 		// The root watcher installs its includes before publishing the first rendition set.
 		ready!(self.renditions.poll_catalogued(waiter));
-		let listable = self.renditions.listable();
+		let listable = self.renditions.listable(waiter);
 		if ready!(include.poll_advertised(waiter, listable)) && !listable {
 			return Poll::Ready(());
 		}
@@ -796,16 +796,21 @@ impl Broadcaster {
 
 	/// Resolve once the broadcast has something the DASH manifest lists (its first complete
 	/// segment, or an already-ended track); a reconfigured rendition's predecessor's segments
-	/// don't count. Renditions start their segments together, so the first rendition's readiness
-	/// stands in for the broadcast's. Bounding the wait is the caller's policy.
+	/// don't count. Renditions start their segments together, so the readiness of the first
+	/// rendition that can be served stands in for the broadcast's. Bounding the wait is the caller's policy.
 	#[cfg_attr(
 		not(feature = "server"),
 		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub(crate) async fn represented(&self) {
-		if let Some(rendition) = self.renditions.snapshot().into_iter().next() {
-			kio::wait(|waiter| rendition.poll_represented(waiter)).await;
-		}
+		let renditions = self.renditions.snapshot();
+		kio::wait(
+			|waiter| match renditions.iter().find(|rendition| rendition.poll_servable(waiter)) {
+				Some(rendition) => rendition.poll_represented(waiter),
+				None => Poll::Ready(()),
+			},
+		)
+		.await;
 	}
 
 	#[cfg(any(feature = "server", test))]

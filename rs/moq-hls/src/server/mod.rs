@@ -38,6 +38,12 @@
 //! prefixes every segment file with it (`seg/{generation}.{tag}.{segment}.m4s`), and
 //! refuses segment URLs carrying any other.
 //!
+//! A request reaches only broadcasts on the origin given to [`Server::new`]. What a served
+//! broadcast's catalog names in other broadcasts, as a rendition's `broadcast` reference or an
+//! `include` entry, resolves through [`Config::references`] instead and is served under the
+//! broadcast that names it. A reference it can't reach is left out, and its path
+//! logged.
+//!
 //! Every request is served. To gate access, wrap [`Server::router`] in your own
 //! [`axum`] middleware. It runs before routing, so a rejected request never reaches
 //! the origin, but it also sees the raw request URI rather than the path segments
@@ -106,7 +112,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_GRACE: Duration = Duration::from_secs(30);
 
 /// How a [`Server`] serves.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct Config {
 	/// The export each broadcaster runs.
@@ -115,11 +121,33 @@ pub struct Config {
 	/// before subscribing to anything. A session mints an identity for one announcement on one
 	/// hop, so each server behind one name would list different URLs for it.
 	pub named: bool,
+	/// Where a served catalog's `broadcast` references and `include` entries resolve, defaulting
+	/// to the served origin. References are relative to the catalog's path, so this must have the
+	/// served origin's [root](moq_net::origin::Consumer::root).
+	///
+	/// Set a wider scope to serve one broadcast that draws on others, such as a transcode
+	/// pointing back at `../source`, without serving those by request. A catalog then reaches any
+	/// broadcast in this scope, so grant no more than its viewers may see.
+	pub references: Option<moq_net::origin::Consumer>,
+}
+
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let references = self.references.as_ref().map(|origin| origin.allowed());
+		f.debug_struct("Config")
+			.field("export", &self.export)
+			.field("named", &self.named)
+			.field("references", &references)
+			.finish()
+	}
 }
 
 impl From<export::Config> for Config {
 	fn from(export: export::Config) -> Self {
-		Self { export, named: false }
+		Self {
+			export,
+			..Default::default()
+		}
 	}
 }
 
@@ -130,7 +158,10 @@ pub struct Server {
 }
 
 struct Inner {
+	/// What requests may name.
 	origin: moq_net::origin::Consumer,
+	/// Where a served catalog's references resolve (see [`Config::references`]).
+	references: moq_net::origin::Consumer,
 	/// Watches the whole scope while the server lives, so a lazily discovering client
 	/// session asks its peer once rather than once per requested path, which an HTTP
 	/// client could otherwise name without bound.
@@ -415,12 +446,23 @@ impl Server {
 	///
 	/// The first export starts the driver on Tokio unless you [`take_driver`](Self::take_driver)
 	/// before serving requests.
-	pub fn new(origin: moq_net::origin::Consumer, config: Config) -> Self {
+	///
+	/// # Panics
+	///
+	/// If [`Config::references`] has another root than `origin`.
+	pub fn new(origin: moq_net::origin::Consumer, mut config: Config) -> Self {
+		let references = config.references.take().unwrap_or_else(|| origin.clone());
+		assert_eq!(
+			references.root(),
+			origin.root(),
+			"references need the served origin's root"
+		);
 		let (spawner, driver) = Spawner::new();
 		Self {
 			inner: Arc::new(Inner {
 				_watch: origin.clone().with_hidden(true).announced(),
 				origin,
+				references,
 				config,
 				spawner,
 				driver: Mutex::new(Some(driver)),
@@ -522,8 +564,7 @@ impl Server {
 			}
 		};
 		// A request answers once the origin has synced with the relay, so a path with no route
-		// fails now rather than waiting out a publisher that has gone. The source resolves a
-		// rendition's sibling `broadcast` reference through the same origin.
+		// fails now rather than waiting out a publisher that has gone.
 		let deadline = kio::clock::now().saturating_add(RESOLVE_TIMEOUT);
 		let mut broadcast = match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 			Ok(Ok(broadcast)) => broadcast,
@@ -612,9 +653,9 @@ impl Inner {
 		catalog: Option<crate::export::InitialCatalog>,
 	) -> Broadcaster {
 		// The path's follower hands out each identity, so the source never moves off this one.
-		let source = moq_mux::Source::pinned(self.origin.consume(), broadcast);
+		let source = moq_mux::Source::pinned(self.references.clone(), broadcast);
 		let includes = crate::export::include::Sources {
-			origin: self.origin.clone(),
+			origin: self.references.clone(),
 			named: self.config.named,
 		};
 		Broadcaster::start(

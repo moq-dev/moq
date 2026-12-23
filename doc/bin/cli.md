@@ -153,10 +153,10 @@ moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=
 
 Use `--encoder-sessions N` to cap concurrent encoder sessions on shared GPUs.
 
-To serve the result from a gateway, give the gateway the source's path, which covers both broadcasts, and play the nested one:
+To serve the result from a gateway, name the transcoded broadcast. Its references to the source play as long as the session can read the source too:
 
 ```bash
-moq ... --broadcast cam.hang export hls --hls-listen 0.0.0.0:8080
+moq ... --broadcast cam.hang/transcode.hang export hls --hls-listen 0.0.0.0:8080
 # http://localhost:8080/cam.hang/transcode.hang/master.m3u8
 ```
 

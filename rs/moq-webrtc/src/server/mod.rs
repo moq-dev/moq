@@ -314,7 +314,18 @@ impl Server {
 	/// call [`whep::accept`] directly from your own handler. Only with the `server` feature.
 	#[cfg(feature = "server")]
 	pub fn subscribe_router(&self, subscriber: moq_net::origin::Consumer) -> Router {
-		whep::router(self.clone(), subscriber)
+		self.whep_router(whep::Config::new(subscriber))
+	}
+
+	/// [`subscribe_router`](Self::subscribe_router) as `config` says, such as resolving catalog
+	/// references through a wider origin than it serves. Only with the `server` feature.
+	///
+	/// # Panics
+	///
+	/// If [`whep::Config::references`] has another root than [`whep::Config::subscriber`].
+	#[cfg(feature = "server")]
+	pub fn whep_router(&self, config: whep::Config) -> Router {
+		whep::router(self.clone(), config)
 	}
 
 	/// Register a session under its resource id, returning the cancel receiver.

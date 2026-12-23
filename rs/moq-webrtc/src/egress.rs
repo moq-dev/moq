@@ -410,6 +410,7 @@ struct Serving {
 
 /// A catalog pick outlives any one publisher or subscription.
 struct Selection {
+	/// Discovery has yet to answer, so the line stays open for it past the catalog's end.
 	initial: bool,
 	target: Target,
 	rendition: Rendition,
@@ -592,7 +593,8 @@ impl Pump {
 									identities,
 								}),
 								Err(err) => {
-									tracing::warn!(%err, "cannot follow rendition");
+									let path = target.path.as_ref().map(tracing::field::display);
+									tracing::warn!(%err, path, "cannot follow rendition");
 									None
 								}
 							},
@@ -624,25 +626,31 @@ impl Pump {
 
 			tokio::select! {
 				_ = self.tx.closed() => return,
-				identity = selected_identity(&mut selection) => {
+				event = selected_event(&mut selection) => {
+					use moq_mux::follow::Event;
+					selection.as_mut().expect("a selected identity").initial = false;
+					if matches!(event, Ok(Event::Unannounced)) {
+						// What plays now keeps playing until the pick is announced.
+						continue;
+					}
 					subscribing = None;
 					next = None;
-					let broadcast = match identity {
-						Ok(Some(broadcast)) => broadcast,
-						Ok(None) => {
+					let broadcast = match event {
+						Ok(Event::Online(broadcast)) => broadcast,
+						Ok(_) => {
 							serving = None;
 							held = Held::default();
 							continue;
 						}
 						Err(err) => {
-							tracing::warn!(%err, "egress follow failed");
+							let path = selection.as_ref().and_then(|s| s.target.path.as_ref());
+							tracing::warn!(%err, path = path.map(tracing::field::display), "egress follow failed");
 							self.leave();
 							selection = None;
 							continue;
 						}
 					};
-					let selected = selection.as_mut().expect("a selected identity");
-					selected.initial = false;
+					let selected = selection.as_ref().expect("a selected identity");
 					let mut mapping = Mapping::Waiting;
 					self.timelines.send_modify(|lines| {
 						mapping = Timeline::select(lines, self.mid, &broadcast, previous.as_ref());
@@ -835,9 +843,10 @@ impl Held {
 	}
 }
 
-async fn selected_identity(selection: &mut Option<Selection>) -> moq_mux::Result<Option<moq_net::broadcast::Consumer>> {
+/// The next change to what serves the selection. Pending forever without one.
+async fn selected_event(selection: &mut Option<Selection>) -> moq_mux::Result<moq_mux::follow::Event> {
 	match selection {
-		Some(selected) => selected.identities.next().await,
+		Some(selected) => selected.identities.event().await,
 		None => std::future::pending().await,
 	}
 }

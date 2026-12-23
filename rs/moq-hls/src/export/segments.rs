@@ -135,6 +135,9 @@ enum Phase {
 	Live,
 	/// The media track ended, or the bound sibling did: the rendition is over (`EXT-X-ENDLIST`).
 	Ended,
+	/// The broadcast ended with nothing ever announcing the one it references: cursors end, but
+	/// there is no media to list.
+	Unserved,
 	/// The run was replaced: the listed rows are final, so nothing appends, trims, or fails them.
 	Cut,
 	/// The media track or the catalog failed, so every listing refuses with this error.
@@ -376,7 +379,7 @@ impl State {
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
-			ended: matches!(self.phase, Phase::Ended | Phase::Cut),
+			ended: matches!(self.phase, Phase::Ended | Phase::Unserved | Phase::Cut),
 			failed: self.failure(),
 			closed: false,
 		}
@@ -565,6 +568,21 @@ impl Producer {
 			state.phase = Phase::Ended;
 			state.open = None;
 		}
+	}
+
+	/// Mark the media never served: cursors end, and nothing lists the rendition.
+	pub fn unserve(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& state.live()
+		{
+			state.phase = Phase::Unserved;
+			state.open = None;
+		}
+	}
+
+	/// Whether the broadcast ended without this media ever being served.
+	pub fn unserved(&self) -> bool {
+		matches!(self.state.read().phase, Phase::Unserved)
 	}
 
 	/// Mark the window failed with `err`: every listing refuses with it instead of ending, and

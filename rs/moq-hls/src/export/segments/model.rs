@@ -354,6 +354,7 @@ impl Window {
 				Phase::Ended => 1,
 				Phase::Cut => 2,
 				Phase::Failed(_) => 3,
+				Phase::Unserved => 4,
 			},
 			self.cut.is_some() as u64,
 			self.closed as u64,

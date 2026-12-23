@@ -290,8 +290,11 @@ impl Context {
 			return Ok((kio::Producer::new(self.online(parent)), None));
 		}
 		let current = kio::Producer::new(Current::Pending);
+		let identities =
+			(self.origin.follow(&path, None)).inspect_err(|err| tracing::warn!(%err, %path, "include refused"))?;
 		let owner = self.spawner.spawn(FollowIdentities {
-			identities: self.origin.follow(path, None)?,
+			identities,
+			path,
 			current: current.clone(),
 			context: self.clone(),
 		});
@@ -331,6 +334,7 @@ impl Context {
 /// Follows an include's identities into its [`Current`], watching each one's catalog.
 struct FollowIdentities {
 	identities: moq_net::origin::Following,
+	path: moq_net::Path,
 	current: kio::Producer<Current>,
 	context: Context,
 }
@@ -344,7 +348,11 @@ impl kio::Task for FollowIdentities {
 				// A never-announced path has no offline event. Discovery sync distinguishes it
 				// from a claim still answering its first request.
 				Poll::Pending => match (&*self.current.read(), self.identities.poll_synced(waiter)) {
-					(Current::Pending, Poll::Ready(())) => Current::Unannounced,
+					(Current::Pending, Poll::Ready(())) => {
+						// A relay leaves what the session may not read unannounced.
+						tracing::warn!(path = %self.path, "include is not announced, or this session may not read it");
+						Current::Unannounced
+					}
 					(Current::Unannounced, Poll::Pending) => Current::Pending,
 					_ => return Poll::Pending,
 				},
@@ -352,7 +360,7 @@ impl kio::Task for FollowIdentities {
 				Poll::Ready(Ok(None)) => Current::Offline,
 				// An authorization refusal is final: the include stays out and its URLs answer 403.
 				Poll::Ready(Err(err @ moq_net::Error::Stream(moq_net::StreamError::Unauthorized))) => {
-					tracing::debug!(%err, "include refused");
+					tracing::warn!(%err, path = %self.path, "include refused");
 					if let Ok(mut state) = self.current.write() {
 						*state = Current::Failed(err.into());
 					}
@@ -367,7 +375,7 @@ impl kio::Task for FollowIdentities {
 				// Not routed yet, or refused otherwise: wait for the path's next announcement, which
 				// the follower hands out, however long it takes. Until then nothing is listed.
 				Poll::Ready(Err(err)) => {
-					tracing::debug!(%err, "include not routed; waiting for its next announcement");
+					tracing::debug!(%err, path = %self.path, "include not routed; waiting for its next announcement");
 					match &*self.current.read() {
 						Current::Pending | Current::Unannounced => Current::Offline,
 						_ => continue,

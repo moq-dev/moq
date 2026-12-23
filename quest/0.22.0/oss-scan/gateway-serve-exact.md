@@ -20,7 +20,3 @@ Include in the commit message and the PR description:
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-WKF8Y4U1.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-K9AGLPB9.
 ```
-
-## Required
-
-- [HLS and WHEP cross-broadcast catalog references](/quest/0.22.0/hls-webrtc-catalog-refs.md) - adds the reference origin this builds on

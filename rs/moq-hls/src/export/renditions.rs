@@ -100,6 +100,8 @@ struct Feed {
 	baseline: Option<u64>,
 	/// The catalog failed; late-created renditions start failed.
 	failed: Option<crate::Error>,
+	/// The catalog ended cleanly.
+	finished: bool,
 	/// Another publisher run replaced this one, so every window ended where it was (see
 	/// [`Producer::cut`]) and no later failure reaches them.
 	cut: bool,
@@ -271,6 +273,7 @@ impl Producer {
 					discontinuities: Discontinuities::default(),
 					baseline: None,
 					failed: None,
+					finished: false,
 					cut: false,
 					anchor: None,
 					generation: None,
@@ -397,15 +400,14 @@ impl Producer {
 		self.state.read().listed().0.is_empty()
 	}
 
-	/// Whether the root still has tracks awaiting its interval or a rendition it can list.
-	pub fn listable(&self) -> bool {
+	/// Whether the root still has tracks awaiting its interval or a rendition it can list,
+	/// registering `waiter` for a referenced broadcast that would make one listable.
+	pub fn listable(&self, waiter: &kio::Waiter) -> bool {
 		let current = self.state.read();
 		!current.waiting.is_empty()
-			|| current
-				.listed()
-				.0
-				.values()
-				.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
+			|| current.listed().0.values().any(|rendition| {
+				rendition.is_enabled() && !rendition.failed_alone() && !rendition.is_unannounced(waiter)
+			})
 	}
 
 	/// Release every rendition the map is holding.
@@ -440,10 +442,11 @@ impl Producer {
 		if state.finished.is_some() {
 			return;
 		}
-		if let Err(err) = &result {
-			self.fanout.fail(crate::Error::CatalogFailed {
+		match &result {
+			Ok(()) => self.fanout.finish(),
+			Err(err) => self.fanout.fail(crate::Error::CatalogFailed {
 				source: Box::new(err.clone()),
-			});
+			}),
 		}
 		state.finished = Some(result);
 		// No catalog follows to declare an interval, so nothing measures one from the held media.
@@ -483,6 +486,22 @@ impl Producer {
 }
 
 impl Fanout {
+	/// Record the catalog's clean end.
+	fn finish(&self) {
+		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
+		feed.finished = true;
+	}
+
+	/// Ready once the catalog ended cleanly.
+	pub fn poll_finished(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.feed
+			.poll_ref(
+				waiter,
+				|feed| if feed.finished { Poll::Ready(()) } else { Poll::Pending },
+			)
+			.map(|_| ())
+	}
+
 	/// Run `task` on the broadcaster's driver until it finishes or the returned [`Owner`] drops.
 	pub fn spawn(&self, task: impl kio::Task<Output = ()> + Send + 'static) -> Owner {
 		self.spawner.spawn(task)
@@ -578,7 +597,8 @@ impl Producer {
 	}
 
 	/// A player keeps the first master's variants. Wait for every enabled, non-refused
-	/// rendition, since either audio or video can list a segment first.
+	/// rendition, since either audio or video can list a segment first. One whose broadcast is
+	/// unannounced is waited on only if nothing else can be listed, as an offline include is.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let poll = self.state.poll_ref(waiter, |current| {
 			let (renditions, _) = current.listed();
@@ -586,7 +606,7 @@ impl Producer {
 				|rendition: &Arc<Rendition>| rendition.is_enabled() && rendition.poll_advertised(waiter).is_ready();
 			let mut listable = renditions
 				.values()
-				.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
+				.filter(|rendition| rendition.is_enabled() && rendition.poll_servable(waiter))
 				.peekable();
 			// A closed catalog can't add a rendition, so an empty or refused final set is settled.
 			let ready = if current.is_closed() || listable.peek().is_some() {
@@ -614,7 +634,7 @@ impl Producer {
 			}
 			let mut listable = false;
 			for rendition in current.listed().0.values() {
-				if rendition.is_enabled() && rendition.poll_refused(waiter).is_pending() {
+				if rendition.is_enabled() && rendition.poll_servable(waiter) {
 					listable |= ready!(rendition.poll_resolved(waiter));
 				}
 			}
@@ -640,7 +660,7 @@ impl Producer {
 
 	/// Start every enabled video rendition's init build, then be ready once one of them has its
 	/// init and lists a segment of its own, so a manifest lists it, or none is left
-	/// that listings do not refuse: a denied or failed one can never be listed. A build that has
+	/// that could be listed: a denied, failed or unannounced one is not waited on. A build that has
 	/// nothing to read from yet starts on the wake that indexes its media.
 	#[cfg_attr(
 		not(feature = "server"),
@@ -656,9 +676,7 @@ impl Producer {
 					.0
 					.values()
 					.filter(|rendition| {
-						rendition.kind == Kind::Video
-							&& rendition.is_enabled()
-							&& rendition.poll_refused(waiter).is_pending()
+						rendition.kind == Kind::Video && rendition.is_enabled() && rendition.poll_servable(waiter)
 					})
 					.peekable();
 				if video.peek().is_none()

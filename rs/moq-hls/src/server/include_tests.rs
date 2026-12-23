@@ -898,6 +898,175 @@ async fn a_refused_include_is_listed_once_announced() {
 	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
 }
 
+/// A consumer of `origin` reaching only `prefixes`.
+fn scoped(origin: &moq_net::origin::Producer, prefixes: &[&str]) -> moq_net::origin::Consumer {
+	let prefixes: moq_net::Prefixes = (prefixes.iter())
+		.map(|prefix| prefix.parse::<moq_net::Prefix>().unwrap())
+		.collect();
+	origin.consume().scope("", &prefixes).unwrap()
+}
+
+/// [`parent_catalog`] whose own video lives in `../source`.
+fn referencing_catalog() -> Catalog {
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.video.renditions.get_mut("same").unwrap().broadcast =
+		Some(moq_net::path::Relative::new("../source").unwrap());
+	value
+}
+
+/// A server of one broadcast plays what its catalog names in others, and serves none of those.
+#[tokio::test(start_paused = true)]
+async fn references_resolve_beyond_what_is_served() {
+	let origin = moq_tokio::origin::spawn();
+	let _parent = publish(&origin, "room/live", &Identity::random(), &referencing_catalog());
+	let source = publish(&origin, "source", &Identity::random(), &catalog());
+	frames(&source.video, 0);
+	let _ladder = publish(&origin, "room/ladder", &Identity::random(), &catalog());
+	let config = super::Config {
+		references: Some(origin.consume()),
+		..Default::default()
+	};
+	let server = Server::new(scoped(&origin, &["room/live"]), config);
+
+	let listed = master(&server, "/video/same/media.m3u8", true).await;
+	assert!(listed.contains("include/rung%2Fa/video/same/"), "{listed}");
+	let media = (listed.lines())
+		.find(|line| line.contains("/video/same/") && !line.contains("include/"))
+		.unwrap_or_else(|| panic!("the referenced rendition is not listed: {listed}"));
+	let media = format!("/room/live/{media}");
+	let (status, playlist) = request(&server, &media).await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	let segment = (playlist.lines())
+		.find(|line| line.starts_with("seg/"))
+		.unwrap_or_else(|| panic!("no segment listed: {playlist}"));
+	let (base, _) = media.rsplit_once('/').unwrap();
+	let (status, body) = request(&server, &format!("{base}/{segment}")).await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("mdat"), "not a media segment");
+
+	for path in ["source", "room/ladder"] {
+		let (status, body) = request(&server, &format!("/{path}/master.m3u8")).await;
+		assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+	}
+}
+
+/// What the reference origin may not reach stays refused, and an include says which path.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn references_beyond_the_grant_are_refused() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let _parent = publish(&origin, "room/live", &root, &referencing_catalog());
+	let source = publish(&origin, "source", &Identity::random(), &catalog());
+	frames(&source.video, 0);
+	let _ladder = publish(&origin, "room/ladder", &Identity::random(), &catalog());
+	let config = super::Config {
+		references: Some(scoped(&origin, &["room/live", "other"])),
+		..Default::default()
+	};
+	let server = Server::new(scoped(&origin, &["room/live"]), config);
+
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+	let media = format!("/room/live/@{}/video/same/media.m3u8", crate::export::token(&root));
+	assert_eq!(request(&server, &media).await.0, StatusCode::FORBIDDEN);
+	assert!(!source.video.demand().wanted());
+	logs_assert(|lines| {
+		let refused = |line: &&&str| line.contains("WARN") && line.contains("include refused");
+		match lines.iter().filter(refused).collect::<Vec<_>>()[..] {
+			[line] if line.contains("path=room/ladder") => Ok(()),
+			ref lines => Err(format!("{lines:?}")),
+		}
+	});
+}
+
+/// A reference nothing announces, as a relay leaves one a session may not read, holds up neither
+/// the listings of its siblings nor a cursor once the broadcast ends.
+#[tokio::test(start_paused = true)]
+async fn an_unannounced_reference_holds_nothing_up() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = catalog();
+	value.audio.renditions.clear();
+	let mut remote = value.video.renditions["same"].clone();
+	remote.broadcast = Some(moq_net::path::Relative::new("../source").unwrap());
+	// Listed ahead of its sibling.
+	value.video.renditions.insert("remote".into(), remote);
+	let parent = publish(&origin, "room/live", &Identity::random(), &value);
+	frames(&parent.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+
+	for listing in ["master.m3u8", "manifest.mpd"] {
+		let start = kio::clock::now();
+		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
+		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
+		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
+		assert!(start.elapsed() < READY_TIMEOUT, "{listing} waited for the reference");
+	}
+
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let remote = broadcaster.rendition(crate::export::Kind::Video, "remote").unwrap();
+	let mut segments = remote.segments();
+	let mut next = std::pin::pin!(segments.next());
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), next.as_mut())
+			.await
+			.is_err()
+	);
+	let _catalog = parent.catalog.finish().unwrap();
+	let end = kio::clock::timeout(Duration::from_secs(1), next)
+		.await
+		.expect("the cursor outlived the broadcast");
+	assert!(end.unwrap().is_none());
+
+	// Its ended window is no variant a player could start, even if the broadcast shows up late.
+	let _source = publish(&origin, "room/source", &Identity::random(), &catalog());
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	for listing in ["master.m3u8", "manifest.mpd"] {
+		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
+		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
+		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
+	}
+	assert!(!remote.is_advertised());
+	assert!(remote.media_playlist(None).unwrap().is_none());
+}
+
+/// An own rendition nothing serves does not hold up the include that can play.
+#[tokio::test(start_paused = true)]
+async fn an_unannounced_reference_does_not_hold_up_an_include() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	for video in value.video.renditions.values_mut() {
+		video.broadcast = Some(moq_net::path::Relative::new("../source").unwrap());
+	}
+	let _parent = publish(&origin, "room/live", &Identity::random(), &value);
+	let child = publish(&origin, "room/ladder", &Identity::random(), &catalog());
+	frames(&child.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+
+	let start = kio::clock::now();
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("include/"), "{body}");
+	assert!(start.elapsed() < READY_TIMEOUT, "the master waited for the reference");
+}
+
+/// A reference resolves against its catalog's path, which another root would misplace.
+#[tokio::test]
+#[should_panic(expected = "references need the served origin's root")]
+async fn references_need_the_served_root() {
+	let origin = moq_tokio::origin::spawn();
+	let config = super::Config {
+		references: Some(origin.consume()),
+		..Default::default()
+	};
+	let rooted = origin
+		.consume()
+		.scope("room", &moq_net::Prefixes::from("".parse::<moq_net::Prefix>().unwrap()));
+	Server::new(rooted.unwrap(), config);
+}
+
 /// A server for a fleet lists no include whose identity its session minted, which another edge
 /// would list under other URLs, while it keeps the parent's own variants.
 #[tokio::test(start_paused = true)]

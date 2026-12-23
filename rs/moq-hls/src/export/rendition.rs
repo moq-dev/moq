@@ -1694,7 +1694,7 @@ impl Rendition {
 		if low_latency.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
 			return Ok(None);
 		}
-		if snapshot.segments.is_empty() && snapshot.open.is_none() && !snapshot.finished {
+		if snapshot.segments.is_empty() && snapshot.open.is_none() && (!snapshot.finished || self.live.unserved()) {
 			return Ok(None);
 		}
 		// A predecessor's segment maps its own init, `""` while that is not built.
@@ -1857,6 +1857,23 @@ impl Rendition {
 		self.poll_media(waiter)
 			.poll_broadcast(waiter)
 			.map(|result| result.is_ok_and(|broadcast| !self.media.is_minted_sibling(&broadcast)))
+	}
+
+	/// Whether a listing should wait for this rendition, registering `waiter` for that changing:
+	/// not once listings [refuse](Self::poll_refused) it, nor while nothing serves the broadcast it
+	/// references, though it is listed if that is announced after all.
+	pub(crate) fn poll_servable(&self, waiter: &kio::Waiter) -> bool {
+		self.poll_refused(waiter).is_pending() && !self.is_unannounced(waiter)
+	}
+
+	/// Whether nothing serves the broadcast this rendition references, registering `waiter` for
+	/// that changing. It stays so once the catalog ended.
+	pub(crate) fn is_unannounced(&self, waiter: &kio::Waiter) -> bool {
+		self.live.unserved()
+			|| matches!(
+				self.poll_media(waiter).poll_status(waiter),
+				Poll::Ready(moq_mux::binding::Status::Unannounced)
+			)
 	}
 
 	/// Poll until listings of this rendition refuse (see [`check`](Self::check)), waking when its
@@ -2065,6 +2082,15 @@ impl Rendition {
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		// Its playlist answers an error, so new players start on a sibling instead.
 		if self.failed_alone() {
+			return Poll::Pending;
+		}
+		// Only a predecessor's segments could play.
+		if self.live.unserved()
+			&& !self
+				.lineage()
+				.iter()
+				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
+		{
 			return Poll::Pending;
 		}
 		self.poll_playable(waiter)
@@ -4147,6 +4173,8 @@ impl Follow {
 enum WatchEnd {
 	/// The media track ended cleanly (or the rendition retired / has no track).
 	Ended,
+	/// The broadcast ended with nothing ever announcing the one it references.
+	Unserved,
 	/// Refused because the bound sibling carries a minted identity under `Config::named`: close
 	/// the window without ending (`EXT-X-ENDLIST`) or failing (`tracing::error!`) it.
 	Minted,
@@ -4257,7 +4285,16 @@ impl WatchMedia {
 					};
 					// The bound broadcast never serves the track: nothing to list. A minted
 					// sibling under `Config::named` closes the window without marking it ended.
-					let Some((broadcast, track)) = ready!(media.poll_track_or_refusal(binding, waiter))? else {
+					let Poll::Ready(track) = media.poll_track_or_refusal(binding, waiter) else {
+						// The broadcast ended without its reference ever being served, so nothing
+						// will be listed: end, or a recording waits on this rendition for good.
+						ready!(rendition.fanout.poll_finished(waiter));
+						return match binding.poll_status(waiter) {
+							Poll::Ready(moq_mux::binding::Status::Unannounced) => Poll::Ready(Ok(WatchEnd::Unserved)),
+							_ => Poll::Pending,
+						};
+					};
+					let Some((broadcast, track)) = track? else {
 						return Poll::Ready(Ok(match media.is_minted() {
 							true => WatchEnd::Minted,
 							false => WatchEnd::Ended,
@@ -4642,6 +4679,7 @@ impl kio::Task for WatchMedia {
 		let track = self.follow.take().expect("taken on the first poll").track;
 		match result {
 			Ok(WatchEnd::Ended) => rendition.end(),
+			Ok(WatchEnd::Unserved) => rendition.live.unserve(),
 			// A minted sibling refused under `Config::named` closes the window without marking it
 			// ended (`EXT-X-ENDLIST`) or logging a media failure.
 			Ok(WatchEnd::Minted) => {}

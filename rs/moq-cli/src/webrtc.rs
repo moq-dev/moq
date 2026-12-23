@@ -68,7 +68,8 @@ pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Resu
 	result.unwrap_or(Ok(()))
 }
 
-/// WHEP server: serve WebRTC plays of `name` from the Origin (export).
+/// WHEP server: serve WebRTC plays of `name` from the Origin (export). Its catalog may reference
+/// tracks in any broadcast the Origin reaches, which are not themselves served.
 pub async fn listen_export(origin: moq_net::origin::Consumer, name: String, listen: Listen) -> anyhow::Result<()> {
 	let scope = moq_net::Prefixes::from(
 		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
@@ -76,8 +77,10 @@ pub async fn listen_export(origin: moq_net::origin::Consumer, name: String, list
 	let subscriber = origin
 		.scope("", &scope)
 		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
+	let mut config = moq_webrtc::server::whep::Config::new(subscriber);
+	config.references = Some(origin);
 	let server = bind(&listen).await?;
-	serve(server.subscribe_router(subscriber), "WHEP", listen).await
+	serve(server.whep_router(config), "WHEP", listen).await
 }
 
 /// Restrict a producer to the single broadcast `name` so a WHIP peer can only publish it.

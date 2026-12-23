@@ -277,7 +277,7 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 
 /// Serve HLS and DASH over HTTP for the single broadcast `name` (reached at
 /// `/<name>/master.m3u8` and `/<name>/manifest.mpd`); other broadcasts in the
-/// Origin are not served. Only one catalog is read: the format `catalog` names, else the one
+/// Origin are not served, though its catalog may reference or include any of them. Only one catalog is read: the format `catalog` names, else the one
 /// `name`'s suffix picks (Hang by default). A recording waits for the broadcast to be served, unless `stop` is
 /// cancelled first.
 pub async fn export(
@@ -294,13 +294,14 @@ pub async fn export(
 		.scope("", &scope)
 		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
 
-	let mut config = moq_hls::export::Config::default();
-	config.window = args.window.into();
-	config.catalog_format = catalog;
+	let mut config = moq_hls::server::Config::default();
+	config.export.window = args.window.into();
+	config.export.catalog_format = catalog;
+	config.references = Some(origin);
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config.into());
+	let server = moq_hls::Server::new(scoped.clone(), config);
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
