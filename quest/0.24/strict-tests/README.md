@@ -43,5 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Quarantined tests hold up under load](/quest/0.22.0/test-flakes-6/README.md) - keeps the same rules for flaky tests
 - [Prune and consolidate redundant unit tests](/quest/0.24/prune-tests/README.md) - may delete a test before it needs rewriting
