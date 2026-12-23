@@ -22,4 +22,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/0.22.x/relay-fast-path-spike.md) - replaces the same per-reader reads
+- [Lock-free SPMC fanout ring and live-edge fast path](/quest/m4/relay-fast-path/spmc-fanout.md) - replaces the same per-reader reads

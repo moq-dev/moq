@@ -6,7 +6,10 @@ Each front keeps one logical `TrackState` that the serving route feeds, and its 
 
 ## Plan
 
-Decided 2026-12-22 (spike [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050), `quest advise` while the maintainer was away): ✅ yes, land it in steps, and settle the feeder's cost first (rejected: keeping and proving per-reader failover; extending the spike until every test passes).
+Decided 2026-12-22 (maintainer, on the spike [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050)):
+
+- ✅ Yes, land it in steps, and settle the feeder's cost at one reader first: [the first step](/quest/0.22.0/one-track-failover/feed-cost.md) matches `main` there or stops and asks (rejected: keeping and proving per-reader failover; tracing all 148 failing tests before deciding).
+- ✅ Rust only (rejected: porting it to `js/net`). A browser usually reads a track once, below the break-even, and [the shared-.wasm cutover](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) deletes the hand-written `js/net`.
 
 The prototype stays on that PR as a reference and never lands. `rs/moq-net/src/model/resume/feed.rs` is the feeder, `track/shared.rs` the lending side, and `examples/front-memory.rs` the per-reader measurement.
 
