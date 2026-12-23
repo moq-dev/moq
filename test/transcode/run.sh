@@ -76,7 +76,7 @@ capture_hls() {
 # shellcheck disable=SC2329 # invoked by harness_spawn
 capture_whep() {
     # Answers once the transcoder announces the broadcast the viewer asks for.
-    "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" fetch catalog.json >"$HARNESS_RUN/$1-catalog.json"
+    "$MOQ" --connect "$RELAY" --broadcast "$1.hang/transcode.hang" fetch catalog.json --wait >"$HARNESS_RUN/$1-catalog.json"
     bun test/interop/clients/js/whep-sync.ts "$RELAY" "$2" 640x360 30
 }
 

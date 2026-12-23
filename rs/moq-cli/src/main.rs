@@ -235,15 +235,9 @@ impl Serving {
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
-		// Feedback no stage reads lands in an origin of its own: in the shared one it would be
-		// announced to every other session, and close an uplink whose grant does not cover it.
-		let (accepting, accepted) = match directions.consume.is_empty() {
-			true => (moq_tokio::origin::spawn(), &directions.feedback),
-			false => (origin.clone(), &directions.consume),
-		};
 		// Restrict the local origin before re-rooting it at the peer's grant.
-		let subscribe = accepting
-			.scope("", accepted)
+		let subscribe = origin
+			.scope("", &directions.consume)
 			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
 			.ok();
 		if publish.is_none() && subscribe.is_none() {
@@ -251,17 +245,20 @@ impl Serving {
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
-		// The origin handles bound the paths of each direction served. A direction that is not
-		// served, or that the peer's role leaves unused, allows nothing.
+		// The peer's role may leave a direction unused, which then allows nothing.
 		let role = request.role();
-		let mut bound = moq_net::auth::Grant::default();
-		if subscribe.is_some() && role != Some(moq_net::setup::Role::Subscriber) {
-			bound.publish = moq_net::Prefixes::all();
-		}
-		if publish.is_some() && role != Some(moq_net::setup::Role::Publisher) {
-			bound.subscribe = moq_net::Prefixes::all();
-		}
-		let lease = lease.within(&request.auth(), bound);
+		let publish = publish.filter(|_| role != Some(moq_net::setup::Role::Publisher));
+		let subscribe = subscribe.filter(|_| role != Some(moq_net::setup::Role::Subscriber));
+		// The peer is told what the attached origins allow, but publishing with none attached reads
+		// as allowed anywhere. Only that needs a bound: a bounded session refuses an announce that
+		// carries its own token, since nothing here verifies one.
+		let lease = match subscribe {
+			Some(_) => lease,
+			None => lease.within(
+				&request.auth(),
+				moq_net::auth::Grant::default().with_subscribe(moq_net::Prefixes::all()),
+			),
+		};
 
 		// Only a session this endpoint publishes to carries the encoders' media, so only its
 		// estimate bounds them and only it probes for their reservations.
@@ -596,9 +593,6 @@ async fn run() -> anyhow::Result<()> {
 struct Directions {
 	publish: bool,
 	consume: moq_net::Prefixes,
-	/// Where the published catalogs may solicit viewer feedback that no stage reads. A listener
-	/// accepts and discards it, since a viewer publishing outside its grant closes its session.
-	feedback: moq_net::Prefixes,
 }
 
 fn feedback_prefix(name: &str, path: &moq_net::path::Relative) -> anyhow::Result<moq_net::Path> {
@@ -614,17 +608,11 @@ impl Directions {
 			match stage {
 				Command::Import(import) => {
 					directions.publish = true;
-					// A replay serves the recorded catalog, which may solicit feedback anywhere.
-					if matches!(import.source, args::ImportSource::Archive(_)) {
-						directions.feedback = moq_net::Prefixes::all();
-					}
-					if let Some(path) = &import.echo_path {
+					if import.source.is_capture()
+						&& let Some(path) = &import.echo_path
+					{
 						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
-						let prefix = moq_net::Prefix::try_from(prefix.as_str())?;
-						match import.source.is_capture() {
-							true => directions.consume.insert(prefix),
-							false => directions.feedback.insert(prefix),
-						};
+						directions.consume.insert(moq_net::Prefix::try_from(prefix.as_str())?);
 					}
 				}
 				Command::Export(export) => {
@@ -766,7 +754,6 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	let directions = Directions {
 		consume: moq_net::Prefixes::all(),
 		publish: args.echo.is_some(),
-		..Default::default()
 	};
 	let Attached {
 		origin,
@@ -1838,30 +1825,6 @@ mod tests {
 		assert_eq!(reason, moq_auth::lease::Reason::Shutdown);
 	}
 
-	/// A listener accepts feedback wherever a catalog it serves may solicit it, and shares only
-	/// what a stage reads.
-	#[test]
-	fn directions_accept_solicited_feedback() {
-		let viewers: moq_net::Prefixes = ["viewers".parse::<moq_net::Prefix>().unwrap()].into_iter().collect();
-		let none = moq_net::Prefixes::default;
-		for (stage, consume, feedback) in [
-			(["import", "ts"].as_slice(), none(), none()),
-			(&["import", "--echo-path", "viewers", "ts"], none(), viewers),
-			(
-				&["import", "archive", "file:///rec/@a"],
-				none(),
-				moq_net::Prefixes::all(),
-			),
-			(&["export", "ts"], moq_net::Prefixes::all(), none()),
-		] {
-			let argv = ["moq", "--listen-tcp-bind", "127.0.0.1:0", "--broadcast", "room"];
-			let cli = Invocation::try_parse_from(argv.into_iter().chain(stage.iter().copied())).unwrap();
-			let directions = Directions::of(&cli.moq, &cli.stages).unwrap();
-			assert_eq!(directions.consume, consume, "{stage:?}");
-			assert_eq!(directions.feedback, feedback, "{stage:?}");
-		}
-	}
-
 	mod listen_admission {
 		use super::*;
 		use futures::FutureExt;
@@ -1876,6 +1839,8 @@ mod tests {
 			admissions: moq_relay::auth::Admissions,
 			connection: moq_tokio::Connecting,
 			consumer: moq_net::origin::Consumer,
+			/// What the client publishes, when its role does.
+			publisher: moq_net::origin::Producer,
 			_shutdown: Shutdown,
 			_broadcast: moq_net::origin::Route,
 			_track: moq_net::track::Producer,
@@ -1887,11 +1852,12 @@ mod tests {
 					publish: true,
 					..Default::default()
 				};
-				Self::start(timeout, directions, Some(Role::Subscriber)).await
+				Self::start(timeout, directions, Some(Role::Subscriber), None).await
 			}
 
-			/// A listener serving `directions` to a client attaching the origins `role` names, or both.
-			async fn start(timeout: &str, directions: Directions, role: Option<Role>) -> Self {
+			/// A listener serving `directions` to a client attaching the origins `role` names, or both,
+			/// over `version` alone if set.
+			async fn start(timeout: &str, directions: Directions, role: Option<Role>, version: Option<&str>) -> Self {
 				moq_tokio::crypto::install_default();
 				let cli = Invocation::try_parse_from([
 					"moq",
@@ -1903,7 +1869,10 @@ mod tests {
 					"ts",
 				])
 				.unwrap();
-				let listener = cli.moq.server_config().init_streams().unwrap().listen().await.unwrap();
+				let mut listen = cli.moq.server_config();
+				// As with a third-party endpoint, which announces unasked.
+				listen.decline_solicit = version.is_some();
+				let listener = listen.init_streams().unwrap().listen().await.unwrap();
 				let addr = listener.tcp_local_addr().unwrap();
 				let (cluster, driver) = moq_relay::cluster::Cluster::new(Default::default()).unwrap();
 				tokio::spawn(driver.run());
@@ -1932,15 +1901,18 @@ mod tests {
 				spawn_serve(&mut tasks, listener, serving);
 				let origin = moq_tokio::origin::spawn();
 				let consumer = origin.consume();
+				let publisher = moq_tokio::origin::spawn();
 				let mut client = moq_tokio::connect::Config::default();
 				// Only the listener's deadline may end the undecided admission.
 				client.timeout = Some(moq_tokio::cli::Bound::NONE);
+				client.decline_solicit = version.is_some();
+				client.version = version.into_iter().map(|version| version.parse().unwrap()).collect();
 				let mut client = client.init(Default::default()).unwrap().with_reconnect(false);
 				if role != Some(Role::Publisher) {
 					client = client.with_subscriber(origin.clone());
 				}
 				if role != Some(Role::Subscriber) {
-					client = client.with_publisher(moq_tokio::origin::spawn());
+					client = client.with_publisher(publisher.consume());
 				}
 				let connection = client.connect(format!("tcp://{addr}/").parse::<url::Url>().unwrap());
 				Self {
@@ -1948,6 +1920,7 @@ mod tests {
 					admissions,
 					connection,
 					consumer,
+					publisher,
 					_shutdown: Shutdown { trigger, observer },
 					_broadcast: broadcast,
 					_track: track,
@@ -1973,14 +1946,6 @@ mod tests {
 				publish: true,
 				..Default::default()
 			};
-			let replay = || Directions {
-				feedback: moq_net::Prefixes::all(),
-				..import()
-			};
-			let echo = || Directions {
-				feedback: ["viewers".parse::<moq_net::Prefix>().unwrap()].into_iter().collect(),
-				..import()
-			};
 			let export = || Directions {
 				consume: moq_net::Prefixes::all(),
 				..Default::default()
@@ -1999,18 +1964,16 @@ mod tests {
 			let publisher = Some(Role::Publisher);
 			// What the listener serves, the client's role, the token at admission and its re-check,
 			// and what the client hears of each.
-			let cases: [Case; 8] = [
+			let cases: [Case; 6] = [
 				(import(), None, [OTHER, NARROW], [(&[], OTHER.1), (&[], NARROW.1)]),
 				(import(), None, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
 				(both(), subscriber, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
 				(both(), publisher, [ALL, OTHER], [(ALL.0, &[]), (OTHER.0, &[])]),
 				(both(), None, [OTHER, NARROW], [OTHER, NARROW]),
 				(export(), None, [OTHER, NARROW], [(OTHER.0, &[]), (NARROW.0, &[])]),
-				(echo(), None, [ALL, OTHER], [(&["viewers"], ALL.1), (&[], OTHER.1)]),
-				(replay(), None, [ALL, OTHER], [ALL, OTHER]),
 			];
 			for (index, (directions, role, [token, recheck], [heard, reheard])) in cases.into_iter().enumerate() {
-				let mut listening = Listening::start("10s", directions, role).await;
+				let mut listening = Listening::start("10s", directions, role, None).await;
 				let admission = listening.admissions.next().await.unwrap();
 				let (lease, consumer) = moq_auth::lease::Producer::new(grant(token));
 				admission.grant(consumer);
@@ -2032,6 +1995,74 @@ mod tests {
 					assert_eq!(heard.subscribe, expected.subscribe.path, "case {index}");
 				}
 				listening.tasks.shutdown().await;
+			}
+		}
+
+		/// Each log line, sent as it is written.
+		struct Lines(tokio::sync::mpsc::UnboundedSender<String>);
+
+		impl std::io::Write for Lines {
+			fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+				let _ = self.0.send(String::from_utf8_lossy(line).into_owned());
+				Ok(line.len())
+			}
+
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+
+		/// A moq-transport publisher may repeat its token on the announce itself. The listener verifies
+		/// none beyond the connection's, so the announce stands on the session's grant.
+		#[tokio::test]
+		async fn a_token_on_an_announce_is_not_refused() {
+			// The client also lists the broadcast when asked to, so only its log tells whether the
+			// announce itself was taken.
+			let (sender, mut lines) = tokio::sync::mpsc::unbounded_channel();
+			let subscriber = tracing_subscriber::fmt()
+				.with_max_level(tracing::Level::DEBUG)
+				.with_writer(move || Lines(sender.clone()))
+				.finish();
+			let _logging = tracing::subscriber::set_default(subscriber);
+			let export = || Directions {
+				consume: moq_net::Prefixes::all(),
+				..Default::default()
+			};
+			let both = || Directions {
+				publish: true,
+				..export()
+			};
+			for version in ["moq-transport-18", "moq-transport-22"] {
+				for (directions, role) in [
+					(export(), Some(Role::Publisher)),
+					(both(), Some(Role::Publisher)),
+					(both(), None),
+				] {
+					let mut listening = Listening::start("10s", directions, role, Some(version)).await;
+					let admission = listening.admissions.next().await.unwrap();
+					admission.grant(moq_auth::lease::Consumer::fixed(grant((&["live"], &["live"]))));
+					let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
+						.await
+						.unwrap()
+						.unwrap();
+					let token = connection.auth().add("secret").unwrap();
+					let options = moq_net::origin::RouteOptions::default().with_auth(token);
+					let _route = listening.publisher.route("live", options).unwrap();
+					let answered = async {
+						loop {
+							let line = lines.recv().await.unwrap();
+							if line.contains("publish_namespace ok") || line.contains("publish_namespace error") {
+								return line;
+							}
+						}
+					};
+					let answer = kio::clock::timeout(TIMEOUT, answered).await.expect("no answer");
+					assert!(
+						answer.contains("publish_namespace ok"),
+						"{version}, role {role:?}: {answer}"
+					);
+					listening.tasks.shutdown().await;
+				}
 			}
 		}
 
@@ -2267,7 +2298,6 @@ mod tests {
 		let directions = Directions {
 			publish: true,
 			consume: Default::default(),
-			..Default::default()
 		};
 		let Err(err) = spawn_moq(&invocation.moq, &net, cluster, directions, &mut tasks).await else {
 			panic!("the occupied port must fail startup");
@@ -2298,7 +2328,6 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
-				..Default::default()
 			},
 			None,
 		)
@@ -2339,7 +2368,6 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
-				..Default::default()
 			},
 			None,
 		)
@@ -2419,7 +2447,6 @@ mod tests {
 			Directions {
 				publish: true,
 				consume: Default::default(),
-				..Default::default()
 			},
 			&mut tasks,
 		)

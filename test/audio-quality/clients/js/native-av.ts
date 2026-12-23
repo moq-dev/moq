@@ -65,7 +65,7 @@ const refuse = (assertion: string, detail: string) => {
 /** The rendition `--height` lines tall, off the relay directly rather than through the shaper. */
 async function rung(): Promise<string> {
 	const command = [moq as string, "--connect", relay as string, "--broadcast", broadcast as string];
-	const fetched = Bun.spawn([...command, "fetch", "catalog.json"], { stderr: "pipe", timeout: STARTUP_MS });
+	const fetched = Bun.spawn([...command, "fetch", "catalog.json", "--wait"], { stderr: "pipe", timeout: STARTUP_MS });
 	const [text, log] = await Promise.all([new Response(fetched.stdout).text(), new Response(fetched.stderr).text()]);
 	if ((await fetched.exited) !== 0) throw new Error(`no catalog for ${broadcast}: ${log}`);
 	type Catalog = { video?: { renditions: Record<string, { codedHeight?: number }> } };

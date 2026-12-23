@@ -8,6 +8,9 @@ const WINDOW: usize = 64 * 1024;
 
 const TS_PACKET: usize = 188;
 
+/// Every packet size TS comes in: the only one read, BDAV's 192, and 204 with parity.
+const TS_PACKETS: [usize; 3] = [TS_PACKET, 192, 204];
+
 /// Consecutive packets that confirm TS sync. The sync byte is common in other formats, so a
 /// pair a packet apart turns up by chance in most windows.
 const TS_CONFIRM: usize = 5;
@@ -35,7 +38,7 @@ impl Container {
 			return Some(Self::Matroska);
 		}
 		// Past the first packet's length is another format carrying TS.
-		if ts_synced(&opening[..opening.len().min(TS_PACKET * (TS_CONFIRM + 1))]) {
+		if ts_packet(&opening[..opening.len().min(TS_PACKET * (TS_CONFIRM + 1))]).is_some() {
 			return Some(Self::Ts);
 		}
 		// A box size can read as a start code, so the type that would follow it must not be one,
@@ -69,9 +72,12 @@ impl Container {
 	}
 }
 
-/// Whether TS packets line up anywhere in `bytes`.
-fn ts_synced(bytes: &[u8]) -> bool {
-	(0..bytes.len()).any(|at| (0..TS_CONFIRM).all(|packet| bytes.get(at + packet * TS_PACKET) == Some(&0x47)))
+/// The size of the TS packets that line up anywhere in `bytes`, if any do.
+fn ts_packet(bytes: &[u8]) -> Option<usize> {
+	let synced = |size: usize| {
+		(0..bytes.len()).any(|at| (0..TS_CONFIRM).all(|packet| bytes.get(at + packet * size) == Some(&0x47)))
+	};
+	TS_PACKETS.into_iter().find(|&size| synced(size))
 }
 
 /// Checks a stdin import's opening bytes against what its importer reads.
@@ -98,7 +104,11 @@ impl Sniffer {
 		};
 		opening.extend_from_slice(&chunk[..chunk.len().min(WINDOW - opening.len())]);
 		let full = opening.len() == WINDOW;
-		if ts && ts_synced(opening) {
+		if ts && let Some(size) = ts_packet(opening) {
+			anyhow::ensure!(
+				size == TS_PACKET,
+				"the input is MPEG-TS in {size}-byte packets; `import ts` reads {TS_PACKET}-byte packets only"
+			);
 			self.opening = None;
 			return Ok(());
 		}

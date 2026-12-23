@@ -136,6 +136,30 @@ async fn ts_may_start_late_but_must_sync() {
 	assert!(err.contains("not MPEG-TS"), "{err}");
 }
 
+/// TS in packets no importer reads names their size, from the first read that shows it.
+#[tokio::test(start_paused = true)]
+async fn wide_ts_packets_are_named() {
+	for (size, lead) in [(192, 4), (204, 0)] {
+		let wide: Vec<u8> = TS
+			.chunks(188)
+			.flat_map(|packet| {
+				let mut wide = vec![0; lead];
+				wide.extend_from_slice(packet);
+				wide.resize(size, 0);
+				wide
+			})
+			.collect();
+		for format in IMPORT_TS {
+			for (chunk, input) in [(1000, &wide[..size * 6]), (usize::MAX, &wide[..])] {
+				let err = import(*format, input, chunk, true).await.expect("no importer reads it");
+				assert!(err.contains(&format!("MPEG-TS in {size}-byte packets")), "{err}");
+			}
+		}
+		let err = import(PublishFormat::Flv, &wide, 1000, true).await.expect("not FLV");
+		assert!(err.contains("`import ts`"), "{err}");
+	}
+}
+
 /// A box whose size reads as a start code is still MP4, and a program stream is not H.264.
 #[tokio::test(start_paused = true)]
 async fn a_box_size_is_not_a_start_code() {

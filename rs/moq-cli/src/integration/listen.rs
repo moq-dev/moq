@@ -2,7 +2,7 @@
 //! says about a broadcast nobody announced.
 #![cfg(unix)]
 
-use std::{process::Stdio, task::Poll, time::Duration};
+use std::{process::Stdio, time::Duration};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Child;
@@ -18,7 +18,7 @@ struct Listening {
 	_directory: tempfile::TempDir,
 }
 
-async fn listen(stage: &str, flags: &[&str], stage_flags: &[&str]) -> Listening {
+async fn listen(stage: &str, flags: &[&str]) -> Listening {
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
 	let mut command = super::moq();
@@ -40,9 +40,7 @@ async fn listen(stage: &str, flags: &[&str], stage_flags: &[&str]) -> Listening 
 			"demo.hang",
 		])
 		.args(flags)
-		.arg(stage)
-		.args(stage_flags)
-		.arg("ts")
+		.args([stage, "ts"])
 		.env("RUST_LOG", "info")
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
@@ -122,7 +120,7 @@ async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection,
 }
 
 async fn drains(stage: &str) -> String {
-	let listening = listen(stage, &[], &[]).await;
+	let listening = listen(stage, &[]).await;
 	let (connection, _origin) = connects(&listening, stage).await;
 	let draining = connection.draining().unwrap();
 	listening.signal();
@@ -145,59 +143,6 @@ async fn listening_export_drains_publishers_on_sigterm() {
 	// Nothing was dialed, so no peer was ever expected to announce the broadcast.
 	let errors = drains("export").await;
 	assert!(!errors.contains("not announced"), "{errors}");
-}
-
-/// A viewer publishing the feedback the catalog solicits stays connected, though a stdin import
-/// never reads it: the grant covers it, and a viewer publishing outside its grant closes. It is
-/// shared with no other session, where it could fall outside that session's own grant.
-#[tokio::test]
-async fn listening_import_accepts_the_feedback_it_solicits() {
-	let listening = listen("import", &[], &["--echo-path", "viewers"]).await;
-	moq_tokio::crypto::install_default();
-	let origin = moq_tokio::origin::spawn();
-	let feedback = origin
-		.route("viewers/alice.echo", moq_net::origin::RouteOptions::default())
-		.unwrap();
-	feedback.announce().unwrap();
-	let connection = moq_tokio::connect::Config::default()
-		.init(Default::default())
-		.unwrap()
-		.with_reconnect(false)
-		.with_publisher(origin)
-		.connect(listening.url.clone())
-		.await
-		.unwrap();
-	let mut watch = connection.auth().grant();
-	let grant = match watch.read() {
-		Some(grant) => grant,
-		None => kio::clock::timeout(TIMEOUT, watch.changed())
-			.await
-			.unwrap()
-			.unwrap()
-			.unwrap(),
-	};
-	assert!(grant.publish.matches("viewers/alice.echo"), "{grant:?}");
-	assert!(!grant.publish.matches("demo.hang"), "{grant:?}");
-	let (_other, listed) = connects(&listening, "import").await;
-	let mut listed = listed.announced();
-	let synced = kio::wait(|waiter| {
-		while let Poll::Ready(event) = listed.poll_next(waiter) {
-			if let moq_net::announce::Event::Present(route) = event.expect("the listing ended") {
-				assert_ne!(route.prefix.as_str(), "viewers/alice.echo", "relayed to another viewer");
-			}
-		}
-		listed.poll_synced(waiter)
-	});
-	kio::clock::timeout(TIMEOUT, synced).await.unwrap();
-	// The grant is judged before a second exchange on the session could complete.
-	let draining = connection.draining().unwrap();
-	listening.signal();
-	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))
-		.await
-		.unwrap()
-		.expect("the session closed over its feedback");
-	drop(connection);
-	listening.stopped().await;
 }
 
 /// An export of a mistyped name says so, naming the live one, rather than sitting silent.
@@ -253,7 +198,7 @@ async fn an_export_names_what_is_announced_nearby() {
 #[tokio::test]
 async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 	let window = Duration::from_secs(3);
-	let listening = listen("export", &["--drain-timeout", "3s"], &[]).await;
+	let listening = listen("export", &["--drain-timeout", "3s"]).await;
 	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let source = origin

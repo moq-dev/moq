@@ -504,6 +504,9 @@ impl Lease {
 	///
 	/// Without it, a session with no subscriber origin tells its peer it may publish anywhere.
 	/// Call it before answering SETUP, which may report the grant to the peer.
+	///
+	/// A bounded session refuses a peer's request that brings a token of its own, unless the
+	/// embedder answers those tokens.
 	pub fn within(mut self, handle: &moq_net::auth::Handle, bound: moq_net::auth::Grant) -> Self {
 		self.bound = Some(bound);
 		self.authorize(handle, &self.token);
