@@ -1458,7 +1458,11 @@ fn probe_without_an_estimate_ends_once_idle() {
 	};
 	let attempt = probes_after(Duration::from_secs(1));
 	assert!(attempt > 0, "nothing probed");
-	assert_eq!(probes_after(Duration::from_secs(5)), attempt, "still probing while idle");
+	assert_eq!(
+		probes_after(Duration::from_secs(5)),
+		attempt,
+		"still probing while idle"
+	);
 }
 
 /// A probe packet opened by an ACK whose receive timestamps fill the room left, as a peer that

@@ -814,6 +814,9 @@ fn connection_blocked((churn, mut pair): (usize, Pair)) -> Pair {
 /// Bytes `send_probe` writes to each stream.
 const PROBE_BYTES: usize = 64 << 10;
 
+/// The rate `send_probe` probes up to, 1 Gbit/s, in bytes per second.
+const PROBE_TARGET: u64 = 125_000_000;
+
 /// Stream count against whether the client probes.
 #[derive(Clone, Copy)]
 struct Probe {
@@ -837,18 +840,23 @@ fn probes() -> Vec<Probe> {
 
 fn probe_pair(case: Probe) -> (Probe, Pair) {
 	let pair = Pair::new(Setup {
-		// 1 Gbit/s.
-		client_probe_target: if case.probe { 125_000_000 } else { 0 },
+		client_probe_target: if case.probe { PROBE_TARGET } else { 0 },
 		..Setup::default()
 	});
 	(case, pair)
 }
 
 /// Probing against stream count: a client whose controller always lets it probe fills every gap
-/// in its sends with duplicates of the data in flight, up to a 1 Gbit/s target, so the cost per
-/// unique byte against `off` is what probing adds to a sender.
+/// in its sends with duplicates of the data in flight, and then with padding until the attempt
+/// stalls, so the cost per unique byte against `off` is what probing adds to a sender. Each
+/// iteration begins an attempt, as a stalled one would otherwise sit out the rest.
 #[bench(args = probes(), setup = probe_pair, bytes = |case: Probe| case.streams * PROBE_BYTES)]
 fn send_probe((case, pair): &mut (Probe, Pair)) {
+	if case.probe {
+		// A changed target is probed for at once.
+		pair.client().set_probe_target(0);
+		pair.client().set_probe_target(PROBE_TARGET);
+	}
 	send(pair, case.streams, 1, 4, PROBE_BYTES / 4);
 }
 
