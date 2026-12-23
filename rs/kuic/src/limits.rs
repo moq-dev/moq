@@ -17,8 +17,12 @@ use crate::{Duration, MAX_STREAM_COUNT, VarInt};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-	/// Max concurrent streams the peer may open, applied to each direction: this many
+	/// Max concurrent streams each side may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
+	///
+	/// The peer hears it as its limit, and an open here waits on it as well as on the peer's. A
+	/// stream counts until all its state is gone, which waits for the peer to acknowledge how
+	/// it ended.
 	pub max_streams: Option<NonZeroU64>,
 	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
 	/// 1 MiB on kuic's mux

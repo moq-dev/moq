@@ -446,8 +446,8 @@ pub enum Error {
 	#[error("transport idle timeout")]
 	IdleTimeout,
 
-	/// A lite-07 subscription could not open its streams: the peer stopped returning
-	/// bidirectional stream credit, which its open subscriptions hold. Other versions wait.
+	/// A lite-07 subscription could not open its streams: bidirectional stream credit, the peer's
+	/// or our own, stopped returning because open subscriptions hold it. Other versions wait.
 	#[error("insufficient bidirectional stream credit")]
 	StreamCredit,
 }

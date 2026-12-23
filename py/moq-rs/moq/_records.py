@@ -406,8 +406,8 @@ class QuicConfig:
     and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
     ``idle_timeout_unlimited`` is false.
 
-    ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
-    (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
+    ``max_streams`` caps the concurrent streams the peer may open toward this endpoint, and
+    those this endpoint opens (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
     raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
     own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
     too), and

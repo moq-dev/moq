@@ -318,7 +318,7 @@ impl Session {
 		options: poll::SendOptions<'_, SendGroup>,
 	) -> Poll<Result<StreamId, Error>> {
 		let mut state = self.inner.lock();
-		// The peer's MAX_STREAMS credit is what gates us: this parks while it is spent.
+		// The peer's MAX_STREAMS credit and our own `max_streams` gate us: this parks while either is spent.
 		let id = ready!(state.conn.streams().poll_open(waiter, dir, to_quic(options))).map_err(|_| state.lost())?;
 		Poll::Ready(Ok(id))
 	}

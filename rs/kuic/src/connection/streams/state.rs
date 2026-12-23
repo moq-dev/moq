@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace};
 
 use super::{
-	Next, Reader, Recv, Retransmits, Schedule, Send, SendState, StreamHalf, ThinRetransmits,
+	Asked, Next, Reader, Recv, Retransmits, Schedule, Send, SendState, StreamHalf, ThinRetransmits,
 	admission::{self, Admission},
 	lease::Rank,
 	send::{End, Error, Stop},
@@ -125,9 +125,11 @@ pub(crate) struct StreamsState {
 	sent_max_remote: [u64; 2],
 	/// Number of streams that we've given the peer permission to open and which aren't fully closed
 	pub(super) allocated_remote_count: [u64; 2],
-	/// Size of the desired stream flow control window. May be smaller than `allocated_remote_count`
-	/// due to `set_max_concurrent` calls.
-	max_concurrent_remote_count: [u64; 2],
+	/// Configured limit on the streams each side may have open. May be smaller than
+	/// `allocated_remote_count` or `local_open` due to `set_max_concurrent` calls.
+	max_concurrent: [u64; 2],
+	/// Number of locally-initiated streams with either half's state still held
+	pub(super) local_open: [u64; 2],
 	/// Lowest remotely-initiated stream index that haven't actually been opened by the peer
 	pub(super) next_remote: [u64; 2],
 	/// Remotely-initiated stream indices below `next_remote` that a later index opened and no frame
@@ -313,7 +315,8 @@ impl StreamsState {
 			max_remote: [max_remote_bi.into(), max_remote_uni.into()],
 			sent_max_remote: [max_remote_bi.into(), max_remote_uni.into()],
 			allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
-			max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
+			max_concurrent: [max_remote_bi.into(), max_remote_uni.into()],
+			local_open: [0, 0],
 			next_remote: [0, 0],
 			skipped: Default::default(),
 			next_reported_remote: [0, 0],
@@ -399,7 +402,7 @@ impl StreamsState {
 	/// to be open, and notify the peer if the window has moved
 	fn ensure_remote_streams(&mut self, dir: Dir) {
 		// RFC 9000 caps a stream count at 2^60: a peer refuses a larger MAX_STREAMS.
-		let new_count = self.max_concurrent_remote_count[dir as usize]
+		let new_count = self.max_concurrent[dir as usize]
 			.saturating_sub(self.allocated_remote_count[dir as usize])
 			.min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[dir as usize]));
 		self.allocated_remote_count[dir as usize] += new_count;
@@ -693,9 +696,10 @@ impl StreamsState {
 				continue;
 			}
 			open = true;
-			if rs.reader == Reader::Stopped || mem::replace(&mut rs.quiesced, true) {
+			if rs.reader == Reader::Stopped || rs.asked != Asked::No {
 				continue;
 			}
+			rs.asked = Asked::Owed;
 			pending.stop_sending.push(frame::StopSending { id, error_code: code });
 			asked = true;
 		}
@@ -775,6 +779,32 @@ impl StreamsState {
 			}
 			self.stream_freed(id, StreamHalf::Send);
 		}
+	}
+
+	/// Handle acknowledgement of `id`'s STOP_SENDING, which may be the last its slot waited for
+	pub(crate) fn stop_sending_acked(&mut self, id: StreamId) {
+		let Some(slot) = self.recv.get_mut(&id) else {
+			return;
+		};
+		let Some(rs) = slot.as_deref_mut() else {
+			return;
+		};
+		rs.asked = Asked::Acked;
+		if rs.reader == Reader::Stopped && !rs.final_offset_unknown() {
+			let rs = self.recv.remove(&id).flatten().expect("found above");
+			// Its stop already discarded the lease, so this returns no credit.
+			let _ = self.stream_recv_freed(id, rs);
+		}
+	}
+
+	/// Whether `id` still owes the peer a STOP_SENDING
+	///
+	/// `false` once a closed connection discarded the stream.
+	pub(crate) fn owes_stop_sending(&self, id: StreamId) -> bool {
+		self.recv
+			.get(&id)
+			.and_then(|s| s.as_deref())
+			.is_some_and(|s| s.asked == Asked::Owed)
 	}
 
 	/// Whether any stream data or datagram is queued, regardless of control frames
@@ -979,13 +1009,9 @@ impl StreamsState {
 			let Some(frame) = pending.stop_sending.pop() else {
 				break;
 			};
-			// We may need to transmit STOP_SENDING even for streams whose state we have discarded,
-			// because we are able to discard local state for stopped streams immediately upon
-			// receiving FIN, even if the peer still has arbitrarily large amounts of data to
-			// (re)transmit due to loss or unconventional sending strategy. We could fine-tune this
-			// a little by dropping the frame if we specifically know the stream's been reset by the
-			// peer, but we discard that information as soon as the application consumes it, so it
-			// can't be relied upon regardless.
+			// Sent even once the final size is known, since the peer may still have arbitrarily
+			// large amounts of data to (re)transmit. The stream holds its slot until this is
+			// acknowledged, so `max_concurrent` bounds how many are owed.
 			trace!(stream = %frame.id, "STOP_SENDING");
 			frame.encode(buf);
 			retransmits.get_or_create().stop_sending.push(frame);
@@ -1628,7 +1654,7 @@ impl StreamsState {
 			// Batch updates while the peer still has advertised credit. Long-lived streams can
 			// hold most of the window, so waiting for a batch after it is spent would deadlock.
 			if diff > 0
-				&& (diff > self.max_concurrent_remote_count[dir as usize] / 8
+				&& (diff > self.max_concurrent[dir as usize] / 8
 					|| self.next_remote[dir as usize] >= self.sent_max_remote[dir as usize])
 			{
 				pending.max_stream_id[dir as usize] = true;
@@ -1687,8 +1713,17 @@ impl StreamsState {
 	}
 
 	pub(crate) fn set_max_concurrent(&mut self, dir: Dir, count: VarInt) {
-		self.max_concurrent_remote_count[dir as usize] = count.into();
+		let full = self.local_full(dir);
+		self.max_concurrent[dir as usize] = count.into();
 		self.ensure_remote_streams(dir);
+		if full && !self.local_full(dir) {
+			self.waits.wake_open(dir);
+		}
+	}
+
+	/// Whether the streams opened here use up our own limit
+	pub(super) fn local_full(&self, dir: Dir) -> bool {
+		self.local_open[dir as usize] >= self.max_concurrent[dir as usize]
 	}
 
 	#[cfg(test)]
@@ -1976,15 +2011,19 @@ impl StreamsState {
 
 	/// Update counters for removal of a stream
 	pub(super) fn stream_freed(&mut self, id: StreamId, half: StreamHalf) {
-		if id.initiator() != self.side {
-			let fully_free = id.dir() == Dir::Uni
-				|| match half {
-					StreamHalf::Send => !self.recv.contains_key(&id),
-					StreamHalf::Recv => !self.send.contains_key(&id),
-				};
-			if fully_free {
-				self.allocated_remote_count[id.dir() as usize] -= 1;
-				self.ensure_remote_streams(id.dir());
+		let fully_free = id.dir() == Dir::Uni
+			|| match half {
+				StreamHalf::Send => !self.recv.contains_key(&id),
+				StreamHalf::Recv => !self.send.contains_key(&id),
+			};
+		if fully_free && id.initiator() != self.side {
+			self.allocated_remote_count[id.dir() as usize] -= 1;
+			self.ensure_remote_streams(id.dir());
+		} else if fully_free {
+			let full = self.local_full(id.dir());
+			self.local_open[id.dir() as usize] -= 1;
+			if full && !self.local_full(id.dir()) {
+				self.waits.wake_open(id.dir());
 			}
 		}
 		self.waits.wake_ended();
@@ -2000,14 +2039,14 @@ impl StreamsState {
 			if self.recv.capacity() > self.recv.len().saturating_mul(4) {
 				self.recv.shrink_to_fit();
 			}
-			if self.unlooked.capacity() > self.unlooked.len().saturating_mul(4) {
-				self.unlooked.shrink_to_fit();
-			}
 		}
 		self.waits.freed(id);
 	}
 
 	/// Free the receive half and return all connection credit its lease still holds.
+	///
+	/// Neither the application nor the peer's final size needs `recv` any more, but one that
+	/// still owes a STOP_SENDING stays, stopped, until [`Self::stop_sending_acked`].
 	///
 	/// Nothing is recycled: a recycled `Recv` and its chunk index would stay allocated per peak
 	/// concurrent stream for the connection's lifetime, and reusing one saved only 0.1 to 0.3% of
@@ -2018,14 +2057,35 @@ impl StreamsState {
 		let evicted = recv.reader.is_evicted();
 		let transmit = self.discard_lease(id, &mut recv.lease, evicted);
 		self.unlooked.remove(&id);
-		self.stream_freed(id, StreamHalf::Recv);
+		if self.unlooked.capacity() > self.unlooked.len().saturating_mul(4) {
+			self.unlooked.shrink_to_fit();
+		}
+		if recv.asked == Asked::Owed {
+			self.hold_stopped(id, recv);
+		} else {
+			self.stream_freed(id, StreamHalf::Recv);
+		}
 		transmit
+	}
+
+	/// Keep a receive half that is done but for its unacknowledged STOP_SENDING, and so its slot,
+	/// failing the application's calls as if it were gone
+	#[cold]
+	#[inline(never)]
+	fn hold_stopped(&mut self, id: StreamId, mut recv: Box<Recv>) {
+		recv.reader = Reader::Stopped;
+		recv.assembler.clear();
+		self.recv.insert(id, Some(recv));
+		self.waits.wake(id, Wait::Read);
+		self.waits.wake_ended();
 	}
 
 	/// Free every receive half, accepted or not, without the per-stream work of a stop: the
 	/// connection is closed, so neither the peer nor a reader hears of any
 	#[cfg(feature = "_quiesce")]
-	pub(crate) fn discard_unread(&mut self) {
+	pub(crate) fn discard_unread(&mut self, pending: &mut Retransmits) {
+		pending.stop_sending = Vec::new();
+		pending.max_stream_data = BTreeSet::new();
 		self.recv = FxHashMap::default();
 		self.unlooked = FxHashSet::default();
 		self.ranks = BTreeSet::new();
@@ -2191,6 +2251,7 @@ mod tests {
 								assert_eq!(bytes as u64, packets);
 							} else if round == 1 {
 								recv(&mut server, &mut pending, id).stop(0u32.into()).unwrap();
+								server.stop_sending_acked(id);
 							} else {
 								let _ = server
 									.received_reset(reset_at(id, 7, packets as u32, None), &mut Retransmits::default())
@@ -3152,6 +3213,8 @@ mod tests {
 				.unwrap()
 		);
 		assert_eq!(client.local_max_data - initial_max, 48);
+		assert!(client.recv.contains_key(&id), "its STOP_SENDING is owed");
+		client.stop_sending_acked(id);
 		assert!(!client.recv.contains_key(&id));
 	}
 
@@ -3204,6 +3267,12 @@ mod tests {
 					)
 					.unwrap()
 			);
+			assert_eq!(
+				client.max_remote[Dir::Uni as usize],
+				prev_max,
+				"its STOP_SENDING is owed"
+			);
+			client.stop_sending_acked(id);
 			assert!(!client.recv.contains_key(&id), "stream state is freed");
 			assert_eq!(client.max_remote[Dir::Uni as usize], prev_max + 1);
 			assert_eq!(client.data_recvd, u64::from(final_offset));
@@ -3696,6 +3765,7 @@ mod tests {
 			pending: &mut pending,
 		};
 		stream.stop(0u32.into()).unwrap();
+		client.stop_sending_acked(id);
 		assert!(client.recv.get_mut(&id).is_none(), "stream is freed");
 	}
 
@@ -5129,6 +5199,7 @@ mod tests {
 				data(&mut client, id, 32, 32, false);
 				reset(&mut client, id, 128);
 			}
+			client.stop_sending_acked(id);
 			assert!(!client.recv.contains_key(&id));
 			assert!(client.leased(id).is_none());
 			assert_eq!(client.local_max_data, initial + 128, "reset_first: {reset_first}");
@@ -6430,6 +6501,7 @@ mod tests {
 			if !fin_first {
 				data(&mut client, id, WINDOW, 10, true);
 			}
+			client.stop_sending_acked(id);
 			client.queue_max_stream_id(&mut frames);
 			frames.merge(stop(&mut client, id, 7));
 

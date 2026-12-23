@@ -596,6 +596,7 @@ pub(crate) struct Retransmits {
 	/// frame obsolete removes it. A sent packet's record may outlive that, so
 	/// [`Self::requeue`] filters it.
 	pub(super) reset_stream: BTreeMap<StreamId, u64>,
+	/// Each stream's one STOP_SENDING, whose stream stays until it is acknowledged
 	pub(super) stop_sending: Vec<frame::StopSending>,
 	pub(super) max_stream_data: BTreeSet<StreamId>,
 	pub(super) stream_data_blocked: BTreeSet<StreamId>,
@@ -750,6 +751,10 @@ impl Retransmits {
 		for &id in self.reset_stream.keys() {
 			assert!(streams.can_send_reset(id), "obsolete RESET_STREAM queued for {id}");
 		}
+		for frame in &self.stop_sending {
+			let id = frame.id;
+			assert!(streams.owes_stop_sending(id), "obsolete STOP_SENDING queued for {id}");
+		}
 		for &id in &self.max_stream_data {
 			assert!(
 				streams.can_send_flow_control(id),
@@ -770,6 +775,7 @@ impl Retransmits {
 			return false;
 		};
 		sent.reset_stream.retain(|&id, _| streams.can_send_reset(id));
+		sent.stop_sending.retain(|frame| streams.owes_stop_sending(frame.id));
 		sent.max_stream_data.retain(|&id| streams.can_send_flow_control(id));
 		sent.stream_data_blocked
 			.retain(|&id| streams.stream_data_blocked_limit(id).is_some());

@@ -524,3 +524,24 @@ fn a_stream_opened_during_the_quiesce_opens_reset() {
 	assert_eq!(reset_seen(&mut pair, client_ch, late), (Vec::new(), Some(CODE)));
 	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.stream, 0);
 }
+
+/// A stop queued or in flight when the connection closes goes with the stream it is for
+#[cfg(feature = "_quiesce")]
+#[test]
+fn discarding_unread_streams_drops_their_stops() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	let flying = open(&mut pair, client_ch, server_ch, Dir::Uni);
+	let queued = open(&mut pair, client_ch, server_ch, Dir::Uni);
+	pair.server_recv(server_ch, flying).stop(VarInt(1)).unwrap();
+	pair.drive_server();
+	pair.server_recv(server_ch, queued).stop(VarInt(1)).unwrap();
+
+	let now = pair.time;
+	let server = pair.server_conn_mut(server_ch);
+	server.close(now, VarInt(0), Default::default());
+	server.discard_unread();
+	pair.drive();
+	assert!(pair.server_conn_mut(server_ch).is_closed());
+}

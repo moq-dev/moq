@@ -136,6 +136,8 @@ struct Sent {
 	streams: frame::StreamMetaVec,
 	/// Each reset frame's stream and Reliable Size
 	resets: Vec<(crate::StreamId, u64)>,
+	/// Each STOP_SENDING frame's stream
+	stops: Vec<crate::StreamId>,
 }
 
 /// How a [`Connection`] ended, if it has, during the handshake or after it
@@ -346,7 +348,7 @@ impl Connection {
 	/// The next record to write, without its Size field, or the next frame on draft-00, or wait
 	/// for one
 	///
-	/// Its stream data and resets count as acknowledged only once [`Self::transmitted`] reports
+	/// Its stream data, resets, and stops count as acknowledged only once [`Self::transmitted`] reports
 	/// the transport took it. Pending registers `waiter` until the application queues something, as
 	/// on QUIC. Poll again after [`Self::handle_record`] and at [`Self::poll_timeout`].
 	pub fn poll_transmit(&mut self, waiter: &kio::Waiter, now: Instant) -> Poll<Bytes> {
@@ -360,7 +362,7 @@ impl Connection {
 	}
 
 	/// The transport took the oldest record [`Self::poll_transmit`] handed out, so its stream
-	/// data and resets are acknowledged, which a reliable transport delivers
+	/// data, resets, and stops are acknowledged, which a reliable transport delivers
 	///
 	/// Report it once the record left the process, such as after a flush to the socket, not
 	/// when a user-space buffer took it. A record the transport never takes, as when it fails,
@@ -371,6 +373,9 @@ impl Connection {
 		};
 		for (id, reliable_size) in sent.resets {
 			self.streams.reset_acked(id, reliable_size, &mut self.pending);
+		}
+		for id in sent.stops {
+			self.streams.stop_sending_acked(id);
 		}
 		let mut queued = false;
 		for meta in sent.streams {
@@ -411,7 +416,7 @@ impl Connection {
 			self.unconfirmed.push_back(sent);
 			return Some(buf);
 		}
-		self.split(buf, sent.resets);
+		self.split(buf, sent);
 		let (frame, sent) = self.queued.pop_front()?;
 		self.unconfirmed.push_back(sent);
 		Some(frame)
@@ -685,9 +690,14 @@ impl Connection {
 		let mut written = ThinRetransmits::default();
 		self.streams
 			.write_control_frames(buf, &mut self.pending, &mut written, &mut self.stats, budget);
-		let resets = written
+		let (resets, stops) = written
 			.get()
-			.map(|written| written.reset_stream.iter().map(|(&id, &size)| (id, size)).collect())
+			.map(|written| {
+				(
+					written.reset_stream.iter().map(|(&id, &size)| (id, size)).collect(),
+					written.stop_sending.iter().map(|frame| frame.id).collect(),
+				)
+			})
 			.unwrap_or_default();
 
 		// Stream data and datagrams last, so a STREAM frame without a Length field runs to the
@@ -700,12 +710,12 @@ impl Connection {
 			return None;
 		}
 		self.timer.on_send(now);
-		Some(Sent { streams, resets })
+		Some(Sent { streams, resets, stops })
 	}
 
 	/// Queue a draft-00 batch one frame per message, each STREAM frame with its Length field, the
-	/// batch's `resets` acknowledged with its last frame
-	fn split(&mut self, mut buf: Bytes, resets: Vec<(crate::StreamId, u64)>) {
+	/// `batch`'s resets and stops acknowledged with its last frame
+	fn split(&mut self, mut buf: Bytes, batch: Sent) {
 		let first = self.queued.len();
 		while !buf.is_empty() {
 			let before = buf.clone();
@@ -737,14 +747,15 @@ impl Connection {
 			};
 			let sent = Sent {
 				streams: std::iter::once(meta).collect(),
-				resets: Vec::new(),
+				..Default::default()
 			};
 			self.queued.push_back((frame, sent));
 		}
 		if self.queued.len() > first
 			&& let Some((_, last)) = self.queued.back_mut()
 		{
-			last.resets = resets;
+			last.resets = batch.resets;
+			last.stops = batch.stops;
 		}
 	}
 

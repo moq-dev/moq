@@ -214,3 +214,34 @@ fn set_limits_refuses_without_changing_anything() {
 	);
 	assert_eq!(pair.server_conn_mut(server_ch).max_concurrent_streams(Dir::Uni), 1);
 }
+
+/// With one stream allowed a side, cancelling each stream makes room for the next at both ends,
+/// once the peer acknowledged its end
+#[test]
+fn cancelled_streams_make_room_once_acknowledged() {
+	const CODE: VarInt = VarInt(7);
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(
+		|t| t.limits.max_streams = NonZeroU64::new(1),
+		|t| t.limits.max_streams = NonZeroU64::new(1),
+	);
+	for round in 0..20 {
+		let id = pair.client_streams(client_ch).open(Dir::Bi, Default::default());
+		let id = id.unwrap_or_else(|| panic!("no room in round {round}"));
+		assert_eq!(pair.client_streams(client_ch).open(Dir::Bi, Default::default()), None);
+		pair.client_send(client_ch, id).write(&mut &b"hello"[..]).unwrap();
+		pair.drive();
+		assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(id));
+
+		pair.server_recv(server_ch, id).stop(CODE).unwrap();
+		pair.server_send(server_ch, id).reset(CODE).unwrap();
+		pair.server_send(server_ch, id).release();
+		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 1);
+		pair.client_recv(client_ch, id).stop(CODE).unwrap();
+		pair.client_send(client_ch, id).reset(CODE).unwrap();
+		pair.client_send(client_ch, id).release();
+		assert_eq!(pair.client_streams(client_ch).open(Dir::Bi, Default::default()), None);
+		pair.drive();
+		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 0);
+	}
+}

@@ -58,8 +58,8 @@ impl Sender {
 	fn limited(window: VarInt) -> Self {
 		let mut state = StreamsState::new(
 			Side::Server,
-			0u32.into(),
-			0u32.into(),
+			VarInt::MAX,
+			VarInt::MAX,
 			u64::MAX,
 			VarInt::MAX,
 			VarInt::MAX,

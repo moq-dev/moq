@@ -51,7 +51,9 @@ impl Stream<'_> {
 		};
 		self.pending.drop_max_stream_data(self.id);
 		let mut lease = std::mem::take(&mut stream.lease);
-		if stop_sending {
+		// A quiesce may have asked already, and the peer stops for the first it hears.
+		if stop_sending && stream.asked == Asked::No {
+			stream.asked = Asked::Owed;
 			self.pending.stop_sending.push(frame::StopSending {
 				id: self.id,
 				error_code,
@@ -59,8 +61,8 @@ impl Stream<'_> {
 		}
 
 		// We need to keep stopped streams around until they're finished or reset so we can update
-		// connection-level flow control to account for discarded data. Otherwise, we can discard
-		// state immediately.
+		// connection-level flow control to account for discarded data, and until the peer
+		// acknowledges their STOP_SENDING.
 		if !stream.final_offset_unknown() {
 			let recv = entry.remove().expect("must have recv when stopping");
 			// The lease was taken out above, so this returns no credit.
@@ -139,8 +141,20 @@ pub(super) struct Recv {
 	/// The credit its reader lets the peer send past what it took, when smaller than the
 	/// connection's stream receive window; see [`Stream::set_window`](super::lease).
 	window: Option<u64>,
-	/// Whether a quiesce asked the peer to stop, which leaves the reader reading
-	pub(super) quiesced: bool,
+	/// Whether STOP_SENDING went to the peer, from a stop or from a quiesce, which leaves the
+	/// reader reading
+	pub(super) asked: Asked,
+}
+
+/// Where a receive stream's one STOP_SENDING stands
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Asked {
+	#[default]
+	No,
+	/// Queued or in flight, in exactly one place, which holds the stream's state and so its slot
+	Owed,
+	/// Acknowledged
+	Acked,
 }
 
 /// Whether the application still reads a receive stream
@@ -175,7 +189,7 @@ impl Recv {
 			reader: Reader::Reading,
 			lease: Leased::default(),
 			window: None,
-			quiesced: false,
+			asked: Asked::No,
 		})
 	}
 

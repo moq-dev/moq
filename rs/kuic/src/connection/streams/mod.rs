@@ -7,12 +7,14 @@ use crate::{Dir, StreamId, connection::Error, frame};
 
 mod lease;
 pub mod recv;
-use recv::{Reader, Recv};
+use recv::{Asked, Reader, Recv};
 
 mod admission;
 #[cfg(test)]
 mod saturated;
 mod schedule;
+#[cfg(test)]
+mod slots;
 use schedule::{Next, Schedule};
 
 pub mod send;
@@ -36,7 +38,7 @@ impl<'a> Streams<'a> {
 		Self { state, pending, closed }
 	}
 
-	/// Open a stream if the peer's limit allows, as [`Self::poll_open`] does without waiting
+	/// Open a stream if the peer's limit and our own allow, as [`Self::poll_open`] does without waiting
 	pub(crate) fn open(&mut self, dir: Dir, options: send::Options<'_>) -> Option<StreamId> {
 		let group = options.group.map(|g| g.index(self.state.tag));
 		if self.closed {
@@ -52,8 +54,13 @@ impl<'a> Streams<'a> {
 			}
 			return None;
 		}
+		// Our own limit, which the peer cannot raise, so it hears no STREAMS_BLOCKED
+		if self.state.local_full(dir) {
+			return None;
+		}
 
 		self.state.next[dir as usize] += 1;
+		self.state.local_open[dir as usize] += 1;
 		let id = StreamId::new(self.state.side, dir, self.state.next[dir as usize] - 1);
 		self.state.insert_local(id);
 		self.state.send_streams += 1;
@@ -91,11 +98,12 @@ impl<'a> Streams<'a> {
 		Some(StreamId::new(!self.state.side, dir, x))
 	}
 
-	/// Open a stream, its sending half scheduled by `options`, or wait for the peer to allow
-	/// another
+	/// Open a stream, its sending half scheduled by `options`, or wait for room for another
 	///
-	/// Pending registers `waiter` until the peer raises the stream limit in `dir`. Fails once
-	/// the connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
+	/// Room takes both the peer's stream limit in `dir` and our own
+	/// [`max_streams`](crate::Limits::max_streams), which counts each stream opened here until
+	/// the peer acknowledged the end of what we send and ended what it sends. Pending registers
+	/// `waiter` until either limit makes room. Fails once the connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection

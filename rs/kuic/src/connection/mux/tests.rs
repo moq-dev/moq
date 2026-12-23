@@ -1400,3 +1400,59 @@ fn late_writer_reclaims_idle_grant() {
 	assert_eq!(writer.wakes(), 1);
 	assert_eq!(c.send_stream(late).write(&mut &bytes[..]).unwrap(), bytes.len());
 }
+
+/// Opens wait on this end's own `max_streams` while the transport has not taken the end of the
+/// streams before them, however many the peer allows, and so does the peer's next slot.
+#[test]
+fn unflushed_ends_hold_slots() {
+	for &version in Version::ALL {
+		let mut server = config(version);
+		server.limits.max_streams = NonZeroU64::new(1 << 20);
+		let mut client = config(version);
+		client.limits.max_streams = NonZeroU64::new(8);
+		let mut pair = Pair::with(client, server);
+
+		let open = Counter::new();
+		let mut opened = 0;
+		while let Poll::Ready(id) = pair
+			.client
+			.streams()
+			.poll_open(&open, Dir::Bi, send::Options::default())
+		{
+			let id = id.unwrap();
+			pair.client.send_stream(id).reset(VarInt::from_u32(1)).unwrap();
+			pair.client.send_stream(id).release();
+			pair.client.recv_stream(id).stop(VarInt::from_u32(1)).unwrap();
+			opened += 1;
+			assert!(opened <= 8, "{version:?}");
+		}
+		assert_eq!(opened, 8, "{version:?}");
+
+		// Handed out, but not taken yet
+		let mut records = Vec::new();
+		while let Some(record) = pair.client.take(pair.now) {
+			records.push(record);
+		}
+		for index in 0..8 {
+			let id = StreamId::new(Side::Client, Dir::Bi, index);
+			for record in std::mem::take(&mut records) {
+				pair.server.handle_record(record, pair.now);
+			}
+			assert_eq!(pair.server.streams().accept(Dir::Bi), Some(id));
+			pair.server.send_stream(id).reset(VarInt::from_u32(1)).unwrap();
+			pair.server.send_stream(id).release();
+		}
+		while let Some(record) = pair.server.transmit(pair.now) {
+			pair.client.handle_record(record, pair.now);
+		}
+		assert_eq!(open.wakes(), 0, "{version:?}: not taken yet");
+		assert_eq!(pair.client.streams().open(Dir::Bi, send::Options::default()), None);
+
+		while !pair.client.unconfirmed.is_empty() {
+			pair.client.transmitted();
+		}
+		assert_eq!(open.wakes(), 1, "{version:?}: taken");
+		assert!(pair.client.streams().open(Dir::Bi, send::Options::default()).is_some());
+		assert!(pair.client.error().is_none(), "{version:?}");
+	}
+}

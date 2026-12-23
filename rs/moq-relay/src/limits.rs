@@ -176,7 +176,7 @@ impl Peer {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Quic {
-	/// Maximum concurrent QUIC streams the peer may open, per direction.
+	/// Maximum concurrent QUIC streams each side may open, per direction.
 	#[usage(
 		long = "limits-peer-quic-max-streams",
 		env = "MOQ_LIMITS_PEER_QUIC_MAX_STREAMS",

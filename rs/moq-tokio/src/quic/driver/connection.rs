@@ -752,7 +752,7 @@ impl Connection {
 	}
 }
 
-/// Open a stream in `dir`, or wait for the peer to allow another
+/// Open a stream in `dir`, or wait for the peer's stream limit and our own to allow another
 fn poll_open(
 	waiter: &kio::Waiter,
 	conn: &ConnectionRef,

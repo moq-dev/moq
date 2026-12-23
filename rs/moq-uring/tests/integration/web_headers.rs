@@ -34,7 +34,9 @@ impl Fixture {
 		let handle = worker.handle();
 		let certs = support::certs().expect("certificates");
 		let mut server = quic::server::Config::new(certs.server(&["h3"]));
-		server.transport.limits.max_streams = std::num::NonZeroU64::new((pending + ready + 4) as u64);
+		// Each side's own limit covers the streams it opens as well as the ones it accepts.
+		let max_streams = std::num::NonZeroU64::new((pending + ready + 4) as u64);
+		server.transport.limits.max_streams = max_streams;
 		let socket = handle
 			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 			.expect("socket");
@@ -53,9 +55,9 @@ impl Fixture {
 				let request = moq_tokio::quic::web::ConnectRequest::new(
 					url::Url::parse(&format!("https://{address}/headers")).unwrap(),
 				);
-				let session = support::web_connect(request, Default::default())
-					.await
-					.expect("connect");
+				let mut transport = moq_tokio::quic::driver::transport::Config::default();
+				transport.limits.max_streams = max_streams;
+				let session = support::web_connect(request, transport).await.expect("connect");
 				let mut uni = Vec::new();
 				let mut bi = Vec::new();
 				for _ in 0..pending {

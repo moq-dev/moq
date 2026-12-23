@@ -28,7 +28,7 @@ impl Machine for Sender {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
-		let mut s = StreamsState::new(Side::Client, 0u32.into(), 0u32.into(), 16, VarInt::MAX, VarInt::MAX);
+		let mut s = StreamsState::new(Side::Client, 1u32.into(), 0u32.into(), 16, VarInt::MAX, VarInt::MAX);
 		s.set_params(&TransportParameters {
 			initial_max_streams_uni: 1u32.into(),
 			initial_max_data: 1u32.into(),

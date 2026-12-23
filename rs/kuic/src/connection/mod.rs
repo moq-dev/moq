@@ -566,7 +566,7 @@ impl<R: Route> Conn<R> {
 	pub fn discard_unread(&mut self) {
 		if self.state.is_closed() {
 			self.datagrams = DatagramState::default();
-			self.streams.discard_unread();
+			self.streams.discard_unread(&mut self.spaces.data.pending);
 		}
 	}
 
@@ -2347,9 +2347,9 @@ impl<R: Route> Conn<R> {
 		self.datagrams().drop_oversized();
 	}
 
-	/// Modify the number of remotely initiated streams that may be concurrently open
+	/// Modify the number of streams each side may have concurrently open
 	///
-	/// No streams may be opened by the peer unless fewer than `count` are already open. Large
+	/// Neither side opens another stream unless fewer than `count` of its own are open. Large
 	/// `count`s increase both minimum and worst-case memory consumption.
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
 		self.streams.set_max_concurrent(dir, count);
@@ -2745,6 +2745,9 @@ impl<R: Route> Conn<R> {
 			for (&id, &reliable_size) in &retransmits.reset_stream {
 				self.streams
 					.reset_acked(id, reliable_size, &mut self.spaces.data.pending);
+			}
+			for frame in &retransmits.stop_sending {
+				self.streams.stop_sending_acked(frame.id);
 			}
 		}
 

@@ -73,8 +73,8 @@ impl Conn {
 		};
 		let mut state = StreamsState::new(
 			Side::Server,
-			0u32.into(),
-			0u32.into(),
+			VarInt::MAX,
+			VarInt::MAX,
 			send_window,
 			VarInt::MAX,
 			VarInt::MAX,
