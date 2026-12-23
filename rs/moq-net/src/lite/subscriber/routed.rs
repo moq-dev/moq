@@ -1373,12 +1373,12 @@ impl Routed {
 			return Err(None);
 		}
 		// The chain a claim travels to a lite-06 peer: the relays it entered or left a
-		// routing domain by, then the node claiming it, so a relay it reaches back through
-		// recognizes it. A chain already naming this node looped back across lite-06, and
-		// the hop limit bounds the whole path across both versions.
-		// A forwarding node that announced the claim already ends the chain.
-		let claimant = (*origin != self.me && !served.chain.contains(&origin.relay)).then_some(origin.relay);
-		let relays = (served.chain.iter().copied())
+		// routing domain by, then the node claiming it, last wherever the chain names it, so
+		// a relay it reaches back through recognizes it. A chain already naming this node
+		// looped back across lite-06, and the hop limit bounds the whole path across both
+		// versions.
+		let claimant = std::iter::once(origin.relay);
+		let relays = (served.chain.iter().copied().filter(|relay| *relay != origin.relay))
 			.chain(claimant)
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();

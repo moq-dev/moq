@@ -37,6 +37,13 @@
 //! scoped grant, which showed the claim unavailable from the start, lets it go then too
 //! rather than a debounce later.
 //!
+//! The relay that takes a claim from a client is its announcer, so its chain names that relay
+//! first and a session replaced by another continues the claim. What the client says of its
+//! chain only refuses loops. A claim held from the relay that announced it stands until that
+//! relay lets it go (`Holder::announced`). Where a relay is a client of several others,
+//! each announces what it gives as its own, so those claims end one by one, where copies a
+//! cluster peer gave leave together, as below.
+//!
 //! A forwarding node's claims are ordered by its revision and certified by floors: a node
 //! keeps each neighbour's copy and the newest floor wins, so no stale copy revives a
 //! withdrawal. A claims message carries its floor even with nothing changed, and a
@@ -49,7 +56,9 @@
 //! two grants announced again under two claimants, so a node that hears a claim's publisher
 //! ended it holds back every copy of it standing then (the same announcer, first in the
 //! chain, from the same prefix, at no newer epoch, at whatever path it is presented)
-//! until each copy's own end arrives: no copy shows a moment between the two ends. Where
+//! until each copy's own end arrives: no copy shows a moment between the two ends. The
+//! copies presented below their own prefix are indexed by claim (`Copies`), so an end
+//! finds them without walking the claims beneath its path. Where
 //! the claimant that ended it still files the same claim deeper, the end spares the copies
 //! at that filing's epoch there and below: that filing stands.
 //!
@@ -315,6 +324,8 @@ pub struct Claim<A> {
 	pub unavailable: bool,
 	/// Each relay it entered or left a routing domain by, the first first: the one that
 	/// announced it, then each grant's exporter and adopter, a relay that is both named once.
+	/// The relay that took it from a client counts as its announcer, ahead of what the client
+	/// named.
 	pub chain: Vec<Id>,
 	/// It crossed a marked link on its way to the node that told it, so it is never told
 	/// over another, as a marked route is never sent: set where a node takes a claim over a
@@ -459,8 +470,8 @@ fn precedence_at<A: Item>(item: &A, by: u64) -> Precedence {
 /// needs to serve ([`Router::tier`]).
 type Tier = Vec<(Path, Precedence)>;
 
-/// The relay that first announced `claim`, which `origin` claims: the first its chain
-/// names, or `origin`'s relay for a claim that crossed no grant.
+/// The announcer of `claim`, which `origin` claims: the first ID its chain names, or
+/// `origin`'s relay for a claim that crossed no grant.
 fn announcer<A>(claim: &Claim<A>, origin: NodeName) -> Id {
 	claim.chain.first().copied().unwrap_or(origin.relay)
 }
@@ -496,12 +507,129 @@ struct Ended<N> {
 	peers: BTreeSet<N>,
 }
 
+impl<N: Key> Ended<N> {
+	fn hold(&mut self, holder: Holder<N>) {
+		match holder {
+			Holder::Origin(origin) => self.origins.insert(origin),
+			Holder::Peer(peer) => self.peers.insert(peer),
+		};
+	}
+
+	fn release(&mut self, holder: Holder<N>) {
+		match holder {
+			Holder::Origin(origin) => self.origins.remove(&origin),
+			Holder::Peer(peer) => self.peers.remove(&peer),
+		};
+	}
+
+	fn holds(&self, holder: Holder<N>) -> bool {
+		match holder {
+			Holder::Origin(origin) => self.origins.contains(&origin),
+			Holder::Peer(peer) => self.peers.contains(&peer),
+		}
+	}
+}
+
 /// Who holds a copy of a claim at a node: a claimant it knows through a route, or a
 /// neighbour that gave it across a grant.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Hash))]
 enum Holder<N> {
 	Origin(NodeName),
 	Peer(N),
+}
+
+impl<N> Holder<N> {
+	/// What `claim`, which it holds, is a copy of.
+	fn of<A: Item>(self, claim: &Claim<A>) -> Option<Of> {
+		match self {
+			Self::Origin(origin) => Some(of(claim, origin)),
+			Self::Peer(_) => given_of(claim),
+		}
+	}
+
+	/// Whether `claim`, which it holds, comes from the relay its chain names first, the
+	/// announcer: as that relay's own, or as a neighbour gave it to announce here, at relay
+	/// `me`. Only the holder ends it, so no end of a copy holds it back.
+	fn announced<A>(self, claim: &Claim<A>, me: Id) -> bool {
+		let relay = match self {
+			Self::Origin(origin) => origin.relay,
+			Self::Peer(_) => me,
+		};
+		claim.chain.first() == Some(&relay)
+	}
+}
+
+/// The claim presented at a path: its Identity, announcer, and own prefix.
+type Presented<I> = (I, Id, Path);
+
+/// The claim that a copy of `of` at `broadcast` presents there, where that lies below the
+/// claim's own prefix. None for a claim exactly at its path, found there by the path alone,
+/// or one further Above than the path is deep, which is a copy of nothing.
+fn presented<I: Clone>((path, identity): &Broadcast<I>, (announcer, above): Of) -> Option<Presented<I>> {
+	if above == 0 {
+		return None;
+	}
+	let depth = path.parts().count().checked_sub(usize::try_from(above).ok()?)?;
+	Some((identity.clone(), announcer, path.head(depth)?))
+}
+
+/// The live copies presented below the prefix of the claim they are of, by that claim and
+/// then by path. A copy held back ([`Ended`]) is not here, nor one held from the claim's
+/// announcer ([`Holder::announced`]). So an end finds each one it closes, and each it spares
+/// because whoever ended the claim still files it there ([`Router::withdraw`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
+struct Copies<N, I>(BTreeMap<Presented<I>, BTreeMap<Path, BTreeSet<Holder<N>>>>);
+
+impl<N: Key, I: Ord + Clone> Copies<N, I> {
+	fn insert(&mut self, broadcast: &Broadcast<I>, of: Of, holder: Holder<N>) {
+		if let Some(claim) = presented(broadcast, of) {
+			let paths = self.0.entry(claim).or_default();
+			paths.entry(broadcast.0.clone()).or_default().insert(holder);
+		}
+	}
+
+	fn remove(&mut self, broadcast: &Broadcast<I>, of: Of, holder: Holder<N>) {
+		let Some(claim) = presented(broadcast, of) else {
+			return;
+		};
+		let Some(paths) = self.0.get_mut(&claim) else {
+			return;
+		};
+		if let Some(holders) = paths.get_mut(&broadcast.0) {
+			holders.remove(&holder);
+			if holders.is_empty() {
+				paths.remove(&broadcast.0);
+			}
+		}
+		if paths.is_empty() {
+			self.0.remove(&claim);
+		}
+	}
+}
+
+/// The claims one message lost: at each broadcast, what the claim was a copy of and its
+/// epoch, and the ones presented below their prefix by claim, as [`Copies`] files them.
+struct Lost<I> {
+	at: BTreeMap<Broadcast<I>, (Of, u64)>,
+	copies: BTreeMap<Presented<I>, BTreeSet<Path>>,
+}
+
+impl<I: Ord + Clone> Lost<I> {
+	fn new(lost: Vec<(Broadcast<I>, Of, u64)>) -> Self {
+		let mut copies: BTreeMap<_, BTreeSet<Path>> = BTreeMap::new();
+		for (broadcast, of, _) in &lost {
+			if let Some(claim) = presented(broadcast, *of) {
+				copies.entry(claim).or_default().insert(broadcast.0.clone());
+			}
+		}
+		let at = lost
+			.into_iter()
+			.map(|(broadcast, of, epoch)| (broadcast, (of, epoch)))
+			.collect();
+		Self { at, copies }
+	}
 }
 
 /// A broadcast: a path, and the Identity a claim there serves.
@@ -695,6 +823,14 @@ pub struct Port {
 	pub view_local: bool,
 	/// Neighbour role on this link.
 	pub role: Role,
+}
+
+impl Port {
+	/// Whether what the neighbour gives entered here from a client: over its own session, or
+	/// filed by the origin for a session that exchanges no claims or an in-process producer.
+	fn client(&self) -> bool {
+		self.local && !matches!(self.role, Role::Routing(_))
+	}
 }
 
 /// Where a request for a broadcast goes next.
@@ -1036,6 +1172,8 @@ pub struct Router<N, I, A> {
 	/// Per broadcast, each claim ([`Of`]) its publisher ended, with the copies of it that
 	/// other ways brought and still stand ([`Self::stale_copy`]).
 	withdrawn: BTreeMap<Broadcast<I>, BTreeMap<Of, Ended<N>>>,
+	/// The copies an end may still close, by the claim each presents.
+	copies: Copies<N, I>,
 	/// The neighbour behind each of this node's own claims.
 	sources: BTreeMap<Broadcast<I>, Source<N>>,
 	/// The forwarding nodes claiming each broadcast, by path.
@@ -1112,6 +1250,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			revs: BTreeMap::new(),
 			givers: BTreeMap::new(),
 			withdrawn: BTreeMap::new(),
+			copies: Copies(BTreeMap::new()),
 			sources: BTreeMap::new(),
 			claimants: BTreeMap::new(),
 			ranked: BTreeMap::new(),
@@ -1896,7 +2035,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			self.count(known.items.len());
 			for (broadcast, claim) in known.items {
 				self.unclaim(&broadcast, origin);
-				self.unhold(&broadcast, |_, ended| _ = ended.origins.remove(&origin));
+				let holder = Holder::Origin(origin);
+				self.copies.remove(&broadcast, of(&claim, origin), holder);
+				self.unhold(&broadcast, holder, None);
 				self.dirty.insert(broadcast.clone());
 				self.drop_claim(broadcast, origin, claim, None);
 			}
@@ -2336,7 +2477,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if gap && !self.withdrawn.is_empty() {
 			for (broadcast, change) in &changes {
 				if matches!(change, Change::Live(_)) {
-					self.unhold(broadcast, |_, ended| _ = ended.origins.remove(&origin));
+					// `publish` restates the claim, which files it among the live copies.
+					self.unhold(broadcast, Holder::Origin(origin), None);
 				}
 			}
 		}
@@ -2425,8 +2567,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				Change::Live(claim) => {
 					let was = known.items.insert(broadcast.clone(), claim.clone());
 					existed.push(was.is_some());
-					if was.is_none() {
-						claimed.push(broadcast.clone());
+					match was {
+						// `unhold` below files it again, unless its chain now names its announcer.
+						Some(was) => self.copies.remove(broadcast, of(&was, origin), Holder::Origin(origin)),
+						None => claimed.push(broadcast.clone()),
 					}
 					self.ended.remove(broadcast);
 				}
@@ -2435,9 +2579,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					existed.push(was.is_some());
 					if let Some(claim) = was {
 						unclaimed.push(broadcast.clone());
+						let by = of(&claim, origin);
+						self.copies.remove(broadcast, by, Holder::Origin(origin));
 						match change {
-							Change::Ended => ended.push((broadcast.clone(), of(&claim, origin), claim.item.epoch())),
-							_ => gone.push((broadcast.clone(), of(&claim, origin), claim.item.epoch())),
+							Change::Ended => ended.push((broadcast.clone(), by, claim.item.epoch())),
+							_ => gone.push((broadcast.clone(), by, claim.item.epoch())),
 						}
 						// `restate` keeps its own claim's source.
 						if *change == Change::Lost && !own {
@@ -2485,37 +2631,22 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				!held.is_some_and(|ended| ended.origins.contains(&origin) && *epoch <= ended.epoch)
 			})
 			.collect();
-		// A claimant that let go of its copy, or now claims another announcer's claim or a
-		// newer epoch, holds none.
 		for (broadcast, change) in &changes {
-			match change {
-				Change::Live(claim) => {
-					let (by, epoch) = (of(claim, origin), claim.item.epoch());
-					self.unhold(broadcast, |of, ended| {
-						if by != of || epoch > ended.epoch {
-							ended.origins.remove(&origin);
-						}
-					});
-				}
-				_ => self.unhold(broadcast, |_, ended| _ = ended.origins.remove(&origin)),
-			}
+			let now = match change {
+				Change::Live(claim) => Some(claim),
+				Change::Ended | Change::Lost => None,
+			};
+			self.unhold(broadcast, Holder::Origin(origin), now);
 		}
 		// Its publisher ended the claim: every copy of it standing now is stale, and this
-		// node's own, taken across a grant from one, ends with it. Index lost claims by
-		// identity once per batch so mixed batches avoid O(ended * lost) scans.
-		let mut lost_by_id: BTreeMap<&I, Vec<(Path, Of, u64)>> = BTreeMap::new();
-		if !ended.is_empty() {
-			for ((path, identity), of, epoch) in &gone {
-				lost_by_id
-					.entry(identity)
-					.or_default()
-					.push((path.clone(), *of, *epoch));
-			}
-		}
+		// node's own, taken across a grant from one, ends with it.
 		let mut restated = Vec::new();
+		if ended.is_empty() {
+			return restated;
+		}
+		let gone = Lost::new(gone);
 		for (broadcast, of, epoch) in &ended {
-			let lost = lost_by_id.get(&broadcast.1).map_or(&[][..], Vec::as_slice);
-			for held in self.withdraw(origin, broadcast, *of, *epoch, lost) {
+			for held in self.withdraw(origin, broadcast, *of, *epoch, &gone) {
 				if self.givers.contains_key(&held) {
 					restated.push((held, Change::Ended));
 				}
@@ -2527,9 +2658,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// Hold back each copy standing now of the claim of `broadcast` its publisher ended,
 	/// `ended`, at no newer than `epoch`, at every path a copy is presented at: at or below
 	/// the ended one's path, lowered by as many segments. Returns the broadcasts where
-	/// any stands. `lost` are the claims of `broadcast`'s identity that the same message
-	/// lost, each with its path, what it was a copy of, and its epoch: a copy among them
-	/// ends with the claim, held back or not.
+	/// any stands. `lost` are the claims the same message lost: a copy among them ends with
+	/// the claim, held back or not.
+	///
+	/// The end reaches only where its own presentation does: a claimant, such as a scoped
+	/// neighbour's adopter, may present a claim whose prefix lies outside what it may claim,
+	/// so the prefix alone would let it end copies anywhere under it.
 	///
 	/// The end spares, at and below each path where `origin`, which ended it, still files
 	/// a copy that stands, the copies at that filing's epoch: the claim is filed there
@@ -2543,68 +2677,69 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		broadcast: &Broadcast<I>,
 		ended: Of,
 		epoch: u64,
-		lost: &[(Path, Of, u64)],
+		lost: &Lost<I>,
 	) -> Vec<Broadcast<I>> {
 		let (path, identity) = broadcast;
 		let (announcer, above) = ended;
 		let depth = path.parts().count();
-		let Some(base) = usize::try_from(above).ok().and_then(|above| depth.checked_sub(above)) else {
+		let base = usize::try_from(above).ok().and_then(|above| depth.checked_sub(above));
+		let Some((base, prefix)) = base.and_then(|base| Some((base, path.head(base)?))) else {
 			return Vec::new();
 		};
-		// The end reaches only where its own presentation does: a claimant, such as a scoped
-		// neighbour's adopter, may present a claim whose prefix lies outside what it may
-		// claim, so the prefix alone would let it end copies anywhere under it.
-		// A copy a neighbour gives is this node's own claim there, unless already held.
-		let mut paths: BTreeSet<Path> = below(&self.claimants, path).map(|(path, _)| path.clone()).collect();
-		// A copy this message lost has no claimant left to find it by.
-		let lost_at = (lost.iter()).filter(|(at, ..)| super::prefix::within(at, path));
-		paths.extend(lost_at.map(|(at, ..)| at.clone()));
-		paths.insert(path.clone());
-		self.count(paths.len());
+		let claim: Presented<I> = (identity.clone(), announcer, prefix);
+		// Who holds a copy at each path it may stand at. Beneath the ended one's path every
+		// copy is presented below its own prefix, so the index has each that stands.
+		let mut copies: BTreeMap<Path, Vec<Holder<N>>> = (self.copies.0.get(&claim).into_iter())
+			.flat_map(|paths| below(paths, path))
+			.map(|(at, holders)| (at.clone(), holders.iter().copied().collect()))
+			.collect();
+		// A copy this message lost has no holder left to find it by.
+		if let Some(paths) = lost.copies.get(&claim) {
+			for at in within_set(paths, path) {
+				copies.entry(at.clone()).or_default();
+			}
+		}
+		let claimants = (self.claimants.get(path).and_then(|claims| claims.get(identity)))
+			.into_iter()
+			.flatten()
+			.map(|origin| Holder::Origin(*origin));
+		let givers = (self.givers.get(broadcast).into_iter().flatten()).map(|(peer, _)| Holder::Peer(*peer));
+		copies.insert(path.clone(), claimants.chain(givers).collect());
+		self.count(copies.values().map(|holders| 1 + holders.len()).sum());
 		let copy_of = |at: &Path| (announcer, (at.parts().count() - base) as u64);
-		// The epoch of each filing of the claim `origin` still holds and shows.
-		let filed: BTreeMap<Path, u64> = (paths.iter())
-			.filter_map(|at| {
-				let here = (at.clone(), identity.clone());
-				let claim = self.known.get(&origin)?.items.get(&here)?;
-				let standing = self::of(claim, origin) == copy_of(at) && claim.item.epoch() <= epoch;
-				let standing = standing && !self.stale_copy(&here, claim, Holder::Origin(origin));
-				let standing = standing && self.files(origin, &here, claim);
-				standing.then(|| (at.clone(), claim.item.epoch()))
+		// The epoch of the claim `origin` still files and shows at `at`.
+		let filed = |at: Path| {
+			let here = (at, identity.clone());
+			let claim = self.held_by(&here, Holder::Origin(origin))?;
+			let standing = of(claim, origin) == copy_of(&here.0) && claim.item.epoch() <= epoch;
+			let standing = standing && !self.stale_copy(&here, claim, Holder::Origin(origin));
+			(standing && self.files(origin, &here, claim)).then(|| claim.item.epoch())
+		};
+		// The deepest such filing at or above each path spares the copies there at its epoch.
+		let spared: Vec<Option<u64>> = (copies.keys())
+			.map(|at| {
+				(depth..=at.parts().count())
+					.rev()
+					.find_map(|parts| filed(at.head(parts)?))
 			})
 			.collect();
-		self.count(filed.len());
 		let mut held = Vec::new();
-		for at in paths {
-			// The deepest standing filing at or above `at` spares copies at its epoch.
-			let spared = super::prefix::heads(&at)
-				.filter_map(|head| filed.get(head))
-				.last()
-				.copied();
+		for ((at, mut holders), spared) in copies.into_iter().zip(spared) {
 			let of = copy_of(&at);
 			let copy = |by: Of, at_epoch: u64| by == of && at_epoch <= epoch && Some(at_epoch) != spared;
 			let here = (at, identity.clone());
 			// The reader there showed a copy, a claim that stands, or one that went with this
 			// end: a lost claim that was no copy of the ended one waits out the debounce.
-			let other = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && !copy(*by, *at_epoch);
-			let lost_copy = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && copy(*by, *at_epoch);
-			let origins: BTreeSet<NodeName> = (self.claimants.get(&here.0).and_then(|claims| claims.get(identity)))
-				.into_iter()
-				.flatten()
-				.filter(|origin| {
-					let claim = self.known.get(origin).and_then(|known| known.items.get(&here));
-					claim.is_some_and(|claim| copy(self::of(claim, **origin), claim.item.epoch()))
+			let gone = lost.at.get(&here).map(|(by, at_epoch)| copy(*by, *at_epoch));
+			holders.retain(|holder| {
+				self.held_by(&here, *holder).is_some_and(|claim| {
+					!holder.announced(claim, self.me.relay)
+						&& holder.of(claim).is_some_and(|by| copy(by, claim.item.epoch()))
 				})
-				.copied()
-				.collect();
-			let peers: BTreeSet<N> = (self.givers.get(&here).into_iter().flatten())
-				.filter(|(_, claim)| given_of(claim).is_some_and(|by| copy(by, claim.item.epoch())))
-				.map(|(peer, _)| *peer)
-				.collect();
-			self.count(origins.len() + peers.len());
-			if origins.is_empty() && peers.is_empty() {
+			});
+			if holders.is_empty() {
 				// Nothing left to hold back, but the copy lost here ends with its claim.
-				if lost.iter().any(lost_copy) && !lost.iter().any(other) {
+				if gone == Some(true) {
 					self.ended.insert(here.clone());
 					self.dirty.insert(here);
 				}
@@ -2617,15 +2752,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				peers: BTreeSet::new(),
 			});
 			record.epoch = record.epoch.max(epoch);
-			record.origins.extend(origins);
-			record.peers.extend(peers);
-			if !lost.iter().any(other) {
+			for holder in holders {
+				record.hold(holder);
+				self.copies.remove(&here, of, holder);
+			}
+			if gone != Some(false) {
 				self.ended.insert(here.clone());
 			}
 			self.dirty.insert(here.clone());
 			held.push(here);
 		}
 		held
+	}
+
+	/// The claim of `broadcast` that `holder` holds.
+	fn held_by(&self, broadcast: &Broadcast<I>, holder: Holder<N>) -> Option<&Claim<A>> {
+		match holder {
+			Holder::Origin(origin) => self.known.get(&origin)?.items.get(broadcast),
+			Holder::Peer(peer) => self.givers.get(broadcast)?.get(&peer),
+		}
 	}
 
 	/// Whether `origin` files `claim` of `broadcast` at its path rather
@@ -2649,18 +2794,29 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		})
 	}
 
-	/// A holder let go of its copy of an ended claim of `broadcast`, as `release` says:
-	/// forget each ended claim no copy of stands any more.
-	fn unhold(&mut self, broadcast: &Broadcast<I>, release: impl Fn(Of, &mut Ended<N>)) {
-		let Some(held) = self.withdrawn.get_mut(broadcast) else {
-			return;
-		};
-		held.retain(|of, ended| {
-			release(*of, ended);
-			!(ended.origins.is_empty() && ended.peers.is_empty())
-		});
-		if held.is_empty() {
-			self.withdrawn.remove(broadcast);
+	/// `holder` now holds `now` of `broadcast`. It lets go of each ended claim that is no
+	/// longer a copy of, another announcer's claim, a newer epoch, or none, and an ended
+	/// claim no copy of stands any more is forgotten. What it holds that no end holds back
+	/// is live, for a later end to find.
+	fn unhold(&mut self, broadcast: &Broadcast<I>, holder: Holder<N>, now: Option<&Claim<A>>) {
+		let by = now.and_then(|claim| Some((holder.of(claim)?, claim.item.epoch())));
+		let mut stale = false;
+		if let Some(held) = self.withdrawn.get_mut(broadcast) {
+			held.retain(|of, ended| {
+				match by.is_some_and(|(by, epoch)| by == *of && epoch <= ended.epoch) {
+					true => stale |= ended.holds(holder),
+					false => ended.release(holder),
+				}
+				!(ended.origins.is_empty() && ended.peers.is_empty())
+			});
+			if held.is_empty() {
+				self.withdrawn.remove(broadcast);
+			}
+		}
+		if let Some((by, _)) = by
+			&& !stale && !now.is_some_and(|claim| holder.announced(claim, self.me.relay))
+		{
+			self.copies.insert(broadcast, by, holder);
 		}
 	}
 
@@ -2671,18 +2827,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let Some(held) = self.withdrawn.get(broadcast) else {
 			return false;
 		};
-		let by = match holder {
-			Holder::Origin(origin) => Some(of(claim, origin)),
-			Holder::Peer(_) => given_of(claim),
-		};
-		let Some(ended) = by.and_then(|by| held.get(&by)) else {
-			return false;
-		};
-		let holds = match holder {
-			Holder::Origin(origin) => ended.origins.contains(&origin),
-			Holder::Peer(peer) => ended.peers.contains(&peer),
-		};
-		holds && claim.item.epoch() <= ended.epoch
+		(holder.of(claim).and_then(|by| held.get(&by)))
+			.is_some_and(|ended| ended.holds(holder) && claim.item.epoch() <= ended.epoch)
 	}
 
 	fn claim(&mut self, broadcast: &Broadcast<I>, origin: NodeName) {
@@ -2873,26 +3019,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 				Change::Live(claim) => {
 					let port = &self.peers[&from].port;
-					Change::Live(claim.adopted(self.me.relay, self.forwards, port).expect("taken"))
+					let mut claim = claim.adopted(self.me.relay, self.forwards, port).expect("taken");
+					if self.forwards && port.client() {
+						claim.chain.rotate_right(1);
+					}
+					Change::Live(claim)
 				}
 				change => change,
 			};
 			let peer = self.peers.get_mut(&from).expect("a neighbour");
 			match change {
 				Change::Live(claim) => {
-					peer.given
-						.entry(broadcast.0.clone())
-						.or_default()
-						.insert(broadcast.1.clone(), claim.clone());
-					let (by, epoch) = (given_of(&claim), claim.item.epoch());
-					self.givers.entry(broadcast.clone()).or_default().insert(from, claim);
-					// A neighbour that gives another announcer's claim, or a newer epoch, holds
-					// no copy of an older end.
-					self.unhold(&broadcast, |of, ended| {
-						if by != Some(of) || epoch > ended.epoch {
-							ended.peers.remove(&from);
-						}
-					});
+					let claims = peer.given.entry(broadcast.0.clone()).or_default();
+					claims.insert(broadcast.1.clone(), claim.clone());
+					let givers = self.givers.entry(broadcast.clone()).or_default();
+					let holder = Holder::Peer(from);
+					if let Some(was) = givers.insert(from, claim.clone()).and_then(|was| given_of(&was)) {
+						self.copies.remove(&broadcast, was, holder);
+					}
+					self.unhold(&broadcast, holder, Some(&claim));
 					touched.insert(broadcast, Change::Lost);
 				}
 				cause => {
@@ -2911,13 +3056,16 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	fn ungive(&mut self, broadcast: &Broadcast<I>, peer: N) {
+		let holder = Holder::Peer(peer);
 		if let Some(givers) = self.givers.get_mut(broadcast) {
-			givers.remove(&peer);
+			if let Some(was) = givers.remove(&peer).and_then(|was| given_of(&was)) {
+				self.copies.remove(broadcast, was, holder);
+			}
 			if givers.is_empty() {
 				self.givers.remove(broadcast);
 			}
 		}
-		self.unhold(broadcast, |_, ended| _ = ended.peers.remove(&peer));
+		self.unhold(broadcast, holder, None);
 	}
 
 	/// Announce the cheapest claim any neighbour gave this node for each broadcast in
@@ -2984,7 +3132,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						let giver = self.peers.get(&peer);
 						let local = giver.is_some_and(|giver| giver.port.local);
 						let tag = giver.and_then(|giver| giver.tag);
-						self.sources.insert(broadcast.clone(), Source { peer, tag, local });
+						let source = Source { peer, tag, local };
+						self.sources.insert(broadcast.clone(), source);
 						let (owner, other, held_owner, held_other) = match claim.marked {
 							true => (self.me_marked, self.me, held_marked, held_me),
 							false => (self.me, self.me_marked, held_me, held_marked),
@@ -3175,8 +3324,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	fn tellable(&self, peer: N, origin: NodeName, broadcast: &Broadcast<I>) -> bool {
 		let fits = (self.known.get(&origin))
 			.and_then(|known| known.items.get(broadcast))
-			.is_none_or(|claim| claim.fits(self.me.relay, self.forwards));
+			.is_none_or(|claim| claim.fits(self.me.relay, self.stamps(origin, claim)));
 		fits && self.admits(peer, origin, broadcast)
+	}
+
+	/// Whether this node names itself in the chain of `origin`'s `claim` as it tells it across
+	/// a grant. Its own names it already where it entered this routing domain.
+	fn stamps(&self, origin: NodeName, claim: &Claim<A>) -> bool {
+		self.forwards && !(self.is_self(origin) && claim.chain.contains(&self.me.relay))
 	}
 
 	/// The filings a request for `identity` at `path` resolves against, among `filings`,
@@ -3727,10 +3882,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let shown = |origin: NodeName, from: &Path| self.tellable(peer, origin, &(from.clone(), identity.clone()));
 		// Each claim carries whether it crossed a marked link on its way here, which
 		// `exported` still reads for the debounced claim below.
-		let (from, claim) = match self.resolve(identity, tier, shown) {
+		let (origin, from, claim) = match self.resolve(identity, tier, shown) {
 			Some((origin, from, _)) if source(origin, from) => return None,
-			Some((origin, from, claim)) if self.is_self(origin) => (from, claim.clone()),
-			Some((origin, from, claim)) => (from, claim.over(&self.best[&origin].offer)),
+			Some((origin, from, claim)) if self.is_self(origin) => (origin, from, claim.clone()),
+			Some((origin, from, claim)) => (origin, from, claim.over(&self.best[&origin].offer)),
 			None => {
 				let unreachable = (tier.iter())
 					.flat_map(|(from, at)| {
@@ -3742,6 +3897,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				match unreachable {
 					Some((origin, from, _)) if source(origin, from) => return None,
 					Some((origin, from, claim)) => (
+						origin,
 						from,
 						Claim {
 							unavailable: true,
@@ -3756,19 +3912,19 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							let gone = self.gone.get(from)?.get(identity)?.iter().find(|gone| {
 								precedence(&gone.claim.item) == *at
 									&& !hidden(gone.source) && !(port.upstream && gone.claim.marked)
-									&& gone.claim.fits(self.me.relay, self.forwards)
+									&& gone.claim.fits(self.me.relay, self.stamps(gone.claimant, &gone.claim))
 							})?;
 							Some((from, gone))
 						})?;
 						if gone.source.is_some_and(same) {
 							return None;
 						}
-						(from, gone.claim.clone())
+						(gone.claimant, from, gone.claim.clone())
 					}
 				}
 			}
 		};
-		let claim = claim.exported(self.me.relay, self.forwards, self.peers[&peer].port.upstream)?;
+		let claim = claim.exported(self.me.relay, self.stamps(origin, &claim), port.upstream)?;
 		let by = (path.parts().count() - from.parts().count()) as u64;
 		Some(Told {
 			claim: claim.lowered(by),
@@ -3948,6 +4104,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			revs,
 			givers: _,
 			withdrawn,
+			copies: _,
 			sources,
 			claimants: _,
 			ranked: _,
@@ -3985,6 +4142,25 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			history,
 			forgets,
 		)
+	}
+
+	/// The live copies, read back from every claim held.
+	fn live_copies(&self) -> Copies<N, I> {
+		let known = (self.known.iter())
+			.flat_map(|(origin, known)| (known.items.keys()).map(|broadcast| (broadcast, Holder::Origin(*origin))));
+		let given = (self.givers.iter())
+			.flat_map(|(broadcast, givers)| givers.keys().map(move |peer| (broadcast, Holder::Peer(*peer))));
+		let mut copies = Copies(BTreeMap::new());
+		for (broadcast, holder) in known.chain(given) {
+			let claim = self.held_by(broadcast, holder).expect("held");
+			if let Some(by) = holder.of(claim)
+				&& !holder.announced(claim, self.me.relay)
+				&& !self.stale_copy(broadcast, claim, holder)
+			{
+				copies.insert(broadcast, by, holder);
+			}
+		}
+		copies
 	}
 
 	/// Rebuild every index from what it indexes, and compare.
@@ -4096,6 +4272,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 			}
 		}
+		assert_eq!(self.copies, self.live_copies(), "live copies");
 		assert_eq!(self.askers, askers, "askers");
 		let mut claimants: BTreeMap<Path, BTreeMap<I, BTreeSet<NodeName>>> = BTreeMap::new();
 		for (origin, known) in &self.known {
