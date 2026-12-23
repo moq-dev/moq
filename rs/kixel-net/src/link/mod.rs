@@ -102,7 +102,8 @@ fn without_query(path: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-	/// Routes and claims the peer may have live, across every service.
+	/// Routes and claims the peer may have live, across every service. A claim this end tells the
+	/// peer above several of the prefixes it asks for counts once for each.
 	pub claims: usize,
 	/// Bytes of path and Identity those claims may name in all.
 	pub claim_bytes: usize,

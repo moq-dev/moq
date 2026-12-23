@@ -537,7 +537,8 @@ impl Node {
 	) -> Poll<Option<Via>> {
 		loop {
 			let seen = *self.moved.read();
-			let state = self.lock();
+			let mut state = self.lock();
+			state.catch_up();
 			if let Some(via) = state.forward(tag, named, broadcast) {
 				return Poll::Ready(via);
 			}
@@ -557,14 +558,17 @@ impl Node {
 	/// After a refusal it waits for a change to its covering routes, so it may need a
 	/// fresh request once the tier clears.
 	pub fn blocks(&self, broadcast: &Broadcast) -> bool {
-		self.lock().router.blocks(broadcast)
+		let mut state = self.lock();
+		state.catch_up();
+		state.router.blocks(broadcast)
 	}
 
 	/// Whether the known tier has no available way for the session `tag` to request
 	/// `broadcast` without naming a node. Unlike [`Self::blocks`], this excludes ways
 	/// back through that session or outside its view.
 	pub fn blocks_for(&self, tag: u64, broadcast: &Broadcast) -> bool {
-		let state = self.lock();
+		let mut state = self.lock();
+		state.catch_up();
 		let Some(keys) = state.tags.get(&tag) else {
 			return state.router.blocks(broadcast);
 		};
@@ -653,29 +657,88 @@ impl Stream {
 
 	/// The next message to send the peer: what changed since it was last sent one, as it
 	/// stands now, so a peer that reads slowly is sent less rather than falling further
-	/// behind. Takes only the session's own lock, never the node's.
+	/// behind. Takes only the session's own lock, unless the peer has yet to be told more of
+	/// what it asked for, which it takes the node's to queue a bounded part of: once everything
+	/// queued was sent, or as much as that part, so changes never hold it back.
 	pub fn poll_wire(&self, waiter: &kio::Waiter) -> Poll<Msg> {
-		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.is_empty() {
+		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.is_empty() && !outbox.filling() {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
 		};
 		loop {
 			let mut outbox = ready!(self.queue.poll(waiter, ready));
 			// Empty once it yields nothing: what was queued said nothing to the peer.
-			if let Some(msg) = outbox.pop() {
+			if !outbox.starved()
+				&& let Some(msg) = outbox.pop()
+			{
 				return Poll::Ready(msg);
 			}
+			let filling = outbox.filling();
+			drop(outbox);
+			if filling {
+				self.fill();
+			}
+		}
+	}
+
+	/// How many claims broader than a prefix the peer asks for are told it, one counted once for
+	/// each such prefix, once that is no longer `seen`. The node holds each until the peer drops
+	/// it, however slowly it reads.
+	#[cfg(feature = "_wire")]
+	pub fn poll_presented(&self, seen: usize, waiter: &kio::Waiter) -> Poll<usize> {
+		self.poll_broader(seen, waiter)
+	}
+
+	/// [`Self::poll_presented`], for a link.
+	pub(crate) fn poll_broader(&self, seen: usize, waiter: &kio::Waiter) -> Poll<usize> {
+		let changed = |outbox: &kio::Ref<'_, Outbox>| match outbox.presented == seen {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		};
+		let outbox = ready!(self.queue.poll(waiter, changed));
+		Poll::Ready(outbox.presented)
+	}
+
+	/// Queue more of what the peer asked for and has yet to be told: about as much as the
+	/// outbox keeps as queued, so no one holds the node's lock for the rest.
+	fn fill(&self) {
+		let mut state = self.node.lock();
+		let state = &mut *state;
+		state.catch_up();
+		let mut outbox = self.queue.lock();
+		let queued = state.router.fill(self.key, outbox.chunk());
+		for queued in queued {
+			outbox.push(queued, state.flushes);
+		}
+		outbox.fill(state.router.filling(self.key));
+		drop(outbox);
+		state.charge();
+	}
+
+	/// Leave what an edit asks for to [`Self::fill`], as the peer reads it. Already left there,
+	/// it stays as due as it is, whatever the peer sends meanwhile.
+	fn filling(&self, state: &State) {
+		if state.router.filling(self.key) && !self.queue.read().filling() {
+			self.queue.lock().fill(true);
 		}
 	}
 
 	/// The next message to send the peer already queued, without waiting.
 	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
 	pub fn try_wire(&self) -> Option<Msg> {
-		// Checked under the read lock, which wakes no waiter when nothing is queued.
-		let empty = self.queue.read().is_empty();
-		match empty {
-			true => None,
-			false => self.queue.lock().pop(),
+		loop {
+			// Checked under the read lock, which wakes no waiter when nothing is queued.
+			let (ready, filling) = {
+				let outbox = self.queue.read();
+				(!outbox.is_empty() && !outbox.starved(), outbox.filling())
+			};
+			if ready && let Some(msg) = self.queue.lock().pop() {
+				return Some(msg);
+			}
+			if !filling {
+				return None;
+			}
+			self.fill();
 		}
 	}
 
@@ -744,7 +807,8 @@ impl Stream {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
-		let result = state.router.recv(self.key, msg);
+		let result = state.router.take(self.key, msg);
+		self.filling(&state);
 		state.note(Some(self.key));
 		result
 	}
@@ -753,13 +817,15 @@ impl Stream {
 	/// may be shown changes: nothing goes to the peer to ask for it, and what the old and new
 	/// prefixes both show stays told ([`relay::Router::reshape`]). The queue then holds an
 	/// `Edited` where it takes effect, behind everything queued before, what changed, and
-	/// `Synced` for each added prefix, ahead of anything a later edit queues. What it changes
+	/// `Synced` for each added prefix, ahead of anything a later edit queues; as with a
+	/// peer's own edit, a large part of it waits until the peer reads it. What it changes
 	/// reaches the other sessions at the next [`Self::flush`].
 	pub fn reshape(&self, edit: relay::Edit) -> Result<(), Error> {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
-		let result = state.router.reshape(self.key, edit);
+		let result = state.router.take_reshape(self.key, edit);
+		self.filling(&state);
 		state.note(Some(self.key));
 		result
 	}
@@ -971,10 +1037,18 @@ impl State {
 		}
 	}
 
+	/// Show what messages taken in since the last flush changed, noted for the next one: until it
+	/// brings what the origin serves in line, a request for it waits.
+	fn catch_up(&mut self) {
+		if self.router.catch_up() {
+			self.note(None);
+		}
+	}
+
 	/// Take what the router changed, crediting each route it changed first here to the
 	/// session `cause`, whose input changed it.
 	fn note(&mut self, cause: Option<Key>) {
-		let changes = self.router.changes();
+		let mut changes = self.router.changes();
 		if changes.looped > 0
 			&& let Some(stats) = cause.and_then(|cause| self.stats.get(&cause))
 		{
@@ -983,7 +1057,7 @@ impl State {
 		for origin in changes.routes {
 			self.rerouted.entry(origin).or_insert(cause);
 		}
-		self.redrawn.extend(changes.broadcasts);
+		self.redrawn.append(&mut changes.broadcasts);
 	}
 
 	/// Queue what the router has to say, and bring what the origin serves in line with
@@ -995,6 +1069,7 @@ impl State {
 				queue.lock().push(queued, self.flushes);
 			}
 		}
+		self.charge();
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())
 			.filter(|event| event.kind == Kind::End)
 			.map(|event| (event.claim, event.id))
@@ -1023,6 +1098,15 @@ impl State {
 		}
 		if moved {
 			*node.moved.lock() += 1;
+		}
+	}
+
+	/// Tell each session what it now makes the node hold ([`Stream::poll_broader`]).
+	fn charge(&mut self) {
+		for (key, presented) in self.router.presented() {
+			if let Some(queue) = self.queues.get(&key) {
+				queue.lock().presented = presented;
+			}
 		}
 	}
 

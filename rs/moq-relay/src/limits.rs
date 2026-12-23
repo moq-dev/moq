@@ -23,7 +23,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Client {
-	/// Maximum simultaneously announced broadcasts or namespaces.
+	/// Maximum simultaneously announced broadcasts or namespaces, one sent above several prefixes
+	/// the session asked for counted once for each.
 	#[usage(
 		long = "limits-client-announces",
 		env = "MOQ_LIMITS_CLIENT_ANNOUNCES",
@@ -106,7 +107,8 @@ impl Client {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Peer {
-	/// Maximum simultaneously announced broadcasts or namespaces.
+	/// Maximum simultaneously announced broadcasts or namespaces, one sent above several prefixes
+	/// the session asked for counted once for each.
 	#[usage(
 		long = "limits-peer-announces",
 		env = "MOQ_LIMITS_PEER_ANNOUNCES",

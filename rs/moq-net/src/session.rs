@@ -1596,7 +1596,8 @@ pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
 	///
 	/// One broader than what the peer may publish counts once for each of the prefixes beneath
-	/// it that it is held at.
+	/// it that it is held at. So does one we announce that is broader than prefixes the peer asks
+	/// for, held once for each.
 	pub announces: usize,
 
 	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every

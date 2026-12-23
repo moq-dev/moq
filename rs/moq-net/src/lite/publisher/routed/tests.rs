@@ -1240,6 +1240,7 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		Arc::new(origin.consume()),
 		crate::auth::Link::new(false),
 		Arc::new(main),
+		crate::session::Slots::default(),
 		true,
 	);
 	let (mut writer, mut peer) = stream();
@@ -1275,8 +1276,54 @@ fn a_backed_up_peer_still_edits_one_request_at_a_time() {
 	let (mut writer, mut peer) = stream();
 	let msgs = sent(&mut answer, &mut writer, &mut peer);
 	// The churn started and went while unsent, so none of it reaches the peer.
-	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
+	assert_eq!(events(&mut peer, &msgs), ["a/kept", "SYNCED 0"], "{msgs:?}");
 	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
+}
+
+/// A claim told above several of the peer's prefixes takes one of the session's announcements for
+/// each, until it or the prefix goes. Past the limit, the session closes.
+#[test]
+fn a_claim_above_many_prefixes_is_charged_for_each() {
+	let origin = Hop::new(1).unwrap().produce();
+	let mut answer = Answer::alone(origin.consume());
+	let slots = crate::session::Slots::new(8);
+	(answer.announces, answer.charge) = (slots.clone(), slots.empty());
+	let (mut writer, mut peer) = stream();
+	let add = |range: std::ops::Range<usize>| range.map(|i| (path(&format!("a/{i}")), false)).collect();
+	answer.request(false, Vec::new(), add(0..4)).unwrap();
+	let _inside: Vec<_> = (0..20)
+		.map(|i| origin.announce(format!("a/1/{i}"), origin::RouteInfo::new()).unwrap())
+		.collect();
+	sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(
+		slots.available(),
+		8,
+		"one within a prefix is no more than the claim itself"
+	);
+
+	let announce = || origin.announce("a", origin::RouteInfo::new()).unwrap();
+	let first = announce();
+	origin.route_node();
+	sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(slots.available(), 4);
+	drop(first);
+	origin.route_node();
+	sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(slots.available(), 8);
+
+	let _again = announce();
+	origin.route_node();
+	answer.request(false, Vec::new(), add(4..8)).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(slots.available(), 0);
+	answer.request(false, vec![0, 1], add(8..9)).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	assert_eq!(slots.available(), 1);
+
+	answer.request(false, Vec::new(), add(9..11)).unwrap();
+	assert!(matches!(answer.drain(&mut writer), Err(crate::Error::TooManyRequests)));
+	drop(answer);
+	assert_eq!(slots.available(), 8);
 }
 
 #[test]

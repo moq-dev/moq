@@ -20,7 +20,7 @@ use crate::{
 /// What every Route Stream of a link makes this side hold, against its [`Limits`].
 #[derive(Default)]
 pub(super) struct Usage {
-	/// Routes and claims.
+	/// Routes and claims, and claims broader than a prefix the peer asks for, once for each.
 	claims: usize,
 	/// Bytes of the claims' paths and identities.
 	bytes: usize,
@@ -34,6 +34,20 @@ impl Usage {
 			true => Ok(()),
 			false => Err(Error::TooMany("claims")),
 		}
+	}
+
+	/// The peer is told `now` claims broader than one of its prefixes rather than `was`.
+	pub(super) fn present(&mut self, limits: &Limits, was: usize, now: usize) -> Result<(), Error> {
+		self.claims = self.claims - was + now;
+		match self.claims <= limits.claims {
+			true => Ok(()),
+			false => Err(Error::TooMany("claims")),
+		}
+	}
+
+	/// The peer is told none of the `was` it was charged for.
+	pub(super) fn release_presented(&mut self, was: usize) {
+		self.claims -= was;
 	}
 
 	fn release(&mut self, bytes: usize) {

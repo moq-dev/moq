@@ -60,11 +60,20 @@ pub(super) struct Outbox {
 	/// Sequence for breaking ties between independent claims messages.
 	seq: u64,
 	pub serve: VecDeque<Output>,
+	/// How many claims broader than a prefix the peer asks for the node told it, at each.
+	pub presented: usize,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
+	/// The router has yet to queue some of what the peer asked for.
+	filling: bool,
+	/// How many messages were sent since it last queued some.
+	popped: usize,
 	/// Coalesce everything, as if the peer had fallen behind.
 	#[cfg(test)]
 	pub(super) eager: bool,
+	/// Take this much of what the peer asked for at once, in place of [`RAW`].
+	#[cfg(test)]
+	pub(super) step: Option<usize>,
 }
 
 /// A route the peer holds.
@@ -492,6 +501,32 @@ impl Outbox {
 		self.asks.is_empty() && self.raw.is_empty() && self.epochs.is_empty()
 	}
 
+	/// Whether the router has yet to queue some of what the peer asked for.
+	pub fn filling(&self) -> bool {
+		self.filling
+	}
+
+	/// How much of what the peer asked for the router queues at once.
+	pub fn chunk(&self) -> usize {
+		#[cfg(test)]
+		if let Some(step) = self.step {
+			return step;
+		}
+		RAW
+	}
+
+	/// Whether the router has yet to queue some of what the peer asked for changed.
+	pub fn fill(&mut self, filling: bool) {
+		self.filling = filling && !self.muted;
+		self.popped = 0;
+	}
+
+	/// Whether as many messages were sent since the router last queued some of what the peer
+	/// asked for as it queues at once: under constant change nothing else would let it.
+	pub fn starved(&self) -> bool {
+		self.filling && self.popped >= self.chunk()
+	}
+
 	/// Drop the epochs at either end left with nothing to send, so none is ever held.
 	fn trim(&mut self) {
 		let spent = |epoch: &Epoch| epoch.is_empty() && epoch.markers.is_empty();
@@ -717,6 +752,7 @@ impl Outbox {
 	pub fn pop(&mut self) -> Option<Msg> {
 		let msg = self.next();
 		self.trim();
+		self.popped = self.popped.saturating_add(1);
 		msg
 	}
 
@@ -789,6 +825,7 @@ impl Outbox {
 	/// The session is leaving: nothing more is sent.
 	pub fn mute(&mut self) {
 		self.muted = true;
+		self.filling = false;
 		self.asks.clear();
 		self.raw.clear();
 		self.weight = 0;

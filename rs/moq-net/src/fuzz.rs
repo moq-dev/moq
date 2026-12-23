@@ -1252,6 +1252,115 @@ impl RouteFollower {
 	}
 }
 
+/// One origin's lite-07 route node answering a stream that asks for many prefixes beneath the
+/// same claims, for the routes bench.
+pub struct RouteAsker {
+	// Dropped first: a stream disconnects from its node on drop.
+	stream: crate::route::node::Stream,
+	/// Another relay, which claims what the node's own first claim does, dearer.
+	far: crate::route::node::Stream,
+	node: crate::route::Node,
+	identities: Vec<crate::Identity>,
+	/// Bumped by each change, so none repeats the last.
+	rev: u64,
+}
+
+impl RouteAsker {
+	/// The far relay's identity, and the least it charges.
+	const FAR: u64 = 9;
+	const DEARER: u64 = 1 << 32;
+
+	/// A node holding `claims` claims of its own at one path, each of its own identity, whose
+	/// stream asks for nothing yet.
+	pub fn new(claims: usize) -> Self {
+		let node = crate::route::Node::new(route_id(1), true, route_clock());
+		let identities: Vec<_> = (0..claims).map(|_| crate::Identity::random()).collect();
+		let far = route_id(Self::FAR);
+		let port = route_port(crate::route::relay::Role::Routing(far));
+		let relay = node.connect(1, port).unwrap();
+		relay.recv(crate::route::node::Msg::Edited).unwrap();
+		let hop = crate::route::relay::Hop { node: far, session: 0 };
+		let offer = crate::route::relay::Offer {
+			path: [hop].into(),
+			draining: false,
+			priority: i8::MAX,
+			cost: 0,
+			marked: false,
+		};
+		let route = crate::route::node::Msg::Route {
+			origin: far,
+			offer: Some(offer),
+		};
+		relay.recv(route).unwrap();
+		let stream = node.connect(2, route_leaf()).unwrap();
+		let mut asker = Self {
+			stream,
+			far: relay,
+			node,
+			identities,
+			rev: 0,
+		};
+		for claim in 0..claims {
+			asker.own(claim);
+		}
+		asker.outbid();
+		asker
+	}
+
+	fn above() -> Path {
+		Path::new("room/live").unwrap()
+	}
+
+	/// The node's own claim `claim` changes.
+	fn own(&mut self, claim: usize) {
+		self.rev += 1;
+		let live = crate::route::relay::Change::Live(route_claim(0, self.rev));
+		let broadcast = (Self::above(), self.identities[claim].clone());
+		self.node.own(Default::default(), broadcast, live);
+	}
+
+	/// The stream asks for `prefixes` prefixes beneath every claim and reads what answers it,
+	/// returning how many messages did.
+	pub fn ask(&mut self, prefixes: usize) -> usize {
+		let add = (0..prefixes).map(|i| Path::new(&format!("room/live/{i}")).unwrap());
+		let edit = crate::route::relay::Edit {
+			remove: Vec::new(),
+			add: add.collect(),
+		};
+		self.stream.recv(crate::route::node::Msg::Ask(edit)).unwrap();
+		self.stream.flush();
+		route_drain([&self.stream])
+	}
+
+	/// The node's first claim changes, returning how many messages tell the stream so.
+	pub fn reclaim(&mut self) -> usize {
+		self.own(0);
+		route_drain([&self.far]);
+		route_drain([&self.stream])
+	}
+
+	/// The far relay's claim of the first broadcast changes, returning how many messages tell the
+	/// stream so.
+	pub fn outbid(&mut self) -> usize {
+		self.rev += 1;
+		let live = crate::route::relay::Change::Live(route_claim(0, Self::DEARER + self.rev));
+		let claims = crate::route::node::Msg::Claims {
+			origin: route_id(Self::FAR),
+			changes: vec![((Self::above(), self.identities[0].clone()), live)],
+			floor: self.rev,
+		};
+		self.far.recv(claims).unwrap();
+		self.far.flush();
+		route_drain([&self.far]);
+		route_drain([&self.stream])
+	}
+
+	/// Close the stream.
+	pub fn leave(self) {
+		drop(self.stream);
+	}
+}
+
 /// What a client session fed into an origin hears it should ask its peer about, for
 /// the interests bench.
 pub struct Interests(crate::model::Interests);

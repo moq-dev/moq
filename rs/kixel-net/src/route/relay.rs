@@ -73,6 +73,14 @@
 //! domain sees the claim stay; a run it is first told unavailable, which nothing can serve,
 //! it takes only once told it available.
 //!
+//! What such a neighbour is told costs what it is newly told. The claims covering a prefix rank
+//! alike at every prefix below the nearest of them, so each neighbour is shown one resolution per
+//! Identity and nearest claim (`Stands`), shared by all its prefixes there, and a change that
+//! leaves that resolution as it was visits none of them. A burst of messages is resolved once,
+//! when it is next shown ([`Router::drain`]). An edit costs what it carries: the claims it asks
+//! for wait (`Backlog`) and are told in order, a bounded step at a time, as the neighbour reads,
+//! with a later edit behind them. What changes meanwhile is told at once.
+//!
 //! A request resolves against one tier of the claims covering its path: each claim the
 //! reader shows at the path and above, lowered to it, those of the best precedence. Lowered,
 //! a claim's Above counts from the path, so the claims over the longest prefix lead
@@ -99,6 +107,7 @@ use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet, VecDeque},
 	fmt,
+	ops::Bound,
 	sync::Arc,
 	time::Duration,
 };
@@ -889,16 +898,191 @@ struct Peer<I, A> {
 	given: BTreeMap<Path, BTreeMap<I, Claim<A>>>,
 	/// Claims this node announced to it, by path, as an endpoint or across a grant.
 	told: BTreeMap<Path, BTreeMap<I, Told<A>>>,
+	/// How many of them are broader than the prefix they are told at: held once for each such
+	/// prefix, however few claims they are ([`Router::presented`]).
+	presented: usize,
+	/// What it asked for and has yet to be told.
+	backlog: Backlog<I>,
+}
+
+/// What a neighbour that exchanges no routes asked for and has yet to be told. It is worked
+/// off as the neighbour reads ([`Router::fill`]), so asking costs nothing beyond the edit.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
+struct Backlog<I> {
+	/// What answers the edits in effect, in order.
+	fills: VecDeque<Fill<I>>,
+	/// The edits behind them, oldest first: each takes effect once everything before it is
+	/// told, so its marker follows the SYNCED of the last.
+	edits: VecDeque<(Edit, Moves)>,
+	/// What it asks for once every one of `edits` takes effect, while there are any.
+	projected: BTreeSet<Path>,
+}
+
+impl<I> Default for Backlog<I> {
+	fn default() -> Self {
+		Self {
+			fills: VecDeque::new(),
+			edits: VecDeque::new(),
+			projected: BTreeSet::new(),
+		}
+	}
+}
+
+impl<I> Backlog<I> {
+	fn is_empty(&self) -> bool {
+		self.fills.is_empty() && self.edits.is_empty()
+	}
+}
+
+/// What an edit of a neighbour's prefixes leaves told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
+enum Moves {
+	/// Both sides drop what the removed prefixes covered ([`Router::edit`]).
+	Afresh,
+	/// What both sides of the edit show stays told ([`Router::reshape`]).
+	InPlace,
+}
+
+/// The claims an edit has a neighbour told or no longer told under one of its prefixes,
+/// partway through.
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash, PartialEq, Eq))]
+struct Fill<I> {
+	prefix: Path,
+	/// The prefixes on the other side of the edit: what they read alike stays as it was told.
+	other: Arc<BTreeSet<Path>>,
+	pass: Pass,
+	/// The last broadcast of `pass` visited, by where it is filed.
+	after: Option<Broadcast<I>>,
+	/// A later edit removed the prefix: nothing more is told of it but its SYNCED.
+	retired: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
+enum Pass {
+	/// End what a removed prefix alone showed.
+	Shed,
+	/// Tell what is filed at or below an added prefix.
+	Inside,
+	/// Tell what is filed above an added prefix, then its SYNCED.
+	Above,
 }
 
 /// What a neighbour was told at one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Hash))]
-struct Told<A> {
+enum Told<A> {
+	/// The claim filed there.
+	Filed(Claim<A>),
+	/// At a prefix it asks for, the claim a request there takes, `by` segments above it or
+	/// filed at it: one resolution shared by every such prefix it stands at.
+	Presented { stand: Arc<Stand<A>>, by: u64 },
+}
+
+/// The claim a neighbour is shown of an Identity at the prefixes one filing is the nearest to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
+struct Stand<A> {
+	/// As it stands where it is filed.
 	claim: Claim<A>,
-	/// The path of the claim it stands for: the one told at, or a broader one presented
-	/// there.
+	/// Where it is filed: the nearest filing, or one above it.
 	from: Path,
+}
+
+/// What one resolution shows, `None` for nothing.
+type Stood<A> = Option<Arc<Stand<A>>>;
+
+/// What a neighbour is shown at the prefixes it asks for, resolved once per filing nearest
+/// above them.
+#[derive(Clone, Debug)]
+struct Stands<I, A> {
+	at: BTreeMap<Path, BTreeMap<I, Stood<A>>>,
+	/// Where each Identity is resolved.
+	filings: BTreeMap<I, BTreeSet<Path>>,
+}
+
+impl<I, A> Default for Stands<I, A> {
+	fn default() -> Self {
+		Self {
+			at: BTreeMap::new(),
+			filings: BTreeMap::new(),
+		}
+	}
+}
+
+impl<I: Ord + Clone, A> Stands<I, A> {
+	fn get(&self, at: &Path, identity: &I) -> Option<&Stood<A>> {
+		self.at.get(at)?.get(identity)
+	}
+
+	fn insert(&mut self, at: &Path, identity: &I, stand: Stood<A>) {
+		(self.at.entry(at.clone()).or_default()).insert(identity.clone(), stand);
+		(self.filings.entry(identity.clone()).or_default()).insert(at.clone());
+	}
+
+	fn remove(&mut self, at: &Path, identity: &I) {
+		if let Some(stands) = self.at.get_mut(at) {
+			stands.remove(identity);
+			if stands.is_empty() {
+				self.at.remove(at);
+			}
+		}
+		self.unfile(at, identity);
+	}
+
+	/// Forget every Identity at `at`.
+	fn clear(&mut self, at: &Path) {
+		for identity in self.at.remove(at).into_iter().flat_map(BTreeMap::into_keys) {
+			self.unfile(at, &identity);
+		}
+	}
+
+	fn unfile(&mut self, at: &Path, identity: &I) {
+		if let Some(filings) = self.filings.get_mut(identity) {
+			filings.remove(at);
+			if filings.is_empty() {
+				self.filings.remove(identity);
+			}
+		}
+	}
+}
+
+impl<A: Item> Told<A> {
+	fn claim(&self) -> Claim<A> {
+		match self {
+			Self::Filed(claim) => claim.clone(),
+			Self::Presented { stand, by } => stand.claim.lowered(*by),
+		}
+	}
+
+	/// Whether both say the same to the neighbour.
+	fn says(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Filed(one), Self::Filed(other)) => one == other,
+			(Self::Presented { stand: one, by }, Self::Presented { stand: other, by: at })
+				if Arc::ptr_eq(one, other) =>
+			{
+				by == at
+			}
+			_ => self.claim() == other.claim(),
+		}
+	}
+
+	/// Whether the claim is broader than the prefix it is told at.
+	fn broader(&self) -> bool {
+		matches!(self, Self::Presented { by, .. } if *by > 0)
+	}
+
+	/// Where the claim it stands for is filed, told at `path`.
+	fn from<'a>(&'a self, path: &'a Path) -> &'a Path {
+		match self {
+			Self::Filed(_) => path,
+			Self::Presented { stand, .. } => &stand.from,
+		}
+	}
 }
 
 /// The claim a lost broadcast showed, kept while it waits out the debounce so a
@@ -1181,9 +1365,18 @@ pub struct Router<N, I, A> {
 	/// Per forwarding node, the broadcasts its route's rank reaches past whether a reader
 	/// can reach them: one another node claims too, whose closest claim the rank decides,
 	/// and one an endpoint or scoped neighbour is shown, which is told the claim's cost.
+	/// One no neighbour is shown any more stays until the rank next moves.
 	ranked: BTreeMap<NodeName, BTreeSet<Broadcast<I>>>,
 	/// The endpoints and scoped neighbours asking for each prefix.
 	askers: BTreeMap<Path, BTreeSet<N>>,
+	/// The endpoints and scoped neighbours asking at or below each path, each with how many
+	/// prefixes it asks for there.
+	under: BTreeMap<Path, BTreeMap<N, usize>>,
+	/// What each of them is shown at those prefixes, resolved once per filing above them
+	/// however many it covers.
+	stands: BTreeMap<N, Stands<I, A>>,
+	/// Those whose `presented` changed since [`Self::presented`] last took them.
+	recounted: BTreeSet<N>,
 	/// Broadcasts whose last removal was the publisher's own withdrawal.
 	ended: BTreeSet<Broadcast<I>>,
 	dirty: BTreeSet<Broadcast<I>>,
@@ -1195,7 +1388,7 @@ pub struct Router<N, I, A> {
 	gone: BTreeMap<Path, BTreeMap<I, Vec<Gone<N, A>>>>,
 	/// The claims lost in this input, with their claimants, until `refresh` keeps what
 	/// a waiting claim showed.
-	dropped: BTreeMap<Broadcast<I>, Vec<Gone<N, A>>>,
+	dropped: BTreeMap<Broadcast<I>, BTreeMap<NodeName, Gone<N, A>>>,
 	deadlines: BTreeSet<(Instant, Broadcast<I>)>,
 	reader: Reader<A, I>,
 	out: Vec<(N, Queued<I, A>)>,
@@ -1255,6 +1448,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			claimants: BTreeMap::new(),
 			ranked: BTreeMap::new(),
 			askers: BTreeMap::new(),
+			under: BTreeMap::new(),
+			stands: BTreeMap::new(),
+			recounted: BTreeSet::new(),
 			ended: BTreeSet::new(),
 			dirty: BTreeSet::new(),
 			waiting: BTreeMap::new(),
@@ -1313,6 +1509,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// [`Self::drain`], with what a sender that coalesces each message needs.
 	pub(super) fn queued(&mut self) -> Vec<(N, Queued<I, A>)> {
+		self.catch_up();
 		self.advertise();
 		std::mem::take(&mut self.out)
 	}
@@ -1343,6 +1540,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// It is `now`: show offline each claim that waited out its debounce.
 	pub fn timeout(&mut self, now: Instant) {
+		self.catch_up();
 		self.clock(now);
 		let mut due: BTreeMap<I, BTreeMap<Path, Option<Shown<A>>>> = BTreeMap::new();
 		while let Some((at, _)) = self.deadlines.first()
@@ -1414,6 +1612,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				sent: BTreeMap::new(),
 				given: BTreeMap::new(),
 				told: BTreeMap::new(),
+				presented: 0,
+				backlog: Backlog::default(),
 			},
 		);
 		// A scoped neighbour whose grant covers nothing is asked for nothing.
@@ -1548,6 +1748,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			self.unhear(origin, peer);
 			touched.insert(origin);
 		}
+		self.stands.remove(&peer);
+		self.recounted.remove(&peer);
 		if gone.routing().is_none() {
 			for prefix in &gone.asks {
 				self.unask(prefix, peer);
@@ -1666,66 +1868,48 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// what the added prefixes cover follows, closed by SYNCED for each. A routing neighbour asks for the whole
 	/// tree or nothing, since it forwards for every node behind it.
 	pub fn edit(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
+		self.take_edit(peer, edit)?;
+		self.fill_all(peer);
+		Ok(())
+	}
+
+	/// [`Self::edit`], leaving what the peer is told to [`Self::fill`].
+	fn take_edit(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
+		// What changed before the edit is told before it.
+		self.catch_up();
 		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
-		let routing = state.routing().is_some();
+		if state.routing().is_none() {
+			return self.defer(peer, edit, Moves::Afresh);
+		}
 		let was_empty = state.asks.is_empty();
-		edit.apply(&mut state.asks, routing)?;
+		edit.apply(&mut state.asks, true)?;
 		let is_empty = state.asks.is_empty();
 		let mut edited = Queued::new(Msg::Edited);
-		if routing {
-			if !was_empty && is_empty {
-				edited.clear = Clear::Routes;
+		if !was_empty && is_empty {
+			edited.clear = Clear::Routes;
+		}
+		self.out.push((peer, edited));
+		match (was_empty, is_empty) {
+			(true, false) => {
+				self.routing.insert(peer);
+				self.fresh.insert(peer);
 			}
-			self.out.push((peer, edited));
-			match (was_empty, is_empty) {
-				(true, false) => {
-					self.routing.insert(peer);
-					self.fresh.insert(peer);
-				}
-				(false, true) => {
-					// Both sides drop the routes at the marker.
-					self.routing.remove(&peer);
-					self.fresh.remove(&peer);
-					let sent = std::mem::take(&mut state.sent);
-					for (origin, offer) in sent {
-						self.unsend(peer, origin, offer.as_ref());
-						if let Some(peers) = self.sent_to.get_mut(&origin) {
-							peers.remove(&peer);
-							if peers.is_empty() {
-								self.sent_to.remove(&origin);
-							}
+			(false, true) => {
+				// Both sides drop the routes at the marker.
+				self.routing.remove(&peer);
+				self.fresh.remove(&peer);
+				let sent = std::mem::take(&mut state.sent);
+				for (origin, offer) in sent {
+					self.unsend(peer, origin, offer.as_ref());
+					if let Some(peers) = self.sent_to.get_mut(&origin) {
+						peers.remove(&peer);
+						if peers.is_empty() {
+							self.sent_to.remove(&origin);
 						}
 					}
 				}
-				_ => {}
 			}
-			self.done();
-			return Ok(());
-		}
-		// As the edit names them, not as the sets differ: a prefix removed and added again
-		// is another prefix to the peer, which dropped what the first one covered.
-		for prefix in &edit.remove {
-			// Both sides drop what it covered at the marker.
-			let state = self.peers.get_mut(&peer).expect("a neighbour");
-			remove_region(&mut state.told, prefix).for_each(drop);
-			self.unask(prefix, peer);
-		}
-		if !edit.remove.is_empty() {
-			edited.clear = Clear::Prefixes(edit.remove);
-		}
-		self.out.push((peer, edited));
-		// The peer dropped what the removed prefixes covered, so an added one reads all of its own.
-		let fresh = BTreeSet::new();
-		for prefix in &edit.add {
-			let askers = self.askers.entry(prefix.clone()).or_default();
-			askers.insert(peer);
-			if askers.len() == 1 {
-				self.rewatch(prefix, &fresh);
-			}
-			self.tell(peer, prefix, &fresh);
-		}
-		for prefix in edit.add {
-			self.send(peer, Msg::Synced(prefix));
+			_ => {}
 		}
 		self.done();
 		Ok(())
@@ -1738,82 +1922,235 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// prefix. The work grows with what changed and the claims at its boundaries, never with
 	/// what both sides show.
 	pub fn reshape(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
-		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
-		if state.routing().is_some() {
-			return Err(Error::Partial);
-		}
-		edit.apply(&mut state.asks, false)?;
-		// Of what it asked for before, only a removed prefix can overlap an added one, and the
-		// reverse, so what both sides read alike lies strictly below the other side's edit.
-		let removed: BTreeSet<Path> = edit.remove.iter().cloned().collect();
-		let added: BTreeSet<Path> = edit.add.iter().cloned().collect();
-		self.out.push((peer, Queued::new(Msg::Edited)));
-		let mut flipped = Vec::new();
-		for prefix in &edit.remove {
-			if let Some(peers) = self.askers.get_mut(prefix) {
-				peers.remove(&peer);
-				if peers.is_empty() {
-					self.askers.remove(prefix);
-					flipped.push((prefix, &added));
-				}
-			}
-		}
-		for prefix in &edit.add {
-			let askers = self.askers.entry(prefix.clone()).or_default();
-			askers.insert(peer);
-			if askers.len() == 1 {
-				flipped.push((prefix, &removed));
-			}
-		}
-		for (prefix, kept) in flipped {
-			self.rewatch(prefix, kept);
-		}
-		// What it is no longer shown goes first, so a peer at its cap has room for what arrives.
-		let told = &self.peers[&peer].told;
-		let held: Vec<Broadcast<I>> = (edit.remove.iter())
-			.flat_map(|prefix| reshaped(told, prefix, &added))
-			.flat_map(|(path, told)| told.keys().map(move |identity| (path.clone(), identity.clone())))
-			.collect();
-		for (path, identity) in held {
-			self.export(peer, &path, &identity);
-		}
-		for prefix in &edit.add {
-			self.tell(peer, prefix, &removed);
-		}
-		for prefix in edit.add {
-			self.send(peer, Msg::Synced(prefix));
-		}
-		self.done();
+		self.take_reshape(peer, edit)?;
+		self.fill_all(peer);
 		Ok(())
 	}
 
-	/// Tell `peer`, which now asks for `prefix`, what it shows there that reads otherwise than
-	/// while it asked for `before` instead: every broadcast within it, at its own path, claimed
-	/// or a lost one waiting out the debounce, and every Identity claimed or waiting above it,
-	/// presented at the prefix itself. Past the subtrees both read alike.
-	fn tell(&mut self, peer: N, prefix: &Path, before: &BTreeSet<Path>) {
-		let claimed = reshaped(&self.claimants, prefix, before)
-			.flat_map(|(path, claims)| claims.keys().map(move |identity| (path.clone(), identity.clone())));
-		let waiting = reshaped(&self.gone, prefix, before)
-			.flat_map(|(path, gone)| gone.keys().map(move |identity| (path.clone(), identity.clone())));
-		let inside: BTreeSet<(Path, I)> = claimed.chain(waiting).collect();
-		// Asked for before, it presents the same claims there as it did.
-		let above: BTreeSet<I> = match before.contains(prefix) {
-			true => BTreeSet::new(),
-			false => (ancestors(prefix).filter(|above| above != prefix))
-				.flat_map(|above| {
-					let claimed = self.claimants.get(&above).into_iter().flat_map(BTreeMap::keys);
-					claimed.chain(self.gone.get(&above).into_iter().flat_map(BTreeMap::keys))
-				})
-				.cloned()
-				.collect(),
+	/// [`Self::reshape`], leaving what the peer is told to [`Self::fill`].
+	pub(super) fn take_reshape(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
+		self.catch_up();
+		let state = self.peers.get(&peer).ok_or(Error::UnknownNeighbor)?;
+		if state.routing().is_some() {
+			return Err(Error::Partial);
+		}
+		self.defer(peer, edit, Moves::InPlace)
+	}
+
+	/// Put `edit` of what `peer`, an endpoint or scoped neighbour, asks for in effect once it
+	/// was told everything the edits before it ask for.
+	fn defer(&mut self, peer: N, edit: Edit, moves: Moves) -> Result<(), Error> {
+		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
+		if state.backlog.is_empty() {
+			edit.apply(&mut state.asks, false)?;
+			self.begin(peer, edit, moves);
+			return Ok(());
+		}
+		let backlog = &mut state.backlog;
+		match backlog.edits.is_empty() {
+			true => {
+				let mut projected = state.asks.clone();
+				edit.apply(&mut projected, false)?;
+				backlog.projected = projected;
+			}
+			false => edit.apply(&mut backlog.projected, false)?,
+		}
+		// Both sides drop what it covers at the marker, so the rest is never told.
+		if moves == Moves::Afresh {
+			let removed: BTreeSet<&Path> = edit.remove.iter().collect();
+			for fill in &mut backlog.fills {
+				fill.retired |= fill.pass != Pass::Shed && removed.contains(&fill.prefix);
+			}
+		}
+		backlog.edits.push_back((edit, moves));
+		Ok(())
+	}
+
+	/// `edit`, already applied to what `peer` asks for, takes effect here: its marker goes out,
+	/// and what it changes is left to [`Self::fill`].
+	fn begin(&mut self, peer: N, edit: Edit, moves: Moves) {
+		let Edit { remove, add } = edit;
+		let mut edited = Queued::new(Msg::Edited);
+		// Of what it asked for before, only a removed prefix can overlap an added one, and the
+		// reverse, so what a reshape's sides read alike lies strictly below the other side's
+		// edit. Otherwise a prefix removed and added again is another prefix to the peer, which
+		// dropped what the first one covered: an added one reads all of its own.
+		let removed: Arc<BTreeSet<Path>> = Arc::new(remove.iter().cloned().collect());
+		let added: Arc<BTreeSet<Path>> = Arc::new(add.iter().cloned().collect());
+		let other = |side: &Arc<BTreeSet<Path>>| match moves {
+			Moves::Afresh => Default::default(),
+			Moves::InPlace => side.clone(),
 		};
-		for (path, identity) in inside {
-			self.export(peer, &path, &identity);
+		let (without, within) = (other(&removed), other(&added));
+		let fill = |prefix: Path, other: &Arc<BTreeSet<Path>>, pass: Pass| Fill {
+			prefix,
+			other: other.clone(),
+			pass,
+			after: None,
+			retired: false,
+		};
+		let mut fills = VecDeque::new();
+		if moves == Moves::Afresh {
+			// Both sides drop what the removed prefixes covered at the marker.
+			let state = self.peers.get_mut(&peer).expect("a neighbour");
+			for prefix in &remove {
+				let dropped = remove_region(&mut state.told, prefix).flat_map(|(_, told)| told.into_values());
+				state.presented -= dropped.filter(Told::broader).count();
+			}
+			self.recounted.insert(peer);
 		}
-		for identity in above {
-			self.export(peer, prefix, &identity);
+		// Added first, so a filing both sides lie below keeps what it was resolved to.
+		for prefix in added.difference(&removed) {
+			self.index(prefix, peer);
 		}
+		for prefix in removed.difference(&added) {
+			self.unask(prefix, peer);
+		}
+		for prefix in &remove {
+			// What it is no longer shown goes first, so a peer at its cap has room for what
+			// arrives.
+			if moves == Moves::InPlace {
+				fills.push_back(fill(prefix.clone(), &within, Pass::Shed));
+			}
+		}
+		fills.extend(add.into_iter().map(|prefix| fill(prefix, &without, Pass::Inside)));
+		if moves == Moves::Afresh && !remove.is_empty() {
+			edited.clear = Clear::Prefixes(remove);
+		}
+		self.out.push((peer, edited));
+		self.peers.get_mut(&peer).expect("a neighbour").backlog.fills = fills;
+	}
+
+	/// Whether `peer` asked for something it has yet to be told ([`Self::fill`]).
+	pub(super) fn filling(&self, peer: N) -> bool {
+		self.peers.get(&peer).is_some_and(|state| !state.backlog.is_empty())
+	}
+
+	/// Tell `peer` more of what it asked for, visiting about `limit` claims, and take what is
+	/// queued for it alone, in order.
+	pub(super) fn fill(&mut self, peer: N, limit: usize) -> Vec<Queued<I, A>> {
+		self.catch_up();
+		let mut left = limit;
+		while left > 0 && self.filling(peer) {
+			left = left.saturating_sub(self.advance(peer, left));
+		}
+		(self.out.extract_if(.., |(to, _)| *to == peer))
+			.map(|(_, queued)| queued)
+			.collect()
+	}
+
+	/// Tell `peer` everything it asked for.
+	fn fill_all(&mut self, peer: N) {
+		if !self.filling(peer) {
+			return;
+		}
+		while self.filling(peer) {
+			self.advance(peer, usize::MAX);
+		}
+		#[cfg(test)]
+		if self.checked {
+			self.check();
+		}
+	}
+
+	/// Take each endpoint and scoped neighbour whose count changed since the last call, with how
+	/// many claims broader than one of its prefixes it is told, one counted once for each such
+	/// prefix: what it makes this node hold beyond the claims themselves.
+	pub(super) fn presented(&mut self) -> Vec<(N, usize)> {
+		(std::mem::take(&mut self.recounted).into_iter())
+			.filter_map(|peer| Some((peer, self.peers.get(&peer)?.presented)))
+			.collect()
+	}
+
+	/// Take one step of `peer`'s backlog, visiting at most `limit` claims. Returns how many it
+	/// visited, or 1 for a step that visits none.
+	fn advance(&mut self, peer: N, limit: usize) -> usize {
+		let backlog = &mut self.peers.get_mut(&peer).expect("a neighbour").backlog;
+		let Some(mut fill) = backlog.fills.pop_front() else {
+			let Some((edit, moves)) = backlog.edits.pop_front() else {
+				return 1;
+			};
+			if backlog.edits.is_empty() {
+				backlog.projected = BTreeSet::new();
+			}
+			let state = self.peers.get_mut(&peer).expect("a neighbour");
+			edit.apply(&mut state.asks, false).expect("checked as it arrived");
+			let cost = 1 + edit.remove.len() + edit.add.len();
+			self.begin(peer, edit, moves);
+			return cost;
+		};
+		let due = match fill.retired {
+			true => BTreeSet::new(),
+			false => self.due(peer, &fill, limit),
+		};
+		let visited = due.len();
+		for broadcast in &due {
+			match fill.pass {
+				// Presented at the prefix itself.
+				Pass::Above => self.export(peer, &fill.prefix, &broadcast.1),
+				Pass::Inside => {
+					self.rank_all(broadcast);
+					self.export(peer, &broadcast.0, &broadcast.1);
+				}
+				Pass::Shed => self.export(peer, &broadcast.0, &broadcast.1),
+			}
+		}
+		let next = match (visited < limit, fill.pass) {
+			(false, pass) => {
+				fill.after = due.into_iter().next_back();
+				Some(pass)
+			}
+			(true, Pass::Inside) => {
+				fill.after = None;
+				Some(Pass::Above)
+			}
+			(true, Pass::Shed) => None,
+			(true, Pass::Above) => {
+				self.send(peer, Msg::Synced(fill.prefix.clone()));
+				None
+			}
+		};
+		if let Some(pass) = next {
+			fill.pass = pass;
+			let state = self.peers.get_mut(&peer).expect("a neighbour");
+			state.backlog.fills.push_front(fill);
+		}
+		visited.max(1)
+	}
+
+	/// The next broadcasts `fill` visits for `peer`, by where each is filed, at most `limit`:
+	/// every one, claimed or a lost one waiting out the debounce, that reads otherwise than on
+	/// the other side of the edit. One that changes meanwhile is told as it does.
+	fn due(&self, peer: N, fill: &Fill<I>, limit: usize) -> BTreeSet<Broadcast<I>> {
+		let Fill {
+			prefix, other, after, ..
+		} = fill;
+		let from = after.as_ref().map(|(path, _)| path);
+		let mut due: BTreeSet<Broadcast<I>> = match fill.pass {
+			Pass::Shed => rest(reshaped(&self.peers[&peer].told, prefix, other, from), after)
+				.take(limit)
+				.collect(),
+			Pass::Inside => {
+				let claimed = rest(reshaped(&self.claimants, prefix, other, from), after).take(limit);
+				let waiting = rest(reshaped(&self.gone, prefix, other, from), after).take(limit);
+				claimed.chain(waiting).collect()
+			}
+			// Asked for before, it presents the same claims there as it did.
+			Pass::Above if other.contains(prefix) => BTreeSet::new(),
+			Pass::Above => {
+				let above: Vec<Path> = (ancestors(prefix))
+					.filter(|above| above != prefix && from.is_none_or(|from| above >= from))
+					.collect();
+				let claimed = above.iter().filter_map(|above| self.claimants.get_key_value(above));
+				let waiting = above.iter().filter_map(|above| self.gone.get_key_value(above));
+				let claimed = rest(claimed, after).take(limit);
+				claimed.chain(rest(waiting, after).take(limit)).collect()
+			}
+		};
+		while due.len() > limit {
+			due.pop_last();
+		}
+		due
 	}
 
 	/// Whether `peer` sent the initial set of `prefix`, which this node asks it for, or
@@ -1828,10 +2165,23 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// Take in a message `from` sent. An error is a message the rule never sends, which
 	/// closes the session; nothing of it is applied.
 	pub fn recv(&mut self, from: N, msg: Msg<I, A>) -> Result<(), Error> {
+		self.take(from, msg)?;
+		self.done();
+		self.fill_all(from);
+		Ok(())
+	}
+
+	/// [`Self::recv`], leaving what readers and neighbours are shown of it to
+	/// [`Self::catch_up`], so a burst of messages is resolved once, and what `from` asks for to
+	/// [`Self::fill`].
+	pub(super) fn take(&mut self, from: N, msg: Msg<I, A>) -> Result<(), Error> {
+		if let Msg::Claims { changes, .. } | Msg::Announce { changes } = &msg {
+			self.settle(changes);
+		}
 		let peer = self.peers.get_mut(&from).ok_or(Error::UnknownNeighbor)?;
 		let routing = peer.routing().is_some();
 		match msg {
-			Msg::Ask(edit) => return self.edit(from, edit),
+			Msg::Ask(edit) => return self.take_edit(from, edit),
 			Msg::Edited => {
 				// It answers this node's oldest edit, which takes effect here for both.
 				// Removed first, as the peer applies it: a prefix removed and added again
@@ -1856,7 +2206,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					})
 					.collect();
 				self.restate_batch(restated);
-				self.done();
 				return Ok(());
 			}
 			Msg::Synced(prefix) => {
@@ -1897,8 +2246,28 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			Msg::Announce { changes } if !routing => self.adopt(from, changes)?,
 			_ => return Err(Error::Role),
 		}
-		self.done();
 		Ok(())
+	}
+
+	/// Show an end no one was shown yet before `changes` claim the broadcast again, or the claim
+	/// would seem never to have ended.
+	fn settle(&mut self, changes: &[(Broadcast<I>, Change<A>)]) {
+		let again = |(broadcast, change): &(Broadcast<I>, Change<A>)| {
+			matches!(change, Change::Live(_)) && self.ended.contains(broadcast)
+		};
+		if !self.ended.is_empty() && changes.iter().any(again) {
+			self.catch_up();
+		}
+	}
+
+	/// Show readers, endpoints, and scoped neighbours what [`Self::take`] changed. Returns
+	/// whether anything had.
+	pub(super) fn catch_up(&mut self) -> bool {
+		if self.dirty.is_empty() {
+			return false;
+		}
+		self.done();
+		true
 	}
 
 	/// An input is done: show readers, and announce to endpoints and scoped neighbours.
@@ -2284,9 +2653,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		{
 			self.count(known.items.len());
 			self.dirty.extend(known.items.keys().cloned());
-		} else if moved && let Some(ranked) = self.ranked.get(&origin) {
+		} else if moved && let Some(mut ranked) = self.ranked.remove(&origin) {
 			self.count(ranked.len());
+			ranked.retain(|broadcast| self.shared(broadcast) || self.watched(&broadcast.0));
 			self.dirty.extend(ranked.iter().cloned());
+			if !ranked.is_empty() {
+				self.ranked.insert(origin, ranked);
+			}
 		}
 		self.stale.insert(origin);
 	}
@@ -2461,9 +2834,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		heard.floor = floor;
 		// What a request may follow through the sender moved with its copy, even when this
-		// node's view of `origin` did not.
-		self.dirty
-			.extend(changes.iter().map(|(broadcast, _)| broadcast.clone()));
+		// node's view of `origin`, and so what anyone is shown, did not.
+		if let Some(log) = &mut self.log {
+			log.broadcasts
+				.extend(changes.iter().map(|(broadcast, _)| broadcast.clone()));
+		}
 		let known = self.known.entry(origin).or_default();
 		// The newest floor wins, so an older copy never revives what a newer one withdrew.
 		if floor <= known.floor {
@@ -2563,10 +2938,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// claims holds it.
 		let mut existed = Vec::with_capacity(changes.len());
 		for (broadcast, change) in &changes {
+			// The same claim again shows what it did, unless `unhold` below lets it go.
+			let changed;
 			match change {
 				Change::Live(claim) => {
 					let was = known.items.insert(broadcast.clone(), claim.clone());
 					existed.push(was.is_some());
+					changed = was.as_ref() != Some(claim);
 					match was {
 						// `unhold` below files it again, unless its chain now names its announcer.
 						Some(was) => self.copies.remove(broadcast, of(&was, origin), Holder::Origin(origin)),
@@ -2577,6 +2955,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				Change::Ended | Change::Lost => {
 					let was = known.items.remove(broadcast);
 					existed.push(was.is_some());
+					// An end reaches a claim already lost, which waits to go offline.
+					changed = was.is_some() || *change == Change::Ended;
 					if let Some(claim) = was {
 						unclaimed.push(broadcast.clone());
 						let by = of(&claim, origin);
@@ -2595,7 +2975,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					}
 				}
 			}
-			self.dirty.insert(broadcast.clone());
+			if changed {
+				self.dirty.insert(broadcast.clone());
+			}
 		}
 		for (broadcast, claim) in lost {
 			self.drop_claim(broadcast, origin, claim, None);
@@ -2797,21 +3179,27 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// `holder` now holds `now` of `broadcast`. It lets go of each ended claim that is no
 	/// longer a copy of, another announcer's claim, a newer epoch, or none, and an ended
 	/// claim no copy of stands any more is forgotten. What it holds that no end holds back
-	/// is live, for a later end to find.
+	/// is live, for a later end to find. A claimant's copy let go shows again.
 	fn unhold(&mut self, broadcast: &Broadcast<I>, holder: Holder<N>, now: Option<&Claim<A>>) {
 		let by = now.and_then(|claim| Some((holder.of(claim)?, claim.item.epoch())));
-		let mut stale = false;
+		let (mut stale, mut freed) = (false, false);
 		if let Some(held) = self.withdrawn.get_mut(broadcast) {
 			held.retain(|of, ended| {
 				match by.is_some_and(|(by, epoch)| by == *of && epoch <= ended.epoch) {
 					true => stale |= ended.holds(holder),
-					false => ended.release(holder),
+					false => {
+						freed |= ended.holds(holder);
+						ended.release(holder);
+					}
 				}
 				!(ended.origins.is_empty() && ended.peers.is_empty())
 			});
 			if held.is_empty() {
 				self.withdrawn.remove(broadcast);
 			}
+		}
+		if freed && matches!(holder, Holder::Origin(_)) {
+			self.dirty.insert(broadcast.clone());
 		}
 		if let Some((by, _)) = by
 			&& !stale && !now.is_some_and(|claim| holder.announced(claim, self.me.relay))
@@ -2839,14 +3227,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if !origins.insert(origin) {
 			return;
 		}
-		let shared = origins.len() >= 2;
-		// The claimant it now shares the broadcast with ranks it too.
-		let other = (origins.len() == 2).then(|| *origins.iter().find(|other| **other != origin).expect("another"));
-		if shared || self.watched(path) {
-			self.rank(origin, broadcast, true);
-		}
-		if let Some(other) = other {
-			self.rank(other, broadcast, true);
+		// The claimant it now shares the broadcast with ranks it too. One a neighbour is shown
+		// alone is ranked as it is told.
+		if origins.len() >= 2 {
+			let other = (origins.len() == 2).then(|| *origins.iter().find(|other| **other != origin).expect("another"));
+			for origin in std::iter::once(origin).chain(other) {
+				self.rank(origin, broadcast, true);
+			}
 		}
 	}
 
@@ -2865,7 +3252,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			claim,
 			source,
 		};
-		self.dropped.entry(broadcast).or_default().push(gone);
+		// A claimant that lost it twice before anyone was shown so lost the latest.
+		self.dropped.entry(broadcast).or_default().insert(claimant, gone);
 	}
 
 	fn unclaim(&mut self, broadcast: &Broadcast<I>, origin: NodeName) {
@@ -2879,7 +3267,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if !origins.remove(&origin) {
 			return;
 		}
-		let left = (origins.len() == 1).then(|| *origins.first().expect("one"));
 		if origins.is_empty() {
 			claims.remove(identity);
 			if claims.is_empty() {
@@ -2887,11 +3274,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		self.rank(origin, broadcast, false);
-		// The one claimant left ranks it only if it is shown.
-		if let Some(left) = left {
-			let watched = self.watched(path);
-			self.rank(left, broadcast, watched);
-		}
 	}
 
 	/// File `broadcast` among the ones `origin`'s rank reaches, or not.
@@ -2912,30 +3294,29 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 	}
 
+	/// File `broadcast` among the ones each of its claimants' ranks reaches.
+	fn rank_all(&mut self, broadcast: &Broadcast<I>) {
+		let (path, identity) = broadcast;
+		let origins = self.claimants.get(path).and_then(|claims| claims.get(identity));
+		for origin in origins.into_iter().flatten() {
+			self.visit();
+			let ranked = self.ranked.entry(*origin).or_default();
+			if !ranked.contains(broadcast) {
+				ranked.insert(broadcast.clone());
+			}
+		}
+	}
+
+	/// Whether two or more nodes claim `broadcast`.
+	fn shared(&self, (path, identity): &Broadcast<I>) -> bool {
+		let origins = self.claimants.get(path).and_then(|claims| claims.get(identity));
+		origins.is_some_and(|origins| origins.len() >= 2)
+	}
+
 	/// Whether an endpoint or scoped neighbour is shown the claims at `path`: one asks at
 	/// or above it, or below it, where the most specific claim above is presented.
 	fn watched(&self, path: &Path) -> bool {
-		ancestors(path).any(|above| self.askers.contains_key(&above)) || below(&self.askers, path).next().is_some()
-	}
-
-	/// `prefix` gained its first asker or lost its last: file again every broadcast whose
-	/// claims it is shown, at, below, or above it, past the subtrees strictly below one of
-	/// `kept`, which the neighbour that asked for it asks for instead, or did before, and so
-	/// stay watched alike.
-	fn rewatch(&mut self, prefix: &Path, kept: &BTreeSet<Path>) {
-		let above = ancestors(prefix).filter(|above| above != prefix);
-		let near: Vec<Broadcast<I>> = (above.filter_map(|above| self.claimants.get_key_value(&above)))
-			.chain(reshaped(&self.claimants, prefix, kept))
-			.flat_map(|(path, claims)| claims.keys().map(move |identity| (path.clone(), identity.clone())))
-			.collect();
-		for broadcast in near {
-			let (path, identity) = &broadcast;
-			let origins: Vec<NodeName> = self.claimants[path][identity].iter().copied().collect();
-			let ranked = origins.len() >= 2 || self.watched(path);
-			for origin in origins {
-				self.rank(origin, &broadcast, ranked);
-			}
-		}
+		self.under.contains_key(path) || heads(path).any(|above| self.askers.contains_key(above))
 	}
 
 	/// Apply several endpoint or scoped-grant batches together, assigning at most one
@@ -2950,6 +3331,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let batches: Vec<_> = batches.into_iter().collect();
 		for (from, changes) in &batches {
 			self.check_adopt(*from, changes)?;
+		}
+		for (_, changes) in &batches {
+			self.settle(changes);
 		}
 		let mut touched = BTreeMap::new();
 		for (from, changes) in batches {
@@ -3133,7 +3517,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						let local = giver.is_some_and(|giver| giver.port.local);
 						let tag = giver.and_then(|giver| giver.tag);
 						let source = Source { peer, tag, local };
-						self.sources.insert(broadcast.clone(), source);
+						let was = self.sources.insert(broadcast.clone(), source);
 						let (owner, other, held_owner, held_other) = match claim.marked {
 							true => (self.me_marked, self.me, held_marked, held_me),
 							false => (self.me, self.me_marked, held_me, held_marked),
@@ -3141,8 +3525,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						let need_live = held_owner != Some(&claim);
 						let need_gone = held_other.is_some();
 						if !need_live && !need_gone {
-							// The source alone moved, which a scoped neighbour must hear of.
-							self.dirty.insert(broadcast.clone());
+							if was != Some(source) {
+								// The source alone moved, which a scoped neighbour must hear of.
+								self.dirty.insert(broadcast.clone());
+							} else if let Some(log) = &mut self.log {
+								// Another way to the claim did, which only a request follows.
+								log.broadcasts.insert(broadcast.clone());
+							}
 							continue;
 						}
 						if need_live {
@@ -3654,10 +4043,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// Bring what the reader sees, and what endpoints and scoped neighbours are told, up to
 	/// date for every broadcast that may have changed.
 	fn refresh(&mut self) {
-		let dirty = std::mem::take(&mut self.dirty);
-		if let Some(log) = &mut self.log {
-			log.broadcasts.extend(dirty.iter().cloned());
-		}
+		let mut dirty = std::mem::take(&mut self.dirty);
 		let mut now: BTreeMap<I, BTreeMap<Path, Option<Shown<A>>>> = BTreeMap::new();
 		for broadcast in &dirty {
 			self.visit();
@@ -3707,15 +4093,21 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							Some(None)
 						} else {
 							self.since.insert(broadcast.clone(), since);
-							let item = was.item.clone();
+							let mut item = was.item.clone();
 							// The claims it showed: those just lost, the ones with its item
 							// first, then by precedence and claimant as an unreachable one is
 							// shown. Each neighbour is told the first it may be told.
-							let mut gone: Vec<_> =
-								(self.dropped.get(broadcast).into_iter().flatten()).cloned().collect();
+							let mut gone: Vec<_> = (self.dropped.get(broadcast).into_iter().flat_map(BTreeMap::values))
+								.cloned()
+								.collect();
 							gone.sort_by_key(|gone| {
 								(gone.claim.item != item, precedence(&gone.claim.item), gone.claimant)
 							});
+							// None has its item once a claim replaced the one it showed and went
+							// before the reader was shown that.
+							if let Some(first) = gone.first() {
+								item = first.claim.item.clone();
+							}
 							if !gone.is_empty() {
 								(self.gone.entry(path.clone()).or_default()).insert(identity.clone(), gone);
 							}
@@ -3751,10 +4143,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		for broadcast in shown.into_iter().chain(gone) {
 			self.exports(broadcast);
 		}
-		for broadcast in dirty {
-			self.ended.remove(&broadcast);
+		for broadcast in &dirty {
+			self.ended.remove(broadcast);
 		}
 		self.dropped.clear();
+		if let Some(log) = &mut self.log {
+			log.broadcasts.append(&mut dirty);
+		}
 	}
 
 	fn unwait(&mut self, broadcast: &Broadcast<I>) {
@@ -3773,26 +4168,94 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 	}
 
-	/// Tell each endpoint and scoped neighbour asking for `broadcast` what it shows there.
-	fn exports(&mut self, (path, identity): &Broadcast<I>) {
-		if self.askers.is_empty() {
-			return;
-		}
-		// A neighbour asking at or above the claim is shown it at its own path.
-		let at: Vec<N> = (ancestors(path).filter_map(|above| self.askers.get(&above)))
+	/// Tell each endpoint and scoped neighbour asking for `broadcast` what it shows there. One
+	/// asking for several prefixes below it is resolved once, and told at each only where that
+	/// changed.
+	fn exports(&mut self, broadcast: &Broadcast<I>) {
+		let (path, identity) = broadcast;
+		// A neighbour asking above the claim is shown it at its own path.
+		let above: Vec<N> = (ancestors(path).filter(|above| above != path))
+			.filter_map(|above| self.askers.get(&above))
 			.flatten()
 			.copied()
 			.collect();
-		for peer in at {
+		// One asking at or below it is shown what covers each of its prefixes.
+		let under: Vec<N> = (self.under.get(path).into_iter())
+			.flat_map(BTreeMap::keys)
+			.copied()
+			.collect();
+		if above.is_empty() && under.is_empty() {
+			return;
+		}
+		self.rank_all(broadcast);
+		for peer in above {
 			self.export(peer, path, identity);
 		}
-		// A neighbour asking below it is shown what covers its prefix.
-		let under: Vec<(Path, N)> = (below(&self.askers, path))
-			.flat_map(|(prefix, peers)| peers.iter().map(move |peer| (prefix.clone(), *peer)))
-			.collect();
-		for (prefix, peer) in under {
-			self.export(peer, &prefix, identity);
+		for peer in under {
+			self.restand(peer, path, identity);
 		}
+	}
+
+	/// What this node's reader shows of `identity` at `path` changed: resolve again what `peer`
+	/// is shown at each filing that reaches, there and below, and tell it at the prefixes
+	/// standing on each that changed.
+	fn restand(&mut self, peer: N, path: &Path, identity: &I) {
+		let filings = (self.stands.get(&peer)).and_then(|stands| stands.filings.get(identity));
+		let below = (filings.into_iter().flat_map(|filings| within_set(filings, path))).filter(|at| *at != path);
+		let filings: Vec<Path> = std::iter::once(path).chain(below).cloned().collect();
+		let mut moved: Vec<Path> = Vec::new();
+		for at in filings {
+			let shown = self.reader.get(identity.clone(), &at).is_some();
+			let now = shown.then(|| self.resolve_stand(peer, &at, identity));
+			let stands = self.stands.entry(peer).or_default();
+			let was = stands.get(&at, identity).cloned();
+			// The same, kept as it is so what was told still shares it.
+			if was == now {
+				continue;
+			}
+			match &now {
+				Some(now) => stands.insert(&at, identity, now.clone()),
+				None => stands.remove(&at, identity),
+			}
+			let quiet = match (was, &now) {
+				// Told nowhere, as where every prefix below lies nearer another filing: what has
+				// yet to be told of it is told as it stands now.
+				(Some(Some(was)), _) => Arc::strong_count(&was) == 1,
+				(_, Some(Some(_))) => false,
+				// Shown nothing there before or now, as of a claim of its own: only what stands
+				// above it reached the prefixes below before, or does now.
+				(None, _) => !ancestors(&at)
+					.rev()
+					.skip(1)
+					.any(|above| self.held_stand(peer, &above, identity)),
+				(Some(None), _) => {
+					let nearest = ancestors(&at)
+						.rev()
+						.skip(1)
+						.find(|above| self.reader.get(identity.clone(), above).is_some());
+					nearest.is_none_or(|nearest| self.resolve_stand(peer, &nearest, identity).is_none())
+				}
+			};
+			if quiet {
+				continue;
+			}
+			// In order, so only the last that moved can cover it.
+			if !moved.last().is_some_and(|above| at.has_prefix(above)) {
+				moved.push(at);
+			}
+		}
+		for at in moved {
+			let prefixes: Vec<Path> = within_set(&self.peers[&peer].asks, &at).cloned().collect();
+			for prefix in prefixes {
+				self.export(peer, &prefix, identity);
+			}
+		}
+	}
+
+	/// Whether `peer` was resolved to be shown a claim of `identity` at `at`.
+	fn held_stand(&self, peer: N, at: &Path, identity: &I) -> bool {
+		let stands = self.stands.get(&peer);
+		stands.is_some_and(|stands| matches!(stands.get(at, identity), Some(Some(_))))
 	}
 
 	/// Tell `peer` what this node shows it of `identity` at `path` now.
@@ -3800,34 +4263,40 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.visit();
 		let now = self.shown_to(peer, path, identity);
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
-		let told = state.told.get(path).and_then(|told| told.get(identity));
+		let told = state.told.get_mut(path).and_then(|told| told.get_mut(identity));
 		let existed = told.is_some();
-		if told.map(|told| &told.claim) == now.as_ref().map(|now| &now.claim) {
-			// The same claim, perhaps standing for another: nothing to say.
-			if let Some(now) = now {
-				let told = state.told.get_mut(path).and_then(|told| told.get_mut(identity));
-				*told.expect("told") = now;
-			}
-			return;
+		let (was, is) = (
+			told.as_ref().is_some_and(|told| told.broader()),
+			now.as_ref().is_some_and(Told::broader),
+		);
+		if was != is {
+			state.presented = state.presented + usize::from(is) - usize::from(was);
+			self.recounted.insert(peer);
 		}
-		let change = match now {
-			Some(now) => {
-				let claim = now.claim.clone();
-				state
-					.told
-					.entry(path.clone())
-					.or_default()
-					.insert(identity.clone(), now);
+		let change = match (told, now) {
+			(None, None) => return,
+			(Some(told), Some(now)) => {
+				// The same claim, perhaps standing for another: nothing to say.
+				let same = told.says(&now);
+				*told = now;
+				if same {
+					return;
+				}
+				Change::Live(told.claim())
+			}
+			(None, Some(now)) => {
+				let claim = now.claim();
+				(state.told.entry(path.clone()).or_default()).insert(identity.clone(), now);
 				Change::Live(claim)
 			}
-			None => {
+			(Some(_), None) => {
 				let told = state.told.get_mut(path).expect("told");
 				let gone = told.remove(identity).expect("told");
 				if told.is_empty() {
 					state.told.remove(path);
 				}
 				// It ended only if the publisher of the claim it stood for ended it.
-				match self.ended.contains(&(gone.from, identity.clone())) {
+				match self.ended.contains(&(gone.from(path).clone(), identity.clone())) {
 					true => Change::Ended,
 					false => Change::Lost,
 				}
@@ -3844,21 +4313,45 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// What `peer` is told of `identity` at `path`: what this node's reader shows of the
 	/// claim there, or at a prefix it asks for, of the most specific claim above that the
 	/// reader shows, lowered to it.
-	fn shown_to(&self, peer: N, path: &Path, identity: &I) -> Option<Told<A>> {
+	fn shown_to(&mut self, peer: N, path: &Path, identity: &I) -> Option<Told<A>> {
 		let asks = &self.peers[&peer].asks;
-		if !within_any(path, asks) {
-			return None;
+		if !asks.contains(path) {
+			// Inside a prefix, the claim filed at the path, which stands for itself.
+			if !within_any(path, asks) {
+				return None;
+			}
+			let tier = self.tier(path, identity, std::iter::once(path.clone()));
+			return self.stands(peer, identity, &tier).map(|stand| Told::Filed(stand.claim));
 		}
-		// At a prefix it asks for, the claim a request there takes, wherever its tier is
-		// filed; inside one, the claim filed at the path, which stands for itself.
-		let tier = match asks.contains(path) {
-			true => self.tier(path, identity, ancestors(path).rev()),
-			false => self.tier(path, identity, std::iter::once(path.clone())),
-		};
-		self.stands(peer, path, identity, &tier)
+		// At a prefix it asks for, the claim a request there takes, wherever its tier is filed.
+		// The claims covering the prefix rank alike at every prefix they are nearest to, since
+		// each one's Above grows by the same segments, so one resolution serves them all.
+		let nearest = (ancestors(path).rev()).find(|above| self.reader.get(identity.clone(), above).is_some())?;
+		let held = (self.stands.get(&peer)).and_then(|stands| stands.get(&nearest, identity).cloned());
+		let stand = match held {
+			Some(stand) => stand,
+			None => {
+				let stand = self.resolve_stand(peer, &nearest, identity);
+				let stands = self.stands.entry(peer).or_default();
+				stands.insert(&nearest, identity, stand.clone());
+				stand
+			}
+		}?;
+		let by = (path.parts().count() - stand.from.parts().count()) as u64;
+		Some(Told::Presented { stand, by })
 	}
 
-	/// What `peer`, told at `path`, is shown of the claims of `identity` in `tier`, if this
+	/// What `peer` is shown of `identity` at the prefixes the filing at `at` is nearest to.
+	fn resolve_stand(&mut self, peer: N, at: &Path, identity: &I) -> Stood<A> {
+		let tier = self.tier(at, identity, ancestors(at).rev());
+		// The rank of each claimant there now decides what it is told.
+		for (from, _) in &tier {
+			self.rank_all(&(from.clone(), identity.clone()));
+		}
+		self.stands(peer, identity, &tier).map(Arc::new)
+	}
+
+	/// What `peer` is shown of the claims of `identity` in `tier`, as filed, if this
 	/// node's reader shows one and it did not come from `peer`. It is the closest claim
 	/// `peer` may be told (`Self::tellable`) while one is reachable; else the claim of the tier's precedence, unavailable; else,
 	/// while the reader waits to show it offline, the claim it showed, unavailable. Never a
@@ -3866,7 +4359,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// over a marked link is never told over another, as a route is never sent, and a
 	/// neighbour reading the local view is told only this node's own claims that a local
 	/// neighbour gave it.
-	fn stands(&self, peer: N, path: &Path, identity: &I, tier: &Tier) -> Option<Told<A>> {
+	fn stands(&self, peer: N, identity: &I, tier: &Tier) -> Option<Stand<A>> {
 		let given = |origin: NodeName, from: &Path| {
 			let source = self.sources.get(&(from.clone(), identity.clone()));
 			source.filter(|_| self.is_self(origin)).copied()
@@ -3925,19 +4418,48 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		};
 		let claim = claim.exported(self.me.relay, self.stamps(origin, &claim), port.upstream)?;
-		let by = (path.parts().count() - from.parts().count()) as u64;
-		Some(Told {
-			claim: claim.lowered(by),
+		Some(Stand {
+			claim,
 			from: from.clone(),
 		})
 	}
 
+	/// `peer` asks for `prefix` from here on.
+	fn index(&mut self, prefix: &Path, peer: N) {
+		self.askers.entry(prefix.clone()).or_default().insert(peer);
+		for above in ancestors(prefix) {
+			self.visit();
+			*self.under.entry(above).or_default().entry(peer).or_default() += 1;
+		}
+	}
+
+	/// `peer` no longer asks for `prefix`: what it is shown at a filing none of its prefixes
+	/// lie below any more goes, once, however many did.
 	fn unask(&mut self, prefix: &Path, peer: N) {
 		if let Some(peers) = self.askers.get_mut(prefix) {
 			peers.remove(&peer);
 			if peers.is_empty() {
 				self.askers.remove(prefix);
-				self.rewatch(prefix, &BTreeSet::new());
+			}
+		}
+		for above in ancestors(prefix) {
+			self.visit();
+			let Some(peers) = self.under.get_mut(&above) else {
+				continue;
+			};
+			let Some(count) = peers.get_mut(&peer) else {
+				continue;
+			};
+			*count -= 1;
+			if *count > 0 {
+				continue;
+			}
+			peers.remove(&peer);
+			if peers.is_empty() {
+				self.under.remove(&above);
+			}
+			if let Some(stands) = self.stands.get_mut(&peer) {
+				stands.clear(&above);
 			}
 		}
 	}
@@ -3956,6 +4478,20 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		#[cfg(test)]
 		self.work.set(self.work.get() + count);
 	}
+}
+
+/// What `map` holds past `after`, by path and Identity, given its entries from that path on.
+fn rest<'a, I: Ord + Clone + 'a, V: 'a>(
+	map: impl Iterator<Item = (&'a Path, &'a BTreeMap<I, V>)>,
+	after: &Option<Broadcast<I>>,
+) -> impl Iterator<Item = Broadcast<I>> {
+	map.flat_map(move |(path, at)| {
+		let from = match after {
+			Some((last, identity)) if last == path => Bound::Excluded(identity),
+			_ => Bound::Unbounded,
+		};
+		(at.range((from, Bound::Unbounded))).map(move |(identity, _)| (path.clone(), identity.clone()))
+	})
 }
 
 /// Whether the rule could have built `changes`: no chain past the longest path, and no
@@ -4123,6 +4659,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			history,
 			forgets,
 			checked: _,
+			under: _,
+			stands: _,
+			recounted: _,
 		} = self;
 		// A deadline counts by how far off it is; one due counts as zero.
 		let waiting: BTreeMap<&Broadcast<I>, Duration> = (waiting.iter())
@@ -4161,6 +4700,22 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		copies
+	}
+
+	/// What `peer` is told of `identity` at `path` and where that is filed, resolved for it
+	/// alone rather than shared with its other prefixes.
+	fn shown_afresh(&self, peer: N, path: &Path, identity: &I) -> Option<(Claim<A>, Path)> {
+		let asks = &self.peers[&peer].asks;
+		if !within_any(path, asks) {
+			return None;
+		}
+		let tier = match asks.contains(path) {
+			true => self.tier(path, identity, ancestors(path).rev()),
+			false => self.tier(path, identity, std::iter::once(path.clone())),
+		};
+		let Stand { claim, from } = self.stands(peer, identity, &tier)?;
+		let by = (path.parts().count() - from.parts().count()) as u64;
+		Some((claim.lowered(by), from))
 	}
 
 	/// Rebuild every index from what it indexes, and compare.
@@ -4274,6 +4829,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		assert_eq!(self.copies, self.live_copies(), "live copies");
 		assert_eq!(self.askers, askers, "askers");
+		let mut under: BTreeMap<Path, BTreeMap<N, usize>> = BTreeMap::new();
+		for (prefix, peers) in &askers {
+			for above in ancestors(prefix) {
+				let count = under.entry(above).or_default();
+				peers.iter().for_each(|peer| *count.entry(*peer).or_default() += 1);
+			}
+		}
+		assert_eq!(self.under, under, "askers below");
 		let mut claimants: BTreeMap<Path, BTreeMap<I, BTreeSet<NodeName>>> = BTreeMap::new();
 		for (origin, known) in &self.known {
 			for (path, identity) in known.items.keys() {
@@ -4281,21 +4844,38 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				claims.entry(identity.clone()).or_default().insert(*origin);
 			}
 		}
-		let mut ranked: BTreeMap<NodeName, BTreeSet<Broadcast<I>>> = BTreeMap::new();
+		assert_eq!(self.claimants, claimants, "claimants");
+		// Every broadcast a claimant's rank decides is ranked, and only ones it claims are.
+		let ranked = |broadcast: &Broadcast<I>, origin: &NodeName| {
+			(self.ranked.get(origin)).is_some_and(|ranked| ranked.contains(broadcast))
+		};
 		for (path, claims) in &claimants {
 			for (identity, origins) in claims {
-				if origins.len() >= 2 || self.watched(path) {
-					for origin in origins {
-						ranked
-							.entry(*origin)
-							.or_default()
-							.insert((path.clone(), identity.clone()));
-					}
+				let broadcast = (path.clone(), identity.clone());
+				let told = (self.peers.values()).any(|state| {
+					let filed = state.told.get(path).and_then(|told| told.get(identity));
+					// What an edit moved off it goes without being told again.
+					matches!(filed, Some(Told::Filed(_))) && within_any(path, &state.asks)
+				});
+				let stands = (self.stands.values()).any(|stands| {
+					(stands.at.values().filter_map(|at| at.get(identity)?.as_ref())).any(|stand| stand.from == *path)
+				});
+				if told || stands || origins.len() >= 2 {
+					assert!(
+						origins.iter().all(|origin| ranked(&broadcast, origin)),
+						"unranked {broadcast:?}"
+					);
 				}
 			}
 		}
-		assert_eq!(self.claimants, claimants, "claimants");
-		assert_eq!(self.ranked, ranked, "ranked claims");
+		for (origin, ranked) in &self.ranked {
+			assert!(!ranked.is_empty(), "ranked claims");
+			let known = self.known.get(origin).map(|known| &known.items);
+			assert!(
+				(ranked.iter()).all(|broadcast| known.is_some_and(|known| known.contains_key(broadcast))),
+				"ranked claims"
+			);
+		}
 		// Rebuilt with what the work count leaves out.
 		let work = self.work.get();
 		// Each endpoint and scoped neighbour was told what it is shown now, as one that just
@@ -4312,7 +4892,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			if state.routing().is_some() {
 				continue;
 			}
-			let mut told: BTreeMap<Path, BTreeMap<I, Told<A>>> = BTreeMap::new();
+			let mut told: BTreeMap<Path, BTreeMap<I, (Claim<A>, Path)>> = BTreeMap::new();
 			for prefix in &state.asks {
 				let mut shown: BTreeSet<Broadcast<I>> = inside(&self.claimants, prefix).collect();
 				shown.extend(inside(&self.gone, prefix));
@@ -4326,12 +4906,57 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					);
 				}
 				for (path, identity) in shown {
-					if let Some(now) = self.shown_to(*peer, &path, &identity) {
+					if let Some(now) = self.shown_afresh(*peer, &path, &identity) {
 						told.entry(path).or_default().insert(identity, now);
 					}
 				}
 			}
-			assert_eq!(state.told, told, "what {peer:?} was told");
+			let mut was: BTreeMap<Path, BTreeMap<I, (Claim<A>, Path)>> = BTreeMap::new();
+			for (path, claims) in &state.told {
+				assert!(!claims.is_empty(), "told");
+				let claims = claims.iter();
+				let claims = claims.map(|(id, told)| (id.clone(), (told.claim(), told.from(path).clone())));
+				was.insert(path.clone(), claims.collect());
+			}
+			if !state.backlog.is_empty() {
+				// Whatever it was told so far stands, except where an edit in place moved a prefix
+				// and has yet to tell it so.
+				let settled = |path: &Path| {
+					within_any(path, &state.asks)
+						&& !(state.backlog.fills.iter()).any(|fill| match fill.pass {
+							Pass::Shed => path.has_prefix(&fill.prefix),
+							Pass::Inside | Pass::Above => *path == fill.prefix,
+						})
+				};
+				for (path, claims) in was.iter().filter(|(path, _)| settled(path)) {
+					for (identity, was) in claims {
+						let now = told.get(path).and_then(|told| told.get(identity));
+						assert_eq!(Some(was), now, "what {peer:?} was told at {path}");
+					}
+				}
+				continue;
+			}
+			assert_eq!(was, told, "what {peer:?} was told");
+			let broader = (state.told.values().flat_map(BTreeMap::values)).filter(|told| told.broader());
+			assert_eq!(
+				state.presented,
+				broader.count(),
+				"what {peer:?} is told above its prefixes"
+			);
+		}
+		for (peer, stands) in &self.stands {
+			let mut filings: BTreeMap<I, BTreeSet<Path>> = BTreeMap::new();
+			for (at, stands) in &stands.at {
+				assert!(!stands.is_empty(), "stands");
+				assert!(self.under[at].contains_key(peer), "{peer:?} asks for nothing at {at}");
+				for (identity, stand) in stands {
+					filings.entry(identity.clone()).or_default().insert(at.clone());
+					let tier = self.tier(at, identity, ancestors(at).rev());
+					let now = self.stands(*peer, identity, &tier);
+					assert_eq!(stand.as_deref(), now.as_ref(), "what stands at {at} for {peer:?}");
+				}
+			}
+			assert_eq!(stands.filings, filings, "where {peer:?}'s stands are");
 		}
 		let origins: BTreeSet<&NodeName> = self.heard.keys().chain(self.ways.keys()).collect();
 		for origin in origins {

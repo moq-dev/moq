@@ -88,7 +88,7 @@ send_window = 67108864
 # ping_interval = "500ms"            # Notice quiet peer links sooner without probing every viewer.
 ```
 
-Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`. An announcement above several prefixes the session may publish counts once for each. Exceeding `tracks` fails that track listing alone without closing the session. A subscription that takes the session past `ranges` is refused with `NOT_SUPPORTED`, and the session stays open. Peers have no `ranges` limit.
+Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQUESTS`. An announcement above several prefixes the session may publish counts once for each, and so does one the relay sends above several prefixes the session asked for. Exceeding `tracks` fails that track listing alone without closing the session. A subscription that takes the session past `ranges` is refused with `NOT_SUPPORTED`, and the session stays open. Peers have no `ranges` limit.
 
 ## \[runtime]
 

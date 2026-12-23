@@ -147,7 +147,8 @@ impl Turnover {
 			None
 		};
 		{
-			let state = node.lock();
+			let mut state = node.lock();
+			state.catch_up();
 			let best = state.router.best(id(7));
 			let stale = self.trace.contains(&Stale) && !self.trace.contains(&Fresh);
 			let expected = if new_up && (!old_up || stale) {

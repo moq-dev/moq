@@ -416,14 +416,14 @@ fn a_relay_announces_what_its_clients_give_it() {
 	router.recv(20, Msg::Ask(ask)).unwrap();
 	open_mesh(&mut router, 2);
 	router.follow();
-	let told = |router: &R| {
+	let told = |router: &mut R| {
 		let told = router.shown_to(20, &p(ROOM), &IDENTITY)?;
-		Some(told.claim.chain.iter().map(|id| id.get()).collect::<Vec<_>>())
+		Some(told.claim().chain.iter().map(|id| id.get()).collect::<Vec<_>>())
 	};
 
 	give(&mut router, 10, ROOM, copy(ROOM, &[PUBLISHER, 8]));
 	assert_eq!(own_chain(&router, ROOM), Some(vec![1, PUBLISHER, 8]));
-	assert_eq!(told(&router), Some(vec![1, PUBLISHER, 8]));
+	assert_eq!(told(&mut router), Some(vec![1, PUBLISHER, 8]));
 
 	assert_eq!(router.changes().looped, 0);
 	give(&mut router, 10, ROOM, copy(ROOM, &[PUBLISHER, 1]));
@@ -431,7 +431,7 @@ fn a_relay_announces_what_its_clients_give_it() {
 	let longest: Vec<u64> = (100..).take(MAX_HOPS - 2).collect();
 	give(&mut router, 10, ROOM, copy(ROOM, &longest));
 	assert_eq!(own_chain(&router, ROOM).unwrap().len(), MAX_HOPS - 1);
-	assert!(told(&router).is_some(), "told on at that length");
+	assert!(told(&mut router).is_some(), "told on at that length");
 	let longer: Vec<u64> = (100..).take(MAX_HOPS - 1).collect();
 	give(&mut router, 10, ROOM, copy(ROOM, &longer));
 	assert_eq!(
@@ -442,7 +442,7 @@ fn a_relay_announces_what_its_clients_give_it() {
 
 	// One that came back is told as the loop it is.
 	tell(&mut router, 2, ROOM, copy(ROOM, &[1, PUBLISHER, 8, 2]));
-	let told = told(&router).unwrap();
+	let told = told(&mut router).unwrap();
 	assert_eq!(told, [1, PUBLISHER, 8, 2, 1]);
 }
 

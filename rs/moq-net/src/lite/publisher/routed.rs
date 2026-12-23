@@ -44,6 +44,7 @@ use crate::{
 		node::{self, Change, Claim, Msg},
 		relay,
 	},
+	session::{Slot, Slots},
 	stats::{self, RouteClose, Withdrawal},
 	util::{Few, shrink},
 };
@@ -71,6 +72,8 @@ struct Mount {
 	syncing: usize,
 	/// What it holds back until then.
 	holds: Holds,
+	/// How many claims broader than what the stream reads the node tells it.
+	charge: Slot,
 }
 
 /// What a mount's initial set holds back.
@@ -301,6 +304,11 @@ pub(in crate::lite) struct Answer {
 	allowed: crate::auth::Members,
 	/// The session's key on the node.
 	main: Arc<node::Stream>,
+	/// The announcements the session may make this side hold.
+	announces: Slots,
+	/// How many claims broader than what the session's key reads the node tells it, one counted
+	/// once for each such read.
+	charge: Slot,
 	/// The peer forwards and is trusted with the whole tree: it is sent routes.
 	routing: bool,
 	mounts: BTreeMap<Source, Mount>,
@@ -371,11 +379,13 @@ pub(in crate::lite) struct Answer {
 
 impl Answer {
 	/// Answer the peer from `origin` through the session's key `main` on its node. With
-	/// `routing`, the peer forwards and is trusted with the whole tree.
+	/// `routing`, the peer forwards and is trusted with the whole tree. A claim it is told above
+	/// several of its prefixes takes one of `announces` for each.
 	pub(in crate::lite) fn new(
 		origin: Arc<origin::Consumer>,
 		auth: crate::auth::Link,
 		main: Arc<node::Stream>,
+		announces: Slots,
 		routing: bool,
 	) -> Self {
 		// Start from the grant the setup token earns, so the initial set never
@@ -402,6 +412,8 @@ impl Answer {
 			answering: false,
 			regranting: None,
 			main,
+			charge: announces.empty(),
+			announces,
 			routing,
 			mounts: BTreeMap::new(),
 			mounted: BTreeMap::new(),
@@ -696,6 +708,18 @@ impl Answer {
 			&& self.permit.limit.matches("")
 	}
 
+	/// Charge the session for what its prefixes make the node hold, however slowly it reads:
+	/// [`Error::TooManyRequests`] past its limit.
+	pub(in crate::lite) fn poll_charge(&mut self, waiter: &kio::Waiter) -> Result<(), Error> {
+		let mounts = (self.mounts.values_mut()).map(|mount| (&mount.stream, &mut mount.charge));
+		for (stream, charge) in std::iter::once((&*self.main, &mut self.charge)).chain(mounts) {
+			while let Poll::Ready(count) = stream.poll_presented(charge.count(), waiter) {
+				charge.resize(&self.announces, count)?;
+			}
+		}
+		Ok(())
+	}
+
 	/// Send one thing a mount queued, if any has.
 	pub(in crate::lite) fn poll_mounts(
 		&mut self,
@@ -959,6 +983,7 @@ impl Answer {
 			reads,
 			syncing,
 			holds,
+			charge: self.announces.empty(),
 		};
 		self.mounts.insert(source, mount);
 		self.mounted.entry(id).or_default().insert(source);
@@ -1465,7 +1490,7 @@ impl Answer {
 			role: relay::Role::Scoped(Vec::new()),
 		};
 		let main = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
-		Self::new(Arc::new(origin), auth, Arc::new(main), false)
+		Self::new(Arc::new(origin), auth, Arc::new(main), Slots::default(), false)
 	}
 
 	/// Send everything the node queued for the peer.
@@ -1473,6 +1498,7 @@ impl Answer {
 		let waiter = kio::Waiter::noop();
 		self.main.flush();
 		loop {
+			self.poll_charge(&waiter)?;
 			if let Poll::Ready(res) = self.poll_limited(writer, &waiter) {
 				res?;
 			}

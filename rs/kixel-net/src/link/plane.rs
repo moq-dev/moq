@@ -96,6 +96,8 @@ struct Running {
 	rights: Rights,
 	answer: Answer,
 	heard: Heard,
+	/// How many claims broader than one of its prefixes the peer is told, as charged to it.
+	presented: usize,
 	/// Messages for the peer the writer has yet to take.
 	out: Vec<Route>,
 	/// When the peer counts as no longer reading, and what it had read when that was set.
@@ -145,6 +147,7 @@ impl<S: Session> Plane<S> {
 	fn off(&mut self, usage: &mut Usage) {
 		if let Phase::Running(running) = &mut self.phase {
 			running.heard.clear(usage);
+			usage.release_presented(std::mem::take(&mut running.presented));
 		}
 		self.phase = Phase::Off;
 		if let Sending::Open(writer) = &mut self.sending {
@@ -283,6 +286,7 @@ impl<S: Session> Plane<S> {
 			rights: link.rights.clone(),
 			answer: Answer::new(routing, link.rights.regions(service)),
 			heard: Heard::new(routing, allowed, priority, attach.hidden),
+			presented: 0,
 			out: Vec::new(),
 			stall: None,
 			budget: kio::coop::Budget::new(64),
@@ -351,6 +355,10 @@ impl Running {
 			self.answer.permit(&self.stream, regions, &mut self.out)?;
 		}
 		loop {
+			while let Poll::Ready(now) = self.stream.poll_broader(self.presented, waiter) {
+				let was = std::mem::replace(&mut self.presented, now);
+				usage.present(link.limits, was, now)?;
+			}
 			let yielded = match self.poll_send(link, writer, waiter)? {
 				Sent::Stopped(over) => return Ok(Some(Over::Stopped(over))),
 				Sent::Yielded => true,

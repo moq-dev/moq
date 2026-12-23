@@ -314,6 +314,7 @@ impl RouteStream {
 			self.publish.origin.clone(),
 			self.publish.auth.clone(),
 			main,
+			subscriber.announces.clone(),
 			routing.is_some(),
 		);
 		// A routing peer is sent everything and sends anything, so neither grant may
@@ -397,6 +398,7 @@ impl Running {
 		// read whether or not it reads this side's, so two peers that both fell behind
 		// never wait on each other.
 		loop {
+			self.answer.poll_charge(waiter)?;
 			if let Poll::Ready(Err(err)) = self.poll_send(subscriber, publish, waiter) {
 				return Poll::Ready(Err(err));
 			}

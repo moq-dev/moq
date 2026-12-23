@@ -61,11 +61,22 @@ pub fn below_except<'a, V>(
 	prefix: &Path,
 	skips: &'a BTreeSet<Path>,
 ) -> impl Iterator<Item = (&'a Path, &'a V)> + 'a {
+	below_except_from(map, prefix, skips, None)
+}
+
+/// [`below_except`], from the path `from` below `prefix` on.
+fn below_except_from<'a, V>(
+	map: &'a BTreeMap<Path, V>,
+	prefix: &Path,
+	skips: &'a BTreeSet<Path>,
+	from: Option<&Path>,
+) -> impl Iterator<Item = (&'a Path, &'a V)> + 'a {
 	let range = Descendants::new(prefix);
 	let bounds = (range.start_bound(), range.end_bound());
 	// Without a skip strictly below `prefix`, it is one walk of the range.
 	let skipping = skips.range::<str, _>(bounds).next().is_some();
-	let mut entries = map.range::<str, _>(bounds);
+	let start = from.map_or(bounds.0, |from| Bound::Included(from.as_str()));
+	let mut entries = map.range::<str, _>((start, bounds.1));
 	let end = range.end_bound().map(str::to_string);
 	// The heads of a path below `prefix` that lie strictly below it.
 	let depth = prefix.parts().count() + 1;
@@ -93,16 +104,20 @@ pub fn below_except<'a, V>(
 /// or no longer does, while it asks for `other` on the other side of that change: past each
 /// subtree strictly below one of `other`, which both sides read alike. One of `other` above
 /// `region` leaves only `region` itself, and `region` itself leaves nothing.
+///
+/// With `from`, one of those paths, it starts there, whether or not `map` still has it.
 pub(crate) fn reshaped<'a, V>(
 	map: &'a BTreeMap<Path, V>,
 	region: &'a Path,
 	other: &'a BTreeSet<Path>,
+	from: Option<&Path>,
 ) -> impl Iterator<Item = (&'a Path, &'a V)> + 'a {
 	let covering = heads(region).find(|head| other.contains(*head));
-	let at = (covering != Some(region.as_str()))
+	let from = from.filter(|from| *from != region);
+	let at = (covering != Some(region.as_str()) && from.is_none())
 		.then(|| map.get_key_value(region))
 		.flatten();
-	let inside = covering.is_none().then(|| below_except(map, region, other));
+	let inside = covering.is_none().then(|| below_except_from(map, region, other, from));
 	at.into_iter().chain(inside.into_iter().flatten())
 }
 

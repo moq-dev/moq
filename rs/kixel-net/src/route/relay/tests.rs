@@ -2428,4 +2428,5 @@ fn a_reshape_costs_what_moves_not_what_stays() {
 }
 
 mod copies;
+mod exports;
 mod limits;

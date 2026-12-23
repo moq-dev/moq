@@ -437,6 +437,32 @@ fn a_peer_past_its_limits_loses_the_link() {
 	}
 }
 
+/// A claim this end tells above several of the peer's prefixes counts once for each against the
+/// peer's limit, until the prefix or the claim goes.
+#[test]
+fn claims_told_above_prefixes_count_against_the_peer() {
+	let router = Node::origin(node(1), true, kio::clock::Deadlines::new(Instant::now()));
+	let own = |change| router.own(Default::default(), (path("a"), "i".parse().unwrap()), change);
+	own(crate::route::node::Change::Live(attrs()));
+	let (mut victim, mut route) = Victim::edge(|config| {
+		(config.with_service(Service::Moq, Attach::new(router.clone()))).with_limits(Limits {
+			claims: 4,
+			..Limits::default()
+		})
+	});
+	let mut request = |victim: &mut Victim, remove: Vec<u64>, add: std::ops::Range<usize>| {
+		let add = add.map(|i| (path(&format!("a/{i}")), false)).collect();
+		send(&mut route, &Route::Request { remove, add });
+		victim.poll()
+	};
+	request(&mut victim, vec![], 0..4).unwrap();
+	request(&mut victim, vec![0, 1], 4..6).unwrap();
+	own(crate::route::node::Change::Ended);
+	request(&mut victim, vec![], 6..10).unwrap();
+	own(crate::route::node::Change::Live(attrs()));
+	assert!(matches!(victim.poll(), Err(Error::TooMany(_))));
+}
+
 /// A claim outside the grant is no violation, since it may have crossed the grant's change: it
 /// waits for one that covers it.
 #[test]

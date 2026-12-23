@@ -770,7 +770,8 @@ pub struct Presence {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub transmitted_bytes: Option<u64>,
 	/// The most broadcasts (moq-transport: namespaces) any one session has held announced
-	/// to us at once.
+	/// to us at once, with those we announce above the prefixes it asks for, as
+	/// [`Limits::announces`](crate::session::Limits::announces) counts them.
 	pub announces_peak: u64,
 	/// The most subscriptions any one session has held on our broadcasts at once.
 	pub subscriptions_peak: u64,
