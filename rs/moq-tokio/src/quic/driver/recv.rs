@@ -462,11 +462,11 @@ impl Drop for Stream {
 		let Some(mut conn) = reader.conn.state.lock_for_drop() else {
 			return;
 		};
-		if reader.end != End::Reading || conn.is_lost() {
+		if reader.end != End::Reading {
 			return;
 		}
 
-		// Fails harmlessly once the stream is gone.
+		// Frees the unread data, on a lost connection too. Fails harmlessly once the stream is gone.
 		let _ = conn.inner.recv_stream(reader.id).stop(reader.drop_stop);
 	}
 }

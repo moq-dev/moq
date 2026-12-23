@@ -2000,6 +2000,18 @@ impl StreamsState {
 		transmit
 	}
 
+	/// Free every receive half, accepted or not, without the per-stream work of a stop: the
+	/// connection is closed, so neither the peer nor a reader hears of any
+	#[cfg(feature = "_quiesce")]
+	pub(crate) fn discard_unread(&mut self) {
+		self.recv = FxHashMap::default();
+		self.unlooked = FxHashSet::default();
+		self.ranks = BTreeSet::new();
+		self.skipped = Default::default();
+		self.next_reported_remote = self.next_remote;
+		(self.held, self.evicted_held) = (0, 0);
+	}
+
 	pub(super) fn max_send_data(&self, id: StreamId) -> VarInt {
 		let remote = self.side != id.initiator();
 		match id.dir() {

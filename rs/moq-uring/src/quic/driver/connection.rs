@@ -159,8 +159,18 @@ impl Inner {
 	pub(crate) fn release(&self) {
 		let handles = self.handles.get() - 1;
 		self.handles.set(handles);
-		if handles == 0 && !self.conn.borrow().is_closed() {
-			self.close_code(0, "");
+		if handles == 0 {
+			if !self.conn.borrow().is_closed() {
+				self.close_code(0, "");
+			}
+			self.discard_unclaimed();
+		}
+	}
+
+	/// Drop what a closed connection still holds for its handles, unless one is left to read it.
+	fn discard_unclaimed(&self) {
+		if self.handles.get() == 0 {
+			self.conn.borrow_mut().discard_unread();
 		}
 	}
 
@@ -488,6 +498,7 @@ impl Drop for EstablishGuard {
 	fn drop(&mut self) {
 		if let Some(shared) = self.shared.take() {
 			shared.close_code(0, "QUIC handshake abandoned");
+			shared.discard_unclaimed();
 		}
 	}
 }
@@ -522,7 +533,10 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 	})
 	.await;
 	guard.shared = None;
-	result?;
+	if let Err(err) = result {
+		shared.discard_unclaimed();
+		return Err(err);
+	}
 	Ok(handle(shared, deadline))
 }
 
@@ -1005,6 +1019,8 @@ pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &kuic::connection::
 
 #[cfg(test)]
 mod invariants;
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

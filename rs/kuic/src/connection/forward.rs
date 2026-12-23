@@ -302,6 +302,16 @@ impl Connection {
 		route!(&mut self.inner, c => c.abandon_quiesce(code, keep))
 	}
 
+	/// Drop every stream and datagram the application has not read, once the connection is closed
+	/// and no reader is left; does nothing before the close
+	///
+	/// Behind the private `_quiesce` feature, like [`Self::poll_quiesce`]: only a driver knows
+	/// its last handle went.
+	#[cfg(feature = "_quiesce")]
+	pub fn discard_unread(&mut self) {
+		route!(&mut self.inner, c => c.discard_unread())
+	}
+
 	/// Provide control over streams
 	#[must_use]
 	pub fn recv_stream(&mut self, id: StreamId) -> recv::Stream<'_> {

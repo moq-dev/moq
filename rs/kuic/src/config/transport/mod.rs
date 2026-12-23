@@ -74,6 +74,9 @@ pub struct Config {
 	/// millisecond and fit a QUIC varint in milliseconds, since the wire's zero means none. Defaults to 30 seconds, as
 	/// RFC 9308 section 3.2 recommends.
 	///
+	/// An established connection's closing period lasts no longer than this either, or than
+	/// [`handshake_timeout`](Self::handshake_timeout) with no idle timeout.
+	///
 	/// **WARNING**: If a peer or its network path malfunctions or acts maliciously, an infinite
 	/// idle timeout can result in permanently hung futures!
 	pub idle_timeout: Option<Duration>,
@@ -85,7 +88,8 @@ pub struct Config {
 	/// after a single probe. It applies whether the idle timeout is shorter, longer, or disabled,
 	/// and whatever idle timeout the peer advertises. Defaults to 30 seconds, the default idle
 	/// timeout: under heavy loss a client backs its probes off past 10 seconds, and a half-open
-	/// handshake costs no more than an idle connection.
+	/// handshake costs no more than an idle connection. No probe timeout extends it, and a
+	/// connection closed before its handshake completes is forgotten within it too.
 	pub handshake_timeout: Duration,
 
 	/// Whether to implement fair queuing for send streams having the same priority, on by default

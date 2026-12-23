@@ -23,7 +23,8 @@ lab = ["kongest/lab"]
 
 # Exposes `Connection::poll_quiesce` and `abandon_quiesce`, the wait moq-tokio's and
 # moq-uring's WebTransport closes make to avoid a Chromium crash. Private: the leading `_`
-# keeps it out of the API diff, and any release may remove it with that workaround.
+# keeps it out of the API diff, and any release may remove it with that workaround. Also
+# `discard_unread`, which only those drivers can call, as only they count the handles.
 _quiesce = []
 
 # Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections

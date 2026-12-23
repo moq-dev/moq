@@ -45,6 +45,7 @@ mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
 mod assembler;
+use assembler::Assembler;
 
 mod bandwidth_probe;
 use bandwidth_probe::BandwidthProbe;
@@ -559,6 +560,14 @@ impl<R: Route> Conn<R> {
 	#[cfg(feature = "_quiesce")]
 	pub fn abandon_quiesce(&mut self, code: VarInt, keep: &[StreamId]) {
 		self.quiesce_abandon(code, keep)
+	}
+
+	#[cfg(feature = "_quiesce")]
+	pub fn discard_unread(&mut self) {
+		if self.state.is_closed() {
+			self.datagrams = DatagramState::default();
+			self.streams.discard_unread();
+		}
 	}
 
 	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
@@ -3236,12 +3245,16 @@ impl<R: Route> Conn<R> {
 
 	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
 		let timeout = match self.state.phase() {
+			// This end's own bound, taken as configured
 			Phase::Handshake(_) => Some(self.config.handshake_timeout),
-			Phase::Established => self.idle_timeout,
+			// At least three probe timeouts, so a lost probe can be repaired (RFC 9000 section 10.1)
+			Phase::Established => self
+				.idle_timeout
+				.map(|timeout| cmp::max(timeout, 3 * self.max_pto(space))),
 			Phase::Closed { .. } | Phase::Draining { .. } | Phase::Drained => None,
 		};
 		// A deadline too far out to represent never fires.
-		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
+		let deadline = timeout.and_then(|timeout| now.checked_add(timeout));
 		match deadline {
 			Some(deadline) => self.timers.set(Timer::Idle, deadline),
 			None => self.timers.stop(Timer::Idle),
@@ -6038,11 +6051,26 @@ impl<R: Route> Conn<R> {
 			self.timers.stop(timer);
 		}
 		self.paths.for_each_mut(Path::stop_timers);
+		// Only this connection read these, and a closed one reads nothing but a close. What the
+		// application reads stays until it lets go.
+		self.undecryptable = Vec::new();
+		self.early_1rtt = Vec::new();
+		for space in SpaceId::iter() {
+			if let Some(space) = self.spaces.get_mut(space) {
+				space.crypto_stream = Assembler::new();
+			}
+		}
 	}
 
+	/// Bound the closing period: three probe timeouts (RFC 9000 section 10.2), but no longer than
+	/// this end's own timeout for a silent peer
 	fn set_close_timer(&mut self, now: Instant) {
-		self.timers
-			.set(Timer::Close, now.saturating_add(3 * self.max_pto(self.highest_space)));
+		let limit = match self.streams.waits.is_connected() {
+			true => self.config.idle_timeout.unwrap_or(self.config.handshake_timeout),
+			false => self.config.handshake_timeout,
+		};
+		let period = cmp::min(3 * self.max_pto(self.highest_space), limit);
+		self.timers.set(Timer::Close, now.saturating_add(period));
 	}
 
 	/// Handle transport parameters received from the peer
