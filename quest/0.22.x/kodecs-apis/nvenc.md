@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq#13220](https://github.com/moq-dev/moq/issues/13220) - tracking issue for adopting redesigned kodecs APIs
 - [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449) - upstream API redesign plan
-- [Name NVENC's minimum size in Error::BelowMinimum](/quest/0.22.x/nvenc-minimum-size.md) - touches `rs/moq-video/src/encode/backend/nvenc.rs` loader checks
+- [Name NVENC's minimum size in Error::BelowMinimum](/quest/parked/nvenc-minimum-size.md) - touches `rs/moq-video/src/encode/backend/nvenc.rs` loader checks

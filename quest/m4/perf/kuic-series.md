@@ -48,7 +48,7 @@ What exists, to build on and not beside:
 - **Instructions, per landing and per batch.**
   [kuic's landing count](/bench/README.md#kuic) counts each
   landing that can move kuic against its parent, and
-  [the batch count](/quest/0.22.0/landing-counts/batch-count.md) counts every
+  [the batch count](/quest/0.24/batch-count.md) counts every
   other crate's range, and kuic for landings the landing count missed, and
   bisects it.
   Their counts repeat at any load, `--jobs`, or checkout path. Nothing here

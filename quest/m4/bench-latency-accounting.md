@@ -17,10 +17,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Relay fast-path spike](/quest/0.22.x/relay-fast-path-spike.md) - evaluates `video-heavy` delta-frame latency
-
 ## Closes
 
 - [#10328](https://github.com/moq-dev/moq/issues/10328)

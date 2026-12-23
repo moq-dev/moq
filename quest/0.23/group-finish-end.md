@@ -19,6 +19,8 @@ Decided 2026-12-21 (maintainer, `/quest-plan` following [moq-dev/moq#11202](http
 
 Decided 2026-12-21 (maintainer, repository audit): ✅ replace Rust's `group::Producer::abort()` with dropping the writer, which takes the non-evicting semantics above, and expose no way to cancel a group's readers (rejected: dropping still cancels while `abort()` keeps frames; an explicit cancel in every language). Below, `abort()` means dropping in Rust and the explicit call elsewhere.
 
+Note 2026-12-22 (maintainer, 0.22 release audit): for snapshots read whole (catalogs, TS SI tables, thumbnails), we do not need to hold them open until the next snapshot; consider a frame duration or max group duration on snapshots instead of inventing a separate "complete, next start unknown" API.
+
 Steps:
 
 1. **Redesign giving up a group in `moq-net` (and mirror in `js/net`)**:

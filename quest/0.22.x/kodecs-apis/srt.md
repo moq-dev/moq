@@ -4,7 +4,7 @@
 
 `moq-srt` runs on `kodecs-srt`'s redesigned `Listener` and `Connection` API (replacing the 0.6 `caller`, `MultiplexListener`, `DuplexConnection`, `packet`, `settings`, and `options` modules), deleting MoQ's own dial retry and timeout loop, `on_peer_idle_timeout` abort workaround, `ListenerTask` action/session bookkeeping, and manual local address tracking, with no change to `moq-srt`'s public API or SRT wire behavior.
 
-Non-goals: new SRT features, public API changes, or changing SRT pacing/GSO batching (handled separately in [Coarsen moq-srt playback pacing and send with GSO](/quest/0.22.x/srt-playback-pacing-and-gso.md)).
+Non-goals: new SRT features, public API changes, or changing SRT pacing/GSO batching (handled separately in [Coarsen moq-srt playback pacing and send with GSO](/quest/0.24/srt-playback-pacing-and-gso.md)).
 
 ## Plan
 
@@ -29,4 +29,4 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq#13220](https://github.com/moq-dev/moq/issues/13220) - tracking issue for adopting redesigned kodecs APIs
 - [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449) - upstream API redesign plan
-- [Coarsen moq-srt playback pacing and send with GSO](/quest/0.22.x/srt-playback-pacing-and-gso.md) - shares `rs/moq-srt/src/srt.rs`
+- [Coarsen moq-srt playback pacing and send with GSO](/quest/0.24/srt-playback-pacing-and-gso.md) - shares `rs/moq-srt/src/srt.rs`

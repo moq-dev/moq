@@ -33,7 +33,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13117](https://github.com/moq-dev/moq/issues/13117)
-
-## Related
-
-- [One logical track per front spike](/quest/0.22.0/failover-one-track-spike.md) - draft PR #13065 proposes deleting resume/reader.rs while keeping recover.rs

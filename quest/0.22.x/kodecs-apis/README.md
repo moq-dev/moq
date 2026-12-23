@@ -25,7 +25,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449) - upstream plan for the redesigned kodecs crate APIs
-- [moq-video's PipeWire on kodecs](/quest/0.22.x/video-pipewire-kodecs.md) - adopts redesigned `kodecs-pipewire` for video capture
-- [Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md) - adopts redesigned `kodecs-pipewire` for Linux audio
-- [Take kodecs-rtmp events without names](/quest/0.22.x/oss-scan/rtmp-names-bump.md) - adopts `kodecs-rtmp`'s event-name and exact-metadata release
-- [Coarsen moq-srt playback pacing and send with GSO](/quest/0.22.x/srt-playback-pacing-and-gso.md) - waits on `moq-dev/kodecs#448`
+- [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md) - adopts redesigned `kodecs-pipewire` for video capture
+- [Linux audio off cpal](/quest/parked/cpal-alsa-runtime.md) - adopts redesigned `kodecs-pipewire` for Linux audio
+- [Take kodecs-rtmp events without names](/quest/parked/rtmp-names-bump.md) - adopts `kodecs-rtmp`'s event-name and exact-metadata release
+- [Coarsen moq-srt playback pacing and send with GSO](/quest/0.24/srt-playback-pacing-and-gso.md) - waits on `moq-dev/kodecs#448`

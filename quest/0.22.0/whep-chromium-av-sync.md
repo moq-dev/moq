@@ -8,7 +8,7 @@ Non-goals: `@moq/watch` A/V sync, other browsers, a general WebRTC pacing rewrit
 
 ## Plan
 
-Decided 2026-12-22 (afk, `/quest-afk` on `/quest-import` of [moq-dev/moq#13137](https://github.com/moq-dev/moq/issues/13137)): ✅ plan as a diagnose-then-fix quest blocked on [moq-dev/moq#13123](https://github.com/moq-dev/moq/pull/13123) merging its `whep-sync.ts` harness (rejected: leaving `#13137` open unscheduled until someone diagnoses the root cause offline).
+Decided 2026-12-22 (afk, `/quest-afk` on `/quest-import` of [moq-dev/moq#13137](https://github.com/moq-dev/moq/issues/13137)): ✅ plan as a diagnose-then-fix quest ([moq-dev/moq#13123](https://github.com/moq-dev/moq/pull/13123) has merged its `whep-sync.ts` harness onto `main`; rejected: leaving `#13137` open unscheduled until someone diagnoses the root cause offline).
 
 **Verified baseline and current state:**
 
@@ -26,10 +26,6 @@ Decided 2026-12-22 (afk, `/quest-afk` on `/quest-import` of [moq-dev/moq#13137](
 4. **Enforce and cover**: tighten `LATE` in `test/interop/clients/js/whep-sync.ts` from `185` ms to `125` ms so `just test transcode rtmp-whep` gates the BT.1359-1 noticeability threshold, and add a deterministic unit or integration test reproducing the root cause found.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#13123](https://github.com/moq-dev/moq/pull/13123) merges so `just test transcode rtmp-whep` and `test/interop/clients/js/whep-sync.ts` exist on `main` (check `gh pr view 13123 -R moq-dev/moq --json state,mergedAt`).
 
 ## Closes
 

@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [moq's release checks take about 20 minutes](/quest/0.22.0/ci/release-checks-fast.md) - `Instructions` is a release-check member
+- [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - `Instructions` is a release-check member
 
 ## Closes
 

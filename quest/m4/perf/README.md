@@ -31,7 +31,7 @@ hot-path survey, so quests don't re-litigate them:
   one `origin::Producer` spans all workers, so a subscriber on worker B reads
   `kio::Lock` state written on worker A. These quests shrink that cost
   in place; they do not attempt per-worker model sharding, unless the
-  [relay fast-path spike](/quest/0.22.x/relay-fast-path-spike.md) measures a win
+  relay fast-path spike measures a win
   (superseding the former `kio-channel-contention` epic, deleted 2026-12-07).
 - The batched write/read machinery (`frame::Buffer`, `write_frames`,
   the egress `Prefetch`) already exists in moq-net; egress is amortized,

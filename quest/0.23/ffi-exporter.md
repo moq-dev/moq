@@ -16,7 +16,7 @@ with no second moq-ffi build for the Python wheels.
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns the [C and C++ four-host gates](/.github/ffi.md). Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.22.0/ci/release-checks.md).
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns the [C and C++ four-host gates](/.github/ffi.md). Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.24/release-checks.md).
 
 Decided 2026-11-02 (maintainer, /quest-unblock): moq skips rust2's UniFFI fork and switches straight to the
 exporter. rust2 decided on 2026-10-25, from
@@ -174,7 +174,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev`
     ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905); moves from
     Backblaze B2 to Cloudflare R2 in
-    [retire-infra-nix](/quest/0.22.0/ci/retire-infra-nix.md)),
+    [retire-infra-nix](/quest/0.24/retire-infra-nix.md)),
     waiting on `github-release` so `android-symbols.zip` is public before the
     stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
     template, which still exceeds Central's 78 MB monthly quota past one

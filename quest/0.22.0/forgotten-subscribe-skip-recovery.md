@@ -57,10 +57,6 @@ Verification:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#13189](https://github.com/moq-dev/moq/pull/13189) to merge (repoints the `"an ordered reader never waits for the track's end"` `KNOWN` entry in `rs/moq-relay/tests/integration/fault_schedules.rs` to `#13199` and establishes the seed 1 case 19296 baseline)
-
 ## Closes
 
 - [#13199](https://github.com/moq-dev/moq/issues/13199)

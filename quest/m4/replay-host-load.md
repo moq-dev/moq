@@ -7,7 +7,7 @@ CPU while it ran, read from Linux PSI (`/proc/pressure/cpu`), so a violation fro
 CPU-starved relay doesn't read as a defect in the build under test. Today
 `test/mesh-replay/replay.py` records no host load, and earlier violations from
 CPU-starved runs were misread (see the 2026-11-19 and 11-20 notes in
-[Nightly](/quest/0.22.0/ci/nightly/README.md)).
+Nightly).
 
 ## Plan
 

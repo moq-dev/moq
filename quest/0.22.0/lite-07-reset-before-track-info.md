@@ -48,10 +48,6 @@ Verification:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#13188](https://github.com/moq-dev/moq/pull/13188) to merge (adds `MockSession::cut_group`, `rs/moq-net/tests/integration/group_reset.rs`, and per-reader group-reset retry limits)
-
 ## Closes
 
 - [#13195](https://github.com/moq-dev/moq/issues/13195)

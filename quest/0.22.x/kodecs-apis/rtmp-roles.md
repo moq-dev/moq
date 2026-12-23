@@ -4,7 +4,7 @@
 
 `moq-rtmp` runs on `kodecs-rtmp`'s redesigned role-based server and client API, deleting `rs/moq-rtmp/src/session.rs` and migrating tests off the removed `chunk_io`, `messages`, and `handshake` modules, with no change to `moq-rtmp`'s public API or RTMP wire behavior.
 
-Non-goals: new RTMP features, public API changes, or duplicating [Take kodecs-rtmp events without names](/quest/0.22.x/oss-scan/rtmp-names-bump.md).
+Non-goals: new RTMP features, public API changes, or duplicating [Take kodecs-rtmp events without names](/quest/parked/rtmp-names-bump.md).
 
 ## Plan
 
@@ -26,4 +26,4 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq#13220](https://github.com/moq-dev/moq/issues/13220) - tracking issue for adopting redesigned kodecs APIs
 - [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449) - upstream API redesign plan
-- [Take kodecs-rtmp events without names](/quest/0.22.x/oss-scan/rtmp-names-bump.md) - earlier `kodecs-rtmp` break for per-message names and exact metadata
+- [Take kodecs-rtmp events without names](/quest/parked/rtmp-names-bump.md) - earlier `kodecs-rtmp` break for per-message names and exact metadata

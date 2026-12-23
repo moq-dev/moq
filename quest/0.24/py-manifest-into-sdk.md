@@ -26,7 +26,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Collapse language bindings under sdk/ with a shared sdk/manifest.toml](/quest/0.22.0/repo-layout/sdk-directory-and-manifest.md) - creates `sdk/py/`
+- [Collapse language bindings under sdk/ with a shared sdk/manifest.toml](/quest/0.24/repo-layout/sdk-directory-and-manifest.md) - creates `sdk/py/`
 
 ## Related
 

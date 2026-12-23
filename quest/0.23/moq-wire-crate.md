@@ -108,4 +108,4 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 
 ## Related
 
-- [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.22.0/prune-tests/moq-net.md) - complementary test-suite reduction
+- [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.24/prune-tests/moq-net.md) - complementary test-suite reduction

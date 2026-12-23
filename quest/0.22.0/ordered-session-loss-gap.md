@@ -28,7 +28,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13075](https://github.com/moq-dev/moq/issues/13075)
-
-## Related
-
-- [One logical track per front spike](/quest/0.22.0/failover-one-track-spike.md) - draft PR #13065 proposes deleting resume/reader.rs; keep tests engine-independent

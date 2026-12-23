@@ -27,10 +27,6 @@ Guidance:
 
 Public API: none (behavior change on `Options::retain`). Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [fix(video): stop encoding unwatched simulcast rungs in Producer::write](https://github.com/moq-dev/moq/pull/12860) merges to `main` (check with `gh pr view 12860 -R moq-dev/moq --json state`)
-
 ## Closes
 
 - [#13006](https://github.com/moq-dev/moq/issues/13006)

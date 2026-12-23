@@ -28,6 +28,7 @@ Implementation steps:
    - Update the doc comment on `Log::init` to state that stderr output escapes terminal control characters as well as line breaks, while logcat and custom embedder subscribers do not inherit this escaping.
 2. **Keep `other_output_is_unchanged` and ordinary formatting intact**:
    - Printable ASCII, non-ASCII UTF-8 (such as `demo/caf\u{e9}`), ANSI colours, and `Error` formatting must stay unchanged relative to plain `tracing-subscriber`.
+3. **Wire `moq-gst` through `moq_tokio::Log`** (folded from `#13193` per 2026-12-22 audit): enable `moq-tokio`'s `env-filter` feature in `rs/moq-gst/Cargo.toml` (the workspace dependency disables default features) and switch `rs/moq-gst/src/lib.rs` `plugin_init` from its local `tracing_subscriber::fmt` init to `moq_tokio::Log::default().init()` so `moq-gst` inherits single-line and control-character escaping without rejecting span/field `RUST_LOG` directives (such as `moq_net[conn]=debug`). Verify a span/field filter works through `plugin_init`.
 
 Verification:
 
@@ -40,14 +41,7 @@ Verification:
 
 Public API: none (behavior change in `moq_tokio::Log` stderr formatting). Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#13190](https://github.com/moq-dev/moq/pull/13190) to merge (adds `output`, `OneLine`, and the `rs/moq-tokio/src/log/test.rs` formatting harness)
-
 ## Closes
 
 - [#13192](https://github.com/moq-dev/moq/issues/13192)
-
-## Related
-
-- [Log through moq_tokio::Log in moq-gst](/quest/0.22.x/moq-gst-tokio-log.md) - inherits stderr control-character escaping automatically through `moq_tokio::Log`
+- [#13193](https://github.com/moq-dev/moq/issues/13193)

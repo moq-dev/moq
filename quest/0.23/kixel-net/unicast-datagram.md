@@ -30,4 +30,4 @@ Public API: `kixel-net` and `@kixel/net` `Service::Datagram` APIs and `moq-relay
 ## Related
 
 - [Delete the proxied streams epic](/quest/m3/proxy/README.md) - earlier MoQ-layer `PROXY` design superseded by `kixel-net` unicast
-- [Benchmark coverage](/quest/0.22.x/bench-coverage/README.md) - tracks unicast datagram benchmarks
+- [Benchmark coverage](/quest/0.24/bench-coverage/README.md) - tracks unicast datagram benchmarks

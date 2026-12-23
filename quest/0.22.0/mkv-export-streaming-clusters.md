@@ -43,10 +43,6 @@ buffered clusters with a shorter audio-only duration cap).
 
 Public API: none. Wire: none (standard EBML unknown-size Matroska clusters).
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#12894](https://github.com/moq-dev/moq/pull/12894) merges or closes (overlaps `ClusterBuilder` and `SimpleBlock` in `rs/moq-mux/src/container/mkv/export.rs`). Check: PR #12894 is merged or closed.
-
 ## Related
 
 - [Record variable-rate MPEG-TS muxRate as 0 and avoid initial join loss](/quest/0.22.0/ts-export-vbr-mux-rate.md) - sibling quest for `#12944` that owns closing the issue

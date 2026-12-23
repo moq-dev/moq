@@ -25,10 +25,6 @@ Decided 2026-12-22 (`/quest-import` of [moq-dev/moq#12965](https://github.com/mo
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/12862 to merge, which adds `Output::batches` in `rs/moq-mux/src/container/fmp4/import.rs`
-
 ## Closes
 
 - [#12965](https://github.com/moq-dev/moq/issues/12965)

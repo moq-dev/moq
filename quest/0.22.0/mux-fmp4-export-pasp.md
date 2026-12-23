@@ -82,10 +82,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/13095 to merge, which updates `fmp4/mod.rs`, `fmp4/export.rs`, `fmp4/muxer.rs`, and `mp4.rs` for export metadata
-
 ## Closes
 
 - [#13108](https://github.com/moq-dev/moq/issues/13108)

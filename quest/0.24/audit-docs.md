@@ -2,7 +2,7 @@
 
 ## Goal
 
-All repository docs outside `quest/` (guides, READMEs, runbooks, the docs site, comments, snippets, and export doc comments; agent instructions belong to [audit-instructions](/quest/0.22.x/audit-instructions.md)) match the code. Check untouched pages claim by claim, especially tables and lists of packages, features, platforms, or options (point to source instead of repeating them); verify CLI examples with `--help`, option names, and snippet builds; verify local links and external URLs (GET with a browser user agent, registries via API); run missing-docs lints where builds don't; and check feature and doc parity across languages and bindings. Read deployed systems and external services only. Fix errors in this PR and record the audited commit as the next run's baseline. Run per [Recurring audits](/quest/README.md).
+All repository docs outside `quest/` (guides, READMEs, runbooks, the docs site, comments, snippets, and export doc comments; agent instructions belong to [audit-instructions](/quest/0.24/audit-instructions.md)) match the code. Check untouched pages claim by claim, especially tables and lists of packages, features, platforms, or options (point to source instead of repeating them); verify CLI examples with `--help`, option names, and snippet builds; verify local links and external URLs (GET with a browser user agent, registries via API); run missing-docs lints where builds don't; and check feature and doc parity across languages and bindings. Read deployed systems and external services only. Fix errors in this PR and record the audited commit as the next run's baseline. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
