@@ -252,7 +252,17 @@ impl Deferred {
 
 /// Record `err` and close the track, the shared tail of every abort, returning the open
 /// groups to abort once the guard is gone.
-pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>) -> OpenGroups {
+pub(super) fn commit_abort(state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>) -> OpenGroups {
+	commit(state, err, retry, false)
+}
+
+/// [`commit_abort`], but no read ends cleanly, even one within a declared end that settled or
+/// below where the track stopped: a group there may have been on its way again.
+pub(super) fn commit_cut(state: kio::Mut<'_, TrackState>, err: Error) -> OpenGroups {
+	commit(state, err, None, true)
+}
+
+fn commit(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>, cut: bool) -> OpenGroups {
 	// Decided before the open groups go: the groups below the end are the evidence. A gap
 	// past the grace was lost before the abort rather than cut off by it.
 	let now = state.cache.pool().now_wall();
@@ -262,12 +272,18 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 	// the clean end, when the end settled). Clearing here would abort finished groups a
 	// slower reader has not pulled yet. The pool's idle expiry bounds how long they stay.
 	let released = state.outcome.is_released();
-	let edge = state.settled_edge();
+	let edge = match cut {
+		true => 0,
+		false => state.settled_edge(),
+	};
 	let (resume, open) = state.tear_down(err.clone());
-	let end = match std::mem::take(&mut state.outcome) {
+	let mut end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
 		_ => None,
 	};
+	if cut && let Some(end) = &mut end {
+		*end.settled.get_mut() = false;
+	}
 	state.outcome = Outcome::Aborted {
 		refusal: Refusal::Failed { err, retry },
 		end,

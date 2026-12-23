@@ -15,6 +15,13 @@ export interface TailOptions {
 	grace?: () => Duration | undefined;
 	/** Lite-07: the publisher names every start, so the ledger never folds a gap (see {@link Tail.lost}). */
 	proven?: boolean;
+	/** Told how many runs it holds past the first, none once closed. */
+	count?: (runs: number) => void;
+	/**
+	 * The only group a one-group subscription asked for: it records nothing of any other, so whatever
+	 * its publisher names costs one run.
+	 */
+	only?: bigint;
 }
 
 /** A group stream a {@link Tail} counts, from its header until it is read to its end. */
@@ -69,6 +76,8 @@ export class Tail {
 	#first: bigint | undefined;
 	#changed = new Signal(0);
 	#grace: () => Duration | undefined;
+	#count?: (runs: number) => void;
+	readonly #only: bigint | undefined;
 	// Verdicts for headers still in flight. Adjacent drops with the same code cost one run.
 	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
 	// Groups whose stream arrived and has not ended, read or waiting unread, which flow control bounds.
@@ -79,6 +88,8 @@ export class Tail {
 	constructor(options: TailOptions = {}) {
 		this.#grace = options.grace ?? (() => GRACE);
 		this.#ledger = new Ledger({ proven: options.proven });
+		this.#count = options.count;
+		this.#only = options.only;
 	}
 
 	/** Release what the tail keeps beside its ledger, once its subscription ended. */
@@ -86,6 +97,8 @@ export class Tail {
 		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
+		this.#count?.(0);
+		this.#count = undefined;
 	}
 
 	/**
@@ -403,10 +416,15 @@ export class Tail {
 	}
 
 	#account(start: bigint, end: bigint): void {
+		if (this.#only !== undefined) {
+			start = max(start, this.#only);
+			end = min(end, this.#only + 1n);
+		}
 		if (start >= end) return;
 		const at = now();
 		this.#ledger.account(start, end, at);
 		this.#ledger.expire(at, this.#grace());
+		this.#count?.(Math.max(this.#ledger.size - 1, 0));
 		this.#bump();
 	}
 

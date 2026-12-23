@@ -155,6 +155,8 @@ pub(super) struct Shared {
 	/// becoming [`Error::Dropped`].
 	ended: Lock<Option<Error>>,
 	next_id: Arc<atomic::AtomicU64>,
+	/// Lite-07: what the tails of [`Self::subscribes`] hold together.
+	budget: tail::Budget,
 	version: Version,
 	/// The peer's advertised SETUP (lite-05+), set when its Setup stream is read.
 	peer_setup: super::PeerSetup,
@@ -886,6 +888,7 @@ impl Subscriber {
 			self_origin,
 			peer_node: config.peer_node,
 			subscribes: Default::default(),
+			budget: Default::default(),
 			datagrams: Default::default(),
 			datagram_ends: Default::default(),
 			datagrams_unrouted: Default::default(),
@@ -3493,6 +3496,11 @@ impl kio::Task for SourceServe {
 						node: self.node,
 						name: request.name().to_string(),
 						meta: request.meta(),
+						share: self
+							.subscriber
+							.version
+							.has_skip()
+							.then(|| self.subscriber.budget.open()),
 					};
 					// One machine per track serves its lone subscription and any number
 					// of fetches concurrently.
@@ -5159,6 +5167,10 @@ struct TrackServe {
 	/// Whether this serves the track's metadata copy, asking with a metadata subscription
 	/// (lite-07 `Meta`) for each frame's header alone.
 	meta: bool,
+	/// Lite-07: what the tails of the copy's subscriptions, its recoveries included, hold of the
+	/// session's budget. A recovery cut alone would leave its readers passing groups the route
+	/// still holds, so the copy ends as one.
+	share: Option<tail::Share>,
 }
 
 impl TrackServe {
@@ -5624,7 +5636,7 @@ impl TrackServe {
 		// A pipelined SUBSCRIBE has no copy, so no max age, until it is adopted. Lite-07 names
 		// every start, so its tail waits out no grace.
 		let tail = match self.subscriber.version.has_skip() {
-			true => Tail::proven(),
+			true => self.share.as_ref().map_or_else(Tail::proven, Tail::shared),
 			false => Tail::new(tail::grace(track::budget(max_age))),
 		};
 		let tail = kio::Producer::new(tail);
@@ -6286,13 +6298,22 @@ impl TrackServeRun {
 		}
 	}
 
-	/// The session no longer allows the broadcast: end the track and cancel the
-	/// upstream subscription and fetches, leaving the rest of the session alone.
-	fn revoke(&mut self) {
-		if let Some(datagrams) = &mut self.datagrams {
-			datagrams.end(Err(Error::Stream(crate::StreamError::Unauthorized)));
+	/// End the track with `err` through `abort` and cancel its upstream subscription and fetches,
+	/// leaving the rest of the session alone. A subscription that only waits for its FIN to be
+	/// acknowledged keeps waiting: `true` once nothing is left to drive.
+	fn stop(&mut self, err: Error, abort: fn(track::Producer, Error) -> Result<(), Error>) -> bool {
+		// Aborted before its fills drop, which would name what they still owe lost.
+		if let Some(mut finished) = self.finished.take()
+			&& let Some(serving) = finished.serving.take()
+		{
+			let _ = abort(serving, err.clone());
 		}
-		self.revoke_finished();
+		if self.is_ended() {
+			return false;
+		}
+		if let Some(datagrams) = &mut self.datagrams {
+			datagrams.end(Err(err.clone()));
+		}
 		match std::mem::replace(&mut self.state, TrackRunState::Done) {
 			TrackRunState::Info {
 				request,
@@ -6302,47 +6323,39 @@ impl TrackServeRun {
 				..
 			} => {
 				// Each fetch sent alongside resets itself as it drops, seeing the denial.
-				known.resolve(Err(Error::Stream(crate::StreamError::Unauthorized)));
+				known.resolve(Err(err.clone()));
 				for fill in pending_fills {
-					fill.refuse(Error::Stream(crate::StreamError::Unauthorized));
+					fill.refuse(err.clone());
 				}
 				if let Some(request) = request {
-					request.reject(Error::Stream(crate::StreamError::Unauthorized));
+					request.reject(err.clone());
 				}
 				// Reset like a live one.
 				if let Some(pipelined) = pipelined {
-					pipelined.abort(&self.serve, &Error::Stream(crate::StreamError::Unauthorized));
+					pipelined.abort(&self.serve, &err);
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop
-					.serving
-					.abort(Error::Stream(crate::StreamError::Unauthorized));
-				// Reset rather than finish, so the publisher reads a revocation instead of
-				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
+				let _ = abort(serve_loop.serving, err.clone());
+				// Reset rather than finish, so the publisher reads why instead of a routine
+				// unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
 					self.serve.subscriber.remove_subscribe(active.id);
-					active
-						.stream
-						.writer
-						.abort(&Error::Stream(crate::StreamError::Unauthorized));
+					active.stream.writer.abort(&err);
 				}
 				if let ServeMode::Establish(establish) = serve_loop.mode {
-					establish.abort(&Error::Stream(crate::StreamError::Unauthorized));
+					establish.abort(&err);
 				}
 				// Each fetch in flight resets itself as it drops, seeing the same denial.
 			}
 			TrackRunState::Ending { .. } | TrackRunState::Finish { .. } | TrackRunState::Done => {}
 		}
+		true
 	}
 
-	/// The session no longer allows the broadcast: end the finished copy and its fetches.
-	fn revoke_finished(&mut self) {
-		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
-		// Each fetch in flight resets itself as it drops, seeing the denial.
-		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
-		}
+	/// Whether the subscription ended, and only its FIN is left to be acknowledged.
+	fn is_ended(&self) -> bool {
+		matches!(self.state, TrackRunState::Ending { .. } | TrackRunState::Finish { .. })
 	}
 }
 
@@ -6406,6 +6419,17 @@ impl kio::Task for TrackServeRun {
 	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		// Nothing is wrong with the route, so it is asked again, as `lost_proof` leaves it. A fill
+		// on its way may owe a reader groups below an end that settled, so none ends cleanly.
+		if (self.serve.share)
+			.take_if(|share| share.poll_cut(waiter).is_ready())
+			.is_some()
+		{
+			tracing::warn!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription holds too many runs to prove");
+			if self.stop(Error::Stream(crate::StreamError::Cancel), track::Producer::cut) {
+				return Poll::Ready(());
+			}
+		}
 		let run = self.poll_run(waiter);
 		if let Some(finished) = &mut self.finished
 			&& finished.poll(&self.serve, waiter).is_ready()
@@ -6429,16 +6453,14 @@ impl TrackServeRun {
 		// A finished track only waits for its FIN to be acknowledged: only its finished copy,
 		// still serving fetches, is left to revoke. Nothing is on a closed session, whose grants
 		// end with it: the session's end decides how its tracks end.
-		let ended = matches!(self.state, TrackRunState::Ending { .. } | TrackRunState::Finish { .. });
-		if (!ended || self.finished.is_some())
+		if (!self.is_ended() || self.finished.is_some())
 			&& self.gate.poll_denied(waiter).is_ready()
 			&& self.serve.subscriber.session.poll_ending(waiter).is_pending()
 		{
-			if !ended {
-				self.revoke();
+			tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
+			if self.stop(Error::Stream(crate::StreamError::Unauthorized), track::Producer::abort) {
 				return Poll::Ready(());
 			}
-			self.revoke_finished();
 		}
 		loop {
 			match &mut self.state {
@@ -8454,7 +8476,7 @@ impl SubFillRun {
 		let group = request.key();
 		let readers = request.readers();
 		let id = serve.subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
-		let tail = kio::Producer::new(Tail::proven());
+		let tail = kio::Producer::new(Tail::proven_group(group));
 		let entry = TrackEntry::new(None, tail.clone());
 		serve.subscriber.subscribes.lock().insert(id, entry);
 		Self {

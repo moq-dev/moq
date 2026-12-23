@@ -1528,6 +1528,16 @@ impl Producer {
 		Ok(())
 	}
 
+	/// [`Self::abort`] the track while groups it once settled may be on their way again, as fills
+	/// of what its cache let go: every reader short of its end gets `err`, even past a declared
+	/// end that settled, rather than a clean end that hides what never came.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn cut(self, err: Error) -> Result<()> {
+		self.alive.unlist(false);
+		commit_cut(self.modify()?, err).abort();
+		Ok(())
+	}
+
 	/// Abort the track as an upstream refusal that asked to be tried again after `retry`, so
 	/// a relay refuses the readers still waiting with that interval.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]

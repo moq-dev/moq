@@ -3219,6 +3219,7 @@ async fn a_subscribe_end_below_a_received_group() {
 			node: None,
 			name: "video".to_string(),
 			meta: false,
+			share: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let request = broadcast.reserve_track("video").unwrap();
@@ -3360,6 +3361,7 @@ async fn answer_after(
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -3484,6 +3486,7 @@ async fn subscribe_start_reports_the_largest() {
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -3582,6 +3585,7 @@ async fn serving_at(
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -4080,6 +4084,7 @@ fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	}
 }
 
@@ -5344,6 +5349,7 @@ async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -5442,6 +5448,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serve_loop = ServeLoop::new(
@@ -5528,6 +5535,7 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serve_loop = ServeLoop::new(
@@ -5607,6 +5615,7 @@ async fn check_subscription_fin(version: Version, responses: Vec<u8>, clean: boo
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -5727,6 +5736,7 @@ async fn check_owed_tail_death(version: Version, responses: Vec<u8>) {
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -5803,6 +5813,7 @@ async fn a_failed_subscription_drains_only_while_wanted() {
 			node: None,
 			name: "video".to_string(),
 			meta: false,
+			share: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let serving = ServeLoop::new(
@@ -5987,6 +5998,7 @@ async fn session_death_rejects_a_track_waiting_for_info() {
 			node: None,
 			name: "video".to_string(),
 			meta: false,
+			share: None,
 		},
 		request,
 	);
@@ -6090,6 +6102,7 @@ async fn an_unused_track_stops_waiting_for_info() {
 				node: None,
 				name: "video".to_string(),
 				meta: false,
+				share: None,
 			},
 			request,
 		);
@@ -6139,6 +6152,11 @@ fn subscribing(
 	let mut waiting = broadcast.consume().track("video").unwrap().subscribe(subscription);
 	assert!((&mut waiting).now_or_never().is_none(), "waiting on the publisher");
 	let request = dynamic.requested_track().now_or_never().unwrap().expect("request");
+	(waiting, serving(subscriber, request))
+}
+
+/// The run that serves `request` over `subscriber`.
+fn serving(subscriber: &Subscriber, request: crate::track::Request) -> TrackServeRun {
 	let serve = TrackServe {
 		validity: Default::default(),
 		route: None,
@@ -6149,8 +6167,9 @@ fn subscribing(
 		node: None,
 		name: "video".to_string(),
 		meta: false,
+		share: subscriber.version.has_skip().then(|| subscriber.budget.open()),
 	};
-	(waiting, TrackServeRun::new(serve, request))
+	TrackServeRun::new(serve, request)
 }
 
 /// What `session` wrote on its `stream`th send stream.
@@ -6436,6 +6455,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		node: None,
 		name: "status".to_string(),
 		meta: false,
+		share: None,
 	};
 	let mut sub = Sub::Active(SubStream {
 		order: crate::track::Order::Descending,
@@ -6895,6 +6915,7 @@ async fn a_track_failed_with_its_session_closes_its_source_first() {
 				node: None,
 				name: "video".to_string(),
 				meta: false,
+				share: None,
 			},
 			request,
 		);
@@ -7193,6 +7214,7 @@ async fn an_unused_track_stops_waiting_for_auth() {
 			node: None,
 			name: "video".to_string(),
 			meta: false,
+			share: None,
 		},
 		request,
 	);
@@ -7251,6 +7273,7 @@ async fn establish_sends_one_registered_subscribe() {
 		node: None,
 		name: "catalog.json".to_string(),
 		meta: false,
+		share: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7327,6 +7350,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		node: None,
 		name: "audio".to_string(),
 		meta: false,
+		share: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7401,6 +7425,7 @@ async fn an_abandoned_setup_releases_its_track_and_registration() {
 			node: None,
 			name: "audio".to_string(),
 			meta: false,
+			share: None,
 		};
 
 		let broadcast = crate::broadcast::Info::new().produce();
@@ -7505,6 +7530,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 		node: None,
 		name: "audio".to_string(),
 		meta: false,
+		share: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7576,6 +7602,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			node: None,
 			name: "audio".to_string(),
 			meta: false,
+			share: None,
 		};
 
 		let broadcast = crate::broadcast::Info::new().produce();
@@ -7704,6 +7731,7 @@ impl Harness {
 				node: None,
 				name: "catalog.json".to_string(),
 				meta: false,
+				share: None,
 			},
 			session,
 			producer,
@@ -7788,6 +7816,7 @@ async fn internal_session_end_aborts_an_unsettled_tail() {
 			node: None,
 			name: "video".into(),
 			meta: false,
+			share: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8012,6 +8041,7 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 			node: None,
 			name: "video".into(),
 			meta: false,
+			share: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8093,6 +8123,7 @@ async fn a_floor_lowered_as_the_publisher_ends_owes_nothing_below_start() {
 			node: None,
 			name: "video".into(),
 			meta: false,
+			share: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8190,6 +8221,7 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 				node: None,
 				name: "video".into(),
 				meta: false,
+				share: None,
 			};
 			let waiter = kio::Waiter::noop();
 			let broadcast = crate::broadcast::Info::new().produce();
@@ -8317,6 +8349,7 @@ async fn malformed_subscribe_response_closes_at_once(version: Version) {
 		node: None,
 		name: "video".into(),
 		meta: false,
+		share: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -10902,6 +10935,7 @@ async fn control_reply_ends() {
 
 mod accounting;
 mod announce_model;
+mod budget;
 mod judging_model;
 mod relay_model;
 mod repeats;

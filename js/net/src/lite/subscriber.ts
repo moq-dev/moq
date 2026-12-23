@@ -47,6 +47,7 @@ import type { Kind, Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
+import { Proofs, type Share } from "../proofs.ts";
 import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { Tail } from "../tail.ts";
 import * as Time from "../time.ts";
@@ -239,6 +240,10 @@ interface Asked {
 }
 
 interface SubscribeEntry {
+	// Lite-07: what the tails of the copy's subscriptions, its recoveries included, hold of the
+	// session's budget. A recovery cut alone would leave its readers passing groups the route still
+	// holds, so the copy ends as one.
+	share?: Share;
 	datagrams?: DatagramEntry;
 	/** Release the stream demand held by readers of the legacy datagram track. */
 	datagramDemand?: Dispose;
@@ -472,6 +477,8 @@ export class Subscriber {
 	// Registered only after immutable TRACK_INFO or the older drafts' defaults resolve,
 	// so every incoming group and datagram already knows its timestamp framing.
 	#subscribes = new Map<bigint, SubscribeEntry | FetchEntry>();
+	// Lite-07: what the tails of the subscriptions above hold together.
+	#proofs = new Proofs();
 	#datagrams = new Map<bigint, DatagramEntry>();
 	#legacyDatagrams = new Map<string, DatagramEntry>();
 	#legacyRequests = new Map<string, datagram.Request>();
@@ -2098,6 +2105,15 @@ export class Subscriber {
 			hooks.startTrack(producer, { requested: msg.startGroup });
 		// Lite-07 names every start, so the copy and its tail wait for the wire rather than a grace.
 		if (hasSkip(this.version)) hooks.proveTrack(producer);
+		// Nothing is wrong with the route, so it is asked again, as a tail that lost its proof leaves
+		// it. A fill on its way may owe a reader groups below an end that settled, so none ends cleanly.
+		const share = hasSkip(this.version)
+			? this.#proofs.open(() => {
+					const cause = "subscription holds too many runs to prove";
+					console.warn(`subscribe ended: broadcast=${msg.broadcast} track=${producer.name} error=${cause}`);
+					hooks.cutTrack(producer, new StreamError(StreamCode.Cancel, { message: cause }));
+				})
+			: undefined;
 		const live = new LiveRanges(this.version, msg.ranges ?? []);
 		const entry: SubscribeEntry = {
 			track: producer,
@@ -2115,7 +2131,9 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
+				count: share?.count(),
 			}),
+			share,
 			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			floor: msg.startGroup,
@@ -2503,7 +2521,7 @@ export class Subscriber {
 			const entry: FetchEntry = {
 				compress: info.compress,
 				timescale: wireTimescale(this.version, info.timescale) ?? 0,
-				tail: new Tail({ grace: () => undefined, proven: true }),
+				tail: new Tail({ grace: () => undefined, proven: true, only: key }),
 				stream: { kind: "setup" },
 				fillGroup: target,
 			};
@@ -2748,6 +2766,7 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
+				count: copy.share?.count(),
 			}),
 			requested: msg.startGroup,
 			floor: msg.startGroup,

@@ -20,6 +20,8 @@ use std::{
 	time::Duration,
 };
 
+mod budget;
+
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
 	cache,
@@ -28,6 +30,7 @@ use crate::{
 	ledger::{Ledger, RUN_OVERHEAD},
 	track,
 };
+pub(crate) use budget::{Budget, Share};
 
 /// The data streams a subscription has received, and the groups they account for.
 pub(crate) struct Tail {
@@ -36,6 +39,10 @@ pub(crate) struct Tail {
 	// and skips name any range, so under pool pressure the oldest gaps fold early rather
 	// than grow with a grace that never passes.
 	bill: Option<cache::Reader>,
+	// Lite-07: the gaps again, against what the session's proven tails hold together.
+	runs: Option<budget::Runs>,
+	// The only group a one-group subscription asked for, all this accounts for.
+	only: Option<u64>,
 	streams: u64,
 	// The lowest group a stream's header named, which proves the group exists.
 	first: Option<u64>,
@@ -64,6 +71,8 @@ impl Tail {
 		Self {
 			ledger: Ledger::new(grace),
 			bill: None,
+			runs: None,
+			only: None,
 			streams: 0,
 			first: None,
 			active: 0,
@@ -81,6 +90,24 @@ impl Tail {
 		Self {
 			ledger: Ledger::proven(),
 			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// A [proven](Self::proven) tail that counts its runs on `share`, which cuts the subscription
+	/// once its session holds too many.
+	pub fn shared(share: &Share) -> Self {
+		Self {
+			runs: Some(share.count()),
+			..Self::proven()
+		}
+	}
+
+	/// The [proven](Self::proven) tail of a subscription for group `key` alone, which records
+	/// nothing of any other, so whatever its publisher names costs one run.
+	pub fn proven_group(key: u64) -> Self {
+		Self {
+			only: Some(key),
+			..Self::proven()
 		}
 	}
 
@@ -145,7 +172,8 @@ impl Tail {
 	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
 	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
 	pub fn forget_span(&mut self, key: u64, now: Instant) {
-		if self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2)) {
+		if self.only.is_none() && self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2))
+		{
 			self.evicted.entry(key).or_insert(now);
 			while self.evicted.len() > crate::ledger::MAX_RUNS {
 				if let Some((key, _)) = self.evicted.pop_first() {
@@ -159,6 +187,7 @@ impl Tail {
 					}
 				}
 			}
+			self.count();
 		}
 	}
 
@@ -226,12 +255,20 @@ impl Tail {
 		}
 	}
 
+	/// Count the runs past the first against the session's budget.
+	fn count(&mut self) {
+		if let Some(runs) = &mut self.runs {
+			runs.set(self.ledger.len().saturating_sub(1));
+		}
+	}
+
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
 	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`]:
 	/// pool debt never costs it proof.
 	fn rebill(&mut self) {
+		self.count();
 		let Some(bill) = &mut self.bill else {
 			return;
 		};
@@ -244,6 +281,10 @@ impl Tail {
 
 	/// Record groups as accounted for without a stream: dropped, or sent as a datagram.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
+		let groups = match self.only {
+			Some(key) => groups.start.max(key)..groups.end.min(key.saturating_add(1)),
+			None => groups,
+		};
 		if groups.is_empty() {
 			return;
 		}

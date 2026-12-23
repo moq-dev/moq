@@ -2712,6 +2712,7 @@ export class Producer {
 		hooks.serveTrack = (producer, renew, handlers) => producer.#serve(renew, handlers);
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.abortTrack = (producer, error) => producer.#close(error);
+		hooks.cutTrack = (producer, error) => producer.#close(error, false, true);
 		hooks.absentTrack = (producer, error) => {
 			if (producer.#state.closed.peek() !== undefined) return;
 			producer.#state.absent = true;
@@ -5021,8 +5022,9 @@ export class Producer {
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
 	// copy released because nobody wants it closes cleanly without one: a dead route, not finished
-	// content. Only a producer `released`, not an abort, leaves its handlers serving its history.
-	#close(abort: Error | undefined, released = false) {
+	// content. Only a producer `released`, not an abort, leaves its handlers serving its history. A
+	// `cut` abort ends readers with its error even once the end settled.
+	#close(abort: Error | undefined, released = false, cut = false) {
 		if (this.#state.closed.peek() !== undefined) return;
 		this.#broadcastClosed = undefined;
 		// Cut where its publisher left it: at its end, or past its newest group or its own drop above
@@ -5045,7 +5047,7 @@ export class Producer {
 		// A gap past the grace was lost before the abort rather than cut off by it.
 		if (abort && this.#state.end.peek()?.tail === "pending") this.#arrivals.expire(now(), this.#grace());
 		let hidden: Error | undefined;
-		if (abort && (this.#state.outcome.peek() === null || this.#settled())) {
+		if (abort && !cut && (this.#state.outcome.peek() === null || this.#settled())) {
 			hidden = abort;
 			abort = undefined;
 		}

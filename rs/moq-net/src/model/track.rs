@@ -1152,7 +1152,7 @@ pub(super) use expiry::{Coverage, settles};
 use expiry::{
 	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
 };
-use flight::{Admit, OpenGroups, commit_abort, is_stale, largest_ended, largest_live, poll_largest};
+use flight::{Admit, OpenGroups, commit_abort, commit_cut, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,
 };

@@ -1223,6 +1223,12 @@ interface Hooks {
 	 */
 	abortTrack: (producer: Producer, error: Error) => void;
 	/**
+	 * {@link abortTrack} while groups it once settled may be on their way again, as fills of what its
+	 * cache let go: every reader short of its end gets `error`, even past a declared end that settled,
+	 * rather than a clean end that hides what never came. Assigned by `track.ts`.
+	 */
+	cutTrack: (producer: Producer, error: Error) => void;
+	/**
 	 * Refuse a track as a name its broadcast has no track of: its readers fail with `error`, the
 	 * handler's `NotFound` or a generic one, and {@link trackAbsent} says so without reading the
 	 * error. Assigned by `track.ts`.

@@ -285,3 +285,18 @@ async fn drops_are_kept_while_the_pool_has_room() {
 	assert_eq!(tail.ledger.len(), 100);
 	assert_eq!(pool.used(), base + 99 * RUN_OVERHEAD);
 }
+
+/// A one-group subscription's tail accounts for that group alone, whatever its publisher names.
+#[test]
+fn a_one_group_tail_records_nothing_else() {
+	let now = Instant::ZERO;
+	let mut tail = Tail::proven_group(10);
+	for i in 0..100 {
+		tail.account(2 * i + 1..2 * i + 2, now);
+	}
+	tail.forget_span(12, now);
+	assert_eq!((tail.ledger.len(), tail.evicted.len()), (0, 0));
+	tail.account(0..50, now);
+	let run = 10..11;
+	assert!(tail.accounted(0..200).eq([run]));
+}
