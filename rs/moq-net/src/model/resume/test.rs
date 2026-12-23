@@ -10915,3 +10915,79 @@ fn mirrored_tallies_match_a_walk() {
 		assert_eq!(mirrored.policy(), track::Policy::of(ranges), "step {step}");
 	}
 }
+
+/// An ordered reader of a route that dies once it delivered group 0, part of 1 if `cut`, and all
+/// of 2, having read 0.
+fn died_above_a_lost_group(routes: &Producer, max_delay: Duration, cut: bool) -> (track::Producer, track::Ordered) {
+	let logical = logical(routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, max_delay).ordered();
+	write(&a, 0);
+	assert_eq!(drain_items(&mut sub), ["group 0"]);
+	let mut lost = cut.then(|| a.create_empty(group::Info { start: 1 }).unwrap());
+	if let Some(lost) = &mut lost {
+		lost.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
+	}
+	write(&a, 2);
+	let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+	if let Some(lost) = lost {
+		lost.handle().abort(failure()).unwrap();
+	}
+	a.clone().abort(failure()).unwrap();
+	(a, sub)
+}
+
+/// No route replaces a dead one within the reader's budget: the group it lost is a gap below the
+/// one held back for it.
+#[test]
+#[cfg(feature = "async")]
+fn a_dead_route_the_budget_gives_up_on_leaves_a_gap() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, SHORT, cut);
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}");
+		elapse(&a, 2 * SHORT);
+		assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"], "cut {cut}");
+	}
+}
+
+/// The route replacing a dead one never answers for the group it lost, and the budget runs out:
+/// that is a gap too.
+#[test]
+#[cfg(feature = "async")]
+fn a_backfill_the_budget_gives_up_on_leaves_a_gap() {
+	for looked in [false, true] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, SHORT, true);
+		let mut b = received_copy();
+		let _fills = b.requests();
+		b.start_resolved(2).unwrap();
+		routes.serve(b.consume());
+		if looked {
+			assert_eq!(drain_items(&mut sub), [""; 0]);
+		}
+		write(&b, 2);
+		assert_eq!(drain_items(&mut sub), [""; 0], "looked {looked}");
+		elapse(&a, 4 * SHORT);
+		elapse(&b, 4 * SHORT);
+		assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"], "looked {looked}");
+	}
+}
+
+/// With no route left, a group the last one lost is a gap below what it still held.
+#[test]
+#[cfg(feature = "async")]
+fn the_last_routes_lost_group_is_a_gap() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let (_a, mut sub) = died_above_a_lost_group(&routes, HOUR, cut);
+		routes.end(Err(Error::Stream(StreamError::Session(SessionError::Cancel))));
+		let items = drain_items(&mut sub);
+		assert_eq!(
+			items[..items.len() - 1],
+			["gap 1..2 not found", "group 2"],
+			"cut {cut}: {items:?}"
+		);
+	}
+}

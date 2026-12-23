@@ -1967,9 +1967,9 @@ impl Reader {
 		feeding
 	}
 
-	/// Take every queued run below `below` that `delivered` lacks and no other copy may still
-	/// deliver, before an ordered read hands out the group at `below`: passing it counts every
-	/// key under it as handed out, so a run queued there would never be reported.
+	/// Take every run below `below` that `delivered` lacks and was given up, before an ordered read
+	/// hands out the group at `below`: passing it counts every key under it as handed out, so no
+	/// copy delivers one afterwards and a run left there would never be reported.
 	pub(super) fn take_drops_below(
 		&mut self,
 		below: u64,
@@ -2000,37 +2000,14 @@ impl Reader {
 				given_up.push((run, hole, received));
 			}
 		}
-		// What a backfill of the serving route gave up, that route's own feed never names: it
-		// starts above. The read passes those keys, so no copy still feeding them delivers one.
-		let mut passed = RangeSet::new();
-		for copy in (self.copies.iter_mut()).filter(|copy| copy.fills && Some(copy.generation) == serving) {
-			let Sub::Ready(sub) = &mut copy.sub else { continue };
-			let route_failed = sub.route_failed();
-			if !route_failed {
-				refused.extend(sub.refused_below(below));
-			}
-			for (run, hole) in sub.take_queued_drops(below) {
-				if hole == track::Hole::Drop && route_failed {
-					continue;
-				}
-				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				passed.insert(run.clone());
-				given_up.push((run, hole, received));
-			}
-		}
 		// A refusal says nothing of a key another route declared skipped.
 		for run in refused {
 			for open in self.skipped_in(run.clone(), &kio::Waiter::noop()).gaps(&run) {
-				passed.insert(open.clone());
 				given_up.push((open, track::Hole::Drop, false));
 			}
 		}
 		for (run, hole, received) in given_up {
 			self.insert_drop(run, hole, received);
-		}
-		let mut feeding = self.feeding();
-		for run in passed.iter() {
-			feeding.remove(run.clone());
 		}
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
 		let budget = self.budget().clamped(bound);
@@ -2058,17 +2035,53 @@ impl Reader {
 				None => vec![run],
 			};
 			for run in runs {
-				for gap in delivered.gaps(run) {
-					for open in feeding.gaps(&gap) {
-						taken.push((open, hole.clone()));
-					}
-				}
+				taken.extend(delivered.gaps(run).map(|gap| (gap, hole.clone())));
 			}
 		}
 		for (run, _) in &taken {
 			self.remove_drop(run.clone());
 		}
+		let mut lost = self.lost_below(below, delivered);
+		for (run, _) in &taken {
+			lost.remove(run.clone());
+		}
+		for run in lost.iter() {
+			let key = run.end - 1;
+			let hole = match self.serving().stale(key, budget.at(key), &kio::Waiter::noop()) {
+				true => track::Hole::superseded(),
+				false => track::Hole::Drop,
+			};
+			taken.push((run.clone(), hole));
+		}
 		taken
+	}
+
+	/// The keys below `below` a route change left owed that the reader lacks: those under where
+	/// the serving copy resumed, which only a backfill or a replaced copy delivers, and every one
+	/// while no route replaced a dead copy. However the read stopped waiting for one, by its
+	/// budget, a refusal, or a failure, passing it is a gap. A reader following one live route has
+	/// none: its copy judges what it passes.
+	fn lost_below(&mut self, below: u64, delivered: &Delivered) -> RangeSet<u64> {
+		let Some(copy) = self.copies.last() else {
+			return RangeSet::new();
+		};
+		let end = match copy_failed(&copy.track) {
+			true => below,
+			false => copy.floor.unwrap_or(0).min(below),
+		};
+		let start = delivered.floor().max(self.groups.0);
+		if start >= end {
+			return RangeSet::new();
+		}
+		// Before anything was handed out, the track may just start above the keys below.
+		let start = match self.newest {
+			Some(_) => start,
+			None => (self.copies.iter())
+				.filter_map(|copy| copy.track.cached_groups(start..end).first().copied())
+				.min()
+				.unwrap_or(end),
+		};
+		self.open_in(start..end, delivered, &kio::Waiter::noop())
 	}
 
 	/// The next queued run that `record` has not delivered and no other copy may still

@@ -650,7 +650,8 @@ impl Subscriber {
 
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
 	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
-	/// before handing out, any while the time it reads from is not placed, or one this received
+	/// before handing out, any while the time it reads from is not placed or, on a received copy,
+	/// while nothing landed there or above for a fill to be asked below, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
@@ -671,6 +672,24 @@ impl Subscriber {
 		let state = cursor.state.read();
 		if cursor.awaits_time(&state, groups.end, waiter) {
 			return true;
+		}
+		// A fill asks only for holes below a group that landed here, so until one does it has yet
+		// to ask for these. The first to land, a drop, or the track's end wakes the read.
+		let upstream = &state.data.upstream;
+		let asks = match upstream.start {
+			FeedStart::Resolved(_) => !upstream.fills_from_start,
+			start => start.key().is_none_or(|start| start <= groups.start),
+		};
+		if upstream.anchors.received()
+			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
+			&& !state.outcome.is_released()
+		{
+			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
+			if groups.start < end
+				&& first_open(std::iter::once(groups.start..=end - 1), |key| state.hole_end(key, true)).is_some()
+			{
+				return true;
+			}
 		}
 		// The read parked before the groups it holds from `reached` on, on a key the caller may
 		// know was skipped. Its answer wakes the read, which then hands them out or gives them up.

@@ -341,6 +341,10 @@ struct Reader {
 	dropped: BTreeSet<u64>,
 	/// Every group handed out and every one reported dropped, in the order the reader saw them.
 	seen: Vec<Seen>,
+	/// Groups a route carried while it served this reader. It cannot know of any other.
+	served: BTreeSet<u64>,
+	/// The part of `served` an ordered read passed as it handed out one above, owed as gaps.
+	passed_over: BTreeSet<u64>,
 	/// Only groups past this one are owed: older ones were cached history at join, or
 	/// may have expired.
 	floor: Option<u64>,
@@ -828,6 +832,8 @@ impl Model {
 			reading: BTreeMap::new(),
 			dropped: BTreeSet::new(),
 			seen: Vec::new(),
+			served: BTreeSet::new(),
+			passed_over: BTreeSet::new(),
 			floor: self.identities[identity].newest(),
 			doomed: false,
 			expires: spec.expires(spec.range),
@@ -850,6 +856,9 @@ impl Model {
 		let identity = &self.identities[reader.identity];
 		reader.flag.0.store(false, Ordering::Relaxed);
 		let waiter = reader.waiter.clone();
+		if let Some(copy) = identity.serving() {
+			reader.served.extend(copy.groups.keys());
+		}
 
 		while reader.end.is_none() {
 			let polled = match reader.cursor.as_mut().unwrap() {
@@ -902,6 +911,10 @@ impl Model {
 					}
 					if !identity.written.contains_key(&key) {
 						return Err(fail(index, format!("group {key} handed out before any route had it")));
+					}
+					if reader.spec.ordered {
+						let from = (reader.handed.last().copied().max(reader.floor)).map_or(0, |last| last + 1);
+						reader.passed_over.extend(reader.served.range(from..key.max(from)));
 					}
 					reader.handed.push(key);
 					reader.seen.push(Seen::Group(key));
@@ -1166,6 +1179,12 @@ impl Model {
 		let mut problems = String::new();
 		if !missing.is_empty() {
 			let _ = write!(problems, "missing groups {missing:?}; ");
+		}
+		let silent: Vec<u64> = (reader.passed_over.iter().copied())
+			.filter(|group| covers(*group) && !reader.dropped.contains(group))
+			.collect();
+		if !silent.is_empty() {
+			let _ = write!(problems, "passed groups {silent:?} silently; ");
 		}
 		if !reader.expires {
 			let superseded = reader.superseded.iter().map(|(key, read)| (key, read));
@@ -1635,7 +1654,7 @@ fn the_last_route_to_die_hands_out_what_it_holds() {
 		model.poll(0).unwrap();
 		model.settle().await.unwrap();
 		let reader = model.readers[0].as_ref().unwrap();
-		assert_eq!(reader.handed, [0, 2]);
+		assert_eq!(reader.seen, [Seen::Group(0), Seen::Gap(1), Seen::Group(2)]);
 		assert!(matches!(reader.end, Some(Err(_))), "{:?}", reader.end);
 	});
 }
