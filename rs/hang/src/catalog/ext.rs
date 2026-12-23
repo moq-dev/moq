@@ -38,8 +38,8 @@ pub use moq_msf::CatalogExt;
 /// `version`, `video`, `audio`, `sync`, `text`, `thumbnail`, `archive`, `clock`, `media`, `json`, `binary`,
 /// `stats`, `echo`, `include`, and the retired `timeline` key are reserved, so decoding and
 /// [`set`](Self::set) reject them to keep the wire JSON free of duplicate or retired keys. The
-/// exceptions are a root `clock` and `media`, which each held the clock before `sync`: an older
-/// publisher's is dropped on decode, so its media still plays.
+/// exceptions are the retired root `archive`, and `clock` and `media`, which each held the clock
+/// before `sync`: an older publisher's is dropped on decode, so its media still plays.
 #[derive(Serialize, Clone, Default, Debug, PartialEq)]
 #[serde(transparent)]
 pub struct Extra(serde_json::Map<String, serde_json::Value>);
@@ -48,7 +48,7 @@ impl<'de> Deserialize<'de> for Extra {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let mut sections = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
 		// One pass that keeps the other sections in order (see `remove`).
-		sections.retain(|name, _| !matches!(name.as_str(), "clock" | "media"));
+		sections.retain(|name, _| !matches!(name.as_str(), "archive" | "clock" | "media"));
 		if let Some(name) = sections.keys().find(|name| reserved(name)) {
 			return Err(serde::de::Error::custom(format!("reserved catalog section: {name}")));
 		}
