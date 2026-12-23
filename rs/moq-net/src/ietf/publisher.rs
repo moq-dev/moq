@@ -6,7 +6,7 @@ use std::{
 	collections::{HashMap, VecDeque},
 	ops::Bound,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::{Poll, ready},
@@ -4752,7 +4752,7 @@ impl Publisher {
 /// group can carry the END_OF_TRACK inline.
 #[derive(Default)]
 struct Terminal {
-	end: std::sync::OnceLock<track::Position>,
+	end: OnceLock<track::Position>,
 	/// A group stream carrying the marker was acknowledged, so no standalone one is needed.
 	sent: AtomicBool,
 }
@@ -4776,8 +4776,22 @@ struct FillTail {
 struct LiveGroup {
 	key: u64,
 	slice: GroupSlice,
-	/// Set once a narrowing gave the stream up before its FIN.
-	retired: Arc<AtomicBool>,
+	fate: Arc<OnceLock<Fate>>,
+}
+
+/// How a group's stream ended, unset while it still owes objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+	/// A narrowing gave it up before its FIN.
+	Retired,
+	/// It sent every object it covers, then its FIN.
+	Finished,
+}
+
+/// The stream carrying on from the last fill, in the group just below the floor it raised.
+struct Filled {
+	start: Location,
+	fate: Arc<OnceLock<Fate>>,
 }
 
 /// Resolve a request's broadcast while the peer still wants the answer, `None` once the
@@ -7209,8 +7223,9 @@ struct TrackServe {
 	version: Version,
 	range: ServeRange,
 	requested: ServeRange,
-	/// The live cursor's lowest group, which a fill-only update never lowers.
+	/// The live cursor's lowest group, which only a widening filter lowers.
 	floor: u64,
+	filled: Option<Filled>,
 	/// Active group streams also observe narrowing, even while waiting for another frame.
 	bounds: kio::Producer<ServeRange>,
 	filter: Filter,
@@ -7318,6 +7333,7 @@ impl TrackServe {
 			range,
 			requested: range,
 			floor,
+			filled: None,
 			bounds: kio::Producer::new(range),
 			filter: Filter::Unfiltered,
 			opening: None,
@@ -7367,6 +7383,7 @@ impl TrackServe {
 	fn update_range(&mut self, update: &super::request_stream::Update) -> Result<Option<SubscriptionFill>, Error> {
 		let cache = self.track.consume();
 		let edge = live_edge(&cache);
+		let previous = self.requested;
 		if let Some(filter) = update.filter {
 			self.filter = filter;
 			// Unfiltered on an update widens back to zero. A fresh live join here
@@ -7391,17 +7408,30 @@ impl TrackServe {
 		}
 		self.track.update(subscription)?;
 		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge));
+		// Below its floor the live cursor already passed every group or never owned it, so
+		// only a filter reaching outside the previous range lowers it: a fill-only or
+		// narrowing update would hand those groups out a second time.
+		let keep_floor = update.filter.is_none() || previous.contains(range);
+		if !keep_floor {
+			self.filled = None;
+		}
+		let options = group::Fetch {
+			priority: self.track.subscription().policy().priority,
+			..Default::default()
+		};
+		let tail = |start: Location| {
+			Box::new(FillTail {
+				start,
+				fetch: cache.fetch_group(start.group, options).into_inner(),
+			})
+		};
 		if let Some(next) = range.fill_tail(fill, edge) {
-			let options = group::Fetch {
-				priority: self.track.subscription().policy().priority,
-				..Default::default()
-			};
 			// A stream still serving this group from the fill's edge keeps what it covers, so
 			// the tail resumes where that stream stops and nothing goes out twice.
 			let live = self.live.as_ref().filter(|live| {
 				live.key == next.group
 					&& live.slice.skip <= next.object
-					&& !live.retired.load(Ordering::Relaxed)
+					&& live.fate.get() != Some(&Fate::Retired)
 					&& !range.excludes(live.key, live.slice)
 			});
 			let start = match live {
@@ -7411,29 +7441,52 @@ impl TrackServe {
 				}),
 				None => Some(next),
 			};
-			self.tail = start
-				.filter(|start| {
-					range.end.is_none_or(|end| {
-						end.group > start.group
-							|| (end.group == start.group && end.object.is_none_or(|object| object >= start.object))
-					})
-				})
-				.map(|start| {
-					Box::new(FillTail {
-						start,
-						fetch: cache.fetch_group(start.group, options).into_inner(),
-					})
-				});
+			let start = start.filter(|start| range.reaches(*start));
+			self.filled = match (start, live) {
+				(Some(start), _) => Some(Filled {
+					start,
+					fate: Default::default(),
+				}),
+				(None, Some(live)) => Some(Filled {
+					start: Location {
+						group: live.key,
+						object: live.slice.skip,
+					},
+					fate: live.fate.clone(),
+				}),
+				(None, None) => None,
+			};
+			self.tail = start.map(tail);
 			// The tail has its own cursor: fetched groups are not live arrival entries.
 			range.start = Some(Location {
 				group: next.group.saturating_add(1),
 				object: 0,
 			});
+		} else if update.filter.is_some()
+			&& let Some(filled) = &mut self.filled
+			&& filled.fate.get() != Some(&Fate::Finished)
+			&& range.excludes(
+				filled.start.group,
+				GroupSlice {
+					skip: filled.start.object,
+					until: self.range.slice(filled.start.group).until,
+				},
+			) {
+			// The narrowing retires that stream, so another serves what is still selected of
+			// its group. It starts over rather than where the old one got to: the reset drops
+			// whatever was in flight.
+			let start = range.start.map_or(filled.start, |start| start.max(filled.start));
+			self.tail = None;
+			if start.group == filled.start.group && range.reaches(start) {
+				*filled = Filled {
+					start,
+					fate: Default::default(),
+				};
+				self.tail = Some(tail(start));
+			}
 		}
 		let mut start = range.start.map_or(0, |start| start.group);
-		// Below its floor the live cursor already passed every group or never owned it, so
-		// lowering it for a fill-only update would hand those groups out a second time.
-		if update.filter.is_none() {
+		if keep_floor {
 			start = start.max(self.floor);
 		}
 		self.floor = start;
@@ -7598,12 +7651,12 @@ impl TrackServe {
 			group: key,
 			object: slice.skip,
 		});
-		let retired = Arc::new(AtomicBool::new(false));
+		let fate = Arc::new(OnceLock::new());
 		if self.live.as_ref().is_none_or(|live| key >= live.key) {
 			self.live = Some(LiveGroup {
 				key,
 				slice,
-				retired: retired.clone(),
+				fate: fate.clone(),
 			});
 		}
 		let gap = self.track.skipped_below(key);
@@ -7611,7 +7664,7 @@ impl TrackServe {
 			.gapped(gap)
 			.counted(self.opened.clone())
 			.terminal(self.terminal.clone())
-			.bounded(self.bounds.consume(), retired)
+			.bounded(self.bounds.consume(), fate)
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -7660,13 +7713,17 @@ impl TrackServe {
 								.filter(|end| end.group == tail.start.group)
 								.and_then(|end| end.object)
 								.map(|end| end.saturating_add(1));
-							self.opening = Some(self.serve_group(
+							let opening = self.serve_group(
 								group,
 								GroupSlice {
 									skip: tail.start.object,
 									until,
 								},
-							));
+							);
+							if let Some(filled) = &mut self.filled {
+								filled.fate = opening.fate.clone();
+							}
+							self.opening = Some(opening);
 						}
 					}
 					Poll::Pending => {}
@@ -8585,8 +8642,7 @@ struct GroupServe {
 	ids: TimedIds,
 	slice: GroupSlice,
 	bounds: Option<kio::Consumer<ServeRange>>,
-	/// Set when a narrowing gives this stream up.
-	retired: Arc<AtomicBool>,
+	fate: Arc<OnceLock<Fate>>,
 	ended: bool,
 	terminal: Option<Arc<Terminal>>,
 	marked: bool,
@@ -8662,7 +8718,7 @@ impl GroupServe {
 			relayed: false,
 			slice,
 			bounds: None,
-			retired: Default::default(),
+			fate: Default::default(),
 			ended: false,
 			terminal: None,
 			marked: false,
@@ -8671,9 +8727,9 @@ impl GroupServe {
 		}
 	}
 
-	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, retired: Arc<AtomicBool>) -> Self {
+	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, fate: Arc<OnceLock<Fate>>) -> Self {
 		self.bounds = Some(bounds);
-		self.retired = retired;
+		self.fate = fate;
 		self
 	}
 
@@ -8703,7 +8759,7 @@ impl GroupServe {
 			)
 		});
 		if excluded {
-			self.retired.store(true, Ordering::Relaxed);
+			let _ = self.fate.set(Fate::Retired);
 		}
 		excluded
 	}
@@ -9208,7 +9264,10 @@ impl GroupServe {
 						Ok(()) => {
 							let mut writer = writer;
 							match writer.finish() {
-								Ok(()) => self.state = GroupState::Closed { writer },
+								Ok(()) => {
+									let _ = self.fate.set(Fate::Finished);
+									self.state = GroupState::Closed { writer };
+								}
 								Err(err) => return Poll::Ready(Err(err)),
 							}
 						}
@@ -9708,6 +9767,29 @@ impl ServeRange {
 				None => end.object.is_none(),
 			})
 		.then_some(next)
+	}
+
+	/// Whether this range ends at `location` or later.
+	fn reaches(&self, location: Location) -> bool {
+		self.end.is_none_or(|end| {
+			end.group > location.group
+				|| (end.group == location.group && end.object.is_none_or(|object| object >= location.object))
+		})
+	}
+
+	/// Whether `other` selects nothing outside this range. A start not yet resolved to a
+	/// Location compares as outside.
+	fn contains(&self, other: ServeRange) -> bool {
+		let start = match (self.start, other.start) {
+			(Some(ours), Some(theirs)) => theirs >= ours,
+			_ => false,
+		};
+		// An end without an object is the whole group.
+		let last = |end: EndLocation| (end.group, end.object.is_none(), end.object);
+		start
+			&& self
+				.end
+				.is_none_or(|ours| other.end.is_some_and(|theirs| last(theirs) <= last(ours)))
 	}
 
 	/// Whether this range drops objects a stream serving `slice` of group `key` would send.

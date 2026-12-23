@@ -3257,6 +3257,187 @@ async fn widening_with_a_fill_streams_the_current_group_once() {
 	}
 }
 
+/// A narrowing after a widening's fill repeats nothing the fill or its tail already carried,
+/// and still delivers what it selects of a group left open. Widening again serves afresh.
+#[kio::test]
+async fn narrowing_after_a_fill_repeats_nothing() {
+	const fn at(group: u64, object: u64) -> Location {
+		Location { group, object }
+	}
+	let through = |object| Some(EndLocation { group: 9, object });
+	struct Case {
+		label: &'static str,
+		/// Each update's start, end, and whether it asks for a fill.
+		updates: Vec<(Location, Option<EndLocation>, bool)>,
+		/// How many updates group 9 stays open through before taking two later objects and
+		/// finishing, or `None` to finish with its first object.
+		open: Option<usize>,
+		/// How often groups 6 through 9's first objects, then the later two, went out.
+		sent: [usize; 6],
+	}
+	let widen = (at(6, 0), through(None), true);
+	let cases = [
+		Case {
+			label: "finished",
+			updates: vec![widen, (at(7, 0), through(None), false)],
+			open: None,
+			sent: [1, 1, 1, 1, 0, 0],
+		},
+		Case {
+			label: "still open",
+			updates: vec![widen, (at(7, 0), through(None), false)],
+			open: Some(2),
+			sent: [1, 1, 1, 1, 1, 1],
+		},
+		Case {
+			label: "narrowed twice",
+			updates: vec![
+				widen,
+				(at(7, 0), through(None), false),
+				(at(8, 0), through(None), false),
+			],
+			open: Some(3),
+			sent: [1, 1, 1, 1, 1, 1],
+		},
+		Case {
+			label: "start past the tail's first object",
+			updates: vec![widen, (at(9, 2), through(None), false)],
+			open: Some(2),
+			sent: [1, 1, 1, 1, 0, 1],
+		},
+		Case {
+			label: "end inside the tail",
+			updates: vec![widen, (at(7, 0), through(Some(1)), false)],
+			open: Some(2),
+			sent: [1, 1, 1, 1, 1, 0],
+		},
+		Case {
+			label: "end inside a tail already finished",
+			updates: vec![widen, (at(7, 0), through(Some(1)), false)],
+			open: Some(1),
+			sent: [1, 1, 1, 1, 1, 1],
+		},
+		Case {
+			label: "widened again with a fill",
+			updates: vec![widen, (at(8, 0), through(None), false), widen],
+			open: Some(3),
+			sent: [2, 2, 2, 2, 1, 1],
+		},
+		Case {
+			label: "widened again without a fill",
+			updates: vec![
+				(at(8, 0), through(None), true),
+				(at(9, 0), through(None), false),
+				(at(6, 0), through(None), false),
+			],
+			open: None,
+			// The fill carried 8 and 9 before the widening asked for them again.
+			sent: [1, 1, 2, 2, 0, 0],
+		},
+	];
+	let write_later = |group: Option<group::Producer>| {
+		let Some(mut group) = group else { return };
+		for payload in [b"later-1", b"later-2"] {
+			group
+				.write_frame(Frame::new(group.key_time(), payload.as_slice()))
+				.unwrap();
+		}
+		group.finish().unwrap();
+	};
+	for Case {
+		label,
+		updates,
+		open,
+		sent,
+	} in cases
+	{
+		let version = Version::Draft22;
+		let h = serve(version);
+		let mut last = None;
+		for (key, payload) in [(6, b"group-6"), (7, b"group-7"), (8, b"group-8"), (9, b"group-9")] {
+			let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), payload.as_slice()))
+				.unwrap();
+			if key < 9 || open.is_none() {
+				group.finish().unwrap();
+			} else {
+				last = Some(group);
+			}
+		}
+		kio::clock::sim::yield_now().await;
+		let mut request = ScriptedSession::new(Vec::new());
+		request.log = h.log.clone();
+		let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
+			.await
+			.unwrap();
+		// Starts past the cache, so only the updates select what it holds.
+		let ahead = Filter::Absolute {
+			start: at(20, 0),
+			end: None,
+		};
+		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, subscribe(ahead, None)));
+		serve_until(serving.as_mut(), "the subscription is accepted", || {
+			!h.log.trail().is_empty() && Wire::read(&h.log, version).sent(ietf::SubscribeOk::ID).is_some()
+		})
+		.await;
+		macro_rules! settle_serving {
+			() => {
+				for _ in 0..50 {
+					assert!(
+						futures::poll!(serving.as_mut()).is_pending(),
+						"{label}: ended early"
+					);
+					kio::clock::sim::yield_now().await;
+				}
+			};
+		}
+		for (answered, (start, end, fill)) in updates.into_iter().enumerate() {
+			if open == Some(answered) {
+				write_later(last.take());
+				settle_serving!();
+			}
+			let update = ietf::SubscribeUpdate {
+				request_id: RequestId(2 + 2 * answered as u64),
+				subscriber_priority: None,
+				forward: None,
+				filter: Some(Filter::Absolute { start, end }),
+				authorization_token: None,
+				new_group: None,
+				fill: fill.then_some(ietf::Fill {
+					group_order: None,
+					filter: None,
+					range_filters: false,
+				}),
+			};
+			let mut bytes = Vec::new();
+			let mut encoder = Encoder::new(&mut bytes, version.into());
+			encoder.varint(ietf::SubscribeUpdate::ID).unwrap();
+			update.encode(&mut encoder, version).unwrap();
+			request.push(&bytes);
+			serve_until(serving.as_mut(), "the update is accepted", || {
+				let wire = Wire::read(&h.log, version);
+				wire.messages
+					.iter()
+					.filter(|(id, _)| *id == ietf::RequestOk::ID)
+					.count() > answered
+			})
+			.await;
+			// Let the fill and its tail go out before the next update.
+			settle_serving!();
+		}
+		write_later(last);
+		h.track.finish_shared().unwrap();
+		serving.await.unwrap();
+		let payloads: [&[u8]; 6] = [b"group-6", b"group-7", b"group-8", b"group-9", b"later-1", b"later-2"];
+		assert_eq!(
+			payloads.map(|payload| occurrences(&h.log, payload)),
+			sent,
+			"{label}: times each object went out"
+		);
+	}
+}
+
 /// An update crossing its track's end, while the END_OF_TRACK marker waits for stream
 /// credit, ends at most its subscription: the session stays open, and the marker and
 /// PUBLISH_DONE still go out, leaving the update unanswered.
