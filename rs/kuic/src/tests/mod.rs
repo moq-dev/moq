@@ -3234,6 +3234,14 @@ fn server_half_rtt_data() {
 	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
 }
 
+/// Make `datagram` a slice of a larger receive batch, and return the rest of the batch
+fn batched(datagram: &mut BytesMut) -> Bytes {
+	let mut batch = BytesMut::from(&datagram[..]);
+	batch.resize(datagram.len() + 1200, 0);
+	*datagram = batch.split_to(datagram.len());
+	batch.freeze()
+}
+
 #[test]
 fn handshake_1rtt_handling() {
 	let _guard = subscribe();
@@ -3255,13 +3263,18 @@ fn handshake_1rtt_handling() {
 	const MSG: &[u8] = b"hello";
 	pair.client_send(client_ch, s).write(&mut &MSG[..]).unwrap();
 	pair.client_send(client_ch, s).finish().unwrap();
+	// The pacer holds it back at the instant the handshake flight left
+	pair.time = pair.time.saturating_add(Duration::from_micros(1));
 	pair.client.drive(pair.time, pair.server.addr);
 	let early = pair.client.outbound.len();
+	assert!(early > 0);
 
 	// Add the handshake flight back on, and deliver only the 1-RTT data first.
 	pair.client.finish_delay();
 	pair.drive_client();
 	let rest = pair.server.inbound.split_off(early);
+	let batches: Vec<_> = pair.server.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.iter().any(Bytes::is_unique));
 	let received = pair.server_conn_mut(server_ch).stats().udp_rx.datagrams;
 	pair.drive_server();
 	// The 1-RTT data arrived ahead of the client's Finished, so the server has not processed it.
@@ -3269,6 +3282,7 @@ fn handshake_1rtt_handling() {
 	assert_eq!(server.stats().udp_rx.datagrams, received + early as u64);
 	assert!(server.is_handshaking());
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), None);
+	assert!(batches.iter().all(Bytes::is_unique), "an early packet holds its batch");
 
 	pair.server.inbound.extend(rest);
 	pair.drive();
@@ -3302,7 +3316,6 @@ fn handshake_packet_before_initial() {
 	let (first, _) = PartialDecode::new(initial.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
 	assert_eq!(first.space(), Some(SpaceId::Initial));
 	let handshake = initial.split_off(first.len());
-	pair.client.inbound.push_front((time, ecn, initial));
 	// A 1-RTT PING arrives even earlier. Replaying the Handshake promotes the route
 	// before the PING can be read.
 	let ping = pair
@@ -3310,6 +3323,14 @@ fn handshake_packet_before_initial() {
 		.forge_packet(time, SpaceId::Data, &[0x01]);
 	pair.client.inbound.push_front((time, ecn, handshake));
 	pair.client.inbound.push_front((time, ecn, ping.as_slice().into()));
+	let rest = pair.client.inbound.split_off(2);
+	let batches: Vec<_> = pair.client.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.iter().any(Bytes::is_unique));
+	pair.drive_client();
+	assert!(batches.iter().all(Bytes::is_unique), "an early packet holds its batch");
+
+	pair.client.inbound.push_back((time, ecn, initial));
+	pair.client.inbound.extend(rest);
 	pair.drive_client();
 	assert!(is_connected(pair.client_conn_mut(client_ch)));
 	assert!(pair.client_conn_mut(client_ch).is_many());

@@ -3770,7 +3770,7 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
-		partial_decode: PartialDecode,
+		mut partial_decode: PartialDecode,
 	) -> Step {
 		// Keep established traffic on the direct path (wire_decode).
 		if !self.state.is_handshake() || !self.side.is_client() {
@@ -3782,6 +3782,8 @@ impl<R: Route> Conn<R> {
 				self.recover_crypto_early(now, path, Missing::Theirs);
 			}
 			if self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS {
+				// The limit counts packets, so each holds only its own bytes
+				partial_decode.detach();
 				self.undecryptable.push(UndecryptablePacket {
 					received: now,
 					arrival: self.arrival,
@@ -3879,7 +3881,7 @@ impl<R: Route> Conn<R> {
 					return Step::Next;
 				}
 			}
-			Ok((packet, number)) => {
+			Ok((mut packet, number)) => {
 				let span = match number {
 					Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
 					None => trace_span!("recv", space = ?packet.header.space()),
@@ -3905,6 +3907,11 @@ impl<R: Route> Conn<R> {
 						if self.side.is_server() {
 							self.recover_crypto_early(now, path, Missing::Theirs);
 						}
+						// The limit counts packets, so each holds only its own bytes. Not
+						// `Bytes::copy_from_slice`, whose second caller here would move it out of
+						// line for every received DATAGRAM frame.
+						packet.header_data = packet.header_data.to_vec().into();
+						packet.payload = BytesMut::from(&packet.payload[..]);
 						self.early_1rtt.push(EarlyPacket {
 							received: time.received,
 							arrival: self.arrival,
@@ -4274,7 +4281,8 @@ impl<R: Route> Conn<R> {
 				let ConnectionSide::Client { token, .. } = &mut self.side else {
 					unreachable!("we already short-circuited if we're server");
 				};
-				*token = packet.payload.freeze().split_to(token_len);
+				// Kept past the packet, so it holds only its own bytes
+				*token = packet.payload[..token_len].to_vec().into();
 				if let Some(state) = self.state.handshake_mut() {
 					*state = state::Handshake {
 						expected_token: Bytes::new(),
@@ -4708,7 +4716,8 @@ impl<R: Route> Conn<R> {
 						return Err(TransportError::FRAME_ENCODING_ERROR("empty token"));
 					}
 					trace!("got new token");
-					token_store.insert(server_name, token);
+					// Kept past the connection, so it holds only its own bytes
+					token_store.insert(server_name, token.to_vec().into());
 				}
 				Frame::Datagram(datagram) => {
 					// Refused before the rate cap is asked, which would otherwise drop it as if
