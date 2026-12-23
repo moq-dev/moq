@@ -845,7 +845,7 @@ impl Conn<Many> {
 		let space = &p.spaces[SpaceId::Data];
 		let oldest = [
 			space.sent_packets.range(..).next().map(|(pn, _)| pn),
-			space.lost_packets.first().map(|(pn, _)| pn),
+			space.lost_packets.first(),
 		];
 		let oldest = oldest.into_iter().flatten().min().unwrap_or(space.next_packet_number);
 		sent.retain(|&pn| pn >= oldest);

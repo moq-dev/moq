@@ -731,6 +731,12 @@ impl Connection {
 		route!(&self.inner, c => c.packet_numbers(space))
 	}
 
+	/// How many 1-RTT packets the data path holds as sent, and how many as lost
+	#[cfg(test)]
+	pub(crate) fn tracked_packets(&self) -> (usize, usize) {
+		route!(&self.inner, c => c.tracked_packets())
+	}
+
 	/// The ECN codepoints counted on packets received in `space`, as this connection's ACKs report
 	#[cfg(test)]
 	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {

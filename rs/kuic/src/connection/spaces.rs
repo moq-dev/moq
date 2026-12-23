@@ -11,8 +11,8 @@ use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
+use super::lost_packets::LostPackets;
 use super::sent_packets::SentPackets;
-use super::slots::Slots;
 use crate::{
 	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue, congestion,
 	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
@@ -158,8 +158,7 @@ pub(crate) struct NumberSpace {
 	/// Transmitted but not acked
 	pub(super) sent_packets: SentPackets,
 	/// Packets that were deemed lost
-	// Older packets are regularly removed in `detect_lost_packets`.
-	pub(super) lost_packets: Slots<LostPacket>,
+	pub(super) lost_packets: LostPackets,
 	/// Number of explicit congestion notification codepoints seen on incoming packets
 	pub(super) ecn_counters: frame::EcnCounts,
 	/// Recent ECN counters sent by the peer in ACK frames
@@ -174,6 +173,12 @@ pub(crate) struct NumberSpace {
 	/// An ACK of a packet sent before `controller_since` bounds it the same way, so the marks of
 	/// packets an earlier controller sent never reach the one running the path now.
 	pub(super) ecn_prior_ce: u64,
+	/// Packets sent marked on an earlier path, or before `controller_since`, that were forgotten
+	/// unacknowledged, so whose marks may yet raise the peer's counts
+	pub(super) ecn_prior_forgotten: u64,
+	/// The marked packets the peer's counts are known to hold: those it acknowledged, and those
+	/// forgotten that its counts showed it received
+	pub(super) ecn_accounted: u64,
 	/// The first packet number sent under the path's current congestion controllers, zero unless
 	/// swapped (`Path::rebuild_congestion`)
 	pub(super) controller_since: u64,
@@ -235,10 +240,12 @@ impl NumberSpace {
 			largest_acked_packet: None,
 			largest_acked_packet_sent: now,
 			sent_packets: SentPackets::default(),
-			lost_packets: Slots::default(),
+			lost_packets: LostPackets::default(),
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
 			ecn_prior_ce: 0,
+			ecn_prior_forgotten: 0,
+			ecn_accounted: 0,
 			controller_since: 0,
 
 			time_of_last_ack_eliciting_packet: None,
@@ -257,7 +264,7 @@ impl NumberSpace {
 		// Its probes can never be sent, and one left owed would read as a probe in flight
 		self.loss_probes = 0;
 		self.pending_acks = PendingAcks::new();
-		self.lost_packets = Slots::default();
+		self.lost_packets = LostPackets::default();
 		mem::take(&mut self.sent_packets)
 	}
 
@@ -390,6 +397,27 @@ impl NumberSpace {
 	pub(super) fn on_prior_path_acked(&mut self, ecn: Option<frame::EcnCounts>) {
 		if let Some(ecn) = ecn {
 			self.ecn_prior_ce = self.ecn_prior_ce.max(ecn.ce);
+		}
+	}
+
+	/// Bounds the marks of the packets counted in `ecn_prior_forgotten` as `on_prior_path_acked`
+	/// does, given an ACK carrying `ecn` whose packets `ecn_accounted` holds.
+	///
+	/// No packet number says that the peer received a forgotten packet, but its counts do, by
+	/// exceeding the packets known to be in them. Each forgotten packet explains one such count, so
+	/// what they excuse is bounded however long they stay unheard of.
+	#[cold]
+	#[inline(never)]
+	pub(super) fn on_forgotten_marks(&mut self, ecn: Option<frame::EcnCounts>) {
+		let Some(counts) = ecn else {
+			return;
+		};
+		let total = counts.ect0.saturating_add(counts.ect1).saturating_add(counts.ce);
+		let unexplained = total.saturating_sub(self.ecn_accounted);
+		if unexplained > 0 {
+			self.ecn_accounted = total;
+			self.ecn_prior_forgotten = self.ecn_prior_forgotten.saturating_sub(unexplained);
+			self.on_prior_path_acked(ecn);
 		}
 	}
 
@@ -556,17 +584,6 @@ pub(super) struct SentPacket {
 	pub(super) bandwidth_probe: bool,
 	/// Whether it was sent marked ECT(0), so its acknowledgement must raise the peer's ECN counts
 	pub(super) ecn: bool,
-}
-
-/// Represents one or more packets that are deemed lost.
-#[derive(Debug)]
-pub(super) struct LostPacket {
-	/// The time the packet was sent.
-	pub(super) time_sent: Instant,
-	/// The generation of the path it was sent marked ECT(0) on, if marked
-	pub(super) ecn_path: Option<u64>,
-	/// The generation of the path whose controller answered its loss, if one did
-	pub(super) congestion_path: Option<u64>,
 }
 
 /// Retransmittable data queue
@@ -1630,6 +1647,33 @@ mod test {
 			reordering_acks(5, 11, &shift(&[0, 1, 3, 5, 6, 7, 8, 9])),
 			[false, false, false, false, false, true, false, true]
 		);
+	}
+
+	fn counts(ect0: u64, ce: u64) -> Option<frame::EcnCounts> {
+		Some(frame::EcnCounts { ect0, ect1: 0, ce })
+	}
+
+	/// Each forgotten packet excuses one count that no acknowledged packet explains, however the
+	/// ACKs divide or order them
+	#[test]
+	fn forgotten_marks_are_charged_once() {
+		let mut space = NumberSpace::new(Instant::ZERO);
+		space.ecn_prior_forgotten = 20;
+		// Acknowledged packets explain a rise whether or not their ACK arrived in order
+		space.ecn_accounted = 5;
+		space.on_forgotten_marks(counts(5, 0));
+		space.ecn_accounted = 7;
+		space.on_forgotten_marks(counts(5, 2));
+		assert_eq!((space.ecn_prior_forgotten, space.ecn_prior_ce), (20, 0));
+
+		for ce in (4..=22).step_by(2) {
+			space.on_forgotten_marks(counts(5, ce));
+			assert_eq!(space.ecn_prior_ce, ce);
+		}
+		assert_eq!(space.ecn_prior_forgotten, 0);
+		assert_eq!(space.ecn_accounted, 27);
+		space.on_forgotten_marks(counts(5, 22));
+		assert_eq!(space.ecn_prior_forgotten, 0);
 	}
 }
 

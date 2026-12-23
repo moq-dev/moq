@@ -65,6 +65,7 @@ mod recovery_model;
 mod reset_stream_at;
 mod retired_cids;
 mod scream;
+mod sent_history;
 mod set_congestion;
 mod sim;
 mod token;

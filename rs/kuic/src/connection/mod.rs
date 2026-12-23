@@ -6,6 +6,7 @@ use std::{
 	convert::TryFrom,
 	fmt, io, mem,
 	net::{IpAddr, SocketAddr},
+	ops::RangeBounds,
 	sync::Arc,
 	task::Poll,
 };
@@ -56,6 +57,8 @@ use datagram::DatagramState;
 pub use datagram::Datagrams;
 
 mod keep_alive;
+
+mod lost_packets;
 
 mod mtud;
 mod multipath;
@@ -2503,6 +2506,10 @@ impl<R: Route> Conn<R> {
 		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
+			let numbers = &mut self.paths[path].spaces[space];
+			if numbers.ecn_prior_forgotten != 0 {
+				numbers.on_forgotten_marks(ack.ecn);
+			}
 			if response_heard && let Some(conn) = R::many(self) {
 				conn.on_response_heard(now, R::id(path));
 			}
@@ -2530,8 +2537,10 @@ impl<R: Route> Conn<R> {
 		}
 
 		let mut ack_eliciting_acked = false;
-		// Newly acknowledged packets sent marked on this path, which the peer's ECN counts cover
+		// Newly acknowledged packets sent marked, which the peer's ECN counts cover, on this path and
+		// on an earlier one
 		let mut ecn_acked = 0;
+		let mut ecn_acked_prior = 0;
 		let mut acked = mem::take(&mut self.acked);
 		acked.clear();
 		// This end's PATH_ABANDONs the peer now holds, whose path IDs may return their credit
@@ -2561,6 +2570,7 @@ impl<R: Route> Conn<R> {
 				let numbers = &mut self.paths[path].spaces[space];
 				// One an earlier path or controller sent may carry a mark that isn't this one's
 				if info.ecn && (!this_path || packet < numbers.controller_since) {
+					ecn_acked_prior += u64::from(!this_path);
 					numbers.on_prior_path_acked(ack.ecn);
 				}
 
@@ -2645,6 +2655,11 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Explicit congestion notification
+		let numbers = &mut self.paths[path].spaces[space];
+		numbers.ecn_accounted += ecn_acked + ecn_acked_prior;
+		if numbers.ecn_prior_forgotten != 0 {
+			numbers.on_forgotten_marks(ack.ecn);
+		}
 		if open && self.paths[path].data.sending_ecn {
 			if let Some(ecn) = ack.ecn {
 				// We only examine ECN counters from ACKs that we are certain we received in transmit
@@ -4963,6 +4978,9 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		p.timers.stop(PathTimer::PathValidation);
 		p.data.challenge = None;
+		// What went to the previous 4-tuple stays tracked, as the ACKs of a healthy flight follow the
+		// peer here, and the ACK of the challenge that validated this one finds the rest lost. The
+		// next migration takes any still left, so no more than one 4-tuple's ever waits.
 		p.prev = None;
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
@@ -5136,6 +5154,7 @@ impl<R: Route> Conn<R> {
 		};
 		bandwidth_probe::report_target(&mut *new_path.congestion, self.bandwidth_probe.target());
 		new_path.challenge = Some(Challenge::new(self.rng.random()));
+		new_path.first_packet = self.paths[path].spaces.data.next_packet_number;
 		let prev_timeout = self.validation_window(path);
 
 		let previous_local_ip = R::local(self, path);
@@ -5151,8 +5170,16 @@ impl<R: Route> Conn<R> {
 		if prev.challenge.is_none()
 			&& let Some(cid) = self.cids[path].remote.as_ref().map(CidQueue::active)
 		{
+			let first_packet = prev.first_packet;
 			prev.challenge = Some(Challenge::new(self.rng.random()));
 			self.paths[path].prev = Some(Box::new((cid, prev, previous_local_ip)));
+			// What the one before it left (`finish_validation`)
+			self.requeue_sent(path, ..first_packet);
+		} else {
+			// The path keeps the 4-tuple it validated before this one, if any, and gives this one up.
+			// With neither kept, nothing counts any packet in flight.
+			let kept = self.paths[path].prev.is_some();
+			self.requeue_sent(path, if kept { prev.first_packet } else { 0 }..);
 		}
 
 		// A path still waiting for the peer's first connection ID cannot challenge the address yet:
@@ -5176,7 +5203,7 @@ impl<R: Route> Conn<R> {
 
 	/// Return to the path the peer left, abandoning the unvalidated ones it moved to
 	fn fall_back(&mut self, now: Instant, path: R::Path, prev: PathData, previous_local_ip: Option<IpAddr>) {
-		self.replace_path(now, path, prev);
+		let abandoned = self.replace_path(now, path, prev);
 		R::set_local_ip(self, path, previous_local_ip);
 		let p = &mut self.paths[path];
 		p.data.challenge = None;
@@ -5185,20 +5212,37 @@ impl<R: Route> Conn<R> {
 		// No path counts what went out on the abandoned ones in flight, so loss detection would
 		// never find it lost: requeue it, as those addresses may never have reached the peer. A
 		// late ACK of it then goes unmatched, as one of a packet already declared lost may.
-		let p = &mut self.paths[path];
-		let generation = p.data.generation();
-		let space = &mut p.spaces[SpaceId::Data];
-		let sent: Vec<u64> = space
-			.sent_packets
-			.range(..)
-			.filter(|(_, info)| info.path_generation != generation)
-			.map(|(pn, _)| pn)
-			.collect();
-		for packet in sent {
-			let info = self.paths[path].spaces[SpaceId::Data]
+		self.requeue_sent(path, abandoned.first_packet..);
+
+		self.datagrams().drop_oversized();
+		// Its oldest unacknowledged packet may have gone with the 4-tuples it gave up
+		if let Some(conn) = R::many(self) {
+			conn.recount_unacked(R::id(path));
+		}
+		self.set_loss_detection_timer(now, path);
+		// The path's state reads from its 4-tuple, which went back to the one it left: live again
+		if let Some(conn) = R::many(self) {
+			conn.report(R::id(path));
+			conn.on_path_up(now, R::id(path));
+		}
+	}
+
+	/// Forget the 1-RTT packets numbered in `range` that `path` sent on a 4-tuple it gave up, and
+	/// queue what they carried to go out again
+	#[cold]
+	#[inline(never)]
+	fn requeue_sent(&mut self, path: R::Path, range: impl RangeBounds<u64>) {
+		let space = &mut self.paths[path].spaces[SpaceId::Data];
+		debug_assert!(
+			space
 				.sent_packets
-				.remove(packet)
-				.expect("listed above");
+				.range(..)
+				.is_sorted_by_key(|(_, info)| info.path_generation),
+			"each 4-tuple's packets form one run"
+		);
+		for (packet, info) in space.sent_packets.take_range(range) {
+			let space = &mut self.paths[path].spaces[SpaceId::Data];
+			space.ecn_prior_forgotten += u64::from(info.ecn);
 			// A probe's duplicates leave the loss of their data to the originals
 			if !info.bandwidth_probe {
 				for frame in info.stream_frames {
@@ -5212,18 +5256,6 @@ impl<R: Route> Conn<R> {
 			{
 				conn.requeue_path_frames(frames);
 			}
-		}
-
-		self.datagrams().drop_oversized();
-		// Its oldest unacknowledged packet may have gone with the 4-tuples it gave up
-		if let Some(conn) = R::many(self) {
-			conn.recount_unacked(R::id(path));
-		}
-		self.set_loss_detection_timer(now, path);
-		// The path's state reads from its 4-tuple, which went back to the one it left: live again
-		if let Some(conn) = R::many(self) {
-			conn.report(R::id(path));
-			conn.on_path_up(now, R::id(path));
 		}
 	}
 
@@ -6262,6 +6294,12 @@ impl<R: Route> Conn<R> {
 	}
 
 	#[cfg(test)]
+	pub(crate) fn tracked_packets(&self) -> (usize, usize) {
+		let space = &self.paths[R::data_path(self)].spaces[SpaceId::Data];
+		(space.sent_packets.range(..).count(), space.lost_packets.len())
+	}
+
+	#[cfg(test)]
 	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
 		self.paths[R::data_path(self)].spaces[space].ecn_counters
 	}
@@ -6825,14 +6863,8 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 	}
 
 	// Forget the losses we reasonably think will never arrive late, by `msquic`'s criterion: two
-	// probe timeouts after the packet was sent. Packets are sent, and so declared lost, in
-	// send-time order.
-	let two_pto = 2 * data.rtt.pto_base();
-	while let Some((_, info)) = space.lost_packets.first()
-		&& now.saturating_duration_since(info.time_sent) > two_pto
-	{
-		space.lost_packets.pop_first();
-	}
+	// probe timeouts after the packet was sent.
+	space.lost_packets.expire(now, 2 * data.rtt.pto_base());
 
 	// The 4-tuple a packet was sent on: the previous one if it went there, otherwise the current
 	// one
@@ -6856,6 +6888,19 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 		// losses alone read as a path that delivers nothing.
 		let generation = data.generation();
 		let controller = data.challenge.is_none();
+		// Older records make room before these, so a detection's own losses are always recorded
+		let (prev_window, prev_in_flight) = prev
+			.as_deref()
+			.map_or((0, 0), |prev| (prev.congestion.window(), prev.in_flight.bytes));
+		let window = data.congestion.window().saturating_add(prev_window);
+		let in_flight = data.in_flight.bytes.saturating_add(prev_in_flight);
+		// Whether a packet may carry a mark that isn't the running controller's
+		let since = space.controller_since;
+		let prior = |path_generation: u64, packet: u64| path_generation != generation || packet < since;
+		let mut prior_forgotten = 0;
+		space.lost_packets.make_room(now, window, in_flight, |lost| {
+			prior_forgotten += u64::from(lost.ecn && prior(lost.path_generation, lost.number));
+		});
 		for &packet in &lost_packets {
 			let info = space.sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
 			let state = info
@@ -6891,15 +6936,21 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 			// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
 			tuple.mtud.on_non_probe_lost(pn_space, packet, info.size);
 
-			space.lost_packets.insert(
-				packet,
-				spaces::LostPacket {
+			// A packet that never counted in flight, such as one of ACKs alone, has no loss to answer
+			if info.size != 0 {
+				space.lost_packets.insert(lost_packets::LostPacket {
+					number: packet,
 					time_sent: info.time_sent,
-					ecn_path: info.ecn.then_some(info.path_generation),
-					congestion_path: state.is_some().then_some(generation),
-				},
-			);
+					path_generation: info.path_generation,
+					size: info.size,
+					ecn: info.ecn,
+					answered: state.is_some(),
+				});
+			} else {
+				prior_forgotten += u64::from(info.ecn && prior(info.path_generation, packet));
+			}
 		}
+		space.ecn_prior_forgotten += prior_forgotten;
 
 		if data.mtud.black_hole_detected(now) {
 			stats.black_holes_detected += 1;
