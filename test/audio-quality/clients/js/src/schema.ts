@@ -647,6 +647,8 @@ export type ShaperCounters = {
 	throttled: number;
 	delayed: number;
 	reordered: number;
+	/** Dropped at the shaper's own socket, so the host's loss and not the path's. Null where unreported. */
+	socketDropped: number | null;
 };
 
 /** The shaper's run: its seed, how it exited, and what it did. */

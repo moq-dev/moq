@@ -21389,6 +21389,15 @@ rec {
             ];
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }

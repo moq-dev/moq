@@ -193,6 +193,11 @@ shape only the uplink and keep a plain delay on the way back, so the acknowledgm
 | `throttled` | Datagrams that waited for the rate limit. |
 | `delayed` | Datagrams given a nonzero delay, by the profile or by a batch holding them. |
 | `reordered` | Datagrams sent ahead of the delay, overtaking any still in flight. |
+| `socket_dropped` | Datagrams the kernel dropped at the shaper's own receiving sockets. Linux only; null in the report elsewhere. |
+
+A `socket_dropped` datagram is the host's loss, not the path's: the shaper never saw it, so no other
+counter includes it, `packets` too. The shaper asks for the relay's 8 MiB socket buffers to
+avoid these drops, but Linux clamps that to `net.core.rmem_max`, so raise it when a run reports any.
 
 ## Report
 

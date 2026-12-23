@@ -4791,6 +4791,8 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kuic-sock",
+ "libc",
  "rand 0.10.5",
  "rind-str0m",
  "serde",

@@ -40,13 +40,15 @@ use ingress::Watch;
 #[cfg(test)]
 mod mem;
 mod preset;
+#[cfg(not(test))]
+mod socket;
 
 pub use preset::Preset;
 
 use anyhow::Context;
 use kio::clock::Instant;
 #[cfg(test)]
-use mem::UdpSocket;
+use mem::{self as socket, UdpSocket};
 use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
 #[cfg(not(test))]
@@ -451,6 +453,10 @@ pub struct Counters {
 	pub delayed: u64,
 	/// Datagrams sent ahead of the delay, overtaking any still in flight.
 	pub reordered: u64,
+	/// Datagrams the kernel dropped at the shaper's own receiving sockets, before the
+	/// shaper saw them: the host's loss, not the path's, and in no other counter.
+	/// `None` where the platform does not report it, which is everywhere but Linux.
+	pub socket_dropped: Option<u64>,
 }
 
 impl fmt::Display for Counters {
@@ -459,7 +465,11 @@ impl fmt::Display for Counters {
 			f,
 			"{} packets, {} lost, {} overflowed, {} throttled, {} delayed, {} reordered",
 			self.packets, self.lost, self.overflowed, self.throttled, self.delayed, self.reordered
-		)
+		)?;
+		match self.socket_dropped {
+			Some(dropped) => write!(f, ", {dropped} dropped at the socket"),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -508,12 +518,14 @@ impl Shaper {
 			"rebind steps are only supported in the up direction"
 		);
 
-		let listen = UdpSocket::bind(config.bind)
+		let listen = socket::bind(config.bind)
 			.await
 			.with_context(|| format!("bind {}", config.bind))?;
 		let addr = listen.local_addr()?;
+		let listen = Arc::new(listen);
 
 		let tally = Arc::new([Tally::default(), Tally::default()]);
+		tally[UP].sockets.lock().unwrap().open(listen.clone());
 		let failed = Arc::new(OnceLock::new());
 		let cuts = Arc::new(AtomicU64::new(0));
 		let target = Arc::new(Mutex::new(config.target));
@@ -529,7 +541,7 @@ impl Shaper {
 			let ingress = ingress.clone();
 			async move {
 				if let Err(err) = run(
-					Arc::new(listen),
+					listen,
 					setup,
 					tally,
 					cuts,
@@ -750,6 +762,37 @@ struct Tally {
 	phases: Mutex<BTreeMap<usize, Treated>>,
 	/// Datagrams a batch held past when they would otherwise have left.
 	batched: AtomicU64,
+	/// The sockets this direction's datagrams arrive on.
+	sockets: Mutex<Sockets>,
+}
+
+/// One direction's receiving sockets, and what the kernel dropped at them.
+#[derive(Default)]
+struct Sockets {
+	open: Vec<Arc<UdpSocket>>,
+	/// Drops at sockets a rebind has since replaced.
+	retired: u64,
+}
+
+impl Sockets {
+	fn open(&mut self, socket: Arc<UdpSocket>) {
+		self.open.push(socket);
+	}
+
+	/// Stop counting `socket`, keeping the drops it already had.
+	fn retire(&mut self, socket: &Arc<UdpSocket>) {
+		self.open.retain(|open| !Arc::ptr_eq(open, socket));
+		self.retired += socket::drops(socket).unwrap_or_default();
+	}
+
+	fn dropped(&self) -> Option<u64> {
+		// Before the first flow there is no socket to ask, which is no count of zero.
+		if cfg!(not(target_os = "linux")) {
+			return None;
+		}
+		let open: Option<u64> = self.open.iter().map(|socket| socket::drops(socket)).sum();
+		Some(open? + self.retired)
+	}
 }
 
 /// The datagrams one phase treated.
@@ -771,6 +814,7 @@ impl Tally {
 			throttled: self.throttled.load(Ordering::Relaxed),
 			delayed: self.delayed.load(Ordering::Relaxed),
 			reordered: self.reordered.load(Ordering::Relaxed),
+			socket_dropped: self.sockets.lock().unwrap().dropped(),
 		}
 	}
 }
@@ -846,7 +890,13 @@ async fn run(
 					&& flow.mapping != mapping
 				{
 					// Bind while the old port is still occupied. Queued parcels keep their socket.
-					flow.updates.send_replace(Arc::new(bind_toward(to).await?));
+					let upstream = Arc::new(bind_toward(to).await?);
+					let old = flow.updates.send_replace(upstream.clone());
+					{
+						let mut sockets = tally[DOWN].sockets.lock().unwrap();
+						sockets.open(upstream);
+						sockets.retire(&old);
+					}
 					flow.mapping = mapping;
 					*tally[UP].rebinds.lock().unwrap().entry(at).or_default() += 1;
 				}
@@ -854,6 +904,7 @@ async fn run(
 			}
 			hash_map::Entry::Vacant(entry) => {
 				let upstream = Arc::new(bind_toward(to).await?);
+				tally[DOWN].sockets.lock().unwrap().open(upstream.clone());
 				let (updates, sockets) = tokio::sync::watch::channel(upstream);
 
 				let [up, down] = match &shared {
@@ -932,7 +983,7 @@ fn link(
 
 /// A socket that can reach `target`.
 async fn bind_toward(target: SocketAddr) -> anyhow::Result<UdpSocket> {
-	UdpSocket::bind(SocketAddr::new(local_ip(target), 0))
+	socket::bind(SocketAddr::new(local_ip(target), 0))
 		.await
 		.with_context(|| format!("bind a socket toward {target}"))
 }

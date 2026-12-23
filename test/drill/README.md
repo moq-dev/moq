@@ -142,7 +142,8 @@ draws from its own stream, numbered in the order clients first send, so
 concurrent clients that race to connect can swap streams between runs.
 
 The impairment is asserted, not assumed. The shaper counts what it lost,
-throttled, delayed, and reordered, the drill prints those counters, and
+throttled, delayed, and reordered, and on Linux what the kernel dropped at its own
+sockets, which is not path loss. The drill prints those counters, and
 `Shaper::verify` fails the run when an impairment the profile configures never
 acted and the traffic makes that silence implausible (below one in 10,000). A
 delay always acts, so one undelayed run fails outright, while a short run can

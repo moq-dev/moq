@@ -3,7 +3,7 @@ import { analyze, type Input, percentile, recovery } from "./analyze.ts";
 import type { Sample, Shaper } from "./schema.ts";
 
 const row = { runtime: "chromium", codec: "opus", rate: 48000, profile: "mild" } as const;
-const counters = { packets: 100, lost: 0, overflowed: 0, throttled: 0, delayed: 100, reordered: 0 };
+const counters = { packets: 100, lost: 0, overflowed: 0, throttled: 0, delayed: 100, reordered: 0, socketDropped: 0 };
 const shaper: Shaper = { seed: 7, status: 0, up: counters, down: counters };
 
 /** A clean run: 40 s of samples, the render clock 1000 ms behind the viewer's, the playhead 200 ms behind. */
