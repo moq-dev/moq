@@ -99,4 +99,6 @@ mod rtp_test;
 #[cfg(test)]
 mod seam_test;
 #[cfg(test)]
+mod si_test;
+#[cfg(test)]
 mod step_test;
