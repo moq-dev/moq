@@ -339,6 +339,8 @@ struct Reader {
 	superseded: Vec<(u64, Reading)>,
 	/// Groups reported dropped.
 	dropped: BTreeSet<u64>,
+	/// Every group handed out and every one reported dropped, in the order the reader saw them.
+	seen: Vec<Seen>,
 	/// Only groups past this one are owed: older ones were cached history at join, or
 	/// may have expired.
 	floor: Option<u64>,
@@ -356,6 +358,13 @@ struct Reader {
 	/// The group holding the range's start time when an arrival read first placed the range,
 	/// as the routes wrote groups then: what it owes starts there. See [`Model::place`].
 	holding: Option<u64>,
+}
+
+/// What a reader saw of one group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+	Group(u64),
+	Gap(u64),
 }
 
 impl Reader {
@@ -424,7 +433,9 @@ impl Reader {
 				));
 			}
 		}
-		self.dropped.extend(range.start..range.end.min(GROUPS));
+		let range = range.start..range.end.min(GROUPS);
+		self.seen.extend(range.clone().map(Seen::Gap));
+		self.dropped.extend(range);
 		Ok(())
 	}
 
@@ -816,6 +827,7 @@ impl Model {
 			handed: Vec::new(),
 			reading: BTreeMap::new(),
 			dropped: BTreeSet::new(),
+			seen: Vec::new(),
 			floor: self.identities[identity].newest(),
 			doomed: false,
 			expires: spec.expires(spec.range),
@@ -892,6 +904,7 @@ impl Model {
 						return Err(fail(index, format!("group {key} handed out before any route had it")));
 					}
 					reader.handed.push(key);
+					reader.seen.push(Seen::Group(key));
 					let earlier = reader.reading.insert(
 						key,
 						Reading {
@@ -1379,7 +1392,7 @@ fn a_filled_group_waits_for_the_answer_below_it() {
 			model.poll(0).unwrap();
 			unread().await;
 			let handed = &model.readers[0].as_ref().unwrap().handed;
-			assert!([0, 2, 4, 5].starts_with(handed), "passed a group silently: {handed:?}");
+			assert_eq!(*handed, [0], "passed a key still unanswered");
 		}
 		for fill in asked {
 			for key in [1, 3] {
@@ -1511,24 +1524,20 @@ fn a_group_the_next_route_gives_up_is_a_gap_below_what_it_held_back() {
 			}
 			let reader = model.readers[0].as_ref().unwrap();
 			assert_eq!(
-				reader.handed,
-				[0, 2],
+				reader.seen,
+				[Seen::Group(0), Seen::Gap(1), Seen::Group(2)],
 				"arrived {arrived}, between {between}, refused {refused}"
-			);
-			assert!(
-				reader.dropped.contains(&1),
-				"arrived {arrived}, between {between}, refused {refused}: no gap"
 			);
 		});
 	}
 }
 
-/// The replacing route gives one of two lost groups up while there is nothing to hand out yet, and
+/// The replacing route gives a lost group up while there is nothing to hand out yet, and
 /// the reader polls: the gap still goes out before the next group does.
 #[test]
 fn a_gap_given_up_before_the_next_group_outlives_its_copy() {
-	for case in 0..4 {
-		let (arrived, refused) = (case & 1 != 0, case & 2 != 0);
+	for case in 0..8 {
+		let (arrived, refused, above) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
 		kio::clock::sim::run(async move {
 			let mut model = Model::new(false);
 			model.up(0, 2);
@@ -1541,7 +1550,9 @@ fn a_gap_given_up_before_the_next_group_outlives_its_copy() {
 			if arrived {
 				model.write(0, 2, 1, 1);
 			}
-			model.write(0, 2, 2, 1);
+			if above {
+				model.write(0, 2, 2, 1);
+			}
 			model.down(0, 2);
 			let standby = model.identities[0].routes[0].as_mut().unwrap();
 			standby.track.start_resolved(2).unwrap();
@@ -1557,11 +1568,54 @@ fn a_gap_given_up_before_the_next_group_outlives_its_copy() {
 			model.write(0, 0, 2, usize::MAX);
 			model.settle().await.unwrap();
 			let reader = model.readers[0].as_ref().unwrap();
-			assert_eq!(reader.handed, [0, 2], "arrived {arrived}, refused {refused}");
-			assert!(
-				reader.dropped.contains(&1),
-				"arrived {arrived}, refused {refused}: no gap"
+			assert_eq!(
+				reader.seen,
+				[Seen::Group(0), Seen::Gap(1), Seen::Group(2)],
+				"arrived {arrived}, refused {refused}, above {above}"
 			);
+		});
+	}
+}
+
+/// A group lands above the one a fill still owes, and the cache lets it go before the reader gets
+/// there: once the fill answers, it is handed out or reported as a gap, whether or not the reader
+/// looked while it was held.
+#[test]
+fn a_group_evicted_above_a_waiting_reader_is_accounted_for() {
+	for case in 0..4 {
+		let (looked, whole) = (case & 1 != 0, case & 2 != 0);
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 2);
+			unread().await;
+			model.join(0, HISTORY).await.unwrap();
+			model.write(0, 2, 0, usize::MAX);
+			model.settle().await.unwrap();
+			model.up(0, 0);
+			model.settle().await.unwrap();
+			model.write(0, 2, 1, 1);
+			model.write(0, 2, 2, 1);
+			model.down(0, 2);
+			let standby = model.identities[0].routes[0].as_mut().unwrap();
+			standby.track.start_resolved(2).unwrap();
+			let track = standby.track.clone();
+			model.write(0, 0, 2, if whole { usize::MAX } else { 1 });
+			model.write(0, 0, 3, usize::MAX);
+			if looked {
+				unread().await;
+				model.poll(0).unwrap();
+			}
+			track.evict_expired_group(2);
+			model.write(0, 0, 1, usize::MAX);
+			model.settle().await.unwrap();
+			let reader = model.readers[0].as_ref().unwrap();
+			for key in 0..4 {
+				assert!(
+					reader.seen.contains(&Seen::Group(key)) || reader.seen.contains(&Seen::Gap(key)),
+					"looked {looked}, whole {whole}: {key} passed silently: {:?}",
+					reader.seen
+				);
+			}
 		});
 	}
 }

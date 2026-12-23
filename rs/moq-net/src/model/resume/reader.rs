@@ -1980,11 +1980,16 @@ impl Reader {
 		let serving = self.generation;
 		let mut bound = None;
 		let mut given_up = Vec::new();
+		let mut refused = Vec::new();
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
 			bound = sub.max_age_bound();
 			let route_failed = sub.route_failed();
+			// What its own fills refused, its feed may still deliver, but the read passes it now.
+			if !route_failed {
+				refused.extend(sub.refused_below(below));
+			}
 			for (run, hole) in sub.take_queued_drops(below) {
 				// As in `collect_drops`.
 				if hole == track::Hole::Drop && route_failed {
@@ -1997,7 +2002,6 @@ impl Reader {
 		}
 		// What a backfill of the serving route gave up, that route's own feed never names: it
 		// starts above. The read passes those keys, so no copy still feeding them delivers one.
-		let mut refused = Vec::new();
 		let mut passed = RangeSet::new();
 		for copy in (self.copies.iter_mut()).filter(|copy| copy.fills && Some(copy.generation) == serving) {
 			let Sub::Ready(sub) = &mut copy.sub else { continue };

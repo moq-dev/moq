@@ -648,8 +648,8 @@ pub(super) struct Cursor {
 	pub(super) next_key: u64,
 	/// The absolute arrival index [`Self::late`] has read up to.
 	pub(super) late: usize,
-	/// The keys [`Self::late`] read that the reader has yet to pass.
-	pub(super) unpassed: BTreeSet<u64>,
+	/// The key the last [`Self::late`] looked below.
+	pub(super) late_below: u64,
 	/// Exclusive upper key bound for `next_group` and `recv_group`. `None` means no
 	/// cap. Set by `set_range`;
 	/// can be raised, lowered, or unset at any time. Groups at or past the cap stay in
@@ -1424,7 +1424,7 @@ impl Cursor {
 			index: 0,
 			next_key: 0,
 			late: 0,
-			unpassed: BTreeSet::new(),
+			late_below: 0,
 			end_key: None,
 			// Uncapped, the servable groups are the window's.
 			servable: published.servable.clone(),
@@ -1570,16 +1570,18 @@ impl Cursor {
 
 	/// The keys that landed in this cursor's window and `below` has passed since it last looked: a
 	/// key cursor already read past them, so it never hands them out. One landed at or above
-	/// `below` is kept until passed, since a front may hold its reader below it across a switch.
+	/// `below` is found in the cache once passed, since a front may hold its reader below it across
+	/// a switch: a reader waiting there keeps nothing per group landing above it.
 	pub(super) fn late(&mut self, below: u64) -> Vec<u64> {
-		{
-			let state = self.state.read();
-			self.unpassed
-				.extend(state.arrivals_from(self.late).map(|entry| entry.key));
-			self.late = state.data.next_arrival;
-		}
-		let ahead = self.unpassed.split_off(&below);
-		(std::mem::replace(&mut self.unpassed, ahead).into_iter())
+		let state = self.state.read();
+		let from = std::mem::replace(&mut self.late, state.data.next_arrival);
+		let passed = std::mem::replace(&mut self.late_below, below).min(below);
+		let behind = (state.arrivals_from(from).map(|entry| entry.key)).filter(|key| *key < passed);
+		let since = (state.data.lookup.range(passed..below))
+			.filter(|(_, slot)| slot.visible)
+			.map(|(key, _)| *key);
+		behind
+			.chain(since)
 			.filter(|key| self.filter.window.contains(*key))
 			.collect()
 	}

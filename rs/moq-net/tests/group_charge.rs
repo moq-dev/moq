@@ -18,7 +18,7 @@ use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use moq_net::{Timestamp, broadcast, cache};
+use moq_net::{Timestamp, broadcast, cache, track};
 
 thread_local! {
 	/// Bytes *this* thread has allocated and not yet freed. Per-thread and not a
@@ -130,4 +130,50 @@ fn many_small_frames_charge_tracks_real_memory() {
 		charged as usize <= heap * 2,
 		"charged {charged} B/group against {heap} B of real heap"
 	);
+}
+
+/// An ordered reader waiting below a missing group holds no more than its cache does, however many
+/// groups land above it.
+#[test]
+fn a_reader_waiting_at_a_gap_stays_bounded() {
+	const WARM: u64 = 1024;
+	const CAPACITY: u64 = 64 * 1024;
+
+	let mut info = broadcast::Info::new();
+	info.pool = cache::Pool::new(cache::Config::default().with_capacity(CAPACITY));
+	let broadcast = info.produce();
+	let track = broadcast.create_track("chat", timed().with_max_age(None)).unwrap();
+	// Held, so the publisher may still create the group missing below.
+	let requests = track.requests();
+	let mut range = track::Range::default();
+	range.start = track::Start::Oldest;
+	// Up to the missing group, so the reader asks for nothing the cache lets go above it.
+	range.end = Some(1);
+	let mut reader = track
+		.subscribe(track::Subscription::default().with_ranges([range]))
+		.ordered();
+	let waiter = kio::Waiter::noop();
+
+	let mut feed = |keys: std::ops::Range<u64>| {
+		let mut handed = 0;
+		for key in keys {
+			let timestamp = Timestamp::from_millis(key).unwrap();
+			let group = requests
+				.create_group(Frame::new(timestamp, vec![0u8; PAYLOAD]))
+				.unwrap();
+			group.finish().unwrap();
+			while let std::task::Poll::Ready(item) = reader.poll_next_item(&waiter) {
+				assert!(item.unwrap().is_some(), "the track is open");
+				handed += 1;
+			}
+		}
+		(LIVE.with(Cell::get), handed)
+	};
+	assert_eq!(feed(0..1).1, 1);
+	// Far past the cache's capacity before measuring, so everything it bounds is at its size.
+	let (warm, early) = feed(2..WARM);
+	let (later, late) = feed(WARM..5 * WARM);
+	assert_eq!((early, late), (0, 0), "the reader waits below group 1");
+	let grown = later.saturating_sub(warm);
+	assert!(grown < CAPACITY as usize / 4, "grew {grown} B over {} groups", 4 * WARM);
 }
