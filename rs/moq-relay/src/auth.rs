@@ -1008,7 +1008,8 @@ impl Auth {
 	/// and `/tenant-a/../tenant-b` would reach the decider spelled under `tenant-a`.
 	///
 	/// A client certificate whose chain the relay could not trace is refused too, before
-	/// the decider could scope it as a bare leaf.
+	/// the decider could scope it as a bare leaf, and so is one whose chain has
+	/// [ended](moq_auth::Peer::expires) since its handshake.
 	///
 	/// A grant that caps a bitrate is refused: nothing here holds the session to it.
 	pub async fn admit(&self, request: Request) -> Result<Lease, Error> {
@@ -1049,10 +1050,15 @@ impl Auth {
 		if navigates(&request.path) {
 			return Err(Error::Request(format!("path {:?} has a dot segment", request.path)));
 		}
-		if request.tls.as_ref().is_some_and(|peer| peer.chain.is_empty()) {
-			return Err(Error::Request(
-				"the client certificate chain is too complex to trace".into(),
-			));
+		if let Some(peer) = &request.tls {
+			if peer.chain.is_empty() {
+				return Err(Error::Request(
+					"the client certificate chain could not be traced".into(),
+				));
+			}
+			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
+				return Err(moq_auth::Error::GrantExpired.into());
+			}
 		}
 		// Build the token from the grant the admission checked: re-reading it could
 		// pick up an update that skipped the check.
@@ -1380,9 +1386,9 @@ pub(crate) fn role(role: moq_net::setup::Role) -> Option<moq_auth::Role> {
 
 /// The certificate facts for a verified peer, or `None` when the chain does not parse.
 ///
-/// A chain too complex to trace reports an empty [`chain`](moq_auth::Peer::chain), which
-/// [`Auth::admit`] refuses: reporting the leaf alone would let padding hide the
-/// intermediate a server scopes by.
+/// Reads the verdict the identity was built with at the handshake, so every admission on
+/// one connection reports the same chain and end. A chain that could not be traced reports
+/// an empty [`chain`](moq_auth::Peer::chain), which [`Auth::admit`] refuses.
 pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::Peer> {
 	let fingerprint = identity.fingerprint()?;
 	let chain = identity
@@ -1844,6 +1850,28 @@ mod tests {
 			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
+	}
+
+	/// A certificate admits until its chain ends, not after.
+	#[tokio::test]
+	async fn an_ended_certificate_chain_is_refused() {
+		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let auth = config(None, &["anon"])
+			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
+			.unwrap();
+		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.expires = Some(clock.wall() + std::time::Duration::from_secs(60));
+			peer
+		});
+		assert!(auth.admit(request.clone()).await.is_ok());
+		clock.advance(std::time::Duration::from_secs(60)).unwrap();
+		let Err(Error::Refused(refusal)) = auth.admit(request).await else {
+			panic!("an ended chain was admitted");
+		};
+		assert_eq!(refusal.reason, moq_auth::refusal::Reason::Expired);
 	}
 
 	/// The relay reports the chain the leaf provably descends from, leaf first, ending

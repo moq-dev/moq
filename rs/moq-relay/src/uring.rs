@@ -701,7 +701,9 @@ async fn accept(
 		),
 	};
 
-	// Both transports have completed TLS, including client certificate validation.
+	// Both transports have completed TLS, including client certificate validation. The chain
+	// is judged here, once: on WebTransport that is after its CONNECT, still within the
+	// handshake deadline, since `accept_connecting` sends our SETTINGS early.
 	let sni = conn.connection().server_name().map(str::to_owned);
 	let identity = conn.connection().peer_identity().map(|chain| serve.tls.peer(chain));
 	let session = moq_uring::transport::Local::new(conn.clone());

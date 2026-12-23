@@ -9,6 +9,7 @@ The next `release` patch carries every fix from `/quest/0/oss-scan/`, plus the s
 Skip whatever an on-demand [cut](/quest/0.22.0/release/cut.md) from `main` has already carried. If a cut carries all of it, close this quest with the evidence.
 
 - Everything under Required.
+- [#13205](https://github.com/moq-dev/moq/pull/13205) (one client certificate chain verdict per connection), with the three lines its description lists.
 - [#12830](https://github.com/moq-dev/moq/pull/12830) (bounded handshakes with Retry), which is only on `main` (ANT-2026-73SRRU8C).
 - The equality check in `Routed::reconcile` from [#12410](https://github.com/moq-dev/moq/pull/12410) (ANT-2026-O5RUA5DU).
 - The lock order in `Demand::drop` from [#12733](https://github.com/moq-dev/moq/pull/12733), without the rest of that PR (ANT-2026-N6WFDVH9).
@@ -30,6 +31,5 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-N6WFDVH9.
 - [kuic terminal states](/quest/0/oss-scan/kuic-terminal-state.md)
 - [WebTransport accept](/quest/0/oss-scan/webtransport-accept.md)
 - [Capsule bump](/quest/0/oss-scan/capsule-bump.md)
-- [mTLS lineage](/quest/0/oss-scan/mtls-lineage.md)
 - [Namespace waiter](/quest/0/oss-scan/namespace-waiter.md)
 - [GSO latch](/quest/0.22.0/oss-scan/gso-latch.md)
