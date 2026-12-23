@@ -17,7 +17,7 @@ Guidance:
 
 1. **Profile current `kodecs-srt` and check upstream sender pacing first**:
    - Reproduce the steady-state playback CPU profile on current `kodecs-srt` using both `rs/moq-srt/benches/srt_gateway.rs` and the real-UDP multi-player probe from [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033#issuecomment-7941317287) to confirm no other avoidable user-space wakeups, copies, or timer churn dominate alongside the per-packet send path.
-   - Inspect `kodecs-srt` 0.6.1's `Timers::check_snd` (`src/protocol/time/mod.rs:85-95`) and `DuplexConnection::pace` (`src/connection/mod.rs:477-483`): verify that pushing a multi-packet 25 ms slot via `handle_data_input` still releases only 1 packet per `snd_period` timer wake. If `kodecs-srt` blocks draining a slot burst in one turn, file a `moq-dev/kodecs` issue (checking [moq-dev/kodecs#439](https://github.com/moq-dev/kodecs/issues/439) and keeping [moq-dev/kodecs#435](https://github.com/moq-dev/kodecs/issues/435)'s vanished-peer behavior intact) for a bounded burst-release allowance or pacing-window hook, and add a `Waiting` entry if `moq-srt` must wait for that `kodecs-srt` release bump before GSO can batch media packets.
+   - Upstream sender pacing is tracked in [moq-dev/kodecs#448](https://github.com/moq-dev/kodecs/issues/448) (which explains why `kodecs-srt` drips a burst out one packet per wakeup and 1 ms apart for the first 100 ms). Once that fix publishes, bump `kodecs-srt` so pushing a multi-packet 25 ms slot can drain together into GSO transmits.
 2. **Coarsen send pacing without altering timestamps**:
    - `Egress::push` (`rs/moq-srt/src/server.rs:173-204`) already stamps each semantic payload with its `moq_mux::Pacer` origin time, and SRT's receiver TSBPD releases on `timestamp + latency`. Hand each 25 ms TS slot over together to `moq-srt` (for example via an additive slot-batching mode on `ts::Export`/`ts::Release` or coalescing in `moq-srt`'s TS subscriber so non-SRT callers keeping smooth byte pacing remain unchanged).
    - Cap the burst size per send batch so high-bitrate streams split large 25 ms slots into bounded chunks rather than overflowing shallow queues (at 2.6 Mbps a slot is ~6 packets; holding at most one 25 ms slot adds <=25 ms latency).
@@ -40,7 +40,7 @@ Public API: additive `kuic_sock::udp::UdpSocketState` option/constructor for SRT
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#13042](https://github.com/moq-dev/moq/pull/13042) merges to `main` (edits `rs/moq-srt/src/srt.rs` and `rs/moq-srt/src/srt/udp.rs` on the same send path and adds `Socket::Fed` backed by `kuic_sock::udp::Transmit`); check `gh pr view 13042 -R moq-dev/moq --json state`.
+- moq-dev/kodecs: [moq-dev/kodecs#448](https://github.com/moq-dev/kodecs/issues/448) is fixed and published in a `kodecs-srt` release so bursts can drain together into GSO sends (`moq-dev/moq#13042` already merged). Check: that issue is closed and crates.io lists the release.
 
 ## Closes
 

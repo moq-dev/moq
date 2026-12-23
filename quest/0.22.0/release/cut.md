@@ -54,6 +54,10 @@ since that puts more work on the critical path).
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
 
+## Required
+
+- [Read LL-HLS open timed segments through one open-ended subscription](/quest/0.22.0/ll-hls-open-segment-subscription.md) - unreleased PR `#12733` regressed LL-HLS open-segment fetching to one upstream request per audio group; fix it before the next additive patch cut publishes `#12733`
+
 ## Closes
 
 - [#11073](https://github.com/moq-dev/moq/issues/11073)

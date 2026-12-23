@@ -26,11 +26,16 @@ its load-time libpipewire link).
 - `kodecs-pipewire` is kodecs's trimmed fork of pipewire-rs 0.10, folding
   `pipewire`, `libspa`, and their sys crates into one crate that loads
   `libpipewire-0.3.so.0` with `dlopen` and replaces the `bindgen` and `cc`
-  shims with pure-Rust SPA helpers. kodecs plans it as a drop-in for
-  `capture/pipewire.rs`: `init()` stays infallible, and `load() ->
-  Result<(), LoadError>` runs at setup. Call `load()` where a PipeWire
-  source opens or lists, and fail that source with the `LoadError`, never the
-  process.
+  shims with pure-Rust SPA helpers. Per
+  [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449)
+  (`quest/m1/kodecs-pipewire/` upstream), its API after `0.1.0` diverges from
+  pipewire-rs to provide a loop that stays on its thread, buffer leases, a
+  `roundtrip` call, and private `sys` bindings: `init()` stays infallible, and
+  `load() -> Result<(), LoadError>` runs at setup. Call `load()` where a
+  PipeWire source opens or lists, and fail that source with the `LoadError`,
+  never the process. Delete `Dequeued`, `Lease`, manual loop entry, and
+  `roundtrip` in `rs/moq-video/src/capture/pipewire.rs`, `pipewire/camera.rs`,
+  and `pipewire/crop.rs` once ported.
 - Decided 2026-12-01 (maintainer, CodeRabbit's review of
   [moq-dev/moq#10188](https://github.com/moq-dev/moq/pull/10188)): ✅ fold
   PipeWire into `capture`, which gains `kodecs-pipewire` and `ashpd` (now
@@ -59,9 +64,11 @@ Public API: additive. `capture` gains PipeWire sources, and `pipewire` becomes a
 
 ## Waiting
 
-- moq-dev/kodecs: `kodecs-pipewire` is published on crates.io. Check with
-  `cargo info kodecs-pipewire`.
+- moq-dev/kodecs: a `kodecs-pipewire` release after `0.1.0` ships the redesigned
+  API with `sys` private. Check: `quest/m1/kodecs-pipewire/` is gone from
+  `moq-dev/kodecs`'s `main`, and crates.io lists a version after `0.1.0`.
 
 ## Related
 
 - [Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate
+- [Audit leftover kodecs workarounds](/quest/0.22.x/kodecs-apis/README.md) - tracks adopting the redesigned kodecs APIs from moq-dev/kodecs#449

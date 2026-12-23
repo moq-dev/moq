@@ -17,6 +17,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-4GENAZBH.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-OE8AJE73.
 ```
 
-## Waiting
-
-- moq-dev/kodecs: a `kodecs-srt` release after 0.6.1 closes [moq-dev/kodecs#444](https://github.com/moq-dev/kodecs/issues/444). Check: that issue is closed and crates.io lists the version.
+(`kodecs-srt` 0.6.3 published the fix closing [moq-dev/kodecs#444](https://github.com/moq-dev/kodecs/issues/444) on 2026-12-22, so this bump is ready to claim.)

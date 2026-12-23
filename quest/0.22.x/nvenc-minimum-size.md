@@ -13,7 +13,7 @@ Guidance:
 1. **Dependency bump**: once a `kodecs-nvenc` release past `0.5.0` ships the capability query from [moq-dev/kodecs#442](https://github.com/moq-dev/kodecs/issues/442), bump `kodecs-nvenc` in `Cargo.toml` (workspace pin) and regenerate `Cargo.lock` and `rs/Cargo.nix`.
 2. **NVENC minimum helper (`rs/moq-video/src/encode/backend/nvenc.rs`)**:
    - Add `pub(super) fn below(config: &Config) -> Option<Minimum>` and wire the NVENC `Candidate` in `rs/moq-video/src/encode/backend/mod.rs` to `nvenc::below` instead of `unknown_minimum`.
-   - Because `Candidate::below` runs only after `Nvenc::open` fails, check `codec_guid(config.codec)`, `Encoder::load()`, and `cuda_driver_present()`, then open a short-lived `Encoder` on `input_context(config.input, &config.device)` to query `NV_ENC_CAPS_WIDTH_MIN` and `NV_ENC_CAPS_HEIGHT_MIN` (plus `NV_ENC_CAPS_WIDTH_MAX` and `NV_ENC_CAPS_HEIGHT_MAX` when checking whether the picture is also over the maximum).
+   - Because `Candidate::below` runs only after `Nvenc::open` fails, check `codec_guid(config.codec)`, `Encoder::load()`, and `cuda_driver_present()` (or, if [Adopt kodecs-nvenc's safe one-call encoder API](/quest/0.22.x/kodecs-apis/nvenc.md) has already landed and deleted `cuda_driver_present()`, use `kodecs-nvenc`'s redesigned fallible loader directly), then open a short-lived `Encoder` on `input_context(config.input, &config.device)` to query `NV_ENC_CAPS_WIDTH_MIN` and `NV_ENC_CAPS_HEIGHT_MIN` (plus `NV_ENC_CAPS_WIDTH_MAX` and `NV_ENC_CAPS_HEIGHT_MAX` when checking whether the picture is also over the maximum).
    - Split out a pure helper (mirroring VA-API's `excluded` in `rs/moq-video/src/encode/backend/vaapi.rs`) so unit tests can inject limits directly. Treat a non-positive or unavailable cap as `None` (unknown, refuses nothing), and return `Some(Minimum { width, height })` only when the requested picture is below the queried minimum and not also excluded by a queried maximum, so size is blamed only when it is the actual reason for refusal.
 3. **Docs**: update the stale comments in `rs/moq-video/src/encode/backend/nvenc.rs`, `rs/moq-video/src/encode/backend/mod.rs` (`unknown_minimum`), and `rs/moq-video/README.md` once NVENC reports its minimum in `Error::BelowMinimum`.
 4. **Tests**:
@@ -38,3 +38,4 @@ Public API: none (reuses `Error::BelowMinimum` from [moq-dev/moq#13121](https://
 ## Related
 
 - [NVENC AV1 encoding and shared Codec::Av1 surface](/quest/0.22.x/av1-encode/nvenc.md) - also needs a capability query from [moq-dev/kodecs#442](https://github.com/moq-dev/kodecs/issues/442)
+- [Adopt kodecs-nvenc's safe one-call encoder API](/quest/0.22.x/kodecs-apis/nvenc.md) - replaces `cuda_driver_present()` with `kodecs-nvenc`'s fallible loader

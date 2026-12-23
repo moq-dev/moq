@@ -45,9 +45,12 @@ Guidance:
   output streams with a period, sample formats), not a general audio API.
   Move Linux system and per-application loopback capture
   (`rs/moq-audio/src/capture/pipewire.rs`) off the `pipewire` crate onto
-  `kodecs-pipewire` as well, so `moq-audio` drops its direct `pipewire`
-  dependency and carries no load-time `libpipewire-0.3.so.0` dependency even
-  when the `pipewire` feature is enabled.
+  `kodecs-pipewire` as well, using its redesigned post-`0.1.0` API (including
+  the `client` and `link` modules, thread-confined loop, buffer leases, and
+  `roundtrip`, letting `rs/moq-audio/src/capture/pipewire.rs:812` delete its
+  local `roundtrip`), so `moq-audio` drops its direct `pipewire` dependency
+  and carries no load-time `libpipewire-0.3.so.0` dependency even when the
+  `pipewire` feature is enabled.
 - Host order: PipeWire (`kodecs-pipewire`), then ALSA (`kodecs-alsa`), so a
   modern Linux desktop keeps PipeWire's routing and device names, a
   headless or embedded host reaches kernel ALSA directly, and a
@@ -84,9 +87,13 @@ until `0.23`. Wire: none.
 
 ## Waiting
 
-- moq-dev/kodecs: `kodecs-pipewire` is published on crates.io (`kodecs-alsa` 0.2.1 is already published). Check with `cargo info kodecs-pipewire`.
+- moq-dev/kodecs: a `kodecs-pipewire` release after `0.1.0` ships the redesigned
+  API with `sys` private (`kodecs-alsa` 0.2.1 is already published). Check:
+  `quest/m1/kodecs-pipewire/` is gone from `moq-dev/kodecs`'s `main`, and
+  crates.io lists a version after `0.1.0`.
 
 ## Related
 
 - [Ship capture and playback](/quest/m3/cli-packaging.md) - needs the microphone path to start without system libraries
 - [moq-video's PipeWire on kodecs](/quest/0.22.x/video-pipewire-kodecs.md) - the same crate for screen and camera capture
+- [Audit leftover kodecs workarounds](/quest/0.22.x/kodecs-apis/README.md) - tracks adopting the redesigned kodecs APIs from moq-dev/kodecs#449
