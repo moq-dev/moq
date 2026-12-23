@@ -2,8 +2,11 @@
 //! slow viewer affects only itself, as behind a relay. The encoders back off once every session
 //! is slow, which is what a congested upload looks like.
 //!
-//! Every session counts, whatever it reads. Counting only those reading a rendition would flap
-//! it: switching it off for a slow reader removes that reader, which switches it back on.
+//! A session counts whatever it reads, but only while it carries media: a transport measures its
+//! path with the data it sends, so a paused viewer's estimate stays at what it was before the
+//! upload narrowed. While none carries any, there is no estimate and the encoders hold. They
+//! never fall back to a paused one's: switching a rendition off for its only reader would then
+//! switch it back on, over and over.
 //!
 //! Each such session adopts [`Inbound::allocator`]'s registry, so it probes for what the
 //! encoders reserve and its subscriptions gate their claims.
@@ -11,8 +14,15 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::Duration;
 
 use moq_net::bandwidth::{self, Rate};
+
+/// How often a session is checked for media.
+const WINDOW: Duration = Duration::from_secs(2);
+/// The least bytes a session carrying media sends in a [`WINDOW`]: below the packet overhead of
+/// the lightest audio, above what keep-alives and an occasional catalog add up to.
+const MEDIA: u64 = 2_000;
 
 /// Mirrors the live inbound sessions' send estimates into one allocator.
 #[derive(Clone)]
@@ -29,7 +39,7 @@ struct Shared {
 #[derive(Default)]
 struct Sessions {
 	next: u64,
-	/// Each followed session's latest estimate, `None` while it has none.
+	/// Each followed session's latest estimate, `None` while it has none that counts.
 	rates: BTreeMap<u64, Option<Rate>>,
 }
 
@@ -54,7 +64,7 @@ impl Inbound {
 	}
 
 	/// Follow `session`'s send estimate until dropped, which forgets it.
-	pub(crate) async fn follow(&self, session: moq_net::Session) {
+	pub(crate) async fn follow(&self, session: moq_net::Session) -> std::convert::Infallible {
 		let id = {
 			let mut sessions = self.shared.sessions.lock().unwrap();
 			let id = sessions.next;
@@ -68,8 +78,16 @@ impl Inbound {
 			demand: self.shared.estimate.demand(),
 			wanted: false,
 			source: None,
+			rate: None,
+			active: true,
+			sent: None,
 		};
-		kio::wait(|waiter| follower.poll(&session, waiter)).await
+		loop {
+			let following = kio::wait(|waiter| follower.poll(&session, waiter));
+			if kio::clock::timeout(WINDOW, following).await.is_err() && follower.source.is_some() {
+				follower.measure(session.stats().bytes_sent);
+			}
+		}
 	}
 }
 
@@ -82,11 +100,18 @@ struct Follower {
 	/// The session's estimate, held only while a reservation wants the maximum: holding it is
 	/// what keeps the session sampling its transport.
 	source: Option<bandwidth::Consumer>,
+	/// The latest estimate from `source`, `None` while it has none.
+	rate: Option<Rate>,
+	/// Whether the session carried media over the last [`WINDOW`]. One that just joined counts,
+	/// as its handshake measured the path.
+	active: bool,
+	/// What the session had sent when last checked, `None` on a transport that can't tell.
+	sent: Option<u64>,
 }
 
 impl Follower {
 	/// Never ready: follows until dropped.
-	fn poll(&mut self, session: &moq_net::Session, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll(&mut self, session: &moq_net::Session, waiter: &kio::Waiter) -> Poll<std::convert::Infallible> {
 		// The estimate producer lives as long as the shared state does, so this drains to pending.
 		while let Poll::Ready(Ok(wanted)) = self.demand.poll_wanted_changed(waiter) {
 			self.wanted = wanted;
@@ -119,10 +144,29 @@ impl Follower {
 		Poll::Pending
 	}
 
-	fn set(&self, rate: Option<Rate>) {
+	fn set(&mut self, rate: Option<Rate>) {
 		tracing::trace!(session = self.id, ?rate, "inbound send estimate");
+		self.rate = rate;
+		self.publish();
+	}
+
+	/// Check for media once a [`WINDOW`], given the session's total `sent`.
+	fn measure(&mut self, sent: Option<u64>) {
+		let active = match self.sent.zip(sent) {
+			Some((before, sent)) => sent.saturating_sub(before) >= MEDIA,
+			None => true,
+		};
+		self.sent = sent;
+		if self.active != active {
+			tracing::debug!(session = self.id, active, "counting an inbound send estimate");
+			self.active = active;
+			self.publish();
+		}
+	}
+
+	fn publish(&self) {
 		let mut sessions = self.shared.sessions.lock().unwrap();
-		sessions.rates.insert(self.id, rate);
+		sessions.rates.insert(self.id, self.rate.filter(|_| self.active));
 		self.shared.publish(&sessions);
 	}
 }
@@ -136,7 +180,7 @@ impl Drop for Follower {
 }
 
 impl Shared {
-	/// Publish the highest estimate any followed session has, or `None` while none has one.
+	/// Publish the highest estimate that counts, or `None` while none does.
 	///
 	/// Called under the sessions lock, so concurrent updates publish in the order they land.
 	fn publish(&self, sessions: &Sessions) {

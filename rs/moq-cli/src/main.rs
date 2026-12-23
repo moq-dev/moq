@@ -267,7 +267,7 @@ impl Serving {
 		match inbound {
 			Some(inbound) => tokio::select! {
 				result = supervised => result,
-				() = inbound.follow(session) => unreachable!("follows until dropped"),
+				never = inbound.follow(session) => match never {},
 			},
 			None => supervised.await,
 		}

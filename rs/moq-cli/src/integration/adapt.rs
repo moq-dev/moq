@@ -494,19 +494,29 @@ async fn a_slow_viewer_leaves_a_fast_one_at_full_quality() {
 	);
 }
 
-/// Every viewer behind one slow upload: the encoder backs off, though one of them is paused.
+/// Every viewer behind one upload that narrows: the encoder backs off, though one is paused.
 #[tokio::test]
 async fn a_slow_upload_lowers_the_video() {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let publisher = Publisher::spawn(false, None).await;
-	let upload = bottleneck(publisher.addr, true).await;
-	let (first, second) = (
-		Viewer::connect(upload.addr()).await,
-		Viewer::connect(upload.addr()).await,
-	);
+	let mut setup = link(publisher.addr);
+	setup.shared = true;
+	setup.config.down = limit(OPEN, 1);
+	setup.down.steps = vec![moq_shaper::Step {
+		at: NARROWS,
+		bits_per_second: Some(NARROW),
+		..Default::default()
+	}];
+	let upload = moq_shaper::Shaper::bind(setup).await.unwrap();
 	let _paused = Viewer::connect(upload.addr()).await;
-	let (mut video, _second_video) = (first.video().await, second.video().await);
+	let viewer = Viewer::connect(upload.addr()).await;
+	let mut video = viewer.video().await;
+	check(
+		&publisher,
+		"the video started low",
+		video.settle(|size| size > FULL).await,
+	);
 	check(
 		&publisher,
 		"the encoder never lowered",
@@ -543,7 +553,7 @@ async fn a_slow_viewer_beside_the_video_leaves_the_top_offered() {
 }
 
 /// A slow viewer that subscribes to the full-size rendition whenever it is offered never makes it
-/// flap for a fast one.
+/// flap for a fast one, which gets it back after a pause.
 #[tokio::test]
 async fn a_viewer_pinned_to_the_top_never_flaps_it() {
 	kio::clock::host_time();
@@ -564,6 +574,14 @@ async fn a_viewer_pinned_to_the_top_never_flaps_it() {
 	check(&publisher, "beside a pinned viewer", fast.until_top(true).await);
 	let mut video = fast.video().await;
 	check(&publisher, "beside a pinned viewer", fast.steady(&mut video, 90).await);
+
+	// A paused viewer's estimate is no longer measured, so it stops counting until it reads again.
+	drop(video);
+	check(&publisher, "beside a paused viewer", fast.until_top(false).await);
+	let mut names = fast.catalog.video.renditions.keys();
+	let low = names.find(|name| *name != fast.top().0).unwrap().clone();
+	let _low = fast.read(&low).await;
+	check(&publisher, "once it resumed", fast.until_top(true).await);
 	pinned.abort();
 }
 
