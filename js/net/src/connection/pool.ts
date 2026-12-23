@@ -587,7 +587,7 @@ export namespace Connection {
 	export type Transport = TransportType;
 	/** Tuning for the WebSocket fallback. @reexport */
 	export type WebSocketProps = WebSocketPropsType;
-	/** Whether a session heard from its peer within twice its probe interval. @reexport */
+	/** Whether a session heard from its peer within its transport's stale deadline. @reexport */
 	export type Liveness = LivenessType;
 	/** WebTransport options, including friendlier certificate pinning. @reexport */
 	export type WebTransportProps = WebTransportPropsType;

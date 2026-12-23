@@ -2,7 +2,7 @@ import { Derived, type Getter, Signal } from "@moq/signals";
 import type { Goaway } from "./goaway.ts";
 
 /**
- * Whether a session heard from its peer within twice its probe interval. Evidence about the
+ * Whether a session heard from its peer within its transport's stale deadline. Evidence about the
  * whole session, never one track: a quiet track on a live session stays `live`. Mirrors Rust's
  * `moq_net::transport::Liveness`.
  */
