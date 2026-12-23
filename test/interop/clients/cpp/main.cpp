@@ -9,8 +9,7 @@
 // once a non-empty video frame arrives too (exit 1 on timeout or no data).
 //
 //   ffmpeg ... -f h264 - | cpp-interop publish --url http://localhost:4443 --broadcast b.hang --tone 440
-//   cpp-interop subscribe --url http://localhost:4443 --broadcast b.hang --timeout 20 \
-//       --audio-out /tmp/audio --audio-ms 600
+//   cpp-interop subscribe --url http://localhost:4443 --broadcast b.hang --timeout 20 --audio-out /tmp/audio --audio-ms 600
 //
 // --version offers only that version. --grant waits for the grant the relay sends over AUTH
 // and prints it as an `auth granted` line before the client starts.

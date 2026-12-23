@@ -29,4 +29,10 @@ if(CMAKE_CXX_STANDARD LESS 23)
     add_executable(probe-cxx23 probe.cpp)
     target_link_libraries(probe-cxx23 PRIVATE moq::cpp)
     target_compile_features(probe-cxx23 PRIVATE cxx_std_23)
+
+    # Only the interop runs, never on Windows, start this client, so a binding change that
+    # breaks it must fail here. It links the bindings above rather than compiling its own.
+    if(NOT MSVC)
+        add_subdirectory(../../../test/interop/clients/cpp interop)
+    endif()
 endif()

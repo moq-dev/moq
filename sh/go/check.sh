@@ -8,8 +8,8 @@ fi
 # Local smoke check for the Go module.
 #
 # Fails on in-tree Go that `gofmt -l` flags, then stages the ffi + wrapper
-# modules from this checkout (sh/go/stage.sh) and runs `go vet` and
-# `go test -race` against them. Intended for `just go check`.
+# modules from this checkout (sh/go/stage.sh), runs `go vet` and
+# `go test -race` against them, and builds the interop client. Intended for `just go check`.
 #
 # The main repo stays binary-free: no `.a` or generated `.go` files land
 # in go/ during local development. Everything happens in dist/, which is
@@ -52,6 +52,7 @@ fi
 # Stage into the workspace's dist/ (gitignored at repo root).
 STAGE_PARENT="$WORKSPACE_DIR/dist"
 STAGED=$(bash "$SCRIPT_DIR/stage.sh" --output "$STAGE_PARENT")
+FFI_PKG=$(printf '%s\n' "$STAGED" | sed -n 1p)
 WRAPPER_PKG=$(printf '%s\n' "$STAGED" | sed -n 2p)
 
 echo "go check: checking error sentinels..."
@@ -78,4 +79,8 @@ echo "go check: go vet ./..."
 go vet ./...
 echo "go check: go test -race ./..."
 go test -race ./...
+# Only the interop runs start this client, so a binding change that breaks it must fail here.
+echo "go check: building the interop client..."
+bash "$WORKSPACE_DIR/test/interop/clients/go/build.sh" "$FFI_PKG" "$WRAPPER_PKG" \
+    "$STAGE_PARENT/go-interop" "$STAGE_PARENT/go-interop/interop"
 echo "go check: ok"

@@ -153,7 +153,8 @@ module() {
 
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
 # generate from it, built by the `cargo build-ffi` alias in .cargo/config.toml.
-# Each binding's check also compiles its doc samples. Python, Kotlin, and Swift
+# Each binding's check also compiles its doc samples, and py, go, and cpp build
+# or type-check their interop client. Python, Kotlin, and Swift
 # render through the rs/uniffi-bindgen generator fork. kt, swift, go, and cpp
 # each build moq-ffi's cdylib with the same features and profile
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
@@ -161,7 +162,7 @@ module() {
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py takes target/ffi-testing for its testing,openh264
 # build, and carla runs its tools outside py's venv.
-module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
+module py '^(sdk/|py/|test/interop/clients/python/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
@@ -202,7 +203,7 @@ module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main
 module c '^(sdk/|\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
     tools='cargo cmake cc c++ pkg-config uniffi-bindgen-cpp clang-format' compiles=check fix
 # The package links libmoq's native-libs lists, and compiles its doc samples.
-module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
+module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|test/interop/clients/cpp/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=cpp fix
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
@@ -274,7 +275,7 @@ module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
 # queue then checks a formatter bump.
 module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
-module go '^(sdk/|\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
+module go '^(sdk/|\.cargo/config\.toml$|go/|test/interop/clients/go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
     tools='cargo go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'

@@ -182,7 +182,7 @@ python3 sh/js/workspace.py test --units moq-doc
 # configuration as well as their own trees.
 [tests.go]
 tier = "pr"
-paths = ["sdk/", "go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
+paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just go check"
 
@@ -194,7 +194,7 @@ run = "just c check"
 
 [tests.cpp]
 tier = "pr"
-paths = ["sdk/", "cpp/moq/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+paths = ["sdk/", "cpp/moq/", "test/interop/clients/cpp/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just cpp check"
 

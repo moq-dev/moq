@@ -103,7 +103,8 @@ timeout_method = "signal"
 [tool.pyright]
 reportUnnecessaryTypeIgnoreComment = "error"
 pythonVersion = "3.11"
-include = ["py"]
+# Only the interop runs start their client, so a wrapper change that breaks it must fail here.
+include = ["py", "test/interop/clients/python"]
 # The tests import their test clock as a sibling module.
 extraPaths = ["py/moq-rs/tests"]
 # Skip uniffi-bindgen output: it's regenerated on every build and isn't

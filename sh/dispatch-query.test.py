@@ -217,6 +217,14 @@ class QueryTests(unittest.TestCase):
                 self.assertTrue(any(call.startswith("rs test-changed ") for call in calls), calls)
                 (self.repo / path).unlink()
 
+    def test_interop_clients_run_their_bindings_check(self):
+        for client, module in (("cpp", "cpp"), ("go", "go"), ("python", "py")):
+            with self.subTest(client=client):
+                path = f"test/interop/clients/{client}/client"
+                self.change(path)
+                self.assertIn(f"{module} check", self.run_ci())
+                (self.repo / path).unlink()
+
     def test_generator_pin_checks_the_bindings_it_renders(self):
         self.change("rs/uniffi-bindgen/Cargo.toml")
         calls = self.run_ci()

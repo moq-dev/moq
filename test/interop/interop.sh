@@ -802,7 +802,7 @@ prepare_go() {
         return
     }
     echo "building go client (workspace moq-go via uniffi-bindgen-go)..."
-    local staged ffi_pkg wrapper_pkg src="$HARNESS_RUN/go-client"
+    local staged ffi_pkg wrapper_pkg
     if ! staged=$(bash "$WORKSPACE/sh/go/stage.sh" --output "$HARNESS_RUN/go-stage" 2>"$HARNESS_RUN/go-stage.log"); then
         mark_broken go "sh/go/stage.sh failed"
         sed 's/^/        /' "$HARNESS_RUN/go-stage.log" >&2 || true
@@ -810,20 +810,8 @@ prepare_go() {
     fi
     ffi_pkg=$(printf '%s\n' "$staged" | sed -n 1p)
     wrapper_pkg=$(printf '%s\n' "$staged" | sed -n 2p)
-    mkdir -p "$src"
-    cp "$CLIENTS/go/go.mod" "$CLIENTS/go/main.go" "$src/"
     GO_INTEROP="$HARNESS_RUN/go-interop"
-    if ! (
-        cd "$src"
-        export CGO_ENABLED=1 GOFLAGS=-mod=mod
-        local replaces=(-replace="moq.dev/moq=$wrapper_pkg" -replace="moq.dev/moq-ffi=$ffi_pkg") lib
-        for lib in "$ffi_pkg"/lib/*/; do
-            replaces+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
-        done
-        go mod edit "${replaces[@]}"
-        # Scratch copy is outside the git tree; stamping VCS info fails in a worktree.
-        go build -buildvcs=false -o "$GO_INTEROP" .
-    ) >"$HARNESS_RUN/go-build.log" 2>&1; then
+    if ! bash "$CLIENTS/go/build.sh" "$ffi_pkg" "$wrapper_pkg" "$HARNESS_RUN/go-client" "$GO_INTEROP" >"$HARNESS_RUN/go-build.log" 2>&1; then
         mark_broken go "go build failed"
         sed 's/^/        /' "$HARNESS_RUN/go-build.log" >&2 || true
     fi
