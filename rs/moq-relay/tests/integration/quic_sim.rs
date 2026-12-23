@@ -459,16 +459,6 @@ fn concurrent_groups_carry_bulk_transfers_losslessly() {
 	memory::run(|| bulk(SESSIONS, 64 * 1024, 1024 * 1024, Some(WINDOW)));
 }
 
-/// [`concurrent_groups_carry_bulk_transfers_losslessly`] on one fixed seed. It does not cover the
-/// wake of a retiring group's siblings that <https://github.com/moq-dev/moq/pull/12581> added: a
-/// track here holds one group, so no seed reaches it. moq-net's publisher tests do.
-#[test]
-fn concurrent_groups_carry_bulk_transfers_losslessly_seeded() {
-	memory::run_seeded(2427050527938544249, || {
-		bulk(SESSIONS, 64 * 1024, 1024 * 1024, Some(WINDOW))
-	});
-}
-
 /// [`concurrent_groups_carry_bulk_transfers_losslessly`] at [`MANY`] sessions, past what any
 /// fixed credit per paused stream fits in half the connection window. Every one still
 /// pauses, since a paused stream holds a share of that half set by its slot, not by how many
