@@ -69,7 +69,7 @@ const PMT_PID: u16 = 0x1000;
 /// First elementary-stream PID; each track gets the next one.
 const FIRST_ES_PID: u16 = 0x1001;
 /// Re-emit PAT/PMT at least this often (wall-clock of the media) for tune-in.
-const PSI_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const PSI_INTERVAL: Duration = Duration::from_millis(500);
 /// The cadence of changed SI snapshots, bounding how fast a revising publisher
 /// can make the mux re-emit its tables. Clock revisions use an absolute grid;
 /// ordinary SI measures from the last emission. The import side
@@ -260,6 +260,8 @@ enum RateHandoff {
 	WaitingForSpare {
 		next_epoch: u64,
 		stalled_windows: u8,
+		/// The wait was logged, once for the handoff.
+		warned: bool,
 	},
 	/// Tables can switch in this wire slot, after all old keys are due.
 	Draining {
@@ -576,8 +578,10 @@ struct Track {
 	/// The earliest next video DTS, inherited from the previous PID holder
 	/// until this track queues its first video frame.
 	decode_floor: Floor,
-	/// The largest frame payload read, which sizes an [`AudioFloor`].
+	/// The largest frame payload read, which sizes an [`AudioFloor`] and a [`Self::demand`].
 	largest: usize,
+	/// How long the last frame muxed lasts, if it may share a PES ([`Self::samples`]).
+	cadence: Option<Duration>,
 	/// How far its program's schedule runs ahead of the media's timeline ([`Schedule::origin`]).
 	origin: Duration,
 }
@@ -644,6 +648,7 @@ impl Track {
 			released: None,
 			decode_floor: EARLIEST_DTS,
 			largest: 0,
+			cadence: None,
 			origin,
 		}
 	}
@@ -967,6 +972,43 @@ impl Track {
 			.saturating_sub(usize::try_from(behind).unwrap_or(usize::MAX).saturating_mul(len))
 			.min(usize::from(u16::MAX) - PES_OPTIONAL_LEN);
 		(size, (size / len.max(1)).max(1) as u128)
+	}
+
+	/// The most the track asks of a multiplex padded under `delay` with its audio keyed as now, a
+	/// PCR riding each slot of its PESs if it is the `clock`. `None` for one whose coming frames
+	/// may outgrow those read, or which its decoder buffer may hold back past its first slot.
+	fn demand(&self, delay: Duration, clock: bool) -> Option<schedule::Demand> {
+		// These code every frame at the stream's bitrate, where AAC and Opus frames swing.
+		if !matches!(self.kind, Kind::Mp2 { .. } | Kind::Ac3 | Kind::Eac3) || self.largest == 0 {
+			return None;
+		}
+		let frame = self.cadence.filter(|frame| !frame.is_zero())?;
+		let buffer = self.buffer()?;
+		let slots = schedule::ahead(Some(&buffer), schedule::slot(delay.as_nanos())) + 1;
+		let room = buffer
+			.size?
+			.checked_sub(PES_PREFIX_LEN + PES_OPTIONAL_LEN)?
+			.min(usize::from(u16::MAX) - PES_OPTIONAL_LEN);
+		let fit = (room / self.largest).max(1) as u128;
+		let spans = ((delay / 2).as_nanos() / frame.as_nanos() + 1).min(fit);
+		// Whole PESs of earlier frames may still sit in B as this one starts to arrive.
+		let span = (slots + 1) * PCR_INTERVAL.as_nanos();
+		let held = span.div_ceil(frame.as_nanos()) + spans;
+		if held * self.largest as u128 > room as u128 {
+			return None;
+		}
+		let pcrs = if clock { slots as usize * PCR_FIELD_LEN } else { 0 };
+		// A PES is cut at each multiple of the frames B holds, and of those half the delay spans
+		// within it ([`Self::pack_start`]), so the last before B's multiple may be shorter.
+		let pes = |frames: u128| {
+			let bytes = frames as usize * self.largest + PES_PREFIX_LEN + PES_OPTIONAL_LEN + FLAGS_FIELD_LEN + pcrs;
+			(bytes.div_ceil(schedule::PAYLOAD) as u128, frames * frame.as_nanos())
+		};
+		let cycle = (0..fit)
+			.step_by(spans as usize)
+			.map(|at| pes(spans.min(fit - at)))
+			.collect();
+		Some(schedule::Demand { slots, cycle })
 	}
 
 	/// The PSI repetition slot a PES of the track keeps to, if any. AAC with a program config
@@ -1954,6 +1996,25 @@ where
 			track.padded = rate.is_some();
 		}
 		std::mem::replace(&mut self.led_rate, rate) != rate
+	}
+
+	/// Whether every slot of a multiplex padded to its rate has room for the audio as it is keyed
+	/// now, sent no further ahead. Only audio alone can tell: other media is not as regular.
+	fn fits_without_lead(&self) -> bool {
+		let (Some(rate), Some(psi)) = (self.mux_rate, &self.psi) else {
+			return false;
+		};
+		// The schedule counts only the SI its grid repeats ([`Export::mux`]).
+		if (self.si.values()).any(|si| si.clock || SiTrack::cadence(si.interval).is_zero()) {
+			return false;
+		}
+		let clock = psi.pcr_pid();
+		// The clock rides a lone track's packets, where one of several may have none to carry it.
+		let clocked = self.tracks.len() == 1 && self.tracks.values().all(|track| clock == Some(track.pid));
+		let demands: Option<Vec<_>> = (self.tracks.values())
+			.map(|track| track.demand(self.delay, clocked))
+			.collect();
+		demands.is_some_and(|demands| self.schedule.fits(rate, &demands, clocked))
 	}
 
 	/// How long a video track's HRD needs its pictures sent ahead, if that is past the delay.
@@ -3422,12 +3483,13 @@ where
 		});
 		let program = &mut self.program;
 		let window = schedule::slot(program.delay.as_nanos());
-		let (retry, stalled_windows) = match program.handoff {
+		let (retry, stalled_windows, warned) = match program.handoff {
 			RateHandoff::WaitingForSpare {
 				next_epoch,
 				stalled_windows,
-			} => (epoch >= next_epoch, stalled_windows),
-			_ => (false, 0),
+				warned,
+			} => (epoch >= next_epoch, stalled_windows, warned && !rate_changed),
+			_ => (false, 0, false),
 		};
 		// A replacement of an unpadded output has shown no spare before its first frame goes out,
 		// so it starts unpadded too if its rate needs audio sent further ahead.
@@ -3493,6 +3555,7 @@ where
 				true => RateHandoff::WaitingForSpare {
 					next_epoch: epoch + 1,
 					stalled_windows: 0,
+					warned: false,
 				},
 				false => RateHandoff::Settled,
 			};
@@ -3509,8 +3572,17 @@ where
 			stalled_windows.saturating_add(u8::from(retry))
 		};
 		// Two windows without progress can straddle a stall. Settle for partial
-		// lead only if every affected track has gained a usable slot.
-		program.handoff = if waiting && (without_lead || stalled_windows < 2) {
+		// lead only if every affected track has gained a usable slot, or needs none.
+		let stalled = waiting && stalled_windows >= 2;
+		let blocked = stalled && without_lead && !program.fits_without_lead();
+		if blocked && !warned {
+			tracing::warn!(
+				rate = program.mux_rate,
+				delay = ?program.delay,
+				"the source leaves too little of the delay to send audio further ahead, which its multiplex rate may need, so the output is not padded yet; set --mux-rate or raise --delay to avoid the wait"
+			);
+		}
+		program.handoff = if blocked || (waiting && !stalled) {
 			let next_epoch = match program.handoff {
 				RateHandoff::WaitingForSpare { next_epoch, .. } if !retry => next_epoch,
 				_ => epoch + if grew { 2 } else { 1 },
@@ -3518,6 +3590,7 @@ where
 			RateHandoff::WaitingForSpare {
 				next_epoch,
 				stalled_windows,
+				warned: warned || blocked,
 			}
 		} else if let Some(decode) = newest {
 			RateHandoff::Draining {
@@ -4809,8 +4882,11 @@ where
 					stream_id: stream_id(&kind),
 				};
 				// Only a delay leaves the frames time to wait for the ones after them.
-				let track = self.program.tracks.get(name).context("missing track")?;
-				if let Some((samples, rate)) = track.samples(&es_payload).filter(|_| !self.program.delay.is_zero()) {
+				let track = self.program.tracks.get_mut(name).context("missing track")?;
+				let samples = track.samples(&es_payload);
+				track.cadence =
+					samples.map(|(samples, rate)| Duration::from_nanos(1_000_000_000 * samples / u64::from(rate)));
+				if let Some((samples, rate)) = samples.filter(|_| !self.program.delay.is_zero()) {
 					return self.pack(
 						name,
 						unit,
@@ -5577,6 +5653,8 @@ const PES_DTS_LEN: usize = 5;
 /// An adaptation field carrying flags alone, as a PES's first packet does when it starts a group
 /// or a break: its length byte and flags byte.
 const FLAGS_FIELD_LEN: usize = 2;
+/// The most a PCR adds to a packet it rides: an adaptation field of its own.
+const PCR_FIELD_LEN: usize = 8;
 
 /// What the mux reads of a frame holding one whole PES packet ([`Kind::PesPacket`]).
 struct PesPacket {

@@ -15776,6 +15776,131 @@ async fn a_late_rate_waits_for_fresh_audio_spare() {
 	}
 }
 
+/// Export 128 kb/s of E-AC-3 at `delay`, each frame but the first arriving `spare` before its
+/// deadline, with `rate` recorded a second in, beside a TDT if `tdt`. Returns how long after that the output padded, if it
+/// did, having checked that no frame dropped or went out late.
+async fn late_rate_with_spare(rate: u64, delay: Duration, spare: Duration, tdt: bool) -> Option<Duration> {
+	const FRAME: u64 = 32;
+	const RATE_AT: u64 = 1_024;
+	// 512 bytes of independent substream 0: six blocks of 48 kHz stereo.
+	let mut payload = vec![0; 512];
+	payload[..6].copy_from_slice(&[0x0b, 0x77, 0x00, 0xff, 0x34, 0x80]);
+	let payload = Bytes::from(payload);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let track = broadcast
+		.create_track("a.eac3", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut config = AudioConfig::new(AudioCodec::Ec3, 48_000, 2);
+	config.container = Container::Legacy;
+	catalog
+		.modify(None)
+		.unwrap()
+		.audio
+		.renditions
+		.insert("a.eac3".into(), config);
+	if tdt {
+		let entry = tscat::SiEntry {
+			track: "tdt".into(),
+			..Default::default()
+		};
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.ext.mpegts.si.entry(0x14).or_default().insert(0x70, entry);
+	}
+	let mut audio = Producer::new(track, HangWire::legacy(Kind::Audio));
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = Export::new(source, stream, delay);
+
+	let start = kio::clock::now();
+	let late = delay - spare;
+	let mut out = Vec::new();
+	let mut padded = None;
+	for ms in (0..8_000).step_by(FRAME as usize) {
+		// The first frame anchors the clock, which every later one then runs behind.
+		let arrival = Duration::from_millis(ms) + if ms == 0 { Duration::ZERO } else { late };
+		while let Ok(next) = kio::clock::timeout_at(start.saturating_add(arrival), export.next()).await {
+			let frame = next.unwrap().unwrap();
+			if padded.is_none() && (frame.payload.as_chunks::<188>().0).contains(&super::export::NULL_PACKET) {
+				padded = Some(start.elapsed() - Duration::from_millis(RATE_AT) - late);
+			}
+			out.push(frame);
+		}
+		if ms == RATE_AT {
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(rate);
+		}
+		audio
+			.write(Frame {
+				decode: None,
+				timestamp: Timestamp::from_millis(60_000 + ms).unwrap(),
+				duration: None,
+				payload: payload.clone(),
+				keyframe: true,
+			})
+			.unwrap();
+		audio.cut(None).unwrap();
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(export.dropped(), 0, "{rate} b/s, {delay:?}");
+	assert!(assert_on_time(&out) > 0, "{rate} b/s, {delay:?}");
+	padded
+}
+
+/// Too little of a tight delay is left to send audio further ahead, but the late rate has room for it
+/// in every slot as it goes out already: the output pads without the lead rather than wait for
+/// spare that never comes.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_late_rate_with_room_pads_without_audio_spare() {
+	for delay in [200, 250, 300].map(Duration::from_millis) {
+		let padded = late_rate_with_spare(400_000, delay, Duration::from_millis(25), false).await;
+		// The window under way, then two whole ones without progress.
+		assert!(
+			padded.is_some_and(|after| after < Duration::from_secs(4)),
+			"{delay:?}: padded after {padded:?}"
+		);
+	}
+	assert!(!logs_contain("the output is not padded yet"));
+}
+
+/// Without room in every slot the same handoff keeps waiting, its audio on time, and says so once.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_late_rate_without_room_waits_for_audio_spare_and_warns() {
+	let padded = late_rate_with_spare(200_000, Duration::from_millis(200), Duration::from_millis(25), false).await;
+	assert_eq!(padded, None);
+	logs_assert(|lines| {
+		match lines
+			.iter()
+			.filter(|line| line.contains("the output is not padded yet"))
+			.count()
+		{
+			1 => Ok(()),
+			count => Err(format!("warned {count} times")),
+		}
+	});
+}
+
+/// A TDT goes out on its own clock, which the room check does not count, so the output waits.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_late_rate_beside_a_tdt_waits_for_audio_spare_and_warns() {
+	let padded = late_rate_with_spare(400_000, Duration::from_millis(200), Duration::from_millis(25), true).await;
+	assert_eq!(padded, None);
+	assert!(logs_contain("the output is not padded yet"));
+}
+
 /// An absent rate must cost no more latency than explicit unpadded output. A
 /// later rate still takes effect.
 #[tokio::test(start_paused = true)]

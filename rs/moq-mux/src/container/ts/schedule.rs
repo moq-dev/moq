@@ -7,7 +7,7 @@ use std::time::Duration;
 use mpeg2ts::ts::TsPacket;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::export::PCR_INTERVAL;
+use super::export::{PCR_INTERVAL, PSI_INTERVAL};
 
 /// Why the schedule cannot lay a unit onto the grid: the multiplex needs more than the export
 /// allows it.
@@ -299,6 +299,37 @@ pub(super) struct Timing {
 	pub by: u128,
 	/// When the decoder removes this unit.
 	pub decode: u128,
+}
+
+/// The most the PESs of one PID ask of a padded multiplex ([`Schedule::fits`]).
+pub(super) struct Demand {
+	/// The whole slots each has to go out in, from its release to its decode time.
+	pub slots: u128,
+	/// The packets each takes and the nanoseconds until the next decodes, over and over.
+	pub cycle: Vec<(u128, u128)>,
+}
+
+impl Demand {
+	/// The most packets of PESs that are both released and due within some `count` slots, where
+	/// each has `slots` to go out in.
+	fn within(&self, count: u128, slots: u128) -> u128 {
+		// PESs due in as many slots decode less than one more slot apart.
+		let span = (count + 1).saturating_sub(slots) * PCR_INTERVAL.as_nanos();
+		(0..self.cycle.len())
+			.map(|from| {
+				let (mut packets, mut at) = (0, 0);
+				for &(pes, until) in self.cycle.iter().cycle().skip(from) {
+					if at >= span {
+						break;
+					}
+					packets += pes;
+					at += until.max(1);
+				}
+				packets
+			})
+			.max()
+			.unwrap_or(0)
+	}
 }
 
 /// The program tables as they stand ([`Schedule::set_psi`]), which each unit of them lays when
@@ -2608,6 +2639,46 @@ impl Schedule {
 		}
 	}
 
+	/// Whether a multiplex padded to `rate` carries every PES of `demands` by its decode time beside
+	/// the tables and the clock, which rides their packets if `clocked`.
+	///
+	/// The earliest deadline goes first, so a PES is late only if, within some run of full slots,
+	/// the packets due outnumber the positions. A run ends once all that is released in it has gone
+	/// out, so only runs up to the shortest that must have are checked.
+	pub fn fits(&self, rate: u64, demands: &[Demand], clocked: bool) -> bool {
+		let Some(psi) = &self.psi else {
+			return false;
+		};
+		let packets = |packets: &[u8]| (packets.len() / TsPacket::SIZE) as u128;
+		// One copy may trail from the period before.
+		let copies = |period: Duration, count: u128| 1 + count.div_ceil(slot(period.as_nanos()).max(1));
+		let psi = packets(&psi.packets);
+		// A copy the receiver still holds in Bsys is not sent again ([`Self::covered`]).
+		let hold = (psi * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / system_rate(0)).max(1);
+		for count in 1..=BACKFILL {
+			// The grid repeats the tables, and the media lead copies of their own. Bsys spaces their
+			// starts, though the rest of a copy started before may still follow.
+			let started = (count * PCR_INTERVAL.as_nanos()).div_ceil(hold);
+			let tables = (psi * (copies(TABLE_REPEAT, count) + copies(PSI_INTERVAL, count)))
+				.min(psi * started + psi.saturating_sub(1));
+			let system = tables
+				+ (self.si.values())
+					.map(|si| packets(&si.latest().packets) * copies(si.period, count))
+					.sum::<u128>();
+			let positions = count * u128::from(rate) / u128::from(PACKET);
+			let due: u128 = demands.iter().map(|demand| demand.within(count, demand.slots)).sum();
+			let released: u128 = demands.iter().map(|demand| demand.within(count, 1)).sum();
+			let clock = |media: u128| if clocked && media > 0 { 0 } else { count };
+			if due + system + clock(due) > positions {
+				return false;
+			}
+			if released + system + clock(released) <= positions {
+				return true;
+			}
+		}
+		false
+	}
+
 	/// The slot each unit has to go out by for the units behind it to meet theirs. Placed units
 	/// go out in source order, which a decode time does not follow when it is a presentation
 	/// time, as synchronous metadata's beside reordered pictures is.
@@ -2750,7 +2821,7 @@ mod tests {
 	}
 
 	/// A PAT and a PMT on PID 100 of a packet each, the clock on PID 1.
-	fn set_psi(schedule: &mut Schedule) {
+	pub(super) fn set_psi(schedule: &mut Schedule) {
 		schedule.set_psi(Psi {
 			packets: [unit(0, 1), unit(100, 1)].concat(),
 			flagged: None,
@@ -4667,7 +4738,7 @@ mod tests {
 
 	/// Packetize a PES with exactly `bytes` elementary bytes, each its offset's low byte, and
 	/// adaptation stuffing.
-	fn audio(bytes: usize) -> Vec<u8> {
+	pub(super) fn audio(bytes: usize) -> Vec<u8> {
 		let mut pes: Vec<u8> = (0..14 + bytes).map(|i| i as u8).collect();
 		pes[..14].copy_from_slice(&[0, 0, 1, 0xbd, 0, 0, 0x80, 0x80, 5, 0, 0, 0, 0, 0]);
 		let mut out = Vec::new();
@@ -5467,3 +5538,8 @@ mod tests {
 		}
 	}
 }
+
+// The bench that includes this file resolves a plain `mod test` beside it.
+#[cfg(test)]
+#[path = "schedule/test.rs"]
+mod test;
