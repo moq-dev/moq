@@ -213,9 +213,9 @@ pub struct Config {
 	///
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
 	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
-	/// where no other edge has to agree. With it set, the first grid a broadcaster numbers any
-	/// rendition on, its own or an include's, is kept for its life. A zero interval numbers no grid and is
-	/// treated as unset.
+	/// where no other edge has to agree. Declared or fallback, the first interval a broadcaster
+	/// numbers any rendition on, its own or an include's, is kept for its life. A zero interval
+	/// numbers no grid and is treated as unset.
 	pub fallback_interval: Option<Duration>,
 }
 
@@ -839,11 +839,9 @@ enum Role {
 struct Grid(Arc<Mutex<Interval>>);
 
 enum Interval {
-	/// The root catalog's declared `sync.interval`, if any.
-	Declared,
-	/// The root catalog's declared interval, or this one while it declares none, until a
-	/// rendition is numbered on either.
-	Fallback(Duration),
+	/// Until a rendition is numbered: the root catalog's declared `sync.interval`, or the
+	/// fallback, if any, while it declares none.
+	Unpinned { fallback: Option<Duration> },
 	/// The interval a rendition was numbered on, for good. `warned` once a catalog declared
 	/// another, so a republish does not repeat the warning.
 	Pinned { interval: Duration, warned: bool },
@@ -851,18 +849,15 @@ enum Interval {
 
 impl Grid {
 	fn new(fallback: Option<Duration>) -> Self {
-		Self(Arc::new(Mutex::new(
-			fallback
-				.filter(|interval| !interval.is_zero())
-				.map_or(Interval::Declared, Interval::Fallback),
-		)))
+		Self(Arc::new(Mutex::new(Interval::Unpinned {
+			fallback: fallback.filter(|interval| !interval.is_zero()),
+		})))
 	}
 
 	/// The interval to number segments on for a root catalog declaring `declared`.
 	fn resolve(&self, declared: Option<Duration>) -> Option<Duration> {
 		match &mut *self.0.lock().unwrap() {
-			Interval::Declared => declared,
-			Interval::Fallback(fallback) => declared.or(Some(*fallback)),
+			Interval::Unpinned { fallback } => declared.or(*fallback),
 			Interval::Pinned { interval, warned } => {
 				if !*warned && declared.is_some_and(|declared| declared != *interval) {
 					*warned = true;
@@ -880,7 +875,7 @@ impl Grid {
 	/// Keep `interval` for good, since a rendition was numbered on it.
 	fn numbered(&self, interval: Option<Duration>) {
 		let mut state = self.0.lock().unwrap();
-		if let (Interval::Fallback(_), Some(interval)) = (&*state, interval) {
+		if let (Interval::Unpinned { .. }, Some(interval)) = (&*state, interval) {
 			*state = Interval::Pinned {
 				interval,
 				warned: false,
@@ -1426,6 +1421,49 @@ mod tests {
 		.await
 		.expect("the rendition is listed");
 		assert_eq!(rendition.interval(), INTERVAL);
+		drop(broadcast);
+	}
+
+	/// Without a fallback too, the first declared interval a rendition is numbered on stays in
+	/// force: a catalog changing or dropping it neither rebuilds that rendition nor numbers a new
+	/// one on another grid.
+	#[tokio::test(start_paused = true)]
+	async fn a_redeclared_interval_renumbers_nothing() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		let track = broadcast
+			.broadcast()
+			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+			.unwrap();
+		let mut catalog =
+			moq_json::snapshot::Producer::<moq_mux::catalog::hang::Catalog>::new(track, Default::default());
+		let names = ["video0", "video1", "video2"];
+		let _media = names.map(|name| broadcast.broadcast().create_track(name, timed()).unwrap());
+		let mut value = moq_mux::catalog::hang::Catalog::default();
+		let mut broadcaster = None;
+		let mut first = None;
+		let intervals = [Some(INTERVAL), Some(Duration::from_secs(3)), None];
+		for (second, (name, interval)) in names.into_iter().zip(intervals).enumerate() {
+			value.sync.interval = interval;
+			value.video.renditions.insert(name.into(), video_config());
+			catalog
+				.update(&value, moq_net::Timestamp::from_secs(second as u64).unwrap())
+				.unwrap();
+			settle().await;
+			if broadcaster.is_none() {
+				let source = crate::resolved(&origin, "live").await;
+				broadcaster = Some(Broadcaster::spawned(source, Config::default()));
+			}
+			let broadcaster = broadcaster.as_ref().unwrap();
+			// The paused clock only advances once the watcher has read the catalog.
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			let added = broadcaster.rendition(Kind::Video, name).expect("listed");
+			assert_eq!(added.interval(), INTERVAL, "{name}");
+			let kept = broadcaster.rendition(Kind::Video, "video0").expect("listed");
+			assert!(Arc::ptr_eq(first.get_or_insert(added), &kept), "{name} rebuilt video0");
+		}
 		drop(broadcast);
 	}
 

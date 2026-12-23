@@ -799,8 +799,8 @@ impl Producer {
 	/// root watcher from [`Config::fallback_interval`](super::Config::fallback_interval).
 	/// Without that grid nothing numbers their segments, so none is listed or reported as
 	/// [`Event::Added`]. The interval is fixed for a broadcast identity; should the one passed here
-	/// change anyway, every rendition is rebuilt on the new grid (a root watcher with a fallback
-	/// keeps passing the grid it pinned instead). Returns whether it numbered a new rendition.
+	/// change anyway, every rendition is rebuilt on the new grid (a root watcher
+	/// keeps passing the interval it pinned instead). Returns whether it numbered a new rendition.
 	///
 	/// `source` holds the broadcast the snapshot was read from, so each rendition serves media
 	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
