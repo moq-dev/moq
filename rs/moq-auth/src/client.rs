@@ -16,6 +16,10 @@ pub use trace::TraceContext;
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a pooled connection is reused, well under the 30 seconds after which
+/// `moq auth serve` closes an idle one, so no request races that close.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The largest reply read from the auth server. Each one is held whole before it is
 /// parsed, once per admission in flight, so the size bounds that memory; a grant
 /// with thousands of patterns still fits.
@@ -65,6 +69,7 @@ impl Client<Http> {
 		// proxy would see the credential in plaintext on `http://` and could answer for the server.
 		// `localhost` is pinned to loopback instead of resolved, since DNS could name another host.
 		let builder = reqwest::Client::builder()
+			.pool_idle_timeout(IDLE_TIMEOUT)
 			.no_proxy()
 			.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
 			.redirect(reqwest::redirect::Policy::none());

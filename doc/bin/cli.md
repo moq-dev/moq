@@ -31,7 +31,7 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 moq <MoQ connection/listen flags> <verb> [options]
 ```
 
-The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, `--listen-timeout` (default `30s`, `none` disables) bounds handshakes and admission, `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain, and encoders follow the lowest send estimate among the sessions they publish to so they back off for the most congested subscriber.
+The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. With `--listen`, `--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled connections to the certificate endpoint, `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain, and encoders follow the lowest send estimate among the sessions they publish to so they back off for the most congested subscriber.
 
 ```bash
 # Publish a file via FFmpeg (no re-encoding)

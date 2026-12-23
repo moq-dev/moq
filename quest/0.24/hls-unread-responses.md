@@ -12,7 +12,7 @@ From the 2026-12-15 security scan (ANT-2026-ZFRXEGZT).
 
 `span` in the same file joins a range that crosses parts into a new buffer per request. Send its slices as separate chunks instead.
 
-A client can still hold one copy of each segment, which the response-progress deadline in [http-listener](/quest/0.22.x/oss-scan/http-listener.md) bounds. Public API: none.
+A client can still hold one copy of each segment, which the response-progress deadline of `moq_relay::listener` bounds. Public API: none.
 
 Include in the commit message and the PR description:
 

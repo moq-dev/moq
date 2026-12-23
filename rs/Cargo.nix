@@ -18713,11 +18713,6 @@ rec {
             ];
           }
           {
-            name = "axum-server";
-            packageId = "axum-server";
-            features = [ "tls-rustls-no-provider" ];
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -20715,6 +20710,7 @@ rec {
             features = [
               "tokio"
               "server-auto"
+              "service"
             ];
           }
           {

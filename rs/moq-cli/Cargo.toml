@@ -83,7 +83,6 @@ pulseaudio = ["moq-audio/pulseaudio"]
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
 axum = { workspace = true }
-axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }

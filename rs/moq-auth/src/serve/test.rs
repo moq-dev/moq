@@ -219,7 +219,7 @@ async fn a_wrong_secret_warns_without_logging_it() {
 		.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
-	tokio::spawn(async move { server.serve(listener).await }.in_current_span());
+	tokio::spawn(async move { axum::serve(listener, server.router()).await }.in_current_span());
 
 	for (userinfo, presented) in [("", false), ("relay:the-wrong-secret@", true)] {
 		let client = Client::new(format!("http://{userinfo}{addr}/").parse().unwrap(), None).unwrap();
@@ -257,7 +257,7 @@ async fn the_secret_guards_the_route() {
 	assert!(matches!(server.clone().with_secret(""), Err(crate::Error::EmptySecret)));
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let http = reqwest::Client::builder()
 		.use_preconfigured_tls(crate::crypto::tls().unwrap())
@@ -1512,7 +1512,7 @@ async fn serves_on_a_unix_socket() {
 		..Default::default()
 	})
 	.unwrap();
-	tokio::spawn(async move { server.serve_unix(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let url = url::Url::from_file_path(&path).unwrap();
 	let url = format!("unix://{}", url.path()).parse().unwrap();

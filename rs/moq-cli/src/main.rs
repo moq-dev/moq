@@ -159,7 +159,8 @@ async fn spawn_server(
 	// The certificate endpoint is for clients dialing a URL, so it follows the
 	// explicit listener rather than the mesh's ephemeral one.
 	if let Some(web_bind) = moq.server.bind.clone() {
-		tasks.spawn(async move { web::run_web(web_bind, certificates).await });
+		let timeout = moq.server.resolved_timeout()?;
+		tasks.spawn(async move { web::run_web(web_bind, certificates, timeout).await });
 	}
 
 	Ok((
@@ -479,7 +480,7 @@ pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
 }
 
 async fn run() -> anyhow::Result<()> {
-	// The transport, reqwest, axum-server, and object_store all read rustls's process default.
+	// The transport, reqwest, the HTTP listeners, and object_store all read rustls's process default.
 	moq_tokio::crypto::install_default();
 
 	let mut cli = boxed(Invocation::parse).await;

@@ -4326,7 +4326,6 @@ version = "0.22.4"
 dependencies = [
  "anyhow",
  "axum",
- "axum-server",
  "base64 0.23.1",
  "bytes",
  "ctor",

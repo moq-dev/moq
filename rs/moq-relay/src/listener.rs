@@ -1,36 +1,173 @@
-//! The TCP listener under [`Web`](crate::web::Web) and [`Internal`](crate::internal::Internal).
+//! The HTTP listener under [`Web`](crate::web::Web) and [`Internal`](crate::internal::Internal),
+//! for serving another router with the same deadlines: see [`Server`].
 //!
-//! `axum_server` owns the serve loop (TLS, HTTP version negotiation, WebSocket
-//! upgrades, graceful shutdown), and its loop reacts to a failed `accept(2)` by
-//! sleeping a flat 50ms and discarding the error, so nothing outside the process
-//! ever learns that the relay stopped accepting TCP connections. That is not a side
-//! channel here: `:443` carries WebSocket MoQ, WHIP/WHEP signalling, and the whole
-//! live HLS origin.
-//!
-//! `axum_server`'s listener abstraction is the seam. Wrapping the socket in
-//! [`Listener`] puts the `accept(2)` call back under our own policy
-//! ([`moq_tokio::accept`]): a dead connection retries at once, an exhausted process
-//! backs off and warns, and either way it is counted where an embedder can read it
-//! back. Because the wrapper never yields an error upward, `axum_server`'s flat
-//! sleep is unreachable.
+//! hyper owns HTTP version negotiation and upgrades, and `axum_server` supplies the listener
+//! and acceptor traits, but the serve loop is ours so a stalled HTTP/2 stream can be
+//! reset. Each socket wraps its `accept(2)` in our own policy ([`moq_tokio::accept`]): a dead
+//! connection retries at once, an exhausted process backs off and warns, and either way it is
+//! counted where an embedder can read it back. That is not a side channel here: `:443` carries
+//! WebSocket MoQ, WHIP/WHEP signalling, and the whole live HLS origin.
 
 mod demux;
 mod idle;
+#[cfg(unix)]
+mod unix;
 pub(crate) use demux::{ACME_TLS_ALPN, Classified, Stream, Tls, classify};
 pub(crate) use idle::Admission;
 pub(crate) use idle::Io;
 
 use std::{
+	convert::Infallible,
 	io,
 	net::SocketAddr,
 	pin::Pin,
+	sync::Arc,
 	task::{Context, Poll},
+	time::Duration,
 };
 
-use axum_server::{AddrListener, Address};
+use axum::{
+	body::Body,
+	http::{Request, Response},
+};
+use axum_server::{
+	AddrListener, Address,
+	accept::{Accept, DefaultAcceptor},
+};
+use futures::future::BoxFuture;
+use hyper::body::Incoming;
+use hyper_util::{rt::TokioIo, server::conn::auto, service::TowerToHyperService};
 use moq_tokio::accept::Health;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tower_service::Service;
+
+/// Serves an HTTP router, dropping each client that makes no progress.
+///
+/// Within the [timeout](Self::with_timeout), a connection must finish its TLS handshake (10
+/// seconds at most) and a request's headers, and keep taking what it is sent. A request body
+/// that stops arriving fails the handler reading it, and an HTTP/2 response the client stops
+/// taking resets that stream alone. A handler still working on its answer is not bounded.
+/// Failed accepts are retried and logged rather than returned.
+///
+/// The deadline also covers a connection a route upgrades to another protocol, so routes that
+/// upgrade need [`with_timeout(None)`](Self::with_timeout). [`Web`](crate::web::Web) lifts it
+/// for its own WebSocket route only.
+pub struct Server {
+	socket: Socket,
+	tls: Option<Arc<rustls::ServerConfig>>,
+	timeout: Option<Duration>,
+}
+
+enum Socket {
+	Tcp(std::net::TcpListener),
+	#[cfg(unix)]
+	Unix(std::os::unix::net::UnixListener),
+}
+
+impl Server {
+	/// Serve on a bound TCP listener, such as one from `moq_tokio::bind::tcp`.
+	pub fn tcp(listener: std::net::TcpListener) -> Self {
+		Self::new(Socket::Tcp(listener))
+	}
+
+	/// Serve on a bound Unix listener.
+	#[cfg(unix)]
+	pub fn unix(listener: std::os::unix::net::UnixListener) -> Self {
+		Self::new(Socket::Unix(listener))
+	}
+
+	fn new(socket: Socket) -> Self {
+		Self {
+			socket,
+			tls: None,
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
+		}
+	}
+
+	/// Terminate TLS with `config`, whose ALPN list picks the HTTP versions offered.
+	pub fn with_tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+		self.tls = Some(config);
+		self
+	}
+
+	/// How long a client may go without progress, or `None` to wait forever, as a timeout past
+	/// the clock's range does. Defaults to [`moq_net::server::DEFAULT_TIMEOUT`], as the relay's
+	/// own listeners do.
+	pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+		self.timeout = timeout.filter(|&timeout| kio::clock::now().checked_add(timeout).is_some());
+		self
+	}
+
+	/// Serve `app` until this future is dropped, failing only if the listener cannot be used.
+	pub async fn serve(self, app: axum::Router) -> io::Result<()> {
+		let Self { socket, tls, timeout } = self;
+		match socket {
+			Socket::Tcp(listener) => {
+				listener.set_nonblocking(true)?;
+				let listener = Listener::new(listener, Health::new("http"), None)?;
+				run::<Peer>(listener, tls, timeout, app).await
+			}
+			#[cfg(unix)]
+			Socket::Unix(listener) => {
+				listener.set_nonblocking(true)?;
+				let listener = unix::Listener::new(listener, Health::new("http"))?;
+				run::<unix::Peer>(listener, tls, timeout, app).await
+			}
+		}
+	}
+}
+
+/// Serve `app` on `listener`, over TLS when configured.
+async fn run<P>(
+	listener: P::Listener,
+	tls: Option<Arc<rustls::ServerConfig>>,
+	timeout: Option<Duration>,
+	app: axum::Router,
+) -> io::Result<()>
+where
+	P: Address,
+	P::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+	let service = app.into_make_service();
+	match tls {
+		Some(config) => {
+			Http::<P, _>::new(listener, timeout, TlsAcceptor(config.into()))
+				.serve(service)
+				.await
+		}
+		None => {
+			Http::<P, _>::new(listener, timeout, DefaultAcceptor::new())
+				.serve(service)
+				.await
+		}
+	}
+}
+
+/// Terminates TLS. `axum_server`'s own acceptor wraps the service in one that takes only
+/// hyper's request body, where [`idle`] needs to pass its own.
+#[derive(Clone)]
+struct TlsAcceptor(tokio_rustls::TlsAcceptor);
+
+impl<I, S> Accept<I, S> for TlsAcceptor
+where
+	I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	S: Send + 'static,
+{
+	type Stream = tokio_rustls::server::TlsStream<I>;
+	type Service = S;
+	type Future = BoxFuture<'static, io::Result<(Self::Stream, S)>>;
+
+	fn accept(&self, stream: I, service: S) -> Self::Future {
+		let handshake = self.0.accept(stream);
+		Box::pin(async move {
+			let stream = kio::clock::timeout(demux::TLS_HANDSHAKE, handshake)
+				.await
+				.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+			Ok((stream, service))
+		})
+	}
+}
 
 /// An accepted socket keeps its admission until HTTP classifies or upgrades it.
 pub(crate) struct Accepted {
@@ -133,46 +270,91 @@ pub(crate) struct Config {
 	pub health: Health,
 	/// Count public web sockets from TCP accept through their first request.
 	pub admission: Option<moq_tokio::server::Admission>,
-	pub timeout: Option<std::time::Duration>,
+	pub timeout: Option<Duration>,
 }
 
-/// An `axum_server` bound to [`Listener`] with `acceptor` installed, ready for
-/// `.serve(..)`.
+/// The HTTP server on [`Listener`] with `acceptor` installed, ready for `.serve(..)`.
 ///
-/// The acceptor is a parameter rather than the builder step `axum_server` offers,
-/// so what a listener does at accept time is something each call site states rather
-/// than something it can leave out.
-///
-/// The address type is spelled here rather than at each call site: `A::Listener`
-/// doesn't pin `A` down, so inference cannot get there from the listener alone.
-pub(crate) fn server<A>(
-	listener: std::net::TcpListener,
-	config: Config,
-	acceptor: A,
-) -> io::Result<axum_server::Server<Peer, idle::Acceptor<A>>> {
+/// The acceptor is a parameter rather than a builder step, so what a listener does at accept
+/// time is something each call site states rather than something it can leave out.
+pub(crate) fn server<A>(listener: std::net::TcpListener, config: Config, acceptor: A) -> io::Result<Http<Peer, A>> {
 	let Config {
 		health,
 		timeout,
 		admission,
 	} = config;
-	let mut server =
-		axum_server::Server::from_listener(Listener::new(listener, health, admission)?).acceptor(idle::Acceptor {
-			inner: acceptor,
-			timeout,
-		});
-	server
-		.http_builder()
-		.http1()
-		.timer(hyper_util::rt::TokioTimer::new())
-		.header_read_timeout(timeout);
-	let interval = timeout.unwrap_or(std::time::Duration::from_secs(30));
-	server
-		.http_builder()
-		.http2()
-		.timer(hyper_util::rt::TokioTimer::new())
-		.keep_alive_interval(timeout)
-		.keep_alive_timeout(interval);
-	Ok(server)
+	Ok(Http::new(
+		Listener::new(listener, health, admission)?,
+		timeout,
+		acceptor,
+	))
+}
+
+/// Serves HTTP on a listener, bounding each connection's progress as [`idle`] describes.
+///
+/// `axum_server`'s own serve loop fixes hyper's executor, which [`idle::Executor`] replaces.
+pub(crate) struct Http<P: Address, A> {
+	listener: P::Listener,
+	acceptor: idle::Acceptor<A>,
+	builder: auto::Builder<idle::Executor>,
+}
+
+impl<P: Address, A> Http<P, A> {
+	/// Callers name the address type: `P::Listener` doesn't pin `P` down, so inference cannot
+	/// get there from the listener alone.
+	fn new(listener: P::Listener, timeout: Option<Duration>, acceptor: A) -> Self {
+		Self {
+			listener,
+			acceptor: idle::Acceptor {
+				inner: acceptor,
+				timeout,
+			},
+			builder: idle::builder(timeout),
+		}
+	}
+
+	/// Cap the requests one HTTP/2 connection may have in flight.
+	pub(crate) fn max_concurrent_streams(mut self, streams: u32) -> Self {
+		self.builder.http2().max_concurrent_streams(streams);
+		self
+	}
+
+	/// Serve each connection on its own task, which outlives this future.
+	pub(crate) async fn serve<M>(self, mut services: M) -> io::Result<()>
+	where
+		M: Service<P, Error = Infallible>,
+		A: Accept<P::Stream, M::Response>,
+		A::Future: Send + 'static,
+		A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+		A::Service: Service<Request<idle::RequestBody<Incoming>>, Response = Response<Body>> + Clone + Send + 'static,
+		<A::Service as Service<Request<idle::RequestBody<Incoming>>>>::Future: Send + 'static,
+		<A::Service as Service<Request<idle::RequestBody<Incoming>>>>::Error: Into<axum::BoxError> + Send + 'static,
+	{
+		loop {
+			let (stream, peer) = self.listener.accept_stream().await?;
+			let service = match services.call(peer).await {
+				Ok(service) => service,
+				Err(err) => match err {},
+			};
+			let accepting = self.acceptor.accept(stream, service);
+			let builder = self.builder.clone();
+			tokio::spawn(crate::task::boxed(async move {
+				let (stream, service) = match accepting.await {
+					Ok(accepted) => accepted,
+					Err(err) => {
+						tracing::debug!(%err, "dropped an HTTP connection before its first request");
+						return;
+					}
+				};
+				let served = builder
+					.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(service))
+					.await;
+				if let Err(err) = served {
+					tracing::debug!(%err, "HTTP connection failed");
+				}
+			}));
+		}
+	}
 }
 
 impl AddrListener<Accepted, Peer> for Listener {
@@ -227,32 +409,4 @@ impl AddrListener<Accepted, Peer> for Listener {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use moq_tokio::accept::Failure;
-
-	/// The wrapper has to survive a real accept, since everything above it is
-	/// generic over `Address` and a mismatch only shows up at the serve call.
-	#[tokio::test]
-	async fn accepts_a_connection_and_reports_health() {
-		let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
-		let addr = bound.local_addr().unwrap();
-		let health = Health::new("test");
-		let listener = Listener::new(bound, health.clone(), None).unwrap();
-
-		assert_eq!(listener.get_local_addr().unwrap().0, addr);
-
-		let connect = tokio::spawn(crate::task::boxed(
-			async move { TcpStream::connect(addr).await.unwrap() },
-		));
-		let (accepted, peer) = listener.accept_stream().await.unwrap();
-		let client = connect.await.unwrap();
-
-		assert_eq!(peer.0, client.local_addr().unwrap());
-		assert!(accepted.stream.nodelay().unwrap());
-		for &failure in Failure::ALL {
-			assert_eq!(health.failures(failure), 0, "{failure} on a healthy accept");
-		}
-		assert_eq!(health.stalled(), None);
-	}
-}
+mod test;

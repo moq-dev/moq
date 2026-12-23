@@ -247,7 +247,7 @@ async fn a_wrong_auth_secret_is_counted_as_unavailable() {
 		.expect("auth listener");
 	let address = listener.local_addr().expect("auth address");
 	let mut tasks = tokio::task::JoinSet::new();
-	tasks.spawn(async move { server.serve(listener).await });
+	tasks.spawn(async move { axum::serve(listener, server.router()).await });
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), false);
@@ -431,7 +431,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		let server = moq_auth::serve::Server::new(policy).unwrap();
 		let auth_url = format!("http://{}/", listener.local_addr().unwrap());
 		let running = tokio::spawn(async move {
-			server.serve(listener).await.unwrap();
+			axum::serve(listener, server.router()).await.unwrap();
 		});
 		let dir = tempfile::tempdir().unwrap();
 		let mut config = config(dir.path(), false);

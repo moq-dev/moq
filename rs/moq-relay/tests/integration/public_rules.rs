@@ -221,7 +221,7 @@ async fn auth_server_public_rules_are_rooted_at_slash() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let server_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let mut config = auth::Config::default();
 	config.url = Some(server_url);
@@ -291,7 +291,7 @@ async fn an_issued_root_with_an_escaped_separator_is_dialable() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let server_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let mut config = auth::Config::default();
 	config.url = Some(server_url);

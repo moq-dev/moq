@@ -788,12 +788,18 @@ impl Server {
 	}
 
 	/// Serve on a TCP listener until the task is dropped.
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}
 
 	/// Serve on a unix listener until the task is dropped.
 	#[cfg(unix)]
+	#[deprecated(
+		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
+	)]
 	pub async fn serve_unix(&self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
 		axum::serve(listener, self.router()).await
 	}

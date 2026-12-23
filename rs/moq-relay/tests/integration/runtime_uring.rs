@@ -839,7 +839,7 @@ async fn spawn_auth_server(policy: moq_auth::serve::Policy) -> url::Url {
 		.parse()
 		.expect("auth url");
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 	url
 }
 

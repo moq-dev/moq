@@ -13,7 +13,7 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 [listen]
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
 # version = ["moq-lite-07"]          # Restrict accepted protocol versions. Omit for all but moq-lite-08-wip and moq-transport-23.
-timeout = "30s"                      # Handshake + auth deadline ("none" waits forever).
+timeout = "30s"                      # Handshake + auth deadline, also closing HTTP connections that make no progress ("none" waits forever).
 
 [listen.tls]
 cert = "cert.pem"                    # Certificate chain and private key (auto-reloaded on change).
