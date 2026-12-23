@@ -6411,11 +6411,27 @@ fn end_track(track: &mut track::Producer, end: track::Position, properties: bool
 
 /// How [`Subscriber::open_group`] resolved a subgroup stream.
 enum Opened {
-	/// The group producer the stream writes into, and the Object ID it starts at.
-	Group(group::Producer, u64),
+	/// The group producer the stream writes into, the Object ID the stream starts at, and the
+	/// one below which the group already holds its objects.
+	Group {
+		producer: group::Producer,
+		start: u64,
+		repeated: u64,
+	},
 	/// A standalone terminal marker, which creates no payload group, and whether it
 	/// carried properties.
 	EndOfTrack { object: u64, properties: bool },
+}
+
+impl Opened {
+	/// A stream starting at `start` that repeats nothing `producer` holds.
+	fn group(producer: group::Producer, start: u64) -> Self {
+		Self::Group {
+			producer,
+			start,
+			repeated: 0,
+		}
+	}
 }
 
 /// How a subgroup stream ended cleanly.
@@ -6581,8 +6597,12 @@ impl RecvGroup {
 			Err(err) => return Poll::Ready(Err(err)),
 			Ok(opened) => opened,
 		};
-		let (producer, start) = match opened {
-			Opened::Group(producer, start) => (producer, start),
+		let (producer, start, repeated) = match opened {
+			Opened::Group {
+				producer,
+				start,
+				repeated,
+			} => (producer, start, repeated),
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
 				let end = if timing.is_some() && object > 0 {
@@ -6619,6 +6639,7 @@ impl RecvGroup {
 
 		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing);
 		ingest.expected_first = Some(start);
+		ingest.repeated = repeated;
 		ingest.track = Some(track.clone());
 		let res = wait!(Ingest => {
 			if let Poll::Ready(err) = track.poll_aborted(waiter) {
@@ -6736,6 +6757,18 @@ impl OpenGroup {
 		}
 	}
 
+	/// Whether a stream with no objects ends a group it never claimed to start, while no fill
+	/// failed to head that group. It proves nothing about what the group holds, which another
+	/// stream or fill delivers, so it opens no group and gives none up.
+	fn cut(&self, start: Option<u64>, header: &ietf::GroupHeader, fill: &kio::Producer<Fill>) -> bool {
+		let key = header.group_id;
+		let cut = start.is_none() && !header.flags.first_object && !self.headless && !fill.read().headless(key);
+		if cut {
+			tracing::debug!(key, "ignoring an empty stream for a group it does not start");
+		}
+		cut
+	}
+
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -6784,7 +6817,7 @@ impl OpenGroup {
 					if let Some((producer, next)) =
 						ready!(poll_claim_fill(fill, track, key, None, self.timed, reading, waiter))?
 					{
-						return Poll::Ready(Ok(Opened::Group(producer, next)));
+						return Poll::Ready(Ok(Opened::group(producer, next)));
 					}
 					self.step = OpenStep::PeekFirst;
 				}
@@ -6829,34 +6862,40 @@ impl OpenGroup {
 					// An empty stream proves neither, even with FIRST_OBJECT set.
 					if !fill.read().outstanding() {
 						let start = first.map(|first| first.id);
+						if self.cut(start, header, fill) {
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						}
 						if start.is_none_or(|id| id != 0 && !header.flags.first_object) && headless() {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
-						return Poll::Ready(Ok(Opened::Group(create(track)?, start.unwrap_or(0))));
+						return Poll::Ready(Ok(Opened::group(create(track)?, start.unwrap_or(0))));
 					}
 
 					// The first object's ID delta is its absolute Object ID (see `next_object_id`).
 					match first.map(|first| first.id) {
 						// A group delivered from its start stands alone, unless the fill already
-						// headed this very key: the publisher then served those objects
-						// twice, and the model has one producer per group. Refuse both unfinished
-						// pieces rather than cache a cut group as complete. A stream claiming
+						// headed this very key: a REQUEST_UPDATE after the one that asked for the
+						// fill serves its range again. The model has one producer per group, so
+						// this stream continues the head past the objects it holds, and the tail
+						// the head waited for is the duplicate. A stream claiming
 						// FIRST_OBJECT past Object ID 0 opens it too: the ingest refuses one whose
 						// first object misses a timed group's Group ID.
 						Some(id) if id == 0 || (header.flags.first_object && self.timed) => {
-							let headed = matches!(*fill.read(), Fill::Ready { key: s, .. } if s == key);
-							if headed {
-								tracing::warn!(key, "a whole group arrived for one the fill already headed");
-								if let Ok(mut state) = fill.write() {
-									state.cancel();
-								}
-								return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-							}
-
-							return Poll::Ready(Ok(Opened::Group(create(track)?, id)));
+							let head = fill
+								.write()
+								.map_err(|_| Error::Stream(crate::StreamError::Cancel))?
+								.claim(key, None, self.timed)?;
+							return Poll::Ready(Ok(match head {
+								Some((producer, repeated)) => Opened::Group {
+									producer,
+									start: id,
+									repeated,
+								},
+								None => Opened::group(create(track)?, id),
+							}));
 						}
 						// A group starting partway through is the tail of one the fill began, and
 						// without that head it has a hole at the front. A stream that ends without
@@ -6874,9 +6913,12 @@ impl OpenGroup {
 				OpenStep::ClaimTail(start) => {
 					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
-						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
-						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
-						(None, None) if !headless() => Ok(Opened::Group(create(track)?, 0)),
+						(Some(start), Some((producer, _))) => Ok(Opened::group(producer, start)),
+						(None, Some((producer, next))) => Ok(Opened::group(producer, next)),
+						(None, None) if self.cut(start, header, fill) => {
+							Err(Error::Stream(crate::StreamError::NotSupported))
+						}
+						(None, None) if !headless() => Ok(Opened::group(create(track)?, 0)),
 						(start, None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
@@ -6956,6 +6998,9 @@ pub(crate) struct GroupIngest {
 	prior_object: Option<u64>,
 	/// The live tail must begin exactly after the filled head, even if it is quiet.
 	pub(crate) expected_first: Option<u64>,
+	/// The group already holds every object below this ID, so this stream's copies of them are
+	/// read past.
+	repeated: u64,
 	properties: crate::model::object::Properties,
 	/// The property list `properties` was read from, for a status object, which has no frame.
 	raw: bytes::Bytes,
@@ -6985,6 +7030,8 @@ enum IngestPhase {
 	Admit { header: frame::Header },
 	/// Streaming the object payload.
 	Payload { frame: frame::Producer },
+	/// Reading past the payload of an object the group already holds.
+	Skip(SkipPayload),
 	/// An explicit end-of-group or end-of-track status arrived, so only the stream end may
 	/// follow.
 	Finished(Ended),
@@ -7000,6 +7047,7 @@ impl GroupIngest {
 			version,
 			prior_object: None,
 			expected_first: None,
+			repeated: 0,
 			properties: Default::default(),
 			raw: bytes::Bytes::new(),
 			gap: None,
@@ -8547,10 +8595,18 @@ impl SkipPayload {
 		}
 	}
 
-	fn poll(
+	/// A payload whose length was already read.
+	fn sized(size: u64) -> Self {
+		Self {
+			left: Some(size),
+			..Self::new()
+		}
+	}
+
+	fn poll<R: crate::transport::poll::RecvStream + crate::coding::Pause>(
 		&mut self,
 		waiter: &kio::Waiter,
-		stream: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+		stream: &mut Reader<R, Version>,
 	) -> Poll<Result<(), Error>> {
 		let mut left = match self.left {
 			Some(left) => left,
@@ -9032,6 +9088,10 @@ impl GroupIngest {
 						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let id = self.prior_object.expect("payload follows object ID");
+					if id < self.repeated {
+						self.phase = IngestPhase::Skip(SkipPayload::sized(size));
+						continue;
+					}
 					let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
 					self.check_first(group, id, timestamp)?;
 					let header = self.header(group, frame::Info { size, timestamp })?;
@@ -9074,6 +9134,10 @@ impl GroupIngest {
 							self.phase = IngestPhase::Delta;
 							continue;
 						}
+						if id < self.repeated {
+							self.phase = IngestPhase::Delta;
+							continue;
+						}
 						self.check_first(group, id, timestamp)?;
 						let header = self.header(group, frame::Info { size: 0, timestamp })?;
 						self.phase = IngestPhase::Admit { header };
@@ -9100,6 +9164,10 @@ impl GroupIngest {
 					} else {
 						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
+				}
+				IngestPhase::Skip(skip) => {
+					ready!(skip.poll(waiter, reader))?;
+					self.phase = IngestPhase::Delta;
 				}
 				IngestPhase::Payload { frame } => {
 					let failed = ready!(reader.poll_read_frame(waiter, frame)).err();
