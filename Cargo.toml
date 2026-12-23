@@ -127,7 +127,7 @@ kodecs-h265 = "0.4.0"
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.6.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
-kodecs-opus = "0.2.1"
+kodecs-opus = "0.3.0"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.5.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
@@ -139,7 +139,7 @@ kodecs-v4l = "0.3.3"
 # Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
 # checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
 # in the binary).
-kodecs-vaapi = "0.6.0"
+kodecs-vaapi = "0.7.0"
 kongest = { version = "0.1.2", path = "rs/kongest" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.3", path = "rs/kuic", default-features = false }
@@ -185,7 +185,7 @@ moq-uring = { version = "0.22.3", path = "rs/moq-uring", default-features = fals
 moq-video = { version = "0.22.4", path = "rs/moq-video", default-features = false }
 moq-watch = { version = "0.0.1", path = "rs/moq-watch", default-features = false }
 moq-webrtc = { version = "0.22.4", path = "rs/moq-webrtc" }
-mp4-atom = "0.17.1"
+mp4-atom = "0.18.0"
 naga = "31"
 nix = "0.32.0"
 num_enum = "0.7"
