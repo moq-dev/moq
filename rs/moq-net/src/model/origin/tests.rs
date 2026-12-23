@@ -5248,6 +5248,92 @@ async fn served_route_materializes_on_demand() {
 	assert!(again.is_clone(&resolved));
 }
 
+/// What a session answers a peer asking for a path nothing serves: `NotFound` only when the
+/// claim asked is a broadcast published here above it, `Unroutable` when no route covers the
+/// path or another identity answers for it. A claim serves on demand, so it is asked first.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_peer_miss_is_not_found_only_beneath_its_own_broadcast() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let own_routes = consumer.clone().with_node(NodeFilter::Own);
+	let ask = |from: &Consumer, path: &'static str, identity: Option<&crate::Identity>| {
+		let lookup = from.lookup(Path::from_static(path), identity).into_inner();
+		match lookup.poll_ok(&kio::Waiter::noop()) {
+			Poll::Ready(Err(Error::Stream(err))) => Some(err),
+			_ => None,
+		}
+	};
+	let miss = |path, identity| ask(&consumer, path, identity);
+	let source = producer.route("cam.hang", RouteOptions::hidden()).unwrap();
+	let (own, other) = (source.identity().clone(), crate::Identity::random());
+	const NESTED: &str = "cam.hang/transcode.hang";
+
+	// An unannounced broadcast claims nothing.
+	assert_eq!(miss(NESTED, None), Some(crate::StreamError::Unroutable));
+	source.announce().unwrap();
+	assert_eq!(miss(NESTED, None), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&other)), Some(crate::StreamError::Unroutable));
+	assert_eq!(miss("other.hang", None), Some(crate::StreamError::Unroutable));
+
+	// Another identity takes the path, so one pinned to the broadcast above resolves it anew.
+	let nested = producer.route(NESTED, RouteOptions::default()).unwrap();
+	nested.announce().unwrap();
+	assert_eq!(miss(NESTED, None), None);
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::Unroutable));
+	drop(nested);
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+
+	// A request naming this node sees its own routes alone, but another node's nearer route is what
+	// the peer should ask. A sibling claim of the same prefix never takes a refusal over.
+	let nearer = producer.forward(NESTED, claim_route(&other, 10, 0, 5)).unwrap();
+	assert_eq!(
+		ask(&own_routes, NESTED, Some(&own)),
+		Some(crate::StreamError::Unroutable)
+	);
+	drop(nearer);
+	let sibling = producer.forward("cam.hang", claim_route(&other, 10, 0, 5)).unwrap();
+	assert_eq!(ask(&own_routes, NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss(NESTED, Some(&own)), Some(crate::StreamError::NotFound));
+	drop(sibling);
+
+	// The exact limit is local: the peer is told a claim on everything beneath the broadcast.
+	let exact = producer.scope_exact("", &exact_paths(&["mic.hang"])).unwrap();
+	let mic = exact.route("mic.hang", RouteOptions::hidden()).unwrap();
+	mic.announce().unwrap();
+	let limited = mic.identity();
+	assert_eq!(miss("mic.hang/a", Some(&limited)), Some(crate::StreamError::NotFound));
+	assert_eq!(miss("mic.hang/a", None), Some(crate::StreamError::NotFound));
+
+	let claim = producer.claim("cam.hang/jobs", RouteOptions::default()).unwrap();
+	let asked = consumer.lookup(Path::from_static("cam.hang/jobs/a"), None).into_inner();
+	assert!(asked.poll_ok(&kio::Waiter::noop()).is_pending());
+	assert_eq!(queued(&claim).await.path().as_str(), "cam.hang/jobs/a");
+}
+
+/// A local follower beneath a broadcast waits for its own path to appear there.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_follower_beneath_a_broadcast_waits_for_its_path() {
+	let producer = origin(1).produce();
+	let source = producer.route("cam.hang", RouteOptions::default()).unwrap();
+	source.announce().unwrap();
+	let mut following = producer.consume().follow("cam.hang/transcode.hang", None).unwrap();
+	let early = kio::clock::timeout(Duration::from_secs(1), following.available()).await;
+	assert!(early.is_err(), "nothing serves the path yet");
+	let nested = producer
+		.route("cam.hang/transcode.hang", RouteOptions::default())
+		.unwrap();
+	nested.announce().unwrap();
+	let found = following
+		.available()
+		.await
+		.unwrap()
+		.expect("follows the nested broadcast");
+	assert_eq!(found.info().identity, Some(nested.identity()));
+}
+
 /// An excluded producer can neither publish into the excluded subtree nor serve
 /// a request there through a covering prefix route.
 #[kio::test]

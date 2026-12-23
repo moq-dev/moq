@@ -981,7 +981,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 	server.abort();
 });
 
-test("integration: subscribing to an unserved broadcast is refused as NotFound", async () => {
+test("integration: subscribing to a broadcast already gone is refused as Unroutable", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
 
@@ -999,7 +999,7 @@ test("integration: subscribing to an unserved broadcast is refused as NotFound",
 	const track = remote.track("video").subscribe();
 	const err = await withTimeout(Promise.resolve(track.closed), Duration.millis(1000), "track never closed");
 	expect(err).toBeInstanceOf(StreamError);
-	expect((err as StreamError).code).toBe(StreamCode.NotFound);
+	expect((err as StreamError).code).toBe(StreamCode.Unroutable);
 
 	remote.close();
 	client.abort();
@@ -1925,7 +1925,7 @@ test("integration: a blind handle picks up a publisher that arrives late", async
 	// Nobody publishes the path yet, so a subscribe is how the caller finds out. That kills the
 	// track, not the handle: a consumed broadcast is scoped to the path, not to one publisher.
 	await expect(blind.track("video").subscribe().ordered().readFrame().then(frameText)).rejects.toMatchObject({
-		code: StreamCode.NotFound,
+		code: StreamCode.Unroutable,
 	});
 	expect(watched.active.peek()).toBe(blind);
 

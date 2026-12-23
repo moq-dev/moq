@@ -15,9 +15,9 @@ use crate::container::Frame;
 /// How long another identity's route has to answer for its catalog once the export ended, or
 /// until the follow runs out if that is later. Only the answer tells a replacement from a
 /// parent's route that covers the path without serving it, and a silent one must not keep the
-/// export from ending. Silence is common: over lite-07 a relay holds a request that a covering
-/// claim cannot route until its routes change, rather than refuse it. A catalog that is served
-/// answers within a round trip to its publisher.
+/// export from ending. A publisher refuses a path beneath its broadcast that nothing serves, but
+/// a lite-07 relay holds a request refused as unroutable, as older publishers do, until its routes
+/// change. A catalog that is served answers within a round trip to its publisher.
 const PROBE: Duration = Duration::from_secs(5);
 
 /// What a [`Follower`] carries across its path's identities: an [`Export`], or a

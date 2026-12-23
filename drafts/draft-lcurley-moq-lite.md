@@ -216,7 +216,7 @@ Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` message
 Publisher replies with one `SUBSCRIBE_START` per Range once resolved, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
 
 - **Per-Range resolution**: Each Range is answered independently. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`/`SKIP`/`OLD` until the first `SUBSCRIBE_START`) until a matching Group resolves it, but MUST answer once no Group can resolve a bounded Range or the Track finishes. An empty Track ending at Group `0` answers `SUBSCRIBE_END(Group=0)` alone; one ending past dropped or skipped starts still sends `SUBSCRIBE_START` and names them.
-- **Errors and metadata**: Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code. Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
+- **Errors and metadata**: Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code ({{resolution}}). Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - **Stream lifetime and updates**: Publishers never FIN while the subscriber's send half is open, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track. Already-delivered or dropped Groups are never reopened by `SUBSCRIBE_UPDATE` and require a new `SUBSCRIBE`.
 - **Subscriber FIN**: A clean FIN stops further updates without stopping delivery. The publisher finishes every remaining Range (through `SUBSCRIBE_END` and its tail for unbounded Ranges) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN immediately after `SUBSCRIBE` for a one-round-trip request (a Range past the live edge still waits); to cancel early, reset the stream instead.
 - **Tail settlement**: After `SUBSCRIBE_END`, a subscriber with an open send half SHOULD FIN once every in-range Group Stream has finished or reset and every in-range start is accounted for (delivered, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`/`SKIP`/`OLD`). Graceful session close MUST wait for subscriber FIN or reset on all Subscribe Streams.
@@ -390,7 +390,12 @@ Requests naming no `Node` resolve against claims covering the requested path:
 3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries the same `(Identity, Minted)` pair at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > local broadcasts ahead of remote claims > direct exact-path claims (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`, `prime = 0x100000001B3`) of `requested_path_utf8 || Identity` > lowest claimant `Relay` > most recently received.
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's `(Identity, Minted)` pair at a path its producer now serves under a concrete announcement of a different pair is refused with `UNROUTABLE`, and its requester resolves the path anew.
+A publisher that cannot serve a requested path resets `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS` alike:
+
+- `NOT_FOUND` when the requested claim is its own and covers the path, but neither it nor a more specific claim serves the path, such as one beneath a Broadcast announced at its exact path. The refusal is final, and relays forward it as is.
+- `UNROUTABLE` when it holds no claim covering the path under the requested `Node` and `Identity`, or a more specific claim of another `(Identity, Minted)` pair now serves the path. The requester resolves the path anew.
+
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end.
 
 
 # Delivery
@@ -1145,6 +1150,7 @@ This document has no IANA actions.
 - Added `Identity` (optional/empty on requests; non-empty UTF-8 up to 256 bytes on claims), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
 - Concrete announcements answering a claim carry an `Identity` of their own by default; a request pinned to the claim's `Identity` at a path now served under another `Identity` is refused with `UNROUTABLE`.
 - A relay forwards a request naming `Node` only while holding a covering claim of `Node` (or holds it until that claim's copy arrives); without one it is refused with `UNROUTABLE` rather than sent along the selected route.
+- A publisher refuses a path beneath its own claim that nothing serves with `NOT_FOUND` rather than `UNROUTABLE`.
 
 ### Tracks, Subscriptions, and Delivery {#changelog-07-delivery}
 {:numbered="false"}

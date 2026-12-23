@@ -1338,9 +1338,9 @@ export class Publisher {
 	async #resolve(
 		msg: { broadcast: Path.Valid; identity?: Identity.Valid },
 		signal: AbortSignal,
-	): Promise<broadcast.Consumer | undefined> {
+	): Promise<broadcast.Consumer> {
 		const origin = this.#publish && wireOf(this.#publish);
-		if (!origin) return undefined;
+		if (!origin) throw new StreamError(StreamCode.Unroutable, { message: "unroutable" });
 		return origin.local(msg.broadcast, msg.identity) ?? (await origin.demand(msg.broadcast, msg.identity, signal));
 	}
 
@@ -1409,20 +1409,17 @@ export class Publisher {
 			void race([stream.reader.closed, stream.writer.closed]).then(leave, leave);
 		}
 
-		let front: broadcast.Consumer | undefined;
+		let front: broadcast.Consumer;
 		try {
 			front = await this.#resolve(msg, left.signal);
 		} catch (err: unknown) {
-			stream.writer.reset(servedError(error(err)));
+			const e = error(err);
+			console.debug(`publish refused: broadcast=${msg.broadcast} error=${reason(e)}`);
+			stream.writer.reset(servedError(e));
 			return;
 		}
 		// Revoked while the broadcast resolved: the watch already reset the stream.
 		if (watch.revoked()) return;
-		if (!front) {
-			console.debug(`publish unknown: broadcast=${msg.broadcast}`);
-			stream.writer.reset(new NotFound(`broadcast ${msg.broadcast}`));
-			return;
-		}
 
 		const consumer = subscribed(front, msg);
 		// The live joins already placed, which start where they were placed.
@@ -1754,11 +1751,10 @@ export class Publisher {
 			// The lookups hold the broadcast and track only until the track info answers.
 			const hold = new AbortController();
 			let info: TrackInfoMessage;
-			let front: broadcast.Consumer | undefined;
+			let front: broadcast.Consumer;
 			try {
 				const holding = AbortSignal.any([left.signal, hold.signal]);
 				front = await this.#resolve(msg, holding);
-				if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 				// The timescale is immutable, so serve exactly what TRACK_INFO advertised.
 				const found = await this.#resolveTrackInfo(front, msg.track, holding);
 				// FETCH reads a stream group, so a name with only a datagram track has nothing to serve.
@@ -1797,7 +1793,8 @@ export class Publisher {
 		} catch (err: unknown) {
 			const e = error(err);
 			// Giving up a group past its budget is routine, as in Rust's `RequestServe`.
-			const log = e === givenUp?.peek() || e instanceof NotFound ? console.debug : console.warn;
+			const missing = e instanceof StreamError && [StreamCode.NotFound, StreamCode.Unroutable].includes(e.code);
+			const log = e === givenUp?.peek() || missing ? console.debug : console.warn;
 			log(`fetch error: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group} error=${reason(e)}`);
 			if (fetched) hooks.releaseGroupReader(fetched, e);
 			stream.abort(servedError(e));
@@ -3213,7 +3210,6 @@ export class Publisher {
 		);
 		try {
 			const front = await this.#resolve(msg, hold.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 
 			let info = await this.#resolveTrackInfo(front, msg.track, hold.signal);
 			let datagrams: datagram.Consumer | undefined;
@@ -3288,7 +3284,6 @@ export class Publisher {
 		try {
 			if (watch.revoked()) throw unauthorized(msg.broadcast);
 			const front = await this.#resolve(msg, cancel.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 
 			const resync = await trackResync(peerSetup, cancel.signal);
 			tracks = wireOf(front).tracks(this);
@@ -3429,7 +3424,6 @@ export class Publisher {
 				},
 			);
 			const front = await this.#resolve(msg, cancel.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 			track = front.datagrams(msg.track);
 			track.setPriority(msg.priority);
 			const info = await untilAborted(track.info(), cancel.signal);

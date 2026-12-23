@@ -9372,6 +9372,24 @@ impl RouteTable {
 		Self::demoting(&self.demoted_at(path, horizon.node), best)
 	}
 
+	/// Whether a peer's request for `path`, which found no route, asked a broadcast published here
+	/// above `path` that has no such path, so its refusal is final.
+	///
+	/// The peer is told a claim on everything beneath the broadcast, even one from a handle
+	/// limited to exact paths. A more specific route serving `path`, even one `horizon` hides from
+	/// the peer, is what it should ask instead; a claim no more specific never takes over.
+	fn absent(&self, path: &Path, horizon: Horizon, identity: Option<&Identity>) -> bool {
+		let live = self.covering(path).filter(|entry| entry.live());
+		let asked = (live.clone())
+			.filter(|entry| entry.source.is_some() && entry.prefix != *path && horizon.admits(entry))
+			.filter(|entry| identity.is_none_or(|identity| *identity == entry.identity))
+			.map(RouteEntry::specificity)
+			.max();
+		asked.is_some_and(|asked| {
+			!(live.clone()).any(|entry| entry.specificity() > asked && entry.serves(path) && entry.authorizes(path))
+		})
+	}
+
 	/// Whether `entry`, at `path`, is a route a judge of `serving` may watch as its rival, through
 	/// those of `horizons` that admit it: another identity's route a probe costs no payload
 	/// through ([`RouteEntry::probeable`]), the one its identity serves the path through. Only routes
@@ -12540,13 +12558,17 @@ impl Consumer {
 	/// peer's request with. Even on a wire without identities, the peer associates
 	/// the answer with the claim. A job's bytes must never race its announcement
 	/// onto that subscription.
+	///
+	/// Fails with `NotFound`, which the peer never asks again, when the claim it asked is a
+	/// broadcast published here above `path` and nothing nearer serves `path`. Any other miss is
+	/// `Unroutable`, so the peer resolves the path anew once its routes move.
 	#[cfg(any(test, feature = "async"))]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		self.lookup_inner(path, identity, true)
 	}
 
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-	fn lookup_inner(&self, path: Path, identity: Option<&Identity>, pin_selected: bool) -> kio::Pending<Lookup> {
+	fn lookup_inner(&self, path: Path, identity: Option<&Identity>, serving: bool) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where
 		// the reader asked.
@@ -12595,6 +12617,14 @@ impl Consumer {
 			},
 		};
 
+		let miss = |state: &OriginState| {
+			// A local request keeps `Unroutable`, which a follower waits out for the path to appear.
+			Error::Stream(match serving && state.routes.absent(&absolute, horizon, identity) {
+				true => crate::StreamError::NotFound,
+				false => crate::StreamError::Unroutable,
+			})
+		};
+
 		// Nothing serves the path: no announced broadcast and no served route.
 		// Checked before joining a front, so a front still draining after its
 		// route retracted takes no newcomers.
@@ -12602,7 +12632,7 @@ impl Consumer {
 			.best_route(&absolute, horizon, &HashSet::new(), |_| true)
 			.map(|best| (best.identity.clone(), best.epoch))
 		else {
-			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
+			return kio::Pending::new(Lookup::failed(miss(&state)));
 		};
 		// A request naming another identity than the winner follows that identity's own
 		// routes: every hop resolves the identity the first one chose.
@@ -12621,13 +12651,13 @@ impl Consumer {
 					return kio::Pending::new(Lookup::refused());
 				}
 				Some(entry) => (pin.clone(), entry.epoch),
-				None => return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable))),
+				None => return kio::Pending::new(Lookup::failed(miss(&state))),
 			},
 		};
 
 		// Pin the answer, not the shared front: a local requester on the same
 		// front can still follow a claim onto its job.
-		let answer = (pin_selected || identity.is_some()).then(|| best.clone());
+		let answer = (serving || identity.is_some()).then(|| best.clone());
 
 		// Join the live front for this path and horizon, if any: its watcher
 		// resolves (or already resolved) the request channel with its verdict, so

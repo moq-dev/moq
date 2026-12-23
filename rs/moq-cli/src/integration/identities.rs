@@ -341,8 +341,8 @@ versions! {
 
 /// A derivative published beneath its source's path, as `moq transcode` does, ends a TS export
 /// cleanly while the source stays up: its route covers the path without serving a catalog there.
-/// Before lite-07 the relay refuses that catalog. On lite-07 it holds the request until its routes
-/// change, so the export gives up on it.
+/// The source refuses that catalog on every version, so the export ends once its follow runs out,
+/// rather than wait longer for an answer.
 async fn nested_end(version: &str) {
 	const NESTED: &str = "cam.hang/transcode.hang";
 	let relay = relay().await;

@@ -16,7 +16,7 @@ import type * as Announce from "./announce.ts";
 import * as announce from "./announced.ts";
 import type { Credential } from "./auth.ts";
 import * as broadcast from "./broadcast.ts";
-import { StreamCode, StreamError } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import { type Cost, routesEqual, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import {
@@ -959,6 +959,27 @@ class OriginState {
 	best(path: Path.Valid, identity?: Identity.Valid, table = this.filed): Source | undefined {
 		const row = this.#winner(path, identity, table);
 		return row?.exact && row.prefix !== path ? undefined : row?.key;
+	}
+
+	/**
+	 * Why a peer's request that found no route is refused. `NotFound`, which the peer never asks
+	 * again, when it asked a broadcast published here above `path`: the peer is told a claim on
+	 * everything beneath one, even from a handle limited to exact paths. A more specific route
+	 * serving `path`, even a received one, is what the peer should ask instead, so that and any
+	 * other miss is `Unroutable`. Mirrors the Rust `RouteTable::absent`.
+	 */
+	miss(path: Path.Valid, identity?: Identity.Valid): StreamError {
+		// How specific the nearest route serving the path is, among those filed no higher than here.
+		let nearest = -1;
+		for (const prefix of coveringPrefixes(path)) {
+			for (const row of this.filed.get(prefix)?.values() ?? []) {
+				if (row.exact && prefix !== path) {
+					if (nearest <= row.depth && (identity === undefined || row.route.identity === identity))
+						return new NotFound(`broadcast ${path}`);
+				} else if (admitted(row, path)) nearest = Math.max(nearest, specificity(row));
+			}
+		}
+		return unroutable();
 	}
 
 	#winner(path: Path.Valid, identity?: Identity.Valid, table = this.filed) {
@@ -3981,17 +4002,13 @@ export class Consumer implements Reader {
 
 	/**
 	 * Resolve `path` for serving: an announced local broadcast, or wait for an originated
-	 * dynamic to accept it. Undefined when nothing here can serve the path.
+	 * dynamic to accept it. Fails with {@link OriginState.miss} when nothing here can serve the path.
 	 */
-	async #demand(
-		path: Path.Valid,
-		identity?: Identity.Valid,
-		signal?: AbortSignal,
-	): Promise<broadcast.Consumer | undefined> {
+	async #demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer> {
 		signal?.throwIfAborted();
 		// Nothing can be published at such a path, so a peer's request for one is refused here
 		// rather than handed to a claim whose answer would throw.
-		if (unpublishable(path) !== undefined) return undefined;
+		if (unpublishable(path) !== undefined) throw unroutable();
 		const cancelled = new Once<true>();
 		let release: Dispose | undefined;
 		const abort = () => {
@@ -4008,11 +4025,7 @@ export class Consumer implements Reader {
 				// wins, and is never handed another.
 				const server = this.#state.best(path, identity, this.#state.offered);
 				if (server instanceof broadcast.Consumer) return server;
-				if (!server) {
-					if (identity !== undefined && this.#state.best(path, undefined, this.#state.offered))
-						throw unroutable();
-					return undefined;
-				}
+				if (!server) throw this.#state.miss(path, identity);
 
 				// Past a broadcast this origin publishes at the path, such as the job answering it,
 				// an application's claim refuses rather than ask its handler for another or hand
@@ -4045,10 +4058,7 @@ export class Consumer implements Reader {
 						if (identity !== undefined && server.route.identity !== identity) throw unroutable();
 						const winner = this.#state.best(path, identity, this.#state.offered);
 						const closed = server.closed.peek();
-						if (closed !== undefined && !winner) {
-							if (closed) throw closed;
-							return undefined;
-						}
+						if (closed !== undefined && !winner) throw closed ?? unroutable();
 						// Released by an identity change, which also dropped this pass's count: ask again.
 						if (server.resets !== resets) break;
 						const served = server.served.get(path);
@@ -4057,8 +4067,7 @@ export class Consumer implements Reader {
 						if (!live && !rejected && !server.pending.has(path)) {
 							// A job released this request without answering it. An unpinned peer must
 							// subscribe again once the job's own announcement reaches it.
-							if (identity === undefined) return undefined;
-							if (winner instanceof broadcast.Consumer) return winner;
+							if (identity !== undefined && winner instanceof broadcast.Consumer) return winner;
 							throw unroutable();
 						}
 						// Even an answer or refusal delivered this turn belongs to the old winner.

@@ -6,7 +6,7 @@ import type { Manual } from "@moq/clock/test";
 import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode, StreamError } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair, frameText, textFrame } from "./mock.ts";
 import { Producer as OriginProducer, type Route } from "./origin.ts";
@@ -203,4 +203,56 @@ test("a sibling request survives a job's end on its way to the worker", async ()
 	close();
 	edge.close();
 	origin.close();
+});
+
+// Only `cam.hang` is published, so its claim covers the nested path but nothing serves it there. Every
+// request kind ends at once with the publisher's answer instead of waiting for the routes to move, and
+// the broadcast above it serves on. Mirrors the Rust `an_unserved_path_beneath_a_broadcast_is_not_found`.
+test("an unserved path beneath a broadcast is NotFound", async () => {
+	using clock = manual();
+	const viewer = new OriginProducer();
+	const node = new OriginProducer();
+	const source = node.route(Path.from("cam.hang"));
+	defined(source.broadcast.createTrack("video", { timescale: Timescale.MILLI })).writeFrame(
+		textFrame("x", Timestamp.fromMillis(0)),
+	);
+	const close = await link(clock, node, viewer);
+	const listing = viewer.announced(Path.empty());
+	await after(clock, 5);
+
+	const request = viewer.request(Path.from("cam.hang/transcode.hang"));
+	await after(clock, 3);
+	const broadcast = defined(request.active.peek());
+	const video = broadcast.track("video").subscribe().ordered();
+	const chat = broadcast.datagrams("chat");
+	// A listing asks nothing: a path beneath the claim it resolved through lists no tracks.
+	expect(() => broadcast.tracks()).toThrow(NotFound);
+	const answers = {
+		TRACK: outcome(broadcast.track("video").info()),
+		SUBSCRIBE: outcome(video.readFrame()),
+		DATAGRAMS: outcome(chat.recv()),
+	};
+	// One round trip, and some slack for the streams behind one another.
+	await after(clock, 5);
+	for (const [kind, answer] of Object.entries(answers)) {
+		const ended = await Promise.race([answer, Promise.resolve("pending")]);
+		expect({ kind, ended }).toMatchObject({ kind, ended: { error: { code: StreamCode.NotFound } } });
+	}
+
+	const above = viewer.request(Path.from("cam.hang"));
+	await after(clock, 3);
+	const reader = defined(above.active.peek()).track("video").subscribe().ordered();
+	const value = outcome(reader.readFrame().then(frameText));
+	await after(clock, 5);
+	expect(await value).toEqual({ value: "x" });
+
+	reader.close();
+	video.close();
+	chat.close();
+	above.close();
+	request.close();
+	listing.close();
+	close();
+	viewer.close();
+	node.close();
 });

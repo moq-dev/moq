@@ -2980,11 +2980,9 @@ export class Publisher {
 	 * origin's routes and dynamic handlers. Rejects with the abort once `signal` aborts.
 	 */
 	async #resolve(name: Path.Valid, signal: AbortSignal): Promise<broadcast.Consumer> {
-		const broadcast =
-			this.#publish &&
-			(wireOf(this.#publish).local(name) ?? (await wireOf(this.#publish).demand(name, undefined, signal)));
-		if (!broadcast) throw new NotFound(`broadcast ${name}`);
-		return broadcast;
+		const origin = this.#publish && wireOf(this.#publish);
+		if (!origin) throw new StreamError(StreamCode.Unroutable, { message: "unroutable" });
+		return origin.local(name) ?? (await origin.demand(name, undefined, signal));
 	}
 }
 

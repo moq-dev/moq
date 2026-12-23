@@ -533,7 +533,11 @@ test("a path served through a covering prefix route is NOT_FOUND", async () => {
 	})();
 	const { list } = publisher(origin);
 	expect(await (await list("room/alice")).next()).toBe(`reset: ${StreamCode.NotFound}`);
-	expect(await (await list("absent")).next()).toBe(`reset: ${StreamCode.NotFound}`);
+	expect(await (await list("absent")).next()).toBe(`reset: ${StreamCode.Unroutable}`);
+	// A broadcast above the path claims it too, though nothing is there.
+	const exact = origin.route(Path.from("cam.hang"));
+	expect(await (await list("cam.hang/transcode.hang")).next()).toBe(`reset: ${StreamCode.NotFound}`);
+	exact.close();
 	dynamic.close();
 });
 

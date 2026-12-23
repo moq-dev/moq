@@ -158,8 +158,9 @@ export interface OriginConsumer {
 	/** The announced local broadcast at `path`, when it is the route peers are offered there.
 	 * A request naming an `identity` only matches a route serving it. */
 	local(path: Path.Valid, identity?: Identity.Valid): broadcast.Consumer | undefined;
-	/** Resolve `path` for serving; throws `Unroutable` when the route serves another `identity`. */
-	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer | undefined>;
+	/** Resolve `path` for serving. Throws `NotFound` when the claim a peer asked is a broadcast above
+	 * `path` with nothing serving `path`, or `Unroutable` when no route covers it for `identity`. */
+	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer>;
 	/** Whether the handle's scope admits everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean;
 	/**
