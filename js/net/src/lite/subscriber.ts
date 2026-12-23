@@ -176,6 +176,15 @@ export interface Link {
 	priority: number;
 }
 
+// A subscription awaiting its TRACK_INFO, and the group streams that beat it.
+interface Pending {
+	entry: Promise<SubscribeEntry | FetchEntry | undefined>;
+	// Group streams that waited on `entry`; none leaves before it settles.
+	waiting: number;
+	// Fails the subscription, settling `entry` with `undefined` at once.
+	fail: (err: Error) => void;
+}
+
 // What a subscription has set up so far, so a revocation (or abandonment) can reach it at
 // any stage.
 interface SubscribeSetup {
@@ -478,7 +487,7 @@ export class Subscriber {
 	datagramsUnrouted = 0;
 	// A SUBSCRIBE sent alongside its TRACK, until its TRACK_INFO lands: settles with the
 	// entry, or `undefined` if it never does.
-	#pending = new Map<bigint, Promise<SubscribeEntry | FetchEntry | undefined>>();
+	#pending = new Map<bigint, Pending>();
 	#subscribeNext = 0n;
 
 	// Lite-07: the claims the peer sends, shared by every `wireRoutes()` reader.
@@ -1968,13 +1977,17 @@ export class Subscriber {
 			if (state.cancel.signal.aborted) answered.stream.close();
 			return answered;
 		});
-		let settle: (entry: SubscribeEntry | undefined) => void = () => {};
-		this.#pending.set(
-			id,
-			new Promise((resolve) => {
-				settle = resolve;
-			}),
-		);
+		const pending = Promise.withResolvers<SubscribeEntry | undefined>();
+		this.#pending.set(id, {
+			entry: pending.promise,
+			waiting: 0,
+			fail: (err) => {
+				pending.resolve(undefined);
+				state.cancel.abort(err);
+				// The SUBSCRIBE may be blocked on flow control, which the cancel leaves alone.
+				state.stream?.abort(err);
+			},
+		});
 		const sending = this.#sendSubscribe(state, fitted, deadline);
 		try {
 			// Either failing fails the subscription: a reset TRACK rejects the request, so the
@@ -1996,10 +2009,10 @@ export class Subscriber {
 			// the copy is accepted finds it.
 			void this.#runFills(msg.broadcast, consumed, entry);
 			entry.unanswered = { held: answered.stream, answered: new AbortController() };
-			settle(entry);
+			pending.resolve(entry);
 			return { stream, entry };
 		} catch (err) {
-			settle(undefined);
+			pending.resolve(undefined);
 			// Whichever exchange outlived the other is no longer wanted.
 			void info.then(
 				({ stream }) => stream.abort(error(err)),
@@ -2389,7 +2402,14 @@ export class Subscriber {
 		const refused = unauthorized(broadcast);
 		const id = this.#subscribeNext++;
 		const pending = Promise.withResolvers<FetchEntry | undefined>();
-		this.#pending.set(id, pending.promise);
+		this.#pending.set(id, {
+			entry: pending.promise,
+			waiting: 0,
+			fail: (err) => {
+				pending.resolve(undefined);
+				hooks.abortGroup(group, err);
+			},
+		});
 		const arrived = Promise.withResolvers<void>();
 		let registered = false;
 		let stream: Stream | undefined;
@@ -3795,9 +3815,16 @@ export class Subscriber {
 		if (group.key === RESERVED)
 			throw new StreamError(StreamCode.MalformedTrack, { message: "reserved Group Start" });
 
-		// One that beats its subscription's TRACK_INFO waits for it unread, which flow control
-		// bounds. Waiters resume in the order they arrived.
-		const entry = this.#subscribes.get(group.subscribe) ?? (await this.#pending.get(group.subscribe));
+		// One that beats its subscription's TRACK_INFO waits for it unread. A reset returns the
+		// stream's credit, so flow control doesn't bound the wait: too many fail the subscription,
+		// since dropping one would lose its group. Waiters resume in the order they arrived.
+		let entry = this.#subscribes.get(group.subscribe);
+		const pending = entry ? undefined : this.#pending.get(group.subscribe);
+		if (pending) {
+			pending.waiting += 1;
+			if (pending.waiting > MAX_RUNS) pending.fail(new Error("too many groups before TRACK_INFO"));
+			entry = await pending.entry;
+		}
 		if (!entry) {
 			if (group.subscribe >= this.#subscribeNext) {
 				throw new Error(`unknown subscription: id=${group.subscribe}`);

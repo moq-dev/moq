@@ -8,6 +8,7 @@ import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
 import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
+import { MAX_RUNS } from "../ledger.ts";
 import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -1002,6 +1003,39 @@ for (const violation of ["a partial group", "a group past the declared end"] as 
 		},
 	);
 }
+
+// A publisher withholding TRACK_INFO can't park group streams without end: one past the cap fails
+// the subscription and lets go of every stream waiting on it, while the session stays up.
+test("too many groups before a track info fail the subscription and release their streams", async () => {
+	const version = Version.DRAFT_07;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const pair = createMockTransportPair(ALPN_07);
+	const connection = new Connection({ url: new URL("https://relay.example/"), quic: pair.client, version });
+	try {
+		const track = wireOf(connection).consume(Path.from("room")).track("video").subscribe();
+		const ended = track.recvGroup().catch((err: unknown) => err);
+		let subscribe: bigint | undefined;
+		while (subscribe === undefined) {
+			const stream = await Stream.accept(pair.server, version);
+			if (!stream) throw new Error("the subscriber never subscribed");
+			if ((await stream.reader.u53()) !== StreamId.Subscribe) continue;
+			subscribe = (await Subscribe.decode(stream.reader, version)).id;
+		}
+		const stopped: Promise<unknown>[] = [];
+		for (let key = 0n; key <= BigInt(MAX_RUNS); key++) {
+			const writer = await Writer.open(pair.server, { version });
+			await writer.u53(DataType.Group);
+			await new GroupMessage({ subscribe, key }).encode(writer, version);
+			stopped.push(writer.closed.catch((err: unknown) => err));
+		}
+		await Promise.all(stopped);
+		expect(await ended).toMatchObject({ message: "too many groups before TRACK_INFO" });
+		expect(connection.closed.peek()).toBeUndefined();
+	} finally {
+		connection.abort();
+		warn.mockRestore();
+	}
+});
 
 // Lite-07: each endpoint sends everything it says about discovery and routing on one
 // unidirectional Announce Stream, which the peer may only finish.

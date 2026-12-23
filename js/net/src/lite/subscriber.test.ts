@@ -27,7 +27,7 @@ import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
-import { GRACE } from "../ledger.ts";
+import { GRACE, MAX_RUNS } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
@@ -1914,6 +1914,59 @@ test("a group that beats its track info waits for it", async () => {
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([0]));
 	} finally {
 		track.close();
+		subscriber.close();
+	}
+});
+
+// Group streams for groups 0 to `count`, all handed to subscription `subscribe` at once.
+async function parkGroups(subscriber: Subscriber, subscribe: bigint, count: number) {
+	const streams = await Promise.all(Array.from({ length: count }, () => groupStream(0)));
+	const running = streams.map((stream, key) =>
+		subscriber.runGroup(new Group({ subscribe, key: BigInt(key) }), stream),
+	);
+	return { running: Promise.all(running) };
+}
+
+test("as many groups as may wait for a track info all deliver", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	try {
+		const info = await opened(0);
+		await (await opened(1)).writing;
+		const { running } = await parkGroups(subscriber, 0n, MAX_RUNS);
+		await answerTrackInfo(info, version, 1000);
+		const keys = new Set<bigint>();
+		while (keys.size < MAX_RUNS) {
+			const group = await track.recvGroup();
+			if (!group) break;
+			keys.add(group.start);
+			group.close();
+		}
+		expect(keys.size).toBe(MAX_RUNS);
+		await running;
+	} finally {
+		track.close();
+		subscriber.close();
+	}
+});
+
+test("a fetch fails once too many groups wait for its track info", async () => {
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
+	try {
+		const fetched = subscriber.fetchGroup(Path.from("room"), "video", 0n).catch((err: unknown) => err);
+		const info = await opened(0);
+		await info.reading;
+		const { running } = await parkGroups(subscriber, 0n, MAX_RUNS + 1);
+		await running;
+		expect(await fetched).toMatchObject({ message: "too many groups before TRACK_INFO" });
+		await info.aborted;
+	} finally {
 		subscriber.close();
 	}
 });
