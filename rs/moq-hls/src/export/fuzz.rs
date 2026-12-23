@@ -90,6 +90,7 @@ pub(crate) fn hls_media(data: &[u8]) -> bool {
 		part_target: None,
 		hold_back: None,
 		open: None,
+		skip: false,
 	};
 
 	let out = render_media(&snapshot, MAPS[0], (flags & 4 != 0).then_some(query.as_str()));

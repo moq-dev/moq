@@ -15,6 +15,7 @@ fn media_row(segment: u64, group: u64, pts_ms: u64, duration_ms: u64) -> Row {
 		media: pts,
 		end: Duration::try_from(pts).unwrap() + Duration::from_millis(duration_ms),
 		discontinuity: 0,
+		broken: false,
 		stop: false,
 		complete: true,
 		content: None,

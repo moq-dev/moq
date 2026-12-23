@@ -57,11 +57,15 @@ Decided 2026-12-07 (maintainer, `/quest-plan` and `/quest-advice` revision):
 - ✅ Always on, with no config: every live media playlist lists parts and
   accepts blocking reloads, and the player decides whether to play low latency
   (rejected: an `export::Config` switch defaulting on or off).
-- ✅ Always advertise delta updates, choosing `CAN-SKIP-UNTIL` for usefulness
-  rather than the spec's minimum of six target durations (re-confirmed after
-  `/quest-advice` review; rejected: dropping delta updates; advertising them
-  only for windows over six target durations; shrinking `EXT-X-TARGETDURATION`
-  below twice the segment, which the grid's whole-GOP segments can exceed). The
+- ✅ Always advertise delta updates, with `CAN-SKIP-UNTIL` at six target
+  durations, RFC 8216bis's minimum, and parts still listed for three (decided
+  2026-12-22, replacing the 2026-12-07 pick of a boundary under that minimum:
+  Safari and AVPlayer refuse to play any playlist advertising less, and fail on
+  a delta that skips closer to live). Windows over six target durations, such as
+  DVR, get real deltas; the default window keeps full playlists unless segments
+  are about 1 s (rejected: dropping delta updates; advertising them only for
+  windows over six target durations; shrinking `EXT-X-TARGETDURATION` below
+  twice the segment, which the grid's whole-GOP segments can exceed). The
   `--window` default stays 16 s, bounded by the 30 s media max age.
 
 `EXT-X-TARGETDURATION` stays twice the segment: segments are whole GOPs, so

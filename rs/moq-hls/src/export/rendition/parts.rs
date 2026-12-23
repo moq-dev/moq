@@ -1,6 +1,6 @@
 //! One reader drives the shared cuts. Only byte-range metadata survives completed cuts.
 use super::*;
-use crate::export::playlist::Part;
+use crate::export::playlist::{Part, recent};
 
 #[derive(Default, PartialEq)]
 pub(super) struct Index {
@@ -322,13 +322,11 @@ impl kio::Task for Watch {
 			open: None,
 			..Index::default()
 		};
-		let mut span = Duration::ZERO;
 		let mut wanted = Vec::new();
-		for row in rows.iter().rev() {
-			span = span.saturating_add(row.duration);
-			if span > Duration::from_secs(rendition.target_duration.saturating_mul(3)) {
-				break;
-			}
+		// Parts stay listed for three target durations, half what a delta update never skips.
+		let boundary = Duration::from_secs(rendition.target_duration.saturating_mul(3));
+		let recent = recent(boundary, rows.iter().rev().map(|row| row.duration));
+		for row in rows.iter().rev().take(recent) {
 			if !row.stop {
 				wanted.push((generation.clone(), row.tag.clone(), row.segment, row.groups.first()));
 			}

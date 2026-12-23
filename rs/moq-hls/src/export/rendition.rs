@@ -17,7 +17,7 @@ use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
 use super::driver::Owner;
-use super::playlist::{Segment, Snapshot};
+use super::playlist::{LowLatency, Segment, Snapshot};
 use super::{Source, Sources, grid, mpd, renditions, segments};
 use crate::Result;
 
@@ -1566,16 +1566,17 @@ impl Rendition {
 	pub(crate) fn render_playlist(
 		&self,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Result<Option<(String, Sources)>> {
 		if self.is_minted() {
 			return Ok(None);
 		}
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
-		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), hold_back.is_some())?;
-		snapshot.hold_back = hold_back;
-		if hold_back.is_none() {
+		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), low_latency.is_some())?;
+		snapshot.hold_back = low_latency.map(|ll| ll.hold_back);
+		snapshot.skip &= low_latency.is_some_and(|ll| ll.skip);
+		if low_latency.is_none() {
 			// A recorder and the synchronous library API never start or advertise HTTP reloads.
 			snapshot.part_target = None;
 			snapshot.open = None;
@@ -1594,7 +1595,7 @@ impl Rendition {
 		}
 		// A live playlist must contain a complete segment before exposing its open parts.
 		// Players that do not load parts otherwise receive a 200 playlist with no EXTINF.
-		if hold_back.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
+		if low_latency.is_some() && snapshot.segments.is_empty() && snapshot.open.is_some() && !snapshot.finished {
 			return Ok(None);
 		}
 		if snapshot.segments.is_empty() && snapshot.open.is_none() && !snapshot.finished {
@@ -1647,10 +1648,10 @@ impl Rendition {
 	pub(crate) async fn load_playlist(
 		&self,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
-		kio::wait(|waiter| playlist.poll(self, waiter, query, hold_back)).await
+		kio::wait(|waiter| playlist.poll(self, waiter, query, low_latency)).await
 	}
 
 	/// Snapshot the media playlist from the current window.
@@ -1807,6 +1808,14 @@ impl Rendition {
 		let discontinuity_sequence = inherited
 			.first()
 			.map_or(window.discontinuity, |(_, row)| row.discontinuity);
+		// While the first listed segment starts a discontinuity, its tag has slid into the sequence.
+		// A player merging a delta update would keep that tag from its last playlist and count the
+		// discontinuity twice, so it gets the full playlist until the segment slides out.
+		let skip = inherited
+			.first()
+			.map(|(_, row)| row)
+			.or(window.segments.first())
+			.is_some_and(|row| !row.broken);
 		let rows = inherited
 			.iter()
 			.map(|(rendition, row)| {
@@ -1944,6 +1953,7 @@ impl Rendition {
 			open,
 			#[cfg(not(feature = "server"))]
 			open: None,
+			skip,
 		}
 	}
 
@@ -3154,9 +3164,9 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
-		let result = ready!(self.poll_state(rendition, waiter, query, hold_back));
+		let result = ready!(self.poll_state(rendition, waiter, query, low_latency));
 		*self = Self::Done;
 		Poll::Ready(result)
 	}
@@ -3166,7 +3176,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-		hold_back: Option<Duration>,
+		low_latency: Option<LowLatency>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
 		loop {
 			match self {
@@ -3209,7 +3219,7 @@ impl Playlist {
 						Some(previous) => &**previous,
 						None if *mapped => rendition,
 						None => {
-							let rendered = rendition.render_playlist(query, hold_back)?;
+							let rendered = rendition.render_playlist(query, low_latency)?;
 							if rendered.is_some() {
 								return Poll::Ready(Ok(rendered));
 							}
@@ -3224,14 +3234,14 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.render_playlist(query, hold_back));
+						return Poll::Ready(rendition.render_playlist(query, low_latency));
 					}
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {
 						return Poll::Ready(Ok(None));
 					}
-					return Poll::Ready(rendition.render_playlist(query, hold_back));
+					return Poll::Ready(rendition.render_playlist(query, low_latency));
 				}
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("polled a finished playlist render"),
@@ -4759,6 +4769,7 @@ fn row(
 		media: if stop { pts } else { media },
 		end,
 		discontinuity: rendition.fanout.stamp(&rendition.key(), broken, end),
+		broken,
 		stop,
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,
@@ -5394,6 +5405,7 @@ mod tests {
 			media: moq_net::Timestamp::ZERO,
 			end: Duration::from_secs(1),
 			discontinuity: 0,
+			broken: false,
 			stop: false,
 			complete: true,
 			content: None,

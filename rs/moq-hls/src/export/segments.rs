@@ -210,6 +210,8 @@ pub(crate) struct Row {
 	pub end: Duration,
 	/// The rendition's discontinuity sequence for this segment.
 	pub discontinuity: u64,
+	/// Whether this segment starts that discontinuity.
+	pub broken: bool,
 	/// Nothing to fetch: no group starts a segment in this grid slot, as after an overrun or
 	/// across a pause. Listed as a gap so the numbering stays consecutive.
 	pub stop: bool,
@@ -1222,6 +1224,7 @@ mod tests {
 			media: pts,
 			end: Duration::try_from(pts).unwrap() + Duration::from_millis(duration_ms),
 			discontinuity: 0,
+			broken: false,
 			stop: false,
 			complete: true,
 			content: None,

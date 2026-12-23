@@ -89,6 +89,8 @@ pub(crate) fn span(pts: moq_net::Timestamp) -> Duration {
 pub use driver::Driver;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use grid::RULES;
+#[cfg(feature = "server")]
+pub(crate) use playlist::LowLatency;
 pub(crate) use playlist::render_media;
 #[cfg(feature = "server")]
 pub(crate) use rendition::Cutting;

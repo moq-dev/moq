@@ -137,6 +137,7 @@ fn row(segment: u64, media: bool) -> Row {
 		media: pts,
 		end: LENGTH * (segment as u32 + 1),
 		discontinuity: 0,
+		broken: false,
 		stop: !media,
 		complete: media,
 		content: None,

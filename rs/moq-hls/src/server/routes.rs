@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, segments};
+use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -233,6 +233,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 		}
 	};
 	let blocking = directives.is_some();
+	let skip = matches!(query_value(query, "_HLS_skip"), Some("YES" | "v2"));
 	let child = child_query(query);
 	let query = child.as_deref();
 	let timeout_duration = Duration::from_secs(rendition.target_duration().saturating_mul(3));
@@ -274,13 +275,14 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			.filter_map(|(r, _)| r.known_playlist_target())
 			.chain(rendition.known_playlist_target())
 			.max();
+		let low_latency = hold_back.map(|hold_back| LowLatency { hold_back, skip });
 		let loaded = if !blocking && !lazy {
-			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, hold_back)).await {
+			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency)).await {
 				Ok(result) => result,
-				Err(_) => rendition.render_playlist(query, hold_back),
+				Err(_) => rendition.render_playlist(query, low_latency),
 			}
 		} else {
-			rendition.load_playlist(query, hold_back).await
+			rendition.load_playlist(query, low_latency).await
 		};
 		let response = match loaded {
 			Ok(Some((mut body, mut sources))) => {
@@ -763,6 +765,7 @@ fn server_error(err: crate::Error) -> Response {
 mod tests {
 	mod cold_master;
 	mod continuity;
+	mod delta;
 	mod parts;
 
 	use super::*;
