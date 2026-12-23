@@ -52,6 +52,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# The clock a real-socket test moves by hand.
+kio = { path = "../kio", features = ["manual"] }
 klaw = { workspace = true }
 # The oracle the importer's playlist reader is compared with.
 m3u8-rs = "6"

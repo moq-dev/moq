@@ -19854,6 +19854,11 @@ rec {
             packageId = "async-trait";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "manual" ];
+          }
+          {
             name = "klaw";
             packageId = "klaw";
           }
