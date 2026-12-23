@@ -2434,7 +2434,7 @@ struct Ephemeral {
 	hidden: Vec<origin::Routes>,
 	/// Cursors that leave hidden routes out, each parked on its own waiter counting into
 	/// `wakes`. Held, since a cursor keeps only a weak reference to its waiter, and one per
-	/// cursor, since a waiter remembers only 16 lists and re-parking on more stacks duplicates.
+	/// cursor, since a waiter remembers only 16 lists and re-parking on more searches them.
 	public: Vec<(origin::Routes, kio::Waiter)>,
 	wakes: std::sync::Arc<Wakes>,
 	_background: Vec<origin::Route>,

@@ -13,6 +13,7 @@ Skip whatever an on-demand [cut](/quest/0.22.0/release/cut.md) from `main` has a
 - [#12830](https://github.com/moq-dev/moq/pull/12830) (bounded handshakes with Retry), which is only on `main` (ANT-2026-73SRRU8C).
 - [#13206](https://github.com/moq-dev/moq/pull/13206) (kuic's forward-only connection state) (ANT-2026-61LJBDSQ).
 - The equality check in `Routed::reconcile` from [#12410](https://github.com/moq-dev/moq/pull/12410) (ANT-2026-O5RUA5DU).
+- [#13208](https://github.com/moq-dev/moq/pull/13208) (a kept `kio::Waiter` registers once per list).
 - The lock order in `Demand::drop` from [#12733](https://github.com/moq-dev/moq/pull/12733), without the rest of that PR (ANT-2026-N6WFDVH9).
 - [#13209](https://github.com/moq-dev/moq/pull/13209) (one idle deadline for the mux timer, ANT-2026-UU6M60QT).
 
@@ -31,5 +32,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-N6WFDVH9.
 
 - [WebTransport accept](/quest/0/oss-scan/webtransport-accept.md)
 - [Capsule bump](/quest/0/oss-scan/capsule-bump.md)
-- [Namespace waiter](/quest/0/oss-scan/namespace-waiter.md)
 - [GSO latch](/quest/0.22.0/oss-scan/gso-latch.md)
