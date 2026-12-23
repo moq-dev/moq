@@ -4,11 +4,11 @@
 
 When stdin `moq import <format>` receives bytes from the wrong container format, fail promptly on both live and finite streams before declaring a track, naming the likely format and matching `import <format>` subcommand.
 
-Non-goals: changing `moq fetch` default waiting behavior (rejected during `phase = "additive"`), opening a second session to scrape broadcast suggestions, adding `Lease::within`, or changing `moq --listen` grants (handled in [cli-listen-grant](/quest/0.22.0/oss-scan/cli-listen-grant.md)).
+Non-goals: changing `moq fetch` default waiting behavior (rejected during `phase = "additive"`), opening a second session to scrape broadcast suggestions, adding `Lease::within`, or changing `moq --listen` grants (done in [moq-dev/moq#13310](https://github.com/moq-dev/moq/pull/13310)).
 
 ## Plan
 
-Decided 2026-12-22 (maintainer, 0.22 release audit after closing [moq-dev/moq#13104](https://github.com/moq-dev/moq/pull/13104)): ✅ narrow this quest to the stdin container format sniffer only; drop the breaking `moq fetch` default change, unplanned `Lease::within`, and 2nd-session suggestion scraper, and fold listener grant enforcement into [cli-listen-grant](/quest/0.22.0/oss-scan/cli-listen-grant.md).
+Decided 2026-12-22 (maintainer, 0.22 release audit after closing [moq-dev/moq#13104](https://github.com/moq-dev/moq/pull/13104)): ✅ narrow this quest to the stdin container format sniffer only; drop the breaking `moq fetch` default change, unplanned `Lease::within`, and 2nd-session suggestion scraper, and fold listener grant enforcement into [moq-dev/moq#13310](https://github.com/moq-dev/moq/pull/13310).
 
 - Today `import ts` (`rs/moq-mux/src/container/ts/import.rs` `Framer::next`) discards non-TS bytes indefinitely on a live stream and on a finite stream exits at EOF with `"input ended before it declared a track"` (`rs/moq-cli/src/publish.rs`).
 - Add an opening-bytes format sniffer in `rs/moq-cli/src/publish.rs` that runs only until the importer reaches sync / declares its first track (then disarms with zero steady-state overhead):
@@ -22,4 +22,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [#12949](https://github.com/moq-dev/moq/issues/12949) - original CLI diagnostics issue
-- [Apply a grant in moq --listen through the relay's code](/quest/0.22.0/oss-scan/cli-listen-grant.md) - owns the listener grant fix

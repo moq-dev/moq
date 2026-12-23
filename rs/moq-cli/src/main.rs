@@ -17,6 +17,8 @@ mod hls;
 mod inbound;
 #[cfg(test)]
 mod integration;
+#[cfg(test)]
+mod listen_test;
 mod moq;
 mod play;
 #[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
@@ -206,13 +208,10 @@ struct Serving {
 
 /// Admit one ordinary client through its lease and serve it until it closes.
 ///
-/// The grant scopes the process's origin to what the session may see, then the
-/// stage's directions prune the side it does not use, so a subscribe-only export
-/// never announces what a viewer could not have had anyway.
+/// The cluster scopes the process's origin as the relay does, within the directions
+/// the stages use, so a client hears only what this endpoint serves it.
 impl Serving {
 	async fn serve_client(&self, mut request: moq_tokio::server::Request) -> anyhow::Result<()> {
-		let origin = &self.cluster.origin;
-		let directions = self.directions;
 		let auth_request = moq_relay::auth::request_for(&self.auth, &request);
 		// The listener's handshake deadline covers admission; `expired` closes a session
 		// it gives up on with the timeout code.
@@ -221,7 +220,7 @@ impl Serving {
 			admitted = self.auth.admit(auth_request) => admitted,
 			() = request.expired() => return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out")),
 		};
-		let lease = match admitted {
+		let mut lease = match admitted {
 			Ok(lease) => lease,
 			Err(err) => {
 				request.reject(moq_net::SessionError::from(&err));
@@ -229,26 +228,19 @@ impl Serving {
 			}
 		};
 
-		// What the grant allows, as origin handles rooted where the session dialed.
-		let token = lease.granted();
-		let publish = directions
-			.publish
-			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
-			.flatten();
-		let subscribe = directions
-			.consume
-			.then(|| origin.scope(&token.root, &token.publish.path).ok())
-			.flatten();
+		let (publish, subscribe) = self
+			.cluster
+			.scope_within(&mut lease, &request.auth(), self.directions.serves());
 		if publish.is_none() && subscribe.is_none() {
 			request.reject(moq_net::SessionError::Unauthorized);
-			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
+			anyhow::bail!("grant allows nothing this endpoint serves at {}", lease.granted().root);
 		}
 
 		// Only a session this endpoint publishes to carries the encoders' media, so only its
 		// estimate bounds them and only it probes for their reservations.
 		let inbound = self.inbound.as_ref().filter(|_| publish.is_some());
 		if let Some(publish) = publish {
-			request = request.with_publisher(publish.consume());
+			request = request.with_publisher(publish);
 		}
 		if let Some(subscribe) = subscribe {
 			request = request.with_subscriber(subscribe);
@@ -593,6 +585,18 @@ impl Directions {
 			publish: stages.iter().any(publishes),
 			consume: stages.iter().any(|stage| matches!(stage, Command::Export(_))),
 		}
+	}
+
+	/// The most a listener serves its clients: they read what we publish, and publish what
+	/// we consume.
+	fn serves(self) -> moq_net::auth::Grant {
+		let side = |used| match used {
+			true => moq_net::Prefixes::all(),
+			false => moq_net::Prefixes::default(),
+		};
+		moq_net::auth::Grant::default()
+			.with_publish(side(self.consume))
+			.with_subscribe(side(self.publish))
 	}
 }
 
@@ -1760,167 +1764,6 @@ mod tests {
 			.now_or_never()
 			.expect("the drain returned before the lease recorded its end");
 		assert_eq!(reason, moq_auth::lease::Reason::Shutdown);
-	}
-
-	mod listen_admission {
-		use super::*;
-		use futures::FutureExt;
-		use moq_net::frame::Frame;
-		use std::time::Duration;
-
-		const TIMEOUT: Duration = Duration::from_secs(10);
-
-		struct Listening {
-			tasks: JoinSet<anyhow::Result<()>>,
-			admissions: moq_relay::auth::Admissions,
-			connection: moq_tokio::Connecting,
-			consumer: moq_net::origin::Consumer,
-			_shutdown: Shutdown,
-			_broadcast: moq_net::origin::Route,
-			_track: moq_net::track::Producer,
-		}
-
-		impl Listening {
-			async fn new(timeout: &str) -> Self {
-				moq_tokio::crypto::install_default();
-				let cli = Invocation::try_parse_from([
-					"moq",
-					"--listen-tcp-bind",
-					"127.0.0.1:0",
-					"--listen-timeout",
-					timeout,
-					"import",
-					"ts",
-				])
-				.unwrap();
-				let listener = cli.moq.server_config().init_streams().unwrap().listen().await.unwrap();
-				let addr = listener.tcp_local_addr().unwrap();
-				let (cluster, driver) = moq_relay::cluster::Cluster::new(Default::default()).unwrap();
-				tokio::spawn(driver.run());
-				let broadcast = cluster
-					.origin
-					.route("probe", moq_net::origin::RouteOptions::default())
-					.unwrap();
-				let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-				let track = broadcast.broadcast().create_track("status", info).unwrap();
-				let group = track
-					.append_group(Frame::new(moq_net::Timestamp::ZERO, b"admitted".as_ref()))
-					.unwrap();
-				group.finish().unwrap();
-				let (auth, admissions) = moq_relay::auth::Auth::embedded("test-cli");
-				let (trigger, observer) = moq_relay::shutdown::Observer::new(TIMEOUT);
-				let serving = Serving {
-					cluster,
-					auth,
-					directions: Directions {
-						publish: true,
-						consume: false,
-					},
-					shutdown: observer.clone(),
-					lan: false,
-					public_quic: false,
-					inbound: None,
-				};
-				let mut tasks = JoinSet::new();
-				spawn_serve(&mut tasks, listener, serving);
-				let origin = moq_tokio::origin::spawn();
-				let consumer = origin.consume();
-				let mut client = moq_tokio::connect::Config::default();
-				// Only the listener's deadline may end the undecided admission.
-				client.timeout = Some(moq_tokio::cli::Bound::NONE);
-				let client = client
-					.init(Default::default())
-					.unwrap()
-					.with_subscriber(origin)
-					.with_reconnect(false);
-				let connection = client.connect(format!("tcp://{addr}/").parse::<url::Url>().unwrap());
-				Self {
-					tasks,
-					admissions,
-					connection,
-					consumer,
-					_shutdown: Shutdown { trigger, observer },
-					_broadcast: broadcast,
-					_track: track,
-				}
-			}
-		}
-
-		#[tokio::test]
-		async fn an_unanswered_admission_closes_at_the_listen_deadline() {
-			let mut listening = Listening::new("1s").await;
-			let admission = listening.admissions.next().await.unwrap();
-			// Loopback establishes the request first; only admission runs on controlled time.
-			tokio::time::pause();
-			tokio::time::advance(Duration::from_millis(500)).await;
-			assert!(
-				listening.connection.clone().into_future().now_or_never().is_none(),
-				"admission ended before its deadline"
-			);
-			tokio::time::advance(Duration::from_secs(1)).await;
-			tokio::time::resume();
-			let error = kio::clock::timeout(TIMEOUT, listening.connection.clone())
-				.await
-				.unwrap()
-				.unwrap_err();
-			assert!(
-				matches!(&error, moq_tokio::Error::MoqNet(error) if moq_net::SessionError::from(error) == moq_net::SessionError::Timeout),
-				"expected the listener's timeout close, got {error:?}"
-			);
-			drop(admission);
-			listening.tasks.shutdown().await;
-		}
-
-		#[tokio::test]
-		async fn a_late_admission_within_the_deadline_or_without_one_serves() {
-			for timeout in ["12s", "none"] {
-				let mut listening = Listening::new(timeout).await;
-				let admission = listening.admissions.next().await.unwrap();
-				tokio::time::pause();
-				// Past the former ten-second admission cap, but inside the listener's bound.
-				tokio::time::advance(Duration::from_secs(11)).await;
-				// Poll already-woken deadlines before making the decision ready.
-				tokio::task::yield_now().await;
-				assert!(
-					listening.connection.clone().into_future().now_or_never().is_none(),
-					"{timeout}: decided before the grant"
-				);
-				admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
-					moq_auth::Prefixes::all(),
-					moq_auth::Prefixes::all(),
-				)));
-				tokio::time::resume();
-				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
-					.await
-					.unwrap()
-					.unwrap();
-				// Media proves the CLI admitted the session, even on a transport that establishes early.
-				let payload = kio::clock::timeout(TIMEOUT, async {
-					let broadcast = listening
-						.consumer
-						.follow("probe", None)
-						.unwrap()
-						.available()
-						.await
-						.unwrap()
-						.unwrap();
-					let mut track = broadcast
-						.track("status")
-						.unwrap()
-						.subscribe(None)
-						.await
-						.unwrap()
-						.ordered();
-					let mut group = track.next_group().await.unwrap().unwrap();
-					group.read_frame().await.unwrap().unwrap().payload
-				})
-				.await
-				.unwrap();
-				assert_eq!(&payload[..], b"admitted", "{timeout}: grant did not serve the media");
-				connection.close().await.unwrap();
-				listening.tasks.shutdown().await;
-			}
-		}
 	}
 
 	/// A local pipeline that dies takes the process with it, even while another one is

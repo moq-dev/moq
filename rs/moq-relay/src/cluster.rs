@@ -2490,6 +2490,42 @@ impl Cluster {
 		})
 	}
 
+	/// Returns where a session accepted under `lease` reads and where it publishes, on an
+	/// endpoint that serves only `serves`, relative to the session's root. `None` is a
+	/// direction the grant and the endpoint do not both allow.
+	///
+	/// For an endpoint that answers the SETUP itself and serves less than the relay does, such
+	/// as `moq --listen`, which may only publish or only subscribe. Hand the first to the
+	/// request's `with_publisher` and the second to its `with_subscriber`, and hold the
+	/// session with [`supervise`](crate::supervise). Call it before answering the SETUP, with
+	/// the request's auth `handle`, so the peer hears what it can use rather than what its
+	/// credential allows elsewhere. `lease` stays within `serves` through every re-check.
+	///
+	/// Use [`scope`](Self::scope) to serve everything the grant allows. It also answers
+	/// in-band AUTH, which `serves` does not restrict.
+	pub fn scope_within(
+		&self,
+		lease: &mut auth::Lease,
+		handle: &moq_net::auth::Handle,
+		serves: moq_net::auth::Grant,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+		lease.restrict(serves.clone());
+		let token = lease.granted();
+		let subscriber = self
+			.subscriber(token)
+			.map(|origin| origin.consume().with_hidden(token.link.is_some()));
+		let publisher = self.publisher(token);
+		// An attached origin bounds what the peer is told it may publish, but a session with
+		// none reads as allowed anywhere, on a re-check that adds publishing too. Only that needs
+		// the limit: under one, a moq-transport announce repeating the connection's token is
+		// refused, since nothing here verifies it.
+		if publisher.is_none() {
+			lease.restrict(serves.with_publish(moq_net::Prefixes::default()));
+			handle.authorize(&lease.granted().wire());
+		}
+		(subscriber, publisher)
+	}
+
 	/// Callers without per-request authorization stay within the initial grant.
 	fn scope_fixed(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
 		let token = lease.granted();
