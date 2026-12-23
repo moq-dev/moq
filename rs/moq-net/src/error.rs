@@ -548,6 +548,12 @@ impl Error {
 		self.retry() == Retry::Reroute
 	}
 
+	/// Whether the peer failed one stream on a session that serves on, so no route change follows.
+	/// A request dropped here is not one: its session may be going away.
+	pub(crate) fn stream_failed(&self) -> bool {
+		matches!(self, Self::Stream(_)) && self.transient() && !self.closing()
+	}
+
 	/// Whether the same source may deliver a fresh copy.
 	pub(crate) fn transient(&self) -> bool {
 		self.retry() == Retry::Same

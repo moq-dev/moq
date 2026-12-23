@@ -109,7 +109,7 @@ const KNOWN: [(&str, &str); 5] = [
 	),
 	(
 		"an ordered reader never stops for good",
-		"https://github.com/moq-dev/moq/issues/13117",
+		"https://github.com/moq-dev/moq/issues/13076",
 	),
 	(
 		"a healed link carries the media again",
@@ -267,15 +267,15 @@ fn schedules_hold_the_invariants() {
 		|index| format!("regenerate it with MOQ_FAULT_SEED={seed} MOQ_FAULT_CASE={index} MOQ_FAULT_CASES=1");
 	for (index, broke) in broken {
 		match broke {
-			Broke::Known(issue) => known.entry(issue).or_default().push(index),
+			Broke::Known(entry) => known.entry(entry).or_default().push(index),
 			Broke::New(failure) => {
 				eprintln!("{failure}\n{}\n", regenerate(index));
 				failed.push(index);
 			}
 		}
 	}
-	for (issue, indexes) in known {
-		eprintln!("{} known failures of {issue}: {indexes:?}", indexes.len());
+	for ((text, issue), indexes) in known {
+		eprintln!("{} known failures of {issue} ({text}): {indexes:?}", indexes.len());
 		if indexes.len() as u64 > cases / TOLERATED {
 			eprintln!("more than known; {}", regenerate(indexes[0]));
 			failed.extend(indexes);
@@ -294,8 +294,8 @@ fn schedules_hold_the_invariants() {
 
 /// How a schedule broke an invariant.
 enum Broke {
-	/// One of [`KNOWN`], by its issue.
-	Known(&'static str),
+	/// One of [`KNOWN`].
+	Known((&'static str, &'static str)),
 	/// The shortest schedule found that does, and how.
 	New(String),
 }
@@ -313,7 +313,7 @@ fn check(replay: &Replay<Case, u64>, excused: bool, seed: u64, index: u64) -> Op
 		..Config::default()
 	};
 	let mut runner = TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
-	// The issue of the case's own failure, `None` for a new one, and whether it is a livelock.
+	// The [`KNOWN`] entry of the case's own failure, `None` for a new one, and whether it is a livelock.
 	let broke = OnceCell::new();
 	let ran = runner.run(&schedule::cases(), |case| {
 		if let Some((_, true)) = broke.get() {
@@ -322,17 +322,16 @@ fn check(replay: &Replay<Case, u64>, excused: bool, seed: u64, index: u64) -> Op
 		let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay.run(seed ^ index, &case)));
 		let Err(panic) = ran else { return Ok(()) };
 		let failure = *panic.downcast::<String>().expect("Replay panics with a message");
-		let known = KNOWN.iter().find(|(text, _)| failure.contains(text));
-		let issue = known.map(|(_, issue)| *issue);
-		let kind = (issue, failure.contains("panicked: livelock: "));
+		let known = KNOWN.into_iter().find(|(text, _)| failure.contains(text));
+		let kind = (known, failure.contains("panicked: livelock: "));
 		// One failure never shrinks into another.
-		if *broke.get_or_init(|| kind) != kind || (excused && issue.is_some()) {
+		if *broke.get_or_init(|| kind) != kind || (excused && known.is_some()) {
 			return Ok(());
 		}
 		Err(TestCaseError::fail(failure))
 	});
 	match ran {
-		Ok(()) => broke.into_inner().and_then(|(issue, _)| issue).map(Broke::Known),
+		Ok(()) => broke.into_inner().and_then(|(known, _)| known).map(Broke::Known),
 		Err(TestError::Fail(reason, case)) => Some(Broke::New(format!("{case:#?}\nfailed: {reason}"))),
 		Err(err) => Some(Broke::New(err.to_string())),
 	}

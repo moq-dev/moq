@@ -7516,7 +7516,7 @@ impl kio::Task for FrontServe {
 						};
 					}
 				}
-				// The table moved while the serving route still wins: news for every fetched group
+				// The table moved while the serving route still wins: news for every group
 				// waiting on a route that lost it.
 				if self.front.news() != news {
 					for io in self.tracks.values() {

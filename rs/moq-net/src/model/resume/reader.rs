@@ -1280,7 +1280,7 @@ impl Reader {
 			out: Some(out),
 			logical: None,
 			fetch: None,
-			news: None,
+			news: self.route.state.read().served_at,
 			recovering: false,
 			filled,
 			priority: self.mirrored.policy().priority,
