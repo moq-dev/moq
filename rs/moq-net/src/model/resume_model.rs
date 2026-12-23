@@ -1555,8 +1555,11 @@ fn a_group_the_next_route_gives_up_is_a_gap_below_what_it_held_back() {
 /// asks for that group all the same, so the whole one above waits only for the answer.
 #[test]
 fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
-	for case in 0..4 {
-		let (refused, answers) = (case & 1 != 0, case & 2 != 0);
+	// How each wire places where the backfill starts with no group held, and says where its feed
+	// does: moq-lite's publisher answers and resolves them, and moq-transport's starts at the key
+	// itself, resolving a join and declaring an absolute start.
+	for case in 0..6 {
+		let (refused, answers, declared) = (case % 2 != 0, case / 2 == 0, case / 2 == 1);
 		kio::clock::sim::run(async move {
 			let mut model = Model::new(false);
 			model.up(0, 2);
@@ -1570,21 +1573,22 @@ fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
 			model.write(0, 2, 2, usize::MAX);
 			model.down(0, 2);
 			let standby = model.identities[0].routes[0].as_mut().unwrap();
-			// How each wire places where the backfill starts with no group held: moq-lite's publisher
-			// answers it, and moq-transport's starts at the key itself.
 			standby.track.anchored();
 			match answers {
 				true => standby.track.time_starts([(1, Some(1))]),
 				false => standby.track.starts_at_keys(),
 			}
-			standby.track.start_resolved(3).unwrap();
+			match declared {
+				true => standby.track.start_at(3).unwrap(),
+				false => standby.track.start_resolved(3).unwrap(),
+			}
 			let fills = standby.fills.take().unwrap();
 			unread().await;
 			model.poll(0).unwrap();
 			assert_eq!(
 				model.readers[0].as_ref().unwrap().handed,
 				[0],
-				"refused {refused}, answers {answers}"
+				"refused {refused}, answers {answers}, declared {declared}"
 			);
 
 			let mut asked = false;
@@ -1609,7 +1613,7 @@ fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
 			}
 			assert!(
 				asked,
-				"refused {refused}, answers {answers}: the lost group is asked for"
+				"refused {refused}, answers {answers}, declared {declared}: the lost group is asked for"
 			);
 			for _ in 0..3 {
 				unread().await;
@@ -1623,6 +1627,41 @@ fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
 			assert_eq!(reader.seen, [Seen::Group(0), lost, Seen::Group(2)]);
 		});
 	}
+}
+
+/// A route dies having cut short every group it sent, before the reader looked, and the route
+/// replacing it refuses the first: that is a gap, though its copy is long gone and nothing was
+/// handed out.
+#[test]
+fn a_first_group_lost_with_its_copy_is_a_gap() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 2);
+		unread().await;
+		model.join(0, HISTORY).await.unwrap();
+		model.settle().await.unwrap();
+		model.up(0, 0);
+		model.settle().await.unwrap();
+		model.write(0, 2, 5, 1);
+		model.write(0, 2, 6, 1);
+		model.down(0, 2);
+		let standby = model.identities[0].routes[0].as_mut().unwrap();
+		standby.track.start_resolved(6).unwrap();
+		standby.given_up.insert(5);
+		for _ in 0..3 {
+			unread().await;
+			model.fill();
+			model.poll(0).unwrap();
+		}
+		model.write(0, 0, 6, usize::MAX);
+		for _ in 0..3 {
+			unread().await;
+			model.fill();
+			model.poll(0).unwrap();
+		}
+		let reader = model.readers[0].as_ref().unwrap();
+		assert_eq!(reader.seen, [Seen::Gap(5), Seen::Group(6)]);
+	});
 }
 
 /// The replacing route gives a lost group up while there is nothing to hand out yet, and

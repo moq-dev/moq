@@ -58,9 +58,9 @@ pub(super) struct Reader {
 	pub(super) copies: Vec<Copy>,
 	/// The newest group handed out: a switch's boundary is never below it.
 	pub(super) newest: Option<u64>,
-	/// The oldest group handed out: the track has none the reader knows of below it and what its
-	/// copies received; see [`Reader::lost_below`].
-	pub(super) oldest: Option<u64>,
+	/// The lowest group the reader knows the track to have, one handed out or that arrived on a
+	/// copy, kept past that copy being let go; see [`Reader::learn_first`].
+	pub(super) first: Option<u64>,
 	/// The skipped run from the start of each key run the local floor or cap keeps out of a gap
 	/// under the serving copy's resume point, recorded as the copies declare it, so it outlives
 	/// the copy and the cache that held it. Only that run, at most two a gap however many routes
@@ -569,6 +569,7 @@ impl Reader {
 			// outlives it.
 			None => {
 				self.learn_end(Some(&kio::Waiter::noop()));
+				self.learn_first();
 				for copy in self.copies.drain(..) {
 					copy.keep_skips(&self.route.skips);
 				}
@@ -719,6 +720,7 @@ impl Reader {
 			return false;
 		}
 		self.out.retain(|(_, out)| out.strong_count() > 0);
+		self.learn_first();
 		// Cloned, since the copies are taken out to judge each; see [`Self::serving`].
 		let newest = self.copies.last().map(|copy| copy.track.clone());
 		let asking = self.asking(delivered, waiter);
@@ -1297,7 +1299,7 @@ impl Reader {
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		self.newest = self.newest.max(Some(key));
-		self.oldest = Some(self.oldest.map_or(key, |oldest| oldest.min(key)));
+		self.first = Some(self.first.map_or(key, |first| first.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
 		// continues it, so it stays while the group is read; see [`Copy::retains`]. Recorded
 		// even with one copy, since a later route's copy may come to hold it.
@@ -2084,13 +2086,21 @@ impl Reader {
 		// The track may just start above the keys below: none is lost under the first group the
 		// reader knows of, one handed out, one that arrived, even if cut since, or where a live
 		// join was placed.
-		let joined = self.joined();
-		let arrived = (self.copies.iter()).filter_map(|copy| copy.track.first_arrived(start..end));
-		let first = arrived.chain(self.oldest).chain(joined).min().unwrap_or(end);
+		let first = self.learn_first().into_iter().chain(self.joined()).min().unwrap_or(end);
 		if first >= end {
 			return RangeSet::new();
 		}
 		self.open_in(start.max(first)..end, delivered, &kio::Waiter::noop())
+	}
+
+	/// Fold what the copies received into [`Self::first`], and return it.
+	pub(super) fn learn_first(&mut self) -> Option<u64> {
+		let arrived = self.copies.iter().filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.first_arrived(),
+			Sub::Pending(_) => copy.track.first_arrived(),
+		});
+		self.first = arrived.chain(self.first).min();
+		self.first
 	}
 
 	/// The lowest group a live join of the reader was placed at.

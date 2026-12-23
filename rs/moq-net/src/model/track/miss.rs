@@ -1365,9 +1365,9 @@ impl Misses {
 		// A group its own publisher gave up above its newest bounds the history owed, as a
 		// produced one would.
 		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
-		// The feed never lands a group below the start its publisher resolved, so a read that ends
+		// The feed never lands a group below the start its publisher declared, so a read that ends
 		// asks for those without waiting for one above them, which a quiet track may never send.
-		let below = (ends.zip(state.fills_below())).and_then(|(end, start)| end.min(start).checked_sub(1));
+		let below = (ends.zip(state.fills_below(named))).and_then(|(end, start)| end.min(start).checked_sub(1));
 		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned).max(below) else {
 			return asks;
 		};
@@ -3043,16 +3043,17 @@ impl TrackState {
 				&& (taken.contains(last) || self.data.lookup.get(&last).is_some_and(|slot| slot.is_walked())))
 	}
 
-	/// The start below which only a fill delivers to this received copy: the one its publisher
-	/// resolved, unless its readers ask no fills there.
-	pub(super) fn fills_below(&self) -> Option<u64> {
+	/// The start below which only a fill delivers to this received copy, for a reader whose
+	/// ranges name `named` lowest: the one its publisher declared, unless the reader asks no fills
+	/// there, as below one not resolved from a budget that its ranges name nothing under.
+	pub(super) fn fills_below(&self, named: Option<u64>) -> Option<u64> {
 		let upstream = &self.data.upstream;
-		match upstream.start {
-			super::FeedStart::Resolved(start) if upstream.anchors.received() && !upstream.fills_from_start => {
-				Some(start)
-			}
-			_ => None,
-		}
+		let start = match upstream.start {
+			super::FeedStart::Resolved(start) => start,
+			super::FeedStart::Declared(start) if named.is_some_and(|named| named < start) => start,
+			_ => return None,
+		};
+		(upstream.anchors.received() && !upstream.fills_from_start).then_some(start)
 	}
 
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far

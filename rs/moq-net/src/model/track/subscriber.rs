@@ -662,8 +662,8 @@ impl Subscriber {
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
 	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
 	/// before handing out, any while the time it reads from is not placed or, on a received copy,
-	/// while nothing landed there or above for a fill to be asked below, unless it asks below a
-	/// resolved start without, or one this received
+	/// while nothing landed there or above for a fill to be asked below, unless it asks below
+	/// the feed's start without, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
@@ -687,12 +687,16 @@ impl Subscriber {
 		}
 		// A fill asks only for holes below a group that landed here, so until one does it has yet
 		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
-		// read ends asks below a resolved start with no landing: only what it has yet to judge
-		// there is unasked.
+		// read ends asks below the start with no landing: only what it has yet to judge there is
+		// unasked. Below a start that is not resolved it asks only for ranges naming a group there,
+		// as `Misses::judge` does.
 		let upstream = &state.data.upstream;
+		let named = cursor.filter.window.named();
 		let asks = match upstream.start {
 			FeedStart::Resolved(_) => !upstream.fills_from_start,
-			start => start.key().is_none_or(|start| start <= groups.start),
+			start => start.key().is_none_or(|start| {
+				start <= groups.start || !upstream.fills_from_start && named.is_some_and(|named| named < start)
+			}),
 		};
 		if upstream.anchors.received()
 			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
@@ -700,7 +704,7 @@ impl Subscriber {
 		{
 			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
 			let window = &cursor.filter.window;
-			let asked = (state.fills_below().filter(|_| window.end().is_some()))
+			let asked = (state.fills_below(named).filter(|_| window.end().is_some()))
 				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
 			let mut unasked = Vec::new();
 			let mut from = groups.start;
@@ -1695,6 +1699,14 @@ impl Subscriber {
 				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
 				taken
 			}
+		}
+	}
+
+	/// [`Consumer::first_arrived`], a front's reader counting every copy it has read.
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().data.production.arrivals.lowest(),
+			Inner::Resume(resume, _) => resume.first_arrived(),
 		}
 	}
 

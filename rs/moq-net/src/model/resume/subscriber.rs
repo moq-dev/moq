@@ -757,6 +757,11 @@ impl Subscriber {
 		reader.poll_drop(record, key_order, probe, waiter)
 	}
 
+	/// The lowest group this reader knows the track to have; see [`Reader::learn_first`].
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		self.reader().learn_first()
+	}
+
 	/// The keys below `below` a fill of the serving route refused; see
 	/// [`track::Subscriber::refused_below`].
 	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<std::ops::Range<u64>> {
