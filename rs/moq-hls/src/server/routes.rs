@@ -775,6 +775,7 @@ mod tests {
 	mod cold_master;
 	mod continuity;
 	mod delta;
+	mod open_segment;
 	mod parts;
 
 	use super::*;

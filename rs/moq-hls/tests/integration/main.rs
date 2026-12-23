@@ -8,6 +8,7 @@ mod conformance;
 mod disconnect;
 mod finish;
 mod import;
+mod open_segment;
 mod player;
 mod restart;
 mod server;

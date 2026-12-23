@@ -58,7 +58,6 @@ since that puts more work on the critical path).
 ## Required
 
 - [Share payload timing for created tracks when serving metadata separately](/quest/0.22.0/created-track-share-payload-timing.md) - unreleased `serve_meta` / `serve_timestamps` must scope to on-demand tracks before the next additive patch cut publishes them
-- [Read LL-HLS open timed segments through one open-ended subscription](/quest/0.22.0/ll-hls-open-segment-subscription.md) - unreleased PR `#12733` regressed LL-HLS open-segment fetching to one upstream request per audio group; fix it before the next additive patch cut publishes `#12733`
 
 ## Closes
 

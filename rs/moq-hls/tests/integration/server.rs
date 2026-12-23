@@ -415,6 +415,11 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 1)), tail.cached);
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 0)), tail.cold);
 	tail.assert_cached_only(&app).await;
+	// Every segment whose parts are listed was read to cut them, so it is held too.
+	for number in 1..7 {
+		let read = get(&app, &uri.replace("media.m3u8", &segment(&playlist, number))).await;
+		assert_eq!(read.status(), StatusCode::OK, "segment {number}");
+	}
 	drop((catalog, catalog_broadcast, media));
 }
 

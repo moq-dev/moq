@@ -2566,6 +2566,11 @@ impl Plan {
 		}
 	}
 
+	/// Whether the window listed the segment, so its groups are final.
+	fn listed(&self) -> bool {
+		!matches!(self, Self::Open { .. })
+	}
+
 	fn groups(&self) -> &grid::Groups {
 		match self {
 			Self::Row(row) | Self::Cut(row) => &row.groups,
@@ -2579,7 +2584,7 @@ impl Plan {
 			if let Some(start) = self.groups().get(index) {
 				return Poll::Ready(Next::Group(start));
 			}
-			if !matches!(self, Self::Open { .. }) {
+			if self.listed() {
 				return Poll::Ready(Next::Done);
 			}
 			if ready!(self.poll_window(waiter, live, index)) {
@@ -2638,9 +2643,12 @@ enum Fetching {
 		/// Every group's frames, cut into parts as they are read, so duration inference sees each
 		/// frame's true successor whichever group holds it.
 		cut: moq_mux::container::fmp4::Parts,
-		/// One subscription to a listed row's span, its groups delivered oldest first; an open
-		/// segment looks each group up as the grid places it.
+		/// One subscription to the segment's groups, delivered oldest first. An open segment's has
+		/// no end until the segment is listed. `None` on an untimed track, or for a client reading
+		/// an open segment, which look each group up as the grid places it.
 		span: Option<Span>,
+		/// Whether `span` still has no end.
+		endless: bool,
 		/// How many of the plan's groups were read or are being read.
 		next: usize,
 		group: Option<GroupRead>,
@@ -2943,20 +2951,21 @@ impl Fetch {
 					let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
 						return Poll::Ready(Ok(Reached::Missing));
 					};
-					// One request for a listed row, rather than a round trip per group. An untimed copy
+					// One request for the segment, rather than a round trip per group. An untimed copy
 					// can't tell the keys between groups from lost ones, so a span there asks upstream
 					// about each gap. Looking up each group alone crosses none.
-					let span = match plan {
-						Plan::Row(_) | Plan::Cut(_) if source.timed => {
-							#[cfg(feature = "_bench")]
-							crate::bench::RANGES.with(|n| {
-								let (ranges, groups) = n.get();
-								n.set((ranges + 1, groups + plan.groups().len()));
-							});
-							Some(source.span(first, last))
-						}
-						_ => None,
-					};
+					//
+					// An open segment's request has no end yet, so only the background index makes one:
+					// a client that stops reading its body would never end it. A client's lookups find
+					// the groups the index's request brings.
+					let span = (source.timed && (plan.listed() || self.unmetered)).then(|| {
+						#[cfg(feature = "_bench")]
+						crate::bench::RANGES.with(|n| {
+							let (ranges, groups) = n.get();
+							n.set((ranges + 1, groups + plan.groups().len()));
+						});
+						source.span(first, plan.listed().then_some(last))
+					});
 					let muxer = rendition.muxer()?;
 					let cut = muxer.parts(plan.segment(), rendition.part_step())?;
 					self.state = Fetching::Groups {
@@ -2966,6 +2975,7 @@ impl Fetch {
 						muxer,
 						cut,
 						span,
+						endless: !plan.listed(),
 						next: 0,
 						group: None,
 						declared: None,
@@ -2977,22 +2987,31 @@ impl Fetch {
 					muxer,
 					cut,
 					span,
+					endless,
 					next,
 					group,
 					declared,
 					..
 				} => {
 					let broadcast = &source.broadcast;
-					// A group of an open segment may never end once it is cut short, so its window is
-					// watched while reading.
-					if group.is_some()
-						&& matches!(plan, Plan::Open { .. })
+					// A group of an open segment may never arrive or end once it is cut short, so its
+					// window is watched while waiting for either.
+					if !plan.listed()
 						&& let Poll::Ready(gone) = plan.poll_window(waiter, &rendition.live, *next)
 					{
 						if gone {
 							return Poll::Ready(Ok(Reached::Missing));
 						}
 						continue;
+					}
+					// Listed with groups still owed: the next segment's groups are not this one's to ask for.
+					if *endless
+						&& plan.listed() && (group.is_some() || *next < plan.groups().len())
+						&& let (Some(span), Some(first), Some(last)) =
+							(span.as_mut(), plan.groups().first(), plan.groups().last())
+					{
+						span.end_at(first, last);
+						*endless = false;
 					}
 					let read = match group {
 						Some(read) => read,
@@ -4931,16 +4950,13 @@ struct GroupTrack {
 }
 
 impl GroupTrack {
-	fn span(&self, first: u64, last: u64) -> Span {
-		// A scale-less track reads `Start::Time` as a bare group key, so one bounded range serves
-		// both kinds; it also filters what a legacy upstream replays through the shared feed. No
-		// live budget: it would expire a group while the indexer waits out a gap after it.
-		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
-			.with_end(last)
-			.with_order(moq_net::track::Order::Ascending);
-		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
+	/// Subscribe to [`Span::subscription`].
+	fn span(&self, first: u64, last: impl Into<Option<u64>>) -> Span {
 		Span::Subscribing {
-			pending: self.track.subscribe(subscription).into_inner(),
+			pending: self
+				.track
+				.subscribe(Span::subscription(first, last.into()))
+				.into_inner(),
 		}
 	}
 
@@ -5034,7 +5050,7 @@ impl InitRead {
 	}
 }
 
-/// A subscription to a row's span of groups, read oldest first.
+/// A subscription to a segment's span of groups, read oldest first.
 #[expect(
 	clippy::large_enum_variant,
 	reason = "one per segment request, and the reading variant is the working state"
@@ -5068,6 +5084,29 @@ impl Span {
 		};
 		ready!(budget.poll_yield(waiter));
 		ordered.poll_next_item(waiter)
+	}
+
+	/// The groups from the one starting at `first` through the one starting at `last`, or every
+	/// later one when `None`.
+	///
+	/// A scale-less track reads `Start::Time` as a bare group key, so one range serves both kinds;
+	/// it also filters what a legacy upstream replays through the shared feed. No live budget: it
+	/// would expire a group while the indexer waits out a gap after it.
+	fn subscription(first: u64, last: Option<u64>) -> moq_net::track::Subscription {
+		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
+			.with_end(last)
+			.with_order(moq_net::track::Order::Ascending);
+		moq_net::track::Subscription::default().with_ranges([range])
+	}
+
+	/// End an endless span from `first` at the group starting at `last`.
+	fn end_at(&mut self, first: u64, last: u64) {
+		let subscription = Self::subscription(first, Some(last));
+		// An ended track asks for nothing more, so there is nothing to end.
+		let _ = match self {
+			Self::Subscribing { pending } => pending.update(subscription),
+			Self::Reading { ordered, .. } => ordered.update(subscription),
+		};
 	}
 
 	fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
