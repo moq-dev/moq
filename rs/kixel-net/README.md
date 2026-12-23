@@ -1,9 +1,19 @@
 # kixel-net
 
-Media-agnostic networking primitives, poll-native transport traits, and the sans-IO path-vector router shared below `moq-net`.
+Media-agnostic networking primitives, poll-native transport traits, the sans-IO path-vector router shared below `moq-net`, and the `kixel-00-wip` link.
 
 Disable the default `unsafe` feature to check UTF-8 when reading inline paths
 and use safe storage in `kio`. The `async` feature is independent.
+
+## Link
+
+[`link`](src/link/mod.rs) runs [draft-lcurley-kixel](../../drafts/draft-lcurley-kixel.md) over any
+`transport::poll::Session`: byte streams, datagrams, and MoQ share one connection, each with its
+own streams, grants, and claims. The dialing end calls `link::connect` and the accepting end
+`link::Accept`. Poll the `Driver` each returns to run the link. The wire is unpublished and
+changes freely until `kixel-00`.
+
+Its decoders and driver are [fuzzed](fuzz/README.md).
 
 ## Routing model checks
 

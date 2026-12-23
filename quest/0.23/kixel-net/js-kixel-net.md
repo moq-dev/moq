@@ -26,6 +26,6 @@ Public API: new `@kixel/net` package in `js/kixel-net` and `@moq/net` Kixel serv
 
 ## Related
 
-- [Specify and implement the Rust kixel-00-wip link protocol](/quest/0.22.x/kixel-net/wire.md) - Rust link driver and wire specification
+- [`kixel_net::link`](/rs/kixel-net/src/link/mod.rs) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md) - Rust link driver and wire specification
 - [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - promotes `kixel-00-wip` to default once Rust and JS interop
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - if `rust2-wasm` retires hand-written `js/net` before this quest runs in `0.23`, target whichever JS implementation (hand-written or `rust2-wasm` shared-`.wasm` compiling `rs/kixel-net`) is active when `0.23` opens

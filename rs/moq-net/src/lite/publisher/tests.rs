@@ -2610,7 +2610,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 		view_local: false,
 		role: relay::Role::Routing(name(7)),
 	};
-	let routing = origin.route_node().connect(crate::lite::session_tag(), port).unwrap();
+	let routing = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
 	routing.recv(relay::Msg::Edited).unwrap();
 	let offer = relay::Offer {
 		path: [
@@ -2791,7 +2791,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	claims(&asker, 9, 7, 1);
 	let tag = probe.shared.peer_setup.tag();
 	assert!(node.blocks_for(tag, &room), "the only way leads back to the asker");
-	let other = node.connect(crate::lite::session_tag(), routing(8)).unwrap();
+	let other = node.connect(crate::route::session_tag(), routing(8)).unwrap();
 	claims(&other, 5, 8, 50);
 	// The other claimant's route, as the session reaching it lands it in the origin.
 	let mut hops = Hops::new();

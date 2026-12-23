@@ -518,12 +518,6 @@ impl PeerSetupState {
 	}
 }
 
-/// A tag no other session holds: every route stream of one session shares it.
-pub(crate) fn session_tag() -> u64 {
-	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl PeerSetup {
 	pub fn new(client: bool, address: crate::transport::Address) -> Self {
 		Self(kio::Shared::new(PeerSetupState {
@@ -535,7 +529,7 @@ impl PeerSetup {
 			implementation: Default::default(),
 			accept: None,
 			relay: Arc::new(AtomicBool::new(true)),
-			tag: session_tag(),
+			tag: crate::route::session_tag(),
 		}))
 	}
 
