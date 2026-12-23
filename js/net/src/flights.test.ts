@@ -7,6 +7,7 @@ import { DEFAULT_EXPIRY } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
+import { Encoder } from "./flate/encoder.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -283,9 +284,10 @@ test("flights: a rider's budget gives up on a flight that never comes", async ()
 test.each([
 	["plain", undefined, 35],
 	["compressed", "deflate", 0],
+	["received compressed", "deflate", 0],
 ] as const)(
 	"flights: a %s flight keeps its rider when resuming more than a tail into the group",
-	async (_, compression, start) => {
+	async (kind, compression, start) => {
 		const track = new TrackProducer("data", { maxAge: null, compression });
 		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
 		const requests = track.requests();
@@ -304,7 +306,16 @@ test.each([
 		// Only compressed flights must replay the prefix before the rider reads.
 		const flight = defined(fill.accept(0n));
 		fill.close();
-		for (let index = start; index < 40; index++) write(flight, index);
+		const encoder = new Encoder();
+		for (let index = start; index < 40; index++) {
+			if (kind !== "received compressed") {
+				write(flight, index);
+				continue;
+			}
+			const payload = numbered(index);
+			const slice = { payload: encoder.frame(payload), timestamp: Timestamp.unscaled(flight.start) };
+			hooks.writeGroupFrame(flight, slice, payload.length);
+		}
 		expect(number(defined(await next).payload)).toBe(35);
 		expect(await readIndex(behind)).toBe(36);
 		// No second flight was asked.

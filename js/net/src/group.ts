@@ -156,6 +156,8 @@ class GroupState {
 	progress = new Set<(total: number) => void>();
 	// The copy this mirror reads shed the frame it reads next, which a flight may still bring.
 	shed = false;
+	// Whether its reader last read stored slices, so nothing is inflated on its behalf.
+	raw = false;
 	// Tells the group this copy was mirrored from whether its reader will still read it, so a
 	// copy buffered for a reader that passed it stops keeping the group wanted.
 	reads?: (reads: boolean) => void;
@@ -1045,20 +1047,23 @@ export class Producer {
 		const state = this.#state;
 		const frames = state.frames.peek();
 		if (state.cacheBytes === bytes) return;
-		state.flate?.shed(state.index);
+		// Whether a plain reader past what went still inflates its way through it.
+		let wanted = false;
 		const lost = headShed(frames.first);
 		for (const mirror of this.#mirrors?.keys() ?? []) {
 			// A mirror that has not taken the front frame can no longer read it from its start.
 			if (mirror.closed.peek() !== undefined) continue;
 			const front = Math.max(mirror.index, mirror.from);
-			if (front > state.index || (front === state.index && !lost)) continue;
-			mirror.frames.set(new Queue());
-			mirror.cacheBytes = 0;
-			mirror.flate = undefined;
+			if (front > state.index || (front === state.index && !lost)) {
+				wanted ||= !mirror.raw;
+				continue;
+			}
+			mirror.discard();
 			mirror.shed = true;
 			mirror.closed.set(evicted());
 			this.#unmirror(mirror);
 		}
+		state.flate?.shed(state.index, wanted);
 	}
 
 	/**
@@ -1647,6 +1652,7 @@ export class Consumer {
 		if (!next) return false;
 		const left = this.#state;
 		this.#created ??= left.created;
+		next.raw = left.raw;
 		this.#state = next;
 		this.#copy = group;
 		this.#aboard = flight;
@@ -2100,6 +2106,7 @@ export class Consumer {
 		// The copy left behind stops teeing into the state this consumer read.
 		if (this.#state.closed.peek() === undefined) this.#state.closed.set(null);
 		this.#created ??= this.#state.created;
+		next.raw = this.#state.raw;
 		this.#state = next;
 		this.#copy = reader.#copy;
 		this.#aboard = reader.#aboard;
@@ -2151,6 +2158,7 @@ export class Consumer {
 	): ReadGroupFrame | undefined {
 		if (take === "header" && this.#headers?.length) return this.#headers.shift();
 		if (this.#aboard) this.#handOver();
+		this.#state.raw = compressed;
 		const frames = this.#bufferedFrames();
 		const front = frames.first;
 		if (!front) {

@@ -28709,6 +28709,85 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 	assert_eq!(read_numbered(&mut behind), None, "at the live edge");
 }
 
+/// A plain reader past slices its copy shed before inflating them boards a flight from frame 0,
+/// though the copy still stores its frame, and inflates its way there a bounded batch per poll.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_past_uninflated_slices_boards_a_flight() {
+	let info = Info::default().with_compression(Compression::Deflate);
+	let producer = track_producer("test", info);
+	let requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	const FRAMES: u32 = 200;
+	for index in 0..FRAMES {
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
+			.unwrap();
+	}
+	let live = live.finish().unwrap();
+	let mut reader = live.consume();
+	reader.skip_to(u64::from(FRAMES) - 1);
+	// Everything but the last few slices.
+	assert!(live.handle().shed(u64::MAX, 6_000) > 0);
+	assert_eq!(read_numbered(&mut reader), None);
+	let fill = asked(&requests).expect("a flight");
+	assert_eq!(fill.start(), Position { group: 0, frame: 0 });
+	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
+	for index in 0..FRAMES {
+		flight
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
+			.unwrap();
+	}
+	let mut polls = 0;
+	let read = loop {
+		let before = crate::model::flate::INFLATED.get();
+		let read = read_numbered(&mut reader);
+		let inflated = crate::model::flate::INFLATED.get() - before;
+		assert!(inflated <= 1 << 20, "one poll inflated {inflated} bytes");
+		polls += 1;
+		if read.is_some() || polls > FRAMES {
+			break read;
+		}
+	};
+	assert_eq!(read, Some(FRAMES - 1));
+	assert!(polls >= FRAMES * 16 / 1024, "{polls} polls");
+}
+
+/// A reader still inflating its way to a frame its group holds is not stalled, so its budget
+/// never gives up on it, as on no group with frames in hand.
+#[test]
+#[cfg(feature = "async")]
+fn inflating_toward_a_held_frame_never_expires() {
+	let info = Info::timed().with_compression(Compression::Deflate);
+	let producer = track_producer("test", info);
+	producer.received();
+	elapse(&producer, Duration::ZERO);
+	let mut subscriber = producer.subscribe(replay().with_max(Duration::from_millis(1)));
+	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+	let frame = bytes::Bytes::from(vec![0; 1 << 20]);
+	for _ in 0..4 {
+		group.write_frame(Frame::new(Timestamp::ZERO, frame.clone())).unwrap();
+	}
+	let mut reader = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	reader.skip_to(3);
+	// Far past the budget, with the group still open.
+	let next = Timestamp::from_secs(10).unwrap();
+	let mut newer = producer.create_empty(group::Info { start: 10_000 }).unwrap();
+	newer.write_frame(Frame::new(next, frame.clone())).unwrap();
+	elapse(&producer, Duration::from_secs(10));
+	let waiter = kio::Waiter::noop();
+	let mut polls = 0;
+	while polls < 3 {
+		assert!(reader.poll_read_frame(&waiter).is_pending(), "poll {polls}");
+		polls += 1;
+	}
+	assert!(matches!(reader.poll_read_frame(&waiter), Poll::Ready(Ok(Some(read))) if read.payload == frame));
+	// Out of frames, it is.
+	assert!(matches!(
+		reader.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Old)))
+	));
+}
+
 /// The size of `payload` as a frame, for [`group::Producer::poll_ready`], which weighs
 /// nothing else.
 #[cfg(feature = "async")]

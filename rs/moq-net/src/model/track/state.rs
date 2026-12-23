@@ -3940,14 +3940,15 @@ impl TrackState {
 		if self.data.eviction.debt > 0 && paid < cap {
 			self.cache.flight_pressure(true);
 		}
-		// Then the flights, which readers ride for the same reason, cached group or not.
+		// Then the flights, which readers ride for the same reason, cached group or not: of a
+		// compressed one only what its riders took, since losing more replays it from frame 0.
 		let c = &mut self.data;
 		for flight in c.copies.flights.values().flatten() {
 			if c.eviction.debt == 0 || paid >= cap {
 				break;
 			}
 			if let Some(group) = flight.held() {
-				let freed = group.shed(c.eviction.debt, cap - paid.min(cap));
+				let freed = group.shed_flight(c.eviction.debt, cap - paid.min(cap));
 				c.eviction.debt = c.eviction.debt.saturating_sub(freed);
 				paid = paid.saturating_add(freed);
 				tally.flights += freed;

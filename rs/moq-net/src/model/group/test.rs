@@ -2532,6 +2532,268 @@ fn a_copy_shed_before_inflating_continues_no_plain_reader() {
 	assert!(copy.continues(&group.consume().compressed(), held));
 }
 
+/// Bytes inflated on this thread while `run` ran, and what it returned.
+#[cfg(feature = "async")]
+fn inflating<T>(run: impl FnOnce() -> T) -> (u64, T) {
+	let before = flate::INFLATED.get();
+	let res = run();
+	(flate::INFLATED.get() - before, res)
+}
+
+/// A group receiving the slices of `frames` as a session does, each written by [`receive`].
+#[cfg(feature = "async")]
+fn slices(frames: &[Bytes]) -> Vec<frame::Object> {
+	let mut source = compressed_group(&cache::Pool::unbounded());
+	let mut raw = source.consume().compressed();
+	let mut slices = Vec::new();
+	for frame in frames {
+		(source.write_frame(Frame::new(Timestamp::unscaled(0), frame.clone()))).unwrap();
+		let Poll::Ready(Ok(Some(slice))) = raw.poll_read_object(&kio::Waiter::noop()) else {
+			panic!("the slice is ready");
+		};
+		slices.push(slice);
+	}
+	slices
+}
+
+/// Receive one stored slice into `group`.
+#[cfg(feature = "async")]
+fn receive(group: Producer, slice: &frame::Object) -> Producer {
+	let header = frame::Header {
+		info: untimed(slice.payload.len()),
+		fields: None,
+		inflated: slice.inflated,
+	};
+	let mut frame = group.create_object(header).unwrap();
+	frame.write(slice.payload.contiguous(0)).unwrap();
+	frame.finish().unwrap()
+}
+
+/// Shedding a received compressed group inflates nothing it drops. A plain reader still inside
+/// the dropped part, one past slices nobody inflated, and one arriving later are all evicted,
+/// a raw reader reads on, and the stranded plain copy frees its frames and decoder.
+#[test]
+#[cfg(feature = "async")]
+fn shedding_a_received_group_inflates_nothing() {
+	let frames: Vec<_> = (0..12).map(verbose).collect();
+	let slices = slices(&frames);
+	let mut group = compressed_group(&cache::Pool::unbounded());
+	let (mut slow, mut raw) = (group.consume(), group.consume().compressed());
+	group = receive(group, &slices[0]);
+	assert_eq!(read_plain(&mut slow).unwrap().unwrap(), frames[0]);
+	for slice in &slices[1..] {
+		group = receive(group, slice);
+	}
+	for index in 0..10 {
+		assert!(read_plain(&mut raw).unwrap().is_some(), "slice {index}");
+	}
+	let mut ahead = group.consume();
+	ahead.skip_to(11);
+	let plain = group.handle.state.read().flate.as_ref().unwrap().plain.clone();
+	assert!(plain.bill.size() > 0);
+
+	let (inflated, freed) = inflating(|| {
+		group
+			.handle
+			.shed(u64::MAX, slices[..10].iter().map(|s| s.payload.len() as u64).sum())
+	});
+	assert_eq!(inflated, 0, "inflated slices only to drop them");
+	assert!(freed > 0);
+	assert_eq!(group.handle.state.read().held(), 10);
+	assert_eq!(plain.bill.size(), 0, "the stranded plain copy was kept");
+
+	let (inflated, ()) = inflating(|| {
+		for (who, mut reader) in [("slow", slow), ("ahead", ahead), ("late", group.consume())] {
+			let read = read_plain(&mut reader);
+			assert!(
+				matches!(read, Err(Error::Stream(StreamError::Evicted))),
+				"{who}: {read:?}"
+			);
+		}
+		assert_eq!(read_plain(&mut raw).unwrap().unwrap(), slices[10].payload.contiguous(0));
+	});
+	assert_eq!(inflated, 0, "an evicted read inflated");
+}
+
+/// A plain reader at the end of a finished compressed group reads a clean end, whether it took
+/// every frame before the cache freed them or skipped slices shed uninflated.
+#[test]
+#[cfg(feature = "async")]
+fn a_plain_reader_at_the_end_of_a_shed_group_ends_cleanly() {
+	let frames: Vec<_> = (0..3).map(verbose).collect();
+	let slices = slices(&frames);
+	for drained in [true, false] {
+		let mut group = compressed_group(&cache::Pool::unbounded());
+		let mut reader = group.consume();
+		for slice in &slices {
+			group = receive(group, slice);
+		}
+		if drained {
+			for frame in &frames {
+				assert_eq!(read_plain(&mut reader).unwrap().unwrap(), frame);
+			}
+		} else {
+			reader.skip_to(3);
+		}
+		let handle = group.handle.clone();
+		group.finish().unwrap();
+		if drained {
+			handle.abort(Error::Stream(StreamError::Evicted)).unwrap();
+		} else {
+			let mut raw = handle.consume().compressed();
+			while read_plain(&mut raw).unwrap().is_some() {}
+			assert!(handle.shed(u64::MAX, 1) > 0);
+		}
+		assert!(!reader.shed_next(), "drained {drained}: boards a flight for no frame");
+		assert_eq!(read_plain(&mut reader).unwrap(), None, "drained {drained}");
+	}
+}
+
+/// A received group growing past its tail inflates only what its plain readers take: one that
+/// keeps up reads every frame, and one left behind is evicted.
+#[test]
+#[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
+#[cfg(feature = "async")]
+fn a_long_received_group_inflates_only_what_is_read() {
+	let frames = mebibytes(40);
+	let slices = slices(&frames);
+	for keeps_up in [true, false] {
+		let mut group = compressed_group(&cache::Pool::unbounded());
+		let (mut reader, mut behind) = (group.consume(), group.consume());
+		group = receive(group, &slices[0]);
+		assert_eq!(read_plain(&mut reader).unwrap().unwrap(), frames[0]);
+		assert_eq!(read_plain(&mut behind).unwrap().unwrap(), frames[0]);
+		let (inflated, ()) = inflating(|| {
+			for (slice, frame) in slices.iter().zip(&frames).skip(1) {
+				let writer = std::mem::replace(&mut group, compressed_group(&cache::Pool::unbounded()));
+				group = receive(writer, slice);
+				if keeps_up {
+					assert_eq!(read_plain(&mut reader).unwrap().unwrap(), frame);
+				}
+			}
+		});
+		assert_eq!(inflated, if keeps_up { 39 << 20 } else { 0 });
+		assert!(group.handle.state.read().held() > 1, "the tail was not shed");
+		assert!(matches!(
+			read_plain(&mut behind),
+			Err(Error::Stream(StreamError::Evicted))
+		));
+	}
+}
+
+/// A plain read far past the inflated copy inflates its way there a bounded batch per poll,
+/// waking itself between them, however it reads.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_read_inflates_a_bounded_batch_per_poll() {
+	type Read = fn(&mut Consumer, &kio::Waiter) -> Poll<Result<usize>>;
+	let reads: [(&str, usize, Read); 3] = [
+		("read_frame", 90, |reader, waiter| {
+			let frame = ready!(reader.poll_read_frame(waiter))?.unwrap();
+			Poll::Ready(Ok(frame.payload.len()))
+		}),
+		("next_frame", 90, |reader, waiter| {
+			let frame = ready!(reader.poll_next_frame(waiter))?.unwrap();
+			Poll::Ready(Ok(frame.size as usize))
+		}),
+		// From frame 0, one batch asks for the whole group.
+		("read_batch", 0, |reader, waiter| {
+			let mut out = Vec::new();
+			ready!(reader.poll_read_batch(waiter, &mut out, usize::MAX))?;
+			Poll::Ready(Ok(out[0].payload.len()))
+		}),
+	];
+	const FRAME: usize = 128 * 1024;
+	const FRAMES: usize = 96;
+	let batch = InflateBudget::LIMIT;
+	for (name, start, read) in reads {
+		let mut group = compressed_group(&cache::Pool::unbounded());
+		for index in 0..FRAMES {
+			let frame = Bytes::from(vec![index as u8; FRAME]);
+			group.write_frame(Frame::new(Timestamp::unscaled(0), frame)).unwrap();
+		}
+		let group = group.finish().unwrap();
+		let mut reader = group.consume();
+		reader.skip_to(start as u64);
+		let mut polls = 0;
+		loop {
+			let woken = Arc::new(Woken::default());
+			let waiter = kio::Waiter::new(woken.clone().into());
+			let (inflated, res) = inflating(|| read(&mut reader, &waiter));
+			// A batch read adds up reads, each within the budget.
+			let most = if name == "read_batch" { 2 * batch } else { batch };
+			assert!(inflated <= most, "{name}: one poll inflated {inflated} bytes");
+			polls += 1;
+			match res {
+				Poll::Ready(size) => {
+					assert_eq!(size.unwrap(), FRAME, "{name}");
+					break;
+				}
+				Poll::Pending => {
+					assert!(inflated > 0, "{name}: yielded without progress");
+					assert!(woken.0.load(Ordering::SeqCst), "{name}: yielded without a wake");
+				}
+			}
+		}
+		assert!(polls > start * FRAME / batch as usize, "{name}: {polls} polls");
+	}
+}
+
+/// A slice that fails to inflate ends a read still short of its frame, rather than waking it
+/// to try again.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_read_fails_on_a_malformed_slice_before_it() {
+	let mut slices = slices(&(0..4).map(|_| Bytes::from(vec![0; 1 << 20])).collect::<Vec<_>>());
+	slices[1].inflated = Some((1 << 20) - 1);
+	let mut group = compressed_group(&cache::Pool::unbounded());
+	for slice in &slices {
+		group = receive(group, slice);
+	}
+	for stream in [false, true] {
+		let mut reader = group.consume();
+		reader.skip_to(3);
+		let waiter = kio::Waiter::noop();
+		let read = (0..4).find_map(|_| match stream {
+			true => match reader.poll_next_frame(&waiter) {
+				Poll::Ready(res) => Some(res.map(drop)),
+				Poll::Pending => None,
+			},
+			false => match reader.poll_read_frame(&waiter) {
+				Poll::Ready(res) => Some(res.map(drop)),
+				Poll::Pending => None,
+			},
+		});
+		assert!(matches!(read, Some(Err(Error::WrongSize))), "{read:?}");
+	}
+}
+
+/// Slices a plain read took count as taken only once inflated, so memory pressure never sheds
+/// what the fastest reader is still inflating.
+#[test]
+#[cfg(feature = "async")]
+fn slices_being_inflated_are_not_taken_yet() {
+	let frames: Vec<_> = (0..4).map(verbose).collect();
+	let mut group = compressed_group(&cache::Pool::unbounded());
+	for slice in &slices(&frames) {
+		group = receive(group, slice);
+	}
+	let mut prefetch = Prefetch::default();
+	let job = prefetch
+		.fill(&group.handle.state.read(), 0, 2, false, &mut InflateBudget::default())
+		.unwrap()
+		.unwrap();
+	let shed = || {
+		let read = group.handle.state.read().pace.read();
+		(group.handle.state.write().ok().unwrap()).shed_owed(read, u64::MAX, u64::MAX);
+		group.handle.state.read().held()
+	};
+	assert_eq!(shed(), 0, "shed slices a read has yet to inflate");
+	prefetch.inflate(&job, 0, &stats::Meter::default()).unwrap();
+	assert_eq!(prefetch.pop().unwrap().payload, frames[0]);
+	assert_eq!(shed(), 2, "the slices it inflated stayed");
+}
+
 /// The inflated copy charges each frame's slot, so empty frames count toward its tail.
 #[test]
 #[cfg(feature = "async")]
@@ -2577,7 +2839,7 @@ fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 	let (group, plain, ends) = inflated_group(&pool);
 	let billed = plain.bill.size();
 	// Frames 0 and 1 are all that is held of the slices, as after a long group's tail shed.
-	group.handle.state.write().ok().unwrap().shed_frames(2, true, true);
+	group.handle.state.write().ok().unwrap().shed_frames(2, true);
 	group.handle.state.read().pace.took(ends[0]);
 
 	group.handle.shed_taken();
@@ -2895,7 +3157,7 @@ fn a_compressed_group_adopts_a_compressed_head() {
 /// The slices a plain read up to local frame `last` takes under the group's guard.
 fn take_slices(group: &Handle, last: usize) -> Inflate {
 	let state = group.state.read();
-	state.inflate(state.flate.as_ref().unwrap(), last, last).unwrap()
+	state.inflate(state.flate.as_ref().unwrap(), last, last, None).unwrap()
 }
 
 /// Plain readers inflate with the group's guard released, into one shared copy: a reader
