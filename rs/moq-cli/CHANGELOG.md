@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `moq export archive` percent-encodes uppercase letters and a trailing dot or space in recording folder names, so every broadcast path has a folder of its own on any store, and logs each recording's replay URL. A path with either starts a new folder after upgrading; older recordings replay from their old one.
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
 - `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
 - `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
