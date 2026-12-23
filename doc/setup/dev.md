@@ -63,6 +63,8 @@ Use [Inspect a relay](/bin/inspect) (`moq announced`, `moq fetch`, or `curl`) to
 
 ## Before opening a pull request
 
+Have your coding agent run [`/quest-start` or `/quest-run`](https://github.com/moq-dev/moq/blob/main/CONTRIBUTING.md#ai) to take a planned task all the way to a PR.
+
 ```bash
 just fix
 just ci

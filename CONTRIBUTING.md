@@ -7,6 +7,22 @@ and the [development guide](doc/setup/dev.md) for setup and checks.
 Agents should also read [AGENTS.md](AGENTS.md) and the instructions nested
 under the files they change.
 
+# AI
+
+**LLM-generated PRs only please.** If any code seems too organic, we'll invoke Claude to strip it of any personality. Bonus points if you explain your (human) use-case for any issues.
+
+To get started:
+
+1. [Set up Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md), then open your agent at the root of your checkout or fork.
+2. Pick the skill that fits (in Codex, type `$` instead of `/`):
+   - `/quest-start <quest>` claims and implements one task from [`quest/`](quest/) in its own PR. `quest unblocked --unclaimed` lists the ready ones.
+   - `/quest-run` loops, starting ready quests and advancing your open PRs.
+   - `/quest-iterate <pr>` addresses feedback on a PR you already opened.
+3. For a bug fix with no quest, open a PR directly, then have your agent run `/quest-review` on it.
+
+Issues, reviews, and comments from people or agents are welcome.
+GitHub issues are the public front door for bug reports and brainstorming; dive deep into the root issue before proposing a solution.
+
 # Commits
 
 PRs into `main` are squashed through GitHub's merge queue, so the PR title becomes the commit subject in `git log`.
@@ -53,17 +69,6 @@ The merge gate (`just ci`, `CI_STRICT=1`) lints cfg-gated macOS and Windows libr
 A PR the queue drops for a failing build or a conflict gets a fixer, which hands the PR back, with its diagnosis, when the fix needs a decision or stops making progress. `quest status` shows why a PR left the queue under `landing-stopped`.
 
 Never bypass the queue, with one exception: the maintainer's pre-release merge of `release` into `main`, since the queue would squash it.
-
-# AI
-
-AI-assisted issues, pull requests, reviews, and comments are encouraged.
-Especially bug reports; dive deep into the root issue before proposing a solution.
-
-GitHub issues are the public front door for brainstorming.
-Prefer a quest for work needing durable scope or coordination.
-
-If you're an outside contributor using AI, please [open an issue first](#prs) for a new feature or a change to the public API or wire format.
-Bug fixes and work tracked in `quest/` can go straight to a PR.
 
 # Reviews
 
