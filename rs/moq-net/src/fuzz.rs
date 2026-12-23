@@ -116,6 +116,7 @@ use crate::{
 	Hops, Path, broadcast, cache, coding,
 	coding::{Decode, Decoder, Encode, Encoder, Form, varint},
 	frame, group, ietf, lite,
+	model::track::MissRuns,
 	path::Relative,
 	track,
 };
@@ -375,6 +376,45 @@ impl RankedDrain {
 	/// Hand out every stale group by rank.
 	pub fn drain(&mut self) {
 		self.0.drain()
+	}
+}
+
+/// Fetches parked on groups a subscription still feeds, for the track bench.
+pub struct MissProbe(crate::model::track::MissBench);
+
+impl MissProbe {
+	/// `readers` fetches, each awaiting groups that `runs` skipped keys split apart.
+	pub fn skipped(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Skipped)
+	}
+
+	/// [`Self::skipped`], split by keys the feed dropped for itself alone.
+	pub fn dropped(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Dropped)
+	}
+
+	/// [`Self::skipped`], split by keys the feed's ranges leave out.
+	pub fn unfed(readers: usize, runs: u64) -> Self {
+		Self::new(readers, runs, MissRuns::Unfed)
+	}
+
+	fn new(readers: usize, runs: u64, kind: MissRuns) -> Self {
+		Self(crate::model::track::MissBench::new(readers, runs, kind))
+	}
+
+	/// Run every reader's miss probe with nothing changed since its last.
+	pub fn probe(&mut self) {
+		self.0.probe()
+	}
+
+	/// Skip one more awaited group, and have every reader's miss probe take it in.
+	pub fn skip(&mut self) {
+		self.0.skip()
+	}
+
+	/// Restore the runs `new` was given once skips grow them by a sixteenth.
+	pub fn hold(&mut self) {
+		self.0.hold()
 	}
 }
 
