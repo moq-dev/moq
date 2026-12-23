@@ -199,7 +199,9 @@ async fn a_live_join_before_the_info_starts_at_the_newest_group() {
 		let joined = join(&track, live());
 		settle().await;
 		// The TRACK opened first, so everything but it reaches the publisher.
-		while wire.client_transport.release_newest_bidi() > 1 {}
+		while wire.client_transport.held_bidis() > 1 {
+			wire.client_transport.release_newest_bidi();
+		}
 		settle().await;
 		for _ in 0..ahead {
 			chain.land_one(landing);

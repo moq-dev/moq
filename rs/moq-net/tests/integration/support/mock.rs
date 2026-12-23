@@ -947,6 +947,13 @@ impl MockSession {
 		link.held_uni.lock().unwrap().as_ref().map_or(0, Vec::len)
 	}
 
+	/// How many bidi streams are held back.
+	pub fn held_bidis(&self) -> usize {
+		let link = &self.side.out;
+		link.settle();
+		link.held_bi.lock().unwrap().as_ref().map_or(0, Vec::len)
+	}
+
 	/// Drop overflow from the tail of the stalled stream queue, keeping the oldest streams.
 	pub fn trim_unis(&self, capacity: usize) -> usize {
 		let link = &self.side.out;
@@ -1016,17 +1023,14 @@ impl MockSession {
 		}
 	}
 
-	/// Deliver only the newest held bidi stream, and keep holding the rest. Returns how many
-	/// are still held.
-	pub fn release_newest_bidi(&self) -> usize {
+	/// Deliver only the newest held bidi stream, and keep holding the rest.
+	pub fn release_newest_bidi(&self) {
 		let link = &self.side.out;
 		link.settle();
-		let mut held = link.held_bi.lock().unwrap();
-		let held = held.as_mut().expect("not holding");
-		if let Some(stream) = held.pop() {
+		let newest = link.held_bi.lock().unwrap().as_mut().expect("not holding").pop();
+		if let Some(stream) = newest {
 			let _ = link.ready_bi.try_push(stream);
 		}
-		held.len()
 	}
 
 	/// Deliver the held bidi streams newest first, and stop holding.
