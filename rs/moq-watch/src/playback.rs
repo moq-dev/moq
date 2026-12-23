@@ -71,6 +71,20 @@ impl Switch {
 	}
 }
 
+/// Where the next rendition a half opens joins its track, which only lookahead moves off the
+/// live edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Join {
+	/// Nothing has played yet, so it reaches back for the opening of a burst already arriving.
+	#[default]
+	Cold,
+	/// A rendition played, so audio reaches back to continue where that one ended, while video
+	/// joins at the live edge.
+	Continue,
+	/// The half was paused or muted since, so it joins at the live edge.
+	Live,
+}
+
 /// Which catalog snapshot a half last read. A half reads a snapshot once, so a track that ends
 /// with nothing newer on offer stays stopped rather than resubscribing to the rendition it just
 /// finished, and doing it again every time that resubscription ends.
@@ -137,6 +151,7 @@ pub(super) struct Half<D, O> {
 	read: Read,
 	/// Cleared while the player is paused, or muted for audio: the half picks nothing.
 	enabled: bool,
+	join: Join,
 }
 
 impl<D, O> Default for Half<D, O> {
@@ -145,6 +160,7 @@ impl<D, O> Default for Half<D, O> {
 			phase: Phase::Idle { opening: None },
 			read: Read::Unread,
 			enabled: true,
+			join: Join::default(),
 		}
 	}
 }
@@ -163,7 +179,13 @@ impl<D, O> Half<D, O> {
 		}
 		self.enabled = enabled;
 		self.read = Read::Unread;
+		self.join = Join::Live;
 		true
+	}
+
+	/// Where the next rendition it opens joins.
+	pub(super) fn join(&self) -> Join {
+		self.join
 	}
 
 	/// Whether the half may play.
@@ -540,6 +562,7 @@ impl Playback {
 		// A turn's or an upgrade's replacement started from a narrowed read, which stays narrowed:
 		// once the replacement ends, the renditions the switch skipped are read again.
 		half.phase = Phase::Playing { running };
+		half.join = Join::Continue;
 	}
 
 	/// Stop the rendition `half` plays, as when the catalog disabled it. Its task still drives

@@ -984,6 +984,16 @@ async fn missing_group_does_not_hold_playout_for_the_observation_window() {
 
 #[tokio::test(start_paused = true)]
 async fn a_live_join_ignores_media_behind_the_video_clock() {
+	join_behind_the_clock(decode::Start::Latest, Duration::ZERO).await;
+}
+
+/// A join reaching back by the lookahead plays none of it that a running clock already passed.
+#[tokio::test(start_paused = true)]
+async fn a_lookahead_join_ignores_media_behind_the_video_clock() {
+	join_behind_the_clock(decode::Start::Oldest, Duration::from_secs(30)).await;
+}
+
+async fn join_behind_the_clock(start: decode::Start, lookahead: Duration) {
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let track = broadcast
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -991,8 +1001,8 @@ async fn a_live_join_ignores_media_behind_the_video_clock() {
 	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
 	producer.write(packet(0, 0.25)).unwrap();
 	let mut options = decode::Options::new();
-	options.start = decode::Start::Latest;
-	options.delay.max = Some(REACH);
+	options.start = start;
+	options.delay.max = Some(REACH.max(lookahead));
 	let consumer = decode::Consumer::new(
 		&broadcast.consume(),
 		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
@@ -1002,7 +1012,7 @@ async fn a_live_join_ignores_media_behind_the_video_clock() {
 	.await
 	.unwrap();
 	let recorder = Recorder::default();
-	let clock = sync::Producer::new(MIN_LATENCY);
+	let clock = sync::Producer::new(MIN_LATENCY).with_lookahead(lookahead);
 	let video = clock.track(moq_mux::container::Kind::Video);
 	video.received(packet(50, 0.).timestamp, Instant::now());
 	let playback = playout(consumer, &recorder, clock, MIN_LATENCY, DEFAULT_STRETCH, None, None);

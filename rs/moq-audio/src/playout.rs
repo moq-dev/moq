@@ -273,15 +273,15 @@ impl<O: Output> Playout<O> {
 		let fixed = (!estimate).then(|| presentation.track(moq_mux::container::Kind::Audio));
 		let target_role = fixed.as_ref().unwrap_or(&role);
 		let live = consumer.options().start == decode::Start::Latest;
-		// The furthest this track's Latest join reaches back: its playout delay, which an estimate
-		// keeps within DELAY_MAX, plus a warmup capped at DELAY_MAX.
-		let join_reach = consumer
-			.options()
-			.delay
-			.min
-			.unwrap_or_default()
-			.max(moq_mux::container::DELAY_MAX)
-			+ moq_mux::container::DELAY_MAX;
+		// The furthest this track's join reaches back, plus a warmup capped at DELAY_MAX: a Latest
+		// one by its playout delay, which an estimate keeps within DELAY_MAX, and an Oldest one by
+		// its max delay.
+		let join_reach = match live {
+			true => consumer.options().delay.min.unwrap_or_default(),
+			false => max_delay,
+		}
+		.max(moq_mux::container::DELAY_MAX)
+		.saturating_add(moq_mux::container::DELAY_MAX);
 		let sample_rate = consumer.sample_rate();
 		let layout = consumer.layout();
 		let channels = layout.channels();
@@ -326,7 +326,7 @@ impl<O: Output> Playout<O> {
 		let mut timeline = Timeline::default();
 		// Freeze the join cutoff. A retired rendition can leave a clock
 		// reference behind which advances even without a live video track.
-		let mut join = if live && resume.is_none() {
+		let mut join = if (live || !lookahead.is_zero()) && resume.is_none() {
 			presentation.consume().position(Instant::now())
 		} else {
 			None
@@ -715,7 +715,10 @@ impl<O: Output> Playout<O> {
 				// Never let that backlog move an already running shared clock.
 				if let Some(position) = join {
 					let end = start.saturating_add(Duration::from_secs_f64(length as f64 / sample_rate as f64));
-					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(bound) {
+					// An Oldest join reaches back by the lookahead itself, so only the stretch
+					// says how far behind the clock its media may still play.
+					let late = if live { bound } else { stretch };
+					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(late) {
 						continue;
 					}
 				}
@@ -1080,7 +1083,7 @@ fn resumed(
 	stride: usize,
 ) -> Result<Option<crate::Frame>, Error> {
 	let start = Duration::try_from(frame.timestamp)?;
-	if start >= at || start + reach < at {
+	if start >= at || start < at.saturating_sub(reach) {
 		return Ok(Some(frame));
 	}
 	let length = frame.data.len() / stride;

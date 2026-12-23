@@ -15,7 +15,7 @@ use moq_mux::sync::Producer as Presentation;
 
 use crate::Config;
 use crate::output::{Event, Output, Playing, Sink};
-use crate::playback::{Half, Kind, Playback, Running, Switch, Track};
+use crate::playback::{Half, Join, Kind, Playback, Running, Switch, Track};
 use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
 use crate::video::{Decoder, Picture, Video};
@@ -178,7 +178,8 @@ impl<O: Output> Media<O> {
 		let mut tails = Children::new();
 		// The last audio rendition's track and where its media ended, which a replacement on the
 		// same broadcast's timeline resumes at: a join
-		// reaches back by the playout delay, which that rendition already played.
+		// reaches back by the playout delay, or further with lookahead, which that rendition
+		// already played.
 		let mut resume: Option<(Track, Duration)> = None;
 		let mut viewport = self.viewport.clone();
 		// Cleared once the player is gone, which leaves the viewport as is.
@@ -843,6 +844,7 @@ impl<O: Output> Media<O> {
 							snapshot.video.clone(),
 							candidates.clone(),
 							previous_video.clone(),
+							video.join(),
 						);
 						video.open(Opening {
 							candidates: Arc::new(Mutex::new(candidates)),
@@ -874,7 +876,7 @@ impl<O: Output> Media<O> {
 					.opening()
 					.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
 				{
-					let future = self.open_audio(&source, candidates.clone());
+					let future = self.open_audio(&source, candidates.clone(), audio.join());
 					audio.open(Opening {
 						candidates: Arc::new(Mutex::new(candidates)),
 						future: Box::pin(future),
@@ -896,6 +898,7 @@ impl<O: Output> Media<O> {
 		video: hang::catalog::Video,
 		arranged: Vec<VideoCandidate>,
 		previous: Option<(Track, kio::Lock<Target>)>,
+		join: Join,
 	) -> Opened<VideoReady<O::Decoder>> {
 		let video = &video;
 		let previous = previous.as_ref();
@@ -915,9 +918,15 @@ impl<O: Output> Media<O> {
 					target.continue_from(&outgoing.lock());
 				}
 				let initial = target.playout(config.delay);
+				let reach = initial.saturating_add(self.config.lookahead);
 				let delay = moq_mux::container::Delay {
-					min: Some(initial),
-					max: Some(initial.saturating_add(self.config.lookahead)),
+					// Where the join starts, not the playout target: a cold one reaches back by the
+					// lookahead, as audio's does, so both start a burst at its opening.
+					min: Some(match join {
+						Join::Cold => reach,
+						Join::Continue | Join::Live => initial,
+					}),
+					max: Some(reach),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
@@ -972,14 +981,25 @@ impl<O: Output> Media<O> {
 	}
 
 	/// Open the first of `candidates` that resolves and decodes.
-	async fn open_audio(&self, source: &moq_mux::Source, candidates: Vec<AudioCandidate>) -> Opened<AudioReady> {
+	async fn open_audio(
+		&self,
+		source: &moq_mux::Source,
+		candidates: Vec<AudioCandidate>,
+		join: Join,
+	) -> Opened<AudioReady> {
 		open_first(
 			source,
 			"audio",
 			candidates,
 			|binding, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
-				decode.start = moq_audio::decode::Start::Latest;
+				// A buffered join reaches back by `delay.max`, which counts the lookahead, so a burst
+				// already arriving plays from its opening. Raising `delay.min` instead would hold
+				// that much before playback starts.
+				decode.start = match join {
+					Join::Cold | Join::Continue if !self.config.lookahead.is_zero() => moq_audio::decode::Start::Oldest,
+					_ => moq_audio::decode::Start::Latest,
+				};
 				// Floored: the speaker holds at least `MIN_LATENCY` whatever was
 				// asked for, so a smaller budget would skip a group the playhead could
 				// still have reached, and would size the hole fill below to a playhead
