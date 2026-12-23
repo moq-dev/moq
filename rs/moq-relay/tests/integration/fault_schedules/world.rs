@@ -85,6 +85,54 @@ impl Tables {
 			&& upstream > 1
 			&& upstream == grew(|tables| tables.downstream)
 	}
+
+	/// Whether a [`looped`](Self::looped) loop runs through all three relays, each without a route
+	/// and serving as many subscriptions as every one of them holds. Loops between two relays
+	/// never balance so: they leave the third out, or share one relay that holds more.
+	pub fn ringed(before: &[Self], after: &[Self]) -> bool {
+		let held = after[0].upstream;
+		after.len() == 3
+			&& Self::looped(before, after)
+			&& after.iter().all(|tables| {
+				tables.routes.is_empty()
+					&& tables.announces == 0
+					&& tables.upstream == held
+					&& tables.downstream == held
+			})
+	}
+}
+
+/// Only a loop through all three relays is the known one: loops between two still fail a sweep.
+#[test]
+fn a_ring_is_no_loop_between_two_relays() {
+	// Each relay's subscriptions, upstream and downstream.
+	let tables = |held: &[(u64, u64)]| -> Vec<Tables> {
+		held.iter()
+			.map(|&(upstream, downstream)| Tables {
+				routes: Vec::new(),
+				sessions: 2,
+				announces: 0,
+				broadcasts: upstream,
+				upstream,
+				downstream,
+				subscribers: Some(downstream),
+				cached: 0,
+			})
+			.collect()
+	};
+	for (held, ringed) in [
+		(&[(1, 1), (1, 1), (1, 1)][..], true),
+		(&[(2, 2), (2, 2), (2, 2)], true),
+		(&[(1, 1), (1, 1)], false),
+		(&[(1, 1), (0, 0), (1, 1)], false),
+		// Two loops sharing a relay, then a loop with a reader hanging off it.
+		(&[(1, 1), (2, 2), (1, 1)], false),
+		(&[(1, 1), (1, 2), (1, 0)], false),
+	] {
+		let (before, after) = (tables(&vec![(0, 0); held.len()]), tables(held));
+		assert!(Tables::looped(&before, &after), "{held:?}");
+		assert_eq!(Tables::ringed(&before, &after), ringed, "{held:?}");
+	}
 }
 
 impl World {

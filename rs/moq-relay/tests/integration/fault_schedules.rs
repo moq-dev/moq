@@ -104,8 +104,8 @@ const KNOWN: [(&str, &str); 3] = [
 		"https://github.com/moq-dev/moq/issues/13075",
 	),
 	(
-		"an ordered reader never stops for good",
-		"https://github.com/moq-dev/moq/issues/13076",
+		"a routing loop across three relays ends with its routes",
+		"https://github.com/moq-dev/moq/issues/13406",
 	),
 	(
 		"livelock: the task spawned at rs/moq-tokio/src/server.rs",
@@ -165,6 +165,12 @@ async fn run(case: Case) -> u64 {
 	// A vanished client's session idles out, then the tracks it left behind linger.
 	kio::clock::sleep(IDLE + LINGER + 2 * CACHE + LATE).await;
 	let after = world.tables();
+	// Apart from the check below, so that only this loop is [`KNOWN`].
+	kio::sim_always!(
+		!Tables::ringed(&before, &after),
+		"a routing loop across three relays ends with its routes",
+		"{after:#?} from {before:#?}"
+	);
 	kio::sim_always!(
 		!Tables::looped(&before, &after),
 		"a routing loop ends with its routes",
