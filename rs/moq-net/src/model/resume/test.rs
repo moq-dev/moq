@@ -11167,6 +11167,94 @@ fn the_last_routes_lost_group_is_a_gap() {
 	}
 }
 
+/// A whole group reaches the next one, so no key between them is lost with the route that dies, nor
+/// waited for: not while no route replaces it, not once none is left, and not once the next one
+/// serves, whichever copy the reader still holds.
+#[test]
+#[cfg(feature = "async")]
+fn a_whole_groups_span_is_no_gap_once_its_route_dies() {
+	#[derive(Clone, Copy, Debug)]
+	enum Then {
+		Between,
+		Ended,
+		/// Whether the reader looks before the next route's group lands.
+		Replaced(bool),
+	}
+	for then in [Then::Between, Then::Ended, Then::Replaced(false), Then::Replaced(true)] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let whole = |track: &track::Producer, key| {
+			let mut group = track.create_empty(group::Info { start: key }).unwrap();
+			group.write_frame(Frame::new(ts(key), b"x".as_ref())).unwrap();
+			group.finish_at(key + 10).unwrap();
+		};
+		let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, HOUR).ordered();
+		whole(&a, 0);
+		assert_eq!(drain_items(&mut sub), ["group 0"], "{then:?}");
+		if matches!(then, Then::Replaced(_)) {
+			let mut cut = a.create_empty(group::Info { start: 10 }).unwrap();
+			cut.write_frame(Frame::new(ts(10), b"x".as_ref())).unwrap();
+			cut.handle().abort(failure()).unwrap();
+		} else {
+			whole(&a, 10);
+		}
+		a.clone().abort(failure()).unwrap();
+		match then {
+			Then::Between => assert_eq!(drain_items(&mut sub), ["group 10"]),
+			Then::Ended => {
+				routes.end(Err(failure()));
+				let items = drain_items(&mut sub);
+				assert_eq!(items[..items.len() - 1], ["group 10"], "{items:?}");
+			}
+			Then::Replaced(looks) => {
+				drop(a);
+				assert_eq!(drain_items(&mut sub), [""; 0]);
+				let mut b = received_copy();
+				let fills = b.requests();
+				b.start_resolved(10).unwrap();
+				routes.serve(b.consume());
+				for _ in 0..if looks { 3 } else { 0 } {
+					assert_eq!(drain_items(&mut sub), [""; 0]);
+				}
+				whole(&b, 10);
+				let mut items = drain_items(&mut sub);
+				while let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+					items.push(format!("fill {}..{}", fill.start().group, fill.end()));
+					drop(fill);
+					items.extend(drain_items(&mut sub));
+				}
+				assert_eq!(items, ["group 10"]);
+			}
+		}
+	}
+}
+
+/// A route dies before anything was handed out, holding one whole group. A lower one may have been
+/// in flight unseen, which only the next route can say, so the whole one waits for it rather than
+/// be taken for the track's first.
+#[test]
+#[cfg(feature = "async")]
+fn a_first_group_waits_for_the_next_route_to_rule_out_a_lower_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = history(&logical).ordered();
+	write(&a, 6);
+	let failure = Error::Stream(StreamError::Session(SessionError::Cancel));
+	a.clone().abort(failure).unwrap();
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	let b = received_copy();
+	routes.serve(b.consume());
+	b.skip_groups(0..5);
+	write(&b, 5);
+	write(&b, 6);
+	assert_eq!(drain_items(&mut sub), ["group 5", "group 6"]);
+}
+
 /// The last route dies before anything was handed out. The track may just start at the lowest
 /// group it sent, so nothing below that is a gap, while one cut short is.
 #[test]

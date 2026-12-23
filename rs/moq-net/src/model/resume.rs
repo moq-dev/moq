@@ -747,6 +747,7 @@ impl Consumer {
 				copies: Vec::with_capacity(1),
 				newest: None,
 				first: None,
+				spanned: 0..0,
 				skipped: RangeSet::new(),
 				resumed: None,
 				refused: None,

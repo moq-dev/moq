@@ -343,7 +343,8 @@ struct Reader {
 	seen: Vec<Seen>,
 	/// Groups a route carried while it served this reader. It cannot know of any other.
 	served: BTreeSet<u64>,
-	/// The part of `served` an ordered read passed as it handed out one above, owed as gaps.
+	/// The part of `served` an ordered read passed as it handed out one above, less what its
+	/// ranges and bounds then kept out: owed as gaps, however they move since.
 	passed_over: BTreeSet<u64>,
 	/// Only groups past this one are owed: older ones were cached history at join, or
 	/// may have expired.
@@ -914,7 +915,10 @@ impl Model {
 					}
 					if reader.spec.ordered {
 						let from = (reader.handed.last().copied().max(reader.floor)).map_or(0, |last| last + 1);
-						reader.passed_over.extend(reader.served.range(from..key.max(from)));
+						let passed: Vec<u64> = (reader.served.range(from..key.max(from)).copied())
+							.filter(|group| reader.covers(*group))
+							.collect();
+						reader.passed_over.extend(passed);
 					}
 					reader.handed.push(key);
 					reader.seen.push(Seen::Group(key));
@@ -1180,9 +1184,7 @@ impl Model {
 		if !missing.is_empty() {
 			let _ = write!(problems, "missing groups {missing:?}; ");
 		}
-		let silent: Vec<u64> = (reader.passed_over.iter().copied())
-			.filter(|group| covers(*group) && !reader.dropped.contains(group))
-			.collect();
+		let silent: Vec<u64> = reader.passed_over.difference(&reader.dropped).copied().collect();
 		if !silent.is_empty() {
 			let _ = write!(problems, "passed groups {silent:?} silently; ");
 		}
@@ -1304,6 +1306,32 @@ async fn unread() {
 	for _ in 0..64 {
 		kio::clock::sim::yield_now().await;
 	}
+}
+
+/// What an ordered reader passes while its bounds keep a group out is no loss, even once they
+/// widen to take that group in: it never returns to it.
+#[test]
+fn a_group_passed_outside_the_bounds_is_not_owed_once_they_widen() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 0);
+		unread().await;
+		model.join(0, HISTORY).await.unwrap();
+		model.write(0, 0, 0, usize::MAX);
+		model.settle().await.unwrap();
+		let bounds = |start, end| Op::Bounds {
+			reader: 0,
+			range: Some((start, end)),
+		};
+		model.apply(&bounds(2, 3)).await.unwrap();
+		model.write(0, 0, 1, usize::MAX);
+		model.write(0, 0, 2, usize::MAX);
+		model.settle().await.unwrap();
+		assert_eq!(model.readers[0].as_ref().unwrap().handed, [0, 2]);
+		model.apply(&bounds(0, GROUPS)).await.unwrap();
+		model.settle().await.unwrap();
+		model.conclude(true).await.unwrap();
+	});
 }
 
 /// A route dies with groups cut partway that an ordered reader had yet to read, and the route

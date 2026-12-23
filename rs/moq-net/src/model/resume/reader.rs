@@ -61,6 +61,9 @@ pub(super) struct Reader {
 	/// The lowest group the reader knows the track to have, one handed out or that arrived on a
 	/// copy, kept past that copy being let go; see [`Reader::learn_first`].
 	pub(super) first: Option<u64>,
+	/// The rest of the span of the last group handed out in key order, past its start, kept past
+	/// the copy that held it whole being let go; see [`Reader::outside_spans`].
+	pub(super) spanned: std::ops::Range<u64>,
 	/// The skipped run from the start of each key run the local floor or cap keeps out of a gap
 	/// under the serving copy's resume point, recorded as the copies declare it, so it outlives
 	/// the copy and the cache that held it. Only that run, at most two a gap however many routes
@@ -781,6 +784,11 @@ impl Reader {
 				}
 				Some(Retains::No) => {
 					gave_up |= copy.drains.iter().any(|key| !delivered.contains(*key));
+					let floor = delivered.floor();
+					let end = copy.track.span_end(floor);
+					if floor < end {
+						self.spanned = floor..end;
+					}
 					// Including what it learned since it was replaced, under its cap or not.
 					copy.keep_skips(&self.route.skips);
 				}
@@ -1187,8 +1195,9 @@ impl Reader {
 			})
 	}
 
-	/// The keys of `groups` within the window that `delivered` lacks and that neither the reader
-	/// nor a copy has recorded skipped.
+	/// The keys of `groups` within the window that `delivered` lacks, where a group may still
+	/// start: neither recorded skipped by the reader or a copy, nor inside the span of a group a
+	/// copy holds whole.
 	fn open_in(&mut self, groups: std::ops::Range<u64>, delivered: &Delivered, waiter: &kio::Waiter) -> RangeSet<u64> {
 		let mut open: RangeSet<u64> = (self.window().runs(groups.start))
 			.take_while(|run| *run.start() < groups.end)
@@ -1196,6 +1205,19 @@ impl Reader {
 			.collect();
 		for run in self.skipped_in(groups, waiter).iter() {
 			open.remove(run.clone());
+		}
+		self.outside_spans(open)
+	}
+
+	/// The keys of `open` outside the span of every group held whole, where one may still start.
+	fn outside_spans(&self, mut open: RangeSet<u64>) -> RangeSet<u64> {
+		if !self.spanned.is_empty() {
+			open.remove(self.spanned.clone());
+		}
+		for copy in &self.copies {
+			open = (open.iter())
+				.flat_map(|run| copy.track.outside_spans(run.clone()))
+				.collect();
 		}
 		open
 	}
@@ -2746,8 +2768,9 @@ impl Reader {
 				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, &serving, waiter))
 		};
 		let mut left = vec![Vec::new(); self.copies.len()];
-		let lowest = (delivered.gaps(from..resumed).into_iter()).find_map(|gap| {
-			gap.into_iter().find(|key| match drains(*key) {
+		let open = self.outside_spans(delivered.gaps(from..resumed).collect());
+		let lowest = open.iter().find_map(|gap| {
+			gap.clone().find(|key| match drains(*key) {
 				Some(index) => {
 					left[index].push(*key);
 					false
