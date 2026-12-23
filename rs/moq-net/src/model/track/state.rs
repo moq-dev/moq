@@ -1527,7 +1527,8 @@ impl TrackState {
 
 	/// Remove an aborted slot: like an evicted group, it leaves nothing behind, and one given
 	/// up for now is lost to the cache as an evicted one is, so the readers that judged it
-	/// cached judge it again.
+	/// cached judge it again. Each fill that asked for it keeps that its source failed it, so
+	/// its readers do not ask the source for it forever.
 	pub(super) fn reclaim_aborted(&mut self, key: u64) {
 		if let Some(slot) = self.uncache(key)
 			&& slot.is_abandoned()
@@ -1554,6 +1555,7 @@ impl TrackState {
 			if landed {
 				self.data.eviction.evictions += 1;
 			}
+			self.data.fills.read().cut(key);
 		}
 	}
 

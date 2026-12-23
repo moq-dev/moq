@@ -47,6 +47,7 @@ mod flights;
 mod goaway;
 mod group_end;
 mod group_order;
+mod group_reset;
 mod half_read_frame;
 mod history_groups;
 mod history_join;

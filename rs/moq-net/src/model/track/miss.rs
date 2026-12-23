@@ -17,6 +17,10 @@
 //! live edges hold past its capacity, nothing is held, so an answer evicted before the reader
 //! took it is given up rather than fetched again forever.
 //!
+//! A group its source gave up, as a peer resetting its stream does, was never the cache's to
+//! keep, and the source may give it up every time. So a reader asks for one a fill answered
+//! again only once, then gives it up.
+//!
 //! A start is no promise, since a group below it may still arrive late. A hole under it is
 //! asked at once, but a refusal is final only once the ledger gives up on it too; until
 //! then the live feed may still deliver it. Under a received copy's start, only what the
@@ -119,6 +123,9 @@ pub(super) struct Misses {
 	/// only that group for the reader, so any other asked now is lost again before the reader
 	/// gets to it, and a reader that stops taking would ask for it without end.
 	lapsed: RangeSet<u64>,
+	/// The part of `wanted` and `filled` whose source gave up a copy a fill answered: asked
+	/// again once, so the next one given up is final (see [`Self::lapse`]).
+	cut: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
 	/// The span of what `filled` took in since `take_added` last asked, which a ranked
@@ -336,6 +343,24 @@ impl Stale {
 			}
 		}
 		run.start..low
+	}
+}
+
+/// Groups a fill answered that were gone before the reader took them, and why.
+#[derive(Default)]
+struct Gone {
+	lost: RangeSet<u64>,
+	/// The part a debt evicted with no room to hold it again.
+	unfit: RangeSet<u64>,
+	/// The part whose source gave the copy up.
+	cut: RangeSet<u64>,
+}
+
+impl Gone {
+	fn extend(&mut self, other: Self) {
+		self.lost.extend(other.lost);
+		self.unfit.extend(other.unfit);
+		self.cut.extend(other.cut);
 	}
 }
 
@@ -568,6 +593,7 @@ impl Misses {
 				self.filled.remove(&key);
 			}
 			self.unwant(run.clone());
+			self.cut.remove(run.clone());
 		}
 		self.release(lost);
 	}
@@ -659,11 +685,11 @@ impl Misses {
 			self.filled.remove(&key);
 			let mut gone = RangeSet::new();
 			gone.insert(key..key + 1);
-			let unfit = self.unfit(&gone);
-			self.release(&gone);
+			let gone = self.gone_from_fills(gone);
+			self.release(&gone.lost);
 			match state.data.lookup.contains_key(&key) {
 				true => self.give_up(key..key + 1, given_up),
-				false => self.lapse(state, gone, unfit, given_up),
+				false => self.lapse(state, gone, given_up),
 			}
 		}
 	}
@@ -675,6 +701,9 @@ impl Misses {
 			.into_iter()
 			.map(|key| key..key + 1)
 			.collect();
+		for run in filled.iter() {
+			self.cut.remove(run.clone());
+		}
 		self.release(&filled);
 		self.pick_up();
 	}
@@ -706,6 +735,7 @@ impl Misses {
 			let mut lost = RangeSet::new();
 			lost.insert(key..key + 1);
 			self.release(&lost);
+			self.cut.remove(key..key + 1);
 		}
 	}
 
@@ -820,6 +850,7 @@ impl Misses {
 			if lowest < from {
 				self.filled = self.filled.split_off(&from);
 				self.unwant(0..from);
+				self.cut.remove(0..from);
 				let mut below = RangeSet::new();
 				below.insert(0..from);
 				self.release(&below);
@@ -844,7 +875,7 @@ impl Misses {
 		}
 		self.wanted = kept;
 		self.expiry = None;
-		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed] {
+		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed, &mut self.cut] {
 			*owed = owed.iter().flat_map(|run| clip(run.clone(), from, admitted)).collect();
 		}
 		// By everything held, not just what is unanswered: a filled group not taken yet is
@@ -871,8 +902,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
 		let mut retry = RangeSet::new();
-		let mut evicted_all = RangeSet::new();
-		let mut unfit = RangeSet::new();
+		let mut gone = Gone::default();
 		self.answered
 			.tasks
 			.lock()
@@ -968,8 +998,7 @@ impl Misses {
 								taken.remove(key..key + 1);
 							}
 						}
-						unfit.extend(self.unfit(&evicted));
-						evicted_all.extend(evicted);
+						gone.extend(self.gone_from_fills(evicted));
 						// Seen cached, though judging may not run again before it is evicted.
 						if let Some(inbox) = &self.inbox {
 							inbox.saw(state.data.cached);
@@ -1009,8 +1038,8 @@ impl Misses {
 				state.cache.watch_wall(at, waiter);
 			}
 		}
-		if !evicted_all.is_empty() {
-			self.lapse(&state.read(), evicted_all, unfit, given_up);
+		if !gone.lost.is_empty() {
+			self.lapse(&state.read(), gone, given_up);
 		}
 		match retry.is_empty() {
 			true => retry,
@@ -1018,26 +1047,28 @@ impl Misses {
 		}
 	}
 
-	/// The keys of `lost` that a fill this reader joined held when a debt evicted them, with
-	/// no room to hold them again: read from the joins still holding them, so before they let
-	/// go.
-	fn unfit(&self, lost: &RangeSet<u64>) -> RangeSet<u64> {
-		let mut unfit = RangeSet::new();
+	/// `lost`, with why the fills this reader joined say each key went: read from the joins still
+	/// holding them, so before they let go.
+	fn gone_from_fills(&self, lost: RangeSet<u64>) -> Gone {
+		let mut gone = Gone::default();
 		for run in lost.iter() {
 			for (held, id) in self.holders.overlapping(run) {
 				let piece = held.start.max(run.start)..held.end.min(run.end);
 				let join = self.joins.get(id).expect("a holder names a join");
-				unfit.extend(join.outcome().read().unfit(&piece).iter().cloned());
+				let outcome = join.outcome().read();
+				gone.unfit.extend(outcome.unfit(&piece).iter().cloned());
+				gone.cut.extend(outcome.cut(&piece).iter().cloned());
 			}
 		}
-		unfit
+		gone.lost = lost;
+		gone
 	}
 
 	/// What of `lost`, evicted before this reader took it, to ask again: what a fill could
 	/// hold this time, so it reaches the reader. The rest is given up: writing it puts the
 	/// pool past its capacity, and the debt that write runs up evicts it again, forever. That
 	/// is `unfit`, what its fills held when a debt evicted it with no room to hold it again
-	/// (see [`Self::unfit`]), and what [`TrackState::unholdable`] says of the rest.
+	/// (see [`Gone::unfit`]), and what [`TrackState::unholdable`] says of the rest.
 	fn holdable(
 		&mut self,
 		state: &TrackState,
@@ -1060,10 +1091,29 @@ impl Misses {
 	/// reader's order (see [`Self::front_lapsed`]), when a fill holds it until the reader takes
 	/// it. Asked now, behind other owed groups, nothing holds it, so a reader that stops taking
 	/// would have the source serve it again every time the cache lets it go.
-	fn lapse(&mut self, state: &TrackState, lost: RangeSet<u64>, unfit: RangeSet<u64>, given_up: &mut GivenUp) {
+	///
+	/// What its source gave up rather than the cache is asked again once: the source may give it
+	/// up every time, so a copy given up again is the last this reader asks for.
+	fn lapse(&mut self, state: &TrackState, gone: Gone, given_up: &mut GivenUp) {
+		let Gone {
+			mut lost,
+			mut unfit,
+			cut,
+		} = gone;
+		for run in cut.iter() {
+			for again in self.cut.overlapping(run) {
+				unfit.insert(again.start.max(run.start)..again.end.min(run.end));
+			}
+		}
+		for run in unfit.iter() {
+			lost.remove(run.clone());
+		}
 		for run in self.holdable(state, lost, unfit, given_up).iter() {
 			self.want(run.clone());
 			self.lapsed.insert(run.clone());
+			for cut in cut.overlapping(run) {
+				self.cut.insert(cut.start.max(run.start)..cut.end.min(run.end));
+			}
 		}
 	}
 
@@ -1609,13 +1659,13 @@ impl Misses {
 				answered.insert(key..key + 1);
 			}
 		}
-		let unfit = self.unfit(&answered);
-		self.release(&answered);
-		for run in answered.iter() {
+		let answered = self.gone_from_fills(answered);
+		self.release(&answered.lost);
+		for run in answered.lost.iter() {
 			refills.remove(run.clone());
 		}
 		candidates.extend(refills);
-		self.lapse(state, answered, unfit, given_up);
+		self.lapse(state, answered, given_up);
 		self.ledger_revision = ledger.revision();
 		self.drops_revision = drops.revision();
 		self.budget = Some(drift.budget.clone());
@@ -2588,6 +2638,7 @@ impl Misses {
 	/// again unless a budget wider than it, or terms that no longer settle it, take it back.
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
 		self.given_up.insert(groups.clone());
+		self.cut.remove(groups.clone());
 		if !self.skipped.is_empty() {
 			self.skipped.remove(groups.clone());
 		}
@@ -2663,6 +2714,7 @@ impl Misses {
 		}
 		self.given_up.insert(groups.clone());
 		self.skipped.insert(groups.clone());
+		self.cut.remove(groups.clone());
 		self.stale.remove(groups.clone());
 		given_up.push((groups, Hole::Skip));
 	}
@@ -3289,7 +3341,12 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 /// settled those keys, so never asks a fill for them again.
 impl Beside for Misses {
 	fn runs(&self) -> u64 {
-		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len() + self.lapsed.len()) as u64
+		(self.given_up.len()
+			+ self.skipped.len()
+			+ self.stale.len()
+			+ self.unasked.len()
+			+ self.lapsed.len()
+			+ self.cut.len()) as u64
 	}
 
 	fn given_up_end(&self, key: u64) -> Option<u64> {
