@@ -771,13 +771,6 @@ impl Connection {
 		if size as u64 > limit {
 			return Err(TransportError::FRAME_ENCODING_ERROR(oversized));
 		}
-		// What the record keeps allocated while a stream holds a slice of it, which bounds how
-		// much memory the peer's buffered data pins. A transport may slice records out of a
-		// shared read buffer of `MAX_FRAME_SIZE`, grown to fit the largest record allowed, so
-		// count at least that much.
-		let allocation = size
-			.max(MAX_FRAME_SIZE)
-			.max(usize::try_from(limit).unwrap_or(usize::MAX));
 
 		let mut frames = 0;
 		loop {
@@ -796,7 +789,7 @@ impl Connection {
 					"draft-00 message carries more than one frame",
 				));
 			}
-			self.on_frame(frame, allocation, frame_len, now)?;
+			self.on_frame(frame, frame_len, now)?;
 			if self.is_closed() {
 				// The peer closed; ignore the rest
 				return Ok(());
@@ -820,13 +813,7 @@ impl Connection {
 		self.terminate(ConnectionError::TransportError(err), Some(frame));
 	}
 
-	fn on_frame(
-		&mut self,
-		frame: wire::Frame,
-		allocation: usize,
-		frame_len: usize,
-		now: Instant,
-	) -> Result<(), TransportError> {
+	fn on_frame(&mut self, frame: wire::Frame, frame_len: usize, now: Instant) -> Result<(), TransportError> {
 		let params = matches!(frame, wire::Frame::TransportParameters(_));
 		let padding = matches!(frame, wire::Frame::Quic(frame::Frame::Padding));
 		if params && self.peer.is_some() {
@@ -872,7 +859,7 @@ impl Connection {
 				if let Some(offset) = self.streams.rx_offset(stream.id) {
 					stream.offset = offset;
 				}
-				return self.on_stream(stream, allocation);
+				return self.on_stream(stream);
 			}
 			wire::Frame::Quic(frame) => frame,
 		};
@@ -888,7 +875,7 @@ impl Connection {
 				{
 					return Err(TransportError::PROTOCOL_VIOLATION("stream data out of order"));
 				}
-				self.on_stream(stream, allocation)?;
+				self.on_stream(stream)?;
 			}
 			frame::Frame::ResetStream(reset) => {
 				if reset.reliable_size.is_some() && self.config.version != Version::QMux02 {
@@ -961,8 +948,8 @@ impl Connection {
 		Ok(())
 	}
 
-	fn on_stream(&mut self, stream: frame::Stream, allocation: usize) -> Result<(), TransportError> {
-		if self.streams.received(stream, allocation, &mut self.pending)? {
+	fn on_stream(&mut self, stream: frame::Stream) -> Result<(), TransportError> {
+		if self.streams.received(stream, &mut self.pending)? {
 			self.pending.max_data = true;
 		}
 		Ok(())

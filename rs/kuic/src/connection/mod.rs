@@ -3583,12 +3583,7 @@ impl<R: Route> Conn<R> {
 		Ok(None)
 	}
 
-	fn read_crypto(
-		&mut self,
-		space: SpaceId,
-		crypto: &frame::Crypto,
-		payload_len: usize,
-	) -> Result<(), TransportError> {
+	fn read_crypto(&mut self, space: SpaceId, crypto: &frame::Crypto) -> Result<(), TransportError> {
 		let expected = if !self.state.is_handshake() {
 			SpaceId::Data
 		} else if self.highest_space == SpaceId::Initial {
@@ -3620,9 +3615,7 @@ impl<R: Route> Conn<R> {
 			return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
 		}
 
-		space
-			.crypto_stream
-			.insert(crypto.offset, crypto.data.clone(), payload_len);
+		space.crypto_stream.insert(crypto.offset, &crypto.data);
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
 			trace!("consumed {} CRYPTO bytes", chunk.len());
@@ -4464,7 +4457,6 @@ impl<R: Route> Conn<R> {
 		debug_assert_ne!(packet.header.space(), SpaceId::Data);
 		let space = packet.header.space();
 		let read = self.spaces[space].crypto_stream.bytes_read();
-		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
 		// RFC 10069 section 4 refuses its frames outside 1-RTT packets: decoded, they fall to the
 		// catch-all below, rather than read as unknown types
@@ -4487,7 +4479,7 @@ impl<R: Route> Conn<R> {
 			match frame {
 				Frame::Padding | Frame::Ping => {}
 				Frame::Crypto(frame) => {
-					self.read_crypto(packet.header.space(), &frame, payload_len)?;
+					self.read_crypto(packet.header.space(), &frame)?;
 				}
 				Frame::Ack(ack) if ack.timestamps.is_none() => {
 					self.on_ack_received(time, path, packet.header.space(), ack)?;
@@ -4557,10 +4549,9 @@ impl<R: Route> Conn<R> {
 		}
 		let mut is_probing_packet = true;
 		let mut close = None;
-		let payload_len = payload.len();
 		// No larger than the datagram that carried it, all its address is known to have sent:
 		// credited to the first PATH_CHALLENGE alone, so more of them in one packet earn no more
-		let mut packet_len = (packet.header_data.len() + payload_len) as u64;
+		let mut packet_len = (packet.header_data.len() + payload.len()) as u64;
 		let mut ack_eliciting = false;
 		let mut frames = frame::Iter::new(payload, self.multipath_frames())?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
@@ -4603,13 +4594,10 @@ impl<R: Route> Conn<R> {
 			}
 			match frame {
 				Frame::Crypto(frame) => {
-					self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+					self.read_crypto(SpaceId::Data, &frame)?;
 				}
 				Frame::Stream(frame) => {
-					if self
-						.streams
-						.received(frame, payload_len, &mut self.spaces.data.pending)?
-					{
+					if self.streams.received(frame, &mut self.spaces.data.pending)? {
 						self.spaces.data.pending.max_data = true;
 					}
 				}

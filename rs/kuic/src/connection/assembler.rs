@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 /// Helper to assemble unordered stream frames into an ordered stream
 ///
-/// A large frame that arrives in order is kept as the slice of its packet it came in, and a smaller
-/// one is copied whole. Out-of-order bytes, and runs of tiny frames, are copied into a page at their
-/// offset, allocated once a byte lands there, so inserting a frame costs its own bytes and never
-/// moves another's.
+/// Every frame is copied out of its packet, so unread bytes never keep a receive buffer allocated.
+/// One that arrives in order gets an allocation of its own. Out-of-order bytes, and runs of tiny
+/// frames, go into a page at their offset, allocated once a byte lands there, so inserting a frame
+/// costs its own bytes and never moves another's.
 ///
 /// Callers bound `end - bytes_read` by the window they granted (stream flow control, or
 /// `crypto_buffer_size`). The pages cover no more than that span and the rest of the page at each
 /// end of it, however the peer splits or orders its frames.
 #[derive(Debug, Default)]
 pub(super) struct Assembler {
-	/// Slices holding every byte from `bytes_read` up to `sliced`, in order and none empty
+	/// Copied frames holding every byte from `bytes_read` up to `sliced`, in order and none empty
 	slices: VecDeque<Bytes>,
 	/// Bytes from `sliced` on, by offset over `PAGE`. Each page holds at least one of them.
 	///
@@ -72,31 +72,24 @@ impl Assembler {
 		Some(chunk.into())
 	}
 
-	/// Buffer a frame, a slice of a packet of `packet_len` bytes
-	pub(super) fn insert(&mut self, offset: u64, mut bytes: Bytes, packet_len: usize) {
-		debug_assert!(
-			bytes.len() <= packet_len,
-			"frame of {} bytes in a packet of {packet_len}",
-			bytes.len(),
-		);
+	/// Buffer a copy of a frame
+	pub(super) fn insert(&mut self, offset: u64, bytes: &[u8]) {
 		let duplicate = self.sliced.saturating_sub(offset);
 		if duplicate >= bytes.len() as u64 {
 			return;
 		}
-		bytes.advance(duplicate as usize);
+		let bytes = &bytes[duplicate as usize..];
 		let offset = offset + duplicate;
 
 		if offset > self.sliced {
-			self.write(offset, &bytes);
+			self.write(offset, bytes);
 			return;
 		}
-		if bytes.len() >= MIN_SLICE && bytes.len() >= packet_len / 2 {
-			self.slices.push_back(bytes);
-		} else if bytes.len() >= MIN_COPY || self.slices.back().is_none_or(|last| last.len() >= MIN_COPY) {
+		if bytes.len() >= MIN_COPY || self.slices.back().is_none_or(|last| last.len() >= MIN_COPY) {
 			self.slices.push_back(bytes.to_vec().into());
 		} else {
 			// One of a run of tiny frames, which a page gathers
-			self.write(offset, &bytes);
+			self.write(offset, bytes);
 			return;
 		}
 		self.sliced += self.slices.back().map_or(0, Bytes::len) as u64;
@@ -261,9 +254,6 @@ impl Page {
 ///
 /// A page is what a stream holds beyond its credit, so it is smaller than most packets.
 const PAGE: usize = 1024;
-
-/// Smallest frame kept as a slice of its packet, which stays allocated with the slice.
-const MIN_SLICE: usize = 1024;
 
 /// Smallest in-order frame always worth an allocation of its own, a few times what tracking it takes.
 /// A smaller one gets its own only after one this large, so tracking them stays in proportion.

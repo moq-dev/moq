@@ -118,13 +118,22 @@ impl Chunks {
 		}
 	}
 
-	/// Append `read`, `len` bytes in all, as one new buffer that absorbs each smaller
-	/// predecessor.
-	fn extend(&mut self, read: &[Bytes], len: usize) {
+	/// Append `read`, `len` bytes in all, as one buffer that absorbs each smaller predecessor. A
+	/// lone chunk with none to absorb is that buffer already.
+	fn extend(&mut self, read: &mut [Bytes], len: usize) {
 		let (mut start, mut size) = (self.queue.len(), len);
 		while start > 0 && self.queue[start - 1].len() <= size {
 			start -= 1;
 			size += self.queue[start].len();
+		}
+		if start == 0 {
+			self.spent = 0;
+		}
+		if start == self.queue.len()
+			&& let [chunk] = read
+		{
+			self.queue.push_back(std::mem::take(chunk));
+			return;
 		}
 		let mut buf = BytesMut::with_capacity(size);
 		for chunk in self.queue.drain(start..) {
@@ -132,9 +141,6 @@ impl Chunks {
 		}
 		for chunk in read {
 			buf.extend_from_slice(chunk);
-		}
-		if start == 0 {
-			self.spent = 0;
 		}
 		self.queue.push_back(buf.freeze());
 	}
@@ -198,14 +204,13 @@ impl Leased {
 		freed
 	}
 
-	/// Lease `read`, copied out of the datagram buffers it arrived in.
+	/// Lease `read`, which the assembler already copied out of the datagram buffers it arrived in.
 	///
-	/// Credit counts the leased bytes, but a slice keeps its whole receive buffer alive, so a
-	/// peer splitting a unit into tiny frames would otherwise hold many buffers per byte of
-	/// credit, whether the reader waits on them, parks, or takes them. Absorbing each smaller
+	/// Credit counts the leased bytes, not a buffer and its bookkeeping per chunk, which a peer
+	/// splitting a unit into tiny frames would otherwise run up. Absorbing each smaller
 	/// predecessor keeps a slowly arriving unit to few chunks while copying each byte only a
 	/// logarithmic number of times.
-	fn extend(&mut self, read: &[Bytes]) {
+	fn extend(&mut self, read: &mut [Bytes]) {
 		let len: usize = read.iter().map(Bytes::len).sum();
 		if len == 0 {
 			return;
@@ -247,7 +252,7 @@ impl Leased {
 			read.push(chunk);
 		}
 		let len = self.len;
-		self.extend(&read);
+		self.extend(&mut read);
 		self.len - len
 	}
 

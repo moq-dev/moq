@@ -320,7 +320,6 @@ impl<const N: usize> Credit<N> {
 						fin: g.arrived + 1 == c.len,
 						data: Bytes::from_static(&[0]),
 					},
-					1,
 					&mut pending,
 				)
 				.unwrap();

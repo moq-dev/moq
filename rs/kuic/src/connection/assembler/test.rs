@@ -8,13 +8,13 @@ use proptest::prelude::*;
 fn assemble_ordered() {
 	let mut x = Assembler::new();
 	assert_matches!(x.read(32), None);
-	x.insert(0, Bytes::from_static(b"123"), 3);
+	x.insert(0, b"123");
 	assert_matches!(x.read(1), Some(y) if &y[..] == b"1");
 	assert_matches!(x.read(3), Some(y) if &y[..] == b"23");
-	x.insert(3, Bytes::from_static(b"456"), 3);
+	x.insert(3, b"456");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"456");
-	x.insert(6, Bytes::from_static(b"789"), 3);
-	x.insert(9, Bytes::from_static(b"10"), 2);
+	x.insert(6, b"789");
+	x.insert(9, b"10");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"789");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"10");
 	assert_matches!(x.read(32), None);
@@ -23,8 +23,8 @@ fn assemble_ordered() {
 #[test]
 fn assemble_duplicate() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"123"), 3);
-	x.insert(0, Bytes::from_static(b"123"), 3);
+	x.insert(0, b"123");
+	x.insert(0, b"123");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"123");
 	assert_matches!(x.read(32), None);
 }
@@ -32,8 +32,8 @@ fn assemble_duplicate() {
 #[test]
 fn assemble_contained() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"12345"), 5);
-	x.insert(1, Bytes::from_static(b"234"), 3);
+	x.insert(0, b"12345");
+	x.insert(1, b"234");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
 	assert_matches!(x.read(32), None);
 }
@@ -41,8 +41,8 @@ fn assemble_contained() {
 #[test]
 fn assemble_contains() {
 	let mut x = Assembler::new();
-	x.insert(1, Bytes::from_static(b"234"), 3);
-	x.insert(0, Bytes::from_static(b"12345"), 5);
+	x.insert(1, b"234");
+	x.insert(0, b"12345");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
 	assert_matches!(x.read(32), None);
 }
@@ -50,8 +50,8 @@ fn assemble_contains() {
 #[test]
 fn assemble_overlapping() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"123"), 3);
-	x.insert(1, Bytes::from_static(b"234"), 3);
+	x.insert(0, b"123");
+	x.insert(1, b"234");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"123");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"4");
 	assert_matches!(x.read(32), None);
@@ -60,46 +60,46 @@ fn assemble_overlapping() {
 #[test]
 fn assemble_complex() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"1"), 1);
-	x.insert(2, Bytes::from_static(b"3"), 1);
-	x.insert(4, Bytes::from_static(b"5"), 1);
-	x.insert(0, Bytes::from_static(b"123456"), 6);
+	x.insert(0, b"1");
+	x.insert(2, b"3");
+	x.insert(4, b"5");
+	x.insert(0, b"123456");
 	assert_eq!(drain(&mut x), b"123456");
 }
 
 #[test]
 fn assemble_old() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"1234"), 4);
+	x.insert(0, b"1234");
 	assert_matches!(x.read(32), Some(y) if &y[..] == b"1234");
-	x.insert(0, Bytes::from_static(b"1234"), 4);
+	x.insert(0, b"1234");
 	assert_matches!(x.read(32), None);
 }
 
 #[test]
 fn assemble_duplicate_after_read() {
 	let mut x = Assembler::new();
-	x.insert(3, Bytes::from_static(b"def"), 3);
+	x.insert(3, b"def");
 	assert_eq!(x.read(usize::MAX), None);
-	x.insert(0, Bytes::from_static(b"a"), 1);
-	x.insert(1, Bytes::from_static(b"bcdefghi"), 9);
-	x.insert(0, Bytes::from_static(b"abcd"), 4);
+	x.insert(0, b"a");
+	x.insert(1, b"bcdefghi");
+	x.insert(0, b"abcd");
 	assert_eq!(drain(&mut x), b"abcdefghi");
-	x.insert(8, Bytes::from_static(b"ijkl"), 4);
+	x.insert(8, b"ijkl");
 	assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"jkl")));
 	assert_eq!(x.read(usize::MAX), None);
-	x.insert(12, Bytes::from_static(b"mno"), 3);
+	x.insert(12, b"mno");
 	assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"mno")));
 	assert_eq!(x.read(usize::MAX), None);
-	x.insert(2, Bytes::from_static(b"cde"), 3);
+	x.insert(2, b"cde");
 	assert_eq!(x.read(usize::MAX), None);
 }
 
 #[test]
 fn ordered_partial_overlap() {
 	let mut x = Assembler::new();
-	x.insert(0, Bytes::from_static(b"0123456789"), 10);
-	x.insert(2, Bytes::from_static(b"23456789abcdef"), 14);
+	x.insert(0, b"0123456789");
+	x.insert(2, b"23456789abcdef");
 	assert_eq!(x.read(5), Some(Bytes::from_static(b"01234")));
 	assert_eq!(drain(&mut x), b"56789abcdef");
 }
@@ -118,7 +118,7 @@ fn drain(x: &mut Assembler) -> Vec<u8> {
 	iter::from_fn(|| x.read(usize::MAX)).flatten().collect()
 }
 
-/// Bytes held for buffered data and its bookkeeping, besides the packets that slices share
+/// Bytes held for buffered data and its bookkeeping, besides the frames in `slices`
 fn footprint(x: &Assembler) -> usize {
 	x.slices.capacity() * size_of::<Bytes>() + x.pages.len() * size_of::<(u64, Box<Page>, Page)>()
 }
@@ -206,8 +206,7 @@ impl Model {
 proptest! {
 	#![proptest_config(ProptestConfig::with_cases(512))]
 
-	/// Any mix of frames, reads, and cuts delivers what a plain byte map would, and holds no
-	/// packet but those a large in-order frame is a slice of
+	/// Any mix of frames, reads, and cuts delivers what a plain byte map would, and holds no packet
 	#[test]
 	fn matches_a_byte_map(ops in prop::collection::vec(op(), 1..80)) {
 		let mut x = Assembler::new();
@@ -219,7 +218,7 @@ proptest! {
 					let offset = offset.unwrap_or_else(|| model.gap());
 					let len = len.min(model.end.saturating_sub(offset) as usize);
 					let packet = stream(offset, len + rest);
-					x.insert(offset, packet.slice(..len), packet.len());
+					x.insert(offset, &packet[..len]);
 					for at in offset..offset + len as u64 {
 						model.bytes[at as usize] = Some(byte(at));
 					}
@@ -248,13 +247,9 @@ proptest! {
 				prop_assert_eq!(x.is_contiguous_to(end), end <= model.gap());
 			}
 			for (len, packet) in &packets {
-				prop_assert!(
-					packet.is_unique() || (*len >= MIN_SLICE && *len >= packet.len() / 2),
-					"{len} bytes hold a packet of {}",
-					packet.len()
-				);
+				prop_assert!(packet.is_unique(), "{len} bytes hold a packet of {}", packet.len());
 			}
-			// Everything unread is copied exactly, sliced from a packet at least half of it, or paged
+			// Everything unread is copied exactly or paged
 			let unread = model.bytes.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
 			let paged = x.pages.len() * PAGE;
 			prop_assert!(paged <= (unread as u64).saturating_sub(x.sliced) as usize + 2 * PAGE);
@@ -271,13 +266,13 @@ fn lossy_window(window: u64) {
 	let mut x = Assembler::new();
 	// Offset 0 is lost too, so nothing reads until the retransmissions arrive
 	for at in packets(1) {
-		x.insert(at, frame(at), PACKET);
+		x.insert(at, &frame(at));
 		assert!(footprint(&x) <= budget(at + PACKET as u64));
 	}
 	assert_eq!(x.read(usize::MAX), None);
 	assert!(!x.is_contiguous_to(window));
 	for at in packets(0) {
-		x.insert(at, frame(at), PACKET);
+		x.insert(at, &frame(at));
 	}
 	assert!(x.is_contiguous_to(window));
 	assert!(footprint(&x) <= budget(window));
@@ -306,10 +301,25 @@ fn tiny_frames_stay_bounded() {
 		let packet = Bytes::from(vec![0; 1200]);
 		let mut x = Assembler::new();
 		for at in order {
-			x.insert(at, packet.slice(..1), packet.len());
+			x.insert(at, &packet[..1]);
 		}
 		assert!(packet.is_unique());
 		assert!(footprint(&x) <= budget(WINDOW));
+	}
+}
+
+/// In-order frames of any size wait unread without holding the receive batch they were cut from
+#[test]
+fn unread_frames_do_not_hold_their_batch() {
+	const BATCH: usize = 64 * 1024;
+	for len in [1, MIN_COPY, 1023, 1024, 1200, 9000, BATCH] {
+		let batch = stream(0, BATCH);
+		let mut x = Assembler::new();
+		for at in (0..BATCH).step_by(len) {
+			x.insert(at as u64, &batch[at..BATCH.min(at + len)]);
+		}
+		assert!(batch.is_unique(), "frames of {len} bytes hold their batch");
+		assert!(drain(&mut x) == batch);
 	}
 }
 
@@ -317,7 +327,7 @@ fn tiny_frames_stay_bounded() {
 #[test]
 fn distant_frame_costs_its_own_bytes() {
 	let mut x = Assembler::new();
-	x.insert(1 << 40, Bytes::from_static(b"a"), 1);
+	x.insert(1 << 40, b"a");
 	assert_eq!(x.pages.len(), 1);
 }
 
@@ -325,13 +335,12 @@ fn distant_frame_costs_its_own_bytes() {
 fn truncate_releases_the_cut_bytes() {
 	let packet = stream(0, 10_000);
 	let mut x = Assembler::new();
-	x.insert(0, packet.clone(), packet.len());
-	assert!(!packet.is_unique());
+	x.insert(0, &packet);
 	let mut end = packet.len() as u64;
 	while end > 100 {
 		end -= 100;
 		x.truncate(end);
-		assert!(packet.is_unique());
+		assert_eq!(x.slices.len(), 0);
 		assert!(footprint(&x) <= budget(end));
 		assert!(x.is_contiguous_to(end));
 	}
@@ -345,7 +354,7 @@ fn read_keeps_a_short_slice_list() {
 	let mut x = Assembler::new();
 	let mut burst = |frames: usize| {
 		for _ in 0..frames {
-			x.insert(x.sliced, Bytes::from(vec![0; MIN_SLICE]), MIN_SLICE);
+			x.insert(x.sliced, &[0; PAGE]);
 		}
 		drain(&mut x);
 		x.slices.capacity()

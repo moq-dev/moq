@@ -32,9 +32,8 @@ fn server(max: u32) -> StreamsState {
 /// The peer's data at `offset`.
 fn data(state: &mut StreamsState, id: StreamId, offset: u64, data: &'static [u8], fin: bool) {
 	let data = Bytes::from_static(data);
-	let len = data.len();
 	let frame = frame::Stream { id, offset, fin, data };
-	let _ = state.received(frame, len, &mut Retransmits::default()).unwrap();
+	let _ = state.received(frame, &mut Retransmits::default()).unwrap();
 }
 
 /// The peer ends its half with a byte missing.

@@ -412,12 +412,7 @@ impl StreamsState {
 	/// Process incoming stream frame
 	///
 	/// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
-	pub(crate) fn received(
-		&mut self,
-		frame: frame::Stream,
-		payload_len: usize,
-		pending: &mut Retransmits,
-	) -> Result<bool, TransportError> {
+	pub(crate) fn received(&mut self, frame: frame::Stream, pending: &mut Retransmits) -> Result<bool, TransportError> {
 		let id = frame.id;
 		self.validate_receive_id(id).inspect_err(|_| {
 			debug!("received illegal STREAM frame");
@@ -440,7 +435,7 @@ impl StreamsState {
 		}
 
 		let fin = frame.fin;
-		let (new_bytes, closed) = rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+		let (new_bytes, closed) = rs.ingest(frame, self.data_recvd, self.local_max_data)?;
 		if fin {
 			pending.drop_max_stream_data(id);
 			self.waits.wake_ended();
@@ -3078,7 +3073,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[0; MESSAGE_SIZE]),
 					},
-					2048,
 					&mut Retransmits::default()
 				)
 				.unwrap()
@@ -3158,7 +3152,6 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 2048]),
 					},
-					2048,
 					&mut Retransmits::default()
 				)
 				.unwrap()
@@ -3226,7 +3219,6 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 0]),
 					},
-					0,
 					&mut Retransmits::default()
 				)
 				.unwrap()
@@ -3298,7 +3290,6 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0; 32]),
 					},
-					32,
 					&mut Retransmits::default()
 				)
 				.unwrap()
@@ -3329,7 +3320,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[0; 16]),
 					},
-					16,
 					&mut Retransmits::default()
 				)
 				.unwrap()
@@ -3356,7 +3346,6 @@ mod tests {
 							fin: false,
 							data: Bytes::from_static(&[0; 32])
 						},
-						32,
 						&mut Retransmits::default()
 					)
 					.unwrap()
@@ -3876,7 +3865,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[0; 32]),
 				},
-				32,
 				&mut Retransmits::default(),
 			)
 			.unwrap();
@@ -3934,7 +3922,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -3949,7 +3936,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0,
 					&mut Retransmits::default()
 				)
 				.unwrap_err()
@@ -3976,7 +3962,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -3995,7 +3980,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4010,7 +3994,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0,
 					&mut Retransmits::default()
 				)
 				.unwrap_err()
@@ -4031,7 +4014,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4050,7 +4032,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4078,7 +4059,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[]),
 					},
-					0,
 					&mut Retransmits::default()
 				)
 				.unwrap_err()
@@ -4117,7 +4097,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[]),
 				},
-				0,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4168,7 +4147,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[0; 8]),
 				},
-				8,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4182,7 +4160,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[0; 4]),
 				},
-				4,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4269,7 +4246,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[0; 4]),
 				},
-				4,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4296,7 +4272,6 @@ mod tests {
 					fin: true,
 					data: Bytes::from_static(&[0; 4]),
 				},
-				4,
 				&mut Retransmits::default()
 			),
 			Ok(false)
@@ -4322,7 +4297,6 @@ mod tests {
 						fin: true,
 						data: Bytes::from_static(&[0; 1]),
 					},
-					1,
 					&mut Retransmits::default()
 				),
 				Ok(false)
@@ -4613,7 +4587,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from(vec![0; len]),
 				},
-				len,
 				&mut Retransmits::default(),
 			)
 			.unwrap();
@@ -4789,7 +4762,6 @@ mod tests {
 						fin: false,
 						data: Bytes::from_static(&[0]),
 					},
-					1,
 					&mut Retransmits::default()
 				)
 				.map_err(|e| e.code),
@@ -5172,7 +5144,6 @@ mod tests {
 					fin,
 					data: Bytes::from(vec![0; len]),
 				},
-				len,
 				&mut Retransmits::default(),
 			)
 			.unwrap();
@@ -5478,7 +5449,6 @@ mod tests {
 							fin: false,
 							data: buffer.slice(..1),
 						},
-						1200,
 						&mut Retransmits::default(),
 					)
 					.unwrap();
@@ -6360,7 +6330,7 @@ mod tests {
 						fin: true,
 						data: Bytes::new(),
 					};
-					client.received(fin, 0, &mut pending).unwrap();
+					client.received(fin, &mut pending).unwrap();
 				}
 				"reset" => {
 					client
@@ -6710,7 +6680,7 @@ mod tests {
 							fin: false,
 							data: chunk.clone(),
 						};
-						let _ = client.received(frame, payload, &mut Retransmits::default()).unwrap();
+						let _ = client.received(frame, &mut Retransmits::default()).unwrap();
 						let mut recv = recv::Stream {
 							id,
 							state: &mut client,
@@ -6771,7 +6741,7 @@ mod tests {
 		};
 		assert_eq!(
 			client
-				.received(frame(), 1, &mut Retransmits::default())
+				.received(frame(), &mut Retransmits::default())
 				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
@@ -6809,7 +6779,7 @@ mod tests {
 				.received_stop_sending(id, 0u32.into(), &mut Retransmits::default())
 				.is_ok()
 		);
-		assert!(client.received(frame(), 1, &mut Retransmits::default()).is_ok());
+		assert!(client.received(frame(), &mut Retransmits::default()).is_ok());
 	}
 
 	/// A stream window as large as a varint, added to what the reader took, still encodes.
@@ -6894,12 +6864,10 @@ mod tests {
 			fin: false,
 			data: Bytes::from(vec![0; len]),
 		};
-		let _ = server
-			.received(frame(0, 1000), 1000, &mut Retransmits::default())
-			.unwrap();
+		let _ = server.received(frame(0, 1000), &mut Retransmits::default()).unwrap();
 		assert_eq!(
 			server
-				.received(frame(1000, 1), 1, &mut Retransmits::default())
+				.received(frame(1000, 1), &mut Retransmits::default())
 				.unwrap_err()
 				.code,
 			TransportErrorCode::FLOW_CONTROL_ERROR

@@ -55,7 +55,6 @@ impl Machine for History {
 								fin,
 								data,
 							},
-							DATA.len(),
 							charged,
 							DATA.len() as u64,
 						)
@@ -149,8 +148,7 @@ impl Recv {
 			size: fin.then_some(recv.end),
 		};
 		if end > 0 {
-			recv.assembler
-				.insert(0, Bytes::from_static(&[0; 8][..end as usize]), end as usize);
+			recv.assembler.insert(0, &[0; 8][..end as usize]);
 			if filled > 0 {
 				assert_eq!(recv.assembler.read(filled.into()).unwrap().len(), filled as usize);
 			}

@@ -199,7 +199,6 @@ impl Recv {
 	pub(super) fn ingest(
 		&mut self,
 		mut frame: frame::Stream,
-		payload_len: usize,
 		received: u64,
 		max_data: u64,
 	) -> Result<(u64, bool), TransportError> {
@@ -239,7 +238,7 @@ impl Recv {
 		// Don't bother storing data or releasing stream-level flow control credit if the stream's
 		// already stopped
 		if self.reader == Reader::Reading && !frame.data.is_empty() {
-			self.assembler.insert(frame.offset, frame.data, payload_len);
+			self.assembler.insert(frame.offset, &frame.data);
 		}
 
 		Ok((new_bytes, frame.fin && self.reader != Reader::Reading))
@@ -572,7 +571,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; INITIAL_BYTES as usize]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)
@@ -605,7 +603,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; 1]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)
@@ -630,7 +627,6 @@ mod tests {
 					fin: false,
 					data: Bytes::from_static(&[0; INITIAL_OFFSET as usize]),
 				},
-				123,
 				data_recvd,
 				data_recvd + 1024,
 			)

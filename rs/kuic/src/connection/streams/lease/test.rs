@@ -13,7 +13,7 @@ proptest! {
 		let mut lease = Leased::default();
 		let mut read = 0;
 		for (start, len, poll) in frames.into_iter().chain([(0, data.len(), true)]) {
-			assembler.insert(start as u64, data.slice(start..start + len), len);
+			assembler.insert(start as u64, &data[start..start + len]);
 			seen[start..start + len].fill(true);
 			if poll {
 				let end = seen.iter().take_while(|&&byte| byte).count();
@@ -63,7 +63,7 @@ impl Harness {
 			fin: false,
 			data,
 		};
-		self.state.received(frame, len, &mut Retransmits::default()).unwrap();
+		self.state.received(frame, &mut Retransmits::default()).unwrap();
 		self.arrived += len;
 	}
 

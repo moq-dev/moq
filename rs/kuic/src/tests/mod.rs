@@ -3237,9 +3237,40 @@ fn server_half_rtt_data() {
 /// Make `datagram` a slice of a larger receive batch, and return the rest of the batch
 fn batched(datagram: &mut BytesMut) -> Bytes {
 	let mut batch = BytesMut::from(&datagram[..]);
-	batch.resize(datagram.len() + 1200, 0);
+	batch.resize(64 * 1024, 0);
 	*datagram = batch.split_to(datagram.len());
 	batch.freeze()
+}
+
+/// Stream data waits for its reader without holding the receive batches it arrived in
+#[test]
+fn unread_stream_data_does_not_hold_its_batch() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let msg: Vec<u8> = (0..8 * 1024).map(|at| (at % 251) as u8).collect();
+	assert_eq!(pair.client_send(client_ch, s).write(&mut &msg[..]).unwrap(), msg.len());
+	pair.client_send(client_ch, s).finish().unwrap();
+	pair.drive_client();
+
+	let batches: Vec<_> = pair.server.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.is_empty());
+	assert!(!batches.iter().any(Bytes::is_unique));
+	pair.drive();
+	assert!(batches.iter().all(Bytes::is_unique), "unread data holds its batch");
+
+	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(id) if id == s);
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	let mut read = Vec::new();
+	while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+		read.extend_from_slice(&chunk);
+	}
+	assert_eq!(read, msg);
 }
 
 #[test]
