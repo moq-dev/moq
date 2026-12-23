@@ -156,8 +156,8 @@ pub(crate) fn evicts(window: Duration, len: usize, rest: Duration) -> bool {
 	len > MAX_SEGMENTS || (len >= 2 && rest >= window)
 }
 
-/// When a track stops serving the media its rows list: a group expires once its successor started a
-/// full max age ago.
+/// When a track stops serving the media its rows list: a group expires a full max age after its
+/// successor started, or after its own GROUP_END if that is earlier.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Expiry {
 	/// The track's max age.
@@ -179,10 +179,11 @@ impl Expiry {
 			.max(newest.end)
 			.saturating_add(self.segment / super::grid::SLACK)
 			.saturating_add(super::grid::MAX_PART);
-		// The first group's successor starts within the row, or ends it.
+		// The first group's successor starts within the row, or ends it. A lone group's content may
+		// end before the row does, as ahead of a pause.
 		let superseded = match row.groups.len() > 1 {
 			true => super::span(row.media),
-			false => row.end,
+			false => row.content.map_or(row.end, |end| end.min(row.end)),
 		};
 		listing.saturating_sub(superseded) > self.max_age
 	}

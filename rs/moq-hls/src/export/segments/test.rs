@@ -86,3 +86,27 @@ fn push_all_commits_post_pause_gap_burst_atomically() {
 	assert_eq!(snapshot.sequence, base);
 	assert_eq!(snapshot.segments.len(), MAX_SEGMENTS);
 }
+
+/// A lone group ages from its GROUP_END, so ahead of a pause it leaves the playlist before its
+/// row's later end would expire it.
+#[test]
+fn a_group_ending_before_a_pause_expires_from_its_end() {
+	let expiry = Some(Expiry {
+		max_age: Duration::from_millis(7_500),
+		segment: Duration::from_secs(2),
+	});
+	let listed = |content| {
+		let live = Producer::new(0);
+		let first = Row {
+			content,
+			..media_row(0, 0, 0, 2_000)
+		};
+		let rows = [first, gap_row(1, 2_000, 2_000), media_row(2, 2, 4_000, 2_000)];
+		live.push_all(rows, Duration::from_secs(50), expiry);
+		live.window().sequence
+	};
+	assert_eq!(listed(Some(Duration::from_millis(500))), 1);
+	// Content running to the row's end or past it ages from the row's end.
+	assert_eq!(listed(None), 0);
+	assert_eq!(listed(Some(Duration::from_millis(2_500))), 0);
+}

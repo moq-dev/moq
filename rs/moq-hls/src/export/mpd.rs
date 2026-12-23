@@ -275,7 +275,7 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 		// per segment and sit a few segments behind the live edge (bounded by the window).
 		let update = Duration::from_secs(target);
 		let window = manifest.window;
-		let delay = Duration::from_secs(3 * target).min(window.max(update));
+		let delay = Duration::from_secs(3 * target).min(window);
 		let _ = write!(
 			out,
 			" type=\"dynamic\" availabilityStartTime=\"{}\" publishTime=\"{}\" minimumUpdatePeriod=\"{}\" timeShiftBufferDepth=\"{}\" suggestedPresentationDelay=\"{}\"",
@@ -391,6 +391,25 @@ mod tests {
 		assert!(out.contains("<S t=\"0\" d=\"2000\"/>"));
 		assert!(out.contains("<S t=\"2000\" d=\"2000\"/>"));
 		assert!(!out.contains("mediaPresentationDuration"));
+	}
+
+	/// A window shorter than one rounded target still holds the suggested live position.
+	#[test]
+	fn presentation_delay_stays_within_a_short_window() {
+		let manifest = Manifest {
+			identity: "run".into(),
+			availability_start: Some(Wall::UNIX_EPOCH),
+			publish: Wall::UNIX_EPOCH,
+			window: Duration::from_millis(1_200),
+			finished: false,
+			video: vec![video(vec![(0, 1_200)], false)],
+			audio: Vec::new(),
+		};
+
+		let out = render_manifest(&manifest, None);
+		assert!(out.contains(" minimumUpdatePeriod=\"PT2.000S\""));
+		assert!(out.contains(" timeShiftBufferDepth=\"PT1.200S\""));
+		assert!(out.contains(" suggestedPresentationDelay=\"PT1.200S\""), "{out}");
 	}
 
 	#[test]
