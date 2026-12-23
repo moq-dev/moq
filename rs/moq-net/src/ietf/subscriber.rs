@@ -252,6 +252,9 @@ struct State {
 	// same namespace replaced cannot overwrite it.
 	next_advert: u64,
 
+	// The auth epoch whose limit `broadcasts` last gave places back to.
+	limit_epoch: u64,
+
 	// Copies nobody subscribes to, kept for the linger with no subscription upstream:
 	// a session ending ends them too.
 	lingering: HashMap<u64, track::Producer>,
@@ -1053,8 +1056,9 @@ struct BroadcastState {
 
 	// The served route: dropping it (and the serve task's clone) retracts the
 	// route and rejects its queued requests. `None` while the session's limit holds
-	// it back, though the peer still advertises it.
-	dynamic: Option<crate::origin::Claim>,
+	// it back, though the peer still advertises it. With it, the slots it takes past `_slot`:
+	// one for each place past the first it is filed at.
+	dynamic: Option<(crate::origin::Claim, crate::session::Slot)>,
 
 	// Bumped each time the route attaches, so a serve task outlived by a limit that
 	// took the route away and gave it back ends rather than serve beside the new one.
@@ -1349,6 +1353,8 @@ impl Subscriber {
 
 	/// Bound what we subscribe to by the grant this session's tokens earn,
 	/// and what the peer may publish to us by the session's limit, as either changes.
+	///
+	/// Set the session's slots first: the task following the limit serves with a copy of them.
 	pub fn with_auth(mut self, auth: crate::auth::Link) -> Self {
 		self.auth = auth;
 		let this = self.clone();
@@ -1358,13 +1364,15 @@ impl Subscriber {
 		self
 	}
 
-	/// Follow the session's limit, attaching every withheld namespace a new limit
-	/// covers. Each route's own serve task holds itself back when a limit no longer
-	/// covers it.
+	/// Follow the session's limit, holding back every namespace a new limit no longer
+	/// covers, then attaching every withheld one it does.
 	fn poll_limit(&self, epoch: &mut u64, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
-			let permit = ready!(self.auth.poll_permit(crate::auth::Direction::Subscribe, epoch, waiter));
+			// Read under the lock, so nothing applies a newer limit before this one is done.
 			let mut state = self.state.lock();
+			let permit = ready!(self.auth.poll_permit(crate::auth::Direction::Subscribe, epoch, waiter));
+			self.withhold(&mut state, &permit);
+			state.limit_epoch = *epoch;
 			let mut attached = Vec::new();
 			for (path, entry) in state.broadcasts.iter_mut() {
 				if permit.within_limit(path.as_str())
@@ -1376,6 +1384,34 @@ impl Subscriber {
 			drop(state);
 			for (path, generation) in attached {
 				self.serve_route(path, generation);
+			}
+		}
+	}
+
+	/// Hold back every namespace the session's limit no longer covers, once per limit.
+	///
+	/// Runs before anything takes a slot, so a limit that moves places between namespaces fits
+	/// the cap whichever task sees it first. Costs nothing until the limit changes.
+	fn release_excluded(&self, state: &mut State) {
+		while let Poll::Ready(permit) = (self.auth).poll_permit(
+			crate::auth::Direction::Subscribe,
+			&mut state.limit_epoch,
+			&kio::Waiter::noop(),
+		) {
+			self.withhold(state, &permit);
+		}
+	}
+
+	/// Hold back every namespace `permit` does not cover, giving back the slots it took past
+	/// its first. Tracks in flight end on their own gates, with `Unauthorized`.
+	fn withhold(&self, state: &mut State, permit: &crate::auth::Permit) {
+		for (path, entry) in state.broadcasts.iter_mut() {
+			// A namespace its own request token authorized is exempt from the limit.
+			if entry.tokens == 0 && entry.dynamic.is_some() && !permit.within_limit(path.as_str()) {
+				tracing::info!(route = %crate::path::Rooted(self.origin.root(), path), "namespace no longer authorized");
+				entry.dynamic = None;
+				// Dropping the namespace's token closes every source minted under it.
+				entry.live = Default::default();
 			}
 		}
 	}
@@ -1848,7 +1884,7 @@ impl Subscriber {
 						// of it, so it takes its announce slot before the decision.
 						Entry::Vacant(entry) => entry.insert(Advertisement {
 							id: None,
-							slot: std::sync::Arc::new(self.acquire_announce()?),
+							slot: std::sync::Arc::new(self.acquire_announce(&mut self.state.lock())?),
 						}),
 					};
 					let Some(advert) = self.route(params.cluster.as_ref(), peer) else {
@@ -1881,8 +1917,9 @@ impl Subscriber {
 								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
-								// A name no broadcast may have costs the peer only that namespace.
-								Err(Error::Path(err)) => {
+								// A name no broadcast may have, or one too deep beneath the session's
+								// root, costs the peer only that namespace.
+								Err(err @ (Error::Path(_) | Error::BoundsExceeded(_))) => {
 									tracing::debug!(path = ?path.as_str(), %err, "namespace refused; ignoring");
 								}
 								Err(err) => return Poll::Ready(Err(err)),
@@ -2573,10 +2610,12 @@ impl ServePublishNamespace {
 			this.buffer_error(stream, &Error::Stream(crate::StreamError::Unauthorized), &reason)?;
 			return Ok(ServeNamespaceState::Close { flush: true });
 		}
-		let existing = this.state.lock().broadcasts.get(&path).map(|entry| entry._slot.clone());
-		let slot: Option<crate::auth::Hold> = Some(match existing {
-			Some(slot) => slot,
-			None => std::sync::Arc::new(this.acquire_announce()?),
+		let slot: Option<crate::auth::Hold> = Some({
+			let mut state = this.state.lock();
+			match state.broadcasts.get(&path) {
+				Some(entry) => entry._slot.clone(),
+				None => std::sync::Arc::new(this.acquire_announce(&mut state)?),
+			}
 		});
 		let live = Box::new(LiveAnnounce {
 			path,
@@ -2962,6 +3001,7 @@ impl Subscriber {
 	/// Pair with [`Self::stop_announce`].
 	fn start_announce(&mut self, path: Path, advert: Advertised, admit: Admit) -> Result<u64, Error> {
 		let mut state = self.state.lock();
+		self.release_excluded(&mut state);
 		let (token, slot) = match admit {
 			Admit::Session(slot) => (false, slot),
 			Admit::Token(slot) => (true, slot),
@@ -2997,7 +3037,7 @@ impl Subscriber {
 		}
 		let mut route = entry.route.clone();
 		route.draining = self.draining.is_set();
-		entry.dynamic = Some(self.origin.forward(path, route.clone())?);
+		entry.dynamic = Some(self.forward(path, route.clone())?);
 		// Stored as forwarded, so `drain_route` compares against what readers see.
 		entry.route = route;
 		entry.generation += 1;
@@ -3054,7 +3094,7 @@ impl Subscriber {
 				if *newest == id {
 					entry.route = route.clone();
 					entry.route.draining = self.draining.is_set();
-					if let Some(dynamic) = &entry.dynamic {
+					if let Some((dynamic, _)) = &entry.dynamic {
 						dynamic.update(entry.route.clone())?;
 					}
 				}
@@ -3070,7 +3110,7 @@ impl Subscriber {
 				// A peer past its limits loses the session, not just this namespace.
 				let slot = match slot {
 					Some(slot) => slot,
-					None => std::sync::Arc::new(self.acquire_announce()?),
+					None => std::sync::Arc::new(self.take_announces(1)?),
 				};
 				// Outside the session's limit: held, not refused, so a wider limit can attach
 				// it while the peer still advertises it. Only a NAMESPACE entry gets here
@@ -3090,7 +3130,7 @@ impl Subscriber {
 					return Ok(());
 				}
 				// Propagates Error::Stream(StreamError::Unauthorized) if the namespace is out of scope.
-				let dynamic = self.origin.forward(&path, route.clone())?;
+				let dynamic = self.forward(&path, route.clone())?;
 
 				entry.insert(BroadcastState {
 					route: route.clone(),
@@ -3111,13 +3151,32 @@ impl Subscriber {
 	}
 
 	/// Take one slot of the session's announce cap. A peer past it loses the session.
-	fn acquire_announce(&self) -> Result<crate::session::Slot, Error> {
-		self.announces.acquire().inspect_err(|err| {
+	fn acquire_announce(&self, state: &mut State) -> Result<crate::session::Slot, Error> {
+		self.release_excluded(state);
+		self.take_announces(1)
+	}
+
+	/// Take `count` slots of the announce cap, closing the session of a peer past it. The
+	/// caller ran [`Self::release_excluded`] under the same lock.
+	fn take_announces(&self, count: usize) -> Result<crate::session::Slot, Error> {
+		self.announces.take(count).inspect_err(|err| {
 			self.session.clone().close(
 				super::error::to_session_code(&crate::SessionError::from(err)),
 				"too many announcements",
 			);
 		})
+	}
+
+	/// Land the peer's route in the origin, with a slot for each place past the first it is filed
+	/// at, as [`Self::acquire_announce`] takes for the first.
+	fn forward(
+		&self,
+		path: &Path,
+		route: crate::origin::RouteInfo,
+	) -> Result<(crate::origin::Claim, crate::session::Slot), Error> {
+		let more = self.origin.places(path).saturating_sub(1);
+		let slots = self.take_announces(more)?;
+		Ok((self.origin.forward(path, route)?, slots))
 	}
 
 	/// Release advertisement `id` of `path`, closing its sources when it was the last.
@@ -3139,7 +3198,7 @@ impl Subscriber {
 					// closes its sources (its token closes). Readers see it end only when
 					// the peer withdrew it; otherwise it goes offline.
 					let state = entry.remove();
-					if ended && let Some(dynamic) = state.dynamic {
+					if ended && let Some((dynamic, _)) = state.dynamic {
 						dynamic.ended();
 					}
 					return Ok(());
@@ -3151,7 +3210,7 @@ impl Subscriber {
 					restored.draining = state.route.draining;
 					if restored != state.route {
 						state.route = restored;
-						if let Some(dynamic) = &state.dynamic {
+						if let Some((dynamic, _)) = &state.dynamic {
 							dynamic.update(state.route.clone())?;
 						}
 					}
@@ -3195,7 +3254,7 @@ impl Subscriber {
 			return;
 		}
 		entry.route.draining = draining;
-		if let Some(dynamic) = &entry.dynamic {
+		if let Some((dynamic, _)) = &entry.dynamic {
 			let _ = dynamic.update(entry.route.clone());
 		}
 	}
@@ -3328,31 +3387,22 @@ impl RunRoute {
 		// A limit that no longer covers the namespace holds the route back as a
 		// retraction would, closing its sources. Tracks in flight end on their
 		// own gates, with `Unauthorized`.
-		let mut excluded = false;
-		while let Poll::Ready(permit) =
-			this.auth
-				.poll_permit(crate::auth::Direction::Subscribe, &mut self.epoch, waiter)
-		{
-			excluded = !permit.within_limit(path.as_str());
-		}
+		while (this.auth)
+			.poll_permit(crate::auth::Direction::Subscribe, &mut self.epoch, waiter)
+			.is_ready()
+		{}
 		// The route lives in the entry: stop_announce removing it retracts
 		// the route, and this loop ends with it.
 		let mut state = this.state.lock();
+		this.release_excluded(&mut state);
 		let Some(entry) = state.broadcasts.get_mut(path) else {
 			return Poll::Ready(None);
 		};
 		if entry.generation != self.generation {
 			return Poll::Ready(None);
 		}
-		// A namespace its own request token authorized is exempt from the limit.
-		if excluded && entry.tokens == 0 && entry.dynamic.is_some() {
-			tracing::info!(route = %crate::path::Rooted(this.origin.root(), path), "namespace no longer authorized");
-			entry.dynamic = None;
-			// Dropping the namespace's token closes every source minted under it.
-			entry.live = Default::default();
-		}
 		match &mut entry.dynamic {
-			Some(dynamic) => dynamic
+			Some((dynamic, _)) => dynamic
 				.poll_requested(waiter)
 				.map(|request| Some(request.ok_or(crate::Error::Closed))),
 			None => Poll::Ready(None),
@@ -3398,7 +3448,7 @@ impl kio::Task for RunRoute {
 					.get(path)
 					.filter(|entry| entry.generation == self.generation);
 				entry
-					.and_then(|entry| entry.dynamic.as_ref())
+					.and_then(|entry| entry.dynamic.as_ref().map(|(dynamic, _)| dynamic))
 					.map(|route| crate::model::broadcast::RequestValidity::for_source(route, request.path()))
 					.unwrap_or_else(|| {
 						crate::model::broadcast::RequestValidity::token(Some(kio::Producer::new(()).consume()))

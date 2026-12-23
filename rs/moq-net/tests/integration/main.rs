@@ -89,6 +89,7 @@ mod remove_fetch;
 mod replacement;
 mod request_caps;
 mod request_sync;
+mod rooted_depth;
 mod route_acceptance;
 mod route_audit;
 mod route_backpressure;

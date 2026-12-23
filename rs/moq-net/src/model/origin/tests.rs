@@ -805,6 +805,16 @@ async fn mount_bounds_the_named_path() {
 	announced.expect_next_active("a/b/x").await;
 	announced.assert_next_wait();
 
+	// Nor does the mount name it for a session's own listing, however its depth is counted.
+	let escaped = format!("t/{}", vec![r"d\/d"; Path::MAX_PARTS / 2 - 1].join("/"));
+	let [mounted] = &project.mounted(&Path::from_static("p1"))[..] else {
+		panic!("one mount");
+	};
+	assert!(mounted.name(&Path::from_static("t/x")).is_some());
+	for path in [deep, escaped] {
+		assert_eq!(mounted.name(&Path::new(&path).unwrap()), None, "{path}");
+	}
+
 	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
 	assert!(matches!(
 		producer.mount(over.as_str(), "t"),

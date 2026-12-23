@@ -1663,6 +1663,9 @@ impl Drop for Working {
 #[non_exhaustive]
 pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
+	///
+	/// One broader than what the peer may publish counts once for each of the prefixes beneath
+	/// it that it is held at.
 	pub announces: usize,
 
 	/// Tracks the peer's listings of its broadcasts may have us hold at once, across every
@@ -1681,7 +1684,7 @@ pub struct Limits {
 	///
 	/// A lite-07 claim may copy most of its path from another the peer holds, so a few bytes
 	/// on the wire can name a path thousands of bytes long; this bounds what those paths hold,
-	/// whatever the count.
+	/// whatever the count. A claim held at several prefixes counts the path of each.
 	pub announce_bytes: usize,
 
 	/// Bytes the newest group of every track we receive from the peer may hold in all.

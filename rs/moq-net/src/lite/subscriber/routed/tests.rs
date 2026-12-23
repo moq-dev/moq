@@ -347,8 +347,8 @@ async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
 	routed.receive(Wire::End { id: 2, lost: false }).unwrap();
 }
 
-/// What the peer sends counts against the session's announce cap, one slot per live
-/// claim, so the claims held never pass it.
+/// What the peer sends counts against the session's announce cap, one slot per claim filed
+/// at one place, so the claims held never pass it.
 #[kio::test]
 async fn claims_never_pass_the_announce_cap() {
 	let (mut subscriber, _consumer) = subscriber();
@@ -366,6 +366,83 @@ async fn claims_never_pass_the_announce_cap() {
 	routed.receive(start("b")).unwrap();
 	routed.receive(Wire::End { id: 0, lost: false }).unwrap();
 	routed.receive(start("c")).unwrap();
+}
+
+/// A permit whose limit is each of `prefixes`.
+fn limited_to(prefixes: &[&str]) -> Permit {
+	Permit::limited(
+		(prefixes.iter())
+			.map(|prefix| crate::Prefix::try_from(*prefix).unwrap())
+			.collect(),
+	)
+}
+
+/// What of the session's announce slots and bytes is taken.
+fn taken(subscriber: &Subscriber, slots: usize, bytes: usize) -> (usize, usize) {
+	(
+		slots - subscriber.announces.available(),
+		bytes - subscriber.announce_bytes.available(),
+	)
+}
+
+/// A claim takes a slot, and its path's bytes, for each place it is filed at, and one filed
+/// nowhere takes its own. A permit change moves what each takes, whichever is refiled first.
+#[kio::test]
+async fn a_claim_is_counted_at_each_place_it_is_filed() {
+	const SLOTS: usize = 5;
+	const BYTES: usize = 20;
+	let subscriber = || {
+		let (mut subscriber, consumer) = subscriber();
+		subscriber.announces = crate::session::Slots::new(SLOTS);
+		subscriber.announce_bytes = crate::session::Slots::new(BYTES);
+		(subscriber, consumer)
+	};
+	let (subscriber, _consumer) = subscriber();
+	let taken = || taken(&subscriber, SLOTS, BYTES);
+	let mut routed = asking(&subscriber, &limited_to(&["a/1", "a/2", "a/3", "b/1"]));
+	routed.receive(start("a")).unwrap();
+	assert_eq!(taken(), (3, 9));
+	routed.receive(start("b")).unwrap();
+	assert_eq!(taken(), (4, 12));
+	routed.receive(start("c/d")).unwrap();
+	assert_eq!(taken(), (5, 15));
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["a/1", "a/2", "a/3", "b/1"]);
+
+	// The places move between the claims with every slot taken, and back.
+	for _ in 0..8 {
+		routed.limit(&limited_to(&["a/1", "b/1", "b/2", "b/3"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+		routed.limit(&limited_to(&["a/1", "a/2", "a/3", "b/1"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+	}
+	routed.limit(&Permit::default()).unwrap();
+	assert_eq!(taken(), (3, 5));
+
+	for id in 0..3 {
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+	assert_eq!(taken(), (0, 0));
+
+	// Filed at more places than are left, it passes the cap, as one claim too many does.
+	routed.limit(&limited_to(&["a/1", "a/2", "a/3"])).unwrap();
+	routed.receive(start("a")).unwrap();
+	assert!(matches!(routed.receive(start("a")), Err(Error::TooManyRequests)));
+	assert_eq!(routed.cause(), Some(crate::stats::RouteClose::Other));
+}
+
+/// A claim above a prefix of the limit that is too deep beneath the session's root is filed at,
+/// and counted at, the others alone.
+#[kio::test]
+async fn a_claim_is_not_filed_too_deep_beneath_the_root() {
+	let (mut subscriber, _consumer) = subscriber();
+	subscriber.origin = subscriber.origin.scope("t", &crate::Prefixes::all()).unwrap();
+	let deep = [r"d\/d"; Path::MAX_PARTS / 2].join("/");
+	let mut routed = asking(&subscriber, &limited_to(&[&deep, "a", "b"]));
+	routed.receive(start("")).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["t/a", "t/b"]);
+	assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), (2, 2));
 }
 
 /// A limit leaves out the claims it does not admit, and a change of limit brings them
@@ -1212,7 +1289,6 @@ async fn ended_routes_and_claims_give_back_their_room() {
 		("claims", routed.claims.capacity()),
 		("served", routed.served.capacity()),
 		("batch", routed.pending.live.capacity()),
-		("slots", routed.held.capacity()),
 		("routes", routed.routes.capacity()),
 		("named", routed.named.capacity()),
 	];
@@ -1675,6 +1751,17 @@ async fn overlapping_claims_are_held_as_a_fresh_look_would() {
 			let expected: std::collections::BTreeMap<_, _> =
 				(expected.into_iter()).map(|(key, (_, held))| (key, held)).collect();
 			assert_eq!(held(&routed), expected, "exact {exact:?}");
+
+			// Each claim is counted at each place it is filed, or once while it is filed nowhere.
+			let mut counted = (0, 0);
+			for wire in routed.claims.values() {
+				counted.0 += wire.filed.len().max(1);
+				counted.1 += match wire.filed.is_empty() {
+					true => wire.path.as_ref().unwrap().len(),
+					false => wire.filed.iter().map(|at| at.len()).sum(),
+				};
+			}
+			assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), counted, "exact {exact:?}");
 		}
 	}
 }
