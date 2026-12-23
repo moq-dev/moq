@@ -761,6 +761,53 @@ impl TrackState {
 		runs
 	}
 
+	/// See [`Drops::repeats`].
+	pub(super) fn repeats(&self, groups: &ops::Range<u64>, hole: &Hole) -> bool {
+		self.data.drops.repeats(groups, hole, self.cache.pool())
+	}
+
+	/// See [`Drops::remember`].
+	pub(super) fn remember(&self, groups: ops::Range<u64>, hole: Hole) {
+		self.data.drops.remember(groups, hole, self.cache.pool());
+	}
+
+	/// The parts of `groups` a verdict of `hole` changes, see [`Drops::unnamed`]. Nothing at or
+	/// past the track's end exists to give up.
+	pub(super) fn unnamed(&self, groups: &ops::Range<u64>, hole: &Hole) -> RangeSet<u64> {
+		let end = match hole {
+			Hole::Skip => groups.end,
+			_ => groups.end.min(self.final_key().unwrap_or(u64::MAX)),
+		};
+		self.data.drops.unnamed(groups.start..end, hole, self.cache.pool())
+	}
+
+	/// Whether a copy finished the group at every key of `keys` whole, which no skip overwrites.
+	/// Stops at the first key without one.
+	pub(super) fn finished_all(&self, keys: &RangeSet<u64>) -> bool {
+		keys.iter().all(|run| {
+			let mut next = run.start;
+			for (&key, slot) in self.data.lookup.range(run.clone()) {
+				if key != next || !slot.finished_whole() {
+					return false;
+				}
+				next += 1;
+			}
+			next == run.end
+		})
+	}
+
+	/// Whether [`Self::account_dropped`] of `run` would change nothing: the arrivals account for
+	/// what of it the feed serves, the feed's drops hold it, and none of them is due to expire.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(super) fn drop_recorded(&self, run: &ops::Range<u64>) -> bool {
+		let lost = &self.data.eviction.lost;
+		let held = run.start..run.end.min(self.final_key().unwrap_or(u64::MAX));
+		let fed = run.start.max(self.tail_floor())..run.end;
+		self.data.production.arrivals.covers(fed)
+			&& (held.is_empty() || lost.not_dropped(&held).next().is_none())
+			&& !lost.is_due(self.cache.pool().now_wall(), self.arrival_grace())
+	}
+
 	/// The parts of `groups` the publisher declared skipped: a cost in the skipped runs it
 	/// overlaps, not its length.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
@@ -3175,6 +3222,7 @@ impl TrackState {
 	/// Take `key` out of the cache, along with its checked span.
 	pub(super) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.data.lookup.remove(&key)?;
+		self.data.drops.forget_last(&(key..key.saturating_add(1)));
 		self.remove_live(key);
 		self.trim_stamps(key);
 		// Even a group that bounds nothing below it was a reader's own key to judge.
@@ -5534,4 +5582,22 @@ pub(super) struct Drifting {
 	/// group landing anywhere above can move it.
 	pub(super) read: Option<u64>,
 	pub(super) own_end: bool,
+}
+
+#[cfg(all(test, feature = "async"))]
+impl Producer {
+	/// Why the track gave `key` up, if it did.
+	pub(crate) fn refusal(&self, key: u64) -> Option<Error> {
+		self.state.read().given_up(key)
+	}
+
+	/// Whether repeating `hole` on `groups` costs one comparison.
+	pub(crate) fn repeats(&self, groups: ops::Range<u64>, hole: Hole) -> bool {
+		self.state.read().repeats(&groups, &hole)
+	}
+
+	/// How many copies of `key` still arriving other streams wait on.
+	pub(crate) fn waiting_on(&self, key: u64) -> usize {
+		(self.state.read().data.copies.holds.get(&key)).map_or(0, Vec::len)
+	}
 }

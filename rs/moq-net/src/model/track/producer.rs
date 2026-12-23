@@ -193,13 +193,11 @@ impl Writer<'_> {
 						return Err(Error::Duplicate);
 					}
 					let arriving = holding.clone();
-					state
-						.data
-						.copies
-						.holds
-						.entry(info.start)
-						.or_default()
-						.push(arriving.clone());
+					let holds = state.data.copies.holds.entry(info.start).or_default();
+					match holds.iter_mut().find(|(held, _)| held.is_copy(&arriving)) {
+						Some((_, waiting)) => *waiting += 1,
+						None => holds.push((arriving.clone(), 1)),
+					}
 					let hold = Hold {
 						arriving,
 						track: self.0.downgrade(),
@@ -246,18 +244,28 @@ impl Writer<'_> {
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
-	/// whole.
+	/// whole: none for a repeat of the last verdict, which reported them.
 	pub(super) fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		if state.repeats(&groups, &Hole::Skip) {
+			return RangeSet::new();
+		}
+		// Every key is skipped or finished here already: nothing changes, so no reader wakes.
+		let left = state.unnamed(&groups, &Hole::Skip);
+		if state.finished_all(&left) {
+			state.remember(groups, Hole::Skip);
+			return left;
+		}
 		let cached = match self.1 {
 			Some(_) => {
 				let span = state.data.fills.read().answer_span(&groups);
-				state.skip_from(groups, state::Source::Answer(&span))
+				state.skip_from(groups.clone(), state::Source::Answer(&span))
 			}
-			None => state.skip_groups(groups),
+			None => state.skip_groups(groups.clone()),
 		};
+		state.remember(groups, Hole::Skip);
 		state.charge_debt();
 		let deferred = state.deferred();
 		drop(state);
@@ -276,6 +284,10 @@ impl Writer<'_> {
 			return;
 		};
 		writers.retain(|group| !state.data.lookup.get(&group.start).is_some_and(Slot::finished_whole));
+		// Dropped already: nothing changes, so no reader wakes.
+		if writers.is_empty() && state.drop_recorded(&groups) {
+			return;
+		}
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
@@ -344,18 +356,24 @@ impl Writer<'_> {
 		Ok(())
 	}
 
-	/// [`Self::give_up`]'s accounting under the track guard, returning the runs recorded and the
-	/// copies still arriving that the drop ends.
+	/// [`Self::give_up`]'s accounting under the track guard, returning the runs newly recorded and
+	/// the copies still arriving that the drop ends. Keys it would not change are left alone,
+	/// and no reader wakes when that is all of them.
 	pub(super) fn give_up_held(
-		state: &mut TrackState,
+		state: &mut kio::Mut<'_, TrackState>,
 		groups: ops::Range<u64>,
 		hole: &Hole,
 		end_open: bool,
 	) -> (RangeSet<u64>, Vec<group::Handle>) {
-		let mut left = RangeSet::new();
-		left.insert(groups.clone());
+		if state.repeats(&groups, hole) {
+			return Default::default();
+		}
+		let unnamed = state.unnamed(&groups, hole);
+		let mut left = unnamed.clone();
 		let mut open = Vec::new();
-		for (&key, slot) in state.data.lookup.range(groups) {
+		// A group still arriving may yet fail, which makes a later verdict on it news.
+		let mut settled = true;
+		for (&key, slot) in unnamed.iter().flat_map(|run| state.data.lookup.range(run.clone())) {
 			if !slot.visible {
 				continue;
 			}
@@ -375,11 +393,22 @@ impl Writer<'_> {
 				&& let Some(end) = key.checked_add(1)
 			{
 				left.remove(key..end);
+				settled &= slot.finished_whole();
 			}
 		}
 		let mut runs = RangeSet::new();
+		// Writing to the state wakes its readers.
+		if left.is_empty() {
+			if settled {
+				state.remember(groups, hole.clone());
+			}
+			return (runs, open);
+		}
 		for run in left.iter() {
 			runs.extend(state.drop_groups(run.clone(), hole.clone()).iter().cloned());
+		}
+		if settled {
+			state.remember(groups, hole.clone());
 		}
 		state.charge_debt();
 		(runs, open)

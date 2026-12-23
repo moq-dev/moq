@@ -4392,15 +4392,14 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
 		// A stream of our subscription parked on another copy stops on OLD without
 		// taking that copy over or aborting it.
-		const other = arrive(5n);
+		const other = hooks.receiveGroup(entry.track, { start: 5n, offset: 0 });
 		const parked = handStream(version);
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
 		await send(old(5n));
 		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
 		await running;
-		expect(other.group.closed.peek()).toBeUndefined();
-		other.group.finish();
-		other.read.done();
+		expect(other.closed.peek()).toBeUndefined();
+		other.finish();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();
@@ -4911,6 +4910,40 @@ test.each(
 		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), new Reader(group, undefined, version));
 		await drainReactions();
 		expect(hooks.knowsEdge(track)).toBe(true);
+	} finally {
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// Before lite-05 a publisher may reset a group's stream and serve the group again. The new stream
+// can land before the reset does, so it waits for the first and takes over. Mirrors the Rust
+// `a_group_served_again_on_lite_04_takes_over`.
+test.each(
+	[Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_04].map((v) => [versionName(v), v] as const),
+)("a group served again on %s takes over", async (_, version) => {
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe();
+	try {
+		const stream = await opened(0);
+		await stream.reading;
+		await respond(stream, version, [{ ok: new SubscribeOk({}) }]);
+		const first = handStream(version);
+		const again = handStream(version);
+		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
+		await drainReactions();
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), again.reader);
+		again.write(new Uint8Array([1, 7]));
+		again.finish();
+		await drainReactions();
+		expect(again.stopped()).toBeUndefined();
+		first.reset(StreamCode.Cancel);
+		await running;
+		const group = await track.recvGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([7]));
 	} finally {
 		track.close();
 		broadcast.close();

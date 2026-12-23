@@ -71,6 +71,8 @@ export class Tail {
 	#grace: () => Duration | undefined;
 	// Verdicts for headers still in flight. Adjacent drops with the same code cost one run.
 	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
+	// Groups whose stream arrived and has not ended, read or waiting unread, which flow control bounds.
+	readonly #carrying = new Set<bigint>();
 	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
 	#retired?: Run;
 
@@ -84,6 +86,20 @@ export class Tail {
 		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
+	}
+
+	/**
+	 * Whether a stream for group `key` arrived and has not ended, read or waiting unread. Mirrors
+	 * the Rust `Tail::carries`.
+	 */
+	carries(key: bigint): boolean {
+		return this.#carrying.has(key);
+	}
+
+	/** Count a stream refused before it was read, as every stream the publisher opens is. */
+	refuse(): void {
+		this.#streams += 1;
+		this.#bump();
 	}
 
 	/** Group streams whose header arrived, whether they finished or were reset. */
@@ -105,6 +121,8 @@ export class Tail {
 		this.#streams += 1;
 		if (this.#first === undefined || key < this.#first) this.#first = key;
 		this.#active += 1;
+		const carries = !this.#carrying.has(key);
+		if (carries) this.#carrying.add(key);
 		this.#account(key, key + 1n);
 
 		let stall!: () => void;
@@ -122,6 +140,7 @@ export class Tail {
 				if (state === "done") return;
 				if (state === "held") this.#active -= 1;
 				if (held) this.#held.delete(held);
+				if (carries) this.#carrying.delete(key);
 				state = "done";
 				this.#bump();
 			},

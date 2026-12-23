@@ -1864,6 +1864,11 @@ export class Producer {
 	#cache = new Set<CachedGroup>();
 	// The same entries by key, so a write finds a duplicate without a scan.
 	#cached = new Map<bigint, CachedGroup>();
+	// The last upstream verdict that left nothing more to record, so repeating it costs a comparison
+	// however many groups it names: every key given up as `hole` ("lost" for a drop scoped to its
+	// subscription), skipped, or finished here. Only the last one, never a history, forgotten once a
+	// run or cached group it names changes. Mirrors the Rust `Drops::last`.
+	#lastVerdict?: Run & { hole: Hole | "lost"; expires?: number };
 	// Groups a newer copy replaced while still open, for a teardown to end: the readers draining
 	// one keep it after it leaves the cache. Pruned of closed ones as it doubles. Mirrors the Rust
 	// `detach`.
@@ -2215,10 +2220,52 @@ export class Producer {
 		return true;
 	}
 
+	// The pool tick a run given up now expires at, undefined when none does. Rounded up to a quarter
+	// of the window, so runs given up together stay one entry and a run is forgotten no sooner than
+	// the window after it was given up. Mirrors the Rust `Drops::expiry`.
+	#dropExpiry(): number | undefined {
+		const pool = this.#account.pool;
+		const window = pool.expiryTicks;
+		if (window === undefined) return undefined;
+		const quarter = Math.max(1, Math.floor(window / 4));
+		return (Math.floor(pool.now() / quarter) + 1) * quarter + window;
+	}
+
+	// Whether giving `[start, end)` up as `hole` now repeats the last verdict.
+	#repeats(start: bigint, end: bigint, hole: Hole | "lost"): boolean {
+		const last = this.#lastVerdict;
+		if (!last || start < last.start || last.end < end) return false;
+		if (last.hole === "lost" || hole === "lost") return last.hole === hole;
+		const run = { start, end };
+		return sameHole({ ...last.hole, ...run }, { ...hole, ...run }) && last.expires === this.#dropExpiry();
+	}
+
+	// Forget the last verdict if it names any of `[start, end)`, which changes.
+	#forgetVerdict(start: bigint, end: bigint): void {
+		const last = this.#lastVerdict;
+		if (last && last.start < end && start < last.end) this.#lastVerdict = undefined;
+	}
+
+	// The runs in `[start, end)` an upstream drop saying `hole` now would leave as they are: they
+	// carry it already, for as long as saying it now keeps it. Mirrors the Rust `Drops::unnamed`.
+	#carrying(start: bigint, end: bigint, hole: Hole): Run[] {
+		const same: DropRun = { ...hole, start, end };
+		const held = this.#state.drops.overlapping(start, end).filter((run) => sameHole(run, same));
+		const expires = this.#dropExpiry();
+		if (expires === undefined) return held;
+		return held.flatMap((run) =>
+			this.#dropsBorn
+				.overlapping(run.start, run.end)
+				.filter((born) => born.expires >= expires)
+				.map((born) => ({ start: max(born.start, run.start), end: min(born.end, run.end) })),
+		);
+	}
+
 	// Give up `[start, end)` as `hole` says, or forget it without one, dating each run against the
 	// pool's idle window. Mirrors the Rust
 	// `TrackState::change_drops`.
 	#setDrops(start: bigint, end: bigint, hole?: Hole, source?: Run | Instant): void {
+		this.#forgetVerdict(start, end);
 		const skip = !this.#copy && hole?.reason === "skip";
 		// A drop the publisher now calls a skip is a new verdict, even below the append boundary.
 		const superseded =
@@ -2250,14 +2297,9 @@ export class Producer {
 				for (const state of [this.#state, ...this.#sinks]) state.largestGroup = "skipped";
 			}
 		}
-		const pool = this.#account.pool;
-		const window = pool.expiryTicks;
+		const expires = this.#dropExpiry();
 		if (!hole) this.#dropsBorn.set(start, end);
-		else if (window !== undefined) {
-			// Rounded up to a quarter of the window, so runs given up together stay one entry and a
-			// run is forgotten no sooner than the window after it was given up.
-			const quarter = Math.max(1, Math.floor(window / 4));
-			const expires = (Math.floor(pool.now() / quarter) + 1) * quarter + window;
+		else if (expires !== undefined) {
 			this.#dropsBorn.set(start, end, { start, end, expires, stale: hole.maxAge !== undefined });
 			this.#dropsOldest = Math.min(this.#dropsOldest ?? expires, expires);
 		}
@@ -2363,6 +2405,7 @@ export class Producer {
 			return { start, end, skipped: this.#proven ? skipped : [] };
 		});
 		if (!this.#copy) this.#trimRetired(at);
+		for (const run of runs) this.#forgetVerdict(run.start, run.end);
 		if (runs.length === 1) this.#state.drops.set(runs[0].start, runs[0].end);
 		else this.#state.drops.clear(runs);
 		this.#forgot(forgotten);
@@ -2503,6 +2546,7 @@ export class Producer {
 		hooks.receiveTrack = (producer, starts = {}) => {
 			// A new feed's answer says afresh where the live feed is.
 			producer.#wire = { starts, served: producer.#wire?.served };
+			producer.#lastVerdict = undefined;
 			producer.#copy = true;
 			producer.#placing++;
 		};
@@ -3042,6 +3086,14 @@ export class Producer {
 		return undefined;
 	}
 
+	// The cached groups starting in `[start, end)`, at the cost of those alone.
+	#cachedIn(start: bigint, end: bigint): [bigint, CachedGroup][] {
+		return this.#keys.slice(keyIndex(this.#keys, start), keyIndex(this.#keys, end)).flatMap((key) => {
+			const entry = this.#cached.get(key);
+			return entry ? [[key, entry]] : [];
+		});
+	}
+
 	// Record `[start, end)` given up as `hole` says, returning the runs recorded. A skip is final
 	// and the most authoritative verdict, so a drop never replaces one. An upstream drop (`open`)
 	// also ends the groups still arriving in it with its error, so their readers settle now
@@ -3050,23 +3102,31 @@ export class Producer {
 		// Nothing at or past the end exists to give up, and a reader would ask for it again.
 		const declared = this.#state.end.peek()?.at;
 		if (hole.reason !== "skip" && declared !== undefined) end = min(end, finalKey(declared));
-		if (start >= end) return [];
+		if (start >= end || (open && this.#repeats(start, end, hole))) return [];
 		const skipped =
 			hole.reason === "skip"
 				? []
 				: this.#state.drops.overlapping(start, end).filter((run) => run.reason === "skip");
 		let runs = runGaps(skipped, start, end);
+		// An upstream drop the runs already carry says nothing new either, so no reader wakes.
+		if (open) runs = subtractRuns(runs, this.#carrying(start, end, hole));
 		const arriving: GroupProducer[] = [];
+		// A group still arriving may yet fail, which makes a later verdict on it news.
+		let settled = open !== undefined;
 		if (open && hole.reason !== "skip") {
-			for (const [key, entry] of this.#cached) {
+			// Only the cached groups the drop newly names.
+			for (const [key, entry] of runs.flatMap((run) => this.#cachedIn(run.start, run.end))) {
 				const closed = entry.group.closed.peek();
-				if (key < start || key >= end || closed instanceof Error) continue;
+				if (closed instanceof Error) continue;
 				// A final drop ends a group still arriving, but one that finished here stays whole, as a
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a
 				// group arriving too, which another subscription sharing the copy may be delivering.
 				if (open === "abort" && hole.maxAge === undefined && closed === undefined) arriving.push(entry.group);
-				else runs = removeRun(runs, key, key + 1n);
+				else {
+					runs = removeRun(runs, key, key + 1n);
+					if (closed === undefined) settled = false;
+				}
 			}
 		}
 		// A fill no longer owes what the track gave up for good. A stale verdict settles only
@@ -3080,6 +3140,7 @@ export class Producer {
 		this.#owe();
 		// Giving up the last keys below the end reaches it, as writing them would.
 		this.#endLargest();
+		if (settled) this.#lastVerdict = { start, end, hole, expires: this.#dropExpiry() };
 		return runs;
 	}
 
@@ -3090,15 +3151,20 @@ export class Producer {
 	// wants one asks a fill, which another request or route may answer. Mirrors the Rust
 	// `Producer::drop_received`.
 	#lose(start: bigint, end: bigint): void {
-		if (start >= end || this.#state.closed.peek() !== undefined) return;
-		for (const [key, entry] of this.#cached) {
-			if (key < start || key >= end || entry.fetched) continue;
-			if (entry.group.closed.peek() === undefined)
-				hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
+		if (start >= end || this.#state.closed.peek() !== undefined || this.#repeats(start, end, "lost")) return;
+		let aborted = false;
+		for (const [, entry] of this.#cachedIn(start, end)) {
+			if (entry.fetched || entry.group.closed.peek() !== undefined) continue;
+			hooks.abortGroup(entry.group, new StreamError(StreamCode.Cancel));
+			aborted = true;
 		}
 		// Nothing at or past the end exists to ask for.
 		const declared = this.#state.end.peek()?.at;
 		const lost = declared === undefined ? end : min(end, finalKey(declared));
+		// Dropped already: nothing changes, so no reader wakes.
+		const gaps = start < lost ? runGaps(this.#wire?.dropped ?? [], start, lost) : [];
+		this.#lastVerdict = { start, end, hole: "lost" };
+		if (!aborted && gaps.length === 0 && this.#arrivals.covers(start, end)) return;
 		if (this.#wire && start < lost) {
 			this.#wire.dropped ??= [];
 			const dropped = this.#wire.dropped;
@@ -3763,6 +3829,7 @@ export class Producer {
 		const key = entry.group.start;
 		if (this.#cached.get(key) === entry) {
 			this.#cached.delete(key);
+			this.#forgetVerdict(key, key + 1n);
 			this.#state.failedLive.delete(key);
 			sortedRemove(this.#keys, key);
 			this.#removeHeldStamp(key);
@@ -4058,6 +4125,7 @@ export class Producer {
 		});
 		this.#cache.add(entry);
 		this.#cached.set(group.start, entry);
+		this.#forgetVerdict(group.start, group.start + 1n);
 		sortedInsert(this.#keys, group.start);
 		// Held again, so it is no longer gone.
 		const gone = lowerBound(this.#departed, key);
@@ -4344,7 +4412,8 @@ export class Producer {
 		}
 	}
 
-	// Skip any `[start, end)`, returning the cached keys it left alone. A skip from a publisher's
+	// Skip any `[start, end)`, returning the cached keys it left alone, none for a repeat of the last
+	// upstream verdict, which reported them. A skip from a publisher's
 	// `Requests` or from upstream (`supersede`) supersedes a copy that has not finished the original
 	// group, open or aborted, as the publisher retracting it mid-group leaves it; only a finished
 	// copy contradicts it, which a subscriber reports. A group end's inner starts leave every cached
@@ -4352,10 +4421,10 @@ export class Producer {
 	#skipReceived(start: bigint, end: bigint, source: "answer" | "received" | Instant): Run[] {
 		const supersede = typeof source === "string";
 		if (this.#state.closed.peek() !== undefined) return [];
+		if (source === "received" && this.#repeats(start, end, skipHole())) return [];
 		const cached: Run[] = [];
 		const superseded: CachedGroup[] = [];
-		for (const [key, entry] of this.#cached) {
-			if (key < start || key >= end) continue;
+		for (const [key, entry] of this.#cachedIn(start, end)) {
 			// This port marks no copy closed at a transport bound, so any clean close is a finish.
 			if (supersede && entry.group.closed.peek() !== null) superseded.push(entry);
 			else insertRun(cached, key, key + 1n);
@@ -4369,6 +4438,7 @@ export class Producer {
 		}
 		const span = source === "answer" ? this.#fills.answerSpan(start, end) : undefined;
 		this.#skipGaps(cached, start, end, source instanceof Instant ? source : span);
+		if (source === "received") this.#lastVerdict = { start, end, hole: skipHole(), expires: this.#dropExpiry() };
 		return cached;
 	}
 

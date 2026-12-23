@@ -3342,6 +3342,12 @@ impl Lost {
 		}
 	}
 
+	/// Whether [`Self::expire`] has something to forget.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(super) fn is_due(&self, now: crate::clock::Instant, grace: Duration) -> bool {
+		(self.order.front()).is_some_and(|(at, _)| now.duration_since(*at) >= grace)
+	}
+
 	/// Forget what was lost a full `grace` ago.
 	pub fn expire(&mut self, now: crate::clock::Instant, grace: Duration) {
 		while let Some((at, _)) = self.order.front() {

@@ -503,6 +503,20 @@ impl TrackEntry {
 		(parked.consume(), ticket)
 	}
 
+	/// Refuse a stream whose group this subscription already carries, since the publisher opens
+	/// one per group on a subscription. Another subscription's, such as a recovery's or another
+	/// route's, may still take the group over (see [`Duplicate`]). So may one before lite-05,
+	/// whose publisher may reset a group's stream and serve the group again, the reset landing last.
+	fn refuse_duplicate(&self, hdr: &lite::Group, version: Version) -> Result<(), Error> {
+		if !version.has_track_stream() || !self.tail.read().carries(hdr.key) {
+			return Ok(());
+		}
+		if let Ok(mut tail) = self.tail.write() {
+			tail.refuse();
+		}
+		Err(Error::Duplicate)
+	}
+
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::clock::Instant) {
 		let waiting = match &self.parked {
@@ -1791,12 +1805,17 @@ impl GroupRecv {
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
-		self.unspanned = Some((hdr.subscribe, hdr.key));
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
 		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
 			let mut subs = self.subscriber.subscribes.lock();
-			match subs.get_mut(&hdr.subscribe) {
+			let entry = subs.get_mut(&hdr.subscribe);
+			if let Some(entry) = &entry {
+				entry.refuse_duplicate(&hdr, self.subscriber.version)?;
+			}
+			// Only the stream carrying the group answers for its span.
+			self.unspanned = Some((hdr.subscribe, hdr.key));
+			match entry {
 				Some(entry) if !entry.is_ready() => {
 					self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
 					self.reader.set_priority(crate::priority::RECV_PARKED);

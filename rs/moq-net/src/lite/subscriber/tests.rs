@@ -5401,9 +5401,10 @@ async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
 		"the arriving group is skipped, the finished one kept"
 	);
 	assert_eq!(first.read_frame().await.unwrap().unwrap().payload.as_ref(), b"1");
-	// The contradiction the warning names: a skip of the finished group keeps it.
+	// The contradiction the warning names: a skip of the finished group keeps it. Wider than the
+	// last, as a repeat reports nothing.
 	assert_eq!(
-		producer.skip_received(1..3).iter().cloned().collect::<Vec<_>>(),
+		producer.skip_received(0..3).iter().cloned().collect::<Vec<_>>(),
 		vec![1..2]
 	);
 }
@@ -10803,4 +10804,5 @@ mod accounting;
 mod announce_model;
 mod judging_model;
 mod relay_model;
+mod repeats;
 mod tail_model;

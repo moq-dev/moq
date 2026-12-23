@@ -3869,6 +3869,15 @@ export class Subscriber {
 			stream.stop(overtaken);
 			return;
 		}
+		// The publisher opens one stream per group on a subscription, so a second waits for nothing.
+		// Another subscription's, such as a recovery's or another route's, may still take the group
+		// over, below. So may one before lite-05, whose publisher may reset a group's stream and serve
+		// the group again, the reset landing last. Mirrors the Rust `TrackEntry::refuse_duplicate`.
+		if (hasTrackStream(this.version) && tail.carries(group.key)) {
+			tail.refuse();
+			stream.stop(new Error(`duplicate group: key=${group.key}`));
+			return;
+		}
 		const feed = feedEnded ? [feedEnded] : [];
 		let read: GroupRead | undefined;
 		const stopped = new Once<"ended">();
