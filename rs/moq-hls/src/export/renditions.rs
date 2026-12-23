@@ -625,6 +625,8 @@ impl Producer {
 
 	/// Whether any included rendition can be listed, once the catalog and all enabled
 	/// bindings have answered. No media track is needed to advertise a lazy rendition.
+	///
+	/// Wakes `waiter` once the answer may change, even when ready.
 	pub(super) fn poll_included(&self, waiter: &kio::Waiter) -> Poll<bool> {
 		let mut settled = Poll::Pending;
 		let _ = self.state.poll_ref(waiter, |current| {
@@ -639,8 +641,8 @@ impl Producer {
 				}
 			}
 			settled = Poll::Ready(listable);
-			// An empty catalog is settled, but a new variant can end the wait for an offline sibling.
-			if listable { Poll::Ready(()) } else { Poll::Pending }
+			// The next catalog can add a variant or disable one, so keep waiting on it.
+			Poll::<()>::Pending
 		});
 		settled
 	}
@@ -1008,8 +1010,14 @@ impl Consumer {
 		}
 		match self
 			.state
-			.poll(waiter, |current| next_event(&current.renditions, &self.seen))
-		{
+			.poll(waiter, |current| match next_change(&current.renditions, &self.seen) {
+				Some(Change::Added(rendition)) => Poll::Ready(Event::Added(rendition.clone())),
+				Some(Change::Removed((kind, name))) => Poll::Ready(Event::Removed {
+					kind: *kind,
+					name: name.clone(),
+				}),
+				None => Poll::Pending,
+			}) {
 			Poll::Ready(Ok(event)) => Poll::Ready(Ok(Some(event))),
 			Poll::Ready(Err(state)) => Poll::Ready(match &state.finished {
 				Some(result) => result.clone().map(|()| None),
@@ -1020,29 +1028,42 @@ impl Consumer {
 	}
 }
 
-/// The single next event that reconciles `seen` toward `current`: removals (including the
-/// remove half of a reconfigure) before additions. `Pending` once they match.
-fn next_event(current: &BTreeMap<Key, Arc<Rendition>>, seen: &BTreeMap<Key, Arc<Rendition>>) -> Poll<Event> {
-	for (key, rendition) in seen {
-		match current.get(key) {
-			Some(current) if Arc::ptr_eq(current, rendition) => {}
-			// Missing, or replaced by a reconfigure: report the old one gone. The replacement
-			// (if any) is reported as an add on a later call, once this removal clears `seen`.
-			_ => {
-				return Poll::Ready(Event::Removed {
-					kind: key.0,
-					name: key.1.clone(),
-				});
-			}
-		}
-	}
-	for (key, rendition) in current {
-		if !seen.contains_key(key) {
-			return Poll::Ready(Event::Added(rendition.clone()));
-		}
-	}
-	Poll::Pending
+/// One difference between a cursor's set and the broadcast's.
+#[derive(Debug, PartialEq, Eq)]
+enum Change<'a, T> {
+	Added(&'a Arc<T>),
+	Removed(&'a Key),
 }
+
+/// The single next change that reconciles `seen` toward `current`: removals (including the
+/// remove half of a reconfigure) before additions. `None` once they match.
+///
+/// Walks both in key order, where entries that match cost a pointer comparison rather than one of
+/// their names.
+fn next_change<'a, T>(current: &'a BTreeMap<Key, Arc<T>>, seen: &'a BTreeMap<Key, Arc<T>>) -> Option<Change<'a, T>> {
+	let mut current = current.iter().peekable();
+	let mut added = None;
+	for (key, rendition) in seen {
+		loop {
+			let next = match current.peek() {
+				Some((_, next)) if Arc::ptr_eq(next, rendition) => break,
+				Some(&(listed, next)) if listed < key => next,
+				// Missing, or replaced by a reconfigure: report the old one gone. The replacement
+				// (if any) is reported as an add on a later call, once this removal clears `seen`.
+				_ => return Some(Change::Removed(key)),
+			};
+			added.get_or_insert(next);
+			current.next();
+		}
+		current.next();
+	}
+	added
+		.or_else(|| current.next().map(|(_, rendition)| rendition))
+		.map(Change::Added)
+}
+
+#[cfg(test)]
+mod change_test;
 
 #[cfg(test)]
 mod model;

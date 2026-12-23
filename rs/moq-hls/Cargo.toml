@@ -84,6 +84,11 @@ path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
 
 [[bench]]
+name = "catalog_limits"
+harness = false
+required-features = ["server"]
+
+[[bench]]
 name = "include"
 harness = false
 required-features = ["server"]

@@ -6,7 +6,8 @@ use super::*;
 async fn a_keyframe_sent_ahead_keeps_the_old_audio_rate() {
 	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
 	export.next().await.unwrap().unwrap();
-	let pid = export.program.tracks["video"].pid;
+	let video = export.program.names.get("video").unwrap().clone();
+	let pid = export.program.tracks[&video].pid;
 	let rate = Some(2_000_000);
 	export.program.mux_rate = rate;
 	export.program.handoff = RateHandoff::Draining {
@@ -18,7 +19,7 @@ async fn a_keyframe_sent_ahead_keeps_the_old_audio_rate() {
 		export.program.psi_due = true;
 		export
 			.push_unit(
-				"video",
+				&video,
 				pid,
 				Timestamp::from_millis(decode).unwrap(),
 				Vec::new(),
@@ -47,7 +48,7 @@ fn the_audio_floor_fits_a_keyframes_packets() {
 		let mut catalog = Catalog::<catalog::Ext>::default();
 		catalog.audio.renditions.insert("audio".into(), config.clone());
 		let kind = audio_kind(&config, "audio").unwrap();
-		let floor = AudioFloor::new(0, &catalog);
+		let floor = AudioFloor::new(0, &catalog, &mut Names::default());
 		for frame in 1..1_000 {
 			let unit = PesUnit {
 				pid: 0x100,
@@ -102,4 +103,24 @@ async fn a_new_source_keeps_the_resolved_bound() {
 	assert_eq!(configure(&config), Some(6), "level 3.0 holds six pictures of this size");
 	(config.coded_width, config.coded_height) = (None, None);
 	assert_eq!(configure(&config), Some(6));
+}
+
+/// The PIDs before the tables follow the renditions' names, however many snapshots listed them.
+#[tokio::test(start_paused = true)]
+async fn pids_do_not_follow_the_order_renditions_were_listed() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let _catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let source = crate::source::announced(&broadcast.consume()).await;
+	let mut export = super::super::export_test::open_export(source, Duration::ZERO)
+		.await
+		.unwrap();
+	let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+	config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+	let mut catalog = Catalog::default();
+	for name in ["b", "a"] {
+		catalog.audio.renditions.insert(name.into(), config.clone());
+		export.update_catalog(catalog.clone()).unwrap();
+	}
+	let pid = |name| export.program.tracks[export.program.names.get(name).unwrap()].pid;
+	assert_eq!((pid("a"), pid("b")), (FIRST_ES_PID, FIRST_ES_PID + 1));
 }

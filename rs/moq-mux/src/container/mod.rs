@@ -26,6 +26,7 @@ mod group;
 mod input;
 mod join;
 mod lang;
+mod name;
 mod producer;
 mod source;
 #[cfg(test)]

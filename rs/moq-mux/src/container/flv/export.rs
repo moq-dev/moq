@@ -173,7 +173,7 @@ pub struct Export<S: Stream> {
 	/// The latest catalog, where a track that ended after the header finds a rendition to
 	/// continue on.
 	listed: Catalog,
-	disabled: crate::container::auto::Disabled,
+	disabled: crate::container::auto::Disabled<String>,
 	/// Renditions a track left after theirs ended, never picked again while still listed.
 	replaced: std::collections::HashSet<String>,
 	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
@@ -347,7 +347,7 @@ impl FlvTrack {
 
 	/// Whether the track ended with nothing yet to continue it, or `None` where it owes the output
 	/// nothing. A failed track keeps waiting for a rendition to continue it.
-	fn ended(&self, disabled: &crate::container::auto::Disabled) -> Option<bool> {
+	fn ended(&self, disabled: &crate::container::auto::Disabled<String>) -> Option<bool> {
 		match self.read {
 			_ if disabled.contains(&self.name) => None,
 			Read::Omitted => None,
@@ -1025,7 +1025,8 @@ impl<S: Stream> Export<S> {
 
 	fn update_catalog(&mut self, mut catalog: Catalog) -> crate::Result<()> {
 		let tracks = self.video.iter().chain(&self.audio);
-		(self.disabled).update(&catalog, |name| tracks.clone().any(|track| track.name == name));
+		let held = |name: &String| tracks.clone().any(|track| track.name == *name);
+		self.disabled.update(&catalog, held, str::to_owned);
 		self.source.retain_selectable(&mut catalog);
 
 		// A single-track FLV stream binds one rendition of each kind; multitrack

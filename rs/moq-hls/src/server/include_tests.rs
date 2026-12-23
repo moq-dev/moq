@@ -198,6 +198,37 @@ async fn the_first_master_waits_for_every_included_binding() {
 	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
 }
 
+/// An include that settled before is waited on again once its catalog adds an unresolved rung.
+#[tokio::test(start_paused = true)]
+async fn a_later_master_waits_for_a_rung_an_include_added() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let _parent = publish(&origin, "room/live", &Identity::random(), &value);
+	let mut value = catalog();
+	let mut child = publish(&origin, "room/ladder", &Identity::random(), &value);
+	let other = origin.claim("room/other", Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+
+	let mut added = value.video.renditions["same"].clone();
+	added.broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	value.video.renditions.insert("added".into(), added);
+	child.catalog.update(&value, Timestamp::from_secs(1).unwrap()).unwrap();
+	let binding = other.requested().await.unwrap();
+	let mut later = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
+	assert!(futures::poll!(&mut later).is_pending());
+	binding.serve(moq_net::broadcast::Info::new().produce());
+	let start = kio::clock::now();
+	let (status, body) = later.await;
+	assert!(start.elapsed() < READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("include/rung%2Fa/video/added/"), "{body}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_offline_include_waits_only_when_it_could_supply_the_first_variant() {
 	for own in [false, true] {

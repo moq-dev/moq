@@ -10,6 +10,9 @@ use moq_mux::catalog::hang::Catalog;
 
 use super::{Kind, Rendition, driver, master, renditions};
 
+mod settling;
+use settling::Settling;
+
 #[derive(Clone)]
 pub(super) struct Producer {
 	state: kio::Producer<State>,
@@ -55,11 +58,13 @@ struct Context {
 #[derive(Default)]
 struct State {
 	entries: BTreeMap<String, Entry>,
+	settling: Settling,
 }
 
 struct Entry {
 	reference: Include,
 	current: kio::Producer<Current>,
+	settling: kio::TaskKey,
 	_owner: Option<driver::Owner>,
 }
 
@@ -122,21 +127,27 @@ impl Producer {
 		{
 			*root = catalog.sync;
 		}
-		state
-			.entries
-			.retain(|id, entry| catalog.include.get(id) == Some(&entry.reference));
+		let State { entries, settling } = &mut *state;
+		entries.retain(|id, entry| {
+			let kept = catalog.include.get(id) == Some(&entry.reference);
+			if !kept {
+				settling.remove(entry.settling);
+			}
+			kept
+		});
 		for (id, reference) in &catalog.include {
-			if state.entries.contains_key(id) || !master::is_path_segment(id) {
+			if entries.contains_key(id) || !master::is_path_segment(id) {
 				continue;
 			}
 			let (current, owner) = self
 				.context
 				.follow(source, reference)
 				.unwrap_or_else(|err| (kio::Producer::new(Current::Failed(err)), None));
-			state.entries.insert(
+			entries.insert(
 				id.clone(),
 				Entry {
 					reference: reference.clone(),
+					settling: settling.insert(current.clone()),
 					current,
 					_owner: owner,
 				},
@@ -149,37 +160,18 @@ impl Producer {
 	/// state closed and cannot re-add entries or spawn follow tasks.
 	pub fn clear(&self) {
 		if let Ok(mut state) = self.state.write() {
-			state.entries.clear();
+			*state = State::default();
 			state.close();
 		}
 		let _ = self.context.root.close();
 	}
 
 	/// Whether the root declares any includes, once all of them have settled.
-	pub fn poll_advertised(&self, waiter: &kio::Waiter, mut listable: bool) -> Poll<bool> {
+	pub fn poll_advertised(&self, waiter: &kio::Waiter, listable: bool) -> Poll<bool> {
 		self.state
 			.poll_ref(waiter, |state| {
-				let mut offline = false;
-				let mut pending = false;
-				for entry in state.entries.values() {
-					let _ = entry.current.poll_ref(waiter, |current| {
-						match &**current {
-							Current::Pending => pending = true,
-							Current::Unannounced | Current::Offline => offline = true,
-							Current::Failed(_) => return Poll::Ready(()),
-							Current::Online(identity) => match identity.renditions.poll_included(waiter) {
-								Poll::Pending => pending = true,
-								Poll::Ready(listed) => {
-									listable |= listed;
-									return Poll::Ready(());
-								}
-							},
-						}
-						// A new identity can replace a pending catalog or supply the only variant.
-						Poll::Pending
-					});
-				}
-				if pending || (offline && !listable) {
+				let settled = state.settling.poll(waiter);
+				if settled.pending > 0 || (settled.offline > 0 && !listable && settled.listable == 0) {
 					Poll::Pending
 				} else {
 					Poll::Ready(!state.entries.is_empty())

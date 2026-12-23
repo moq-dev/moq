@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
 - `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
 
+### Changed
+
+- The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.
+
 ### Fixed
 
 - `moq export archive` percent-encodes uppercase letters and a trailing dot or space in recording folder names, so every broadcast path has a folder of its own on any store, and logs each recording's replay URL. A path with either starts a new folder after upgrading; older recordings replay from their old one.

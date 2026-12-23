@@ -1,6 +1,8 @@
 //! What an export reads off the source catalog to run behind it and to judge its tracks.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
+use std::ops::Deref;
 use std::time::Duration;
 
 use crate::catalog::hang::{Catalog, CatalogExt};
@@ -27,27 +29,31 @@ pub(crate) fn delay(
 }
 
 /// The renditions the catalog last listed as disabled, which may write nothing: those of the newest
-/// snapshot, and the ones the export still has a track on.
+/// snapshot, and the ones the export still has a track on. Kept by whatever `K` the export names
+/// its tracks by, as this is asked on every poll.
 #[derive(Default)]
-pub(crate) struct Disabled(HashSet<String>);
+pub(crate) struct Disabled<K>(HashSet<K>);
 
-impl Disabled {
+impl<K: Eq + Hash + Deref<Target = str>> Disabled<K> {
 	/// Follow a snapshot, before its disabled renditions are dropped. One no longer listed stays as
 	/// it was while the export has a track on it (`held`), since a publisher retires a rendition as
 	/// its track ends.
-	pub fn update<E: CatalogExt>(&mut self, catalog: &Catalog<E>, held: impl Fn(&str) -> bool) {
-		self.0.retain(|name| held(name));
-		let video = (catalog.video.renditions.iter()).map(|(name, config)| (name, config.enabled));
-		let audio = (catalog.audio.renditions.iter()).map(|(name, config)| (name, config.enabled));
-		for (name, enabled) in video.chain(audio) {
-			match enabled {
-				true => self.0.remove(name),
-				false => self.0.insert(name.clone()),
-			};
-		}
+	pub fn update<E: CatalogExt>(
+		&mut self,
+		catalog: &Catalog<E>,
+		held: impl Fn(&K) -> bool,
+		mut key: impl FnMut(&str) -> K,
+	) {
+		let video = (catalog.video.renditions.iter()).map(|(name, config)| (name.as_str(), config.enabled));
+		let audio = (catalog.audio.renditions.iter()).map(|(name, config)| (name.as_str(), config.enabled));
+		let listed: BTreeMap<&str, bool> = video.chain(audio).collect();
+		self.0
+			.retain(|name| held(name) && listed.get(&**name).is_none_or(|enabled| !enabled));
+		let disabled = listed.into_iter().filter(|(_, enabled)| !enabled);
+		self.0.extend(disabled.map(|(name, _)| key(name)));
 	}
 
-	pub fn contains(&self, name: &str) -> bool {
+	pub fn contains(&self, name: &K) -> bool {
 		self.0.contains(name)
 	}
 }

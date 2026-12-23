@@ -7,7 +7,7 @@
 //! publisher identity it lists, by its token (`@<token>/<kind>/<rendition>/media.m3u8`), with the
 //! rendition name percent-encoded as one segment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -196,6 +196,40 @@ pub(crate) fn render_live(video: &[VideoVariant], audio: &[LiveAudio]) -> String
 	render_inner(video, audio.iter().map(|audio| (&audio.variant, audio.lang.as_deref())))
 }
 
+/// The `NAME`s an audio group uses, which must differ. A label already taken gains the fewest `~`
+/// that make it unique.
+///
+/// Labels with the same text before their trailing `~` take each other's names, so they are kept
+/// as that text and a count of `~`.
+#[derive(Default)]
+struct Labels {
+	/// For each text, a count at or past each one taken, followed until one is free.
+	taken: BTreeMap<String, HashMap<usize, usize>>,
+}
+
+impl Labels {
+	fn unique(&mut self, mut label: String) -> String {
+		let text = label.trim_end_matches('~').len();
+		let count = label.len() - text;
+		label.truncate(text);
+		if !self.taken.contains_key(&label) {
+			self.taken.insert(label.clone(), HashMap::new());
+		}
+		let taken = self.taken.get_mut(&label).expect("inserted above");
+		let mut free = count;
+		while let Some(&next) = taken.get(&free) {
+			free = next;
+		}
+		// Point every count passed at the next one to try, so no later label walks them again.
+		let mut passed = count;
+		while let Some(next) = taken.insert(passed, free + 1) {
+			passed = next;
+		}
+		label.extend(std::iter::repeat_n('~', free));
+		label
+	}
+}
+
 fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a>> + Clone) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
@@ -205,8 +239,7 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 
 	let audio_groups = group_audio(audio.clone());
 	for group in &audio_groups {
-		let mut names = std::collections::BTreeSet::new();
-		let mut next_suffix = BTreeMap::new();
+		let mut labels = Labels::default();
 		let mut languages = std::collections::BTreeSet::new();
 		for (index, &(variant, lang)) in group.variants.iter().enumerate() {
 			// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
@@ -218,20 +251,12 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 				"NO"
 			};
 			let default = if index == 0 { "YES" } else { "NO" };
-			let base = if variant.name.trim().is_empty() {
+			let label = if variant.name.trim().is_empty() {
 				"Audio".to_owned()
 			} else {
 				quoted_string(&variant.name)
 			};
-			// Resume after this label's last match, skipping literal names like "Audio~".
-			let suffix = next_suffix.entry(base.clone()).or_insert(0);
-			let mut name = base;
-			name.extend(std::iter::repeat_n('~', *suffix));
-			while !names.insert(name.clone()) {
-				name.push('~');
-				*suffix += 1;
-			}
-			*suffix += 1;
+			let name = labels.unique(label);
 			let _ = write!(
 				out,
 				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{name}\",DEFAULT={default},AUTOSELECT={autoselect}",
@@ -269,6 +294,9 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 
 	out
 }
+
+#[cfg(test)]
+mod label_test;
 
 #[cfg(test)]
 mod tests {

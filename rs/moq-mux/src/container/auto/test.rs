@@ -223,16 +223,17 @@ fn a_disabled_rendition_stays_so_until_listed_enabled() {
 	config.enabled = false;
 	catalog.video.renditions.insert("live".to_string(), config);
 
-	let mut disabled = super::Disabled::default();
-	disabled.update(&catalog, |_| true);
-	assert!(disabled.contains("live"));
+	let live = "live".to_string();
+	let mut disabled = super::Disabled::<String>::default();
+	disabled.update(&catalog, |_| true, str::to_owned);
+	assert!(disabled.contains(&live));
 	let config = catalog.video.renditions.remove("live").unwrap();
-	disabled.update(&catalog, |_| true);
-	assert!(disabled.contains("live"), "retired as its track ended");
-	disabled.update(&catalog, |_| false);
-	assert!(!disabled.contains("live"), "forgotten with its track");
+	disabled.update(&catalog, |_| true, str::to_owned);
+	assert!(disabled.contains(&live), "retired as its track ended");
+	disabled.update(&catalog, |_| false, str::to_owned);
+	assert!(!disabled.contains(&live), "forgotten with its track");
 	catalog.video.renditions.insert("live".to_string(), config);
 	catalog.video.renditions.get_mut("live").unwrap().enabled = true;
-	disabled.update(&catalog, |_| true);
-	assert!(!disabled.contains("live"));
+	disabled.update(&catalog, |_| true, str::to_owned);
+	assert!(!disabled.contains(&live));
 }

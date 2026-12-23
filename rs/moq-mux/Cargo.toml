@@ -94,6 +94,10 @@ name = "catalog"
 harness = false
 
 [[bench]]
+name = "catalog_limits"
+harness = false
+
+[[bench]]
 name = "ts_schedule"
 harness = false
 
