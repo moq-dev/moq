@@ -1,9 +1,15 @@
 //! Solicited viewer feedback, carried on an echo broadcast.
+//!
+//! Deprecated: `.echo` broadcasts are replaced by `hang::feedback` over `LISTEN`/`PUBLISH` in 0.23.0,
+//! which keeps the snapshot types under that name. They warn only here, since the replacement does
+//! not exist yet and other APIs still return them.
 use crate::snapshot::{Millis, Number, is_zero};
 use crate::stats::Transport;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 /// One cumulative viewer report, keyed by the catalog's rendition IDs.
+///
+/// Deprecated: 0.23.0 renames this to `hang::feedback::Snapshot`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: serde::de::DeserializeOwned + Default"))]
@@ -21,6 +27,8 @@ pub struct Snapshot<E = ()> {
 }
 
 /// Cumulative counters and latest playout measurements for one rendition.
+///
+/// Deprecated: 0.23.0 renames this to `hang::feedback::Rendition`.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -64,6 +72,8 @@ pub struct Rendition {
 }
 
 /// The newest received media timestamp paired with its arrival wall time.
+///
+/// Deprecated: 0.23.0 renames this to `hang::feedback::Arrival`.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -84,10 +94,15 @@ impl Arrival {
 }
 
 /// The suffix identifying viewer feedback broadcasts at announce time.
+#[deprecated(note = "Replaced by `hang::feedback` over `LISTEN`/`PUBLISH` in 0.23.0.")]
 pub const SUFFIX: &str = ".echo";
 /// The snapshot track carried by an echo broadcast.
+///
+/// Deprecated: 0.23.0 renames this to `hang::feedback::TRACK`.
 pub const TRACK: &str = "feedback.json";
 /// Whether a broadcast path identifies viewer feedback rather than playable media.
+#[deprecated(note = "Replaced by `hang::feedback` over `LISTEN`/`PUBLISH` in 0.23.0.")]
 pub fn is_echo(path: &moq_net::Path) -> bool {
+	#[expect(deprecated, reason = "one deprecated API of the echo broadcast built on another")]
 	path.as_str().ends_with(SUFFIX)
 }

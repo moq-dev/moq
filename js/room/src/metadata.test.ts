@@ -246,8 +246,8 @@ test("replacing the active broadcast with the same catalog drops old metadata an
 			reader,
 			chat,
 			update(name: string, video: boolean) {
-				user.update({ name }, Json.next(userTrack, Net.Time.Timestamp.now()));
-				preview.update({ info: { video } }, Json.next(previewTrack, Net.Time.Timestamp.now()));
+				user.update({ name }, userTrack.atOrAfter(Net.Time.Timestamp.now()));
+				preview.update({ info: { video } }, previewTrack.atOrAfter(Net.Time.Timestamp.now()));
 			},
 			close() {
 				chat.close();

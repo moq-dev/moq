@@ -62,7 +62,11 @@ const BaseSchema = z.looseObject({
 	sync: z.optional(TimelineSchema),
 	/** The broadcast's stats track. */
 	stats: z.optional(StatsSchema),
-	/** Where viewers may publish feedback to the broadcast. */
+	/**
+	 * Where viewers may publish feedback to the broadcast.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+	 */
 	echo: z.optional(EchoSchema),
 	/** The caption and subtitle renditions. */
 	text: z.optional(TextSchema),

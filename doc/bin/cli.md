@@ -187,7 +187,7 @@ moq --connect https://relay.example.com/anon --broadcast event-replay.hang \
     import archive s3://recordings/event/@<token>
 ```
 
-Each publisher run records under `<broadcast>/@<token>` (logged at start).
+Each publisher run records under `<broadcast>/@<token>`, with uppercase letters in `<broadcast>` percent-encoded. Its replay URL is logged at start: pass that to `import archive`.
 
 ## Multiple stages
 
@@ -237,7 +237,7 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 
 ## Reports and feedback
 
-Publish per-rendition stats and solicit viewer feedback over MoQ ([Stats](/concept/stats#media-reports)). With `--echo-path`, viewers need publish access under that path. `capture` also needs subscribe access there, so it can cap its encoders to the receive rate of a sole reporting player; a second reporter, a stale rate, or a departure releases the cap. Other imports only solicit feedback.
+Publish per-rendition stats and solicit viewer feedback over MoQ ([Stats](/concept/stats#media-reports)). With `--echo-path`, viewers need publish access under that path. `--echo-path`, `--echo`, and `export echo` are deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 
 ```bash
 moq ... --broadcast event import --report --echo-path viewers ts < feed.ts

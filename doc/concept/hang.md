@@ -42,7 +42,7 @@ Key catalog features:
 - **Sync (`sync.interval` & `sync.clock`)**: `sync.interval` declares the broadcast's longest GOP so [HLS/DASH export](/bin/hls) can align segments across renditions. Pass your encoder's GOP as a hint and Rust publishers declare it in the first catalog instead of measuring it. `sync.clock` maps PTS zero to wall time so independent sibling broadcasts (such as multi-camera setups) can align on one clock.
 - **Timing hints (`jitter`, `delay`)**: how much media a rendition writes behind a frame's timestamp, and how far it trails the others, both in milliseconds. Players buffer at least this much. Publishers declare them only when the encoder, ingested stream, or caller supplies them, not from measurement unless an importer [opts in](/lib/rs/moq-mux).
 - **Color & spatial metadata**: video renditions can carry HDR color info (`color`) and VR projection/stereo metadata (`projection`, `stereo`); audio can declare `"layout": "ambisonic"`.
-- **Media reports (`stats`, `echo`)**: optional catalog hooks for publisher stats and viewer feedback; see [Stats](/concept/stats#media-reports).
+- **Media reports (`stats`, `echo`)**: optional catalog hooks for publisher stats and viewer feedback (`echo` is deprecated, replaced by `feedback` in 0.23.0); see [Stats](/concept/stats#media-reports).
 - **Custom extensions**: the catalog root is extensible: add your own namespaced section (such as `com.example.meta`) and readers ignore unknown keys.
 
 ## Text and thumbnails

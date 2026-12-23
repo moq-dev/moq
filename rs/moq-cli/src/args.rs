@@ -898,8 +898,9 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
-	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
+	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -1187,6 +1188,8 @@ pub struct Export {
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
 	/// received. One path segment, not starting with `.`. Container exports to stdout or
 	/// `--rtp` only.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 
@@ -1253,6 +1256,8 @@ pub enum ExportSink {
 	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Health,
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	Echo,
 }
 

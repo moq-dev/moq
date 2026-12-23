@@ -60,6 +60,7 @@ fn fields<T: for<'de> Deserialize<'de>>() -> Vec<String> {
 }
 
 #[test]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn structs() {
 	let expected = fixture().fields;
 	let actual = [
@@ -109,6 +110,7 @@ fn keys(value: impl serde::Serialize) -> Vec<String> {
 /// than left as an unknown member, and written back. Each is destructured without `..`, so a
 /// new field fails to compile until the fixture sets it and the lists name it.
 #[test]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn flattened() {
 	let Fixture { fields, catalog } = fixture();
 	let mut version = catalog.clone();

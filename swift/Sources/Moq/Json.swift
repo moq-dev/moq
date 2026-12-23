@@ -65,6 +65,11 @@ extension Json {
             )
         }
 
+        /// `TrackProducer.atOrAfter` on the track this took over, for an update stamped from a clock.
+        public func atOrAfter(_ timestamp: Timestamp) throws -> Timestamp {
+            try ffi.atOrAfter(timestamp: timestamp)
+        }
+
         /// Publish a new value at `timestamp` on the broadcast clock, encoded as a snapshot or
         /// merge-patch delta automatically. A no-op if unchanged from the previous update.
         public func update(_ value: Value, timestamp: Timestamp) throws {
@@ -226,6 +231,11 @@ extension Json {
                 track: track.ffi,
                 config: MoqJsonWindowConfig(checkpointRecords: checkpointRecords)
             )
+        }
+
+        /// `TrackProducer.atOrAfter` on the track this took over, for an edit stamped from a clock.
+        public func atOrAfter(_ timestamp: Timestamp) throws -> Timestamp {
+            try ffi.atOrAfter(timestamp: timestamp)
         }
 
         /// Append one record to the back of the window at `timestamp` on the broadcast clock.

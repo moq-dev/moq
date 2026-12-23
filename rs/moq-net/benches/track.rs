@@ -2438,6 +2438,64 @@ fn track_fill_refusal(mut input: (RefusedFill, u64)) -> (RefusedFill, u64) {
 	input
 }
 
+/// Fetches parked on groups the feed still owes, split apart by settled runs. A received copy
+/// keeps at most 1024 skips, so the skipped cells stop there.
+#[cfg(feature = "_fuzz")]
+mod misses {
+	use moq_net::fuzz::MissProbe;
+
+	use super::{Case, case};
+
+	/// Readers, runs, and what splits them.
+	pub(super) type Params = (usize, u64, fn(usize, u64) -> MissProbe);
+
+	fn cases(name: &str, readers: &[usize], split: fn(usize, u64) -> MissProbe) -> Vec<Case<Params>> {
+		let mut cases = Vec::new();
+		for &readers in readers {
+			for runs in [16u64, 128, 960] {
+				cases.push(case(format!("{name}/{readers}r/{runs}"), (readers, runs, split)));
+			}
+		}
+		cases
+	}
+
+	/// Readers probe alike whatever split their runs, so only one kind sweeps the readers.
+	pub(super) fn probes() -> Vec<Case<Params>> {
+		let mut probes = skips();
+		probes.extend(cases("dropped", &[1], MissProbe::dropped));
+		probes.extend(cases("unfed", &[1], MissProbe::unfed));
+		probes
+	}
+
+	pub(super) fn skips() -> Vec<Case<Params>> {
+		cases("skipped", &[1, 16, 256], MissProbe::skipped)
+	}
+
+	pub(super) fn parked(case: Case<Params>) -> MissProbe {
+		let (readers, runs, split) = case.params;
+		split(readers, runs)
+	}
+}
+
+/// One miss probe by each parked fetch, with nothing changed since its last.
+#[cfg(feature = "_fuzz")]
+#[bench(args = misses::probes(), setup = misses::parked, items = |case: Case<misses::Params>| case.params.0)]
+fn track_miss_probe(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.probe();
+}
+
+/// One skip landing among the groups each parked fetch awaits, and the miss probe that takes it in.
+#[cfg(feature = "_fuzz")]
+#[bench(
+	args = misses::skips(),
+	setup = misses::parked,
+	before = moq_net::fuzz::MissProbe::hold,
+	items = |case: Case<misses::Params>| case.params.0,
+)]
+fn track_miss_skip(probe: &mut moq_net::fuzz::MissProbe) {
+	probe.skip();
+}
+
 fn main() {
 	swole::main();
 }

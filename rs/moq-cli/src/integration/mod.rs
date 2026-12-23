@@ -6,7 +6,6 @@
 
 mod adapt;
 mod auth_serve;
-mod echo_shaped;
 mod export;
 mod files;
 mod grant;

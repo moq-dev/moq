@@ -31,6 +31,8 @@ export type LocalInput = {
 	 * for camera and screen alike under `{identity}/viewers`, so a viewer watching both needs a
 	 * distinct echo name per player, while the empty reference `""` solicits it under each
 	 * broadcast's own path. Viewers need publish grants there. Undefined (the default) solicits none.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
 	 */
 	echoPath?: Getter<Moq.Path.Relative | undefined>;
 };
@@ -215,7 +217,6 @@ export class Local {
 			probe: this.in.probe,
 			sample: this.in.sample,
 			echoPath: this.in.echoPath,
-			bandwidth,
 		});
 		this.#signals.cleanup(() => cameraBroadcast.close());
 
@@ -232,7 +233,6 @@ export class Local {
 			probe: this.in.probe,
 			sample: this.in.sample,
 			echoPath: this.in.echoPath,
-			bandwidth,
 		});
 		this.#signals.cleanup(() => screenBroadcast.close());
 
@@ -240,6 +240,7 @@ export class Local {
 			broadcast: cameraBroadcast,
 			capture: cameraCapture,
 			enabled: cameraEnabled,
+			bandwidth,
 			config: { maxPixels: 1280 * 720 },
 		});
 		this.#signals.cleanup(() => cameraHd.close());
@@ -248,6 +249,7 @@ export class Local {
 			broadcast: cameraBroadcast,
 			capture: cameraCapture,
 			enabled: cameraEnabled,
+			bandwidth,
 			config: { maxPixels: 640 * 360 },
 		});
 		this.#signals.cleanup(() => cameraSd.close());
@@ -266,6 +268,7 @@ export class Local {
 			broadcast: cameraBroadcast,
 			capture: microphoneCapture,
 			muted: microphoneMuted,
+			bandwidth,
 			config: props.microphone?.config,
 		});
 		this.#signals.cleanup(() => microphoneAudio.close());
@@ -274,6 +277,7 @@ export class Local {
 			broadcast: screenBroadcast,
 			capture: screenCapture,
 			enabled: this.#screenPublished,
+			bandwidth,
 			config: { maxPixels: 1920 * 1080 },
 		});
 		this.#signals.cleanup(() => screenHd.close());
@@ -282,6 +286,7 @@ export class Local {
 			broadcast: screenBroadcast,
 			capture: screenCapture,
 			enabled: this.#screenPublished,
+			bandwidth,
 			config: { maxPixels: 960 * 540 },
 		});
 		this.#signals.cleanup(() => screenSd.close());
@@ -296,6 +301,7 @@ export class Local {
 			broadcast: screenBroadcast,
 			capture: screenAudioCapture,
 			enabled: this.#screenPublished,
+			bandwidth,
 			config: props.screen?.audio?.config,
 		});
 		this.#signals.cleanup(() => screenAudio.close());

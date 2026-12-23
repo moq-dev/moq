@@ -208,6 +208,14 @@ func (t *TrackProducer) Requests() (*TrackRequests, error) {
 	return &TrackRequests{inner: inner}, nil
 }
 
+// AtOrAfter returns timestamp, or the first tick after everything the track holds when a new
+// group can't start there, for groups stamped from a clock, which can be read twice in one
+// tick or step back. The first move logs a warning: a track that writes faster than it ticks
+// needs a finer timescale. A scale-less track, whose keys aren't times, is refused.
+func (t *TrackProducer) AtOrAfter(timestamp Timestamp) (Timestamp, error) {
+	return t.inner.AtOrAfter(timestamp)
+}
+
 // AppendGroup starts the next group with frame as its first frame, starting at the
 // frame's timestamp converted to the track's timescale (on a scale-less track, Unscaled
 // at the group's key); write more frames into it, then Finish. A start at or before a

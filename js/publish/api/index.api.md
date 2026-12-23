@@ -147,7 +147,6 @@ export class Broadcast {
 
 export type BroadcastInput = {
 	announce: Getter<boolean>;
-	bandwidth?: Getter<Bandwidth.Handle | undefined>;
 	display: Getter<undefined | {
 		height: number;
 		width: number;
@@ -168,7 +167,6 @@ export type BroadcastInput = {
 
 export type BroadcastOutput = {
 	active: Getter<import("@moq/net").Broadcast.Producer | undefined>;
-	bandwidth?: Getter<Bandwidth.Handle | undefined>;
 	join: Getter<Duration | undefined>;
 	renditions?: Getter<ReadonlyMap<string, RenditionInfo>>;
 };
@@ -180,12 +178,6 @@ export interface CatalogProducer {
 }
 
 export * as Clock from "@moq/clock";
-
-export class EchoBandwidth {
-	constructor(origin: Origin.Reader, prefix: Path.Valid);
-	readonly allocator: Bandwidth.Allocator;
-	close(): void;
-}
 
 export interface Fanout<T> {
 	subscribe(effect: Effect, queue?: number): ReadableStream<T>;

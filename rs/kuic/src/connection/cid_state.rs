@@ -247,8 +247,8 @@ impl CidState {
 
 	/// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
 	///
-	/// Returns whether a new CID can be issued in its place, or an error if the frame was illegal.
-	pub(crate) fn on_cid_retirement(&mut self, sequence: u64, limit: u64) -> Result<bool, TransportError> {
+	/// Returns what it did, or an error if the frame was illegal.
+	pub(crate) fn on_cid_retirement(&mut self, sequence: u64, limit: u64) -> Result<Retirement, TransportError> {
 		if self.cid_len == 0 {
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"RETIRE_CONNECTION_ID when CIDs aren't in use",
@@ -262,12 +262,14 @@ impl CidState {
 				"RETIRE_CONNECTION_ID for unissued sequence number",
 			));
 		}
-		let retired = self.active_seq.remove(&sequence);
+		if !self.active_seq.remove(&sequence) {
+			return Ok(Retirement::Repeat);
+		}
 		self.forget_retired(sequence);
-		let replace = retired && self.room(limit) > 0;
+		let replace = self.room(limit) > 0;
 		// The endpoint frees the retired CID. A replacement asked for takes it and carries a
 		// rotation the endpoint had none for; without one, the rotation asks again itself.
-		if retired && !replace && self.rotation == Rotation::Deferred {
+		if !replace && self.rotation == Rotation::Deferred {
 			self.rotation = Rotation::Idle;
 		}
 		// Consider a scenario where peer A has active remote cid 0,1,2.
@@ -275,7 +277,7 @@ impl CidState {
 		// Peer A processes this NEW_CONNECTION_ID frame; update remote cid to 1,2,3
 		// and meanwhile send a RETIRE_CONNECTION_ID to retire cid 0 to peer B.
 		// If peer B doesn't check the cid limit here and send a new cid again, peer A will then face CONNECTION_ID_LIMIT_ERROR
-		Ok(replace)
+		Ok(Retirement::Retired { replace })
 	}
 
 	/// Whether the peer has yet to retire the connection ID numbered `sequence`
@@ -327,6 +329,18 @@ impl CidState {
 		self.retire_seq = v;
 		n
 	}
+}
+
+/// What a `RETIRE_CONNECTION_ID` frame did
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Retirement {
+	/// Nothing, as the peer retired this CID before
+	Repeat,
+	/// Retired an active CID, which the endpoint has yet to hear of
+	Retired {
+		/// Whether the peer's limit leaves room for a new CID in its place
+		replace: bool,
+	},
 }
 
 /// Where the rotation of the oldest expired CIDs stands
@@ -422,7 +436,10 @@ mod tests {
 		assert_eq!(state.next_timeout(), None);
 
 		// A retirement frees a CID, whose replacement carries the rotation
-		assert!(state.on_cid_retirement(2, LIMIT).unwrap());
+		assert_eq!(
+			state.on_cid_retirement(2, LIMIT),
+			Ok(Retirement::Retired { replace: true })
+		);
 		assert_eq!(state.next_timeout(), None);
 		state.request(1);
 		state.new_cids(1, &[cid(3)], expiry);
@@ -450,8 +467,11 @@ mod tests {
 		assert_eq!(state.next_timeout(), None);
 
 		// A repeated retirement frees nothing
-		assert!(!state.on_cid_retirement(3, 1).unwrap());
-		assert!(!state.on_cid_retirement(3, 1).unwrap());
+		assert_eq!(
+			state.on_cid_retirement(3, 1),
+			Ok(Retirement::Retired { replace: false })
+		);
+		assert_eq!(state.on_cid_retirement(3, 1), Ok(Retirement::Repeat));
 		// Neither did the first: the peer's limit leaves no room for a replacement, so the
 		// rotation asks again
 		assert_eq!(state.next_timeout(), Some(expiry));
@@ -541,11 +561,14 @@ mod tests {
 	#[test]
 	fn retire_valid_and_already_retired_sequence() {
 		let mut state = state(2);
-		assert!(state.on_cid_retirement(0, LIMIT).is_ok());
+		assert_eq!(
+			state.on_cid_retirement(0, LIMIT),
+			Ok(Retirement::Retired { replace: true })
+		);
 		assert!(!state.active_seq.contains(&0));
 		assert!(state.active_seq.contains(&1));
 		// Retiring an issued sequence again is not a protocol violation.
-		assert!(state.on_cid_retirement(0, LIMIT).is_ok());
+		assert_eq!(state.on_cid_retirement(0, LIMIT), Ok(Retirement::Repeat));
 		assert!(state.active_seq.contains(&1));
 	}
 

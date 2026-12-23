@@ -116,6 +116,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn defaults_and_unknown_fields() {
 		assert_eq!(
 			serde_json::to_value(stats::Snapshot::<()>::default()).unwrap(),
@@ -197,6 +198,7 @@ mod tests {
 	}
 
 	#[test]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn echo_suffix_filters_only_the_broadcast_name() {
 		assert!(echo::is_echo(&moq_net::Path::from_static("room/alice.echo")));
 		assert!(!echo::is_echo(&moq_net::Path::from_static("room.echo/alice")));

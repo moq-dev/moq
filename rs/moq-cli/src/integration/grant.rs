@@ -217,6 +217,7 @@ async fn a_play_whose_echo_is_outside_the_grant_warns_and_keeps_playing() {
 
 /// A viewer whose feedback a second token covers is not warned while that token is unanswered.
 #[tokio::test]
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 async fn an_echo_waits_for_every_token_before_warning() {
 	kio::clock::host_time(); // real sockets and processes
 	moq_tokio::crypto::install_default();
@@ -304,4 +305,94 @@ async fn an_echo_waits_for_every_token_before_warning() {
 		log += &line;
 	}
 	assert!(!log.contains("outside our publish grant"), "{log}");
+}
+
+/// An import never reads its viewers' feedback, so its listener refuses it rather than
+/// republishing it through the uplink that shares its origin.
+#[tokio::test]
+async fn a_listening_capture_keeps_viewer_feedback_off_its_uplink() {
+	let relay = relay().await;
+	let directory = tempfile::tempdir().unwrap();
+	let video = directory.path().join("grain.y4m");
+	super::adapt::grain(&video);
+
+	let args = ["--listen", "127.0.0.1:0", "--listen-tls-generate", "localhost"];
+	let args = [
+		args.as_slice(),
+		&["--auth-public-publish", "", "import", "--echo-path", "viewers"],
+	]
+	.concat();
+	let mut publisher = moq(&relay, "room/live", &args)
+		.args(["capture", "--software", "--audio", "off", "--loop", "--video-file"])
+		.arg(&video)
+		.env("RUST_LOG", "info")
+		.stdin(Stdio::null())
+		.spawn()
+		.unwrap();
+	let mut stderr = BufReader::new(publisher.stderr.take().unwrap()).lines();
+	let listening = async {
+		loop {
+			let line = stderr.next_line().await.unwrap().expect("moq exited before listening");
+			if line.contains(" listening")
+				&& let Some((_, port)) = line.split_once("127.0.0.1:")
+			{
+				return port
+					.chars()
+					.take_while(char::is_ascii_digit)
+					.collect::<String>()
+					.parse::<u16>()
+					.unwrap();
+			}
+		}
+	};
+	let port = kio::clock::timeout(TIMEOUT, listening)
+		.await
+		.expect("listener never bound");
+	tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+
+	let client = || {
+		let mut config = moq_tokio::connect::Config::default();
+		config.tls.insecure = Some(true);
+		config.init(Default::default()).unwrap().with_reconnect(false)
+	};
+	let relayed = moq_tokio::origin::spawn();
+	let mut routes = relayed.consume().with_hidden(true).routes();
+	let feedback = moq_tokio::origin::spawn();
+	let route = feedback
+		.route("room/viewers/alice.echo", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	route.announce().unwrap();
+
+	let test = async {
+		let _watcher = client()
+			.with_subscriber(relayed)
+			.connect(relay.url.parse::<url::Url>().unwrap())
+			.await
+			.unwrap();
+		// The uplink works, so feedback in the shared origin would cross it.
+		while routes.next().await.unwrap().announce.prefix.as_str() != "room/live" {}
+
+		// This viewer may only publish, so a listener that takes nothing in has no use for it.
+		let refused = client()
+			.with_publisher(feedback)
+			.connect(format!("https://127.0.0.1:{port}/").parse::<url::Url>().unwrap());
+		let refused = async {
+			match refused.await {
+				Ok(viewer) => {
+					let _viewer = viewer;
+					std::future::pending().await
+				}
+				Err(err) => err,
+			}
+		};
+		let republished =
+			async { while routes.next().await.unwrap().announce.prefix.as_str() != "room/viewers/alice.echo" {} };
+		tokio::select! {
+			err = refused => assert!(err.to_string().contains("unauthorized"), "{err}"),
+			() = republished => panic!("a viewer's feedback reached the relay"),
+		}
+	};
+	kio::clock::timeout(TIMEOUT, test)
+		.await
+		.expect("the feedback was neither refused nor republished");
 }

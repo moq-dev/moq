@@ -1237,12 +1237,15 @@ pub(crate) fn accept(
 				// the response consumes it.
 				let conn = conn.into_half_rtt();
 				tracing::Span::current().record("id", conn.stable_id());
-				let request = web::Request::accept(conn)
-					.await
-					.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+				// The certificate chain is judged once, as the handshake completes.
+				let identity = async {
+					conn.established().await.ok()?;
+					conn.peer_identity().map(|chain| tls.peer(chain))
+				};
+				let (request, identity) = futures::join!(web::Request::accept(conn.clone()), identity);
+				let request = request.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
 				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 				let url = Some(request.request().url.clone());
-				let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 				// The authority the client put in its CONNECT URL.
 				let authority = request
 					.request()

@@ -726,6 +726,9 @@ prepare_python() {
     }
     echo "building python client (workspace moq wheels)..."
     local venv="$HARNESS_RUN/py-venv" wheels="$HARNESS_RUN/py-wheels"
+    # Without a named interpreter, uv may pick a user-level one that cannot start here.
+    local python=()
+    if have python3; then python=(--python "$(command -v python3)"); fi
     # maturin stages the bindings at a fixed path under the cargo target dir, so one
     # build at a time per target. Debug like the other clients; its build backend
     # defaults to release.
@@ -734,7 +737,7 @@ prepare_python() {
             env MATURIN_PEP517_ARGS="--profile dev --locked" \
             uv build --wheel --package moq-ffi --out-dir "$wheels" &&
         uv build --wheel --package moq-rs --out-dir "$wheels" &&
-        uv venv "$venv" &&
+        uv venv ${python[@]+"${python[@]}"} "$venv" &&
         uv pip install --python "$venv/bin/python" --no-deps "$wheels"/*.whl) >"$HARNESS_RUN/py-build.log" 2>&1; then
         PY="$venv/bin/python"
     else

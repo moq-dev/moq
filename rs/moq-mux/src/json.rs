@@ -202,6 +202,12 @@ impl<T: Serialize> Snapshot<T> {
 		self.inner.demand()
 	}
 
+	/// `timestamp`, or the first tick after everything the track holds; see
+	/// [`moq_json::snapshot::Producer::at_or_after`].
+	pub fn at_or_after(&self, timestamp: moq_net::Timestamp) -> crate::Result<moq_net::Timestamp> {
+		Ok(self.inner.at_or_after(timestamp)?)
+	}
+
 	/// Wait for a joiner to want a fresh group, then restate the value in one; see
 	/// [`moq_json::snapshot::Producer::poll_refresh`].
 	#[cfg_attr(feature = "async", kio::wrapper)]
