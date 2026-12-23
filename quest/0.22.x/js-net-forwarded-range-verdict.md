@@ -26,13 +26,13 @@ Settled maintainer decisions (2026-12-22):
 1. Add failing tests for the warm and cold `moq-lite-07` forwarding cases (with `Requests` handles explicitly closed) that reproduce the hang on `5..4000`, `0..4000`, and `5..8000`.
 2. Trace why the received copy's reader (`js/net/src/track.ts` `#tryRecvGroup` and underlying copy/state tracking) withholds the drop verdict, comparing directly against Rust's `Cursor` (`rs/moq-net/src/model/track/cursor.rs`).
 3. Fix the root cause in the reader/copy layer so the received track reports the drop verdict accurately, rather than inventing drops in `js/net/src/lite/publisher.ts`.
-4. Port the five cases from [#13242](https://github.com/moq-dev/moq/pull/13242) (`rs/moq-net/tests/integration/warm_time_range.rs`) to `@moq/net`. Only if one of those cases fails, fix `#backfillGaps` in `js/net/src/resume.ts:1558-1600` to bump `this.placements` (`js/net/src/resume.ts:739`) when it resolves a raised time start itself so `js/net/src/lite/publisher.ts:2553` wakes up.
+4. Port the five cases from [#13242](https://github.com/moq-dev/moq/pull/13242) (`rs/moq-net/tests/integration/warm_time_range.rs`) to `@moq/net`. Only if one of those cases fails, fix `#backfillGaps` in `js/net/src/resume.ts:1558-1600` to wake the reader (`this.wake()`, bumping `#changed`) when it resolves a raised time start itself so `armSubscription` (`js/net/src/lite/publisher.ts:905-926`, via `Reader.changed` at `js/net/src/resume.ts:3153-3175`) wakes and sends `SUBSCRIBE_START` (bumping `this.placements` at `js/net/src/resume.ts:739` only for in-flight ranking).
 5. Update `dropGroups` JSDoc examples in `js/net/src/fill.ts` (and `Producer.requests()` / `Finished.requests()` JSDoc where helpful) to use `using requests = track.requests()` so callers do not accidentally leak an unread handle. Do not edit locked published sections of `js/net/MIGRATE.md`.
 
 ### Risks and invariants
 
 - Never report a drop for a group that may still arrive.
-- Do not re-ask upstream for groups it already gave a verdict on.
+- Never re-ask upstream for a declared skip, and recover a dropped (`SUBSCRIBE_DROP`) or stale (`SUBSCRIBE_OLD`) group at most once per fill that owes it (per `drafts/draft-lcurley-moq-lite.md:912-913,950` and `js/net/src/lite/fills.ts:24-30,226-229`).
 - Do not emit the same drop verdict twice.
 
 ### Verification
