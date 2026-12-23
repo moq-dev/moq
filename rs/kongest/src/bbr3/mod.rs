@@ -730,12 +730,15 @@ enum StepDownPhase {
         prev_rtt: Duration,
         /// `bw_delay` before the cut, which lifting it restores.
         prev_bw_delay: f64,
+        /// [`Sustained::bw_delay`] before it, likewise.
+        prev_sustained: f64,
     },
     /// Measuring a round of packets sent after the cut, to verify the standing queue shrank below
     /// `prev_rtt`.
     Verifying {
         prev_rtt: Duration,
         prev_bw_delay: f64,
+        prev_sustained: f64,
     },
     /// Competing loss-based traffic or a propagation-RTT increase prevented draining; `bw_delay`
     /// stays lifted until a lossless round sees the standing queue clear.
@@ -1081,6 +1084,10 @@ impl Bbr3 {
         let max_bw_proven = sustained.max_bw_run.on_ack(now, delivered, rate, max_bw);
         let aged_bw_proven = sustained.aged_bw_run.on_ack(now, delivered, rate, aged_bw);
         sustained.max_bw = sustained.max_bw.max(max_bw_proven);
+        if sustained.bw_delay.is_infinite() {
+            // Unset until now, so no run has weighed it.
+            sustained.bw_delay_run = Surplus::new(now, delivered, self.bw_delay);
+        }
         sustained.bw_delay = sustained.bw_delay.min(self.bw_delay);
         let bw_delay = (sustained.bw_delay * SAMPLE_NOISE).min(self.bw_delay);
         if bw_delay.is_finite() {
@@ -1341,6 +1348,7 @@ impl Bbr3 {
             detector.phase = StepDownPhase::Cut {
                 prev_rtt: rs.rtt,
                 prev_bw_delay: f64::INFINITY,
+                prev_sustained: f64::INFINITY,
             };
         }
         self.state = BbrState::Drain;
@@ -2386,7 +2394,7 @@ impl Bbr3 {
             && rs.rtt.as_secs_f64() > clear
         {
             // A verified cut stays: only a tentative one may be the competing flow's queue.
-            self.lift_bw_delay(detector.phase);
+            self.lift_bw_delay(detector.phase, now);
             detector.phase = StepDownPhase::StandingDown;
         }
 
@@ -2419,9 +2427,11 @@ impl Bbr3 {
             StepDownPhase::Cut {
                 prev_rtt,
                 prev_bw_delay,
+                prev_sustained,
             } => StepDownPhase::Verifying {
                 prev_rtt,
                 prev_bw_delay,
+                prev_sustained,
             },
             StepDownPhase::StandingDown => {
                 if !round.loss && round_rtt <= clear {
@@ -2438,7 +2448,7 @@ impl Bbr3 {
                 {
                     StepDownPhase::default()
                 } else {
-                    self.lift_bw_delay(phase);
+                    self.lift_bw_delay(phase, now);
                     StepDownPhase::StandingDown
                 }
             }
@@ -2463,6 +2473,9 @@ impl Bbr3 {
                     false => (DELAY_BETA * round.max_bw, round_min_rtt),
                 };
                 let prev_bw_delay = self.bw_delay;
+                let prev_sustained = self
+                    .sustained
+                    .map_or(prev_bw_delay, |sustained| sustained.bw_delay);
                 if bound > 0.0 {
                     self.bw_delay = self.bw_delay.min(bound);
                     self.bound_bw_for_model();
@@ -2476,6 +2489,7 @@ impl Bbr3 {
                 StepDownPhase::Cut {
                     prev_rtt,
                     prev_bw_delay,
+                    prev_sustained,
                 }
             }
         }
@@ -2483,14 +2497,23 @@ impl Bbr3 {
 
     /// Lifts the tentative `bw_delay` cut `phase` holds, if any, back to the bound it lowered:
     /// an earlier cut that was verified stays until a probe raises it.
-    fn lift_bw_delay(&mut self, phase: StepDownPhase) {
-        if let StepDownPhase::Cut { prev_bw_delay, .. }
-        | StepDownPhase::Verifying { prev_bw_delay, .. } = phase
+    fn lift_bw_delay(&mut self, phase: StepDownPhase, now: Instant) {
+        if let StepDownPhase::Cut {
+            prev_bw_delay,
+            prev_sustained,
+            ..
+        }
+        | StepDownPhase::Verifying {
+            prev_bw_delay,
+            prev_sustained,
+            ..
+        } = phase
         {
             self.bw_delay = self.bw_delay.max(prev_bw_delay);
-            // The cut was wrong, so what it lowered needs no new proof.
+            // The cut was wrong, so what the path sustained before it needs no new proof.
             if let Some(sustained) = &mut self.sustained {
-                sustained.bw_delay = self.bw_delay;
+                sustained.bw_delay = sustained.bw_delay.max(prev_sustained);
+                sustained.bw_delay_run = Surplus::new(now, self.delivered, sustained.bw_delay);
             }
             self.bound_bw_for_model();
         }
@@ -2603,7 +2626,7 @@ impl Controller for Bbr3 {
             // Receive timestamps own `bw_delay` from here, and an unverified RTT cut goes with
             // the detector that would have verified it.
             if let Some(detector) = self.rtt_step_down.take() {
-                self.lift_bw_delay(detector.phase);
+                self.lift_bw_delay(detector.phase, ack.now);
             }
             if self
                 .delay
@@ -9233,6 +9256,30 @@ mod test {
         step_round(&mut sim, &mut t, 120);
         assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
         assert_eq!(sim.bbr.bw_delay, verified);
+    }
+
+    /// Lifting a cut restores what the path sustained before it, not the burst its own bound may
+    /// hold, and nothing delivered during the cut counts toward raising that.
+    #[test]
+    fn rtt_step_down_lifts_to_what_was_sustained() {
+        let mut sim = cruising_kbr(Config::kbr(), 40);
+        sim.bbr.bw_delay = 100_000.0;
+        sim.bbr.bound_bw_for_model();
+        let mut t = 0;
+        step_round(&mut sim, &mut t, 40);
+        let sustained = 80_000.0;
+        sim.bbr.sustained.as_mut().expect("armed").bw_delay = sustained;
+        for _ in 0..3 {
+            step_round(&mut sim, &mut t, 120);
+        }
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+        let lifted = sim.bbr.sustained.expect("armed");
+        assert_eq!(lifted.bw_delay, sustained);
+        assert!(
+            lifted.bw_delay_run.base >= sustained,
+            "still weighed against the cut: {} B/s",
+            lifted.bw_delay_run.base
+        );
     }
 
     /// A cut whose next full round drains below 0.9x the pre-cut floor stays in place.

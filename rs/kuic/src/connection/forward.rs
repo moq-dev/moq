@@ -527,7 +527,7 @@ impl Connection {
 	/// fills the inflight it allows
 	/// ([`probe_inflight`](crate::congestion::Metrics::probe_inflight)) with duplicates
 	/// of STREAM data still in flight, then with padding until the next write, sending no more than
-	/// the target in all, so the probe measures the path. A controller that paces its own probe
+	/// 5/4 of the target in all, so the probe outruns an estimate just short of it. A controller that paces its own probe
 	/// cluster, which only the `lab` feature's GoogCC does, gets it filled at its pace instead, and
 	/// may aim its probes at the target. Both count against congestion control,
 	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An

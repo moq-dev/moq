@@ -1057,6 +1057,85 @@ fn widening_found_behind_a_token_bucket() {
 	}
 }
 
+/// A target within the probing gain of the estimate is still reached once the path widens. The
+/// estimate only follows a probe that outruns it, which one paced at such a target could not.
+#[test]
+fn target_just_above_the_estimate_is_reached() {
+	let _guard = subscribe();
+	let (light, wide) = (Duration::from_secs(8), Duration::from_secs(16));
+	for (rtt, target) in [(20, 54_000), (40, 52_500)] {
+		let outcome = run(&Scenario {
+			rates: vec![(Duration::ZERO, 50_000), (wide, 625_000)],
+			queue: Some(Duration::from_millis(200)),
+			latency: Duration::from_millis(rtt) / 2,
+			media: Media::Switch {
+				at: light,
+				from: 125_000,
+				to: 16_000,
+			},
+			keyframe: 0,
+			target,
+			duration: Duration::from_secs(40),
+			..Scenario::default()
+		});
+		let label = format!("target {target}, rtt {rtt}ms");
+		outcome.report(&label);
+		assert!(
+			outcome.at(wide).estimate < target,
+			"{label}: reached before the path widened"
+		);
+		assert!(outcome.rise(wide, target).is_some(), "{label}: never reached");
+	}
+}
+
+/// The peer moves to another address at each point of a probe's round. The new path counts its
+/// deliveries from zero, so the probe starts over there instead of judging them by the old one's.
+#[test]
+fn probe_starts_over_when_the_peer_migrates() {
+	let _guard = subscribe();
+	for offset in (0..60).step_by(5) {
+		let mut pair = Pair::default();
+		pair.latency = Duration::from_millis(20);
+		pair.to_client.bottleneck = Some(Bottleneck::new(200_000, 200_000, false));
+		let (client_ch, server_ch) = pair.connect();
+		// Past what the path carries, so the server keeps probing
+		pair.server_conn_mut(server_ch).set_probe_target(2_000_000);
+		let id = pair
+			.server_streams(server_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		let media = |pair: &mut Pair, length: Duration| {
+			let end = pair.time.saturating_add(length);
+			let mut next_write = pair.time;
+			while pair.time < end {
+				if pair.time >= next_write {
+					pair.server_send(server_ch, id).write(&mut &[0; 1000][..]).unwrap();
+					next_write = next_write.saturating_add(Duration::from_millis(10));
+				}
+				pair.drive_client();
+				pair.drive_server();
+				let wakeups = [
+					pair.client.next_wakeup(),
+					pair.server.next_wakeup(),
+					Some(next_write),
+					Some(end),
+				];
+				pair.time = pair.time.max(wakeups.into_iter().flatten().min().unwrap());
+			}
+		};
+		media(&mut pair, Duration::from_millis(200 + offset));
+		assert!(pair.server_conn_mut(server_ch).stats().path.sent_bandwidth_probes > 0);
+
+		// Another IP, as a move of the port alone keeps the old path's counts
+		pair.client.addr.set_ip(Ipv4Addr::new(192, 0, 2, 1).into());
+		pair.client_conn_mut(client_ch).ping();
+		media(&mut pair, Duration::from_secs(1));
+		assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+		let probes = pair.server_conn_mut(server_ch).stats().path.sent_bandwidth_probes;
+		assert!(probes > 0, "never probed the path it moved to, {offset}ms in");
+	}
+}
+
 /// The lowest rung of a simulcast ladder, 250 kbit/s, probes for the 1.25 Mbit/s its rungs
 /// reserve over a 2 Mbit/s path with a 40ms round trip, and reaches it. A frame fits in a packet
 /// and the probe's inflight in a few, so packet granularity and the peer's ACK delay are much of

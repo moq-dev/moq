@@ -73,7 +73,7 @@ pub(super) struct BandwidthProbe {
 	phase: Phase,
 	/// Attempts in a row that missed the target
 	misses: u32,
-	/// Holds everything sent while probing to `target`, which the controller's probing gain
+	/// Holds everything sent while probing to [`pace`] of `target`, which the controller's probing gain
 	/// alone may reach past, unless the controller paces its own probe ([`paces_probe`])
 	pacing: Bucket,
 	/// The packet number to resume taking in-flight data from, so the duplicates spread over the
@@ -109,8 +109,8 @@ struct Attempt {
 	round: u64,
 	/// When that round began, and the bytes the path had delivered by then
 	began: (Instant, u64),
-	/// Rounds acknowledged in full since the attempt began or last raised the estimate, that
-	/// delivered no faster than it
+	/// Rounds in a row acknowledged in full, since the attempt began or last raised the
+	/// estimate, that delivered no faster than it
 	flat: u32,
 }
 
@@ -223,11 +223,10 @@ impl BandwidthProbe {
 					// BBR3 raises its estimate only once delivery outweighs a burst allowance, so
 					// a round that outran the estimate is still making its case
 					let (since, delivered) = attempt.began;
-					let round = u128::from(rounds.delivered - delivered) * 1_000_000_000;
+					let round = u128::from(rounds.delivered.saturating_sub(delivered)) * 1_000_000_000;
 					let explained = u128::from(attempt.estimate + attempt.estimate / OUTRAN) * (now - since).as_nanos();
-					if round <= explained {
-						attempt.flat += 1;
-					}
+					// In a row: a round of a packet or two reads flat by rounding alone
+					attempt.flat = if round <= explained { attempt.flat + 1 } else { 0 };
 					attempt.round = rounds.next;
 					attempt.began = (now, rounds.delivered);
 				}
@@ -371,7 +370,10 @@ impl<R: Route> Conn<R> {
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = data.current_mtu();
 		if !paces_probe(&*data.congestion)
-			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
+			&& let Some(at) = self
+				.bandwidth_probe
+				.pacing
+				.delay(pace(target), untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
 		}
@@ -423,7 +425,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
 		let mtu = self.paths[R::data_path(self)].data.current_mtu();
 		let probe = &mut self.bandwidth_probe;
-		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.delay(pace(probe.target), 0, mtu, now);
 		probe.pacing.tokens()
 	}
 
@@ -437,7 +439,15 @@ impl<R: Route> Conn<R> {
 	}
 }
 
-/// A token bucket refilled at the probe's target
+/// The rate a probe to `target` paces at, in bytes per second: past it by BBR3's probing gain
+///
+/// Paced at the target, a probe could not outrun an estimate just short of it, which is what BBR3
+/// takes to tell the path's rate from a burst, so that target would never be reached.
+fn pace(target: u64) -> u64 {
+	target.saturating_add(target / 4)
+}
+
+/// A token bucket refilled at the rate a probe paces at
 ///
 /// Paces as `kongest`'s pacer does on a controller's rate, which a controller owns and so
 /// cannot pace to a target of the transport's. Its credit carries fractions of a byte as

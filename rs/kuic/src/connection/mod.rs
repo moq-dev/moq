@@ -5232,12 +5232,16 @@ impl<R: Route> Conn<R> {
 		// What the path left unacknowledged went to the old 4-tuple, so a probe timeout of the new
 		// one counts from what goes there. Falling back counts the old one's again.
 		p.route.on_moved();
-		self.ack_frequency.sync_controller(&mut p.data);
+		// The probe judged the old 4-tuple by its delivery and estimate, which stay with it
+		if path == R::data_path(self) {
+			self.bandwidth_probe.restart();
+		}
+		self.ack_frequency.sync_controller(&mut self.paths[path].data);
 		// What an address left unvalidated, or still challenged after a short challenge, sent
 		// counted toward its own anti-amplification limit, so the answers still queued to it have
 		// no credit left to go off the path with
 		if !old.validated || old.challenge.is_some() {
-			p.responses.forget(old.remote, old_ip);
+			self.paths[path].responses.forget(old.remote, old_ip);
 		}
 		// The endpoint matches a stateless reset by the address it comes from, which this one
 		// changed, whether or not a new connection ID with its own token follows
