@@ -29,5 +29,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Sweep fan-out benchmarks over publishers and viewers and add HLS fan-out](/quest/0.22.x/bench-coverage/fanout-sweeps.md) - open PR [moq-dev/moq#12879](https://github.com/moq-dev/moq/pull/12879) also edits `rs/moq-net/benches/session/mod.rs`
+- [moq-dev/moq#12879](https://github.com/moq-dev/moq/pull/12879) - also edits `rs/moq-net/benches/session/mod.rs`
 - [Assert reader key-set agreement after Misses::chase](/quest/0.22.0/reader-key-set-invariant.md) - also touches `rs/moq-net/src/model/track/miss.rs`

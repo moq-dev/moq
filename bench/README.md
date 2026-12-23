@@ -81,7 +81,9 @@ Each reports groups lost, groups expected and the loss percentage. The table's
 `loss_pct` still covers the whole run.
 
 Measure small-group session cost over independent publisher and viewer counts,
-for SUBSCRIBE and FETCH:
+for SUBSCRIBE and FETCH. `session_delivery_scale` (whole groups) and
+`session_delivery_paced` (frame by frame) count delivered frames, so a time per
+frame that climbs along either axis is a cost growing faster than the traffic:
 
 ```bash
 nix develop --command just bench -- -p moq-net --features _fuzz --bench session
@@ -250,6 +252,18 @@ streams, and `rtmp_play` broadcasts (1, 4) by players each (1, 16, 64), over in-
 the simulated clock, recording delivery latency. `rtsp_ingest` pulls cameras (1, 8, 32) by
 delta frame size (1, 4, 16 KB) over loopback from moq-rtsp's scripted cameras, on a manual
 clock that skips the pull's sender-report wait.
+
+The HLS exporter fans out the same way, in one process with no HTTP server, comparing every
+response with the reference segment or playlist:
+
+```bash
+nix develop --command just bench -- -p moq-hls --bench hls_export
+```
+
+`segment_coalesce` holds every request until all have joined, then sweeps waiters (1, 16, 128) by
+the groups in a segment (1, 20, 100) and by the renditions requested at once (1, 4, 16), and fails
+unless each rendition fetches and muxes its segment once. `playlist_master_fanout` and
+`playlist_media_fanout` sweep the same waiters by renditions. Each counts responses.
 
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. The shared integration test also completes every fragmented header and checks its payload
@@ -833,6 +847,11 @@ interval, and output paths so every runtime receives the same load.
 - `idle`: 2,000 connections and no traffic, for `bench-profile heap` alone.
 - `audio` and `audio-fanout`: small, 50 fps audio-shaped frames; `bench-audio`
   sweeps grouping and load shape through command-line overrides.
+
+`moq-bench --fanout` names the one broadcast every other connection watches, so the
+fan-out workloads scale viewers alone. Load over both axes comes from `churn`
+(`publishers` and `connections`) and the `video` workloads (`broadcasts` and
+`subscribe` per connection).
 
 The runtime matrix rotates execution order between rounds, then reports the
 median throughput, loss, latency, CPU split, context switches, RSS, and thread
