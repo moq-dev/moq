@@ -224,8 +224,12 @@ impl Endpoint {
 			data,
 			arrival,
 		} = received;
-		// Partially decode packet or short-circuit if unable
 		let datagram_len = data.len();
+		// The limit every peer was told (RFC 9000 section 18.2)
+		if datagram_len as u64 > self.config.max_udp_payload_size.into_inner() {
+			return self.oversized(datagram_len);
+		}
+		// Partially decode packet or short-circuit if unable
 		let (first_decode, remaining) = match PartialDecode::new(
 			data,
 			&FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
@@ -250,6 +254,14 @@ impl Endpoint {
 			)),
 			route => self.handle_rest(route, event, FourTuple { remote, local_ip }, datagram_len, buf),
 		}
+	}
+
+	/// Drop a datagram larger than the `max_udp_payload_size` this endpoint advertises
+	#[cold]
+	#[inline(never)]
+	fn oversized(&self, datagram_len: usize) -> Option<DatagramEvent> {
+		debug!(datagram_len, "dropping datagram over max_udp_payload_size");
+		None
 	}
 
 	/// Answer a datagram whose first header does not decode

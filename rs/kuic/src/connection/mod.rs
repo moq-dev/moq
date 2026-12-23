@@ -49,7 +49,7 @@ mod bandwidth_probe;
 use bandwidth_probe::BandwidthProbe;
 
 mod cid_state;
-use cid_state::{CidState, Cids};
+use cid_state::{CidState, Cids, Retirement};
 
 pub(crate) mod datagram;
 use datagram::DatagramState;
@@ -4947,7 +4947,11 @@ impl<R: Route> Conn<R> {
 				)),
 			};
 		};
-		let allow_more_cids = cids.local.on_cid_retirement(sequence, limit)? && replace;
+		let allow_more_cids = match cids.local.on_cid_retirement(sequence, limit)? {
+			// The endpoint heard of it the first time
+			Retirement::Repeat => return Ok(()),
+			Retirement::Retired { replace: room } => room && replace,
+		};
 		if allow_more_cids {
 			cids.local.request(1);
 		}

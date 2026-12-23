@@ -529,7 +529,7 @@ fn route_change_counts_its_datagram_once() {
 		let (at, ecn, finished) = pair.server.inbound.pop_front().unwrap();
 		let one_rtt = pair
 			.client_conn_mut(client_ch)
-			.forge_packet(now, SpaceId::Data, &[0; 1200]);
+			.forge_packet(now, SpaceId::Data, &[0; 64]);
 		let mut datagram = initial;
 		datagram.extend_from_slice(&finished);
 		datagram.extend_from_slice(&one_rtt);
