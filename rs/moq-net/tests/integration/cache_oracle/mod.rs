@@ -143,6 +143,7 @@ fn a_fixed_bug_stays_fixed() {
 		"ended_group_no_longer_placed",
 		"expired_group_after_a_drain",
 		"fetch_under_pending_start",
+		"fill_starts_above_a_held_group",
 		"finished_feed_start",
 		"folded_drop_untold",
 		"folded_stale_untold",

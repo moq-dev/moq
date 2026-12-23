@@ -1435,7 +1435,8 @@ impl Subscriber {
 	/// Poll for where the source's feed starts, raised to this cursor's floor, once
 	/// resolved: the first group a publisher tells its peer it serves. A feed starting
 	/// below the floor serves the floor's group too, and a fill this cursor waits on starts it
-	/// lower still. `None` when the source declares none and no fill is out.
+	/// lower still, or no higher than the groups held where the source declares none. `None`
+	/// when it declares none and no fill is out.
 	///
 	/// Where a reader that waits on each group in key starts when [`Self::floor`] names
 	/// none: groups arrive newest first, so the first to arrive is not the oldest served.
@@ -1497,7 +1498,13 @@ impl Subscriber {
 			.and_then(|misses| misses.lowest());
 		Poll::Ready(match (start, filling) {
 			(Some(start), Some(filling)) => Some(start.min(filling)),
-			(start, filling) => start.or(filling),
+			// Nothing says where the feed starts, so the fill alone would start it above the groups
+			// already held below, which this read still delivers.
+			(None, Some(filling)) => {
+				let held = cursor.lowest_unread(0).map(|held| held.start);
+				Some(held.map_or(filling, |held| held.min(filling)))
+			}
+			(start, None) => start,
 		})
 	}
 
