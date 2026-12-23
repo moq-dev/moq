@@ -796,10 +796,7 @@ async fn capsule_read_ends_quietly_with_connection() {
 
 /// Run the server's CONNECT reader over a stream the client writes `prefix` to and then ends
 /// with `end`, returning the recorded close and the HTTP/3 code the client's connection got.
-async fn connect_stream_end(
-	prefix: &'static [u8],
-	end: impl FnOnce(crate::quic::driver::send::Stream),
-) -> (Error, u64) {
+async fn connect_stream_end(prefix: &[u8], end: impl FnOnce(crate::quic::driver::send::Stream)) -> (Error, u64) {
 	let (client, server, _endpoints) = pair().await;
 	let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
 	send.write_all(prefix).await.unwrap();
@@ -826,6 +823,38 @@ async fn capsule_read_truncated_is_a_message_error() {
 		logs_contain("failed to read capsule"),
 		"a truncated capsule was not reported"
 	);
+}
+
+/// A complete capsule settles the session as soon as it arrives, with the CONNECT stream still
+/// open: a close capsule needs its 4-byte code, and one without it is an H3_MESSAGE_ERROR.
+#[tokio::test]
+async fn complete_capsule_settles_an_open_connect_stream() {
+	// Real sockets, so the host clock: a watchdog the close beats never fires.
+	kio::clock::host_time();
+	for length in 0..=4 {
+		// One DATA frame carrying a CloseWebTransportSession capsule with `length` payload bytes.
+		let mut wire = vec![0x00, 3 + length, 0x68, 0x43, length];
+		wire.extend_from_slice(&[0, 0, 0, 7][..length.into()]);
+
+		let mut open = None;
+		let (err, code) = kio::clock::timeout(
+			Duration::from_secs(10),
+			connect_stream_end(&wire, |send| open = Some(send)),
+		)
+		.await
+		.unwrap_or_else(|_| panic!("length {length}: timed out"));
+
+		if length < 4 {
+			assert!(matches!(err, Error::Http3 { code: 0x010e, .. }), "{length}: {err:?}");
+			assert_eq!(code, 0x010e);
+		} else {
+			assert!(
+				matches!(err, Error::Closed(7, ref reason) if reason.is_empty()),
+				"{err:?}"
+			);
+			assert_eq!(code, web_transport_proto::error_to_http3(7));
+		}
+	}
 }
 
 /// A CONNECT stream finished without a capsule closes the session cleanly with code 0.
