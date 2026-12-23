@@ -251,7 +251,15 @@ class SelectTest(unittest.TestCase):
     def test_gate_proves_send_depth_for_spawned_tasks(self):
         # Changes to spawned tasks or their dependencies can deepen their Send proofs.
         # Gated on CI_STRICT so local `just check` skips it while `just ci` enforces it.
-        for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "rs/moq-hls/src/lib.rs", "Cargo.lock"):
+        for path in (
+            "rs/moq-net/src/lib.rs",
+            "rs/kio/src/lib.rs",
+            "rs/moq-hls/src/lib.rs",
+            "rs/moq-watch/src/lib.rs",
+            "rs/moq-ffi/src/lib.rs",
+            "rs/moq-audio/src/lib.rs",
+            "Cargo.lock",
+        ):
             with self.subTest(path=path):
                 self.assertNotIn("rs send-depth", self.selected(path, strict=False))
                 calls = self.selected(path, strict=True)
@@ -265,6 +273,9 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
         # The relay spawns cluster dials and accepted sessions, its deepest futures.
         self.assertIn("rs send-depth", self.selected("rs/moq-relay/src/cluster.rs", strict=True))
+        self.assertIn("rs send-depth", self.selected("rs/moq-watch/src/media.rs", strict=True))
+        self.assertIn("rs send-depth", self.selected("rs/moq-ffi/src/ffi.rs", strict=True))
+        self.assertIn("rs send-depth", self.selected("rs/moq-audio/src/playout.rs", strict=True))
 
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.

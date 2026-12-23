@@ -47,3 +47,7 @@ cargo check --locked --target-dir "$target_dir" -p moq-relay --lib
 # HLS spawns include followers with async alone and path followers with the default server.
 cargo check --locked --target-dir "$target_dir" -p moq-hls --lib --no-default-features --features async
 cargo check --locked --target-dir "$target_dir" -p moq-hls --lib
+# These crates spawn or export nested async work whose Send proofs must remain shallow.
+cargo check --locked --target-dir "$target_dir" -p moq-watch --lib --tests
+cargo check --locked --target-dir "$target_dir" -p moq-ffi --lib --tests
+cargo check --locked --target-dir "$target_dir" -p moq-audio --lib --tests

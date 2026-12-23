@@ -414,29 +414,32 @@ impl Drop for Deferred {
 /// Every primitive a binding call parks in goes through this: [`run`], [`Polled::wait`], and
 /// [`Background::finished`] and [`Background::watch`]. Nesting is harmless: every wake chain
 /// ends at the outermost host waker, and any one dispatch moves it off the root.
-pub(crate) async fn host<F: Future>(future: F) -> F::Output {
-	let mut future = std::pin::pin!(future);
-	// Reused while the host keeps its waker, which UniFFI's call future does.
-	let mut dispatch: Option<(Arc<Dispatch>, Waker)> = None;
-	std::future::poll_fn(|cx| {
-		// Polled by the root itself, the waker is the root's own, not a host's.
-		if ROOT.get() {
-			return future.as_mut().poll(cx);
-		}
-		if !dispatch
-			.as_ref()
-			.is_some_and(|(current, _)| current.host.will_wake(cx.waker()))
-		{
-			let current = Arc::new(Dispatch {
-				host: cx.waker().clone(),
-				queued: AtomicBool::new(false),
-			});
-			dispatch = Some((current.clone(), Waker::from(current)));
-		}
-		let (_, waker) = dispatch.as_ref().expect("set above");
-		future.as_mut().poll(&mut Context::from_waker(waker))
-	})
-	.await
+#[expect(clippy::manual_async_fn, reason = "the explicit Send RPIT bounds the proof depth")]
+pub(crate) fn host<F: Future + Send>(future: F) -> impl Future<Output = F::Output> + Send {
+	async move {
+		let mut future = std::pin::pin!(future);
+		// Reused while the host keeps its waker, which UniFFI's call future does.
+		let mut dispatch: Option<(Arc<Dispatch>, Waker)> = None;
+		std::future::poll_fn(|cx| {
+			// Polled by the root itself, the waker is the root's own, not a host's.
+			if ROOT.get() {
+				return future.as_mut().poll(cx);
+			}
+			if !dispatch
+				.as_ref()
+				.is_some_and(|(current, _)| current.host.will_wake(cx.waker()))
+			{
+				let current = Arc::new(Dispatch {
+					host: cx.waker().clone(),
+					queued: AtomicBool::new(false),
+				});
+				dispatch = Some((current.clone(), Waker::from(current)));
+			}
+			let (_, waker) = dispatch.as_ref().expect("set above");
+			future.as_mut().poll(&mut Context::from_waker(waker))
+		})
+		.await
+	}
 }
 
 impl Runtime {
@@ -563,12 +566,18 @@ impl Background {
 	}
 
 	/// Run a binding call through [`run`], ending it with the owner's failure once it fails.
-	pub async fn watch<T>(&self, future: impl Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+	pub async fn watch<T: Send>(
+		&self,
+		future: impl Future<Output = Result<T, MoqError>> + Send,
+	) -> Result<T, MoqError> {
 		run(self.supervise(future)).await
 	}
 
 	/// [`Self::watch`] without [`run`], for a caller already inside one.
-	pub async fn supervise<T>(&self, future: impl Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+	pub async fn supervise<T: Send>(
+		&self,
+		future: impl Future<Output = Result<T, MoqError>> + Send,
+	) -> Result<T, MoqError> {
 		self.check()?;
 		let result = if self.result.is_some() {
 			tokio::pin!(future);
@@ -637,9 +646,9 @@ pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(future: F) -> Backg
 ///
 /// A foreign cancel stops polling immediately. Freeing the call drops its future; nothing
 /// keeps running independently to consume an event in the meantime.
-pub(crate) fn run<F, T, E>(future: F) -> impl Future<Output = Result<T, MoqError>>
+pub(crate) fn run<F, T, E>(future: F) -> impl Future<Output = Result<T, MoqError>> + Send
 where
-	F: Future<Output = Result<T, E>>,
+	F: Future<Output = Result<T, E>> + Send,
 	E: Into<MoqError>,
 {
 	let mut call = Box::pin(moq_tokio::panic::isolate(async move {
@@ -722,8 +731,11 @@ impl<T> Polled<T> {
 	/// since another call may poll it before this one polls again.
 	pub async fn wait<R>(
 		&self,
-		mut poll: impl FnMut(&mut T, &kio::Waiter) -> Poll<Result<R, MoqError>>,
-	) -> Result<R, MoqError> {
+		mut poll: impl FnMut(&mut T, &kio::Waiter) -> Poll<Result<R, MoqError>> + Send,
+	) -> Result<R, MoqError>
+	where
+		T: Send,
+	{
 		self.calls.fetch_add(1, Ordering::Relaxed);
 		let _call = Call(&self.calls);
 		// The waiter this call polls the state with, on the bridge's waker.
@@ -969,10 +981,10 @@ impl<T: Send + 'static> Task<T> {
 	/// future is dropped later at `rust_future_free`. Spawned work would keep running until then
 	/// and take the very event the next call is waiting for. Each poll enters the runtime, so the
 	/// closure can still use tokio timers, sockets, and spawn.
-	pub async fn run<R, F, Fut>(&self, f: F) -> Result<R, MoqError>
+	pub async fn run<R: Send, F, Fut>(&self, f: F) -> Result<R, MoqError>
 	where
-		F: FnOnce(Guard<T>) -> Fut,
-		Fut: Future<Output = Result<R, MoqError>>,
+		F: FnOnce(Guard<T>) -> Fut + Send,
+		Fut: Future<Output = Result<R, MoqError>> + Send,
 	{
 		self.check()?;
 		let result = self
@@ -986,7 +998,10 @@ impl<T: Send + 'static> Task<T> {
 	}
 
 	/// Await `future` without the state's lock, with [Self::cancel] able to interrupt it.
-	pub async fn unlocked<R>(&self, future: impl Future<Output = Result<R, MoqError>>) -> Result<R, MoqError> {
+	pub async fn unlocked<R: Send>(
+		&self,
+		future: impl Future<Output = Result<R, MoqError>> + Send,
+	) -> Result<R, MoqError> {
 		self.check()?;
 		let mut cancel = self.cancel.subscribe();
 		let result = self

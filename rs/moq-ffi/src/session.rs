@@ -1058,7 +1058,10 @@ impl MoqSession {
 		}
 	}
 
-	async fn watch<T>(&self, future: impl std::future::Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+	async fn watch<T: Send>(
+		&self,
+		future: impl std::future::Future<Output = Result<T, MoqError>> + Send,
+	) -> Result<T, MoqError> {
 		self.publisher
 			.inner()
 			.driver
