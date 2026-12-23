@@ -21754,7 +21754,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
           }
         ];
         devDependencies = [
@@ -22180,7 +22180,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
             target = { target, features }: ("linux" == target."os" or null);
           }
         ];
@@ -56676,11 +56676,11 @@ rec {
         ];
 
       };
-      "web-transport-proto 0.7.0" = rec {
+      "web-transport-proto 0.7.1" = rec {
         crateName = "web-transport-proto";
-        version = "0.7.0";
+        version = "0.7.1";
         edition = "2021";
-        sha256 = "1i8plybxlmbpmkgq50mw48kh06hn5mzhnwchqz7g52mpib0i8gsd";
+        sha256 = "1w4i9i4v7jndsm175bszr1wn8vmmyn5rvj7p5f9q7adwddcv3y18";
         libName = "web_transport_proto";
         authors = [
           "Luke Curley"
