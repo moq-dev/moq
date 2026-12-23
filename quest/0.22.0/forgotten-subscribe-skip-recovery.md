@@ -40,7 +40,7 @@ Implementation steps:
    - Ensure a reader's demand spanning a forgotten skip gap triggers bounded recovery (at most once per reader's demand / route generation) so relay 0 asks upstream for the forgotten gap and forwards the resulting `SUBSCRIBE_SKIP` (or content) downstream without waiting for track end.
    - Guardrails:
      - Never spin re-asking upstream in a loop (verify against [#13078](https://github.com/moq-dev/moq/issues/13078) / [#13181](https://github.com/moq-dev/moq/pull/13181)).
-     - Never fan out one recovery subscription per individual gap on bursts (verify against [#13111](https://github.com/moq-dev/moq/issues/13111) / [js-net-subscribe-drop-bound.md](/quest/0.22.0/js-net-subscribe-drop-bound.md); batch/bound recovery ranges).
+     - Never fan out one recovery subscription per individual gap on bursts (verify against [#13111](https://github.com/moq-dev/moq/issues/13111) / js-net-subscribe-drop-bound.md; batch/bound recovery ranges).
      - Never invent skips, drops, content, or track ends locally (follow `AGENTS.md` caching rules).
    - If any function covered by `verify-resume` (`rs/moq-net/verify/resume/ResumeReader.tla`), `verify-failover` (`rs/moq-net/verify/failover/FailoverChain.tla`), or the Rust `klaw` models in `rs/moq-net/verify/README.md` changes, run those model checks and keep them green.
 3. **Audit and align JS `js/net/src/track.ts` (`#forgetDrops` / `#forgot`) and `js/net/src/lite/`**:
@@ -65,4 +65,3 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq#13065](https://github.com/moq-dev/moq/pull/13065) - draft one-logical-track-per-front redesign; keep the standalone two-relay regression test engine-independent
 - [moq-dev/moq#13181](https://github.com/moq-dev/moq/pull/13181) - stops the relay backfill spin when a raised backfill is dropped in the same poll, the [#13078](https://github.com/moq-dev/moq/issues/13078) re-ask spin class to avoid
-- [Bound CPU and recovery subscriptions on SUBSCRIBE_DROP bursts](/quest/0.22.0/js-net-subscribe-drop-bound.md) - [#13111](https://github.com/moq-dev/moq/issues/13111) per-gap recovery fan-out class to avoid

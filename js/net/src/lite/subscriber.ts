@@ -111,6 +111,7 @@ import { StreamId } from "./stream.ts";
 import {
 	decodeSubscribeResponse,
 	decodeSubscribeResponseMaybe,
+	dropBuffered,
 	EMPTY_RANGE,
 	inclusiveGroupEnd,
 	LiveRanges,
@@ -118,6 +119,7 @@ import {
 	type Retune,
 	requestedRange,
 	Subscribe,
+	type SubscribeResponse,
 	type SubscribeStart,
 	SubscribeUpdate,
 	startBuffered,
@@ -415,6 +417,12 @@ function joinAnnounced(prefix: Path.Valid, suffix: Path.Valid): Path.Valid {
 	if (error) throw new ProtocolViolation(error);
 	return path;
 }
+
+/** How many runs the passes over a copy's fills cover before letting the host run. */
+const FILL_WORK = 1024;
+
+/** A SUBSCRIBE_DROP or SUBSCRIBE_OLD. */
+type Dropped = Extract<SubscribeResponse, { drop: unknown } | { old: unknown }>;
 
 /** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
 function fillRun(range: WireRange): Run | undefined {
@@ -2647,6 +2655,7 @@ export class Subscriber {
 	// `entry`'s subscription. Mirrors the Rust serve loop's `RangeFills::poll`.
 	async #driveFills(entry: SubscribeEntry, fills: RangeFills): Promise<void> {
 		const demand = entry.track.demand();
+		let work = 0;
 		while (!fills.closed) {
 			// A stream still arriving on a recovery is kept only for someone reading it. The
 			// finished copy can release its request handler when the last recovery ends.
@@ -2654,6 +2663,12 @@ export class Subscriber {
 			if (fills.poll(entry.tail, !isAbandoned(demand)) || fills.recovering !== recovering)
 				entry.fillsChanged.update((revision) => revision + 1);
 			await fills.changed(entry.tail, demand);
+			// A pass costs every run it covers, and one write can carry a change for each of them. Once
+			// passes cost enough, the next takes in everything that arrived with it.
+			work += fills.size;
+			if (work < FILL_WORK) continue;
+			work = 0;
+			await yieldNow();
 		}
 		entry.fillsChanged.update((revision) => revision + 1);
 	}
@@ -3053,6 +3068,8 @@ export class Subscriber {
 	// locally; resets and malformed responses reject.
 	private async runResponses(stream: Stream, entry: SubscribeEntry): Promise<void> {
 		let observed: Sorted<bigint, bigint> | undefined;
+		// A lite-07 burst's drops, applied together: each one wakes every reader waiting in its range.
+		let drops: Dropped[] = [];
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			// The publisher answered, so its demand stands on the subscription from here.
@@ -3073,11 +3090,12 @@ export class Subscriber {
 					throw new ProtocolViolation("subscribe stream ended without SUBSCRIBE_END");
 				return;
 			}
-			// A reset releases our FIN, but its verdict may still precede the publisher's FIN.
-			// Abort our copy before recording OLD: the track preserves other arriving copies.
 			if (hasSkip(this.version) && ("drop" in resp || "old" in resp)) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				this.#dropped(entry, start, end, new StreamError("old" in resp ? StreamCode.Old : StreamCode.Cancel));
+				drops.push(resp);
+				if (dropBuffered(stream.reader, this.version)) continue;
+				for (const dropped of drops) this.#applyDrop(entry, dropped);
+				drops = [];
+				continue;
 			}
 			// Once its tail is accounted for, this feed no longer owns the copy's placement.
 			if (entry.feedEnded?.peek()) continue;
@@ -3140,38 +3158,44 @@ export class Subscriber {
 				if (keepsSubscribeOpen(this.version)) void this.#finishTail(stream, entry).catch(() => {});
 			} else if ("skip" in resp) {
 				this.#skipped(entry, resp.skip.start, resp.skip.end);
-			} else if ("drop" in resp || "old" in resp) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				if (!hasSkip(this.version)) entry.tail.account(start, end);
-				let refusal: Refusal;
-				if ("old" in resp) {
-					// Stale, recorded under the max age it names it judged under: a reader wider than that
-					// does not settle on it, and asks for the group with a request of its own. That holds
-					// for a group a fill asked for too: its recovery ends with that fill's readers, and
-					// left unrecorded the group would look owed by this feed. Mirrors the Rust
-					// `ServeLoop::apply_response`.
-					hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
-					refusal = stale(new StreamError(StreamCode.Old));
-				} else if (hasSkip(this.version)) {
-					hooks.loseTrackGroups(entry.track, start, end);
-					refusal = scoped(new NotFound(`group ${start}`));
-				} else {
-					if (hasTrackStream(this.version)) {
-						for (const writer of entry.writers ?? []) {
-							if (start <= writer.start && writer.start < end) hooks.abortGroup(writer, new LegacyDrop());
-						}
-						if (entry.dropBudget !== undefined) {
-							hooks.dropTrackGroups(entry.track, start, end, staleHole(entry.dropBudget, entry.staleCap));
-							continue;
-						}
-						for (const gap of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
-							hooks.legacyGap(entry.track, gap.start, gap.end);
-					} else hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
-					refusal = stale(new StreamError(StreamCode.Old));
-				}
-				entry.fills?.refuse(start, end, refusal);
+			} else if ("drop" in resp) {
+				const { start, end } = resp.drop;
+				entry.tail.account(start, end);
+				if (hasTrackStream(this.version)) {
+					for (const writer of entry.writers ?? []) {
+						if (start <= writer.start && writer.start < end) hooks.abortGroup(writer, new LegacyDrop());
+					}
+					if (entry.dropBudget !== undefined) {
+						hooks.dropTrackGroups(entry.track, start, end, staleHole(entry.dropBudget, entry.staleCap));
+						continue;
+					}
+					for (const gap of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
+						hooks.legacyGap(entry.track, gap.start, gap.end);
+				} else hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
+				entry.fills?.refuse(start, end, stale(new StreamError(StreamCode.Old)));
 			}
 		}
+	}
+
+	// Lite-07: the publisher will not deliver groups on this subscription.
+	#applyDrop(entry: SubscribeEntry, resp: Dropped): void {
+		const { start, end } = "drop" in resp ? resp.drop : resp.old;
+		// A reset releases our FIN, but its verdict may still precede the publisher's FIN.
+		// Abort our copy before recording OLD: the track preserves other arriving copies.
+		this.#dropped(entry, start, end, new StreamError("old" in resp ? StreamCode.Old : StreamCode.Cancel));
+		// Once its tail is accounted for, this feed no longer owns the copy's placement.
+		if (entry.feedEnded?.peek()) return;
+		if ("drop" in resp) {
+			hooks.loseTrackGroups(entry.track, start, end);
+			entry.fills?.refuse(start, end, scoped(new NotFound(`group ${start}`)));
+			return;
+		}
+		// Stale, recorded under the max age it names it judged under: a reader wider than that does
+		// not settle on it, and asks for the group with a request of its own. That holds for a group a
+		// fill asked for too: its recovery ends with that fill's readers, and left unrecorded the group
+		// would look owed by this feed. Mirrors the Rust `ServeLoop::apply_response`.
+		hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
+		entry.fills?.refuse(start, end, stale(new StreamError(StreamCode.Old)));
 	}
 
 	// Lite-07: record where one range starts, from its SUBSCRIBE_START, along with what the publisher

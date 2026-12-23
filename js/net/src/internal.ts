@@ -573,6 +573,18 @@ export function subtractRuns<R extends Run>(runs: readonly R[], cut: readonly Ru
 	return kept;
 }
 
+/** Every key in any of `lists` as sorted, disjoint, non-adjacent runs, in one pass over sorted lists. */
+export function mergeRuns(...lists: (readonly Run[])[]): Run[] {
+	const merged: Run[] = [];
+	for (const { start, end } of lists.flat().sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))) {
+		if (start >= end) continue;
+		const last = merged[merged.length - 1];
+		if (last && start <= last.end) last.end = max(last.end, end);
+		else merged.push({ start, end });
+	}
+	return merged;
+}
+
 /**
  * `drops` with each of the sorted, disjoint `runs` inserted as {@link insertDrop} inserts it, in
  * one pass: folding in a span of many runs costs the runs, not their square.

@@ -2,7 +2,7 @@ import { type Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import { Runs } from "./drops.ts";
 import { StreamCode } from "./error.ts";
-import { type Run, runGaps } from "./internal.ts";
+import { mergeRuns, type Run, runGaps } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
 
@@ -214,6 +214,20 @@ export class Tail {
 		const retired = this.#retired;
 		if (retired && retired.start <= key && key < retired.end && this.isSpent(key)) return StreamCode.Cancel;
 		return undefined;
+	}
+
+	/**
+	 * The parts of `[start, end)` a {@link drop} named, or may have: where its verdict was retired, and
+	 * everything below what the ledger forgot, which cannot say whether each was delivered or dropped.
+	 */
+	droppedIn(start: bigint, end: bigint): Run[] {
+		const forgotten = { start, end: min(end, this.#ledger.forgotten ?? 0n) };
+		const named = this.#dropped
+			.overlapping(start, end)
+			.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		const from = max(start, this.#retired?.start ?? end);
+		const to = min(end, this.#retired?.end ?? start);
+		return mergeRuns([forgotten], named, from < to ? this.spent(from, to) : []);
 	}
 
 	/** Whether a missing key needs a fresh subscription, as in {@link spent}. */
