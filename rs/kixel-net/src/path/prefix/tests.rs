@@ -286,7 +286,7 @@ fn keeps_one_root_beside_relative_members() {
 	let set = prefixes(&["a/b", "c", ".d"]);
 	let rooted = set.rooted("/r//s/").unwrap();
 	assert_eq!(rooted.root(), "r/s");
-	assert_eq!(rooted.members, set.members);
+	assert_eq!(rooted.0.members, set.0.members);
 	// Rooting again, comparing and rebasing never spell the root into a member.
 	let deeper = rooted.rooted("q").unwrap();
 	assert_eq!(deeper.root(), "q/r/s");
@@ -294,7 +294,7 @@ fn keeps_one_root_beside_relative_members() {
 	assert_eq!(prefixes(&["q/r"]).intersect(&deeper), deeper);
 	assert_eq!(deeper.rebase("q/r").root(), "s");
 	assert!(deeper.matches("q/r/s/c/x") && deeper.overlaps("q"));
-	assert!(deeper.root.as_ref().unwrap().absolute.get().is_none());
+	assert!(deeper.0.root.as_ref().unwrap().absolute.get().is_none());
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn a_root_split_anywhere_is_the_same_set() {
 		assert_eq!(split, &splits[0]);
 		assert_eq!(hash(split), hash(&flat));
 		assert_eq!(format!("{split:?}"), format!("{flat:?}"));
-		assert_eq!(split.clone().into_iter().collect::<Vec<_>>(), flat.members);
+		assert_eq!(split.clone().into_iter().collect::<Vec<_>>(), flat.0.members);
 	}
 	assert_ne!(splits[1], prefixes(&["a/b", "a/b/c"]));
 	assert_eq!(
