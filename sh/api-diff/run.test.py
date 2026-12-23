@@ -17,6 +17,17 @@ DEP = {
 }
 # `hidden` has a private feature, so run.sh documents it alone.
 CRATES = {"plain": "", "hidden": "[features]\n_private = []\n"}
+# `base` exports `hook` only under a private feature, which its dependent `user` turns on. The
+# release still called it `hooks`. Both sides document each alone.
+HOOKED = {
+    "base": ("[features]\n_hooks = []\n", '#[cfg(feature = "_hooks")]\npub fn hook() {}\n'),
+    "user": (
+        '[dependencies]\nbase = { path = "../base", version = "0.1", features = ["_hooks"] }\n\n'
+        "[features]\nextra = []\n_private = []\n",
+        '#[cfg(feature = "extra")]\npub fn extra() { base::hook() }\n'
+        '#[cfg(feature = "_private")]\npub fn private() {}\n',
+    ),
+}
 # Answers the crates.io index with each crate's one release.
 CURL = """#!/usr/bin/env bash
 while (($#)); do
@@ -27,7 +38,11 @@ while (($#)); do
     shift
 done
 features='{}'
-[[ $name != hidden ]] || features='{"_private":[]}'
+case $name in
+    hidden) features='{"_private":[]}' ;;
+    base) features='{"hooks":[]}' ;;
+    user) features='{"extra":[],"_private":[]}' ;;
+esac
 printf '{"name":"%s","vers":"0.1.0","yanked":false,"features":%s}\\n' "$name" "$features" >"$out"
 printf 200
 """
@@ -96,6 +111,26 @@ class Rust(unittest.TestCase):
         entries += [f'name = "{name}"\nversion = "0.1.0"\ndependencies = ["dep"]\n' for name in CRATES]
         write(self.repo / "Cargo.lock", "version = 4\n\n" + "\n".join(f"[[package]]\n{e}" for e in entries))
 
+    def add_hooked(self):
+        """Replace the workspace's crates with `base` and `user`, and release both."""
+        for name, (manifest, source) in HOOKED.items():
+            manifest = package(name, "0.1.0", manifest)
+            write(self.repo / name / "Cargo.toml", manifest)
+            write(self.repo / name / "src/lib.rs", source)
+            released = manifest.replace("_hooks", "hooks").replace('path = "../base", ', "")
+            self.vendor(name, "0.1.0", released, source.replace("_hooks", "hooks"))
+        write(self.repo / "Cargo.toml", f'[workspace]\nresolver = "2"\nmembers = {json.dumps(list(HOOKED))}\n')
+        write(
+            self.repo / "Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "base"\nversion = "0.1.0"\n\n'
+            '[[package]]\nname = "user"\nversion = "0.1.0"\ndependencies = ["base"]\n',
+        )
+
+    def functions(self, rustdoc):
+        """The functions a rustdoc JSON file documents."""
+        index = json.loads((self.repo / "target" / rustdoc).read_text())["index"]
+        return sorted(item["name"] for item in index.values() if "function" in item["inner"])
+
     def run_in(self, *args):
         done = subprocess.run(args, cwd=self.repo, env=self.env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -109,6 +144,28 @@ class Rust(unittest.TestCase):
                 report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
                 for name in CRATES:
                     self.assertIn(f"| {name} | 0.1.0 | unchanged |", report)
+
+    def test_a_dependent_leaks_no_private_feature(self):
+        self.add_hooked()
+        # The second run reads the baselines the first one cached.
+        for baselines in ("cold", "cached"):
+            with self.subTest(baselines=baselines):
+                report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
+                for name in HOOKED:
+                    self.assertIn(f"| {name} | 0.1.0 | unchanged |", report)
+                for side in ("doc", "api-diff-baseline/doc"):
+                    self.assertEqual(self.functions(f"{side}/base.json"), [])
+                    self.assertEqual(self.functions(f"{side}/user.json"), ["extra"])
+
+    def test_a_failed_crate_fails_the_run(self):
+        self.add_hooked()
+        write(self.repo / "base/src/lib.rs", "pub fn broken(\n")
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "rust"], cwd=self.repo, env=self.env, capture_output=True, text=True
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("pub fn broken(", done.stderr)
+        self.assertNotIn("Public API diff", done.stdout)
 
 
 if __name__ == "__main__":
