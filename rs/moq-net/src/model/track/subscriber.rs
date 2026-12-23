@@ -662,7 +662,8 @@ impl Subscriber {
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
 	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
 	/// before handing out, any while the time it reads from is not placed or, on a received copy,
-	/// while nothing landed there or above for a fill to be asked below, or one this received
+	/// while nothing landed there or above for a fill to be asked below, unless it asks below a
+	/// resolved start without, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
@@ -685,7 +686,9 @@ impl Subscriber {
 			return true;
 		}
 		// A fill asks only for holes below a group that landed here, so until one does it has yet
-		// to ask for these. The first to land, a drop, or the track's end wakes the read.
+		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
+		// read ends asks below a resolved start with no landing: only what it has yet to judge
+		// there is unasked.
 		let upstream = &state.data.upstream;
 		let asks = match upstream.start {
 			FeedStart::Resolved(_) => !upstream.fills_from_start,
@@ -696,9 +699,23 @@ impl Subscriber {
 			&& !state.outcome.is_released()
 		{
 			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
-			if groups.start < end
-				&& first_open(std::iter::once(groups.start..=end - 1), |key| state.hole_end(key, true)).is_some()
-			{
+			let window = &cursor.filter.window;
+			let asked = (state.fills_below().filter(|_| window.end().is_some()))
+				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
+			let mut unasked = Vec::new();
+			let mut from = groups.start;
+			while let Some(run) = window.clip_missable(from..asked) {
+				from = run.end;
+				match &cursor.misses {
+					Some(misses) => unasked.extend(misses.unjudged(&run)),
+					None => unasked.push(run),
+				}
+			}
+			unasked.push(asked..end);
+			let runs = (unasked.into_iter())
+				.filter(|run| !run.is_empty())
+				.map(|run| run.start..=run.end - 1);
+			if first_open(runs, |key| state.hole_end(key, true)).is_some() {
 				return true;
 			}
 		}

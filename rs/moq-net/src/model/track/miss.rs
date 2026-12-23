@@ -652,6 +652,11 @@ impl Misses {
 		self.wanted.iter().next().map(|run| run.start)
 	}
 
+	/// The parts of `groups` no probe judged yet: neither asked of a fill nor given up.
+	pub fn unjudged<'a>(&'a self, groups: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		self.judged.gaps(groups)
+	}
+
 	/// The keys a fill refused that the live feed may still deliver, so are not given up yet.
 	pub fn refused(&self) -> &RangeSet<u64> {
 		&self.refused
@@ -1321,6 +1326,7 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let ends = bound.map(|bound| bound.end);
 		let (bound, awaited_at) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A fetch still judges the
@@ -1359,7 +1365,10 @@ impl Misses {
 		// A group its own publisher gave up above its newest bounds the history owed, as a
 		// produced one would.
 		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
-		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned) else {
+		// The feed never lands a group below the start its publisher resolved, so a read that ends
+		// asks for those without waiting for one above them, which a quiet track may never send.
+		let below = (ends.zip(state.fills_below())).and_then(|(end, start)| end.min(start).checked_sub(1));
+		let Some(newest) = newest.max(bound).max(unknown).max(dropped).max(abandoned).max(below) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
@@ -3032,6 +3041,18 @@ impl TrackState {
 		last < from
 			|| (taken.covers(from..last)
 				&& (taken.contains(last) || self.data.lookup.get(&last).is_some_and(|slot| slot.is_walked())))
+	}
+
+	/// The start below which only a fill delivers to this received copy: the one its publisher
+	/// resolved, unless its readers ask no fills there.
+	pub(super) fn fills_below(&self) -> Option<u64> {
+		let upstream = &self.data.upstream;
+		match upstream.start {
+			super::FeedStart::Resolved(start) if upstream.anchors.received() && !upstream.fills_from_start => {
+				Some(start)
+			}
+			_ => None,
+		}
 	}
 
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far

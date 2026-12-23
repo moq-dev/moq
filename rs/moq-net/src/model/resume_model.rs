@@ -1551,6 +1551,80 @@ fn a_group_the_next_route_gives_up_is_a_gap_below_what_it_held_back() {
 	}
 }
 
+/// The replacing route says its feed starts past the lost group and then sends nothing: the reader
+/// asks for that group all the same, so the whole one above waits only for the answer.
+#[test]
+fn a_quiet_route_is_asked_for_what_the_dead_one_lost() {
+	for case in 0..4 {
+		let (refused, answers) = (case & 1 != 0, case & 2 != 0);
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 2);
+			unread().await;
+			model.join(0, HISTORY).await.unwrap();
+			model.write(0, 2, 0, usize::MAX);
+			model.settle().await.unwrap();
+			model.up(0, 0);
+			model.settle().await.unwrap();
+			model.write(0, 2, 1, 1);
+			model.write(0, 2, 2, usize::MAX);
+			model.down(0, 2);
+			let standby = model.identities[0].routes[0].as_mut().unwrap();
+			// How each wire places where the backfill starts with no group held: moq-lite's publisher
+			// answers it, and moq-transport's starts at the key itself.
+			standby.track.anchored();
+			match answers {
+				true => standby.track.time_starts([(1, Some(1))]),
+				false => standby.track.starts_at_keys(),
+			}
+			standby.track.start_resolved(3).unwrap();
+			let fills = standby.fills.take().unwrap();
+			unread().await;
+			model.poll(0).unwrap();
+			assert_eq!(
+				model.readers[0].as_ref().unwrap().handed,
+				[0],
+				"refused {refused}, answers {answers}"
+			);
+
+			let mut asked = false;
+			while let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+				if !(fill.start().group..fill.end()).contains(&1) {
+					continue;
+				}
+				asked = true;
+				if refused {
+					fill.drop_groups(1..2);
+					continue;
+				}
+				let mut writer = fill.accept(1, None).unwrap().expect("a fresh group");
+				for frame in 0..frames(1) {
+					let at = Timestamp::from_millis(1).unwrap();
+					writer.write_frame(Frame::new(at, payload(0, 1, frame))).unwrap();
+				}
+				writer.finish().unwrap();
+				let publisher = &mut model.identities[0];
+				publisher.written.insert(1, frames(1));
+				publisher.complete.insert(1);
+			}
+			assert!(
+				asked,
+				"refused {refused}, answers {answers}: the lost group is asked for"
+			);
+			for _ in 0..3 {
+				unread().await;
+				model.poll(0).unwrap();
+			}
+			let lost = match refused {
+				true => Seen::Gap(1),
+				false => Seen::Group(1),
+			};
+			let reader = model.readers[0].as_ref().unwrap();
+			assert_eq!(reader.seen, [Seen::Group(0), lost, Seen::Group(2)]);
+		});
+	}
+}
+
 /// The replacing route gives a lost group up while there is nothing to hand out yet, and
 /// the reader polls: the gap still goes out before the next group does.
 #[test]

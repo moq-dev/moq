@@ -746,6 +746,7 @@ impl Consumer {
 				// A reader normally follows just one route. Each spare slot holds an entire copy.
 				copies: Vec::with_capacity(1),
 				newest: None,
+				oldest: None,
 				skipped: RangeSet::new(),
 				resumed: None,
 				refused: None,

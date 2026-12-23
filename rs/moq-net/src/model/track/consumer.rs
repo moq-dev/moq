@@ -1102,6 +1102,19 @@ impl Consumer {
 		})
 	}
 
+	/// The first key in `span` the live feed accounted for on this copy, whether or not it still
+	/// holds the group: one cut off or evicted since counts.
+	pub(crate) fn first_arrived(&self, span: ops::Range<u64>) -> Option<u64> {
+		if let Some(serving) = self.serving() {
+			return serving.first_arrived(span);
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let first = state.data.production.arrivals.accounted(span).next();
+			first.map(|run| run.start)
+		})
+	}
+
 	/// Resolve the track's [`Info`] without subscribing.
 	///
 	/// A [`Consumer`] is a lazy handle, so the info may not be known yet: this waits

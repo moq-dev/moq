@@ -58,6 +58,9 @@ pub(super) struct Reader {
 	pub(super) copies: Vec<Copy>,
 	/// The newest group handed out: a switch's boundary is never below it.
 	pub(super) newest: Option<u64>,
+	/// The oldest group handed out: the track has none the reader knows of below it and what its
+	/// copies received; see [`Reader::lost_below`].
+	pub(super) oldest: Option<u64>,
 	/// The skipped run from the start of each key run the local floor or cap keeps out of a gap
 	/// under the serving copy's resume point, recorded as the copies declare it, so it outlives
 	/// the copy and the cache that held it. Only that run, at most two a gap however many routes
@@ -1294,6 +1297,7 @@ impl Reader {
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		self.newest = self.newest.max(Some(key));
+		self.oldest = Some(self.oldest.map_or(key, |oldest| oldest.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
 		// continues it, so it stays while the group is read; see [`Copy::retains`]. Recorded
 		// even with one copy, since a later route's copy may come to hold it.
@@ -2077,15 +2081,27 @@ impl Reader {
 		if start >= end {
 			return RangeSet::new();
 		}
-		// Before anything was handed out, the track may just start above the keys below.
-		let start = match self.newest {
-			Some(_) => start,
-			None => (self.copies.iter())
-				.filter_map(|copy| copy.track.cached_groups(start..end).first().copied())
-				.min()
-				.unwrap_or(end),
-		};
-		self.open_in(start..end, delivered, &kio::Waiter::noop())
+		// The track may just start above the keys below: none is lost under the first group the
+		// reader knows of, one handed out, one that arrived, even if cut since, or where a live
+		// join was placed.
+		let joined = self.joined();
+		let arrived = (self.copies.iter()).filter_map(|copy| copy.track.first_arrived(start..end));
+		let first = arrived.chain(self.oldest).chain(joined).min().unwrap_or(end);
+		if first >= end {
+			return RangeSet::new();
+		}
+		self.open_in(start.max(first)..end, delivered, &kio::Waiter::noop())
+	}
+
+	/// The lowest group a live join of the reader was placed at.
+	fn joined(&mut self) -> Option<u64> {
+		self.window();
+		(self.mirrored.ranges().iter())
+			.filter(|(_, range)| matches!(range.start, track::Start::Live { .. }))
+			.filter_map(|(key, _)| self.window.resolved_key(*key))
+			.filter(|resolved| resolved.floored)
+			.map(|resolved| resolved.start)
+			.min()
 	}
 
 	/// The next queued run that `record` has not delivered and no other copy may still

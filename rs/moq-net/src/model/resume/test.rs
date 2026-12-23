@@ -11167,6 +11167,37 @@ fn the_last_routes_lost_group_is_a_gap() {
 	}
 }
 
+/// The last route dies before anything was handed out. The track may just start at the lowest
+/// group it sent, so nothing below that is a gap, while one cut short is.
+#[test]
+#[cfg(feature = "async")]
+fn a_first_group_is_a_gap_only_once_it_arrived() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical).ordered();
+		let failure = || Error::Stream(StreamError::Session(SessionError::Cancel));
+		if cut {
+			let mut lost = a.create_empty(group::Info { start: 5 }).unwrap();
+			lost.write_frame(Frame::new(ts(5), b"x".as_ref())).unwrap();
+			write(&a, 6);
+			lost.handle().abort(failure()).unwrap();
+		} else {
+			write(&a, 6);
+		}
+		a.clone().abort(failure()).unwrap();
+		routes.end(Err(failure()));
+		let items = drain_items(&mut sub);
+		let expected: &[&str] = match cut {
+			true => &["gap 5..6 not found", "group 6"],
+			false => &["group 6"],
+		};
+		assert_eq!(items[..items.len() - 1], *expected, "cut {cut}: {items:?}");
+	}
+}
+
 /// A front's reader ends with a retryable error once its route leaves more starts between its
 /// groups unnamed than a reader may remember, and a new subscription reads on.
 #[test]
