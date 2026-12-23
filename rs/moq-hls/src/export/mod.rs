@@ -1059,6 +1059,7 @@ mod tests {
 	mod lineage;
 	mod metadata;
 	mod parts;
+	mod sparse;
 	mod stalled;
 
 	use moq_net::frame::Frame;
@@ -3506,14 +3507,14 @@ mod tests {
 		assert!(preserved.next().await.unwrap().is_none());
 	}
 
-	/// A group missing from the feed is asked for again, and placed when the publisher still serves
-	/// it. One it dropped is a gap on a timed copy, but an untimed one can't tell it from keys that
-	/// never held a group.
+	/// On a timed copy, a group missing from the feed is asked for again, and placed when the
+	/// publisher still serves it, else a gap. An untimed copy can't tell it from keys that never held
+	/// a group, so its segment lists without it, servable or not.
 	#[tokio::test(start_paused = true)]
-	async fn a_group_missing_among_sparse_keys_is_recovered() {
+	async fn a_group_missing_among_sparse_keys_is_recovered_only_when_timed() {
 		for (version, servable, samples) in [
-			("moq-lite-05", true, Some(4)),
-			("moq-lite-06", true, Some(4)),
+			("moq-lite-05", true, Some(2)),
+			("moq-lite-06", true, Some(2)),
 			("moq-lite-07", true, Some(4)),
 			("moq-lite-05", false, Some(2)),
 			("moq-lite-06", false, Some(2)),
@@ -3539,7 +3540,7 @@ mod tests {
 			const MISSING: u64 = 3_000;
 			let requests = video.requests();
 			let answer = async {
-				// The feed asks for it first, then the export once the feed gave up on it.
+				// The feed asks for it first, then a timed export once the feed gave up on it.
 				let fill = requests.requested_fill().await.unwrap().unwrap();
 				let missing = MISSING..MISSING + 1;
 				assert_eq!(fill.start().group..fill.end(), missing, "{context}");
@@ -3547,6 +3548,9 @@ mod tests {
 					return fill.drop_groups(missing);
 				}
 				fill.refuse_groups(missing, moq_net::Error::Stream(moq_net::StreamError::NotSupported));
+				if samples != Some(4) {
+					return;
+				}
 				let fill = requests.requested_fill().await.unwrap().unwrap();
 				let mut group = fill.accept(MISSING, None).unwrap().expect("still missing");
 				for frame in frames(MISSING) {

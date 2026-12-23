@@ -1218,6 +1218,17 @@ class Reader implements ResumeSource {
 	}
 
 	/**
+	 * Whether range `key`, its start raised from `time`, still needs a backfill under `resumed` to
+	 * place it: not once the reader holds or passed every group through the range's end.
+	 * {@link #backfillGaps} asks by this and {@link #fillOwes} keeps by it, so a backfill is asked
+	 * once and kept until it answers.
+	 */
+	#owesStart(key: bigint, time: bigint, resumed: bigint, delivered: Delivered): boolean {
+		const end = this.#ranges()[Number(key)]?.end;
+		return !delivered.judged(time, min(resumed, (end ?? resumed) + 1n));
+	}
+
+	/**
 	 * Place each unsettled {@link #window} range where a copy resolved it, on its own: one whose
 	 * start still waits leaves the rest placed, so a publisher names their starts. Mirrors the Rust
 	 * `Reader::resolve`.
@@ -1555,16 +1566,14 @@ class Reader implements ResumeSource {
 		let floor = window.floor();
 		const serving = this.#copies.at(-1);
 		const resumed = serving && resumePoint(serving);
-		// Where what a raised start owes under the resume point ends: its range may end first.
 		const ranges = this.#ranges();
-		const through = (key: bigint, resumed: bigint) => min(resumed, (ranges[Number(key)]?.end ?? resumed) + 1n);
 		if (floor === undefined && raisedAt.size !== window.unsettled().size) {
 			// The gaps wait for the other ranges to place, but an owed raised start is asked now: its
 			// backfill places it whatever they wait on, and a later ask finds it.
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
 			for (const [key, time] of raisedAt) {
-				if (!delivered.judged(time, through(key, resumed)))
+				if (this.#owesStart(key, time, resumed, delivered))
 					start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
@@ -1580,7 +1589,7 @@ class Reader implements ResumeSource {
 		const owed: bigint[] = [];
 		const placed: (Resolved | undefined)[] = [];
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && !delivered.judged(time, through(key, resumed))) {
+			if (resumed !== undefined && this.#owesStart(key, time, resumed, delivered)) {
 				owed.push(time);
 				continue;
 			}
@@ -2838,11 +2847,17 @@ class Reader implements ResumeSource {
 		const serving = this.#copies.at(-1);
 		const resumed = serving && !serving.replaced ? resumePoint(serving) : undefined;
 		const until = min(end, resumed ?? 0n);
-		// Placement is owed even when the live feed starts above the whole backfill
-		// and the fold hid every gap. Mirrors Copy::places_folded.
-		if (copy.backfill && copy.floor !== undefined && copy.sub.closed.peek() === undefined) {
-			for (const time of this.#raised().values()) {
-				if (copy.floor <= time && delivered.hasUnjudged(time, until)) return "wait";
+		// Placement is owed even when no group can land on the live feed, which may start above the
+		// whole backfill, or be left of a range read or skipped whole. A closed copy places nothing
+		// more.
+		if (
+			copy.backfill &&
+			copy.floor !== undefined &&
+			resumed !== undefined &&
+			copy.sub.closed.peek() === undefined
+		) {
+			for (const [key, time] of this.#raised()) {
+				if (copy.floor <= time && this.#owesStart(key, time, resumed, delivered)) return "wait";
 			}
 		}
 		if (start >= until) return undefined;

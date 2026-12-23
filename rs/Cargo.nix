@@ -49874,8 +49874,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         dependencies = [
           {
@@ -49896,8 +49896,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         procMacro = true;
         libName = "swole_macros";

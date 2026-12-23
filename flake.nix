@@ -559,6 +559,9 @@
                   # code built in two checkouts differs by its path and counts
                   # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
+                  # uv otherwise prefers its own user-level interpreters, which can
+                  # fail to start under this shell's Python environment.
+                  UV_PYTHON_PREFERENCE = "only-system";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {

@@ -7568,9 +7568,10 @@ impl ServeLoop {
 			}
 			// Lite-07 judged it stale, recorded under the max age the drop names it judged under.
 			// A reader no wider settles on it; a wider one asks for the group on a request of its
-			// own, since this subscription never delivers it. A key already skipped stays skipped,
-			// and one whose group arrived keeps it. A group a fill asked for too is recovered on its
-			// own, but if that finds nothing, only this says the feed owes it no more.
+			// own, since this subscription never delivers it. That holds for a group a fill asked for
+			// too: its recovery ends with that fill's readers, and left unrecorded it would look owed
+			// by the live feed to the readers after them. A key already skipped stays skipped, and one
+			// whose group arrived keeps it.
 			lite::SubscribeResponse::Old(old) => {
 				let groups = old.groups.clone();
 				if groups.is_empty() {

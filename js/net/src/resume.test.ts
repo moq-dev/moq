@@ -1435,6 +1435,118 @@ test("a raised start owes no group past its range's end", async () => {
 });
 
 /**
+ * A reader of groups 6 and 8 switched to a received route that holds only group 8, with the rest
+ * skipped, then edited to `ranges`: every group from 6 up to the resume point is read or skipped,
+ * but only the new route's answer says where a range from 6 starts. A read waits for a group
+ * before that answer.
+ */
+async function owedStart(ranges: track.Range[]) {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	hooks.receiveTrack(tb.producer);
+	for (const key of [6n, 8n]) ta.write(key);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 6n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([6n, 8n]);
+	tb.write(8n);
+	hooks.skipTrackGroups(tb.producer, 0n, 6n);
+	hooks.skipTrackGroups(tb.producer, 7n, 8n);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
+	await clock.advance(Duration.ZERO);
+	sub.update({ ranges });
+	const read = { ended: false, group: undefined as bigint | undefined };
+	// Waiting before the route answers.
+	const pending = sub.recvGroup().then((group) => {
+		read.ended = group === undefined;
+		read.group = group?.start;
+	});
+	const flush = async () => {
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+	};
+	await flush();
+	return { front, sub, tb, read, pending, flush };
+}
+
+/**
+ * A waiting read keeps the backfill that places its range until the route answers, though no group
+ * is left to land on it.
+ */
+test("a waiting read keeps the backfill that places its range", async () => {
+	const { sub, tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }]);
+	expect(read.ended).toBe(false);
+	expect(askedFor(tb.producer, 6n)).toBe(true);
+	hooks.timeStarts(tb.producer, [[6n, 6n]]);
+	await flush();
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
+	expect(read.ended).toBe(true);
+	await pending;
+});
+
+/** As above, beside a range still waiting for its first group, which the read then hands out. */
+test("a waiting read keeps the backfill that places its range beside a waiting range", async () => {
+	const { sub, tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }, { start: 20n }]);
+	expect(askedFor(tb.producer, 6n)).toBe(true);
+	hooks.timeStarts(tb.producer, [[6n, 6n]]);
+	await flush();
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
+	expect(read).toEqual({ ended: false, group: undefined });
+	hooks.timeStarts(tb.producer, [[20n, 20n]]);
+	tb.write(20n);
+	await flush();
+	expect(read.group).toBe(20n);
+	await pending;
+});
+
+/** As above, when the track closes before the route answers: a closed copy places nothing more. */
+test("a waiting read ends once the track of the backfill placing its range finishes", async () => {
+	const { tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }]);
+	expect(askedFor(tb.producer, 6n)).toBe(true);
+	expect(read.ended).toBe(false);
+	tb.producer.finish();
+	await flush();
+	expect(read.ended).toBe(true);
+	expect(askedFor(tb.producer, 6n)).toBe(false);
+	await pending;
+});
+
+/** As above, when the route fails: the next one is asked to place the range. */
+test("a waiting read has the next route place its range once a route fails", async () => {
+	const { front, sub, tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }]);
+	const source = new BroadcastProducer();
+	const handle = source.consume();
+	defer(() => {
+		handle.close();
+		source.close();
+	});
+	const tc = copy(source);
+	hooks.receiveTrack(tc.producer);
+	hooks.abortTrack(tb.producer, new StreamError(StreamCode.SessionClosed));
+	front.serve(handle);
+	await flush();
+	expect(read.ended).toBe(false);
+	expect(askedFor(tc.producer, 6n)).toBe(true);
+	tc.write(8n);
+	hooks.skipTrackGroups(tc.producer, 7n, 8n);
+	hooks.timeStarts(tc.producer, [[6n, 6n]]);
+	await flush();
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
+	expect(read.ended).toBe(true);
+	await pending;
+});
+
+/**
  * As a backfill placing a raised start under an end past the resume point, with the received
  * replacement behind an inner front: the backfill through it places the start as a plain copy's
  * would, so the read ends once the range is read. Mirrors the Rust

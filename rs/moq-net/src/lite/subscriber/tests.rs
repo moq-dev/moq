@@ -5054,6 +5054,63 @@ fn the_cap_is_where_the_last_range_ends() {
 	assert_eq!(cap(&[ending(Some(lite::Anchor::Time(3))), ending(None)]), None);
 }
 
+/// An OLD settles only the readers no wider than the budget it names, though a fill had asked
+/// for the group too: the subscription never delivers it, so a wider reader asks for it at once,
+/// whether it waited before the verdict or came after the reader whose fill asked left.
+#[kio::test]
+async fn an_old_group_a_fill_asked_for_is_still_owed_a_wider_reader() {
+	for waits_first in [true, false] {
+		let budget = Duration::from_millis(500);
+		let (serve, mut serving, _tail, _broadcast) = lite07_serving(budget).await;
+		let requests = serving.serving.requests();
+		let waiter = kio::Waiter::noop();
+		serving.serving.start_resolved(0).unwrap();
+		for key in [0, 3] {
+			let mut group = serving.serving.create_empty(group::Info { start: key }).unwrap();
+			group.write_frame(Frame::new(group.key_time(), &b"x"[..])).unwrap();
+			group.finish().unwrap();
+		}
+		// A narrower reader's fill asked for groups 1 and 2, and that reader left.
+		let Sub::Active(active) = &mut serving.sub else {
+			unreachable!("an active subscription");
+		};
+		active.fill_groups.insert(1..3);
+		serving.range_fills.ask.groups.insert(1..3);
+
+		let every = crate::track::Subscription::default().with_range(..).with_max(None);
+		let join = |serving: &ServeLoop| {
+			let mut reader = serving.serving.subscribe(every.clone()).ordered();
+			let Poll::Ready(Ok(Some(group))) = reader.poll_next_group(&waiter) else {
+				panic!("group 0 is held");
+			};
+			assert_eq!(group.start, 0);
+			assert!(reader.poll_next_group(&waiter).is_pending(), "group 1 is owed");
+			reader
+		};
+		let early = waits_first.then(|| join(&serving));
+		assert!(
+			requests.poll_requested_fill(&waiter).is_pending(),
+			"the subscription may still deliver them"
+		);
+
+		serving
+			.apply_response(
+				&serve,
+				lite::SubscribeResponse::Old(lite::SubscribeOld {
+					groups: 1..3,
+					max_age: budget,
+				}),
+			)
+			.unwrap();
+		let mut reader = early.unwrap_or_else(|| join(&serving));
+		assert!(reader.poll_next_group(&waiter).is_pending());
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+			panic!("waits_first={waits_first}: the wider reader never asked for what the OLD named");
+		};
+		assert_eq!((fill.start().group, fill.end()), (1, 3), "waits_first={waits_first}");
+	}
+}
+
 /// A group that arrives over a lite-07 stale (OLD) drop wins over it in the copy, whichever
 /// lands first: the group's stream may overtake the drop, or a recovery may deliver it. A
 /// group still arriving is never aborted by the drop, and an update owes none of them again.
