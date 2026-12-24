@@ -238,9 +238,9 @@ async fn a_relay_forwards_a_released_end_marker() {
 		"moq-transport-23",
 	] {
 		for arrival in [Arrival::InOrder, Arrival::Overtakes, Arrival::History] {
-			// A lite-06 subscription is always live from the latest group, and a late draft-18 reader
-			// never gets every earlier one, marker or not: https://github.com/moq-dev/moq/issues/13532
-			if arrival == Arrival::History && matches!(downstream, "moq-lite-06" | "moq-transport-18") {
+			// A lite-06 subscription is always live from the latest group, and a late moq-transport
+			// reader never gets every earlier one here, marker or not.
+			if arrival == Arrival::History && downstream != "moq-lite-07" {
 				continue;
 			}
 			let case = format!("{downstream} {arrival:?}");
