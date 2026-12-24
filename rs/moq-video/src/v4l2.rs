@@ -1549,7 +1549,8 @@ impl Linear {
 		let format = self
 			.lib
 			.pooled_format(fd)
-			.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceFromFd: {err}")))?;
+			.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceFromFd: {err}")))?
+			.ok_or_else(|| Error::UnsupportedCodec("a Jetson's pictures are read as 8-bit 4:2:0 only".into()))?;
 		let pool = match &self.pool {
 			Some(pool) if pool.format() == format => pool.clone(),
 			_ => {

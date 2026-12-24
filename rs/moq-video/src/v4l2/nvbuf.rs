@@ -58,22 +58,6 @@ const NV12_FORMATS: [c_int; 5] = [
 	COLOR_FORMAT_NV12_2020,
 ];
 
-/// The same five at 10 bits: `NVBUF_COLOR_FORMAT_NV12_10LE`, `_10LE_ER`, `_10LE_709`,
-/// `_10LE_709_ER` and `_10LE_2020`, in the order of [`NV12_FORMATS`].
-const NV12_10_FORMATS: [c_int; 5] = [29, 37, 38, 39, 40];
-/// The same five at 12 bits: `NVBUF_COLOR_FORMAT_NV12_12LE`, `_12LE_ER`, `_12LE_709`,
-/// `_12LE_709_ER` and `_12LE_2020`.
-const NV12_12_FORMATS: [c_int; 5] = [30, 85, 86, 87, 49];
-
-/// The member of [`NV12_FORMATS`] declaring the colorimetry `format` declares, for an NV12
-/// format of any depth.
-fn eight_bit(format: c_int) -> Option<c_int> {
-	[NV12_FORMATS, NV12_10_FORMATS, NV12_12_FORMATS]
-		.iter()
-		.find_map(|formats| formats.iter().position(|&known| known == format))
-		.map(|at| NV12_FORMATS[at])
-}
-
 /// `NVBUF_LAYOUT_PITCH`, rows the CPU can read.
 const LAYOUT_PITCH: c_int = 0;
 /// `NVBUF_MEM_SURFACE_ARRAY`, the Jetson's native memory, which `NvBufSurfaceMap` can map and
@@ -431,22 +415,15 @@ impl Lib {
 	}
 
 	/// The colour format a pooled surface copied out of the surface behind `fd` takes: the
-	/// source's own, so that the copy moves the samples unchanged.
+	/// source's own, so that the copy moves the samples unchanged. `None` when that is not 8-bit
+	/// NV12, such as a 10-bit stream's.
 	///
 	/// `libnvv4l2` tags a decoder's buffers with the colorimetry it read from the stream, and
 	/// `00_video_decode` (`video_decode_main.cpp`, `query_and_set_capture`) allocates its
-	/// pitch-linear target in the matching format for the same reason. A 10- or 12-bit source
-	/// takes the 8-bit format of the same colorimetry, so the copy only drops the extra bits.
-	/// Anything else keeps the plain NV12 the pool always used, converted to on the way.
-	pub(crate) fn pooled_format(&self, fd: c_int) -> io::Result<c_int> {
+	/// pitch-linear target in the matching format for the same reason.
+	pub(crate) fn pooled_format(&self, fd: c_int) -> io::Result<Option<c_int>> {
 		let format = color_format(self.surface_of(fd)?);
-		Ok(match eight_bit(format) {
-			Some(format) => format,
-			None => {
-				tracing::debug!(format, "a Jetson surface outside the NV12 formats; pooling it as NV12");
-				COLOR_FORMAT_NV12
-			}
-		})
+		Ok(NV12_FORMATS.contains(&format).then_some(format))
 	}
 
 	/// The surface the library registered behind `fd`.
@@ -913,6 +890,23 @@ pub(crate) struct Pitch<'a> {
 mod tests {
 	use super::*;
 
+	/// On a Jetson, a 10-bit picture is refused rather than narrowed to 8 bits. Runs nothing without
+	/// the libraries.
+	#[test]
+	fn a_ten_bit_surface_is_refused() {
+		/// `NVBUF_COLOR_FORMAT_NV12_10LE`.
+		const NV12_10LE: c_int = 29;
+		let Some(lib) = lib() else {
+			return;
+		};
+		let source = lib.allocate(Size::new(320, 256), 1, NV12_10LE).expect("10-bit surface");
+		// SAFETY: the surface just allocated, whose one buffer's descriptor the library registered.
+		let fd = unsafe { (*(*source).surface_list).buffer_desc } as c_int;
+		assert_eq!(lib.pooled_format(fd).expect("the source's format"), None);
+		// SAFETY: the source is unmapped and nothing else holds it.
+		unsafe { (lib.destroy)(source) };
+	}
+
 	/// On a Jetson with the libraries, a block-linear surface converts to a pitch-linear one
 	/// whose planes cover the frame; elsewhere the libraries are absent and nothing runs.
 	#[test]
@@ -926,7 +920,7 @@ mod tests {
 			.expect("block-linear surface");
 		// SAFETY: the surface just allocated, whose one buffer's descriptor the library registered.
 		let fd = unsafe { (*(*source).surface_list).buffer_desc } as c_int;
-		let format = lib.pooled_format(fd).expect("the source's format");
+		let format = lib.pooled_format(fd).expect("the source's format").expect("8-bit NV12");
 		assert_eq!(
 			format, COLOR_FORMAT_NV12_709_ER,
 			"a pooled copy would convert the source"

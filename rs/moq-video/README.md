@@ -272,6 +272,8 @@ H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
 decode it. VA-API decodes H.264 and H.265
 to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
 Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
+A Jetson decodes H.264, H.265, and AV1 to NVMM surfaces its own encoder takes,
+and also rejects 10-bit samples.
 libvpx decodes VP8 and VP9
 profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
 refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields
