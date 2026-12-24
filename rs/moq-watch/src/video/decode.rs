@@ -1049,6 +1049,82 @@ pub(crate) mod tests {
 		burst(false, false).await;
 	}
 
+	/// The 61-frame tune-in burst from #3946 must reach the clock before the
+	/// window drains its first picture, regardless of the raw queue's capacity.
+	#[tokio::test]
+	async fn a_wide_delay_observes_the_whole_tune_in_burst() {
+		tokio::time::pause();
+		let delay = Duration::from_secs(2);
+		let media = media(delay);
+		let landed = Instant::now();
+		let track = track((0..=60).map(|index| frame(index * 33, index == 0)), delay).await;
+		// Opening a decoder takes time, but the schedule is anchored to the cache arrival.
+		tokio::time::advance(Duration::from_millis(10)).await;
+		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::default()));
+		tokio::task::yield_now().await;
+		let presentation = media.presentation.consume();
+		assert_eq!(
+			presentation.due(moq_net::Timestamp::from_millis(60 * 33).unwrap()),
+			Some(landed.saturating_add(delay)),
+			"the decoder did not observe the live edge"
+		);
+		let deadline = landed.saturating_add(Duration::from_millis(20));
+		assert_eq!(presentation.due(moq_net::Timestamp::ZERO), Some(deadline));
+		assert!(
+			media
+				.output
+				.present_at(&media, deadline.checked_sub(Duration::from_millis(1)).unwrap())
+				.is_none(),
+			"a picture is shown early"
+		);
+		let shown = media.output.present_at(&media, deadline);
+		assert_eq!(
+			shown.map(|at| at.as_millis().unwrap()),
+			Some(0),
+			"the first picture is due at its delay"
+		);
+		task.abort();
+	}
+
+	/// A real codec on its own thread queues every picture of a burst. Runs on the host clock: a
+	/// paused one auto-advances while the runtime waits on that thread.
+	// OpenH264 is the only software H.264 codec, and this test pins both ends to software.
+	#[cfg(feature = "openh264")]
+	#[tokio::test]
+	async fn a_burst_plays_through_a_real_decoder() {
+		let mut config = moq_video::encode::Config::new(64, 64, moq_video::FrameRate::new(30, 1).unwrap());
+		config.backend = moq_video::encode::Backend::Software;
+		let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
+		let mut frames = Vec::new();
+		// No more pictures than the window's queue holds, so none makes room for another.
+		for index in 0..MAX_FRAMES as u64 {
+			let at = moq_net::Timestamp::from_millis(index * 33).unwrap();
+			let surface = moq_video::Surface::rgba(&[128; 64 * 64 * 4], moq_video::Size::new(64, 64)).unwrap();
+			encoder.encode(&moq_video::Frame::new(at, surface)).unwrap();
+			while let Some(encoded) = encoder.receive().unwrap() {
+				let keyframe = frames.is_empty();
+				frames.push(Frame::new(encoded.timestamp, encoded.payload).with_keyframe(keyframe));
+			}
+		}
+		let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			in_band: true,
+			profile: 0x42,
+			constraints: 0,
+			level: 30,
+		});
+		let mut options = moq_video::decode::Config::new();
+		options.backend = moq_video::decode::Backend::Software;
+		let decoder = moq_video::decode::Sink::open(&catalog, &options).await.unwrap();
+		// Within the decode lead, so every picture is decoded at once rather than on a timer.
+		let delay = DECODE_AHEAD;
+		let media = media(delay);
+		let track = track(frames, delay).await;
+		playback(&media, delay).run(track, decoder).await.unwrap();
+		let queued = media.video.lock().unwrap();
+		let queued: Vec<_> = queued.iter().map(|p| p.timestamp().as_millis().unwrap()).collect();
+		assert_eq!(queued, [0, 33, 66]);
+	}
+
 	#[tokio::test]
 	async fn a_stalled_presenter_does_not_stall_arrivals_or_decode() {
 		burst(false, true).await;

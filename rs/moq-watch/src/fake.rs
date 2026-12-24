@@ -32,8 +32,6 @@ pub(crate) struct Played {
 #[derive(Clone, Default)]
 pub(crate) struct Recorder {
 	state: Arc<Mutex<State>>,
-	/// Signalled on every event, as the window wakes.
-	woken: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -81,12 +79,6 @@ impl Recorder {
 		self.state.lock().unwrap().latencies.clone()
 	}
 
-	#[cfg(feature = "openh264")]
-	/// Wait for the next event the window is sent.
-	pub async fn woken(&self) {
-		self.woken.notified().await;
-	}
-
 	/// Take the events the window has been sent so far.
 	pub fn events(&self) -> Vec<Event> {
 		std::mem::take(&mut self.state.lock().unwrap().events)
@@ -104,7 +96,6 @@ impl Output for Recorder {
 
 	fn send(&self, event: Event) {
 		self.state.lock().unwrap().events.push(event);
-		self.woken.notify_one();
 	}
 
 	async fn decoder(&self, _: &hang::catalog::VideoConfig) -> anyhow::Result<Passthrough> {
