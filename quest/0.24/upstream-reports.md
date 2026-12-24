@@ -56,26 +56,14 @@ Not to be filed:
   ([#11916](https://github.com/moq-dev/moq/pull/11916)). A report needs
   maintainer approval and a check of the upstream AI policy.
 
-- **str0m/dimpl:** the DTLS retry budget runs out before ICE picks a
-  path, found in #7379. Not filed while moq-webrtc vendored str0m. Since
-  2026-11-16 moq-webrtc [returns to upstream](https://github.com/moq-dev/moq/pull/8963),
-  so this and two more become candidates once their quests show the
-  public API cannot do it: [DTLS waits for ICE](/quest/0.24/webrtc-dtls-after-ice.md),
-  [the typed DTLS timeout](/quest/0.24/webrtc-dtls-timeout.md), and
-  [several bandwidth lines](/quest/parked/webrtc-sdp-bandwidth.md). Each needs the
-  maintainer's approval and a read of the repository's AI policy before it
-  is filed.
-- **str0m:** no setting refuses an offered data channel, so moq-webrtc
-  takes the `m=application` section out of the offer's text and answers it
-  rejected (`rs/moq-webrtc/src/sdp.rs`, `refuse_channels`). A
-  `RtcConfig` switch that answers it rejected and starts no SCTP would
-  retire that. The switch's PR body holds a draft. Same approval rule.
-- **str0m:** two bugs the vendored copy had patched, worked around in
-  moq-webrtc since the switch, each with a test that fails without it.
-  An answer puts its candidates only on the first section even when that
-  section is rejected and out of BUNDLE (`sdp.rs`,
-  `candidates_on_accepted`). ICE asks for no timeout until its first one,
-  so a side that hears no checks, facing an ICE-lite peer, never sends any
-  (`ice/agent.rs`, `Agent::new`). Same approval rule.
+- **str0m:** remaining unfixed candidates once their quests show the public
+  API cannot do it: [the typed DTLS timeout](/quest/0.24/webrtc-dtls-timeout.md)
+  and [several bandwidth lines](/quest/parked/webrtc-sdp-bandwidth.md). Each
+  needs the maintainer's approval and a read of the repository's AI policy
+  before it is filed. (Four earlier str0m items are now fixed on `str0m`'s
+  `main` and tracked in [Bump str0m past 0.26 and drop its workarounds](/quest/0.24/webrtc-dtls-after-ice.md):
+  DTLS waiting for ICE in `str0m#1217`, rejected data channels without SCTP in
+  `str0m#1183`, candidates on the first accepted BUNDLE section in `str0m#1187`,
+  and initial ICE checks against ICE-lite peers in `str0m#1249`.)
 
 Public API: none. Wire: none.

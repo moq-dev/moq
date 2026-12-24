@@ -1,13 +1,65 @@
-# [S] DTLS waits for ICE
+# [S] Bump str0m past 0.26 and drop its workarounds
 
 ## Goal
 
-DTLS sends its first flight only once ICE has nominated a pair, so a peer whose ICE connects late (near the 30 s ICE deadline) still completes the DTLS handshake, and a session that never connects ends with `IceTimeout`.
+`moq-webrtc` runs on the first `str0m` release after 0.26.0 carrying all five
+merged upstream fixes (`str0m#1183`, `#1187`, `#1207`, `#1217`, `#1249`) with
+`rind-str0m` supplying the crypto provider's random source, every superseded
+workaround in `moq-webrtc` is deleted (or documented where a piece must stay),
+and DTLS starts only once ICE has an outbound address so late ICE nomination
+near the 30 s deadline still completes DTLS while a never-connecting session
+ends with `IceTimeout`.
 
 ## Plan
 
-Decided 2026-10-30 with the maintainer (planning interview). Today DTLS starts before ICE connects and dimpl gives up after 1+2+4+8+16 s with jitter (dimpl 0.9's `flight_start_rto` of 1 s and `handshake_timeout` of 40 s, `src/config.rs:92-94`, which rind-str0m's DTLS provider leaves at their defaults), racing moq-webrtc's ICE module's 30 s deadline; [moq-dev/moq#7379](https://github.com/moq-dev/moq/pull/7379) papered over the race by reporting an early DTLS failure as a timeout. Hold DTLS activation (str0m's `Rtc::init_dtls`) until nomination, then remove #7379's remapping if nothing else needs it. Test on the paused clock: ICE nominating at 29 s still completes DTLS. Added 2026-10-31 from [moq-dev/moq#7379](https://github.com/moq-dev/moq/pull/7379): also test that a DTLS failure after ICE has connected still reports a DTLS error (moq-webrtc's `ice::Error::Rtc`, or the [typed handshake timeout](/quest/0.24/webrtc-dtls-timeout.md)), not `Timeout` (moq-webrtc's `IceTimeout`), so the remapping (or its removal) only ever changes a failure before nomination.
+`str0m`'s `main` has five merged fixes that `moq-webrtc` currently works around
+or waits on, none of which is in `0.26.0`:
 
-Changed 2026-11-16 (maintainer, /quest-plan of the pre-cut audit): moq-webrtc [returns to upstream str0m](https://github.com/moq-dev/moq/pull/8963), so `Rtc::init_dtls` is no longer ours to move. In 0.25 it is private (`src/lib.rs:1519`), called from `accept_offer` and `accept_answer` through `init_dtls` (`src/change/sdp.rs:727`). Start by reading how str0m 0.25 starts DTLS and whether its public API can hold the first flight until ICE nominates. If it can, do it there and keep the tests above. If it cannot, the fix is a change inside str0m: write the report for [upstream reports](/quest/0.24/upstream-reports.md), which the maintainer approves before it is filed, keep #7379's remapping, and reduce this quest to waiting on upstream.
+- **[str0m#1217](https://github.com/algesten/str0m/pull/1217) (DTLS starts when ICE has an outbound address):**
+  solves DTLS-after-ICE upstream. Drop [moq-dev/moq#7379](https://github.com/moq-dev/moq/pull/7379)'s
+  pre-connection `RtcError::Dtls` to `Error::Timeout` remapping in
+  `Error::output` (`rs/moq-webrtc/src/ice/agent.rs`) and its `PreIceTimeout`
+  expectation in `rs/moq-webrtc/src/ice/agent/model.rs` if nothing else needs
+  it. Keep the paused-clock tests from the original plan (decided 2026-10-30
+  and 2026-10-31): ICE nominating at 29 s still completes DTLS, and a DTLS
+  failure after ICE connects still reports a DTLS error (`ice::Error::Rtc` or
+  the [typed handshake timeout](/quest/0.24/webrtc-dtls-timeout.md)), not
+  `Timeout` (`IceTimeout`).
+- **[str0m#1183](https://github.com/algesten/str0m/pull/1183) (port-0 data channel outside BUNDLE answered rejected with SCTP off):**
+  simplify `refuse` in `rs/moq-webrtc/src/sdp.rs:161` for data channels so it
+  no longer has to strip `m=application` sections out of the offer and splice
+  them back into the answer if narrowing them to port 0 outside BUNDLE works
+  directly. `refuse` in `rs/moq-webrtc/src/sdp.rs:161` still has to drop
+  surplus audio and video sections (`Lines::FirstOfKind`) and unknown media
+  kinds such as `m=text`.
+- **[str0m#1187](https://github.com/algesten/str0m/pull/1187) (candidates go on the first enabled section in the BUNDLE group):**
+  delete `candidates_on_accepted` in `rs/moq-webrtc/src/sdp.rs` and keep its
+  regression test (`candidates_skip_a_rejected_first_section`).
+- **[str0m#1249](https://github.com/algesten/str0m/pull/1249) (full ICE schedules its first check at once, including facing an ICE-lite peer):**
+  delete the initial `Input::Timeout` call in `Agent::with_raw_packets`
+  (`rs/moq-webrtc/src/ice/agent.rs`, called by `Agent::new`) if its ICE-lite
+  test still passes, confirming that anything signaling produced is still
+  drained.
+- **[str0m#1207](https://github.com/algesten/str0m/pull/1207) (random identifiers come from the crypto provider):**
+  `Cargo.toml` builds `str0m` with `default-features = false` (omitting the
+  `fastrand` fallback), so bump `rind-str0m` to a release that supplies the
+  random source and ensure it is installed before `str0m`'s first draw.
+
+For any workaround above that still has to stay after upgrading, leave a brief
+comment explaining why.
 
 Public API: none. Wire: none.
+
+## Waiting
+
+- algesten/str0m: a release after `0.26.0` containing `#1183`, `#1187`, `#1207`, `#1217`, and `#1249` is published (check `gh release list -R algesten/str0m --limit 5`)
+- kixel-ai/rind: `rind-str0m` supplies `str0m`'s crypto-provider random source for `str0m#1207` and is published for the new `str0m` release (check `Cargo.toml` / `crates.io` for `rind-str0m`)
+
+## Closes
+
+- [#13701](https://github.com/moq-dev/moq/issues/13701)
+
+## Related
+
+- [A typed DTLS handshake timeout error](/quest/0.24/webrtc-dtls-timeout.md)
+- [Report approved upstream bugs](/quest/0.24/upstream-reports.md)
