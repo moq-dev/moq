@@ -29,6 +29,7 @@ pub mod api;
 #[cfg(target_os = "linux")]
 pub(crate) mod beside;
 mod key;
+mod lan;
 pub mod listen;
 
 pub use crate::nodes::{PeerConnection, PeerSnapshot, PeerState, Peers};
@@ -845,7 +846,7 @@ enum DialCommand {
 	/// A LAN peer this node should dial appeared or changed. Boxed: a target dwarfs the
 	/// other variants.
 	Found(Box<DialTarget>),
-	/// A LAN peer's advertisement went away, by canonical key.
+	/// A LAN peer's last advertisement went away, by canonical key.
 	Lost(PeerKey),
 }
 
@@ -3424,6 +3425,7 @@ impl Cluster {
 	) -> anyhow::Result<()> {
 		use moq_tokio::mdns::Event;
 
+		let mut adverts = lan::Adverts::default();
 		while let Some(event) = discovery.recv().await {
 			match event {
 				Event::Found(peer) => {
@@ -3437,10 +3439,12 @@ impl Cluster {
 							continue;
 						}
 					};
-					let _ = commands.try_push(DialCommand::Found(Box::new(target)));
+					let _ = commands.try_push(adverts.found(peer.id, target));
 				}
 				Event::Lost(id) => {
-					let _ = commands.try_push(DialCommand::Lost(PeerKey::canonicalize(&id)));
+					if let Some(command) = adverts.lost(&id) {
+						let _ = commands.try_push(command);
+					}
 				}
 				_ => continue,
 			}
