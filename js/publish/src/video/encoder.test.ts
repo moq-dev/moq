@@ -766,6 +766,7 @@ test("a re-enabled encoder reports a refused probe as failed, not a running one"
 		await settle();
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect(encoder.failed.peek()).toBe(true);
+		expect(encoder.out.error.peek()?.message).toBe("no supported codec");
 
 		// Hiding and showing the video again probes once more.
 		probe.mockRestore();
@@ -2122,6 +2123,129 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		announced?.close();
 		broadcast.close();
 	}
+});
+
+test("retry restarts a failed video encoder on a fresh track with the same capture and settings", async () => {
+	using recording = await installRecording();
+	// Refuses to encode while set, as a GPU process that died does.
+	let failure: Error | undefined;
+	const encode = RecordingVideoEncoder.prototype.encode;
+	using _encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+		this: RecordingVideoEncoder,
+		...args
+	) {
+		if (failure && args[0] instanceof Frame) throw failure;
+		encode.apply(this, args);
+	});
+	using probe = spyOn(RecordingVideoEncoder, "isConfigSupported");
+	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("retry.hang") });
+	const config: Config = { maxPixels: 640 * 480 };
+	const encoder = new Encoder("video/hd", { broadcast, capture: recording.capture as never, config });
+	let first: Moq.Track.Subscriber | undefined;
+	let second: Moq.Track.Subscriber | undefined;
+	let catalog: Json.Snapshot.Consumer<Catalog.Root> | undefined;
+	try {
+		await settle();
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("expected network broadcast");
+		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
+		first = net.track("video/hd").subscribe();
+		await recording.send(0);
+		expect(encoder.out.stats.peek().frames).toBe(1);
+
+		// Healthy, so there is nothing to retry: no probe, and the track carries on.
+		const probes = probe.mock.calls.length;
+		encoder.retry();
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes);
+		expect(first.closed.peek()).toBeUndefined();
+		await recording.send(33);
+		expect(encoder.out.stats.peek().frames).toBe(2);
+		expect(recording.keys).toEqual([0]);
+
+		failure = new Error("GPU encoder failed");
+		await recording.send(66);
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.active.peek()).toBe(false);
+		expect(first.closed.peek()).toBeDefined();
+		// It stays down until asked.
+		failure = undefined;
+		await recording.send(100);
+		expect(encoder.out.stats.peek().frames).toBe(2);
+
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.out.active.peek()).toBe(true);
+		expect(encoder.config.peek()).toBe(config);
+		expect(broadcast.out.active.peek()).toBe(net);
+		const rendition = (await catalog.latest())?.value.video?.renditions["video/hd"];
+		expect(rendition?.enabled).not.toBe(false);
+		if (!rendition?.track) throw new Error("expected a fresh track name");
+		expect(rendition.track).not.toBe("video/hd");
+		second = net.track(rendition.track).subscribe();
+		await recording.send(133);
+		expect(encoder.out.stats.peek().frames).toBe(3);
+		expect(recording.keys).toEqual([0, 133]);
+		expect(second.closed.peek()).toBeUndefined();
+	} finally {
+		first?.close();
+		second?.close();
+		catalog?.close();
+		encoder.close();
+		broadcast.close();
+	}
+});
+
+test("a failed codec probe reports its error and runs again only on retry", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	let supported = false;
+	using probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+		supported: supported && config.bitrateMode !== "quantizer",
+	}));
+	const encoder = new Encoder("video", { capture: stillCapture() as never });
+	try {
+		await settle();
+		const failure = encoder.out.error.peek();
+		expect(failure?.message).toBe("no supported codec");
+		expect(encoder.failed.peek()).toBe(true);
+		const probes = probe.mock.calls.length;
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes);
+
+		// Still unsupported: one more pass over the codecs, then it reports the new failure.
+		encoder.retry();
+		await settle();
+		expect(probe).toHaveBeenCalledTimes(probes * 2);
+		expect(encoder.out.error.peek()?.message).toBe("no supported codec");
+		expect(encoder.out.error.peek()).not.toBe(failure);
+
+		supported = true;
+		encoder.retry();
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.failed.peek()).toBe(false);
+		expect(encoder.out.catalog.peek()).toBeDefined();
+	} finally {
+		encoder.close();
+	}
+});
+
+test("a closed video encoder ignores retry", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	using probe = spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async () => ({ supported: false }));
+	const encoder = new Encoder("video", { capture: stillCapture() as never });
+	await settle();
+	expect(encoder.out.error.peek()).toBeDefined();
+	encoder.close();
+	const probes = probe.mock.calls.length;
+	encoder.retry();
+	await settle();
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(probe).toHaveBeenCalledTimes(probes);
 });
 
 // A failure belongs to the network broadcast's track, so a new network broadcast starts without it,
