@@ -7,7 +7,7 @@
  */
 
 import { Enabled, follow } from "@moq/browser";
-import { Duration } from "@moq/clock";
+import { Duration, Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
@@ -71,7 +71,11 @@ const OBSERVED = [
 	"echo",
 ] as const;
 
-type Attribute = (typeof OBSERVED)[number] | "mode";
+// The published observedAttributes tuple is fixed until the next breaking cut.
+// Then move these into OBSERVED and remove their separate observer.
+const OBSERVED_LATER = ["archive", "mode"] as const;
+
+type Attribute = (typeof OBSERVED)[number] | (typeof OBSERVED_LATER)[number];
 
 // Parse visibility, with the default only when the attribute is absent.
 function parseVisible(value: string | null): Video.Visible {
@@ -185,12 +189,15 @@ export default class MoqWatch extends HTMLElement {
 	readonly out: {
 		/** The connection in use, including any connection lent by the page. */
 		readonly connection: Getter<Moq.Connection>;
+		/** The broadcast being played: `broadcast`, or the {@link archive} once `mode="dvr"` reads it. */
+		readonly broadcast?: Getter<Broadcast>;
 	};
 
 	readonly #player: Player;
 	readonly #mode = new Signal<Mode>("live");
+	readonly #archive = new Signal<Moq.Path.Valid | undefined>(undefined);
 
-	/** The broadcast being watched. */
+	/** The live broadcast being watched. DVR playback may read the archive instead; see `out.broadcast`. */
 	readonly broadcast: Broadcast;
 
 	/** Downloads and decodes the video track. `video.source` picks the rendition. */
@@ -317,7 +324,6 @@ export default class MoqWatch extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.out = { connection: active };
 		const origin = follow(new Derived([active], (connection) => connection.origin));
 		const probe = follow(new Derived([active], (connection) => connection.probe));
 		const sample = follow(new Derived([active], (connection) => connection.sample));
@@ -330,6 +336,7 @@ export default class MoqWatch extends HTMLElement {
 			follow: this.#follow,
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
+			archive: this.#archive,
 			...this.controls,
 			mode: this.#mode,
 			video: {
@@ -356,6 +363,7 @@ export default class MoqWatch extends HTMLElement {
 			text: { ...this.controls.text, container: this.#captionsOverlay },
 		});
 		this.signals.cleanup(() => this.#player.close());
+		this.out = { connection: active, broadcast: this.#player.out.broadcast };
 
 		// Owned here rather than by the player, which only reads its origin: feedback publishes into it.
 		const echo = new Echo({
@@ -392,10 +400,11 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
 		this.#mirror("captions", this.controls.text.target, (value) => value);
 		this.#mirror("echo", this.#echo, (value) => value);
-		// The published observedAttributes tuple is fixed until the next breaking cut.
-		// Then move mode into OBSERVED and remove this separate observer.
-		const observer = new MutationObserver(() => this.#attribute("mode", this.getAttribute("mode")));
-		observer.observe(this, { attributes: true, attributeFilter: ["mode"] });
+		const observer = new MutationObserver((records) => {
+			const changed = new Set(records.map(({ attributeName }) => attributeName));
+			for (const name of OBSERVED_LATER) if (changed.has(name)) this.#attribute(name, this.getAttribute(name));
+		});
+		observer.observe(this, { attributes: true, attributeFilter: [...OBSERVED_LATER] });
 		this.signals.cleanup(() => observer.disconnect());
 		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
@@ -484,7 +493,7 @@ export default class MoqWatch extends HTMLElement {
 			this.#captionsOverlay.set(overlay);
 		}
 		// Parse after mounting so a later correction also has a complete element.
-		if (this.hasAttribute("mode")) this.#attribute("mode", this.getAttribute("mode"));
+		for (const name of OBSERVED_LATER) if (this.hasAttribute(name)) this.#attribute(name, this.getAttribute(name));
 	}
 
 	/** Called by the browser when the element leaves its document. */
@@ -522,6 +531,7 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
 			else if (name === "mode") this.mode = parseMode(newValue);
+			else if (name === "archive") this.archive = newValue || undefined;
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -634,6 +644,21 @@ export default class MoqWatch extends HTMLElement {
 		// Reflect immediately. A queued mirror could overwrite the next attribute
 		// edit before the mutation observer delivers it.
 		this.#reflect("mode", value === "live" ? undefined : value);
+	}
+
+	/**
+	 * The name of a broadcast holding this one's history past the live broadcast's max age, mirrored by
+	 * the `archive` attribute. {@link seek} plays from it once the live broadcast let go of the time.
+	 */
+	get archive(): Moq.Path.Valid | undefined {
+		return this.#archive.peek();
+	}
+
+	set archive(value: string | Moq.Path.Valid | undefined) {
+		this.#archive.set(value === undefined ? undefined : Moq.Path.from(value));
+		this.#accept("archive");
+		// Reflect immediately, as `mode` does.
+		this.#reflect("archive", this.#archive.peek());
 	}
 
 	/** Whether playback is paused, mirrored by the `paused` attribute. */
@@ -795,11 +820,13 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * Play from `timestamp`, a media time, in `mode="dvr"`; throws in live mode. A `timestamp` in a gap
-	 * or before the oldest retained media plays from the next group. See `Player.seek`.
+	 * Play from `timestamp`, a media time or a wall-clock one, in `mode="dvr"`; throws in live mode. A
+	 * `timestamp` in a gap or before the oldest retained media plays from the next group, and one past the
+	 * broadcast's max age plays from the {@link archive}. See `Player.seek`.
 	 */
-	seek(timestamp: Duration): void {
-		if (!Duration.is(timestamp)) throw new TypeError(`seek expects a Duration, got ${String(timestamp)}`);
+	seek(timestamp: Duration | Wall): void {
+		if (!Duration.is(timestamp) && !Wall.is(timestamp))
+			throw new TypeError(`seek expects a Duration or a Wall, got ${String(timestamp)}`);
 		this.#player.seek(timestamp);
 	}
 

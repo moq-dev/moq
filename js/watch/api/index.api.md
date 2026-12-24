@@ -169,7 +169,7 @@ export class Player {
 	readonly out: Readonlys<PlayerOutput>;
 	readonly renderer: Video.Renderer;
 	reset(): void;
-	seek(timestamp: Duration): void;
+	seek(timestamp: Duration | Wall): void;
 	readonly sync: Sync;
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;
@@ -177,6 +177,7 @@ export class Player {
 }
 
 export type PlayerInput = {
+	archive?: Getter<Path.Valid | undefined>;
 	audio: {
 		muted: Getter<boolean>;
 		priority: Getter<number>;
@@ -212,6 +213,7 @@ export type PlayerInput = {
 };
 
 export type PlayerOutput = {
+	broadcast?: Getter<Broadcast>;
 	grant: Getter<number | undefined>;
 };
 

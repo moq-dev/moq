@@ -400,7 +400,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	// The catalog broadcast's identity, identified by its `closed` handle.
 	const active = new Signal({ closed: {} });
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled, name: new Signal(Moq.Path.from("watched")) },
+		in: { enabled, name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 		out: { catalog, active },
 		relativeBroadcast,
 		origin: new Signal(undefined),
@@ -2152,7 +2152,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	let producer = new Moq.Broadcast.Producer();
 	const media = new Signal<Moq.Broadcast.Consumer>(producer.consume());
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
+		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
 		origin: new Signal(undefined),
@@ -2709,7 +2709,7 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 	const logged = spyOn(console, "warn").mockImplementation(() => {});
 	const source = new Source({
 		broadcast: {
-			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
+			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 			out: {
 				catalog: new Signal({
 					audio: {

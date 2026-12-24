@@ -16,9 +16,12 @@ import { Signal } from "@moq/signals";
 import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
 import { Video } from "@moq/watch";
+import { Wall } from "@moq/clock";
 
 export default class extends HTMLElement {
 	constructor();
+	get archive(): Path.Valid | undefined;
+	set archive(value: Path.Valid | string | undefined);
 	attributeChangedCallback(name: "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
@@ -78,13 +81,14 @@ export default class extends HTMLElement {
 	set name(value: Path.Valid | string);
 	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	readonly out: {
+		readonly broadcast?: Getter<Broadcast>;
 		readonly connection: Getter<Connection>;
 	};
 	get paused(): boolean;
 	set paused(value: boolean);
 	readonly renderer: Video.Renderer;
 	reset(): void;
-	seek(timestamp: Duration): void;
+	seek(timestamp: Duration | Wall): void;
 	readonly signals: Effect;
 	get stretch(): Duration;
 	set stretch(value: Duration);

@@ -54,7 +54,12 @@ export type Mode = "live" | "dvr";
  * seek and mode change renews `id`, so repeating a seek to the same time still starts over.
  * @internal
  */
-export type Origin = { start: Duration; id: number };
+export type Origin = {
+	start: Duration;
+	id: number;
+	/** Whether the seek is still choosing which broadcast answers it, so nothing reads from here yet. */
+	pending?: boolean;
+};
 
 /** Signals the sync reads. */
 export type SyncInput = {
@@ -677,10 +682,9 @@ export class Sync {
 			mode = next;
 			// Live playback has no origin, so switching to DVR opens at the oldest retained media,
 			// unless a seek in the same turn chose where.
-			this.#clock.origin.update(({ start, id }) => ({
-				start: next === "live" ? Duration.ZERO : start,
-				id: id + 1,
-			}));
+			this.#clock.origin.update((origin) =>
+				next === "live" ? { start: Duration.ZERO, id: origin.id + 1 } : { ...origin, id: origin.id + 1 },
+			);
 		});
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
@@ -813,9 +817,22 @@ export class Sync {
 	 * A Broadcast follows the sought DVR origin when its `sync` input is wired to this instance.
 	 */
 	seek(timestamp: Duration): void {
+		this.#seek({ start: timestamp });
+	}
+
+	/**
+	 * Leave the current position without reading another yet, until a {@link seek} says where. The
+	 * picture holds meanwhile.
+	 * @internal
+	 */
+	hold(): void {
+		this.#seek({ start: this.#clock.origin.peek().start, pending: true });
+	}
+
+	#seek(origin: Omit<Origin, "id">): void {
 		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
 		const clock = this.#clock;
-		clock.origin.update(({ id }) => ({ start: timestamp, id: id + 1 }));
+		clock.origin.update(({ id }) => ({ ...origin, id: id + 1 }));
 		// The newest frame received belongs to the timeline being left.
 		clock.out.timestamp.set(undefined);
 		clock.reset();

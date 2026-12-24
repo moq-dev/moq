@@ -13,7 +13,8 @@ export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 		const gated = !effect.get(watch.renderer.out.visible);
 		const playing = !effect.get(watch.controls.paused);
 		const video = effect.get(watch.video.source.out.catalog) !== undefined;
-		const status = effect.get(watch.broadcast.out.status);
+		const broadcast = watch.out.broadcast ? effect.get(watch.out.broadcast) : watch.broadcast;
+		const status = effect.get(broadcast.out.status);
 		const online = status === "loading" || status === "live";
 		const supported = !effect.get(watch.video.source.out.error) && !videoError(effect, watch);
 		// `never` is a deliberate choice, not a surprise worth explaining.

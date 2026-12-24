@@ -423,7 +423,7 @@ export class Decoder {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
 		};
 
-		if (broadcast && resolving(effect, this.sync, broadcast, this.source.origin)) {
+		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// Keep the picture until the media at the new origin replaces it.
 			deselect();
 			this.#active.set(undefined);

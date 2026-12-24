@@ -14,7 +14,7 @@ test('explains each pause to viewers without visible="always" instructions', asy
 			out: { error: failed },
 			source: { out: { catalog: new Signal({}), config: new Signal({}), error: new Signal(undefined) } },
 		},
-		broadcast: { out: { status: new Signal("live") } },
+		out: { broadcast: new Signal({ out: { status: new Signal("live") } }) },
 	} as unknown as MoqWatch;
 
 	using page = stubDocument();

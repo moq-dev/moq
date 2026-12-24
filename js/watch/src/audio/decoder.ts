@@ -276,6 +276,7 @@ export class Decoder {
 		path: Moq.Path.Valid;
 		identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 		closed: Moq.Broadcast.Consumer["closed"];
+		origin?: number;
 	};
 
 	#signals = new Effect();
@@ -707,7 +708,7 @@ export class Decoder {
 			}
 		}
 
-		if (broadcast && resolving(effect, this.sync, broadcast, this.source.origin)) {
+		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// The ring holds the timeline a seek left.
 			this.reset();
 			this.#retire();
@@ -748,11 +749,12 @@ export class Decoder {
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
 		// A handle released while stopped comes back as another one of the same identity.
-		const stream = { path: active.path, identity: active.identity ?? active.closed, closed: active.closed };
+		const stream = { path: active.path, identity: active.identity ?? active.closed, closed: active.closed, origin };
 		const previous = this.#stream;
 		this.#stream = stream;
 		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
-			this.sync.reset();
+			// A seek onto another broadcast already reset the clock, which video may have anchored since.
+			if (previous.origin === stream.origin) this.sync.reset();
 			this.reset();
 		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,

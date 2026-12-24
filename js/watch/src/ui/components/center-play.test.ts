@@ -44,8 +44,7 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 		controls: { paused: new Signal(true) },
 		video: { out: { error: failed }, source: { out: video } },
 		audio: { source: { out: audio } },
-		broadcast: { out: { error: new Signal(undefined), status } },
-		out: { connection },
+		out: { connection, broadcast: new Signal({ out: { error: new Signal(undefined), status } }) },
 	} as unknown as MoqWatch;
 
 	const effect = new Effect();

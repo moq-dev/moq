@@ -67,6 +67,7 @@ The simplest way to watch a stream:
 | `name`           | string                     | required      | Broadcast name/path                      |
 | `versions`       | comma-separated list       | stable versions | Protocol versions to offer, most preferred first, like `moq-transport-18,moq-lite-06` |
 | `mode`           | `live`, `dvr`              | `live`        | Join live or start at the oldest retained media on timed tracks. |
+| `archive`        | string                     | -             | Name of a broadcast holding this one's history past its max age, for `seek` in DVR mode. |
 | `paused`         | boolean                    | false         | Pause playback                           |
 | `muted`          | boolean                    | false         | Mute audio without changing volume       |
 | `visible`        | never, distance, or always | `20%`         | When to download video (see below)       |
@@ -91,6 +92,33 @@ In DVR mode, `seek(timestamp)` on the element or `Player` jumps to a media time:
 in effect at that time picks the renditions, so a recording whose ingest sessions renamed tracks still
 plays across them. Set `mode` back to `live` to rejoin the live edge; a headless `Player` that needs to
 return to live takes `mode` as a writable signal it keeps.
+
+To rewind past what the live broadcast's cache keeps, name an [archive](https://doc.moq.dev/concept/archives)
+of it with the `archive` attribute or `Player` input:
+
+```typescript
+import * as Watch from "@moq/watch";
+import { Signal } from "@moq/signals";
+
+const connection = new Watch.Net.Connection({ url: new URL("https://relay.example.com/anon"), enabled: true });
+const mode = new Signal<Watch.Mode>("live");
+const player = new Watch.Player({
+    origin: connection.origin,
+    name: Watch.Net.Path.from("room/alice.hang"),
+    archive: Watch.Net.Path.from("archive/alice"),
+    mode,
+});
+
+mode.set("dvr");
+player.seek(Watch.Clock.wall().sub(Watch.Clock.Duration.secs(3600))); // an hour ago
+mode.set("live"); // back to the live edge
+```
+
+A seek within the live track's max age plays from the live broadcast, and an older one from the archive.
+`seek` takes a media time on the timeline `sync.now()` reports, or a `Clock.Wall`, which needs the catalog's
+`sync.clock`. That clock also lines up an archive with a timeline of its own; without one on both, they are
+taken to share a timeline. Playback moves on to the live broadcast when the archive ends. `out.broadcast`
+is the broadcast being played, and `player.broadcast` always the live one.
 
 Property and built-in UI changes reflect into attributes. Invalid URLs, numbers, durations,
 version lists, echo names, and rendering/catalog modes are refused: their property setters throw, and malformed markup

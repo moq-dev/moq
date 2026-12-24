@@ -61,11 +61,14 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
-	// The timeline origin of the catalog `available` came from.
-	readonly #available = new Signal<Origin | undefined>(undefined);
+	// The broadcast and timeline origin of the catalog `available` came from.
+	readonly #available = new Signal<{ from?: Broadcast; origin?: Origin }>({});
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	/** The broadcast whose catalog the selection came from, set with it. @internal */
+	readonly from: Getter<Broadcast | undefined> = this.#from;
 
 	#signals = new Effect();
 
@@ -85,12 +88,14 @@ export class Source {
 
 		effect.set(this.#out.catalog, catalog);
 		this.#out.available.set(catalog?.renditions ?? {});
-		this.#available.set(broadcast ? effect.get(broadcast.origin) : undefined);
+		this.#available.set({ from: broadcast, origin: broadcast && effect.get(broadcast.origin) });
 	}
 
 	#runSelected(effect: Effect): void {
 		const available = effect.get(this.#out.available);
-		effect.set(this.#origin, effect.get(this.#available));
+		const { from, origin } = effect.get(this.#available);
+		effect.set(this.#from, from);
+		effect.set(this.#origin, origin);
 		const target = effect.get(this.in.target);
 
 		const config = target ? available[target] : undefined;

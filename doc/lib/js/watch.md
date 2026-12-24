@@ -29,6 +29,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | --- | --- |
 | `url`, `name` | Relay URL (with `?jwt=` if needed) and broadcast name. |
 | `paused`, `muted`, `volume` | Playback controls. |
+| `mode`, `archive` | `"live"` (default) or `"dvr"` to pause and seek, and the name of an archive for older history; see [Rewinding](#rewinding). |
 | `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
@@ -181,6 +182,26 @@ For content emitted faster than real time (such as AI voice/TTS bursts with futu
 ```
 
 Call `el.reset()` to flush and re-anchor immediately (for example, on a user barge-in). Keep `lookahead` at `0` for normal live streams.
+
+## Rewinding
+
+In `mode="dvr"`, `el.seek(time)` plays history. The live broadcast answers within its tracks' max age. Name an [archive](/concept/archives) to go back further:
+
+```html
+<moq-watch url="..." name="room/alice.hang" archive="archive/alice"></moq-watch>
+```
+
+```ts
+import { Clock } from "@moq/watch";
+import type MoqWatch from "@moq/watch/element";
+
+const el = document.querySelector("moq-watch") as MoqWatch;
+el.mode = "dvr";
+el.seek(Clock.wall().sub(Clock.Duration.secs(3600))); // an hour ago
+el.mode = "live"; // back to the live edge
+```
+
+`seek` takes a wall-clock `Clock.Wall`, placed by the catalog's `sync.clock`, or a media time as a `Clock.Duration` on the timeline `el.sync.now()` reports. The clock also aligns an archive whose timeline differs from the live one; without a clock on both, they are taken to share one. `el.out.broadcast` is the broadcast being played.
 
 ## Strict CSP
 

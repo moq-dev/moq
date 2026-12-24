@@ -1,6 +1,6 @@
 import type { Connection } from "@moq/net";
 import type { Effect, Getter } from "@moq/signals";
-import type { Status } from "../broadcast.ts";
+import type { Broadcast, Status } from "../broadcast.ts";
 import type { Player } from "../player.ts";
 import { primary, videoError } from "./components/primary.ts";
 
@@ -79,14 +79,19 @@ export type Indicators = Getter<ReturnType<typeof indicators> | undefined>;
 type Viewer = Pick<Player, "video" | "audio" | "broadcast"> & {
 	connection: Pick<Connection, "status" | "url" | "error">;
 	/** The connection in use when it can be swapped, as `<moq-watch>`'s can; otherwise `connection`. */
-	out?: { readonly connection: Getter<Pick<Connection, "status" | "url" | "error">> };
+	out?: {
+		readonly connection: Getter<Pick<Connection, "status" | "url" | "error">>;
+		/** The broadcast being played when it can move to an archive; otherwise `broadcast`. */
+		readonly broadcast?: Getter<Broadcast>;
+	};
 	controls: Pick<Player["in"], "paused" | "delay">;
 };
 
 /** Follow the same player and connection signals in the custom element and headless playback. */
 export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
-		const { video, audio, broadcast, controls } = player;
+		const { video, audio, controls } = player;
+		const broadcast = player.out?.broadcast ? effect.get(player.out.broadcast) : player.broadcast;
 		const connection = player.out ? effect.get(player.out.connection) : player.connection;
 		const { kind, source } = primary(effect, player);
 		// Startup can finish while disabled renditions are still being checked.

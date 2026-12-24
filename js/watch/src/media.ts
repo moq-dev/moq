@@ -57,16 +57,25 @@ export function ticksAt(at: Duration, timescale: Time.Timescale): bigint {
 }
 
 /**
- * Whether DVR media still waits for a selection made from the catalog read at the sync's origin, so a
- * seek never subscribes a track, or a track's config, named by the catalog it left. The selection
- * carries the origin of the catalog it came from, which signals compare by value, so unrelated catalog
- * edits never rerun media. Media holds its picture meanwhile.
+ * Whether media still waits for a selection made from `broadcast`'s own catalog, in DVR the one read at
+ * the sync's origin, so a seek or a switch of broadcast never subscribes a track, or a track's config,
+ * named by the catalog it left. The selection carries the broadcast and origin of the catalog it came
+ * from, which signals compare by value, so unrelated catalog edits never rerun media. Media holds its
+ * picture meanwhile.
  * @internal
  */
-export function resolving(effect: Effect, sync: Sync, broadcast: Broadcast, selected: Getter<Origin | undefined>) {
-	if (effect.get(sync.mode) !== "dvr" || effect.get(broadcast.in.sync) !== sync) return false;
+export function resolving(
+	effect: Effect,
+	sync: Sync,
+	broadcast: Broadcast,
+	from: Getter<Broadcast | undefined>,
+	origin: Getter<Origin | undefined>,
+): boolean {
 	if (!effect.get(broadcast.out.active)) return false;
-	return effect.get(selected)?.id !== effect.get(sync.origin).id;
+	if (effect.get(broadcast.in.sync) !== sync) return false;
+	if (effect.get(from) !== broadcast) return true;
+	if (effect.get(sync.mode) !== "dvr") return false;
+	return effect.get(origin)?.id !== effect.get(sync.origin).id;
 }
 
 /**

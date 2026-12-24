@@ -2569,7 +2569,7 @@ it("switching away from a referenced rendition keeps its measured bitrate", asyn
 		},
 	});
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { name: new Signal(Moq.Path.from("room/ladder")) },
+		in: { name: new Signal(Moq.Path.from("room/ladder")), sync: new Signal(undefined) },
 		out: { catalog, active: new Signal<Moq.Broadcast.Consumer | undefined>(ladderConsumer) },
 		relativeBroadcast: (effect: Effect, rel?: Moq.Path.Relative) => {
 			if (!rel) return ladderConsumer;

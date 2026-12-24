@@ -168,6 +168,9 @@ export class Source {
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	/** The broadcast whose catalog the selection came from, set with it. @internal */
+	readonly from: Getter<Broadcast | undefined> = this.#from;
 	readonly #snapshot = new Signal<number | undefined>(undefined);
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
@@ -240,7 +243,9 @@ export class Source {
 			(closed) => closed.peek(),
 		);
 		const order = Catalog.Video.ranked(renditions).map(([name]) => name);
-		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		const tag = broadcast
+			? { broadcast, origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) }
+			: {};
 		this.#probe.run(
 			effect,
 			renditions,
@@ -252,7 +257,7 @@ export class Source {
 
 	#runSelected(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
-		const { origin, snapshot } = effect.get(this.#probe.tag);
+		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
 		// A pinned rendition is the viewer's choice, so it stays selected even after it failed.
 		const skipped = pinned(available, target) ? new Set<string>() : this.#skip(effect, available);
@@ -273,6 +278,7 @@ export class Source {
 			: choose(effect.get(this.#out.catalog), candidates, target, this.#rate, observed, this.#track);
 		this.#track = selected;
 		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
+		effect.set(this.#from, broadcast);
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
 		if (!selected) return;
