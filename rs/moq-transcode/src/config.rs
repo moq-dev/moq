@@ -221,8 +221,8 @@ impl Sessions {
 
 /// Run `open`, which opens a codec, holding `session`, and hand both back.
 ///
-/// A codec keeps opening on its own thread after its open future drops, so under a budget the
-/// open runs as a task holding the session: a caller that leaves lets it finish, and the codec
+/// Dropping an encoder's open future blocks until its codec thread exits, so under a budget the
+/// open runs as a task holding the session: a caller that leaves returns at once, and the codec
 /// it opened closes, joining its thread, before the session returns to the budget.
 pub(crate) async fn opening<T: Send + 'static>(
 	session: Option<OwnedSemaphorePermit>,
@@ -247,8 +247,8 @@ async fn acquire(semaphore: Arc<Semaphore>) -> OwnedSemaphorePermit {
 mod tests {
 	use super::*;
 
-	/// A caller that leaves while a codec opens returns its session only once the open ends,
-	/// as the codec's own thread keeps opening after the future drops.
+	/// A caller that leaves while a codec opens neither waits for it nor returns its session
+	/// before the open ends.
 	#[tokio::test]
 	async fn an_abandoned_open_holds_its_session_until_it_ends() {
 		let sessions = Sessions::new(NonZeroUsize::MIN);

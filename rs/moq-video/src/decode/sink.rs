@@ -54,7 +54,8 @@ use threaded::Inner;
 /// mid-decode never parks the executor that dropped it behind VideoToolbox.
 /// Elsewhere drop blocks until that teardown completes, so the Windows COM
 /// apartment and any hardware session are released by the time it returns. A
-/// codec wedged in a call stalls the drop there.
+/// codec wedged in a call stalls the drop there. Cancelling
+/// [`open`](Self::open) follows the same rule.
 pub struct Sink(Inner);
 
 impl Sink {

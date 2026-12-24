@@ -63,7 +63,9 @@ use threaded::Inner;
 /// Foundation, NVENC, VA-API, VideoToolbox) is released by the time drop
 /// returns, so a caller budgeting encoder sessions can open the next encoder at
 /// once. The wait is short (a 1080p VideoToolbox encoder drops in about 1 ms on
-/// Apple silicon), but a codec wedged in a call stalls it.
+/// Apple silicon), but a codec wedged in a call stalls it. Cancelling
+/// [`open`](Self::open) follows the same rule, waiting out the codec's
+/// construction.
 pub struct Sink(Inner);
 
 impl Sink {
