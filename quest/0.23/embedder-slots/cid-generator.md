@@ -42,11 +42,12 @@ inputs ride serde-skipped `Config` fields, read by the one
 separate embedder struct through `Relay::load_with(config, embed)`, which adds
 a second loader, a parallel path into each listener, and the `foo_with_x`
 shape the API rules discourage). The same rule covers pre-bound sockets in
-[external sockets](/quest/m3/embedder-slots/external-sockets.md).
+[external sockets](/quest/0.23/embedder-slots/external-sockets.md).
 
-Resume from branch `quest/m3/embedder-slots/cid-generator` (closed draft
-[moq-dev/moq#10136](https://github.com/moq-dev/moq/pull/10136)), which
-implements this and awaits `/quest-review`. Kept from it:
+Resume from `refs/pull/10136/head`
+(`91326a6b109eb0dc0e5ad7587f12702c1eb556e0`, closed draft
+[moq-dev/moq#10136](https://github.com/moq-dev/moq/pull/10136); its branch is
+deleted), which implements this and awaits `/quest-review`. Kept from it:
 
 - The generator rides `listen::Config::cids` and `cluster::listen::Config::cids`,
   never serialized or parsed, so one field reaches `server::Config.listen`,
@@ -108,9 +109,8 @@ Scope:
   - Refuse combining a custom `CidGenerator` with `listen.lb.id` with a loud
     configuration error so one source always owns CID generation.
 - **Release timing**: breaking API change to `kuic`'s
-  `ConnectionIdGenerator` trait (`m3` until the `0.22.0` cut, sorting into the
-  next cycle's API-break phase per `/quest/README.md`; include the migration
-  note in the PR's `## Impact`).
+  `ConnectionIdGenerator` trait, so it waits for `0.23`'s
+  `phase = "breaking"`; include the migration note in the PR's `## Impact`.
 - **Tests**: unit and integration tests on both tokio (single-socket,
   relay-bound multi-worker including two-generation `Shard`, and
   `--cluster-listen`) and Linux `io_uring` workers (relay-bound multi-worker)

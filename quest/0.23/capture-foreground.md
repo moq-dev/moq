@@ -29,9 +29,8 @@ desktop does not report one, and its
 which treats the foreground window as mattering.
 
 Milestone: ✅ m4 (rejected: m3). The maintainer's rule in that interview is
-that work a named consumer waits on joins m3, and
-[m3](/quest/m3/README.md) sends work only a downstream's later plans need to
-m4. Both consumers are in the studio's m1, "after the studio ships".
+that work a named consumer waits on joins m3, and work only a downstream's
+later plans need joins m4 (both milestones are since retired). Both consumers are in the studio's m1, "after the studio ships".
 
 Nothing in `rs/moq-video/src/capture/` reports focus today.
 

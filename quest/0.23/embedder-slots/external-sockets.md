@@ -76,7 +76,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     [#10152](https://github.com/moq-dev/moq/issues/10152)): ✅ serde-skipped
     `Config` fields (rejected: a `Sockets` struct passed to
     `Relay::load_with_sockets(config, sockets)`; see
-    [cid-generator](/quest/m3/embedder-slots/cid-generator.md)). Sockets are
+    [cid-generator](/quest/0.23/embedder-slots/cid-generator.md)). Sockets are
     not `Clone` while `listen::Config` is, so each field needs a cloneable
     wrapper, such as a take-once handle; one left unconsumed still fails loud.
   - Unify socket sourcing inside `crate::handoff::Sockets` by adding an
@@ -129,10 +129,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 - **Release timing**: although this quest's own public API additions are
   additive (`Relay::load(config)`, `runtime::Config::workers: Workers`, and
   `Workers::sockets()` / `Group::sockets()` stay unchanged), it requires
-  `cid-generator.md`, which breaks `kuic::ConnectionIdGenerator`. Schedule
-  both quests in the post-cut API-break phase (`m2` after the `0.22.0` cut) so
-  the re-sort never places this quest in `m1` with an `m2` prerequisite (per
-  `/quest/README.md`).
+  `cid-generator.md`, which breaks `kuic::ConnectionIdGenerator`, so both sit
+  in `0.23`.
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
   single-socket tokio (including default `listen.bind == None` with
   `serves_quic() == true`, plus `--cluster-listen` and `--web-https-listen`),
@@ -148,4 +146,4 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 
 ## Required
 
-- [Composable CidGenerator](/quest/m3/embedder-slots/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets
+- [Composable CidGenerator](/quest/0.23/embedder-slots/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets

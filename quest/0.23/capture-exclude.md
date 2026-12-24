@@ -34,9 +34,8 @@ every display capture, and turns the setting off with a note on a desktop
 that cannot protect them.
 
 Milestone: ✅ m4 (rejected: m3). The maintainer's rule in that interview is
-that work a named consumer waits on joins m3, and
-[m3](/quest/m3/README.md) sends work only a downstream's later plans need to
-m4. The consumer is in the studio's m1, "after the studio ships".
+that work a named consumer waits on joins m3, and work only a downstream's
+later plans need joins m4 (both milestones are since retired). The consumer is in the studio's m1, "after the studio ships".
 
 What each desktop can do, found while planning. Re-check each before relying
 on it, and record what the PR finds here:

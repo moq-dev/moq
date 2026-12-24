@@ -22,14 +22,12 @@ This epic has no work of its own beyond its children.
 
 Decided 2026-11-29 (maintainer, `/quest-plan`):
 
-- ✅ Scope this epic to the embedder seams in `m3` (rejected: also planning a
-  deferred `m4`/`m5` quest for an upstream `SO_REUSEPORT` router binary now;
-  drop). Placed in `m3` because a downstream relay deployment's near-term
-  blue/green rollout plans wait on these embedder seams (matching
-  [m3's rule for downstream deployment plans](/quest/m3/README.md)) while
-  staying out of `m1`/`m2` so it does not block the `0.22.0` cut and sorts by
-  kind (additive vs API break) after the cut per
-  [the questline rules](/quest/README.md).
+- ✅ Scope this epic to the embedder seams (rejected: also planning a deferred
+  quest for an upstream `SO_REUSEPORT` router binary now; drop). A downstream
+  relay deployment's near-term blue/green rollout plans wait on them. The epic
+  sits in `0.23` because the `CidGenerator` trait change breaks `kuic`'s public
+  API and [external sockets](/quest/0.23/embedder-slots/external-sockets.md)
+  requires it.
 - ✅ Improve `kuic::ConnectionIdGenerator` directly (`CidGenerator` trait
   with `generate_cid(&self)`, `validate -> bool`, deleting the factory-closure
   alias and empty `InvalidCid`, while keeping
@@ -50,8 +48,8 @@ pause and resume on `Admission` and `shutdown::Trigger`, reversing the
 draft's API; keeping it with the planned API). Its only consumer was a
 rollback that "un-drains" a blue/green slot still draining, which saves one
 reconnect for that slot's leftover gateway publishers (RTMP, SRT, WebRTC). A
-rollback restarts the draining slot cold instead. The work stays on branch
-`quest/m3/embedder-slots/reversible-drain` (closed draft
+rollback restarts the draining slot cold instead. The work stays at
+`refs/pull/10137/head` (closed draft
 [moq-dev/moq#10137](https://github.com/moq-dev/moq/pull/10137)).
 
 ## Related

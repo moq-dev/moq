@@ -68,11 +68,9 @@ order, digits before letters), so finished version directories retire with
   cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
   before retiring the finished cut).
 
-Legacy `m3` is parked with two leftovers until
-[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) retires it.
-Place every new quest directly in the versioned milestones above. Every quest is clamped by both release compatibility (per
-[Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
-require a quest in a later milestone). The
+Place every new quest directly in the versioned milestones above. Every quest is
+clamped by both release compatibility (per [Releases](/RELEASE.md#releases)) and
+`Required` prerequisites (no quest may require a quest in a later milestone). The
 [cycle cut](/quest/0.24/cycle-cut.md) holds the standing breaking-cut procedure
 and the canonical versioned-milestone rollover rules, and the
 [on-demand cut](/quest/0.22.0/release/cut.md) holds the additive patch cut's.
