@@ -52,6 +52,8 @@ pub(super) struct Index {
 	/// Object timestamps need not follow key order. Drain just the due entries on access,
 	/// including after the final listing, without scanning the whole track for each fill.
 	deadlines: BTreeSet<(Wall, Start)>,
+	/// Every object before this has its entry in `deadlines`, wherever the newest object is now.
+	armed: Start,
 	/// A retained object's final group whose continuation was pruned. At
 	/// most one such group per object, forgotten with the object itself.
 	torn: BTreeMap<Start, u64>,
@@ -97,6 +99,7 @@ impl Index {
 			objects: BTreeMap::new(),
 			retention: None,
 			deadlines: BTreeSet::new(),
+			armed: Start::default(),
 			torn: BTreeMap::new(),
 			cursor: origin.clone(),
 			origin,
@@ -118,28 +121,37 @@ impl Index {
 
 	/// Add the objects a listing found that are newer than any indexed before.
 	fn add(&mut self, objects: &[Listing]) {
-		let previous = self.retention.and_then(|_| self.protected());
 		for (start, stored) in objects {
 			if Some(*start) > self.known {
 				self.objects.insert(*start, stored.clone());
 				self.known = Some(*start);
 				self.added += 1;
-			} else if previous.is_some_and(|first| *start >= first)
-				&& let Some(existing) = self.objects.get_mut(start)
-			{
-				// The recorder can refresh its newest objects under the same immutable keys.
-				existing.modified = existing.modified.max(stored.modified);
+			} else if let Some(existing) = self.objects.get_mut(start) {
+				// The recorder can refresh its newest objects under the same immutable keys,
+				// even one already armed since the store deleted others around it.
+				let modified = existing.modified.max(stored.modified);
+				if let Some(age) = self.retention
+					&& let Some(at) = existing.modified.checked_add(age)
+					&& self.deadlines.remove(&(at, *start))
+					&& let Some(at) = modified.checked_add(age)
+				{
+					self.deadlines.insert((at, *start));
+				}
+				existing.modified = modified;
 			}
 		}
-		// Arm an object once, when the newest group no longer needs it.
+		// Arm an object once, when the newest group no longer needs it. Deleting the newest
+		// object moves `protected` back, before objects already armed.
 		if let Some(age) = self.retention
 			&& let Some(protected) = self.protected()
+			&& self.armed < protected
 		{
-			for (&start, stored) in self.objects.range(previous.unwrap_or_default()..protected) {
+			for (&start, stored) in self.objects.range(self.armed..protected) {
 				if let Some(at) = stored.modified.checked_add(age) {
 					self.deadlines.insert((at, start));
 				}
 			}
+			self.armed = protected;
 		}
 	}
 
@@ -186,6 +198,8 @@ impl Index {
 			self.deadlines.pop_first();
 			// The store can remove the newest before an older object, promoting a fallback.
 			if Some(start) >= protected {
+				// Arm it again once a newer object replaces it.
+				self.armed = self.armed.min(start);
 				continue;
 			}
 			if let Some(stored) = self.objects.get(&start) {
@@ -634,3 +648,5 @@ pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod test;
