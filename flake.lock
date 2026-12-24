@@ -94,11 +94,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1797899307,
-        "narHash": "sha256-XvsXMSYNNDWeY32EH4ihnWIYCmgHtLCOU6ehOfcizUk=",
+        "lastModified": 1797981179,
+        "narHash": "sha256-yW5QR+qDjraP1A3u6JwhUGe+A+2aC09z2rYIDQABAMk=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "8e025c9c2eba86b9357e4b49e80f0743109c3b04",
+        "rev": "199c0f447e5b5fd2e4a5fa767c10fcb571b6f84d",
         "type": "github"
       },
       "original": {
@@ -173,11 +173,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797842411,
-        "narHash": "sha256-8nGcDiriZBI7ROvf+UuLGXMeDtNvRxAADfAHt90TKMo=",
+        "lastModified": 1797928851,
+        "narHash": "sha256-pXkQXqGyuZ4H110nYi+pavdaaCNVsfbCxShLK3Ay378=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "eb3ba250edb172dd250eb0665c8e46b39f6a7e8d",
+        "rev": "89ad41d86bb5421d52198948dcbaf30279c071cc",
         "type": "github"
       },
       "original": {
@@ -286,11 +286,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797205805,
-        "narHash": "sha256-d1e7e6p4L0ncEe9y4YBGgdqyDOLZKPJn4mMAUyT8u+0=",
+        "lastModified": 1797798654,
+        "narHash": "sha256-qgtAPLgf+G7z0RftLjn/8BLMZZQZ7Ypg86jw/1sPBds=",
         "owner": "kixel-ai",
         "repo": "token-max",
-        "rev": "354843ef1aab583da6225f8a718669cfbfb42b18",
+        "rev": "6b61d9092a26319e9754498209b1ffd44cd675fb",
         "type": "github"
       },
       "original": {
