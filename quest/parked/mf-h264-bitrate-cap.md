@@ -70,10 +70,6 @@ Microsoft documents `AVEncCommonBufferSize` in bytes for H.264, which is what
 - Intel: a Quick Sync H.264 driver whose rate control holds the cap on a stream that starts on noise; check by rerunning `quality_under_a_cap` pinned to the Intel adapter on a newer Intel Graphics driver.
 - NVIDIA: an H.264 MFT driver that applies a mid-stream `AVEncCommonBufferSize`, or reports it modifiable and resizes; check by rerunning `quality_under_a_cap`'s cut on a newer NVIDIA driver.
 
-## Related
-
-- [The Windows GPU tests run on a real GPU](/quest/0.22.x/windows-gpu-tests.md) - broader Windows GPU test suite enablement
-
 ## Closes
 
 - [#10334](https://github.com/moq-dev/moq/issues/10334)

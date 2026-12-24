@@ -100,8 +100,8 @@ pub(crate) struct MediaFoundation {
 	rate: Rate,
 	/// Keyframe interval in frames.
 	gop: u32,
-	/// The color space of the input frames, stamped onto both media types so the
-	/// encoder writes it into the bitstream's VUI.
+	/// The color space of the input frames, stamped onto both media types to
+	/// request it in the bitstream's VUI. See [`Self::set_color`].
 	color: Color,
 	phase: Phase,
 	sample_index: i64,
@@ -390,8 +390,8 @@ impl MediaFoundation {
 
 	/// Stamp the color space onto a media type. Media Foundation takes these as a
 	/// request rather than a guarantee, so a driver may still emit an untagged
-	/// stream; the conversion picks the matrix an untagged stream implies, which
-	/// is what keeps that case correct.
+	/// stream, as Intel's Quick Sync H.264 does. That plays right only when the
+	/// space is the one the picture size implies ([`Color::infer`]).
 	fn set_color(&self, media: &IMFMediaType) -> Result<(), Error> {
 		let primaries = match self.color.primaries {
 			Primaries::Smpte170m => MFVideoPrimaries_SMPTE170M,

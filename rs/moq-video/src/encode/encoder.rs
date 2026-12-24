@@ -415,9 +415,11 @@ pub struct Config {
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
-	/// The color space of the input frames, written into the bitstream's VUI so a
-	/// decoder doesn't have to guess. `None` uses [`Color::infer`] for the encoder
-	/// size, as [`Surface::rgba`](crate::Surface::rgba) does for its input size.
+	/// The color space of the input frames, requested in the bitstream's VUI so a
+	/// decoder doesn't have to guess. Media Foundation drivers may omit it, leaving
+	/// the decoder to infer the space from the picture size. `None` uses
+	/// [`Color::infer`] for the encoder size, as
+	/// [`Surface::rgba`](crate::Surface::rgba) does for its input size.
 	///
 	/// Before opening the encoder, set this to the first frame's
 	/// [`Surface::color`](crate::Surface::color) when known. Decoded, resized,
@@ -598,7 +600,7 @@ impl Config {
 		Ok(rendition)
 	}
 
-	/// The color space backends write into the VUI and expect on input frames.
+	/// The color space backends request in the VUI and expect on input frames.
 	pub(crate) fn resolved_color(&self) -> Color {
 		self.color.unwrap_or_else(|| Color::infer(self.size()))
 	}
@@ -2557,14 +2559,16 @@ mod tests {
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC texture");
 				encoded.extend(encoder.flush_all().unwrap());
 				assert!(!encoded.is_empty(), "{backend} must produce a frame");
-				// Without a description the decoder would infer the same space from the
-				// size, so the decoded label proves nothing unless the SPS names one.
-				assert!(
-					encoded
-						.iter()
-						.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
-					"{backend} {size}: the SPS must describe its color"
-				);
+				// OpenH264 writes the requested description. Media Foundation can
+				// omit it, so capture must also work with the size-inferred space.
+				if backend == "openh264" {
+					assert!(
+						encoded
+							.iter()
+							.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
+						"{backend} {size}: the SPS must describe its color"
+					);
+				}
 
 				// Decode rather than compare SPS code points: Media Foundation names
 				// BT.601 with one enum, which a driver may write as matrix 5 or 6

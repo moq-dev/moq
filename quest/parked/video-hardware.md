@@ -20,7 +20,8 @@ by [VA-API external images](/quest/parked/vaapi-vulkan-import.md).
 
 Decided 2026-11-15 (maintainer, /quest-complete): ✅ split the items the
 `windows` host (RTX 2070, no camera) can run today, the Windows GPU probes and
-the two dx12 export tests, into [Windows GPU tests](/quest/0.22.x/windows-gpu-tests.md)
+the two dx12 export tests, finished in
+[moq-dev/moq#11806](https://github.com/moq-dev/moq/pull/11806)
 (rejected: splitting them into the lab; keeping everything here until the
 whole hardware set is on hand).
 
@@ -30,16 +31,6 @@ whole hardware set is on hand).
   arrives and the last leaves. NV12 delivery from MJPEG and YUY2 cameras,
   and the ignored `mediafoundation_camera_texture` encode test, which needs
   a camera and a GPU.
-- **Media Foundation on multiple GPUs**: on Windows with two Direct3D12
-  GPUs that both encode H.264, run
-  `just rs test -p moq-video --features render,openh264 --run-ignored only media_foundation_encodes_on_each_adapter`.
-  Each adapter must encode its own export on the GPU through the probe
-  and a newly opened encoder. In
-  [moq-dev/moq#11893](https://github.com/moq-dev/moq/pull/11893), Intel
-  Graphics 32.0.101.9033 passed. The RTX 5060 Ti (621.14) enumerated
-  NVIDIA's H.264 MFT alone, but `ActivateObject` returned `0x8000FFFF`
-  with and without adapter filtering. Recheck on a machine where both
-  MFTs activate.
 - **Media Foundation texture encode on Intel and AMD**:
   [moq-dev/moq#10565](https://github.com/moq-dev/moq/pull/10565) moved
   `MFT_MESSAGE_SET_D3D_MANAGER` to the first frame, after the output type is
@@ -114,6 +105,5 @@ is not a bug any amount of review finds.
 
 ## Related
 
-- [Windows GPU tests](/quest/0.22.x/windows-gpu-tests.md) - the Windows GPU probes and dx12 export tests split out to run on the `windows` host
 - [#2819](/quest/0.24/2819-moq-video-carry-pipewire-dma-bufs-safely-into-the-vulkan.md) - the DMA-BUF import validation this capture feeds
 - [Embedded video path](/quest/parked/video-embedded.md) - presenting on a Pi, which is a different gap

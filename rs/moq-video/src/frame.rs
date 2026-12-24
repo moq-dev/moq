@@ -2940,6 +2940,9 @@ pub mod d3d11 {
 				size.width * 4,
 				pixels.len() as u32,
 			);
+			// WGC hands us an already submitted surface. Submit this synthetic
+			// upload too, or Intel's video processor can read a black frame.
+			context.Flush();
 		}
 		texture
 	}
