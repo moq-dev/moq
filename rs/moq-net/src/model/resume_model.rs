@@ -1859,43 +1859,178 @@ fn an_owed_backfill_alone_is_asked_once() {
 	an_owed_backfill_is_asked_once(false);
 }
 
+/// A reader of groups 6 and 8, then of 6 to 7 alone (or `beside` another range too), switched to
+/// a route resuming at 8: every group under that is read or skipped, but only the route's wire,
+/// yet to answer, says where the range starts. The track ended on the route when `finished`.
+async fn owed_start(beside: Option<track::Range>, finished: bool) -> (Model, track::Subscriber, Woken) {
+	let mut model = Model::new(false);
+	model.up(0, 0);
+	model.write(0, 0, 6, usize::MAX);
+	model.write(0, 0, 8, usize::MAX);
+	let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(6..)]).await;
+	assert_eq!(woken.settle(&mut reader).await, [6, 8]);
+
+	model.up(0, 1);
+	model.write(0, 1, 8, usize::MAX);
+	let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+	route.anchored();
+	route.proven();
+	route.skip_groups(0..6);
+	route.skip_groups(7..8);
+	if finished {
+		route.finish_shared().unwrap();
+	}
+	assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+	model.down(0, 0);
+
+	let ranges = std::iter::once(track::Range::groups(6..8)).chain(beside);
+	let subscription = track::Subscription::default().with_ranges(ranges);
+	reader.update(subscription).unwrap();
+	assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+	assert_eq!(reader.resolved_range(0), None);
+	(model, reader, woken)
+}
+
 /// As above, when the track ended on the route before its wire placed the range, with nothing in
 /// it left to read: the reader parks until the answer, then reads to the end.
 #[test]
 fn an_owed_backfill_of_an_ended_route_is_asked_once() {
-	for waits in [true, false] {
-		kio::clock::sim::run(async {
-			let mut model = Model::new(false);
-			model.up(0, 0);
-			model.write(0, 0, 6, usize::MAX);
-			model.write(0, 0, 8, usize::MAX);
-			let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(6..)]).await;
-			assert_eq!(woken.settle(&mut reader).await, [6, 8]);
-
-			model.up(0, 1);
-			model.write(0, 1, 8, usize::MAX);
-			let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
-			route.anchored();
-			route.proven();
-			route.skip_groups(0..6);
-			route.skip_groups(7..8);
-			route.finish_shared().unwrap();
-			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
-			model.down(0, 0);
-
-			let beside = waits.then_some(track::Range::groups(20..));
-			let ranges = std::iter::once(track::Range::groups(6..8)).chain(beside);
-			let subscription = track::Subscription::default().with_ranges(ranges);
-			reader.update(subscription).unwrap();
-			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
-
-			let route = &mut model.identities[0].routes[1].as_mut().unwrap().track;
+	for beside in [Some(track::Range::groups(20..)), None] {
+		kio::clock::sim::run(async move {
+			let (model, mut reader, woken) = owed_start(beside, true).await;
+			let route = &model.identities[0].routes[1].as_ref().unwrap().track;
 			route.time_starts([(6, Some(6)), (20, None)]);
 			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
 			assert_eq!(reader.resolved_range(0).map(|resolved| resolved.start), Some(6));
 			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
 		});
 	}
+}
+
+/// The route answers that the range starts at or past where the reader resumed, as one no longer
+/// holding group 6 would: the range is empty, so the read ends, though the track goes on.
+#[test]
+fn a_bounded_range_starting_past_the_resume_point_ends_the_read() {
+	for start in [8, 9] {
+		kio::clock::sim::run(async move {
+			let (model, mut reader, woken) = owed_start(None, false).await;
+			let route = &model.identities[0].routes[1].as_ref().unwrap().track;
+			route.time_starts([(6, Some(start))]);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			let resolved = reader.resolved_range(0).expect("placed");
+			assert_eq!((resolved.start, resolved.end), (start, Some(start)), "empty");
+			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
+		});
+	}
+}
+
+/// As above, beside a range from 20, open or bounded, which the backfill capped below it leaves
+/// unplaced: no group between the two is handed out.
+#[test]
+fn a_bounded_range_starting_past_the_resume_point_is_empty_beside_another() {
+	let beside = [track::Range::groups(20..), track::Range::groups(20..22)];
+	for (start, beside) in [8, 9]
+		.into_iter()
+		.flat_map(|start| beside.map(|beside| (start, beside)))
+	{
+		kio::clock::sim::run(async move {
+			let (mut model, mut reader, woken) = owed_start(Some(beside), false).await;
+			let route = &model.identities[0].routes[1].as_ref().unwrap().track;
+			route.time_starts([(6, Some(start))]);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			assert_eq!(reader.resolved_range(0).map(|resolved| resolved.start), Some(start));
+			assert_eq!(reader.resolved_range(1), None);
+			model.write(0, 1, 10, usize::MAX);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			let route = &model.identities[0].routes[1].as_ref().unwrap().track;
+			route.time_starts([(6, Some(start)), (20, Some(20))]);
+			model.write(0, 1, 20, usize::MAX);
+			assert_eq!(woken.settle(&mut reader).await, [20]);
+		});
+	}
+}
+
+/// As above, for a range edited in while a backfill of the gap at 3 already covers it.
+#[test]
+fn a_gap_backfill_places_a_range_starting_past_the_resume_point() {
+	for (start, skipped) in [(8, false), (8, true), (9, false), (9, true)] {
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 0);
+			for group in [2, 6, 8] {
+				model.write(0, 0, group, usize::MAX);
+			}
+			let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(2..)]).await;
+			assert_eq!(woken.settle(&mut reader).await, [2, 6, 8]);
+
+			model.up(0, 1);
+			model.write(0, 1, 8, usize::MAX);
+			let route = model.identities[0].routes[1].as_ref().unwrap().track.clone();
+			route.anchored();
+			route.proven();
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			model.down(0, 0);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			if skipped {
+				route.skip_groups(7..8);
+			}
+			reader
+				.update(track::Subscription::default().with_ranges([track::Range::groups(6..8)]))
+				.unwrap();
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			assert_eq!(reader.resolved_range(0), None, "answered {start}, skipped {skipped}");
+			route.time_starts([(6, Some(start))]);
+			assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+			assert_eq!(
+				reader.resolved_range(0).map(|resolved| resolved.start),
+				Some(start),
+				"answered {start}, skipped {skipped}"
+			);
+			assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
+		});
+	}
+}
+
+/// A replaced route capped below a range says nothing of where it starts, whatever it answers:
+/// the range waits for the route now serving, which places it.
+#[test]
+fn a_replaced_route_capped_below_a_range_leaves_it_unplaced() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 0);
+		model.write(0, 0, 4, usize::MAX);
+		let (mut reader, woken) = Woken::join(&model, vec![track::Range::groups(4..)]).await;
+		assert_eq!(woken.settle(&mut reader).await, [4]);
+		// Still read from the replaced route, so it stays subscribed.
+		model.write(0, 0, 5, 1);
+		let Poll::Ready(Ok(Some(held))) = reader.poll_recv_group(&woken.waiter) else {
+			panic!("group 5 started");
+		};
+
+		model.up(0, 1);
+		model.write(0, 1, 5, 1);
+		for slot in 0..2 {
+			let route = &model.identities[0].routes[slot].as_ref().unwrap().track;
+			route.anchored();
+			route.proven();
+		}
+		assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+		reader
+			.update(track::Subscription::default().with_ranges([track::Range::groups(10..12)]))
+			.unwrap();
+		assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+		let route = |slot: usize| &model.identities[0].routes[slot].as_ref().unwrap().track;
+		route(0).time_starts([(10, Some(12))]);
+		assert_eq!(woken.settle(&mut reader).await, Vec::<u64>::new());
+		assert_eq!(reader.resolved_range(0), None);
+
+		route(1).time_starts([(10, Some(11))]);
+		model.write(0, 1, 11, usize::MAX);
+		assert_eq!(woken.settle(&mut reader).await, [11]);
+		assert_eq!(reader.resolved_range(0).map(|resolved| resolved.start), Some(11));
+		assert!(matches!(reader.poll_recv_group(&woken.waiter), Poll::Ready(Ok(None))));
+		drop(held);
+	});
 }
 
 #[derive(serde::Deserialize)]

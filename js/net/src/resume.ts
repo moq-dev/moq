@@ -1185,12 +1185,16 @@ class Reader implements ResumeSource {
 			const cap = copyEnd(copy);
 			// A failover cap at or below where a range starts empties the copy's range, which then
 			// says nothing of where the reader's own range starts. One at or below where it ends cut
-			// that end short, so it says nothing of where the reader's range ends.
+			// that end short, so it says nothing of where the reader's range ends. A backfill asked from
+			// at or below a range's time start is capped past it, so one answering at or past its cap
+			// still says where the range starts.
 			const resolved = own.map((at, index) => {
 				// A copy asked from above a range's time start says nothing of where it starts: a
 				// backfill asked from below places it; see #backfillGaps.
 				if (!at || raised(ranges[index], copy.floor) !== undefined) return undefined;
-				if (cap !== undefined && at.end !== undefined && at.end <= at.start) return undefined;
+				const time = rangeTime(ranges[index]);
+				const places = copy.fills && time !== undefined && cap !== undefined && time < cap;
+				if (cap !== undefined && !places && at.end !== undefined && at.end <= at.start) return undefined;
 				return cap === undefined || (at.end !== undefined && at.end < cap) ? at : { ...at, end: undefined };
 			});
 			this.#resolve(resolved);

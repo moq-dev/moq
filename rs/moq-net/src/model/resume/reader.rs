@@ -244,7 +244,7 @@ impl Reader {
 			if !concluded && copy_failed(&copy.track) {
 				continue;
 			}
-			let (cap, floor) = (copy.end(), copy.floor);
+			let (cap, floor, fills) = (copy.end(), copy.floor, copy.fills);
 			let Sub::Ready(sub) = &mut copy.sub else {
 				continue;
 			};
@@ -264,6 +264,8 @@ impl Reader {
 			// A failover cap at or below where a range starts empties the copy's range, which
 			// then says nothing of where the reader's own range starts. One at or below where
 			// it ends cut that end short, so it says nothing of where the reader's range ends.
+			// A backfill asked from at or below a range's time start is capped past it, so one
+			// answering at or past its cap still says where the range starts.
 			let resolved: BTreeMap<u64, Resolved> = keys
 				.iter()
 				.copied()
@@ -276,7 +278,8 @@ impl Reader {
 						return None;
 					}
 					let resolved = resolved?;
-					if cap.is_some() && resolved.end.is_some_and(|end| end <= resolved.start) {
+					let places = fills && range.time().is_some_and(|time| cap.is_some_and(|cap| time < cap));
+					if cap.is_some() && !places && resolved.end.is_some_and(|end| end <= resolved.start) {
 						return None;
 					}
 					let end = resolved.end.filter(|end| cap.is_none_or(|cap| *end < cap));

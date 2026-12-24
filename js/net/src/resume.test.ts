@@ -1472,6 +1472,154 @@ test("a waiting read keeps the backfill that places its range beside a waiting r
 	await pending;
 });
 
+/**
+ * The route answers that the range starts at or past where the reader resumed, as one no longer
+ * holding group 6 would: the range is empty, so the read ends, though the track goes on. Mirrors the
+ * Rust `a_bounded_range_starting_past_the_resume_point_ends_the_read`.
+ */
+test.each([8n, 9n])("a bounded range starting past the resume point ends the read (at %p)", async (start) => {
+	const { sub, tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }]);
+	expect(read.ended).toBe(false);
+	hooks.timeStarts(tb.producer, [[6n, start]]);
+	await flush();
+	expect(hooks.servingResolved(sub)[0]).toMatchObject({ start, end: start });
+	expect(read.ended).toBe(true);
+	await pending;
+});
+
+/**
+ * As above, beside a range from 20, open or bounded, which the backfill capped below it leaves
+ * unplaced: no group between the two is handed out. Mirrors the Rust
+ * `a_bounded_range_starting_past_the_resume_point_is_empty_beside_another`.
+ */
+test.each([
+	[8n, { start: 20n }],
+	[8n, { start: 20n, end: 21n }],
+	[9n, { start: 20n }],
+	[9n, { start: 20n, end: 21n }],
+])("a bounded range starting past the resume point is empty beside another (at %p, %p)", async (start, beside) => {
+	const { sub, tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }, beside]);
+	hooks.timeStarts(tb.producer, [[6n, start]]);
+	await flush();
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(start);
+	expect(hooks.servingResolved(sub)[1]).toBeUndefined();
+	tb.write(10n);
+	await flush();
+	expect(read).toEqual({ ended: false, group: undefined });
+	hooks.timeStarts(tb.producer, [
+		[6n, start],
+		[20n, 20n],
+	]);
+	tb.write(20n);
+	await flush();
+	expect(read.group).toBe(20n);
+	await pending;
+});
+
+/**
+ * As above, for a range edited in while a backfill of the gap at 3 already covers it. Mirrors the
+ * Rust `a_gap_backfill_places_a_range_starting_past_the_resume_point`.
+ */
+test.each([
+	[8n, false],
+	[8n, true],
+	[9n, false],
+	[9n, true],
+])("a gap backfill places a range starting past the resume point (at %p, skipped: %p)", async (start, skipped) => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	for (const { producer } of [ta, tb]) {
+		hooks.receiveTrack(producer);
+		hooks.proveTrack(producer);
+	}
+	hooks.timeStarts(ta.producer, [[2n, 2n]]);
+	for (const key of [2n, 6n, 8n]) ta.write(key);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 2n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	const flush = async () => {
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+	};
+	await flush();
+	expect(drain(sub).sort()).toEqual([2n, 6n, 8n]);
+	tb.write(8n);
+	front.serve(handles[1]);
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	expect(askedFor(tb.producer, 3n)).toBe(true);
+	hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	if (skipped) hooks.skipTrackGroups(tb.producer, 7n, 8n);
+	sub.update({ ranges: [{ start: 6n, end: 7n }] });
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	expect(hooks.servingResolved(sub)[0]).toBeUndefined();
+	hooks.timeStarts(tb.producer, [[6n, start]]);
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(start);
+	expect(await sub.recvGroup()).toBeUndefined();
+});
+
+/**
+ * A replaced route capped below a range says nothing of where it starts, whatever it answers: the
+ * range waits for the route now serving, which places it. Mirrors the Rust
+ * `a_replaced_route_capped_below_a_range_leaves_it_unplaced`.
+ */
+test("a replaced route capped below a range leaves it unplaced", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	for (const { producer } of [ta, tb]) hooks.receiveTrack(producer);
+	ta.write(4n);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 4n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	const flush = async () => {
+		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+	};
+	await flush();
+	expect(drain(sub)).toEqual([4n]);
+	// Still read from the replaced route, so it stays subscribed.
+	const open = ta.write(5n, 1, false);
+	await flush();
+	const held = defined(await sub.recvGroup());
+	expect(held.start).toBe(5n);
+	front.serve(handles[1]);
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	sub.update({ ranges: [{ start: 10n, end: 11n }] });
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	hooks.timeStarts(ta.producer, [[10n, 12n]]);
+	await flush();
+	expect(drain(sub)).toEqual([]);
+	expect(hooks.servingResolved(sub)[0]).toBeUndefined();
+	hooks.timeStarts(tb.producer, [[10n, 11n]]);
+	tb.write(11n);
+	await flush();
+	expect(drain(sub)).toEqual([11n]);
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(11n);
+	expect(await sub.recvGroup()).toBeUndefined();
+	open.finish();
+});
+
 /** As above, when the track closes before the route answers: a closed copy places nothing more. */
 test("a waiting read ends once the track of the backfill placing its range finishes", async () => {
 	const { tb, read, pending, flush } = await owedStart([{ start: 6n, end: 7n }]);
