@@ -4,8 +4,6 @@ use std::{collections::VecDeque, task::Poll};
 
 mod by_id;
 mod cell;
-#[cfg(feature = "async")]
-mod few;
 mod idle;
 #[cfg(feature = "async")]
 mod later;
@@ -14,8 +12,6 @@ mod wake;
 mod window;
 pub(crate) use by_id::ById;
 pub(crate) use cell::{SendBox, SendCell};
-#[cfg(feature = "async")]
-pub(crate) use few::Few;
 pub(crate) use idle::Idle;
 #[cfg(feature = "async")]
 pub(crate) use later::{Later, Learning};

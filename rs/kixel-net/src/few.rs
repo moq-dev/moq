@@ -1,10 +1,12 @@
 //! An ordered map that keeps a lone entry inline.
 
-use std::{borrow::Borrow, collections::BTreeMap};
+use std::{borrow::Borrow, collections::BTreeMap, ops::Bound};
 
 /// A [`BTreeMap`] for keys that nearly always hold one entry: a tree allocates a leaf with room for
 /// eleven, so one tree per path costs far more than what it holds.
-pub(crate) enum Few<K, V> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
+pub enum Few<K, V> {
 	/// Its only entry.
 	One(K, V),
 	/// None, or more than one.
@@ -18,6 +20,7 @@ impl<K, V> Default for Few<K, V> {
 }
 
 impl<K: Ord, V> Few<K, V> {
+	/// Whether it holds nothing.
 	pub fn is_empty(&self) -> bool {
 		match self {
 			Self::One(..) => false,
@@ -25,6 +28,16 @@ impl<K: Ord, V> Few<K, V> {
 		}
 	}
 
+	/// How many entries it holds.
+	pub fn len(&self) -> usize {
+		match self {
+			Self::One(..) => 1,
+			Self::Many(map) => map.len(),
+		}
+	}
+
+	/// The value at `key`.
+	#[cfg(any(test, feature = "_wire"))]
 	pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
 	where
 		K: Borrow<Q>,
@@ -35,6 +48,7 @@ impl<K: Ord, V> Few<K, V> {
 		}
 	}
 
+	/// The value at `key`, to change in place.
 	pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
 	where
 		K: Borrow<Q>,
@@ -47,20 +61,19 @@ impl<K: Ord, V> Few<K, V> {
 
 	/// Hold `value` at `key`, returning what it replaces.
 	pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-		if let Some(held) = self.get_mut(&key) {
-			return Some(std::mem::replace(held, value));
+		match self {
+			Self::One(held, current) if *held == key => return Some(std::mem::replace(current, value)),
+			Self::Many(map) if !map.is_empty() => return map.insert(key, value),
+			_ => {}
 		}
 		*self = match std::mem::take(self) {
 			Self::One(first, held) => Self::Many(BTreeMap::from([(first, held), (key, value)])),
-			Self::Many(map) if map.is_empty() => Self::One(key, value),
-			Self::Many(mut map) => {
-				map.insert(key, value);
-				Self::Many(map)
-			}
+			Self::Many(_) => Self::One(key, value),
 		};
 		None
 	}
 
+	/// Drop the entry at `key`, returning its value.
 	pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
 	where
 		K: Borrow<Q>,
@@ -83,13 +96,45 @@ impl<K: Ord, V> Few<K, V> {
 		}
 	}
 
-	/// Every key, in order.
-	pub fn keys(&self) -> impl Iterator<Item = &K> {
+	/// Every entry, in order.
+	pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+		self.range_from(Bound::Unbounded)
+	}
+
+	/// Every entry from `start` on, in order.
+	pub fn range_from(&self, start: Bound<&K>) -> impl Iterator<Item = (&K, &V)> {
 		let (one, many) = match self {
-			Self::One(key, _) => (Some(key), None),
-			Self::Many(map) => (None, Some(map)),
+			Self::One(key, value) => {
+				let within = match start {
+					Bound::Included(start) => key >= start,
+					Bound::Excluded(start) => key > start,
+					Bound::Unbounded => true,
+				};
+				(within.then_some((key, value)), None)
+			}
+			Self::Many(map) => (None, Some(map.range((start, Bound::Unbounded)))),
 		};
-		one.into_iter().chain(many.into_iter().flat_map(BTreeMap::keys))
+		one.into_iter().chain(many.into_iter().flatten())
+	}
+
+	/// Every key, in order.
+	#[cfg(any(test, feature = "_wire"))]
+	pub fn keys(&self) -> impl Iterator<Item = &K> {
+		self.iter().map(|(key, _)| key)
+	}
+
+	/// The greatest key.
+	#[cfg(any(test, feature = "_wire"))]
+	pub fn last_key(&self) -> Option<&K> {
+		match self {
+			Self::One(key, _) => Some(key),
+			Self::Many(map) => map.last_key_value().map(|(key, _)| key),
+		}
+	}
+
+	/// Every value, in key order.
+	pub fn values(&self) -> impl Iterator<Item = &V> {
+		self.iter().map(|(_, value)| value)
 	}
 }
 

@@ -25,6 +25,7 @@
 
 pub mod auth;
 pub mod clock;
+mod few;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 pub mod goaway;
@@ -38,6 +39,8 @@ pub mod stream;
 pub mod transport;
 mod wire;
 
+#[cfg(feature = "_wire")]
+pub use few::Few;
 pub use identity::{Identity, InvalidIdentity};
 pub use node::NodeId;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};

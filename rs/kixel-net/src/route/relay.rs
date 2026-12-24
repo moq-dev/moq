@@ -117,7 +117,7 @@ use std::{
 
 use kio::clock::Instant;
 
-use crate::Path;
+use crate::{Path, few::Few};
 
 use super::prefix::{ancestors, below, heads, reshaped, within_any, within_set};
 use super::reader::Reader;
@@ -908,7 +908,7 @@ struct Peer<I, A> {
 	/// Claims it gave this node, as an endpoint or across a grant.
 	given: BTreeMap<Path, BTreeMap<I, Claim<A>>>,
 	/// Claims this node announced to it, by path, as an endpoint or across a grant.
-	told: BTreeMap<Path, BTreeMap<I, Told<A>>>,
+	told: BTreeMap<Path, Few<I, Told<A>>>,
 	/// How many of them are broader than the prefix they are told at: held once for each such
 	/// prefix, however few claims they are ([`Router::presented`]).
 	presented: usize,
@@ -1734,7 +1734,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		};
 		let claims = |origin: &NodeName| self.known.get(origin).map_or(0, |known| known.items.len());
 		let routes: usize = state.sent.keys().map(|origin| 1 + claims(origin)).sum();
-		routes + state.told.values().map(BTreeMap::len).sum::<usize>()
+		routes + state.told.values().map(Few::len).sum::<usize>()
 	}
 
 	/// The session to `peer` closed: everything learned or sent on it goes, and a routing
@@ -1995,8 +1995,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			// Both sides drop what the removed prefixes covered at the marker.
 			let state = self.peers.get_mut(&peer).expect("a neighbour");
 			for prefix in &remove {
-				let dropped = remove_region(&mut state.told, prefix).flat_map(|(_, told)| told.into_values());
-				state.presented -= dropped.filter(Told::broader).count();
+				let dropped = remove_region(&mut state.told, prefix);
+				let broader = dropped.map(|(_, told)| told.values().filter(|told| told.broader()).count());
+				state.presented -= broader.sum::<usize>();
 			}
 			self.recounted.insert(peer);
 		}
@@ -4560,17 +4561,44 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 }
 
+/// What is held at one path, by Identity.
+trait ByIdentity<I> {
+	/// Every Identity from `start` on, in order.
+	fn identities<'a>(&'a self, start: Bound<&'a I>) -> impl Iterator<Item = &'a I>
+	where
+		I: 'a;
+}
+
+impl<I: Ord, V> ByIdentity<I> for BTreeMap<I, V> {
+	fn identities<'a>(&'a self, start: Bound<&'a I>) -> impl Iterator<Item = &'a I>
+	where
+		I: 'a,
+	{
+		self.range((start, Bound::Unbounded)).map(|(identity, _)| identity)
+	}
+}
+
+impl<I: Ord, V> ByIdentity<I> for Few<I, V> {
+	fn identities<'a>(&'a self, start: Bound<&'a I>) -> impl Iterator<Item = &'a I>
+	where
+		I: 'a,
+	{
+		self.range_from(start).map(|(identity, _)| identity)
+	}
+}
+
 /// What `map` holds past `after`, by path and Identity, given its entries from that path on.
-fn rest<'a, I: Ord + Clone + 'a, V: 'a>(
-	map: impl Iterator<Item = (&'a Path, &'a BTreeMap<I, V>)>,
-	after: &Option<Broadcast<I>>,
+fn rest<'a, I: Clone + PartialEq + 'a>(
+	map: impl Iterator<Item = (&'a Path, &'a (impl ByIdentity<I> + 'a))>,
+	after: &'a Option<Broadcast<I>>,
 ) -> impl Iterator<Item = Broadcast<I>> {
 	map.flat_map(move |(path, at)| {
 		let from = match after {
 			Some((last, identity)) if last == path => Bound::Excluded(identity),
 			_ => Bound::Unbounded,
 		};
-		(at.range((from, Bound::Unbounded))).map(move |(identity, _)| (path.clone(), identity.clone()))
+		at.identities(from)
+			.map(move |identity| (path.clone(), identity.clone()))
 	})
 }
 
@@ -4610,7 +4638,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			items: self.known.values().map(|known| known.items.len()).sum(),
 			heard: heard().map(|heard| heard.items.len()).sum(),
 			told: (self.peers.values().flat_map(|peer| peer.told.values()))
-				.map(BTreeMap::len)
+				.map(Few::len)
 				.sum(),
 			pending: self.dead.len(),
 			closed: self.closed.len(),
@@ -5016,7 +5044,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				continue;
 			}
 			assert_eq!(was, told, "what {peer:?} was told");
-			let broader = (state.told.values().flat_map(BTreeMap::values)).filter(|told| told.broader());
+			let broader = (state.told.values().flat_map(Few::values)).filter(|told| told.broader());
 			assert_eq!(
 				state.presented,
 				broader.count(),

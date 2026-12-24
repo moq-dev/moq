@@ -6,7 +6,9 @@
 //! decoder here resolves them against the stream's live announcements, which the
 //! subscriber has to track anyway, and the encoder picks them.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+
+use kixel_net::Few;
 
 use crate::{
 	Error, Path,
@@ -126,7 +128,8 @@ struct Trie {
 
 #[derive(Debug)]
 struct Node {
-	ids: BTreeSet<u64>,
+	/// Nearly always one, below the segments entries share.
+	ids: Few<u64, ()>,
 	children: HashMap<String, Node>,
 }
 
@@ -135,10 +138,10 @@ impl Trie {
 		let mut children = &mut self.children;
 		for key in keys {
 			let node = children.entry(key.to_owned()).or_insert_with(|| Node {
-				ids: BTreeSet::new(),
+				ids: Few::default(),
 				children: HashMap::new(),
 			});
-			node.ids.insert(id);
+			node.ids.insert(id, ());
 			children = &mut node.children;
 		}
 	}
@@ -173,7 +176,7 @@ impl Trie {
 			let Some(node) = children.get(key) else {
 				break;
 			};
-			let newest = *node.ids.last().expect("a node without ids is pruned");
+			let newest = *node.ids.last_key().expect("a node without ids is pruned");
 			best = Some((depth + 1, newest));
 			children = &node.children;
 		}

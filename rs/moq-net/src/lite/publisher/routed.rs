@@ -35,6 +35,8 @@ use std::{
 	task::{Poll, ready},
 };
 
+use kixel_net::Few;
+
 use crate::{
 	Error, Identity, Path,
 	lite::{self, AnnounceBroadcast as Wire, Version, subscriber::route_stream::Writer},
@@ -46,7 +48,7 @@ use crate::{
 	},
 	session::{Slot, Slots},
 	stats::{self, RouteClose, Withdrawal},
-	util::{Few, shrink},
+	util::shrink,
 };
 
 /// A node key the answer reads: the session's own, or a mount's.
