@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, onTestFinished, test } from "bun:test";
+import { beforeAll, describe, expect, mock, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import type * as Catalog from "@moq/hang/catalog";
@@ -23,6 +23,7 @@ import {
 } from "./renderer.ts";
 import type { Source } from "./source.ts";
 import * as Ttml from "./ttml.ts";
+import { parseVtt } from "./vtt.ts";
 
 function store(cues: VTTCue[] = []): CueStore {
 	return { cues, clears: [], held: new Map(), documents: [] };
@@ -508,6 +509,147 @@ describe("Renderer", () => {
 		} finally {
 			renderer.close();
 			sync.close();
+		}
+	});
+
+	// A queue of pushed values; `next()` waits for the next one, and `undefined` ends it.
+	function queue<T>() {
+		const items: (T | undefined)[] = [];
+		const waiters: ((value: T | undefined) => void)[] = [];
+		return {
+			push(value: T | undefined) {
+				const waiter = waiters.shift();
+				if (waiter) waiter(value);
+				else items.push(value);
+			},
+			next(): Promise<T | undefined> {
+				if (items.length > 0) return Promise.resolve(items.shift());
+				return new Promise((resolve) => waiters.push(resolve));
+			},
+		};
+	}
+
+	// One `legacy` data object at timestamp 0: a varint timestamp, then the payload.
+	function object(text: string) {
+		const body = new TextEncoder().encode(text);
+		const payload = new Uint8Array(body.length + 1);
+		payload.set(body, 1);
+		return { payload, timestamp: 0n };
+	}
+
+	// A Renderer reading one track of `format` from groups the test opens and writes, recording the
+	// cue text of each changeTrack, since media-captions needs a real DOM.
+	function subscribed(format: "vtt" | "ttml") {
+		const drawn: string[][] = [];
+		class Captions {
+			currentTime = 0;
+			changeTrack({ cues }: { cues: VTTCue[] }) {
+				drawn.push(cues.map((cue) => cue.text));
+			}
+			destroy() {}
+		}
+		// Mocked per test: a module mock is process-wide, and another file's may have replaced this one.
+		mock.module("./captions.ts", () => ({ CaptionsRenderer: Captions, OVERLAY_CSS: "", VTTCue, parseVtt }));
+		const restore = new Manual().install();
+		const globals = globalThis as Record<string, unknown>;
+		const saved = {
+			document: globals.document,
+			raf: globals.requestAnimationFrame,
+			caf: globals.cancelAnimationFrame,
+		};
+		const element = () => ({
+			style: { cssText: "" },
+			remove() {},
+			appendChild() {},
+			attachShadow: () => ({ appendChild: (node: unknown) => node }),
+		});
+		globals.document = { createElement: element };
+		globals.requestAnimationFrame = () => 1;
+		globals.cancelAnimationFrame = () => {};
+
+		type Group = { start: bigint; readFrame: () => Promise<ReturnType<typeof object> | undefined>; close(): void };
+		const groups = queue<Group>();
+		const sub = {
+			recvGroup: () => groups.next(),
+			closed: new Signal<Error | undefined>(undefined),
+			subscription: new Signal({}),
+			update() {},
+			close() {},
+		};
+		const consumer = { closed: new Signal(undefined), track: () => ({ subscribe: () => sub }) };
+		const config = { format, track: "captions", container: { kind: "legacy" } } as unknown as Catalog.TextConfig;
+		const source = {
+			// An inactive broadcast never waits on a catalog selection, so the renderer subscribes at once.
+			in: { broadcast: new Signal({ relativeBroadcast: () => consumer, out: { active: new Signal(false) } }) },
+			out: { config: new Signal(config), track: new Signal("captions") },
+			origin: new Signal(undefined),
+		} as unknown as Source;
+		const sync = new Sync();
+		const renderer = new Renderer({
+			source,
+			sync,
+			enabled: new Signal(true),
+			container: new Signal({ appendChild() {} } as unknown as HTMLElement),
+		});
+
+		const open = (start: number) => {
+			const frames = queue<ReturnType<typeof object>>();
+			groups.push({ start: BigInt(start), readFrame: () => frames.next(), close() {} });
+			return frames;
+		};
+		const close = () => {
+			renderer.close();
+			sync.close();
+			globals.document = saved.document;
+			globals.requestAnimationFrame = saved.raf;
+			globals.cancelAnimationFrame = saved.caf;
+			restore.close();
+		};
+		return { drawn, open, close };
+	}
+
+	async function settle() {
+		for (let i = 0; i < 50; i++) await yieldNow();
+	}
+
+	const vtt = (start: string, end: string, text: string) => `WEBVTT\n\n${start} --> ${end}\n${text}\n`;
+
+	// A group may hold many objects, so waiting for its end would draw its cues up to a group late.
+	test("draws each vtt object's cues while its group is still open", async () => {
+		const { drawn, open, close } = subscribed("vtt");
+		try {
+			const group = open(0);
+			group.push(object(vtt("00:00:00.000", "00:00:00.400", "one")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one"]);
+
+			group.push(object(vtt("00:00:00.400", "00:00:00.800", "two")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one", "two"]);
+
+			group.push(undefined);
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one", "two"]);
+		} finally {
+			close();
+		}
+	});
+
+	test("draws each ttml object's cues while its group is still open", async () => {
+		const { drawn, open, close } = subscribed("ttml");
+		try {
+			const doc = (begin: number, text: string) =>
+				`<tt xmlns="http://www.w3.org/ns/ttml"><body begin="${begin}s" end="${begin + 0.4}s"><p>${text}</p></body></tt>`;
+			const group = open(0);
+			group.push(object(doc(0, "one")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one"]);
+
+			group.push(object(doc(0.4, "two")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one", "two"]);
+		} finally {
+			close();
 		}
 	});
 });

@@ -26,7 +26,7 @@ const MAX_CUE = Duration.millis(30_000);
  *
  * The prune horizon keeps an honest stream far below this. It bounds a publisher whose timestamps
  * run ahead of the playhead, because the renderer rescans every retained cue on each animation frame
- * and rebuilds them all on each group. Exported for tests.
+ * and rebuilds them all on each object. Exported for tests.
  *
  * @internal
  */
@@ -592,12 +592,13 @@ export class Renderer {
 										revisionWarned = true;
 									}
 								}
+								// Draw each object's cues as it arrives: a group may hold many objects, and
+								// waiting for its end would show them up to a group late.
+								commit();
 							}
 						} finally {
 							group.close();
 						}
-
-						commit();
 					});
 				}
 			});
