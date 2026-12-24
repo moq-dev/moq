@@ -1123,6 +1123,10 @@ impl Media for Video {
 				}
 			};
 			for frame in container.decode(wire)? {
+				// An endpoint or discontinuity marker, never a picture: see `feed`'s video decode.
+				if frame.payload.is_empty() {
+					continue;
+				}
 				let timestamp = frame.timestamp;
 
 				// A group opens on a keyframe by construction, so the first frame is

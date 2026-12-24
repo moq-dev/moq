@@ -86,9 +86,11 @@ vpx = ["dep:libvpx-native-sys"]
 vaapi = ["dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
-# equivalent block on Rockchip / Amlogic / Allwinner / Exynos). One feature
-# because they are one dependency and one code path: both drive the same kind of
-# device node through `kodecs_v4l::m2m`, so splitting them would save no build. Both have
+# equivalent block on Rockchip / Amlogic / Allwinner / Exynos), and an NVIDIA
+# Jetson's H.264, H.265 and AV1 through the `libnvv4l2` its board support ships,
+# dlopen'd at runtime so nothing links it. One feature because they are one
+# dependency: the encoder and decoder of a kernel node share `kodecs_v4l::m2m`,
+# and a Jetson's share `src/device/v4l2/jetson.rs`. Both kernel codecs have
 # run on a Raspberry Pi 4 (bcm2835-codec, Raspberry Pi OS Bookworm): the encoder
 # on `/dev/video11` produced Constrained Baseline 640x360 that plays back
 # correctly, and the decoder played a 640x360 stream for a minute without a
@@ -99,7 +101,7 @@ vaapi = ["dep:kodecs-vaapi"]
 # automatic backend selection falls through to the next
 # encoder or decoder; `Kind::Named("openh264")` sidesteps it on a board whose
 # driver misbehaves.
-v4l2 = ["dep:kodecs-v4l"]
+v4l2 = ["dep:kodecs-v4l", "dep:libloading"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
 # converts a frame to RGBA and hands back a texture the caller presents, and the
 # export that hands a drawn texture to an encoder. wgpu loads Vulkan / Metal / D3D
@@ -264,7 +266,10 @@ kodecs-vaapi = { workspace = true, optional = true }
 # modifiers stay GPU-only and return an honest error instead of treating tiled
 # memory as rows.
 libc = { workspace = true }
-# Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
+# Loads a Jetson's `libnvv4l2` and surface libraries for `v4l2`, which no crate wraps.
+libloading = { workspace = true, optional = true }
+# Architecture-correct request values for DMA_BUF_IOCTL_SYNC and for the V4L2 calls
+# a Jetson takes through `libnvv4l2`.
 linux-raw-sys = { workspace = true }
 naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
@@ -347,6 +352,8 @@ moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }
+# A stand-in `/dev` for the Jetson node check.
+tempfile = { workspace = true }
 # Runs the portal handshake test in a child with the Flatpak's environment.
 test-env = { path = "../test-env" }
 # `start_paused`, so the capture driver tests run on mocked time.

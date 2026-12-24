@@ -17,6 +17,8 @@ use kodecs_v4l::{Device, FourCC};
 
 use crate::Error;
 
+pub(crate) mod jetson;
+
 /// An H.264 elementary stream, one access unit per buffer.
 pub(crate) const H264: FourCC = FourCC::new(b"H264");
 

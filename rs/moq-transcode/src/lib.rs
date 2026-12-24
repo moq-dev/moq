@@ -381,6 +381,8 @@ mod tests {
 	mod framerate;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
+	#[cfg(all(target_os = "linux", feature = "v4l2"))]
+	mod jetson;
 	mod linger;
 	mod lost;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
@@ -844,6 +846,45 @@ mod tests {
 		.unwrap();
 
 		(source, ladder)
+	}
+
+	/// Fetch one group of a 120p rung of a five-frame source through `config`'s codecs, every
+	/// frame of which has to come through.
+	#[cfg_attr(
+		all(target_os = "linux", not(any(feature = "nvidia", feature = "v4l2"))),
+		expect(dead_code, reason = "only the hardware codecs' tests fetch a rung")
+	)]
+	async fn fetch_rung(config: Config) {
+		let source = source_broadcast(2, 5);
+		let config = Config {
+			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
+			..config
+		};
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let consumer = output.consume();
+		let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
+
+		// Fetch a specific group: runs a one-shot pipeline to completion, so all
+		// 5 source frames must come through the GPU path.
+		let track = loop {
+			match consumer.track("video/120p") {
+				Ok(track) => break track,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
+				Err(err) => panic!("rung track: {err}"),
+			}
+		};
+		let mut fetched = track.fetch_group(0, None).await.unwrap();
+		let payload = fetched.read_frame().await.unwrap().unwrap();
+		let frame = hang::container::Frame::decode(payload.payload).unwrap();
+		assert!(
+			frame.payload.starts_with(&[0, 0, 0, 1]) || frame.payload.starts_with(&[0, 0, 1]),
+			"hardware rung output is not Annex-B"
+		);
+		while fetched.read_frame().await.unwrap().is_some() {}
+		assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
+
+		transcoder.abort();
 	}
 
 	/// Drive the real ladder's live handlers one source group at a time. Native

@@ -22709,6 +22709,12 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libvpx-native-sys";
             packageId = "libvpx-native-sys";
             optional = true;
@@ -22994,6 +23000,10 @@ rec {
             packageId = "swole";
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
             name = "test-env";
             packageId = "test-env";
           }
@@ -23068,7 +23078,10 @@ rec {
             "objc2-core-video/CVMetalTextureCache"
             "objc2-core-video/objc2-metal"
           ];
-          "v4l2" = [ "dep:kodecs-v4l" ];
+          "v4l2" = [
+            "dep:kodecs-v4l"
+            "dep:libloading"
+          ];
           "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
           "vulkan-video" = [

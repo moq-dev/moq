@@ -188,7 +188,13 @@ OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
 warns when it encodes slower than real time). `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
-no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
+no build-time toolkit, since `kodecs-v4l` checks its bindings in. It also drives
+an NVIDIA Jetson's codecs, by loading the `libnvv4l2` that ships with the board
+at runtime. It refuses to open where the board's own device nodes do not
+(`/dev/nvmap`, a `/dev/dri` render node and, to decode, the GPU's), as in a
+container that was not given them. Automatic selection also codes one picture
+on a Jetson's engine first, once per process, and moves on if none comes back;
+naming `v4l2` skips that test. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
 consumers do not compile wgpu.
@@ -250,9 +256,9 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| AV1 | none | none | none | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, when the device provides it) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, API 26+) |
+| AV1 | none | none | none | NVDEC (feature `nvidia`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
 
 On macOS and iOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the parameter
@@ -266,6 +272,8 @@ H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
 decode it. VA-API decodes H.264 and H.265
 to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
 Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
+A Jetson decodes H.264, H.265, and AV1 to NVMM surfaces its own encoder takes,
+and also rejects 10-bit samples.
 libvpx decodes VP8 and VP9
 profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
 refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields

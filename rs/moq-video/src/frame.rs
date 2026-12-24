@@ -294,7 +294,7 @@ impl std::fmt::Debug for DmaBuf {
 	}
 }
 
-#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+#[cfg(any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire"))]
 #[cfg(target_os = "linux")]
 impl DmaBufLayout {
 	/// Whether [`DmaBuf::adopt`] takes this layout.
@@ -320,7 +320,7 @@ impl DmaBuf {
 		Self::adopt(layout, Arc::new(ExternalDmaBuf { fd, _owner: owner }))
 	}
 
-	#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+	#[cfg(any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
 		layout.validate()?;
 		let DmaBufLayout {
@@ -339,6 +339,15 @@ impl DmaBuf {
 			color,
 			inner,
 		})
+	}
+
+	/// The producer's own surface, when it is a `T`.
+	#[cfg_attr(
+		not(all(target_os = "linux", feature = "v4l2")),
+		expect(dead_code, reason = "only the Jetson's codecs take a producer's surface as it is")
+	)]
+	pub(crate) fn producer<T: 'static>(&self) -> Option<&T> {
+		self.inner.as_any()?.downcast_ref()
 	}
 
 	/// Wait for producer writes, then export the descriptor with its producer lease.
@@ -392,7 +401,10 @@ impl DmaBuf {
 }
 
 /// The format, tiling, and plane layout of an external DMA-BUF.
-#[cfg(all(target_os = "linux", any(test, feature = "vaapi", feature = "pipewire")))]
+#[cfg(all(
+	target_os = "linux",
+	any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire")
+))]
 #[derive(Clone, Debug)]
 pub(crate) struct DmaBufLayout {
 	/// DRM fourcc describing the pixel format.
@@ -447,6 +459,11 @@ impl<T: Send + Sync + 'static> DmaBufFrame for ExternalDmaBuf<T> {
 pub(crate) trait DmaBufFrame: Send + Sync {
 	fn export(&self) -> std::io::Result<OwnedFd>;
 	fn download_i420(&self) -> Result<I420, Error>;
+	/// The producer's own surface, for a consumer on the same hardware that can use it as it
+	/// is rather than through an exported descriptor.
+	fn as_any(&self) -> Option<&dyn std::any::Any> {
+		None
+	}
 }
 
 /// Where a frame's pixels currently live.
@@ -670,6 +687,25 @@ impl Surface {
 					Surface::I420(texture.download_i420()?.resize(size)?)
 				}
 			},
+			// A Jetson's decoded and scaled frames stay in NVMM, scaled by the VIC
+			// into a surface the Jetson's encoder takes as it is. A named render node
+			// is where the caller wants the scaled buffer, so it takes the VA-API path.
+			#[cfg(all(target_os = "linux", feature = "v4l2"))]
+			Surface::DmaBuf(buffer)
+				if output == crate::Output::Native
+					&& config.device.render().is_none()
+					&& crate::device::v4l2::jetson::nvmm(buffer).is_some() =>
+			{
+				let source = crate::device::v4l2::jetson::nvmm(buffer).expect("checked by the guard");
+				match crate::device::v4l2::jetson::resize(source, size) {
+					Ok(scaled) => Surface::DmaBuf(scaled),
+					Err(err) => {
+						static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+						WARN_ONCE.call_once(|| tracing::warn!(%err, "VIC resize failed; falling back to the CPU"));
+						Surface::I420(buffer.inner.download_i420()?.resize(size)?)
+					}
+				}
+			}
 			// Scaled by the VA-API video processor, which also converts packed
 			// RGB to NV12 on the way, so the result is ready for the VAAPI
 			// encoder to import. If VA-API is missing or refuses the buffer,
@@ -821,7 +857,13 @@ impl Surface {
 				"External Vulkan surfaces have no CPU mapping or download fallback".into(),
 			)),
 			#[cfg(target_os = "linux")]
-			Surface::DmaBuf(d) => Ok(Cow::Owned(d.inner.download_i420()?)),
+			Surface::DmaBuf(d) => {
+				let mut i420 = d.inner.download_i420()?;
+				if let Some(color) = d.color {
+					i420.color.get_or_insert(color);
+				}
+				Ok(Cow::Owned(i420))
+			}
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => Ok(Cow::Owned(b.download_i420()?)),
 			Surface::I420(i) => Ok(Cow::Borrowed(i)),
@@ -1294,21 +1336,22 @@ pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
 
 /// A bounded least-recently-used cache that never evicts a value in use.
 ///
-/// Both GPU scalers want the same thing: the object that does the scaling is
+/// The GPU scalers want the same thing: the object that does the scaling is
 /// expensive to build, cheap to reuse, and not safe to drive from two threads at
 /// once, while a rendition ladder resizes on a thread per rung. So each key owns
 /// a serialized value, rungs share rather than contend, and a long-lived process
-/// does not retain every size it has ever seen.
-#[cfg(any(apple, target_os = "windows"))]
-struct Cache<K, T> {
+/// does not retain every size it has ever seen. A Jetson keeps its pools of scaled
+/// surfaces the same way.
+#[cfg(any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2")))]
+pub(crate) struct Cache<K, T> {
 	values: std::collections::HashMap<K, std::sync::Arc<std::sync::Mutex<T>>>,
 	order: std::collections::VecDeque<K>,
 	capacity: usize,
 }
 
-#[cfg(any(apple, target_os = "windows"))]
+#[cfg(any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2")))]
 impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
-	fn new(capacity: usize) -> Self {
+	pub(crate) fn new(capacity: usize) -> Self {
 		Self {
 			values: std::collections::HashMap::new(),
 			order: std::collections::VecDeque::new(),
@@ -1316,7 +1359,7 @@ impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 		}
 	}
 
-	fn get_or_insert_with<E>(
+	pub(crate) fn get_or_insert_with<E>(
 		&mut self,
 		key: K,
 		create: impl FnOnce() -> Result<T, E>,
@@ -1356,9 +1399,27 @@ impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 	}
 }
 
-#[cfg(all(test, any(apple, target_os = "windows")))]
+#[cfg(all(test, any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2"))))]
 mod cache_tests {
 	use super::Cache;
+
+	/// Every frame of a ladder scales to each rung's size in turn, the order that defeats a
+	/// least-recently-used cache one entry too small.
+	#[test]
+	fn a_ladder_builds_each_size_once() {
+		let mut cache = Cache::new(16);
+		let mut built = 0;
+		for _frame in 0..3 {
+			for rung in 0..16 {
+				let value = cache.get_or_insert_with(rung, || {
+					built += 1;
+					Ok::<_, ()>(())
+				});
+				drop(value.unwrap());
+			}
+		}
+		assert_eq!(built, 16);
+	}
 
 	#[test]
 	fn evicts_the_least_recently_used_idle_value() {

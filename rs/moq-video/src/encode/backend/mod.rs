@@ -20,7 +20,7 @@
 //! feature).
 
 use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
-use crate::device::Drives;
+use crate::device::{Device, Drives};
 use crate::encode::Encoded;
 use crate::{Error, Frame, Size};
 
@@ -95,7 +95,7 @@ pub(crate) trait Backend {
 	}
 
 	/// Flush and collect the tail.
-	#[cfg(all(test, apple))]
+	#[cfg(all(test, any(apple, all(target_os = "linux", feature = "v4l2"))))]
 	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		self.flush()?;
 		self.receive_all()
@@ -108,7 +108,7 @@ pub(crate) trait Backend {
 			feature = "openh264",
 			feature = "kodecs-h264-encode",
 			apple,
-			all(target_os = "linux", feature = "vaapi")
+			all(target_os = "linux", any(feature = "vaapi", feature = "v4l2"))
 		)
 	))]
 	fn receive_all(&mut self) -> Result<Vec<Encoded>, Error> {
@@ -318,13 +318,14 @@ struct Candidate {
 	/// Asks the driver, once [`open`](Self::open) has failed, for the minimum the
 	/// picture is below. `None` when it is not, or the backend cannot tell.
 	below: fn(&Config) -> Option<Minimum>,
-	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
-	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
+	/// Whether every encoder this opens for the codec on the device honors a cut
+	/// ([`Backend::can_cut`]), known before opening one. V4L2 asks the host's drivers, and
+	/// promises where none encodes the codec, since selection cannot end on it there.
 	#[cfg_attr(
 		not(any(feature = "capture", test)),
 		expect(dead_code, reason = "only the `capture` feature uses it")
 	)]
-	cuts: bool,
+	cuts: fn(Codec, &Device) -> bool,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
 	drives: Drives,
 	#[cfg(target_os = "linux")]
@@ -347,7 +348,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265],
 		open: videotoolbox::VideoToolbox::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -358,7 +359,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediafoundation::MediaFoundation::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -369,7 +370,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265],
 		open: mediacodec::MediaCodec::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -380,7 +381,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265],
 		open: nvenc::Nvenc::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Nvidia,
 		#[cfg(target_os = "linux")]
 		vulkan: true,
@@ -391,7 +392,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265],
 		open: vulkan::Encoder::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Render,
 		vulkan: true,
 	},
@@ -401,7 +402,7 @@ const HARDWARE: &[Candidate] = &[
 		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: vaapi::Vaapi::open,
 		below: vaapi::below,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Render,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -412,10 +413,10 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "v4l2"))]
 	Candidate {
 		name: v4l2::NAME,
-		codecs: &[Codec::H264],
-		open: v4l2::V4l2::open,
+		codecs: &[Codec::H264, Codec::H265],
+		open: v4l2::open,
 		below: unknown_minimum,
-		cuts: false,
+		cuts: v4l2::always_cuts,
 		drives: Drives::Video,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -432,7 +433,7 @@ const SOFTWARE: &[Candidate] = &[
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -443,7 +444,7 @@ const SOFTWARE: &[Candidate] = &[
 		codecs: &[Codec::H264],
 		open: kodecs_h264::KodecsH264::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -460,7 +461,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		codecs: &[Codec::H264],
 		open: probe::Probe::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -470,7 +471,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		codecs: &[Codec::H264],
 		open: probe::Probe::open_no_cut,
 		below: unknown_minimum,
-		cuts: false,
+		cuts: |_, _| false,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -488,7 +489,7 @@ const NAMED_ONLY: &[Candidate] = &[
 				height: None,
 			})
 		},
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -499,7 +500,7 @@ const NAMED_ONLY: &[Candidate] = &[
 		codecs: &[Codec::H264],
 		open: probe::Pipelined::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -539,15 +540,17 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 	select(attempts(config.codec, &config.backend), config)
 }
 
-/// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
-/// before opening one: every candidate it may fall to must promise it.
+/// Whether whichever backend [`open`] picks for `codec` + `kind` on `device` honors a cut,
+/// answered before opening one: every candidate it may fall to must promise it.
 #[cfg_attr(
 	not(any(feature = "capture", test)),
 	expect(dead_code, reason = "only the `capture` feature uses it")
 )]
-pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
-	let attempts = attempts(codec, kind);
-	!attempts.is_empty() && attempts.iter().all(|attempt| attempt.candidate.cuts)
+pub(crate) fn always_cuts(codec: Codec, kind: &Choice, device: &Device) -> bool {
+	let mut attempts = attempts(codec, kind);
+	// Selection passes over a backend that drives another kind of device than the named one.
+	attempts.retain(|attempt| !matches!(device.takes(attempt.candidate.drives), Ok(false)));
+	!attempts.is_empty() && attempts.iter().all(|attempt| (attempt.candidate.cuts)(codec, device))
 }
 
 /// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
@@ -1066,7 +1069,7 @@ mod tests {
 		codecs: &[Codec::H264],
 		open: Stub::open,
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -1079,7 +1082,7 @@ mod tests {
 		codecs: &[Codec::H264],
 		open: |_| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
 		below: unknown_minimum,
-		cuts: true,
+		cuts: |_, _| true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -1234,15 +1237,41 @@ mod tests {
 	#[test]
 	fn always_cuts_needs_every_candidate_to_promise() {
 		let named = |name: &str| Choice::Named(name.to_owned());
-		assert!(always_cuts(Codec::H264, &named(probe::NAME)));
-		assert!(!always_cuts(Codec::H264, &named(probe::NO_CUT)));
-		assert!(!always_cuts(Codec::H264, &named("v4l2")), "V4L2 learns it at open");
-		assert!(!always_cuts(Codec::H264, &named("nonexistent")), "nothing to open");
+		let any = Device::Auto;
+		assert!(always_cuts(Codec::H264, &named(probe::NAME), &any));
+		assert!(!always_cuts(Codec::H264, &named(probe::NO_CUT), &any));
+		assert!(
+			!always_cuts(Codec::H264, &named("nonexistent"), &any),
+			"nothing to open"
+		);
 
 		let _probe = probe::exclusive();
 		for candidate in NAMED_ONLY {
 			let backend = (candidate.open)(&config()).unwrap();
-			assert_eq!(backend.can_cut(), candidate.cuts, "{}", candidate.name);
+			let promised = (candidate.cuts)(Codec::H264, &any);
+			assert_eq!(backend.can_cut(), promised, "{}", candidate.name);
+		}
+	}
+
+	/// The V4L2 backend being compiled in costs a selection its cuts only where the host has a
+	/// V4L2 encoder that refuses them, for every codec the backend takes.
+	#[cfg(all(target_os = "linux", feature = "v4l2"))]
+	#[test]
+	fn v4l2_keeps_cuts_where_no_node_encodes() {
+		for codec in [Codec::H264, Codec::H265] {
+			let named = Config {
+				codec,
+				backend: Choice::Named(v4l2::NAME.to_owned()),
+				..config()
+			};
+			let honors = open(&named).map_or(true, |encoder| encoder.can_cut());
+			assert_eq!(always_cuts(codec, &Choice::Auto, &Device::Auto), honors, "{codec:?}");
+			// V4L2 is passed over, which leaves nothing to open where it is the only encoder.
+			let render = Device::Render("/dev/dri/renderD128".into());
+			let others = attempts(codec, &Choice::Auto)
+				.iter()
+				.any(|attempt| attempt.candidate.name != v4l2::NAME);
+			assert_eq!(always_cuts(codec, &Choice::Auto, &render), others, "{codec:?}");
 		}
 	}
 

@@ -31,6 +31,8 @@
 //! cares about delay more than CPU may prefer openh264 there. The ioctl
 //! sequence follows the kernel's stateful decoder documentation and an
 //! implementation that also ran on a Pi Zero 2 W and a Pi 3.
+//!
+//! An NVIDIA Jetson's decoder opens through [`open`] too, but is driven by [`jetson`].
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
@@ -45,10 +47,22 @@ use moq_net::Timestamp;
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
+use crate::device::v4l2::jetson::DECODER;
 use crate::device::v4l2::{self, Node, Role};
 use crate::{Error, Frame, I420, Size, Surface};
 
+mod jetson;
+
 pub(crate) const NAME: &str = "v4l2";
+
+/// Open the V4L2 decoder for `stream`: the Jetson's where the host has one or `config` names it,
+/// the kernel's anywhere else.
+pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	match DECODER.node(config.device.video()) {
+		Some(node) => jetson::Jetson::open(node, stream, config),
+		None => V4l2::open(stream, config),
+	}
+}
 
 /// Which node decodes: one that takes H.264 in and gives raw 4:2:0 back.
 const ROLE: Role = Role {
@@ -140,10 +154,12 @@ struct Pictures {
 }
 
 impl V4l2 {
-	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = stream.codec;
 		if codec != Codec::H264 {
-			return Err(Error::UnsupportedCodec(format!("{NAME} decodes H.264 only")));
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} decodes H.264 only, except on an NVIDIA Jetson"
+			)));
 		}
 
 		// Opening the codec subscribes to source changes, so the announcement of the
