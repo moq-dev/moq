@@ -24,7 +24,6 @@ class LocalGate(unittest.TestCase):
             "QUEST_GATE_ADMITTED",
             "LOCAL_SUPERVISED",
             "GITHUB_ACTIONS",
-            "NEXTEST_TEST_THREADS",
             "ALLOW_HOST_TOOLCHAIN",
             "BASH_ENV",
         ):
@@ -37,26 +36,13 @@ class LocalGate(unittest.TestCase):
             [BASH, str(LAUNCHER), sys.executable, "-c", script], env=self.env(**changes), text=True, capture_output=True
         )
 
-    def test_hosted_ci_bypasses_admission_and_worker_defaults(self):
-        result = self.run_command(
-            'import os; print(os.getenv("NEXTEST_TEST_THREADS")); exit(7)', GITHUB_ACTIONS="true", PATH=""
-        )
+    def test_hosted_ci_bypasses_admission(self):
+        result = self.run_command("exit(7)", GITHUB_ACTIONS="true", PATH="")
         self.assertEqual(result.returncode, 7, result.stderr)
-        self.assertEqual(result.stdout.strip(), "None")
 
-    def test_nested_admission_preserves_failures_and_worker_override(self):
-        result = self.run_command(
-            'import os; print(os.environ["NEXTEST_TEST_THREADS"]); exit(9)',
-            LOCAL_SUPERVISED="1",
-            NEXTEST_TEST_THREADS="2",
-            PATH="",
-        )
+    def test_nested_admission_preserves_failures(self):
+        result = self.run_command("exit(9)", LOCAL_SUPERVISED="1", PATH="")
         self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertEqual(result.stdout.strip(), "2")
-        result = self.run_command('import os; print(os.environ["NEXTEST_TEST_THREADS"])', LOCAL_SUPERVISED="1", PATH="")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLessEqual(int(result.stdout), 4)
-        self.assertGreater(int(result.stdout), 0)
 
     def test_admission_precedes_launch_and_nested_calls_skip_it(self):
         with tempfile.TemporaryDirectory() as directory:

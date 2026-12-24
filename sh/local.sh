@@ -9,7 +9,6 @@ fi
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     exec "$@"
 fi
-export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS-4}"
 if [[ "${LOCAL_SUPERVISED:-}" == 1 ]]; then
     exec "$@"
 fi

@@ -7,8 +7,9 @@
 # CHECK_FAIL_FAST=1 stops every lane at the first failed module, for the land
 # gate, which ejects a failing batch either way and gains nothing from the rest.
 # CHECK_PARALLEL_RUST=1 gives each Rust module that builds in a Cargo target
-# directory of its own a lane of its own (see parallel=). It is for a many-core
-# runner: elsewhere, concurrent Cargo builds oversubscribe the cores.
+# directory of its own a lane of its own (see parallel=). Concurrent Cargo builds
+# oversubscribe fewer cores, so it defaults on, with 6 lanes, only from the 64
+# the merge queue's runner has (queue-build.yml). Empty turns it off.
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
@@ -81,6 +82,11 @@ else
         say "$action: root orchestration changed; running everything." >&2
         all=1
     fi
+fi
+
+if (($(getconf _NPROCESSORS_ONLN) >= 64)); then
+    CHECK_JOBS=${CHECK_JOBS:-6}
+    CHECK_PARALLEL_RUST=${CHECK_PARALLEL_RUST-1}
 fi
 
 # The impact map: each module registers once, in the order its lane starts, so
@@ -180,11 +186,11 @@ module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.tom
     tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
-# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
-# lane=rust after rs so concurrent Cargo builds do not oversubscribe cores. The
-# flake pins its toolchain and the zig that compiles its build scripts' C, so a
-# change there lints the whole workspace (see sh/rs/select.sh). Nightly's
-# Features lints the browser crates for WASI (`just rs wasm`).
+# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it,
+# after rs unless CHECK_PARALLEL_RUST gives it a lane of its own. The flake pins
+# its toolchain and the zig that compiles its build scripts' C, so a change
+# there lints the whole workspace (see sh/rs/select.sh). Nightly's Features
+# lints the browser crates for WASI (`just rs wasm`).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix zig python3' compiles=check lane=rust parallel=rs_cross strict memo
 # The Send-depth proofs of the selected crates that spawn or nest deep futures,

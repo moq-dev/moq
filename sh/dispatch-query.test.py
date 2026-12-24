@@ -113,6 +113,7 @@ class QueryTests(unittest.TestCase):
             BASH_ENV=os.devnull,
             CI_STRICT="1",
         )
+        self.cpus(8)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "test")
         self.git("config", "user.email", "test@example.com")
@@ -121,6 +122,12 @@ class QueryTests(unittest.TestCase):
         self.git("commit", "-qm", "base")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.git("update-ref", "refs/remotes/origin/release", "HEAD")
+
+    def cpus(self, count):
+        """Gives the host this many CPUs."""
+        getconf = self.bin / "getconf"
+        getconf.write_text(f"#!{shutil.which('bash')}\necho {count}\n")
+        getconf.chmod(0o755)
 
     def git(self, *args):
         return subprocess.run(
@@ -894,19 +901,17 @@ esac
             next(i for i, call in enumerate(calls) if call.startswith("rs test-changed ")),
         )
 
-    def rust_ci(self, just=""):
-        """Runs ci over every Rust module, with jobs to spare."""
+    def rust_ci(self, just="", **env):
+        """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
         self.change("demo/justfile")
-        self.env.update(
-            CHECK_JOBS="6", CHECK_MODULES="rs rs_cross rs_send_depth carla_bridge relay_free_rust relay_free_smoke"
-        )
+        self.env.update(env, CHECK_MODULES="rs rs_cross rs_send_depth carla_bridge relay_free_rust relay_free_smoke")
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
         # They share lane=rust, so they run in strict order.
         self.assertEqual(
-            self.rust_ci(),
+            self.rust_ci(CHECK_JOBS="6"),
             [
                 "rs lint-changed",
                 "rs test-changed",
@@ -919,12 +924,20 @@ esac
         )
 
     def test_parallel_rust_gives_each_target_directory_a_lane(self):
+        self.env["CHECK_PARALLEL_RUST"] = "1"
+        self.assert_parallel_rust(CHECK_JOBS="6")
+
+    def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
+        self.cpus(64)
+        self.assert_parallel_rust()
+
+    def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here
         # until the wait gives up. smoke builds in relay_free_rust's target, so it must come after.
         started = self.root / "started"
         started.mkdir()
-        self.env["CHECK_PARALLEL_RUST"] = "1"
-        calls = self.rust_ci(f"""case "$*" in
+        calls = self.rust_ci(
+            f"""case "$*" in
     "rs test-changed "*) ;;
     "relay-free smoke") sleep 0.1 ;;
     *)
@@ -936,7 +949,9 @@ esac
         done
         [ "$#" -eq 5 ] ;;
 esac
-""")
+""",
+            **env,
+        )
         self.assertEqual(len(calls), 7, calls)
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
         self.assertLess(calls.index("relay-free rust-check"), calls.index("relay-free smoke"))

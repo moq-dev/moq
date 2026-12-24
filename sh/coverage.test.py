@@ -142,7 +142,6 @@ for arg in sys.argv:
         self.assertIn("--workspace", build)
         self.assertNotIn("--exclude", build)
         self.assertIn("--tests", build)
-        self.assertIn("--test-threads", build)
         self.assertIn("--json", calls[3])
         self.assertTrue((self.root / "target/coverage/workspace/summary.json").parent.is_dir())
 
