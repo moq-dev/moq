@@ -290,6 +290,8 @@ impl Audio {
 		let reader =
 			wav::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let mut options = moq_audio::encode::Options::default();
+		options.config =
+			moq_audio::encode::Config::from_input(moq_audio::encode::Codec::default(), &reader.header().input());
 		// Music, not voice: a voice encode stops sending through silence, which a test clip has
 		// on purpose.
 		options.config.kind = Some(moq_audio::encode::Kind::Music);
