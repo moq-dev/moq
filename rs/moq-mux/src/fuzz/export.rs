@@ -1,6 +1,11 @@
 //! The `mux_export` target: a hostile publisher's catalog and track frames, read back out through the
 //! fMP4, Matroska, and FLV exporters a relay or gateway serves them with.
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
 use std::task::Poll;
 use std::time::Duration;
 

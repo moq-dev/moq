@@ -223,9 +223,7 @@ impl crate::state::OpenTrack for Track {
 	}
 
 	fn abort(&mut self) -> crate::state::Released {
-		if let Some(group) = self.group.take() {
-			group.abort();
-		}
+		self.group = None;
 		crate::state::Released::from_track(&self.track)
 	}
 }
@@ -252,7 +250,7 @@ impl Track {
 		// would leave the track open with `group` already taken, so a later append would open a
 		// second group. That is exactly the split log ending the track exists to prevent.
 		let group = match self.group.take() {
-			Some(group) => group.finish().map(drop),
+			Some(group) => crate::finish_last(group).map(drop),
 			None => Ok(()),
 		};
 		// This shared state keeps its own clone, whose appends the end refuses.

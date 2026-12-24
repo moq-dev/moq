@@ -7530,6 +7530,10 @@ pub struct UpdateBench {
 }
 
 #[cfg(any(test, feature = "_fuzz"))]
+#[expect(
+	deprecated,
+	reason = "benches end groups without a declared end until 0.23 removes the call"
+)]
 impl UpdateBench {
 	/// Subscribe to `ranges` one-group time ranges on a track whose groups start at their keys,
 	/// so every range resolves without a group held and nothing is served.

@@ -22,6 +22,14 @@
 //! Emulator state is preserved across pauses: a new viewer joining after a
 //! break picks up mid-playthrough rather than seeing a fresh boot.
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use kio::clock::Instant;

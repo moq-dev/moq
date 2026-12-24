@@ -3735,6 +3735,10 @@ pub(crate) struct MissBench {
 }
 
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[expect(
+	deprecated,
+	reason = "benches end groups without a declared end until 0.23 removes the call"
+)]
 impl MissBench {
 	/// The keys each piece spans: one settled at first, one for [`Self::skip`] to settle.
 	const STRIDE: u64 = 4;

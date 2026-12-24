@@ -227,7 +227,13 @@ impl Writing {
 	}
 
 	fn finish(mut self) -> moq_net::Result<()> {
-		self.0.take().map_or(Ok(()), |group| group.finish().map(drop))
+		self.0.take().map_or(Ok(()), |group| {
+			#[expect(
+				deprecated,
+				reason = "drops the writer instead in 0.23, as a partial group must not claim an end"
+			)]
+			group.finish().map(drop)
+		})
 	}
 
 	fn finish_at(mut self, end: u64) -> moq_net::Result<()> {
@@ -235,9 +241,7 @@ impl Writing {
 	}
 
 	pub(crate) fn abort(self) {
-		if let Some(group) = self.0 {
-			group.abort();
-		}
+		drop(self.0);
 	}
 }
 

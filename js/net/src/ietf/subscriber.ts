@@ -2135,6 +2135,7 @@ export class Subscriber {
 			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
 			let priorObject: bigint | undefined;
 			let endTime: bigint | undefined;
+			// A publisher that declared no end leaves the group without one.
 			const finish = (group: netGroup.Producer) =>
 				endTime === undefined ? group.finish() : group.finishAt(endTime);
 			// A Prior Group ID Gap is applied once per group.

@@ -222,6 +222,8 @@ func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
 
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
 // scale-less track, moq.Unscaled at the new group's key.
+//
+// Deprecated: use AppendGroup and GroupProducer.FinishAt to declare the group's exclusive end.
 func (t *TrackProducer) WriteFrame(frame Frame) error {
 	return t.inner.WriteFrame(frame)
 }
@@ -302,6 +304,10 @@ func (g *GroupProducer) WriteFrame(frame Frame) error {
 }
 
 // Finish marks the group complete. The handle remains so Abort can still run.
+//
+// Deprecated: use FinishAt, which declares where the group ends: its key plus one on a scale-less
+// track, else the next group's start, or its last frame's timestamp if it is the track's last group.
+// Closing an earlier group there makes later time seeks pass it by.
 func (g *GroupProducer) Finish() error {
 	return g.inner.Finish()
 }

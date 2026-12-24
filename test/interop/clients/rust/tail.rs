@@ -10,6 +10,12 @@
 //! says the subscriber read the last one. `late` writes the head of group 0 before connecting
 //! and the rest only once the harness relays that the subscriber read it, so a join that skips
 //! the head stalls rather than racing the publisher.
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use moq_net::frame::Frame;
 use std::time::Duration;
 

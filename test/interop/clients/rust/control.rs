@@ -1,4 +1,10 @@
 //! Real Rust server for a JS TRACK_STATUS requester.
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use anyhow::{Context, ensure};
 use moq_net::frame::Frame;
 

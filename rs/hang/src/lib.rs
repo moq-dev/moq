@@ -15,6 +15,13 @@
 //! See the [moq-mux](https://crates.io/crates/moq-mux) crate for importing existing media formats into hang broadcasts.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 mod error;
 mod snapshot;

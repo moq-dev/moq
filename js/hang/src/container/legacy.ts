@@ -399,6 +399,7 @@ export class Producer {
 			this.#group.finishAt(at);
 			this.#ended = at;
 		} else {
+			// Nothing bounds a reordered or empty tail, so this declares no end.
 			this.#group.finish();
 		}
 		this.#group = undefined;

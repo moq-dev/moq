@@ -6,6 +6,13 @@
 //! machine and container framing on top of the same wire path.
 //!
 //! Time it with `just bench -- -p moq-uring --bench session_lite` on a Linux 6.12+ kernel.
+#![cfg_attr(
+	all(target_os = "linux", feature = "quic"),
+	expect(
+		deprecated,
+		reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 #[cfg(all(target_os = "linux", feature = "quic"))]
 #[path = "../tests/integration/support.rs"]

@@ -1,4 +1,10 @@
 //! A real Rust server redirects one JS subscriber between two WebSocket endpoints.
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use moq_net::frame::Frame;
 use std::process::Stdio;
 

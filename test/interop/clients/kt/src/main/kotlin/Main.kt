@@ -100,7 +100,7 @@ private suspend fun Moq.publish(path: String, tones: List<Double>, ack: String?)
     route("$path.health", RouteOptions(hidden = true)).use { health ->
         health.broadcast().use { broadcast ->
             broadcast.publishTrack("live", null).use { live ->
-                live.writeFrame(Frame("session-alive".encodeToByteArray(), Timestamp.unscaled(0u)))
+                live.appendGroup(Frame("session-alive".encodeToByteArray(), Timestamp.unscaled(0u))).use { it.finishAt(1u) }
                 live.finish()
                 health.announce()
                 File(ack).bufferedReader().use { check(it.readLine() == "complete") }

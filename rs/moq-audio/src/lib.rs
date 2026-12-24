@@ -59,6 +59,14 @@
 //! layout lives on the producer / consumer via [`encode::Input`] /
 //! [`decode::Output`], not on each frame, so callers can't drift between calls.
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 #[cfg(test)]
 mod allocation;
 

@@ -234,9 +234,8 @@ impl Live {
 		for entry in newest.entries.iter().filter(|entry| entry.sequence >= from) {
 			self.requests.expire_at(entry.sequence, kio::clock::wall());
 		}
-		if let Some((group, _)) = self.open.take().and_then(|mut open| open.feed.take()) {
-			group.abort();
-		}
+		// Dropping its writer gives the open group up.
+		self.open = None;
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Paused { from, last };
 		}
@@ -369,7 +368,7 @@ impl Live {
 			&& open.sequence == sequence
 			&& let Some((group, _)) = open.feed.take()
 		{
-			group.abort();
+			drop(group);
 			self.requests.drop_groups(sequence..sequence + 1)?;
 		}
 		Ok(())
@@ -442,9 +441,7 @@ impl Live {
 				Feed::Open(group, _) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					// Given up for now: a reader still owed it asks a fill, which refuses it.
-					if let Some((group, _)) = open.feed.take() {
-						group.abort();
-					}
+					let _ = open.feed.take();
 				}
 				Feed::Open(group, _) => write(group, frame, timestamp)?,
 			}
@@ -853,7 +850,6 @@ async fn serve_open<S: ObjectStore>(
 		.and_then(|timestamp| Ok(write(&mut producer, first, timestamp)?));
 	if let Err(err) = written {
 		tracing::warn!(sequence, %err, "archived group is malformed");
-		producer.abort();
 		return true;
 	}
 	let mut demand = producer.demand();
@@ -873,9 +869,8 @@ async fn serve_open<S: ObjectStore>(
 		}
 		Some(Err(err)) => {
 			tracing::warn!(sequence, %err, "archived group could not be replayed");
-			producer.abort();
 		}
-		None => producer.abort(),
+		None => {}
 	}
 	true
 }
@@ -1197,7 +1192,6 @@ async fn serve_stored<S: ObjectStore>(
 			.and_then(|timestamp| write(&mut producer, stored, timestamp));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
-			producer.abort();
 			return true;
 		}
 	}
@@ -1255,7 +1249,14 @@ async fn hole_below<S: ObjectStore>(
 fn finish(group: group::Producer, end: Option<u64>) -> moq_net::Result<group::Finished> {
 	match end {
 		Some(end) => group.finish_at(end),
-		None => group.finish(),
+		None =>
+		{
+			#[expect(
+				deprecated,
+				reason = "drops the writer instead in 0.23, as a partial group must not claim an end"
+			)]
+			group.finish()
+		}
 	}
 }
 

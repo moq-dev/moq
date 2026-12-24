@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
-import { frameTime, noteEdit, refreshTime } from "../time.ts";
+import { finishLast, frameTime, noteEdit, refreshTime } from "../time.ts";
 import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -148,8 +148,7 @@ export class Producer<T> {
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
-			if (at.scale === undefined) this.#group?.finish();
-			else this.#group?.finishAt(group.start);
+			this.#group?.finishAt(group.start);
 			this.#group = group;
 			encoded.commit();
 			return;
@@ -175,6 +174,7 @@ export class Producer<T> {
 
 		const group = this.#group;
 		this.#group = undefined;
+		// The successor's start is unknown until the next edit, so this declares no end.
 		group.finish();
 	}
 
@@ -204,7 +204,7 @@ export class Producer<T> {
 		this.#unwatch = undefined;
 
 		if (finish) {
-			this.#group?.finish();
+			if (this.#group) finishLast(this.#track, this.#group, this.#at);
 			this.#track.finish();
 		}
 		this.#track.close();

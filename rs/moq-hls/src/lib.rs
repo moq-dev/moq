@@ -26,6 +26,13 @@
 //! [`export`] need the `async` feature. The default `server` feature enables it.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 #![cfg_attr(not(test), warn(clippy::panic))]
 #![recursion_limit = "256"]
 #![cfg_attr(

@@ -13,6 +13,10 @@
 // Every size here is pointer-width dependent, and the derivation is checked on the
 // 64-bit targets a relay runs on.
 #![cfg(target_pointer_width = "64")]
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};

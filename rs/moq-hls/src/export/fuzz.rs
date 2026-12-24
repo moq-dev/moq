@@ -1,6 +1,11 @@
 //! The export of a hostile publisher's broadcast as HLS and DASH: the bodies of the `hls_export`
 //! and `hls_media` fuzz targets (see [`crate::fuzz`]).
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Wake};

@@ -21,6 +21,13 @@
 //! async wrappers (`next`, `latest`, and `refresh`); it is off by default.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 mod diff;
 /// Test support for the `fuzz/` harness: the target body and its seeds.
@@ -77,6 +84,14 @@ pub(crate) fn frame_time(group: &moq_net::group::Producer, timestamp: moq_net::T
 		Some(_) => timestamp,
 		None => moq_net::Timestamp::unscaled(group.start),
 	}
+}
+
+/// Finish a track's last group whole: at its latest frame, or just past its key on a scale-less track.
+pub(crate) fn finish_last(
+	group: moq_net::group::Producer,
+) -> std::result::Result<moq_net::group::Finished, moq_net::Error> {
+	let end = group.latest().map_or(group.start + 1, |latest| latest.value());
+	group.finish_at(end)
 }
 
 /// Errors produced while publishing or consuming JSON.

@@ -714,7 +714,6 @@ struct Snapshot<T> {
 	/// Whether an earlier track may have published under this name, so the first group drops
 	/// the keys below it: see [`Self::resume`].
 	recreated: bool,
-	deltas: bool,
 	/// The newest snapshot payload written, and what the last update wrote
 	/// (zero when nothing). Bench builds only.
 	#[cfg(feature = "bench")]
@@ -738,7 +737,6 @@ impl<T: Serialize> Snapshot<T> {
 	fn new(track: track::Producer, config: moq_json::snapshot::Config) -> Self {
 		Self {
 			track: Some(track),
-			deltas: config.deltas,
 			encoder: moq_json::snapshot::Encoder::new(config),
 			group: None,
 			largest: None,
@@ -780,9 +778,7 @@ impl<T: Serialize> Snapshot<T> {
 			Ok(Some(frame)) => frame,
 			Ok(None) => return Ok(None),
 			Err(err) => {
-				if let Some(group) = self.group.take() {
-					group.abort();
-				}
+				self.group = None;
 				self.track = None;
 				return Err(err);
 			}
@@ -818,12 +814,10 @@ impl<T: Serialize> Snapshot<T> {
 		} else {
 			let group = self.group.as_mut().expect("a delta follows a snapshot");
 			if let Err(err) = group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone())) {
+				#[expect(deprecated, reason = "a refused delta leaves the group incomplete")]
 				let _ = self.group.take().unwrap().finish();
 				return Err(err.into());
 			}
-		}
-		if !self.deltas {
-			self.group.take().unwrap().finish()?;
 		}
 		frame.commit();
 		#[cfg(feature = "bench")]
@@ -835,7 +829,7 @@ impl<T: Serialize> Snapshot<T> {
 
 	fn finish(&mut self) -> moq_json::Result<()> {
 		if let Some(group) = self.group.take() {
-			group.finish()?;
+			finish_last(group)?;
 		}
 		// The output keeps its own clone, whose appends the end refuses.
 		match &self.track {
@@ -856,6 +850,12 @@ struct Output<V> {
 	snapshot: Snapshot<Frame<V>>,
 	/// This drain's entries, published and cleared by [`Self::publish`].
 	frame: Frame<V>,
+}
+
+/// Finish a track's last group whole at its latest frame.
+fn finish_last(group: moq_net::group::Producer) -> std::result::Result<(), moq_net::Error> {
+	let end = group.latest().map_or(group.start, |latest| latest.value());
+	group.finish_at(end).map(drop)
 }
 
 /// Stats frames are stamped with the wall clock, so their tracks are timed.
@@ -1036,15 +1036,19 @@ impl OutcomeTrack {
 		while let Poll::Ready(event) = self.receiver.poll_next(waiter) {
 			self.write(event)?;
 		}
-		if boundary {
-			if let Some(summary) = self.receiver.flush() {
-				self.write(summary)?;
-			}
-			if let Some(group) = self.group.take() {
-				group.finish()?;
-			}
+		if boundary && let Some(summary) = self.receiver.flush() {
+			self.write(summary)?;
 		}
 		Ok(())
+	}
+
+	/// Start the next interval at `at`, where the last one's group ends.
+	fn advance(&mut self, at: moq_net::Timestamp) -> Result<(), moq_net::Error> {
+		self.at = at;
+		match self.group.take() {
+			Some(group) => group.finish_at(at.value()).map(drop),
+			None => Ok(()),
+		}
 	}
 
 	fn write(&mut self, mut event: crate::Outcome) -> moq_json::Result<()> {
@@ -1870,12 +1874,12 @@ impl NodePublisher {
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
 		// Drop the unwanted before adopting, so a reader that joined as one dropped is
 		// served again by this very drain.
-		self.outcomes.retain(|_, track| {
-			if !track.track.demand().wanted() {
+		self.outcomes.retain(|label, track| {
+			if let Err(error) = track.advance(stamp.timestamp) {
+				tracing::warn!(%error, %label, "failed to end a session outcome interval");
 				return false;
 			}
-			track.at = stamp.timestamp;
-			true
+			track.track.demand().wanted()
 		});
 		self.retired.clear();
 		let presence = self.presence.extract_if(|_, track| track.output.unwanted());
@@ -2095,7 +2099,7 @@ impl Drop for NodePublisher {
 		}
 		for (_, track) in self.outcomes.drain() {
 			if let Some(group) = track.group {
-				let _ = group.finish();
+				let _ = finish_last(group);
 			}
 			let _ = track.track.finish();
 		}

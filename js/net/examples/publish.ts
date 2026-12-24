@@ -31,10 +31,12 @@ async function publishTrack(track: Moq.Track.Producer) {
 	const group = track.appendGroup({ payload: encoder.encode("Hello"), timestamp: Moq.Time.Timestamp.now() });
 
 	// Write the rest of the group's frames
-	group.writeFrame({ payload: encoder.encode("MoQ!"), timestamp: Moq.Time.Timestamp.now() });
+	const last = Moq.Time.Timestamp.now();
+	group.writeFrame({ payload: encoder.encode("MoQ!"), timestamp: last });
 
-	// Mark the group as complete
-	group.finish();
+	// Mark the group as complete. No group follows, so it ends at its last frame; otherwise pass the
+	// next group's start.
+	group.finishAt(BigInt(Moq.Time.floorAt(last, Moq.Time.Timescale.MILLI)));
 
 	// Mark the track as complete (optional)
 	track.finish();

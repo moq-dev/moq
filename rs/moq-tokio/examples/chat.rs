@@ -55,7 +55,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Frames are stamped with this host's wall clock in milliseconds, so the track declares that
 	// timescale.
 	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-	let mut track = route
+	let track = route
 		.broadcast()
 		.create_track("chat", info)
 		.context("the track already exists")?;
@@ -71,15 +71,17 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 
 	// Each frame is dependent on the previous frame, so older frames are prioritized.
 	group.write_frame(Frame::new(hello, bytes::Bytes::from_static(b"World")))?;
-	group.finish()?;
-
 	tracing::info!("wrote hello + world");
 
 	// Sleep before sending our next message.
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
-	// There's also a helper method to create a group with a single frame.
-	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
+	// The next group starts where the previous one ends. Nothing follows this one, so it ends at its frame.
+	let next = now()?;
+	let next_group = track.append_group(Frame::new(next, bytes::Bytes::from_static(b"foobarbaz")))?;
+	let next_start = next_group.start;
+	group.finish_at(next_start)?;
+	next_group.finish_at(next_start)?;
 	tracing::info!("wrote foobarbaz");
 
 	// No more messages: finish the track so readers see its end rather than an abort.

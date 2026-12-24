@@ -46,6 +46,10 @@
 //! returns its origin, so `retained_bytes` guards against what the churn leaks.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench origin`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 #[path = "../tests/integration/support/mod.rs"]
 mod support;

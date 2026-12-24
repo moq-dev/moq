@@ -455,6 +455,7 @@ impl Fill {
 	/// group: it starts at the group's first object and has no holes.
 	fn release(&mut self) {
 		if let Fill::Ready { producer, .. } = std::mem::replace(self, Fill::Done) {
+			#[expect(deprecated, reason = "a head without its tail has no known end")]
 			let _ = producer.finish();
 		}
 	}

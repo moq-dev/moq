@@ -14,6 +14,10 @@
 //! closed session leaks.
 //!
 //! Run with `cargo bench -p moq-tokio --bench tokio_connect`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::{
 	future::IntoFuture as _,

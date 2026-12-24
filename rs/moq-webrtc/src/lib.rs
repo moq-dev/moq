@@ -45,6 +45,13 @@
 //! shared OBU splitter/importer. Opus, VP8, and VP9 pass through.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 pub mod client;
 /// Test support for the `fuzz/` harness: the target bodies and their seeds.

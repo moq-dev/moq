@@ -14,6 +14,12 @@
 //! `test/interop/clients/js-native/lite07.ts`.
 //!
 //!     interop-lite07 publish|subscribe URL BROADCAST
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, bail, ensure};

@@ -135,7 +135,10 @@
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench track`; `--features async` alone
 //! leaves out `track_subscriber_churn_drops`.
-
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 #![expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,

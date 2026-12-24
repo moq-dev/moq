@@ -6,6 +6,10 @@
 //! `send.rs` stays apart because it builds on another toolchain.
 //! `group_charge.rs` stays apart because its counting global allocator would
 //! apply to every test in the binary.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 /// Run the listed tests of a module again with their moq-lite-07 sessions over Kixel links: those
 /// of what a link does itself, such as claims, routes, grants, and PROBE, and one or more of each

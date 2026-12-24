@@ -4,6 +4,14 @@
 //! grammar; this module orchestrates the shared Origin and spawns the MoQ side
 //! plus every stage's endpoint.
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 mod announced;
 mod archive;
 mod args;

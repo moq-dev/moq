@@ -195,7 +195,7 @@ async fn bursts(chat: track::Producer, burst: u64, published: &Published) -> any
 			let mut payload = [0u8; 300];
 			payload[..8].copy_from_slice(&key.to_be_bytes());
 			let group = chat.append_group(Frame::new(Timestamp::unscaled(key), Bytes::copy_from_slice(&payload)))?;
-			group.finish()?;
+			group.finish_at(key + 1)?;
 			published.stats.frame_sent(payload.len());
 			key += 1;
 		}

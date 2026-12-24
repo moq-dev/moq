@@ -1,4 +1,10 @@
 //! Finite media finish case in the existing interop runner.
+
+#![expect(
+	deprecated,
+	reason = "interop covers groups that end without a declared end, as released peers send them"
+)]
+
 use moq_net::frame::Frame;
 use std::path::PathBuf;
 use std::time::Duration;

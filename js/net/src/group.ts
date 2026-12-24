@@ -1067,6 +1067,9 @@ export class Producer {
 	 * Ends the group without saying where it ends, returning it as {@link Finished}: every frame
 	 * written reaches its readers, but they can't tell the group is whole. Idempotent, as the
 	 * Rust `group::Producer::finish`.
+	 * @deprecated Use {@link finishAt} with the end: `start + 1n` on an untimed track, else the next
+	 * group's start, or the last frame's timestamp for the track's last group. Closing an
+	 * earlier group there makes later time seeks pass it by.
 	 */
 	finish(): Finished {
 		this.#end(null);

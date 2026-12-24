@@ -38,6 +38,13 @@
 //! to always decode to CPU pixels and resize there.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 pub mod active;
 pub mod decoded;

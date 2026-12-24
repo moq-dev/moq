@@ -5,6 +5,10 @@
 //! written between calls, outside the measurement.
 //!
 //! Run with `cargo bench -p moq-net --bench refresh`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::fmt;
 

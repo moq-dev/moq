@@ -27,6 +27,7 @@
 //! async wrappers (such as `read_frame` and `recv_group`); it is off by default.
 
 #![warn(missing_docs)]
+#![expect(deprecated, reason = "0.23 deletes this crate instead of migrating it")]
 
 pub mod broadcast;
 pub mod credential;

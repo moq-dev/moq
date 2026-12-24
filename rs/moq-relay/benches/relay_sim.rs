@@ -32,6 +32,10 @@
 //!
 //! Run with `cargo bench -p moq-relay --features test-support --bench relay_sim`, and replay or
 //! pick a seed with `KIO_SIM_SEED`.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 #[path = "../../kuic/benches/simulation/mod.rs"]
 mod simulation;

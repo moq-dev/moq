@@ -77,12 +77,10 @@ export function thumbnail(
 					if (blob.type !== "image/jpeg") throw new Error("JPEG encoding unavailable");
 					const payload = new Uint8Array(await blob.arrayBuffer());
 					if (request.abort.aborted || !demand.wanted.peek()) return;
-					track
-						.appendGroup({
-							payload,
-							timestamp,
-						})
-						.finish();
+					const group = track.appendGroup({ payload, timestamp });
+					// Closed when written, since a fetch reads the still whole. The deprecated `finish`
+					// declares no end, as nothing says when the next still comes.
+					group.finish();
 				} catch (error) {
 					if (!request.abort.aborted) {
 						unlist();

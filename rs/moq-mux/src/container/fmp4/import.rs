@@ -282,6 +282,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		self.plan.open = false;
 		self.group = match std::mem::take(&mut self.group) {
 			Group::Open { group, .. } => {
+				#[expect(deprecated, reason = "a group cut short by a rejoin has no known end")]
 				group.finish()?;
 				Group::Empty
 			}
@@ -343,7 +344,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Group::Closed { group, end } => {
 				let _ = finish_group(group, end, None);
 			}
-			Group::Open { group, .. } => group.abort(),
+			Group::Open { group, .. } => drop(group),
 			Group::Writing { frame, .. } => frame.abort(),
 			Group::Empty | Group::Lost => {}
 		}

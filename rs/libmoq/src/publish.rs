@@ -1370,6 +1370,7 @@ impl Publish {
 	/// unscaled group key on a scale-less track.
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
+		#[expect(deprecated, reason = "C keeps this call until libmoq retires")]
 		raw.inner
 			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
@@ -1669,6 +1670,7 @@ impl Publish {
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
+		#[expect(deprecated, reason = "C keeps this call until libmoq retires")]
 		group.finish()?;
 		Ok(())
 	}
@@ -1685,14 +1687,14 @@ impl Publish {
 		Ok(())
 	}
 
-	/// Give up a raw group for now; see [`moq_net::group::Producer::abort`].
+	/// Give up a raw group for now, as dropping a [`moq_net::group::Producer`] does.
 	pub fn group_abort(&mut self, group: Id) -> Result<(), Error> {
 		let group = self
 			.groups
 			.remove(group)
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
-		group.abort();
+		drop(group);
 		Ok(())
 	}
 

@@ -358,6 +358,7 @@ impl<T> Inner<T> {
 		// The group closes either way below, so reset first: a `close` error must not leave the
 		// encoder emitting deltas against a snapshot whose group is gone.
 		self.encoder.reset();
+		#[expect(deprecated, reason = "a cut closes the group before its successor's start is known")]
 		group.finish()?;
 		Ok(())
 	}

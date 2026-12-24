@@ -18,6 +18,13 @@
 //! paths; aarch64 requires NEON. Armv7 is supported.
 
 #![warn(missing_docs)]
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
 
 mod abort;
 pub mod accept;

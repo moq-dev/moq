@@ -11,6 +11,11 @@
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+
 macro_rules! lite_message {
 	($kind:expr, $version:expr, $visit:ident) => {
 		match $kind {

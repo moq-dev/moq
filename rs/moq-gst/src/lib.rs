@@ -1,6 +1,14 @@
 //! GStreamer plugin with a `moqsink` element that publishes a pipeline to a MoQ relay
 //! and a `moqsrc` element that subscribes to a broadcast, one source pad per rendition.
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 use gst::glib;
 
 mod block;

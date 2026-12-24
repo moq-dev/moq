@@ -165,7 +165,7 @@ async def publish(
             producer.close()
             health = client.route(f"{broadcast}.health", hidden=True)
             live = health.broadcast.publish_track("live")
-            live.write_frame(b"session-alive", moq.Timestamp.unscaled(0))
+            live.append_group(b"session-alive", moq.Timestamp.unscaled(0)).finish_at(1)
             live.finish()
             health.announce()
 

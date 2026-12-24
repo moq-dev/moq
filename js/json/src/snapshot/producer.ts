@@ -1,7 +1,7 @@
 import type { Time } from "@moq/net";
 import * as Moq from "@moq/net";
 import { MAX_FRAME_BYTES } from "../limits.ts";
-import { frameTime, noteEdit, refreshTime } from "../time.ts";
+import { finishLast, frameTime, noteEdit, refreshTime } from "../time.ts";
 
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -108,6 +108,7 @@ export class Producer<T> {
 
 		const group = this.#group;
 		this.#group = undefined;
+		// The successor's start is unknown until the next write, so this declares no end.
 		group.finish();
 	}
 
@@ -150,17 +151,20 @@ export class Producer<T> {
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
-			if (at.scale === undefined) this.#group?.finish();
-			else this.#group?.finishAt(group.start);
+			this.#group?.finishAt(group.start);
 			this.#group = undefined;
 
 			if (this.#deltas) {
 				// Keep the group open so future deltas can be appended.
 				this.#group = group;
+			} else if (at.scale === undefined) {
+				// A scale-less group presents only at its key, so its end is known.
+				finishLast(this.#track, group);
 			} else {
-				// Deltas disabled: one frame per group, identical to a plain JSON track.
+				// Deltas disabled: one frame per group, closed when written, since a fetch of the
+				// newest snapshot reads its group to the end. The deprecated `finish` declares no
+				// end, as nothing says when the next snapshot comes.
 				group.finish();
-				this.#group = undefined;
 			}
 			return;
 		}
@@ -235,7 +239,7 @@ export class Producer<T> {
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
 		if (finish) {
-			this.#group?.finish();
+			if (this.#group) finishLast(this.#track, this.#group, this.#at);
 			this.#track.finish();
 		}
 		this.#track.close();

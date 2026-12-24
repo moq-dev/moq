@@ -34,7 +34,8 @@ async def publish(url: str, broadcast_name: str, track_name: str, insecure: bool
                 await asyncio.sleep(1 - datetime.now(timezone.utc).microsecond / 1_000_000)
                 now = datetime.now(timezone.utc).replace(microsecond=0)
 
-            group.finish()
+            # `now` starts the next group, where this one ends, in the track's microseconds.
+            group.finish_at(int(now.timestamp()) * 1_000_000)
 
 
 async def subscribe(url: str, broadcast_name: str, track_name: str, insecure: bool) -> None:

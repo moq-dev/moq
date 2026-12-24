@@ -71,7 +71,10 @@ pub(super) fn finish_group(
 		.and_then(|(end, bound)| moq_net::Timestamp::new(bound, end.scale()?).ok());
 	match end {
 		Some(end) => drop(group.finish_at(end.value())?),
-		None => drop(group.finish()?),
+		None => {
+			#[expect(deprecated, reason = "a group with no usable bound must not fabricate a GROUP_END")]
+			group.finish()?;
+		}
 	}
 	Ok(end)
 }
@@ -1347,9 +1350,7 @@ where
 				// A group that fails to close fails with the cause, rather than staying open for the
 				// next write to continue. The one before it was whole.
 				self.buffer.clear();
-				if let Some(group) = self.take_group() {
-					group.abort();
-				}
+				drop(self.take_group());
 				return Err(err);
 			}
 		};
@@ -1403,6 +1404,10 @@ where
 				self.ended = Some(end);
 			}
 			None => {
+				#[expect(
+					deprecated,
+					reason = "drops the writer instead in 0.23, as an unknown bound must not become an end"
+				)]
 				group.finish()?;
 			}
 		}
@@ -1570,6 +1575,10 @@ where
 			)?,
 		}
 		if let Some(group) = group {
+			#[expect(
+				deprecated,
+				reason = "a marker spans to wherever the media resumes, which is unknown here"
+			)]
 			group.finish()?;
 		}
 		Ok(())
@@ -1702,9 +1711,7 @@ where
 	pub(crate) fn fail(&mut self) {
 		self.failed = true;
 		self.buffer.clear();
-		if let Some(group) = self.take_group() {
-			group.abort();
-		}
+		drop(self.take_group());
 		self.rendition = None;
 	}
 

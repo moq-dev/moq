@@ -3598,6 +3598,12 @@ impl Producer {
 	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
 	/// first two is a group that presents no further. Fails with the abort error if the group
 	/// was already aborted.
+	///
+	/// Pass the end as soon as it is known: `start + 1` on an untimed track, or the next group's start
+	/// when timestamps follow a fixed cadence. Otherwise hold the group until the next append and pass
+	/// that group's start, so no gap is left to report skipped. A track's last group ends at its
+	/// [`latest`](Self::latest) timestamp. An earlier group may close there too, but its content then
+	/// counts as over at once: a later time seek passes it by, and it ages from that timestamp.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
 		// Held from the check through the end, so no group starts inside the span meanwhile.
 		let _hold = kio::hold();
@@ -3629,6 +3635,9 @@ impl Producer {
 	/// What a producer that doesn't know its group's end calls, and how a relay ends a
 	/// group that expired or arrived partial. Fails with the abort error if the group was
 	/// already aborted.
+	#[deprecated(
+		note = "use finish_at with the end: start + 1 if untimed, else the next group's start, or latest() for the last group"
+	)]
 	pub fn finish(self) -> Result<Finished> {
 		self.end(None)
 	}
@@ -3680,6 +3689,7 @@ impl Producer {
 	/// Dropping the writer unfinished does the same. A reader still owed it asks the track's
 	/// [`track::Requests`] for it again, or reads it as not found once no handler is left to
 	/// serve it. Use [`Self::skip`] for a group that will never exist.
+	#[deprecated(note = "drop the writer instead, which does the same")]
 	pub fn abort(self) {
 		self.handle.abandon();
 	}

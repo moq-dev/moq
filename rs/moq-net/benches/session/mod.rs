@@ -94,6 +94,10 @@
 //! once, or time them with swole.
 
 #![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+#![expect(
 	dead_code,
 	reason = "the model and relay entry points use different scenario subsets"
 )]

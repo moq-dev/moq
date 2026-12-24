@@ -132,7 +132,7 @@ func publish(_ session: Session, _ options: Options) async throws {
     let health = try session.publish.route(path: options.path + ".health", hidden: true)
     defer { health.cancel() }
     let live = try health.broadcast.publishTrack(name: "live")
-    try live.writeFrame(Data("session-alive".utf8), timestamp: .unscaled(0))
+    try live.appendGroup(Data("session-alive".utf8), timestamp: .unscaled(0)).finish(at: 1)
     try live.finish()
     try health.announce()
     let fifo = try FileHandle(forReadingFrom: URL(fileURLWithPath: ack))

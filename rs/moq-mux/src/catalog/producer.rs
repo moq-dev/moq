@@ -639,6 +639,10 @@ impl<E: CatalogExt> Tracks<E> {
 		let group = self.msf_track.append_group(Frame::new(at, rendered.json.clone()))?;
 		#[cfg(test)]
 		self.published[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		#[expect(
+			deprecated,
+			reason = "a snapshot closes when written, since a reader takes its group whole and nothing says when the next comes"
+		)]
 		group.finish()?;
 		msf.commit(rendered);
 
@@ -2348,6 +2352,29 @@ mod test {
 			catalog.modify(catalog.next_timestamp()).err(),
 			Some(crate::Error::Moq(moq_net::Error::Closed))
 		));
+	}
+
+	/// `moq fetch` and the relay's `/fetch` read the newest catalog group to its end, however long
+	/// the catalog then stays unchanged.
+	#[tokio::test(start_paused = true)]
+	async fn the_newest_catalog_group_reads_whole_while_live() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.video
+			.insert("video", hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8))
+			.unwrap();
+
+		for name in [hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME] {
+			let track = broadcast.consume().track(name).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let mut group = reader.recv_group().await.unwrap().unwrap();
+			assert!(group.read_frame().await.unwrap().is_some(), "{name}");
+			let end = kio::clock::timeout(std::time::Duration::from_secs(30), group.read_frame()).await;
+			assert!(end.expect(name).unwrap().is_none(), "{name}");
+		}
 	}
 
 	/// The catalog and its MSF twin both rank above media. They're the index a player reads

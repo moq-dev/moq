@@ -1,6 +1,10 @@
 //! Shared test support for moq-net integration tests.
 
 #![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
+#![expect(
 	dead_code,
 	reason = "each test and benchmark binary uses a different subset of these helpers"
 )]

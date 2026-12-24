@@ -1,4 +1,8 @@
 //! Tests that need JSON consumers or moq-net's `fuzz` module.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 mod hop_limit;
 mod ietf_conformance;

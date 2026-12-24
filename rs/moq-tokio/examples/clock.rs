@@ -181,6 +181,10 @@ impl Publisher {
 	}
 
 	async fn send_segment(mut segment: group::Producer, mut now: DateTime<Utc>) -> anyhow::Result<()> {
+		// The next minute's group starts on the minute, so this one ends there.
+		let end = now + chrono::Duration::try_minutes(1).unwrap();
+		let end = end.with_second(0).unwrap().with_nanosecond(0).unwrap();
+
 		loop {
 			let delta = now.format("%S").to_string();
 			segment.write_frame(Frame::new(
@@ -203,7 +207,7 @@ impl Publisher {
 			now = actual;
 		}
 
-		segment.finish()?;
+		segment.finish_at(millis(end)?)?;
 
 		Ok(())
 	}

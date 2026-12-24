@@ -486,6 +486,17 @@ mod test {
 		assert_eq!(drain(track), vec![json!({ "a": 2 })]);
 	}
 
+	/// A scale-less group presents only at its key, so its end is known as soon as it is written.
+	#[test]
+	fn deltas_off_untimed_snapshots_declare_their_end() {
+		let (mut producer, track) = producer(cfg(false));
+		let at = key();
+		producer.update(&json!({ "a": 1 }), at).unwrap();
+		let mut group = track.fetch_group(at.value(), None).now_or_never().unwrap().unwrap();
+		while group.read_frame().now_or_never().unwrap().unwrap().is_some() {}
+		assert_eq!(group.end(), Some(group.start + 1));
+	}
+
 	#[test]
 	fn live_consumer_sees_each_update() {
 		let (mut producer, track) = producer(Config::default());

@@ -38,7 +38,7 @@ When you know the exact group start, fetch it directly: `track.fetch_group(4000,
 - Start each group at an independent decode point (a keyframe or full snapshot).
 - Group starts must strictly increase along a track. Pick a timescale fine enough that two groups never share a start.
 - Timestamps within a group cannot go backward and must stay below the next group's start. On untimed tracks, use strictly increasing integer keys instead.
-- Close completed groups with `finish_at(end)` (Rust) or `finishAt(end)` (JS) when you know the exclusive end time, so relays can answer seeks across pauses from cache. Plain `finish()` closes cleanly without declaring an end span; `abort()` resets the group stream.
+- Close completed groups with `finish_at(end)` (Rust) or `finishAt(end)` (JS) as soon as you know the exclusive end time, or hold the group until the next append and pass its start, so relays can answer seeks across pauses from cache. The deprecated plain `finish()` closes cleanly without declaring an end span; dropping the writer (Rust) or `abort()` (elsewhere) resets the group stream.
 
 If an encoder restarts its clock, publish under a new [publisher identity](/concept/identity) at the same path instead of reusing old timestamps.
 

@@ -143,6 +143,7 @@ impl Group {
 	/// Finish receiving a group ended without saying where it ends, as a bare FIN does,
 	/// without running cancellation cleanup.
 	pub fn finish(mut self) -> Result<(), Error> {
+		#[expect(deprecated, reason = "a bare FIN declares no end")]
 		self.writer.take().expect("group owned until consumed").finish()?;
 		self.armed = false;
 		Ok(())

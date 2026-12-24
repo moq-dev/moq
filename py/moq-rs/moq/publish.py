@@ -75,6 +75,11 @@ class GroupProducer:
         """Close this group cleanly, marking it complete for subscribers.
 
         The handle remains so :meth:`abort` can still run.
+
+        .. deprecated:: 0.22
+           Use :meth:`finish_at`, which declares where the group ends: its key plus one on a
+           scale-less track, else the next group's start, or its last frame's timestamp if it is the
+           track's last group. Closing an earlier group there makes later time seeks pass it by.
         """
         self._inner.finish()
 
@@ -171,7 +176,7 @@ class TrackProducer:
         return TrackRequests(self._inner.requests())
 
     def append_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
-        """Start the next group with its first frame; write more frames into it, then finish().
+        """Start the next group with its first frame; write more frames into it, then finish_at().
 
         The group starts at the frame's ``timestamp``, converted to the track's timescale; on a
         scale-less track it is :meth:`Timestamp.unscaled` at the group's key. A start at or
@@ -184,6 +189,9 @@ class TrackProducer:
 
         The group starts at the frame's time; on a scale-less track the timestamp is
         :meth:`Timestamp.unscaled` at the new group's key instead.
+
+        .. deprecated:: 0.22
+           Use :meth:`append_group` and :meth:`GroupProducer.finish_at`.
         """
         self._inner.write_frame(Frame(payload, timestamp)._ffi())
 

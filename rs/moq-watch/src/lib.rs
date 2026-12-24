@@ -42,6 +42,14 @@
 //! # }
 //! ```
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 mod buffer;
 mod error;
 mod media;

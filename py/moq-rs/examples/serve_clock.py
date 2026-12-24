@@ -43,7 +43,8 @@ async def run(bind: str, broadcast_name: str, track_name: str, host: str) -> Non
                     await asyncio.sleep(1 - datetime.now(timezone.utc).microsecond / 1_000_000)
                     now = datetime.now(timezone.utc).replace(microsecond=0)
 
-                group.finish()
+                # `now` starts the next group, where this one ends, in the track's microseconds.
+                group.finish_at(int(now.timestamp()) * 1_000_000)
         finally:
             serve_task.cancel()
 

@@ -21,6 +21,8 @@ Decided 2026-12-21 (maintainer, repository audit): ✅ replace Rust's `group::Pr
 
 Note 2026-12-22 (maintainer, 0.22 release audit): for snapshots read whole (catalogs, TS SI tables, thumbnails), we do not need to hold them open until the next snapshot; consider a frame duration or max group duration on snapshots instead of inventing a separate "complete, next start unknown" API.
 
+Until then, `0.22.x` closes these snapshots with the deprecated `finish()` as soon as they are written ([moq-dev/moq#12885](https://github.com/moq-dev/moq/pull/12885)): JSON with deltas off (both catalogs, Rust and JS), the MSF catalog, TS SI tables, browser thumbnails and GStreamer opaque pads. Holding each open until the next append left a fetch of a quiet catalog, and TS export's SI tables, waiting for an end that never came, and `finish_at(latest)` makes later time seeks and delayed joins pass the snapshot by.
+
 Steps:
 
 1. **Redesign giving up a group in `moq-net` (and mirror in `js/net`)**:
@@ -44,6 +46,5 @@ Public API: breaking removal of end-less `group::Producer::finish`, `track::Prod
 
 ## Related
 
-- [Deprecate end-less group finish and write_frame across timed tracks](/quest/0.22.x/deprecate-group-finish.md) - `0.22.x` additive deprecation and live timed-caller audit
 - [Delete moq-e2ee](/quest/0.23/delete-e2ee.md) - removes `moq-e2ee` and `js/e2ee`
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - motivating group-open CPU investigation

@@ -3038,6 +3038,10 @@ test("device thumbnails sample only on a join or a due refresh", async () => {
 		await recording.send(1);
 		await settle();
 		expect(draws).toEqual([1000]);
+		// A fetch reads the newest still to its group's end, so that must not wait for the next one.
+		const still = await reader.recvGroup();
+		expect(await still?.readFrame()).toBeDefined();
+		expect(still?.done).toBe(true);
 		const refresh = reader.refresh();
 		await recording.send(2);
 		await clock.advance(Duration.secs(4));

@@ -1,5 +1,9 @@
 //! Legacy audio read across a session, on wires that can and can't say the starts between two
 //! groups were skipped.
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 
 use std::time::Duration;
 

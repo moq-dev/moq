@@ -424,22 +424,14 @@ impl Writer<'_> {
 }
 
 fn open_header(mut group: group::Producer, header: frame::Info) -> Result<group::Producer> {
-	if let Err(err) = group.write_header(header) {
-		group.abort();
-		return Err(err);
-	}
+	group.write_header(header)?;
 	Ok(group)
 }
 
 /// Write frame 0 into a group just created for it, ending the group if it is refused.
 pub(super) fn open_with(mut group: group::Producer, frame: frame::Frame) -> Result<group::Producer> {
-	match group.write_frame(frame) {
-		Ok(()) => Ok(group),
-		Err(err) => {
-			group.abort();
-			Err(err)
-		}
-	}
+	group.write_frame(frame)?;
+	Ok(group)
 }
 
 /// A producer for a track, used to create new groups.
@@ -755,7 +747,9 @@ impl Producer {
 	/// The timestamp is converted into the track's timescale. On a scale-less track it is
 	/// [`Timestamp::unscaled`] at the group's key. The group finishes after its frame,
 	/// since nothing says where it ends (see [`group::Producer::finish`]).
+	#[deprecated(note = "use append_group(frame).finish_at(end), passing the next group's start for live timed tracks")]
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
+		#[expect(deprecated, reason = "the deprecated shorthand keeps its behavior until 0.23")]
 		self.append_group(frame)?.finish()?;
 		Ok(())
 	}
@@ -2604,6 +2598,10 @@ pub(crate) struct JoinBench {
 }
 
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[expect(
+	deprecated,
+	reason = "benches end groups without a declared end until 0.23 removes the call"
+)]
 impl JoinBench {
 	/// The join's budget, which the edge's span outruns.
 	const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3340,6 +3338,10 @@ pub(crate) struct RankedBench {
 }
 
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[expect(
+	deprecated,
+	reason = "benches end groups without a declared end until 0.23 removes the call"
+)]
 impl RankedBench {
 	/// `backlog` groups, of which the live join reads the newest two.
 	pub(crate) fn new(backlog: u64) -> Self {

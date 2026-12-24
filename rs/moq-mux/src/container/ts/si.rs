@@ -629,6 +629,10 @@ impl Entry {
 		for payload in frames {
 			group.write_frame(Frame::new(pts, payload))?;
 		}
+		#[expect(
+			deprecated,
+			reason = "a snapshot closes when written, since a reader takes its group whole and nothing says when the next comes"
+		)]
 		group.finish()?;
 		self.updates.last = Some(now);
 		if retracted {

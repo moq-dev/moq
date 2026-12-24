@@ -288,19 +288,23 @@ async fn produce_track(
 
 	let zeros = Bytes::from(vec![0u8; rolled.frame_size as usize]);
 	let period = Duration::from_secs_f64(1.0 / rolled.fps as f64);
+	// Missed ticks catch up, so the stream returns to its cadence after a stall.
 	let mut ticker = kio::clock::interval(period);
-	ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
+
+	// Frames are stamped on the cadence rather than the clock, so a group's end, where the next one
+	// starts, is known as its last frame is written.
+	let base = millis();
+	let at = |frame: u64| base + frame * 1000 / rolled.fps;
 
 	let mut sequence = 0u64;
-	let mut last_frame: Option<u64> = None;
+	let mut next = 0u64;
+	let mut start = base;
 	loop {
 		// Keyframe: the JSON header describing this connection's rolled parameters.
 		ticker.tick().await;
-		// A group starts at its keyframe, in the track's milliseconds. Starts must
-		// strictly follow the previous group's final frame timestamp, so one landing
-		// in the same millisecond starts a millisecond later.
-		let start = last_frame.map_or(millis(), |last| millis().max(last.saturating_add(1)));
+		// A group starts at its keyframe, in the track's milliseconds.
 		let mut latest = start;
+		next += 1;
 		let mut header = GroupHeader {
 			connection,
 			broadcast: path,
@@ -339,8 +343,9 @@ async fn produce_track(
 		// The remaining frames in the group are zeroed payload.
 		for frame in 1..=rolled.group_size {
 			ticker.tick().await;
-			let at = millis().max(latest);
+			let at = at(next).max(start);
 			latest = at;
+			next += 1;
 			group
 				.write_frame(Frame::new(moq_net::Timestamp::from_millis(at)?, zeros.clone()))
 				.with_context(|| {
@@ -352,16 +357,18 @@ async fn produce_track(
 			stats.frame_sent(zeros.len());
 		}
 
-		group.finish().with_context(|| {
+		// A start must pass the group before it, so a cadence under a millisecond still moves on by one.
+		let end = at(next).max(latest + 1);
+		group.finish_at(end).with_context(|| {
 			format!(
 				"failed to finish group {sequence} on broadcast {path} track {}",
 				track.name()
 			)
 		})?;
-		last_frame = Some(latest);
 		if sequence == 0 {
 			published.establish();
 		}
+		start = end;
 		sequence += 1;
 	}
 }
@@ -1028,6 +1035,29 @@ mod tests {
 		}
 
 		drop(producer);
+	}
+
+	/// Frames carry cadence timestamps, so one behind the clock for good reads as a slow relay.
+	#[tokio::test]
+	async fn produce_catches_up_after_a_stall() {
+		tokio::time::pause();
+		let broadcast = broadcast::Info::new().produce();
+		let track = broadcast.create_track(TRACK, timed()).unwrap();
+		let mut consumer = broadcast.consume().track(TRACK).unwrap();
+		let base = millis();
+		let task = tokio::spawn(produce(
+			0,
+			"bench/test".into(),
+			rolled(10, 4, 0),
+			track,
+			Published::new(Arc::default()),
+		));
+		tokio::task::yield_now().await;
+		// One jump, so the producer misses every tick inside it.
+		tokio::time::advance(Duration::from_secs(2)).await;
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		assert_eq!(consumer.largest().await.unwrap().group, base + 2_000);
+		task.abort();
 	}
 
 	/// `group_size = 0` is the documented edge case: each group is a lone keyframe.

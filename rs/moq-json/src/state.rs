@@ -247,17 +247,22 @@ impl Rolling {
 		// close (already aborted) fails the write, taking the group just published with it rather
 		// than leaving it to drop as `Dropped`.
 		if let Some(previous) = self.group.take()
-			&& let Err(err) = match timestamp.scale() {
-				Some(_) => previous.finish_at(group.start),
-				None => previous.finish(),
-			} {
-			group.abort();
+			&& let Err(err) = previous.finish_at(group.start)
+		{
 			return Err(err.into());
 		}
 
-		match self.keep_open {
-			true => self.group = Some(group),
-			false => drop(group.finish()?),
+		if self.keep_open {
+			self.group = Some(group);
+		} else if timestamp.scale().is_none() {
+			// A scale-less group presents only at its key, so its end is known.
+			crate::finish_last(group)?;
+		} else {
+			#[expect(
+				deprecated,
+				reason = "a snapshot closes when written, since a reader takes its group whole and nothing says when the next comes"
+			)]
+			group.finish()?;
 		}
 
 		Ok(())
@@ -315,7 +320,7 @@ impl Rolling {
 	/// Finish any open group and the underlying track.
 	fn finish_inner(&mut self) -> Result<()> {
 		if let Some(group) = self.group.take() {
-			group.finish()?;
+			crate::finish_last(group)?;
 		}
 		// Another handle may have declared the end already, which stands. This shared state
 		// keeps its own clone, whose appends the end refuses.
@@ -333,9 +338,7 @@ impl OpenTrack for Rolling {
 	}
 
 	fn abort(&mut self) -> Released {
-		if let Some(group) = self.group.take() {
-			group.abort();
-		}
+		self.group = None;
 		self.refresh.ended();
 		Released::from_track(&self.track)
 	}

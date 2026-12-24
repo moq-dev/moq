@@ -135,6 +135,16 @@ test("a cut is idempotent", async () => {
 	expect(await structure(track.subscribe(HISTORY).ordered())).toEqual([1, 1]);
 });
 
+test("deltas off declares where an untimed snapshot ends", async () => {
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Value>({ track, deltas: false });
+	producer.update({ a: 1 }, Time.Timestamp.unscaled(0));
+	const group = await track.subscribe().ordered().nextGroup();
+	await group?.readFrame();
+	expect(await group?.readFrame()).toBeUndefined();
+	expect(group?.end).toBe(1n);
+});
+
 test("a cut is inert without deltas", async () => {
 	const track = new Track.Producer("test", { maxAge: null });
 	const producer = new Producer<Value>({ track, deltas: false });

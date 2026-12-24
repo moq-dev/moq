@@ -1159,6 +1159,8 @@ impl MoqTrackProducer {
 
 	/// Write `frame` as a single-frame group.
 	///
+	/// Deprecated: use `append_group` and finish the group with `finish_at`.
+	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
 	/// match its track's timedness, otherwise it is refused with
 	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
@@ -1167,6 +1169,7 @@ impl MoqTrackProducer {
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		// The group starts at its frame's time, or its unscaled key on a scale-less track.
+		#[expect(deprecated, reason = "backs the deprecated binding method")]
 		phase.raw()?.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
@@ -1344,12 +1347,20 @@ impl MoqGroupProducer {
 
 	/// Mark the group as complete. No more frames can be written.
 	///
+	/// Deprecated: use `finish_at`, which declares where the group ends: its key plus one on a
+	/// scale-less track, else the next group's start, or its last frame's timestamp if it is the
+	/// track's last group. Closing an earlier group there makes later time seeks pass it by.
+	///
 	/// The handle remains so a later [`abort`](Self::abort) can still run.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock();
 		match std::mem::take(&mut *guard) {
-			GroupPhase::Writing(group) => *guard = GroupPhase::Finished(group.finish()?),
+			GroupPhase::Writing(group) => {
+				#[expect(deprecated, reason = "backs the deprecated binding method")]
+				let finished = group.finish()?;
+				*guard = GroupPhase::Finished(finished);
+			}
 			GroupPhase::Finished(group) => *guard = GroupPhase::Finished(group),
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}
@@ -1381,7 +1392,7 @@ impl MoqGroupProducer {
 		// Taken before ending it, so a call the abort wakes inline can lock the phase.
 		let phase = std::mem::take(&mut *self.inner.lock());
 		match phase {
-			GroupPhase::Writing(group) => group.abort(),
+			GroupPhase::Writing(group) => drop(group),
 			GroupPhase::Finished(_) => {}
 			GroupPhase::Closed => return Err(MoqError::Closed),
 		}

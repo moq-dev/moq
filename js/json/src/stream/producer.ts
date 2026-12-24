@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 
-import { frameTime } from "../time.ts";
+import { finishLast, frameTime } from "../time.ts";
 import { type Config as CodecConfig, Encoder } from "./encoder.ts";
 
 /**
@@ -18,6 +18,8 @@ export class Producer<T> {
 	#group?: Moq.Group.Producer;
 	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
 	#closed = false;
+	// When the newest record was written, which is where the log ends.
+	#at?: Moq.Time.Timestamp;
 	// The append failure that ended the log, which every later append and finish reports.
 	#failed?: Error;
 
@@ -64,6 +66,7 @@ export class Producer<T> {
 			} else {
 				this.#group = this.#track.appendGroup({ payload, timestamp: at });
 			}
+			this.#at = at;
 		} catch (err) {
 			// The group is live, so the record is a hole in the log and a second group would hand
 			// consumers that gap dressed up as a complete log.
@@ -96,7 +99,7 @@ export class Producer<T> {
 	finish(): void {
 		if (this.#failed) throw this.#failed;
 		if (this.#closed) return;
-		this.#group?.finish();
+		if (this.#group) finishLast(this.#track, this.#group, this.#at);
 		this.#group = undefined;
 		this.#track.finish();
 		this.#track.close();

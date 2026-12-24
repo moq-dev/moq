@@ -1,5 +1,8 @@
 //! Threaded benchmarks run only in wall-clock measurements.
-
+#![expect(
+	deprecated,
+	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
+)]
 #![expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,

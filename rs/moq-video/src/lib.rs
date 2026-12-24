@@ -85,6 +85,14 @@
 //! explicitly GPU-only `Surface::Vulkan`, so matching stays portable but a
 //! CPU-only consumer can receive [`Error::Unsupported`].
 
+#![cfg_attr(
+	test,
+	expect(
+		deprecated,
+		reason = "tests end groups without a declared end until 0.23 removes the call"
+	)
+)]
+
 #[cfg(feature = "capture")]
 pub mod capture;
 pub mod color;
