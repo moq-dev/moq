@@ -152,14 +152,19 @@ impl Credit {
 		Err(at)
 	}
 
-	/// Spend `bytes` on a retransmission if that leaves enough for the payload waiting to go out.
-	pub fn repair(&self, bytes: u64, now: Instant) -> bool {
+	/// Let `send` retransmit up to the bytes given, which leave enough for the payload waiting to go
+	/// out, and spend the bytes it says it did.
+	pub fn repair(&self, now: Instant, send: impl FnOnce(u64) -> u64) {
+		// Held across `send`, so the egress can't spend the same credit meanwhile.
 		let mut shared = self.shared(now);
 		let waiting = shared.waiting;
-		match &mut shared.meter.0 {
-			Some((_, pacer)) => pacer.available(now) >= waiting.saturating_add(bytes) && pacer.take(bytes, now),
-			None => true,
-		}
+		let Some((_, pacer)) = &mut shared.meter.0 else {
+			send(u64::MAX);
+			return;
+		};
+		let repaired = send(pacer.available(now).saturating_sub(waiting));
+		let spent = pacer.take(repaired, now);
+		debug_assert!(spent, "retransmitted {repaired} bytes past the budget");
 	}
 }
 

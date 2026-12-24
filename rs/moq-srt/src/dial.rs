@@ -20,7 +20,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kodecs_srt::options::{MediaDirection, StreamId};
+use kodecs_srt::{Dial, MediaDirection, StreamId};
 
 use crate::server::{options, serve_publish, serve_subscribe};
 use crate::srt::Connection;
@@ -98,23 +98,22 @@ impl Client {
 			Mode::Publish => (&self.publish, MediaDirection::Send),
 			Mode::Request => (&self.request, MediaDirection::Receive),
 		};
-		let mut options = options(self.latency);
-		if let Some(encryption) = encryption {
-			options.encryption.direction = direction;
-			let (passphrase, key_size) = encryption.options();
-			options.encryption.key_size = key_size;
-			options.encryption.passphrase = Some(passphrase);
-		}
-		let socket = crate::srt::call(&self.network, self.addr, Some(stream_id.clone()), options).await?;
-		let settings = socket.settings();
+		let dial = Dial {
+			remote: self.addr,
+			local: None,
+			stream_id: Some(stream_id.clone()),
+			encryption: encryption.map(|encryption| encryption.toward(direction)),
+		};
+		let socket = crate::srt::call(&self.network, dial, options(self.latency)?).await?;
+		let negotiated = socket.negotiated();
 		tracing::info!(
 			addr = %self.addr,
 			resource = %self.resource,
 			mode = mode.as_str(),
 			encrypted = encryption.is_some(),
 			key_size = encryption.map(|encryption| encryption.key_size.as_str()),
-			send_latency = ?settings.send_tsbpd_latency,
-			recv_latency = ?settings.recv_tsbpd_latency,
+			send_latency = ?negotiated.peer_latency(),
+			recv_latency = ?negotiated.latency(),
 			"SRT caller connected",
 		);
 		Ok(socket)
@@ -158,8 +157,8 @@ mod tests {
 	use std::net::SocketAddr;
 	use std::time::Duration;
 
+	use kodecs_srt::Reason;
 	use kodecs_srt::access::{RejectReason, ServerRejectReason};
-	use kodecs_srt::caller::ConnectionReject;
 
 	use super::*;
 	use crate::server::{Reject, Request, Server};
@@ -292,8 +291,8 @@ mod tests {
 		};
 		assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
 		assert_eq!(
-			err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()),
-			Some(&ConnectionReject::Rejected(RejectReason::Server(expected)))
+			err.get_ref().and_then(|err| err.downcast_ref::<Reason>()),
+			Some(&Reason::Refused(RejectReason::Server(expected)))
 		);
 		assert_eq!(i32::from(RejectReason::Server(expected)), code);
 	}

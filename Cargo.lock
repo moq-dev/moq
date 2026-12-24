@@ -3641,9 +3641,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "245380b937a68a153d51e96263099f2d3ba4f2c329d6ade36f831350676cad4c"
+checksum = "0d6216c1825125592fe15277e9eaeee4f0cd11c5d6c52f2da845fb7233cb71f2"
 dependencies = [
  "aes",
  "aes-kw",

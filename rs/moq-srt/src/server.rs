@@ -27,10 +27,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
+use kodecs_srt::MediaDirection;
 use kodecs_srt::access::{
 	AccessControlList, ConnectionMode, CoreRejectReason, RejectReason, ServerRejectReason, StandardAccessControlEntry,
 };
-use kodecs_srt::options::{MediaDirection, SocketOptions};
 use kodecs_srt::statistics::SocketStatistics;
 use moq_mux::container::Frame;
 use moq_net::clock::Instant;
@@ -208,18 +208,13 @@ impl Egress {
 	}
 }
 
-/// How often a connection reports its statistics, and so how stale its [`Wire`] counts run
-/// until it ends and reports the rest.
-const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
-
 /// The options a [`Server`] listens and a [`Client`](crate::Client) calls with: `latency` both
-/// ways, and statistics often enough for [`settled`].
-pub(crate) fn options(latency: Duration) -> SocketOptions {
-	let mut options = SocketOptions::default();
-	options.sender.peer_latency = latency;
-	options.receiver.latency = latency;
-	options.session.statistics_interval = STATISTICS_INTERVAL;
-	options
+/// ways. Fails if it is past the handshake's 16-bit milliseconds.
+pub(crate) fn options(latency: Duration) -> std::io::Result<kodecs_srt::Config> {
+	kodecs_srt::Config::default()
+		.with_latency(latency)
+		.and_then(|options| options.with_peer_latency(latency))
+		.map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
 }
 
 /// The IPv4 and UDP header bytes kodecs-srt adds to every packet it counts, whatever the
@@ -272,7 +267,7 @@ impl Server {
 	/// `config` says.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
 		let (latency, network) = config.into_parts();
-		let listener = Listener::bind(&network, addr, options(latency)).await?;
+		let listener = Listener::bind(&network, addr, options(latency)?).await?;
 		Ok(Self { listener })
 	}
 
@@ -286,7 +281,7 @@ impl Server {
 	#[cfg(feature = "demux")]
 	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> Result<Self> {
 		let (latency, _) = config.into_parts();
-		let listener = Listener::feed(srt, options(latency))?;
+		let listener = Listener::feed(srt, options(latency)?)?;
 		Ok(Self { listener })
 	}
 
@@ -378,8 +373,8 @@ impl Pending {
 	/// not match, or whose keys are too short, with libsrt's reason, and this fails with
 	/// [`Error::Refused`](crate::Error::Refused) naming it.
 	async fn accept(self, encryption: Option<&Encryption>, direction: MediaDirection) -> Result<Connection> {
-		let keys = encryption.map(|encryption| encryption.key_settings(direction));
-		let reason = match self.request.accept(keys).await? {
+		let encrypt = encryption.map(|encryption| encryption.toward(direction));
+		let reason = match self.request.accept(encrypt).await? {
 			Ok(connection) => return Ok(connection),
 			Err(reason) => reason,
 		};
@@ -558,7 +553,7 @@ impl Published {
 			peer,
 			encrypted,
 		} = self;
-		let latency = socket.settings().recv_tsbpd_latency;
+		let latency = socket.negotiated().latency();
 		tracing::info!(%peer, path = %import.broadcast, ?latency, encrypted, "SRT publish accepted");
 		serve_publish(socket, import).await
 	}
@@ -668,7 +663,7 @@ impl Played {
 			peer,
 			encrypted,
 		} = self;
-		let send_latency = socket.settings().send_tsbpd_latency;
+		let send_latency = socket.negotiated().peer_latency();
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
 		serve_subscribe(socket, export).await
 	}
@@ -911,7 +906,7 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
 pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
-	let latency = socket.settings().send_tsbpd_latency;
+	let latency = socket.negotiated().peer_latency();
 	let statistics = socket.statistics();
 	let max_payload = socket.max_payload();
 	let credit = socket.credit();

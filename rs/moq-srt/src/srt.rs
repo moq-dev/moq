@@ -1,28 +1,23 @@
 //! The driver for [`kodecs_srt`]'s sans-io state machines.
 //!
 //! A [`Listener`] reads a UDP socket, or its share of a port demuxed beside QUIC, and feeds the
-//! datagrams to a [`MultiplexListener`]. It hands each handshake to [`Server`](crate::Server) as an [`Incoming`] and forwards
-//! each open connection's datagrams to its own task. [`call`] dials a listener from a
-//! socket of its own. A [`Connection`] is the handle to a task driving one [`DuplexConnection`].
+//! datagrams to a [`kodecs_srt::Listener`]. It hands each handshake to [`Server`](crate::Server) as an
+//! [`Incoming`] and forwards each open connection's datagrams to its own task. [`call`] dials a listener
+//! from a socket of its own. A [`Connection`] is the handle to a task driving one [`kodecs_srt::Connection`].
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::{self, Instant};
-use kodecs_srt::access::RejectReason;
-use kodecs_srt::caller::{ConclusionStep, Connect, InductionStep};
-use kodecs_srt::connection::{self, Close, ConnectionSettings, DuplexConnection};
-use kodecs_srt::listener::{
-	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
-};
-use kodecs_srt::options::{OptionsError, SocketOptions, StreamId};
-use kodecs_srt::packet::{Packet, ReceivePacketResult};
-use kodecs_srt::settings::{ConnInitSettings, KeySettings};
+use kodecs_srt::access::{CoreRejectReason, RejectReason};
 use kodecs_srt::statistics::SocketStatistics;
+use kodecs_srt::{
+	AcceptError, Config, ConnectionId, Dial, Encryption, Event, ListenerEvent, Negotiated, Reason, Received, Transmit,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::rate::Credit;
@@ -45,17 +40,12 @@ const PACKET_QUEUE: usize = 1024;
 /// dropped and its caller retries.
 const REQUEST_QUEUE: usize = 64;
 
-/// How often the caller repeats its handshake, as libsrt.
-const HANDSHAKE_RETRY: Duration = Duration::from_millis(100);
-
 /// The largest UDP payload, so no datagram is ever truncated into a different packet.
 const MAX_DATAGRAM: usize = 65_535;
 
-/// How long a caller's handshake may take, as libsrt's default `SRTO_CONNTIMEO`.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// The IPv4, UDP and SRT header bytes kodecs-srt counts on every data packet beside its payload.
-const DATA_HEADERS: usize = 20 + 8 + 16;
+/// How often a connection reports its statistics, and so how stale the
+/// [`Wire`](moq_net::transport::Wire) counts taken from them run until it ends and reports the rest.
+const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Converts between kio's clock, which the handles and timers use, and the time since an origin
 /// that kodecs-srt takes. A listener and every connection it opens share one origin.
@@ -83,13 +73,21 @@ impl Clock {
 	fn to_kio(self, at: kodecs_srt::Instant) -> Instant {
 		self.origin.saturating_add(at.as_elapsed())
 	}
+
+	/// Sleep until `at`, or forever without one.
+	async fn sleep_until(self, at: Option<kodecs_srt::Instant>) {
+		match at {
+			Some(at) => clock::sleep_until(self.to_kio(at)).await,
+			None => std::future::pending().await,
+		}
+	}
 }
 
 /// The handle to a task driving one open SRT connection.
 ///
 /// Dropping it closes the connection once what was sent has been delivered or given up on.
 pub(crate) struct Connection {
-	settings: ConnectionSettings,
+	negotiated: Negotiated,
 	max_payload: usize,
 	send: mpsc::Sender<(Instant, Bytes)>,
 	received: mpsc::Receiver<(Instant, Bytes)>,
@@ -97,36 +95,24 @@ pub(crate) struct Connection {
 	/// Ends the connection at once instead of draining it; see [`abort`](Self::abort).
 	abort: oneshot::Sender<()>,
 	/// Why the connection closed, sent before `received` ends; see [`ended`](Self::ended).
-	closed: oneshot::Receiver<Close>,
+	closed: oneshot::Receiver<Reason>,
 	/// What the connection's retransmissions draw on, uncapped by default.
 	credit: Credit,
 }
 
 impl Connection {
-	/// Drive `connection` on its own task, answering from `local` until the peer reaches another
-	/// local address.
-	fn spawn(
-		connection: connection::Connection,
-		clock: Clock,
-		socket: Arc<Socket>,
-		local: Option<IpAddr>,
-		packets: Packets,
-	) -> Self {
-		let settings = connection.settings.clone();
-		let max_payload = socket.max_payload();
+	/// Drive the connected `link` on its own task.
+	fn spawn(link: Link, negotiated: Negotiated, packets: Packets) -> Self {
+		let clock = link.clock;
+		let max_payload = link.socket.max_payload();
+		let credit = link.credit.clone();
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
 		let (report, statistics) = watch::channel(SocketStatistics::default());
 		let (abort, aborted) = oneshot::channel();
 		let (close, closed) = oneshot::channel();
-		let credit = Credit::default();
 		let task = Task {
-			connection: DuplexConnection::new(connection),
-			credit: credit.clone(),
-			clock,
-			socket,
-			buffer: Vec::new(),
-			local,
+			link,
 			packets,
 			outgoing,
 			released,
@@ -134,10 +120,8 @@ impl Connection {
 			aborted,
 		};
 		udp::spawn(async move {
-			let (held, released, cause) = task.run().await;
-			if let Some(cause) = cause {
-				let _ = close.send(cause);
-			}
+			let (held, released, reason) = task.run().await;
+			let _ = close.send(reason);
 			// The connection is over and has let go of its socket, the network and the handle's
 			// sends, so the last payload waits only for the handle to take it or drop.
 			if let Some((at, payload)) = held {
@@ -145,7 +129,7 @@ impl Connection {
 			}
 		});
 		Self {
-			settings,
+			negotiated,
 			max_payload,
 			send,
 			received,
@@ -163,9 +147,9 @@ impl Connection {
 		let _ = self.abort.send(());
 	}
 
-	/// What the handshake settled on, including each direction's TSBPD latency.
-	pub fn settings(&self) -> &ConnectionSettings {
-		&self.settings
+	/// What the handshake settled on: each direction's TSBPD latency.
+	pub fn negotiated(&self) -> &Negotiated {
+		&self.negotiated
 	}
 
 	/// The credit the connection's retransmissions draw on, for an egress to cap and share.
@@ -202,17 +186,77 @@ impl Connection {
 	/// Once [`recv`](Self::recv) has ended, whether the peer meant it to: an error unless the
 	/// peer shut the connection down.
 	pub async fn ended(&mut self) -> io::Result<()> {
-		let (kind, reason) = match (&mut self.closed).await {
-			Ok(Close::Shutdown) => return Ok(()),
-			Ok(Close::PeerIdle) => (io::ErrorKind::TimedOut, "the SRT peer went silent"),
-			_ => (io::ErrorKind::ConnectionAborted, "the SRT connection failed"),
-		};
-		Err(io::Error::new(kind, reason))
+		match (&mut self.closed).await {
+			Ok(Reason::Shutdown) => Ok(()),
+			Ok(reason) => Err(failure(reason)),
+			Err(_) => Err(io::Error::new(
+				io::ErrorKind::ConnectionAborted,
+				"the SRT connection failed",
+			)),
+		}
 	}
 
-	/// The connection's statistics, reported every statistics interval and once more as it ends.
+	/// The connection's statistics, reported every [`STATISTICS_INTERVAL`] and once more as it ends.
 	pub fn statistics(&self) -> watch::Receiver<SocketStatistics> {
 		self.statistics.clone()
+	}
+}
+
+/// `reason` as the I/O error a connection it ended fails with.
+fn failure(reason: Reason) -> io::Error {
+	let kind = match reason {
+		Reason::Refused(_) | Reason::Handshake(_) => io::ErrorKind::ConnectionRefused,
+		Reason::Timeout | Reason::PeerIdle => io::ErrorKind::TimedOut,
+		_ => io::ErrorKind::ConnectionAborted,
+	};
+	io::Error::new(kind, reason)
+}
+
+/// A connection and what sends its datagrams.
+struct Link {
+	connection: kodecs_srt::Connection,
+	clock: Clock,
+	socket: Arc<Socket>,
+	/// Charged for each retransmission, or refusing it.
+	credit: Credit,
+	/// Reused to serialize each datagram.
+	buffer: Vec<u8>,
+}
+
+impl Link {
+	fn new(connection: kodecs_srt::Connection, clock: Clock, socket: Arc<Socket>) -> Self {
+		Self {
+			connection,
+			clock,
+			socket,
+			credit: Credit::default(),
+			buffer: Vec::new(),
+		}
+	}
+
+	/// Send everything the connection has ready, skipping each retransmission its [`Credit`] can't
+	/// cover, which the peer's next loss report or the retransmission timeout offers again.
+	///
+	/// A repair costs its whole payload: the TS inside may be encrypted by now, so the overhead
+	/// can't be told apart.
+	async fn flush(&mut self) {
+		loop {
+			let now = Instant::now();
+			let mut transmit = None;
+			self.credit.repair(now, |budget| {
+				transmit = self
+					.connection
+					.poll_transmit(self.clock.to_srt(now), budget, 1, &mut self.buffer);
+				transmit.map_or(0, |transmit| transmit.retransmitted)
+			});
+			let Some(transmit) = transmit else { return };
+			send(&self.socket, &self.buffer, &transmit).await;
+		}
+	}
+
+	/// Wait until the connection next has something to do.
+	async fn timeout(&self) {
+		self.clock.sleep_until(self.connection.poll_timeout()).await;
 	}
 }
 
@@ -220,78 +264,60 @@ impl Connection {
 enum Packets {
 	/// A caller's own socket, and a buffer to read into.
 	Socket(Arc<Socket>, Vec<u8>),
-	/// A listener's socket, through the listener's task, which closes it to end the connection.
+	/// A listener's socket, through the listener's task, which closes it once the socket is gone.
 	Listener {
-		packets: mpsc::Receiver<Delegated>,
-		/// Keeps a demuxed port routing the caller to SRT until the connection ends.
-		_route: Route,
+		packets: mpsc::Receiver<Received>,
+		_session: Session,
 	},
 }
 
-/// A datagram the listener hands an open connection, with the local address it arrived on
-/// where a demuxed port reports it.
-type Delegated = (Packet, SocketAddr, Option<IpAddr>);
-
 impl Packets {
-	/// The next datagram, with its local address where known, or `None` once the listener drops
-	/// the connection.
-	async fn recv(&mut self) -> Option<(ReceivePacketResult, Option<IpAddr>)> {
+	/// The next datagram, or `None` once the socket is dead.
+	async fn recv(&mut self) -> Option<Received> {
 		match self {
-			Self::Socket(socket, buffer) => receive(socket, buffer).await,
-			Self::Listener { packets, .. } => {
-				let (packet, from, local) = packets.recv().await?;
-				Some((Ok((packet, from)), local))
-			}
+			Self::Socket(socket, buffer) => match receive(socket, buffer).await {
+				Ok(received) => received,
+				Err(err) => {
+					tracing::warn!(%err, "an SRT caller's socket failed");
+					None
+				}
+			},
+			Self::Listener { packets, .. } => packets.recv().await,
 		}
 	}
 }
 
-/// Send one packet, from `local` where given. The protocol recovers from a send failure as it
-/// would from a lost datagram.
-async fn send(
-	socket: &Socket,
-	buffer: &mut Vec<u8>,
-	(packet, to): &(Packet, SocketAddr),
-	local: Option<IpAddr>,
-) -> io::Result<()> {
-	buffer.clear();
-	packet.serialize(buffer);
-	let sent = socket.send_to(buffer, *to, local).await;
-	if let Err(err) = &sent {
-		tracing::debug!(%to, %err, "failed to send an SRT packet");
+/// Tells the listener its connection `id` is over once dropped, and keeps a demuxed port routing
+/// the caller to SRT until then.
+struct Session {
+	id: ConnectionId,
+	commands: mpsc::UnboundedSender<Command>,
+	_route: Route,
+}
+
+impl Drop for Session {
+	fn drop(&mut self) {
+		let _ = self.commands.send(Command::Remove(self.id));
 	}
-	sent
 }
 
-/// Options kodecs-srt refuses, such as a latency past the handshake's 16-bit field.
-fn invalid_options(err: OptionsError) -> io::Error {
-	io::Error::new(io::ErrorKind::InvalidInput, err)
+/// Send one datagram. The protocol recovers from a send failure as it would from a lost datagram.
+async fn send(socket: &Socket, datagram: &[u8], transmit: &Transmit) {
+	if let Err(err) = socket.send_to(datagram, transmit.remote, transmit.local).await {
+		tracing::debug!(to = %transmit.remote, %err, "failed to send an SRT packet");
+	}
 }
 
-/// Receive and parse one datagram, with the local address it arrived on where known, or `None`
-/// once a demuxed port is released.
-async fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> Option<(ReceivePacketResult, Option<IpAddr>)> {
+/// Receive one datagram, or `None` once a demuxed port is released.
+async fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> io::Result<Option<Received>> {
 	buffer.resize(MAX_DATAGRAM, 0);
-	let (size, from, local) = match socket.recv_from(buffer).await {
-		Ok(received) => received?,
-		Err(err) => return Some((Err(err.into()), None)),
-	};
-	// A handshake's addresses are laid out by the family its sender reached us over.
-	let packet = Packet::parse(&mut &buffer[..size], from.is_ipv6());
-	Some((packet.map(|packet| (packet, from)).map_err(Into::into), local))
+	let received = socket.recv_from(buffer).await?;
+	Ok(received.map(|(size, from, local)| Received::new(from, local, &buffer[..size])))
 }
 
 /// The task behind a [`Connection`].
 struct Task {
-	connection: DuplexConnection,
-	/// Charged for each retransmission, or refusing it.
-	credit: Credit,
-	clock: Clock,
-	socket: Arc<Socket>,
-	/// Reused to serialize each packet.
-	buffer: Vec<u8>,
-	/// The local address the peer last reached, which a demuxed wildcard port answers from.
-	local: Option<IpAddr>,
+	link: Link,
 	packets: Packets,
 	outgoing: mpsc::Receiver<(Instant, Bytes)>,
 	released: mpsc::Sender<(Instant, Bytes)>,
@@ -301,105 +327,84 @@ struct Task {
 }
 
 impl Task {
-	/// Drive the connection as [`DuplexConnection::handle_input`] does, except that a payload
-	/// the handle has no room for waits for room while the task keeps serving the network and
-	/// the handle's sends: a handle that stops reading backs the peer off through flow control
-	/// rather than stalling the connection.
+	/// Drive the connection until it is over. A payload the handle has no room for waits for room
+	/// while the task keeps serving the network and the handle's sends: a handle that stops reading
+	/// backs the peer off through flow control rather than stalling the connection.
 	///
 	/// Returns the payload still waiting for room when the connection ended, with where it goes,
-	/// and why it closed, or `None` if the listener dropped it first.
+	/// and why it closed.
 	async fn run(
 		mut self,
 	) -> (
 		Option<(kodecs_srt::Instant, Bytes)>,
 		mpsc::Sender<(Instant, Bytes)>,
-		Option<Close>,
+		Reason,
 	) {
+		let clock = self.link.clock;
 		// Until the handle drops, which asks the connection to flush and close.
 		let mut sending = true;
+		// Until the socket dies, after which the connection only releases what already arrived.
+		let mut receiving = true;
 		// A payload TSBPD released, waiting for room in `released`.
 		let mut held = None;
-		let mut abort = false;
-		loop {
-			let now = self.clock.now();
-			if self.connection.should_close(now) {
-				break;
-			}
-			if self.connection.should_update_statistics(now) {
-				self.connection.update_statistics(now);
-				self.report.send_replace(self.connection.statistics().clone());
-				continue;
-			}
-			if let Some(packet) = self.next_packet(now) {
-				let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
-				continue;
-			}
+		let mut report = Instant::now().saturating_add(STATISTICS_INTERVAL);
+		let reason = loop {
+			self.link.connection.handle_timeout(clock.now());
+			self.link.flush().await;
 			if held.is_none() {
-				held = self.connection.next_data(now);
+				held = self.link.connection.poll_recv(clock.now());
 			}
-			let wait = self
-				.connection
-				.next_timer(now, held.is_none())
-				.saturating_duration_since(now);
+			if let Some(Event::Closed(reason)) = self.link.connection.poll_event() {
+				break reason;
+			}
 			tokio::select! {
-				_ = clock::sleep(wait) => {}
+				_ = self.link.timeout() => {}
+				_ = clock::sleep_until(report) => {
+					self.report();
+					report = Instant::now().saturating_add(STATISTICS_INTERVAL);
+				}
 				permit = self.released.reserve(), if held.is_some() => {
 					// The handle may be gone while the connection drains; the data has nowhere to go.
 					if let (Ok(permit), Some((at, payload))) = (permit, held.take()) {
-						permit.send((self.clock.to_kio(at), payload));
+						permit.send((clock.to_kio(at), payload));
 					}
 				}
-				packet = self.packets.recv() => match packet {
-					Some((packet, local)) => {
-						self.local = local.or(self.local);
-						self.connection.handle_packet_input(self.clock.now(), packet);
+				received = self.packets.recv(), if receiving => match received {
+					Some(received) => self.link.connection.handle(clock.now(), received),
+					None => {
+						receiving = false;
+						self.link.connection.disconnect(clock.now());
 					}
-					None => break,
 				},
-				data = self.outgoing.recv(), if sending => {
-					sending = data.is_some();
-					let data = data.map(|(at, payload)| (self.clock.to_srt(at), payload));
-					self.connection.handle_data_input(self.clock.now(), data);
-				}
+				data = self.outgoing.recv(), if sending => match data {
+					Some((at, payload)) => {
+						// The handle learns that the connection closed once `released` ends.
+						if let Err(err) = self.link.connection.send(clock.now(), clock.to_srt(at), payload) {
+							tracing::debug!(%err, "dropped an SRT payload");
+						}
+					}
+					None => {
+						sending = false;
+						self.link.connection.close(clock.now());
+					}
+				},
 				aborted = &mut self.aborted, if !self.aborted.is_terminated() => {
 					if aborted.is_ok() {
-						abort = true;
+						self.link.connection.abort(clock.now());
 					}
 				}
 			}
-			if abort {
-				self.abort().await;
-				break;
-			}
-		}
-		// The connection reports on an interval, so count what it did since the last one.
-		self.report.send_replace(self.connection.statistics().clone());
+		};
+		// Count what the connection did since the last report.
+		self.report();
 		#[cfg(feature = "_sim")]
-		crate::sim::ended(self.connection.statistics());
-		(held, self.released, self.connection.close_cause())
+		crate::sim::ended(&self.report.borrow());
+		(held, self.released, reason)
 	}
 
-	/// The next packet to send, skipping each retransmission the connection's [`Credit`] can't
-	/// cover, which the peer's next loss report or the retransmission timeout offers again.
-	///
-	/// A repair costs its whole payload: the TS inside may be encrypted by now, so the overhead
-	/// can't be told apart.
-	fn next_packet(&mut self, now: kodecs_srt::Instant) -> Option<(Packet, SocketAddr)> {
-		let at = self.clock.to_kio(now);
-		self.connection.next_packet_with(now, |repair| {
-			self.credit
-				.repair(repair.wire_size().saturating_sub(DATA_HEADERS) as u64, at)
-		})
-	}
-
-	/// Send the peer a shutdown and stop. kodecs-srt has no public abort, and its idle timeout
-	/// is the public way to queue a shutdown and stop taking the peer's packets.
-	async fn abort(&mut self) {
-		let now = self.clock.now();
-		self.connection.on_peer_idle_timeout(now);
-		while let Some(packet) = self.next_packet(now) {
-			let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
-		}
+	fn report(&self) {
+		self.report
+			.send_replace(self.link.connection.stats(self.link.clock.now()));
 	}
 }
 
@@ -407,43 +412,42 @@ impl Task {
 ///
 /// Dropping it unanswered refuses the handshake with libsrt's `PEER` reason.
 pub(crate) struct Incoming {
-	/// Which of its address's handshakes this is: kodecs-srt applies no answer to a later one.
-	session: SessionId,
-	/// The local address it arrived on, where a demuxed port reports it.
-	local: Option<IpAddr>,
-	request: AccessControlRequest,
+	remote: SocketAddr,
+	stream_id: Option<String>,
 	/// Taken by the answer, so the handshake is answered at most once.
-	responses: Option<mpsc::UnboundedSender<Response>>,
+	request: Option<kodecs_srt::Incoming>,
+	commands: mpsc::UnboundedSender<Command>,
 }
 
 /// Where an accepted handshake delivers its connection, or why the listener refused it.
 type Opened = oneshot::Sender<Result<Connection, RejectReason>>;
 
-/// An answer to an [`Incoming`], and where to deliver its connection if it opens.
-struct Response {
-	session: SessionId,
-	local: Option<IpAddr>,
-	answer: AccessControlResponse,
-	accepted: Option<Opened>,
+/// What a [`ListenerTask`] is asked to do. Each caller asks for at most an answer and a removal.
+enum Command {
+	/// Open the caller's connection, under the encryption given.
+	Accept(kodecs_srt::Incoming, Option<Encryption>, Opened),
+	Reject(kodecs_srt::Incoming, RejectReason),
+	/// Forget a connection that is over.
+	Remove(ConnectionId),
 }
 
 impl Incoming {
 	/// The caller's address.
 	pub fn remote(&self) -> SocketAddr {
-		self.request.remote
+		self.remote
 	}
 
 	/// The stream id the caller sent, if any.
 	pub fn stream_id(&self) -> Option<&str> {
-		self.request.stream_id.as_deref().map(String::as_str)
+		self.stream_id.as_deref()
 	}
 
-	/// Accept the handshake, encrypting with `keys` when given, resolving once the connection is
+	/// Accept the handshake, under `encryption` when given, resolving once the connection is
 	/// open, or with the reason the listener refused the caller instead, such as encryption that
-	/// does not match `keys`.
-	pub async fn accept(mut self, keys: Option<KeySettings>) -> io::Result<Result<Connection, RejectReason>> {
-		let (accepted, connection) = oneshot::channel();
-		self.answer(AccessControlResponse::Accepted(keys), Some(accepted))?;
+	/// does not match.
+	pub async fn accept(mut self, encryption: Option<Encryption>) -> io::Result<Result<Connection, RejectReason>> {
+		let (opened, connection) = oneshot::channel();
+		self.answer(|request| Command::Accept(request, encryption, opened))?;
 		connection
 			.await
 			.map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "the SRT handshake ended before opening"))
@@ -451,28 +455,21 @@ impl Incoming {
 
 	/// Reject the handshake for `reason`, which the listener sends the caller.
 	pub fn reject(mut self, reason: RejectReason) -> io::Result<()> {
-		self.answer(AccessControlResponse::Rejected(reason), None)
+		self.answer(|request| Command::Reject(request, reason))
 	}
 
-	fn answer(&mut self, answer: AccessControlResponse, accepted: Option<Opened>) -> io::Result<()> {
-		let response = Response {
-			session: self.session,
-			local: self.local,
-			answer,
-			accepted,
-		};
-		self.responses
+	fn answer(&mut self, command: impl FnOnce(kodecs_srt::Incoming) -> Command) -> io::Result<()> {
+		self.request
 			.take()
-			.and_then(|responses| responses.send(response).ok())
+			.and_then(|request| self.commands.send(command(request)).ok())
 			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the SRT listener closed"))
 	}
 }
 
 impl Drop for Incoming {
 	fn drop(&mut self) {
-		if self.responses.is_some() {
-			let _ = self.answer(AccessControlResponse::Dropped, None);
-		}
+		// Fails once answered.
+		let _ = self.answer(|request| Command::Reject(request, CoreRejectReason::Peer.into()));
 	}
 }
 
@@ -483,41 +480,45 @@ impl Drop for Incoming {
 pub(crate) struct Listener {
 	requests: mpsc::Receiver<Incoming>,
 	local_addr: SocketAddr,
+	/// Keeps the task running.
+	_commands: mpsc::UnboundedSender<Command>,
 }
 
 impl Listener {
-	/// Bind `addr` on `network` and start listening, with `options` for every connection.
-	pub async fn bind(network: &Network, addr: SocketAddr, options: SocketOptions) -> io::Result<Self> {
-		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
-		Self::start(network.bind(addr).await?, settings)
+	/// Bind `addr` on `network` and start listening, with `config` for every connection.
+	pub async fn bind(network: &Network, addr: SocketAddr, config: Config) -> io::Result<Self> {
+		Self::start(network.bind(addr).await?, config)
 	}
 
-	/// Listen on the SRT share of a demuxed port, with `options` for every connection, on the
+	/// Listen on the SRT share of a demuxed port, with `config` for every connection, on the
 	/// current tokio runtime.
 	#[cfg(feature = "demux")]
-	pub fn feed(srt: moq_tokio::quic::demux::Srt, options: SocketOptions) -> io::Result<Self> {
-		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
+	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> io::Result<Self> {
 		// Its task runs on the caller's runtime, which a synchronous constructor can't assume.
 		udp::spawnable()?;
-		Self::start(Socket::Fed(srt), settings)
+		Self::start(Socket::Fed(srt), config)
 	}
 
-	fn start(socket: Socket, settings: ConnInitSettings) -> io::Result<Self> {
+	fn start(socket: Socket, config: Config) -> io::Result<Self> {
 		let local_addr = socket.local_addr()?;
 		let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
-		let (responses_tx, responses) = mpsc::unbounded_channel();
+		let (commands_tx, commands) = mpsc::unbounded_channel();
 		let clock = Clock::start();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(clock.now(), local_addr, settings, &mut rand::rng()),
+			listener: kodecs_srt::Listener::new(clock.now(), &config, &mut rand::rng()),
 			clock,
 			socket: Arc::new(socket),
 			requests: requests_tx,
-			responses_tx,
-			responses,
+			commands_tx: commands_tx.downgrade(),
+			commands,
 			open: HashMap::new(),
 		};
 		udp::spawn(task.run());
-		Ok(Self { requests, local_addr })
+		Ok(Self {
+			requests,
+			local_addr,
+			_commands: commands_tx,
+		})
 	}
 
 	/// The bound address, with any `:0` port resolved.
@@ -533,243 +534,169 @@ impl Listener {
 
 /// The task behind a [`Listener`].
 struct ListenerTask {
-	listener: MultiplexListener,
+	listener: kodecs_srt::Listener,
 	clock: Clock,
 	socket: Arc<Socket>,
 	requests: mpsc::Sender<Incoming>,
-	/// Cloned into each [`Incoming`]; unbounded because each holds one answer at most.
-	responses_tx: mpsc::UnboundedSender<Response>,
-	responses: mpsc::UnboundedReceiver<Response>,
+	/// Cloned into each [`Incoming`] and [`Session`]. Weak, so `commands` ends once nothing can use
+	/// the listener any more: its owner, every handshake it yielded, and every connection it opened
+	/// are gone.
+	commands_tx: mpsc::WeakUnboundedSender<Command>,
+	commands: mpsc::UnboundedReceiver<Command>,
 	/// Each open connection's datagram queue.
-	open: HashMap<SessionId, mpsc::Sender<Delegated>>,
+	open: HashMap<ConnectionId, mpsc::Sender<Received>>,
 }
 
 impl ListenerTask {
 	async fn run(mut self) {
-		let mut buffer = Vec::new();
-		let mut out = Vec::new();
-		let mut input = Input::Timer;
-		// Where an acceptance in `input` delivers its connection: the listener opens it, or
-		// refuses it, in answer to that input alone.
-		let mut accepted = None;
-		// The local address `input` arrived on, or its handshake did, which its answer leaves from.
-		let mut local = None;
+		let mut incoming = Vec::new();
+		let mut outgoing = Vec::new();
 		loop {
-			let action = self.listener.handle_input(self.clock.now(), input);
-			let opening: Option<(SessionId, Opened)> = accepted.take();
-			let next = NextInputContext::for_action(&action);
-			let result = match action {
-				Action::SendPacket(packet) => send(&self.socket, &mut out, &packet, local).await.map_err(drop),
-				Action::RequestAccess(session, request) => {
-					let incoming = Incoming {
-						session,
-						local,
-						request,
-						responses: Some(self.responses_tx.clone()),
-					};
-					match self.requests.try_send(incoming) {
-						Ok(()) => Ok(()),
-						// A full queue, or a dropped listener: forget the handshake without a
-						// verdict, so the caller's next conclusion asks again.
-						Err(err) => {
-							let mut incoming = err.into_inner();
-							incoming.responses = None;
-							Err(())
-						}
-					}
-				}
-				Action::RejectConnection(session, reason, packet) => {
-					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
-						let _ = accepted.send(Err(reason));
-					}
-					send(&self.socket, &mut out, &packet, local).await.map_err(drop)
-				}
-				Action::OpenConnection(session, opened) => {
-					let (packet, connection) = *opened;
-					// Before answering, so nothing the caller sends after the answer reaches another
-					// stack on a demuxed port.
-					let route = self.socket.route(connection.settings.remote);
-					// Conclude before the connection can send anything the caller isn't ready for.
-					if let Some(packet) = packet {
-						let _ = send(&self.socket, &mut out, &packet, local).await;
-					}
-					let (packets, queue) = mpsc::channel(PACKET_QUEUE);
-					let connection = Connection::spawn(
-						connection,
-						self.clock,
-						self.socket.clone(),
-						local,
-						Packets::Listener {
-							packets: queue,
-							_route: route,
-						},
-					);
-					// If the acceptor gave up, dropping the connection closes it.
-					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
-						let _ = accepted.send(Ok(connection));
-					}
-					self.open.insert(session, packets);
-					Ok(())
-				}
-				Action::DelegatePacket(session, packet) => match self.open.get(&session) {
-					Some(packets) if !packets.is_closed() => {
-						// A full queue drops the datagram, as a congested network would.
-						let (packet, from) = packet;
-						let _ = packets.try_send((packet, from, local));
-						Ok(())
-					}
-					// The connection ended; the listener drops its session.
-					_ => Err(()),
+			while let Some(transmit) = self.listener.poll_transmit(&mut outgoing) {
+				send(&self.socket, &outgoing, &transmit).await;
+			}
+			tokio::select! {
+				biased;
+				command = self.commands.recv() => match command {
+					Some(command) => self.command(command).await,
+					None => break,
 				},
-				Action::DropConnection(session) => {
-					self.open.remove(&session);
-					Ok(())
+				// Ahead of the socket, so sustained traffic can't starve it.
+				_ = self.clock.sleep_until(self.listener.poll_timeout()) => {
+					self.listener.handle_timeout(self.clock.now());
 				}
-				Action::UpdateStatistics(_) => Ok(()),
-				Action::WaitForInput => {
-					if self.idle() {
-						break;
-					}
-					let deadline = self.listener.next_timer(self.clock.now());
-					input = tokio::select! {
-						biased;
-						// kodecs-srt applies no answer that outlived its handshake.
-						Some(response) = self.responses.recv() => {
-							local = response.local;
-							accepted = response.accepted.map(|accepted| (response.session, accepted));
-							Input::AccessResponse(Some((response.session, response.answer)))
-						}
-						// Ahead of the socket, so sustained traffic can't starve it.
-						_ = clock::sleep_until(self.clock.to_kio(deadline)) => {
-							self.open.retain(|_, packets| !packets.is_closed());
-							local = None;
-							Input::Timer
-						}
-						received = receive(&self.socket, &mut buffer) => match received {
-							Some((packet, at)) => {
-								local = at;
-								Input::Packet(packet)
-							}
-							// The demuxed port is gone, and every session on it.
-							None => break,
-						},
-					};
-					continue;
-				}
-				Action::Close => break,
-			};
-			input = next.input_from(result);
+				received = receive(&self.socket, &mut incoming) => match received {
+					Ok(Some(received)) => self.handle(received),
+					// The demuxed port is gone, and every session on it.
+					Ok(None) => break,
+					// Such as Windows reporting that some caller's port closed.
+					Err(err) => tracing::debug!(%err, "failed to receive an SRT packet"),
+				},
+			}
 		}
 	}
 
-	/// Whether nothing can use the listener any more: its owner, every handshake it yielded,
-	/// and every connection it opened are gone.
-	fn idle(&self) -> bool {
-		self.requests.is_closed()
-			// Only the task's own sender remains, so no `Incoming` is still out there to answer,
-			// and checking the queue after that sees every answer they sent.
-			&& self.responses_tx.strong_count() == 1
-			&& self.responses.is_empty()
-			&& self.open.values().all(|packets| packets.is_closed())
-	}
-}
-
-/// Dial the SRT listener at `remote` from `network` with `stream_id`, as `options` says, resolving once the
-/// handshake completes or failing after the connect timeout.
-///
-/// A rejection fails with [`io::ErrorKind::ConnectionRefused`] around the
-/// [`ConnectionReject`](kodecs_srt::caller::ConnectionReject).
-pub(crate) async fn call(
-	network: &Network,
-	remote: SocketAddr,
-	stream_id: Option<StreamId>,
-	options: SocketOptions,
-) -> io::Result<Connection> {
-	let (connection, clock, socket) = connect(network, remote, stream_id, options).await?;
-	Ok(Connection::spawn(
-		connection,
-		clock,
-		socket.clone(),
-		None,
-		Packets::Socket(socket, Vec::new()),
-	))
-}
-
-async fn connect(
-	network: &Network,
-	remote: SocketAddr,
-	stream_id: Option<StreamId>,
-	options: SocketOptions,
-) -> io::Result<(connection::Connection, Clock, Arc<Socket>)> {
-	let socket = Arc::new(network.bind_caller(remote).await?);
-	let (connection, clock) = handshake(&socket, remote, stream_id, options).await?;
-	Ok((connection, clock, socket))
-}
-
-/// Run a caller's handshake with `remote` from `socket`.
-async fn handshake(
-	socket: &Socket,
-	remote: SocketAddr,
-	stream_id: Option<StreamId>,
-	options: SocketOptions,
-) -> io::Result<(connection::Connection, Clock)> {
-	let local = socket.local_addr()?;
-	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
-	let clock = Clock::start();
-	let connect = Connect::new(remote, local.ip(), settings, stream_id, &mut rand::rng());
-
-	let handshake = async {
-		let mut buffer = Vec::new();
-		let mut out = Vec::new();
-		let (mut induction, packet) = connect.start();
-		let _ = send(socket, &mut out, &packet, None).await;
-		let mut tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-		let mut conclusion = loop {
-			tokio::select! {
-				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-					let _ = send(socket, &mut out, &induction.retransmit(), None).await;
+	/// Pass a datagram to its connection, or a new caller to the [`Listener`].
+	fn handle(&mut self, received: Received) {
+		match self.listener.handle(self.clock.now(), received) {
+			Some(ListenerEvent::Connection(id, received)) => {
+				if let Some(packets) = self.open.get(&id) {
+					// A full queue drops the datagram, as a congested network would.
+					let _ = packets.try_send(received);
 				}
-				Some((packet, _)) = receive(socket, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
-					InductionStep::Concluding(next, packet) => {
-						let _ = send(socket, &mut out, &packet, None).await;
-						break next;
-					}
-					InductionStep::Pending(next) => induction = next,
-					InductionStep::NotHandled(next, err) => {
-						tracing::debug!(%remote, %err, "ignored an SRT handshake packet");
-						induction = next;
-					}
-					InductionStep::Failure(err) => return Err(err),
-				},
 			}
+			Some(ListenerEvent::Incoming(request)) => {
+				let Some(commands) = self.commands_tx.upgrade() else {
+					return self.listener.ignore(request);
+				};
+				let incoming = Incoming {
+					remote: request.remote(),
+					stream_id: request.stream_id().map(str::to_owned),
+					request: Some(request),
+					commands,
+				};
+				// A full queue, or a dropped listener: forget the handshake without a verdict, so
+				// the caller's next conclusion asks again.
+				if let Err(err) = self.requests.try_send(incoming)
+					&& let Some(request) = err.into_inner().request.take()
+				{
+					self.listener.ignore(request);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	async fn command(&mut self, command: Command) {
+		match command {
+			Command::Accept(request, encryption, opened) => self.accept(request, encryption, opened).await,
+			Command::Reject(request, reason) => self.listener.reject(request, reason),
+			Command::Remove(id) => {
+				self.open.remove(&id);
+				self.listener.remove(id);
+			}
+		}
+	}
+
+	async fn accept(&mut self, request: kodecs_srt::Incoming, encryption: Option<Encryption>, opened: Opened) {
+		// Nobody is left to take the connection.
+		let Some(commands) = self.commands_tx.upgrade() else {
+			return self.listener.reject(request, CoreRejectReason::Peer.into());
 		};
-		tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-		loop {
-			tokio::select! {
-				_ = clock::sleep_until(tick) => {
-					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-					let _ = send(socket, &mut out, &conclusion.retransmit(clock.now()), None).await;
-				}
-				Some((packet, _)) = receive(socket, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
-					ConclusionStep::Connected(connection) => return Ok(connection),
-					ConclusionStep::Rejected(reject) => {
-						return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reject));
-					}
-					ConclusionStep::Pending(next) => conclusion = next,
-					ConclusionStep::NotHandled(next, err) => {
-						tracing::debug!(%remote, %err, "ignored an SRT handshake packet");
-						conclusion = next;
-					}
-					ConclusionStep::Failure(err) => return Err(err),
-				},
+		let remote = request.remote();
+		let (id, connection) = match self.listener.accept(self.clock.now(), request, encryption) {
+			Ok(accepted) => accepted,
+			Err(AcceptError::Refused(reason)) => {
+				let _ = opened.send(Err(reason));
+				return;
 			}
+			// The caller gave up first, which dropping `opened` reports.
+			Err(_) => return,
+		};
+		let session = Session {
+			id,
+			commands,
+			// Before answering, so nothing the caller sends after the answer reaches another
+			// stack on a demuxed port.
+			_route: self.socket.route(remote),
+		};
+		let mut link = Link::new(connection, self.clock, self.socket.clone());
+		// Answer before handing the connection over, so the caller connects even if the acceptor
+		// aborts at once.
+		link.flush().await;
+		let Some(Event::Connected(negotiated)) = link.connection.poll_event() else {
+			unreachable!("an accepted connection starts connected");
+		};
+		let (packets_tx, packets) = mpsc::channel(PACKET_QUEUE);
+		self.open.insert(id, packets_tx);
+		let connection = Connection::spawn(
+			link,
+			negotiated,
+			Packets::Listener {
+				packets,
+				_session: session,
+			},
+		);
+		// If the acceptor gave up, dropping the connection closes it.
+		let _ = opened.send(Ok(connection));
+	}
+}
+
+/// Make the call `dial` describes from `network` as `config` says, resolving once the handshake
+/// completes or failing after kodecs-srt's connect timeout.
+///
+/// A refusal fails with [`io::ErrorKind::ConnectionRefused`] around the [`Reason`].
+pub(crate) async fn call(network: &Network, dial: Dial, config: Config) -> io::Result<Connection> {
+	let socket = Arc::new(network.bind_caller(dial.remote).await?);
+	let (link, negotiated) = connect(socket.clone(), dial, config).await?;
+	Ok(Connection::spawn(link, negotiated, Packets::Socket(socket, Vec::new())))
+}
+
+/// Run a caller's handshake from `socket`.
+async fn connect(socket: Arc<Socket>, dial: Dial, config: Config) -> io::Result<(Link, Negotiated)> {
+	let clock = Clock::start();
+	let connection = kodecs_srt::Connection::dial(clock.now(), dial, &config, &mut rand::rng());
+	let mut link = Link::new(connection, clock, socket);
+	let mut buffer = Vec::new();
+	loop {
+		link.connection.handle_timeout(clock.now());
+		link.flush().await;
+		match link.connection.poll_event() {
+			Some(Event::Connected(negotiated)) => return Ok((link, negotiated)),
+			Some(Event::Closed(reason)) => return Err(failure(reason)),
+			_ => {}
 		}
-	};
-	let connection = clock::timeout(CONNECT_TIMEOUT, handshake)
-		.await
-		.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the SRT handshake timed out"))??;
-	Ok((connection, clock))
+		tokio::select! {
+			_ = link.timeout() => {}
+			received = receive(&link.socket, &mut buffer) => match received {
+				Ok(Some(received)) => link.connection.handle(clock.now(), received),
+				Ok(None) => return Err(io::ErrorKind::NotConnected.into()),
+				// Windows reports a port not open yet, which the next attempt may find open.
+				Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+				Err(err) => return Err(err),
+			},
+		}
+	}
 }
 
 #[cfg(test)]

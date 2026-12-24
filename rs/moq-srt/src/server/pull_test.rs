@@ -310,8 +310,13 @@ struct Played {
 
 /// Play `resource` from `server` to the end.
 async fn play(network: &Network, server: SocketAddr, resource: usize) -> Played {
-	let id = format!("#!::r={resource},m=request").parse().unwrap();
-	let mut player = crate::srt::call(network, server, Some(id), options(LATENCY))
+	let dial = kodecs_srt::Dial {
+		remote: server,
+		local: None,
+		stream_id: Some(format!("#!::r={resource},m=request").parse().unwrap()),
+		encryption: None,
+	};
+	let mut player = crate::srt::call(network, dial, options(LATENCY).unwrap())
 		.await
 		.unwrap();
 	let start = Instant::now();

@@ -1,7 +1,6 @@
 //! FFmpeg copies a single data packet through libsrt, keeping stdin open until delivery.
 use crate::srt::Connection;
 use bytes::Bytes;
-use kodecs_srt::{caller::Connect, settings::ConnInitSettings};
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
@@ -64,11 +63,16 @@ pub async fn listening(mut addr: SocketAddr, start: impl AsyncFn(SocketAddr) -> 
 async fn answers(addr: SocketAddr) {
 	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	socket.connect(addr).await.unwrap();
-	let settings = ConnInitSettings::try_from(kodecs_srt::options::SocketOptions::default()).unwrap();
-	let local = socket.local_addr().unwrap().ip();
-	let (_, (induction, _)) = Connect::new(addr, local, settings, None, &mut rand::rng()).start();
+	let dial = kodecs_srt::Dial {
+		remote: addr,
+		local: None,
+		stream_id: None,
+		encryption: None,
+	};
+	let now = kodecs_srt::Instant::ZERO;
+	let mut caller = kodecs_srt::Connection::dial(now, dial, &Default::default(), &mut rand::rng());
 	let mut datagram = Vec::new();
-	induction.serialize(&mut datagram);
+	let _induction = caller.poll_transmit(now, 0, 1, &mut datagram).unwrap();
 	let mut answer = [0; 1500];
 	loop {
 		// Refused until the port is bound.

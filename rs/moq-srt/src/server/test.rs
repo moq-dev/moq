@@ -3,27 +3,36 @@ use crate::Error;
 use crate::srt::{SHARED_PAYLOAD, SRT_PAYLOAD};
 use bytes::Bytes;
 use kio::clock::sim;
-use kodecs_srt::caller::ConnectionReject;
-use kodecs_srt::options::KeySize;
+use kodecs_srt::{Dial, KeySize, Reason};
 use std::time::Duration;
 
 /// Dial `addr` with `stream_id` as the gateway's own client does.
 async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-	crate::srt::call(
-		&crate::srt::Network::Host,
-		addr,
-		Some(stream_id.parse().unwrap()),
-		options(latency),
-	)
-	.await
-	.unwrap()
+	try_call(dial(addr, Some(stream_id), None), latency).await.unwrap()
+}
+
+/// Make the call `dial` describes over real sockets, which may be refused.
+async fn try_call(dial: Dial, latency: Duration) -> std::io::Result<Connection> {
+	crate::srt::call(&crate::srt::Network::Host, dial, options(latency).unwrap()).await
+}
+
+/// A call to `remote`.
+fn dial(remote: SocketAddr, stream_id: Option<&str>, encryption: Option<kodecs_srt::Encryption>) -> Dial {
+	Dial {
+		remote,
+		local: None,
+		stream_id: stream_id.map(|id| id.parse().unwrap()),
+		encryption,
+	}
 }
 
 /// kodecs-srt's default sender buffer holds libsrt's 8192 packets, which a large keyframe
 /// needs (see the burst test below).
 #[test]
 fn the_sender_buffer_holds_libsrts_window() {
-	assert!(options(DEFAULT_LATENCY).sender.buffer_size.0 >= 8192 * SRT_PAYLOAD as u64);
+	const FULL_PAYLOAD: usize = 1456; // of libsrt's 1500-byte MSS
+	let options = options(DEFAULT_LATENCY).unwrap();
+	assert_eq!(options.clone().with_buffer(8192 * FULL_PAYLOAD), Ok(options));
 }
 
 /// A stream id is where encoders put their token, so rejecting one that names no resource
@@ -39,15 +48,10 @@ async fn rejecting_a_stream_id_logs_no_credentials() {
 	let addr = server.local_addr();
 	let accept = tokio::spawn(async move { server.accept().await.is_some() });
 
-	let stream_id = format!("#!::m=publish,jwt={SECRET}").parse().unwrap();
+	let stream_id = format!("#!::m=publish,jwt={SECRET}");
 	let result = kio::clock::timeout(
 		Duration::from_secs(10),
-		crate::srt::call(
-			&crate::srt::Network::Host,
-			addr,
-			Some(stream_id),
-			options(DEFAULT_LATENCY),
-		),
+		try_call(dial(addr, Some(&stream_id), None), DEFAULT_LATENCY),
 	)
 	.await
 	.expect("the caller never heard back");
@@ -588,7 +592,6 @@ async fn a_send_past_the_drop_window_expires() {
 	};
 	let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
 	let mut receiver = caller.await.unwrap();
-	assert!(socket.settings().peer_too_late_packet_drop);
 	let mut stats = socket.statistics();
 	let (sender, _closed) = socket.into_egress();
 
@@ -872,7 +875,7 @@ async fn export_uses_the_negotiated_send_latency() {
 	let consumer = origin.consume();
 	let receive = async {
 		let mut receiver = caller.await.unwrap();
-		assert_eq!(receiver.settings().recv_tsbpd_latency, REQUESTED);
+		assert_eq!(receiver.negotiated().latency(), REQUESTED);
 		let start = kio::clock::now();
 		source.write(1, 0);
 		// The SRT timestamp excludes the receiver's own TSBPD wait.
@@ -1101,12 +1104,13 @@ async fn loopback() -> Server {
 	.unwrap()
 }
 
-/// A caller's options, encrypting with `passphrase` and advertising `key_size`.
-fn encrypted(passphrase: &str, key_size: KeySize) -> SocketOptions {
-	let mut caller = options(LATENCY);
-	caller.encryption.key_size = key_size;
-	caller.encryption.passphrase = Some(passphrase.to_string().try_into().unwrap());
-	caller
+/// A caller's encryption with `passphrase`, advertising `key_size`.
+fn encrypted(passphrase: &str, key_size: KeySize) -> kodecs_srt::Encryption {
+	kodecs_srt::Encryption {
+		direction: MediaDirection::Receive,
+		key_size,
+		passphrase: passphrase.to_string().try_into().unwrap(),
+	}
 }
 
 /// Both directions a caller asks for in its stream id's `m=`.
@@ -1118,7 +1122,7 @@ async fn handshake(
 	server: &mut Server,
 	mode: &str,
 	passphrase: Option<&str>,
-	caller: SocketOptions,
+	caller: impl Into<Option<kodecs_srt::Encryption>>,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
 	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
 	handshake_with(server, mode, encryption.as_ref(), caller).await
@@ -1129,13 +1133,16 @@ async fn handshake_with(
 	server: &mut Server,
 	mode: &str,
 	encryption: Option<&Encryption>,
-	mut caller: SocketOptions,
+	caller: impl Into<Option<kodecs_srt::Encryption>>,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
 	// The caller keys the direction it carries media in, as `Client` does.
-	caller.encryption.direction = match mode {
-		"publish" => MediaDirection::Send,
-		_ => MediaDirection::Receive,
-	};
+	let caller = caller.into().map(|caller| kodecs_srt::Encryption {
+		direction: match mode {
+			"publish" => MediaDirection::Send,
+			_ => MediaDirection::Receive,
+		},
+		..caller
+	});
 	let addr = server.local_addr();
 	let stream_id = format!("#!::r=encrypted,m={mode}");
 	let handshakes = async {
@@ -1147,12 +1154,7 @@ async fn handshake_with(
 					None => panic!("the listener stopped"),
 				}
 			},
-			crate::srt::call(
-				&crate::srt::Network::Host,
-				addr,
-				Some(stream_id.parse().unwrap()),
-				caller
-			),
+			try_call(dial(addr, Some(&stream_id), caller), LATENCY),
 		)
 	};
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -1167,8 +1169,8 @@ fn refusal(caller: std::io::Result<Connection>) -> RejectReason {
 		Err(err) => err,
 	};
 	assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
-	match err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()) {
-		Some(ConnectionReject::Rejected(reason)) => *reason,
+	match err.get_ref().and_then(|err| err.downcast_ref::<Reason>()) {
+		Some(Reason::Refused(reason)) => *reason,
 		other => panic!("not a rejection: {other:?}"),
 	}
 }
@@ -1211,7 +1213,7 @@ async fn a_publish_handshake_reads_no_media() {
 	let addr = server.local_addr();
 	let passphrase = PASSPHRASE.parse::<Passphrase>().unwrap();
 	let mut caller = encrypted(PASSPHRASE, KeySize::Unspecified);
-	caller.encryption.direction = MediaDirection::Send;
+	caller.direction = MediaDirection::Send;
 	let handshakes = async {
 		tokio::join!(
 			async {
@@ -1223,10 +1225,8 @@ async fn a_publish_handshake_reads_no_media() {
 					.await
 			},
 			async {
-				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
-				let mut caller = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller)
-					.await
-					.unwrap();
+				let dial = dial(addr, Some("#!::r=encrypted,m=publish"), Some(caller));
+				let mut caller = try_call(dial, LATENCY).await.unwrap();
 				for payload in [&b"first"[..], b"second"] {
 					caller
 						.send(kio::clock::now(), Bytes::from_static(payload))
@@ -1253,7 +1253,7 @@ async fn a_publish_handshake_reads_no_media() {
 async fn a_caller_without_the_passphrase_is_refused() {
 	let mut server = loopback().await;
 	for mode in MODES {
-		let (accepted, caller) = handshake(&mut server, mode, Some(PASSPHRASE), options(LATENCY)).await;
+		let (accepted, caller) = handshake(&mut server, mode, Some(PASSPHRASE), None).await;
 		assert_eq!(refused(accepted), Refused::Unencrypted, "m={mode}");
 		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 	}
@@ -1263,22 +1263,16 @@ async fn a_caller_without_the_passphrase_is_refused() {
 async fn published_serve_encryption_error_aborts_the_socket() {
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let (published, caller) = tokio::join!(
+	let (published, mut caller) = tokio::join!(
 		async {
 			let Some(Request::Publish(publish)) = server.accept().await else {
 				panic!("m=publish must create a publish request");
 			};
 			publish.handshake_encryption(None).await
 		},
-		crate::srt::call(
-			&crate::srt::Network::Host,
-			addr,
-			Some("#!::r=live,m=publish".parse().unwrap()),
-			options(LATENCY)
-		),
+		call(addr, "#!::r=live,m=publish", LATENCY),
 	);
 	let published = published.unwrap();
-	let mut caller = caller.unwrap();
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
 	import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
@@ -1295,22 +1289,16 @@ async fn published_serve_encryption_error_aborts_the_socket() {
 async fn played_serve_encryption_error_aborts_the_socket() {
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let (played, caller) = tokio::join!(
+	let (played, mut caller) = tokio::join!(
 		async {
 			let Some(Request::Play(play)) = server.accept().await else {
 				panic!("m=request must create a play request");
 			};
 			play.handshake_encryption(None).await
 		},
-		crate::srt::call(
-			&crate::srt::Network::Host,
-			addr,
-			Some("#!::r=live,m=request".parse().unwrap()),
-			options(LATENCY)
-		),
+		call(addr, "#!::r=live,m=request", LATENCY),
 	);
 	let played = played.unwrap();
-	let mut caller = caller.unwrap();
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let consumer = origin.consume();
 	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
@@ -1350,7 +1338,7 @@ async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
 		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 	}
 
-	let (accepted, caller) = handshake(&mut server, "request", None, options(LATENCY)).await;
+	let (accepted, caller) = handshake(&mut server, "request", None, None).await;
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plaintext caller connects");
 }
@@ -1400,8 +1388,8 @@ async fn accept_enforces_the_minimum_key_size() {
 
 	for (mode, direction) in MODES.into_iter().zip([MediaDirection::Send, MediaDirection::Receive]) {
 		let mut caller = encrypted(PASSPHRASE, KeySize::AES192);
-		caller.encryption.direction = direction;
-		let stream_id = format!("#!::r=live,m={mode}").parse().unwrap();
+		caller.direction = direction;
+		let stream_id = format!("#!::r=live,m={mode}");
 		let accept = async {
 			match server.accept().await.expect("a request") {
 				Request::Publish(publish) => {
@@ -1416,7 +1404,7 @@ async fn accept_enforces_the_minimum_key_size() {
 				}
 			}
 		};
-		let call = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller);
+		let call = try_call(dial(addr, Some(&stream_id), Some(caller)), LATENCY);
 		let (accepted, caller) = kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, call) })
 			.await
 			.expect("a refused caller was served");
@@ -1433,24 +1421,25 @@ async fn accept_enforces_the_minimum_key_size() {
 /// keeps serving the next caller.
 #[tokio::test]
 async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
-	use kodecs_srt::caller::{ConclusionStep, Connect, InductionStep};
-	use kodecs_srt::packet::Packet;
-	use kodecs_srt::settings::ConnInitSettings;
-
-	/// Send `datagram` to `to` and parse the listener's answer.
-	async fn exchange(socket: &tokio::net::UdpSocket, to: SocketAddr, datagram: &[u8]) -> Packet {
-		socket.send_to(datagram, to).await.unwrap();
+	/// Send the `caller`'s next datagram, with `extension` added, and hand it the listener's answer.
+	async fn exchange(socket: &tokio::net::UdpSocket, caller: &mut kodecs_srt::Connection, extension: &[u8]) {
+		let now = kodecs_srt::Instant::ZERO;
+		let mut datagram = Vec::new();
+		let transmit = caller
+			.poll_transmit(now, 0, 1, &mut datagram)
+			.expect("a handshake packet");
+		datagram.extend_from_slice(extension);
+		socket.send_to(&datagram, transmit.remote).await.unwrap();
 		let mut buffer = vec![0; 1500];
-		let (size, _) = kio::clock::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
+		let (size, from) = kio::clock::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
 			.await
 			.expect("the listener never answered")
 			.unwrap();
-		Packet::parse(&mut &buffer[..size], false).unwrap()
+		caller.handle(now, kodecs_srt::Received::new(from, None, &buffer[..size]));
 	}
 
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let now = kodecs_srt::Instant::ZERO;
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
 	let cases: [(u16, &[u8; 4], CoreRejectReason); 3] = [
@@ -1461,37 +1450,25 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 	for (extension, body, expected) in cases {
 		// Each caller from its own port: the listener remembers only two callers per address.
 		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
-		let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-		let connect = Connect::new(
-			addr,
-			socket.local_addr().unwrap().ip(),
-			settings,
-			Some(stream_id),
+		let mut caller = kodecs_srt::Connection::dial(
+			kodecs_srt::Instant::ZERO,
+			dial(addr, Some("#!::r=feature,m=publish"), None),
+			&options(LATENCY).unwrap(),
 			&mut rand::rng(),
 		);
-		let (connect, (induction, _)) = connect.start();
-		let mut datagram = Vec::new();
-		induction.serialize(&mut datagram);
-		let answer = exchange(&socket, addr, &datagram).await;
-		let InductionStep::Concluding(connect, (conclusion, _)) = connect.handle_packet(Ok((answer, addr)), now) else {
-			panic!("the caller sent no conclusion");
-		};
-		datagram.clear();
-		conclusion.serialize(&mut datagram);
-		datagram.extend_from_slice(&extension.to_be_bytes());
-		datagram.extend_from_slice(&1u16.to_be_bytes()); // one word
-		datagram.extend_from_slice(body);
-		let answer = exchange(&socket, addr, &datagram).await;
-		match connect.handle_packet(Ok((answer, addr)), now) {
-			ConclusionStep::Rejected(ConnectionReject::Rejected(reason)) => {
-				assert_eq!(reason, RejectReason::Core(expected), "extension {extension}")
-			}
-			other => panic!("extension {extension} was not refused: {other:?}"),
-		}
+		exchange(&socket, &mut caller, &[]).await;
+		let mut block = extension.to_be_bytes().to_vec();
+		block.extend_from_slice(&1u16.to_be_bytes()); // one word
+		block.extend_from_slice(body);
+		exchange(&socket, &mut caller, &block).await;
+		assert_eq!(
+			caller.poll_event(),
+			Some(kodecs_srt::Event::Closed(Reason::Refused(RejectReason::Core(expected)))),
+			"extension {extension}"
+		);
 	}
 
-	let (accepted, caller) = handshake(&mut server, "publish", None, options(LATENCY)).await;
+	let (accepted, caller) = handshake(&mut server, "publish", None, None).await;
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plain caller connects");
 }
@@ -1593,10 +1570,10 @@ fn passthrough_over_srt_and_a_relay_is_verbatim() {
 		};
 		let bridge = async {
 			let latency = Duration::from_millis(300);
-			let mut player = crate::srt::call(&caller(3), player, None, options(latency))
+			let mut player = crate::srt::call(&caller(3), dial(player, None, None), options(latency).unwrap())
 				.await
 				.unwrap();
-			let mut encoder = crate::srt::call(&caller(4), encoder, None, options(latency))
+			let mut encoder = crate::srt::call(&caller(4), dial(encoder, None, None), options(latency).unwrap())
 				.await
 				.unwrap();
 			let mut clip = CLIP[..48 * 188].to_vec();
@@ -1791,8 +1768,8 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 	};
 	let dial = async {
 		for mode in ["request", "publish"] {
-			let id = format!("#!::r=live,m={mode}").parse().unwrap();
-			let refused = crate::srt::call(&crate::srt::Network::Host, addr, Some(id), options(LATENCY)).await;
+			let id = format!("#!::r=live,m={mode}");
+			let refused = try_call(dial(addr, Some(&id), None), LATENCY).await;
 			assert_eq!(refusal(refused), Reject::Forbidden.reason());
 			let _connected = call(addr, "", LATENCY).await;
 		}
@@ -2299,8 +2276,8 @@ fn ingest_until(
 					publish.accept(import).await
 				});
 				let (_, caller) = config(calling).into_parts();
-				let id = Some("#!::r=live,m=publish".parse().unwrap());
-				let sender = crate::srt::call(&caller, listening, id, options(LATENCY)).await;
+				let dial = dial(listening, Some("#!::r=live,m=publish"), None);
+				let sender = crate::srt::call(&caller, dial, options(LATENCY).unwrap()).await;
 				(ingest, sender.unwrap())
 			}
 			Dials::Puller => {
@@ -2369,6 +2346,9 @@ fn a_peer_shutdown_finishes_the_broadcast() {
 	}
 }
 
+/// How long kodecs-srt waits for a silent peer by default, as its `Config` documents.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A peer that goes silent has not ended the media, so once the idle timeout gives up on it the
 /// broadcast aborts rather than passing for a finished one.
 #[test]
@@ -2380,7 +2360,6 @@ fn a_silent_peer_aborts_the_broadcast() {
 		});
 		assert!(verdict.is_err(), "{dials:?}: silence passed for a clean end");
 		assert!(track.is_err(), "{dials:?}: the broadcast finished");
-		let idle = options(LATENCY).session.peer_idle_timeout;
-		assert!(took >= idle - LATENCY, "{dials:?}: gave up after only {took:?}");
+		assert!(took >= IDLE_TIMEOUT - LATENCY, "{dials:?}: gave up after only {took:?}");
 	}
 }

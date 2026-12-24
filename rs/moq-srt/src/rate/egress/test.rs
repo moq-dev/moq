@@ -270,15 +270,23 @@ fn repairs_leave_the_waiting_payload_its_credit() {
 	let mut counter = 0;
 	let group = unit(VIDEO, &mut counter, 14, true);
 	egress.push(at(0), group.slice(..7 * PACKET), false, at(0));
-	assert!(egress.credit.repair(700, at(0)));
+	egress.credit.repair(at(0), |_| 700);
 	egress.push(at(0), group.slice(7 * PACKET..), false, at(0));
 	let due = egress.due.expect("the second payload waits");
 	for ms in 0..due.saturating_duration_since(at(0)).as_millis() as u64 {
-		assert!(!egress.credit.repair(1, at(ms)), "a repair took the credit at {ms} ms");
+		egress.credit.repair(at(ms), |budget| {
+			assert_eq!(budget, 0, "a repair could take the credit at {ms} ms");
+			0
+		});
 	}
 	egress.settle(due);
 	assert_eq!(drain(&mut egress).len(), 2);
-	assert!(egress.credit.repair(100, due.saturating_add(Duration::from_millis(50))));
+	egress
+		.credit
+		.repair(due.saturating_add(Duration::from_millis(50)), |budget| {
+			assert!(budget >= 100, "only {budget} bytes to spare");
+			100
+		});
 }
 
 /// A passthrough group is skipped as a whole, but a unit in progress on another PID ends whole
