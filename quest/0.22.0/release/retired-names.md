@@ -26,9 +26,9 @@ doing nothing).
   released `moq-tokio` still finds the API it calls.
 - Not retired (decided 2026-11-16, maintainer, /quest-plan of the pre-cut
   audit, replacing the pointer this list planned for both):
-  - `moq-e2ee` is scheduled for deletion in
-    [delete-e2ee](/quest/0.22.0/delete-e2ee.md) (decided 2026-12-10, superseding
-    the deleted `e2ee-format.md`); don't publish a stub over it.
+  - `moq-e2ee` was deleted without a replacement in
+    [moq-dev/moq#13615](https://github.com/moq-dev/moq/pull/13615); its published versions
+    stay up, so don't publish a stub over it.
   - `libmoq` is the name the hand-written C API ships under at 0.22, so it
     gets no pointer at this cut. Its pointer at `moq-c` comes when the generated package
     publishes ([c-retire](/quest/0.24/c-retire.md)).

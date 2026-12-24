@@ -386,8 +386,6 @@ coroutines:
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-stats --no-deps --no-default-features
     run bash sh/rs/coroutines.sh moq-crypto -- --no-default-features --features provider
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-crypto --no-deps --no-default-features --features provider
-    run bash sh/rs/coroutines.sh moq-e2ee
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-e2ee --no-deps
     run bash sh/rs/coroutines.sh rs/moq-auth/Cargo.toml -- --no-default-features
     finish
 

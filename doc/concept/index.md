@@ -27,7 +27,7 @@ Subscribers pull. Nothing leaves a publisher until someone subscribes, relays me
 - **[Addressing by time](/concept/time-addressing)**: seeking, fetching single groups, and publishing clean timelines.
 - **[Identity and recovery](/concept/identity)**: stream identities, restarts vs failover, and on-demand workers.
 - **[Routing and federation](/concept/routing)**: relay path ranking, upstream links, and local-to-CDN federation.
-- **[hang](/concept/hang)**: media catalog, containers, captions, thumbnails, data tracks, and E2EE.
+- **[hang](/concept/hang)**: media catalog, containers, captions, thumbnails, and data tracks.
 - **[Archives](/concept/archives)**: recording broadcasts to object storage and serving them back.
 - **[Audio jitter](/concept/audio-jitter)**: automatic latency sizing and stall recovery.
 - **[Compressed tracks](/concept/compression)**: per-group DEFLATE compression for repetitive data.

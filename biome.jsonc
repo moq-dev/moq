@@ -165,7 +165,6 @@
 				"!js/auth/src/key.test.ts",
 				"!js/browser/src/gesture.test.ts",
 				"!js/clock/src/index.test.ts",
-				"!js/e2ee/src/e2ee.test.ts",
 				"!js/json/src/stream/codec.test.ts",
 				"!js/net/bench/forward.ts",
 				"!js/net/bench/initial-listing.ts",

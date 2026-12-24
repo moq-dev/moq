@@ -206,10 +206,10 @@ case "$1" in
     # unified build and audio-capture, and rust-standalone's targets that each need a
     # build of their own.
     rust-extra)
-        swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
+        swole extra -p moq-json -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
-            --bench protect --bench codec --bench table --bench allocations --bench window \
+            --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video --bench media_paths \
             --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include --bench catalog_limits \
             --bench crypto --bench frames --bench mux --bench dos \
@@ -248,7 +248,6 @@ case "$1" in
         javascript qmux-send just js qmux-send-bench
         javascript qmux-upload just js qmux-upload-bench
         javascript cmaf just js cmaf-bench
-        javascript e2ee just js e2ee-bench
         javascript json-stream just js json-stream-bench
         javascript signals just js signals-bench
         javascript json-codec just js json-codec-bench

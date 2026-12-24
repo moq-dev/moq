@@ -14,8 +14,8 @@ run the `release` branch's copy, which still passes it.
 
 1. Backport the workflow change to `release`, unless a cut already carried it.
    `release` still carries `moq-e2ee`, which has no trusted publisher and is
-   being [deleted](/quest/0.22.0/delete-e2ee.md), so set `publish = false` on
-   it in the same PR. Landing it starts a run that publishes nothing, so the
+   deleted from `main` ([moq-dev/moq#13615](https://github.com/moq-dev/moq/pull/13615)),
+   so set `publish = false` on it in the same PR. Landing it starts a run that publishes nothing, so the
    next release PR is the first real test.
 2. After that release, check that every version it published has
    `trustpub_data` set (`https://crates.io/api/v1/crates/<name>/versions`). If
@@ -40,4 +40,3 @@ authorized workflow.
 
 - [Replace release-plz with rust2-release](/quest/0.24/release-rust2.md) - replaces this quest once `kixel-ai/rust2` `m1/release` lands: whichever lands second carries the OIDC setup over (that quest deletes this one if it lands first)
 - [Cut an on-demand patch release](/quest/0.22.0/release/cut.md) - also brings `main`'s workflow to `release`
-- [Delete moq-e2ee](/quest/0.22.0/delete-e2ee.md) - removes the one published crate with no trusted publisher from `main`

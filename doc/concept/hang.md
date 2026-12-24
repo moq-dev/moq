@@ -1,6 +1,6 @@
 ---
 title: hang
-description: "The media layer: a WebCodecs-shaped catalog, timestamped containers, data tracks, and E2EE"
+description: "The media layer: a WebCodecs-shaped catalog, timestamped containers, and data tracks"
 ---
 
 # hang
@@ -96,10 +96,6 @@ Each media rendition specifies its frame layout in `container.kind`:
 ## Groups and keyframes
 
 Every video group begins with a keyframe (one GoP). That lets relays drop whole stale groups under congestion and lets new viewers join cleanly without broken references. Audio frames are independent; first-party encoders pack ~100 ms per group by default to keep stream count low.
-
-## Encryption
-
-[moq-e2ee](/draft/moq-e2ee) (experimental) encrypts groups, datagrams, and track names end-to-end so relays forward opaque ciphertext without ever holding content keys. Your application distributes credentials out of band; relays need zero configuration. Implementations live in `moq-e2ee` (Rust) and `@moq/e2ee` (JS).
 
 ## Your own format
 

@@ -58,9 +58,6 @@ bridge carries this moq-transport object state across the hop; peers that do not
 speak it do not carry this state. It costs a moq-lite track nothing: only a track a moq-transport
 publisher made carries the state, so the groups of any other cross the hop byte for
 byte.
-[moq-e2ee](https://doc.moq.dev/draft/moq-e2ee), published and experimental, is not a transport extension. It encrypts
-application payloads, so relays still forward named tracks they cannot read.
-See [Encryption](https://doc.moq.dev/concept/hang#encryption).
 
 ## Deliberate deviations
 

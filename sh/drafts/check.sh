@@ -11,9 +11,7 @@
 # what makes this a couple of seconds per draft rather than a minute.
 set -euo pipefail
 
-cd "$(git rev-parse --show-toplevel)"
-uv run --no-project python sh/js/install.py frozen
-cd drafts
+cd "$(git rev-parse --show-toplevel)/drafts"
 
 if grep -n "$(printf '\t')" draft-*.md; then
     echo "tabs render unpredictably in xml2rfc; indent with spaces" >&2
@@ -28,9 +26,4 @@ for f in draft-*.md; do
         exit 1
     }
     rm -f "${f%.md}.prepped.xml"
-done
-
-for f in moq-e2ee-*.ts; do
-    bun tsc --ignoreConfig --noEmit --skipLibCheck --target esnext --module esnext --moduleResolution bundler --allowImportingTsExtensions --types bun "$f"
-    bun "$f"
 done

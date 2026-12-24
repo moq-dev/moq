@@ -25,7 +25,7 @@ Carried over from the removed `tests` audit.
 
 [Weekly on 2026-12-20](https://github.com/moq-dev/moq/actions/runs/50650828222) at [the coverage revision](https://github.com/moq-dev/moq/commit/b0e333cfd6d800a5e647ff4bd24ba13d4a3f30df) passed both coverage jobs. [Nightly](https://github.com/moq-dev/moq/actions/runs/50628006375) passed the five Rust feature shards and audio devices. Line coverage to compare:
 
-- Rust: `moq-video` 66.9%, `moq-cli` 78.8%, `moq-e2ee` 85.4%, `moq-uring` 89.4%, `moq-ffi` 93.5%, `moq-net` 94.3%, `moq-relay` 95.5%, `libmoq` 96.0%, `kuic` 96.1%, `moq-mux` 97.7%, `moq-auth` 97.9%.
+- Rust: `moq-video` 66.9%, `moq-cli` 78.8%, `moq-uring` 89.4%, `moq-ffi` 93.5%, `moq-net` 94.3%, `moq-relay` 95.5%, `libmoq` 96.0%, `kuic` 96.1%, `moq-mux` 97.7%, `moq-auth` 97.9%.
 - JS: `ui` 6.9%, `common` 74.5%, `browser` 90.7%, `publish` 91.6%, `watch` 94.3%, `net` 97.2%. Check real browser coverage separately.
 
 Test cost belongs to [audit-cost](/quest/0.24/audit-cost.md).

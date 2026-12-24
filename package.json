@@ -41,7 +41,6 @@
 		"js/qmux",
 		"js/clock",
 		"js/auth",
-		"js/e2ee",
 		"js/json",
 		"js/stats",
 		"js/libav",

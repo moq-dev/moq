@@ -4417,25 +4417,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-e2ee"
-version = "0.0.30"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "hex",
- "kio",
- "moq-e2ee",
- "moq-net",
- "rind",
- "serde_json",
- "swole",
- "thiserror 2.0.21",
- "tokio",
- "workspace-hack",
- "zeroize",
-]
-
-[[package]]
 name = "moq-ffi"
 version = "0.22.4"
 dependencies = [

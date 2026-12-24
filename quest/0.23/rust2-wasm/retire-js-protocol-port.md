@@ -4,7 +4,7 @@
 
 Ship MoQ's Phase 1 TypeScript/npm protocol and model packages (`@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, `@moq/stats`) backed by one shared `.wasm` module via `rust2-ffi` `web/`, prove full parity across browsers and runtimes (`just test interop --all` and the browser suite), and retire the hand-written JS protocol/model port (`js/net`, `js/qmux`, `js/hang`, `js/json`, `js/msf`, `js/auth`, `js/stats`).
 
-Non-goals: retiring Phase 2 browser media/DOM/UI packages (`js/watch`, `js/publish`), retiring `js/clock` (`@moq/clock`, which `js/watch`, `js/publish`, `js/room`, `js/signals`, `js/video`, `js/browser`, and `js/common` still depend on until Phase 2), shipping `@moq/e2ee` (scheduled for deletion in [delete-e2ee](/quest/0.22.0/delete-e2ee.md)), introducing `wasm-bindgen`, or shipping a hand-written JS `u64` type.
+Non-goals: retiring Phase 2 browser media/DOM/UI packages (`js/watch`, `js/publish`), retiring `js/clock` (`@moq/clock`, which `js/watch`, `js/publish`, `js/room`, `js/signals`, `js/video`, `js/browser`, and `js/common` still depend on until Phase 2), introducing `wasm-bindgen`, or shipping a hand-written JS `u64` type.
 
 ## Plan
 
@@ -17,7 +17,6 @@ Implementation:
    - Preserve wire correctness across supported `moq-lite` and `moq-transport` versions, full-width 64-bit integer values (using `rust2`'s `u64`), explicit lifetime and cancellation behavior, and the existing public TypeScript interfaces where practical (proposing any necessary public API break separately and documenting consumer migration in `MIGRATE.md` and the PR's `## Impact` section).
 3. **Migrate in-repo consumers and docs:**
    - Update `js/watch`, `js/publish`, demos, and interop/smoke harnesses to consume the generated packages while keeping `@moq/clock` (`js/clock`) intact for remaining Phase 2 packages; update API docs, package READMEs, and `MIGRATE.md` for loading, deployment, and regeneration.
-   - Leave `rs/moq-e2ee` and private `js/e2ee` to [delete-e2ee](/quest/0.22.0/delete-e2ee.md) (do not port or publish `@moq/e2ee`).
 4. **Verify parity and retire the hand-written JS port:**
    - Run the browser test suite (Chromium and Firefox), `just test interop --all`, and `just check` against the generated packages.
    - Delete the hand-written JS protocol/model implementations (`js/{net,qmux,hang,json,msf,auth,stats}`), preserving shared browser and interop tests and updating workspace configs (`package.json`, `sh/dispatch.sh`, size/release workflows).
@@ -40,5 +39,4 @@ Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `
 
 ## Related
 
-- [Delete moq-e2ee, js/e2ee, and the E2EE draft](/quest/0.22.0/delete-e2ee.md) - may remove `moq-e2ee` and `js/e2ee` before this cutover runs
 - [Drop lite-01 through lite-04 in js/net](/quest/0.23/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires

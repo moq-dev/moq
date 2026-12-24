@@ -22,7 +22,6 @@ default-members = [
     "rs/moq-bench",
     "rs/moq-cli",
     "rs/moq-crypto",
-    "rs/moq-e2ee",
     # "rs/moq-ffi",   # requires Python/maturin
     # "rs/moq-gst",   # requires GStreamer
     "rs/moq-hls",
@@ -259,7 +258,6 @@ web-transport-trait = "0.5"
 wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
-zeroize = { version = "1", features = ["derive"] }
 
 [profile.dev]
 # With full DWARF, a debug `libmoq_ffi.a` measured 619 MiB. Line tables keep

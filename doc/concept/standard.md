@@ -12,7 +12,7 @@ The [IETF MoQ working group](https://datatracker.ietf.org/group/moq/about/) is s
 | [moq-transport](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/) | IETF pub/sub protocol | Drafts 18, 20, and 22 by default (draft 23 opt-in); [moq-lite](/concept/moq-lite) is a forward-compatible subset. |
 | [MSF](https://datatracker.ietf.org/doc/draft-ietf-moq-msf/) | IETF media catalog | Read and written; selected automatically for broadcasts ending in `.msf`. |
 | [LOC](https://datatracker.ietf.org/doc/draft-ietf-moq-loc/) | IETF low-overhead frame container | Supported as a `hang` container kind (`container=loc`). |
-| [moq-lite](/draft/moq-lite), [hang](/draft/moq-hang), [moq-e2ee](/draft/moq-e2ee), etc. | Project Internet-Drafts | Normative wire specs for this repo, published from [`drafts/`](https://github.com/moq-dev/moq/tree/main/drafts). |
+| [moq-lite](/draft/moq-lite), [hang](/draft/moq-hang), etc. | Project Internet-Drafts | Normative wire specs for this repo, published from [`drafts/`](https://github.com/moq-dev/moq/tree/main/drafts). |
 
 ## moq-transport interoperability
 

@@ -15,11 +15,6 @@ use moq_net::origin::RouteOptions;
 // items
 @@ rs/moq-archive/README.md#1
 broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
-@@ rs/moq-e2ee/README.md#1
-origin: moq_net::origin::Producer, kid: u64, secret: [u8; 32], context: Vec<u8>
-use anyhow::Context;
-use moq_net::origin::RouteOptions;
-use moq_e2ee::{credential, Credential, Profile, broadcast};
 @@ rs/moq-rtmp/README.md#1
 origin: moq_net::origin::Producer
 async fn authorize(_: &str, _: &str) -> anyhow::Result<moq_net::Path> { todo!() }

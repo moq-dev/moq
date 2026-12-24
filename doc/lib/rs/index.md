@@ -23,7 +23,6 @@ The Rust crates are the reference implementation of MoQ (MSRV: Rust 1.96+; macOS
 | [`moq-json`](/lib/rs/moq-json) | JSON tracks: snapshots with merge-patch deltas, append streams, sliding windows. |
 | [`moq-auth`](/lib/rs/moq-auth) | Relay auth contract, JWT signing/verification, and embeddable auth server. |
 | [`moq-stats`](https://docs.rs/moq-stats) | Publish and consume relay traffic telemetry tracks. |
-| [`moq-e2ee`](https://docs.rs/moq-e2ee) | Experimental end-to-end encryption ([moq-e2ee](/draft/moq-e2ee)). |
 | [`moq-msf`](https://docs.rs/moq-msf) | IETF MSF catalog support. |
 | [`moq-hls`](https://docs.rs/moq-hls), [`moq-rtmp`](https://docs.rs/moq-rtmp), [`moq-srt`](https://docs.rs/moq-srt), [`moq-rtsp`](https://docs.rs/moq-rtsp), [`moq-webrtc`](https://docs.rs/moq-webrtc) | Embeddable [protocol gateways](/bin/#gateways). |
 | [`moq-relay`](/bin/relay/), [`moq-cli`](/bin/cli) | Embeddable relay server and CLI router. |

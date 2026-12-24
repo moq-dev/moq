@@ -200,16 +200,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-e2ee" = rec {
-      packageId = "moq-e2ee";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-e2ee";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-ffi" = rec {
       packageId = "moq-ffi";
       build = internal.buildRustCrateWithFeatures {
@@ -19314,103 +19304,6 @@ rec {
           "tls"
           "watch"
         ];
-      };
-      "moq-e2ee" = rec {
-        crateName = "moq-e2ee";
-        version = "0.0.30";
-        edition = "2024";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-e2ee;
-        };
-        libName = "moq_e2ee";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "base64";
-            packageId = "base64 0.23.1";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-          }
-          {
-            name = "rind";
-            packageId = "rind";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "zeroize";
-            packageId = "zeroize";
-            features = [ "derive" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "hex";
-            packageId = "hex";
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [
-              "manual"
-              "runtime"
-            ];
-          }
-          {
-            name = "moq-e2ee";
-            packageId = "moq-e2ee";
-            features = [ "async" ];
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-            features = [ "async" ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "swole";
-            packageId = "swole";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "macros"
-              "rt"
-              "sync"
-              "test-util"
-              "time"
-            ];
-          }
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-          "async" = [ "kio/async" ];
-        };
-        resolvedDefaultFeatures = [ "async" ];
       };
       "moq-ffi" = rec {
         crateName = "moq-ffi";

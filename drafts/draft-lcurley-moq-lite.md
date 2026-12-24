@@ -1095,7 +1095,7 @@ moq-lite relies on the underlying transport (QUIC/WebTransport TLS 1.3 or QMux o
 - **Redirection**: recipients MUST validate `GOAWAY` URIs against local policy and re-authenticate migrated sessions independently.
 - **Routing trust & privacy**: `Node ID`s are declared, not proven; exchange routes only with peers trusted for the whole tree (scoped peers exchange claims only). Route Paths expose mesh topology between routing nodes; non-routing peers see only cost, priority, and domain-boundary `Chain` Relays.
 - **Resource exhaustion**: implementations SHOULD bound concurrent streams, announce matches, routes, cached groups, and work triggered beneath broad claims, closing abusive peers with `TOO_MANY_REQUESTS` and relying on QUIC flow control and expiration.
-- **Datagrams & payloads**: unknown `Subscribe ID` datagrams MUST be dropped silently. Frame payloads are opaque; end-to-end confidentiality requires an application layer such as `moq-e2ee`.
+- **Datagrams & payloads**: unknown `Subscribe ID` datagrams MUST be dropped silently. Frame payloads are opaque; end-to-end confidentiality requires an application layer.
 
 
 # IANA Considerations

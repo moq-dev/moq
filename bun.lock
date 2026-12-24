@@ -201,18 +201,6 @@
         "vite": "^8.4.5",
       },
     },
-    "js/e2ee": {
-      "name": "@moq/e2ee",
-      "version": "0.0.0",
-      "dependencies": {
-        "@moq/net": "workspace:^",
-      },
-      "devDependencies": {
-        "@moq/clock": "workspace:^",
-        "@types/bun": "^1.5.0",
-        "typescript": "7.1.2",
-      },
-    },
     "js/hang": {
       "name": "@moq/hang",
       "version": "0.22.1",
@@ -855,8 +843,6 @@
     "@moq/demo-relay-free": ["@moq/demo-relay-free@workspace:demo/relay-free"],
 
     "@moq/drain-test": ["@moq/drain-test@workspace:test/drain"],
-
-    "@moq/e2ee": ["@moq/e2ee@workspace:js/e2ee"],
 
     "@moq/hang": ["@moq/hang@workspace:js/hang"],
 

@@ -1,3 +1,0 @@
-[test]
-# A test fails on a host-clock read or timer unless it installs Manual or calls hostTime().
-preload = ["../clock/src/preload.ts"]

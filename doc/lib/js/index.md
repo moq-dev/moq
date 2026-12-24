@@ -26,7 +26,6 @@ Start with the [web components](#web-components) for media playback or publishin
 | [`@moq/libav`](/lib/js/api/libav) | Opus/AAC WebCodecs fallback loaded automatically where `AudioDecoder` is missing (LGPL-2.1+). |
 | [`@moq/msf`](/lib/js/api/msf) | IETF MSF catalog support. |
 | [`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) | Configure a user's local OBS Studio for MoQ from a web page. |
-| [`@moq/e2ee`](https://github.com/moq-dev/moq/tree/main/js/e2ee) | Experimental end-to-end encryption (workspace-only). |
 
 ## Web components
 

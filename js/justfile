@@ -185,11 +185,6 @@ audio-warmup-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun watch/bench/warmup.ts
 
-# Sweep E2EE frame size against writes in flight through the WebCrypto pump.
-e2ee-bench:
-    uv run --no-project python ../sh/js/install.py frozen
-    bun e2ee/bench/pump.ts
-
 # Sweep audio renditions x raw retention through native WebCodecs in Chromium.
 raw-audio-bench:
     uv run --no-project python ../sh/js/install.py frozen

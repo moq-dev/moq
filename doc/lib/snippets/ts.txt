@@ -42,9 +42,6 @@ declare const player: Watch.Player;
 declare const keyString: string;
 @@ js/auth/README.md#3
 declare const key: import("@moq/auth").Key, token: string;
-@@ js/e2ee/README.md#1
-declare const context: Uint8Array, kid: number, secret: Uint8Array, frame: Uint8Array;
-declare const origin: import("@moq/net").Origin.Producer;
 @@ js/json/README.md#1
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2

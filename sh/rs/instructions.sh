@@ -60,7 +60,6 @@ targets=(
     "kio tasks" "kio waiter"
     "moq-audio bus"
     "moq-auth jwt"
-    "moq-e2ee protect"
     "moq-json allocations" "moq-json codec" "moq-json table" "moq-json window"
     "moq-mux catalog" "moq-mux containers" "moq-mux decode_clock" "moq-mux export" "moq-mux jitter"
     "moq-mux media_paths" "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
