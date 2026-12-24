@@ -18,6 +18,7 @@ use crate::{
 };
 
 type Send = <memory::Session as Session>::SendStream;
+type Recv = <memory::Session as Session>::RecvStream;
 
 fn noop() -> kio::Waiter {
 	kio::Waiter::noop()
@@ -55,6 +56,28 @@ fn once(peer: &memory::Session, typ: u64, msg: &impl Message) {
 	let mut stream = open(peer, typ);
 	send(&mut stream, msg);
 	stream.finish().unwrap();
+}
+
+/// Open an Auth Stream for `credential`.
+fn ask(peer: &memory::Session, credential: Option<bytes::Bytes>) -> (Send, Recv) {
+	let Poll::Ready(Ok((mut stream, recv))) = peer.poll_open_bi(&noop(), Default::default()) else {
+		panic!("streams are free");
+	};
+	let mut out = Encoder::default();
+	out.varint(wire::stream::AUTH);
+	write(&mut stream, &out.into_inner());
+	send(&mut stream, &wire::Auth { credential });
+	(stream, recv)
+}
+
+fn granting(grant: Grant) -> wire::AuthReply {
+	wire::AuthReply::Ok {
+		publish: grant.publish,
+		subscribe: grant.subscribe,
+		dial: grant.dial,
+		accept: grant.accept,
+		expires: None,
+	}
 }
 
 fn path(path: &str) -> Path {
@@ -161,17 +184,7 @@ impl Victim {
 		let Poll::Ready(Ok((mut auth, _))) = self.peer.poll_accept_bi(&noop()) else {
 			panic!("the link asks what its credential earns");
 		};
-		let all = Grant::all();
-		send(
-			&mut auth,
-			&wire::AuthReply::Ok {
-				publish: all.publish,
-				subscribe: all.subscribe,
-				dial: all.dial,
-				accept: all.accept,
-				expires: None,
-			},
-		);
+		send(&mut auth, &granting(Grant::all()));
 		// The stream stays open as long as the grant stands.
 		std::mem::forget(auth);
 		self
@@ -492,24 +505,14 @@ fn a_grant_racing_the_auth_streams_is_told() {
 		config.grant = None;
 		config
 	});
-	let auth = |credential| {
-		let Poll::Ready(Ok((mut send, recv))) = victim.peer.poll_open_bi(&noop(), Default::default()) else {
-			panic!("streams are free");
-		};
-		let mut out = Encoder::default();
-		out.varint(wire::stream::AUTH);
-		write(&mut send, &out.into_inner());
-		self::send(&mut send, &wire::Auth { credential });
-		(send, recv)
-	};
 	// Asked about first, so the driver is past it when the second one's arrival wakes the racer.
-	let (_send, mut asked) = auth(None);
+	let (_send, mut asked) = ask(&victim.peer, None);
 	victim.driver.poll(victim.now, &noop()).unwrap();
 	assert!(asked.poll_read_chunk(&noop(), usize::MAX).is_pending());
 
 	let racer = kio::Waiter::new(std::sync::Arc::new(Racer(victim.link.clone())).into());
 	assert!(victim.link.poll_auth(&racer).is_pending());
-	let _other = auth(Some(b"other".to_vec().into()));
+	let _other = ask(&victim.peer, Some(b"other".to_vec().into()));
 	victim.driver.poll(victim.now, &noop()).unwrap();
 	assert_eq!(victim.link.issued(), Grant::all());
 	assert!(asked.poll_read_chunk(&noop(), usize::MAX).is_ready());
@@ -527,24 +530,7 @@ fn a_long_auth_stream_yields() {
 		|at: usize| Grant::default().with_dial(crate::Prefixes::from(at.to_string().parse::<crate::Prefix>().unwrap()));
 	const GRANTS: usize = 10_000;
 	for at in 0..GRANTS {
-		let Grant {
-			publish,
-			subscribe,
-			dial,
-			accept,
-			..
-		} = grant(at);
-		let expires = None;
-		send(
-			&mut auth,
-			&wire::AuthReply::Ok {
-				publish,
-				subscribe,
-				dial,
-				accept,
-				expires,
-			},
-		);
+		send(&mut auth, &granting(grant(at)));
 	}
 	victim.driver.poll(victim.now, &noop()).unwrap();
 	assert_ne!(victim.link.granted(), grant(GRANTS - 1));
@@ -552,6 +538,100 @@ fn a_long_auth_stream_yields() {
 		victim.driver.poll(victim.now, &noop()).unwrap();
 	}
 	assert_eq!(victim.link.granted(), grant(GRANTS - 1));
+}
+
+/// The peer ending its side of an Auth Stream ends what it granted there, and only that. One it
+/// never answered on earned nothing.
+#[test]
+fn an_auth_stream_the_peer_ends_grants_nothing_more() {
+	let grant = |at: &str| Grant::default().with_dial(crate::Prefixes::from(at.parse::<crate::Prefix>().unwrap()));
+	for answered in [true, false] {
+		for reset in [true, false] {
+			let mut victim = Victim::new(wire::Setup::default(), |config| config);
+			let accept = |victim: &mut Victim| {
+				victim.poll().unwrap();
+				let Poll::Ready(Ok((auth, _))) = victim.peer.poll_accept_bi(&noop()) else {
+					panic!("the link presents a credential");
+				};
+				auth
+			};
+			let mut own = accept(&mut victim);
+			send(&mut own, &granting(grant("own")));
+			let presented = victim.link.present(Credential::new(b"x".to_vec()).unwrap());
+			let mut auth = accept(&mut victim);
+			let verdict =
+				|last: Option<&Verdict>| presented.poll_verdict(&noop(), last).map(|verdict| verdict.unwrap());
+			if answered {
+				send(&mut auth, &granting(grant("x")));
+				victim.poll().unwrap();
+				assert_eq!(verdict(None), Poll::Ready(Verdict::Granted(grant("x"))));
+				assert_eq!(victim.link.granted(), Grant::union(&[grant("own"), grant("x")]));
+			}
+			match reset {
+				true => auth.reset(0),
+				false => auth.finish().unwrap(),
+			}
+			victim.poll().unwrap();
+			let refusal = match answered {
+				true => Refusal::new(CloseCode::UNAUTHORIZED, "ended"),
+				false => Refusal::new(CloseCode::NOT_SUPPORTED, "no answer"),
+			};
+			assert_eq!(verdict(None), Poll::Ready(Verdict::Refused(refusal)));
+			assert_eq!(victim.link.granted(), grant("own"));
+			assert!(victim.link.poll_closed(&noop()).is_pending());
+		}
+	}
+}
+
+/// The peer ending its side of the connection's own Auth Stream still hears how its grant
+/// changes, until it stops the other side too.
+#[test]
+fn the_connections_grant_outlives_the_peers_side() {
+	for reset in [true, false] {
+		let mut victim = Victim::new(wire::Setup::default(), |config| config);
+		let (mut asking, answers) = ask(&victim.peer, None);
+		let mut answers = Reader::<memory::Session>::new(answers);
+		victim.poll().unwrap();
+		match reset {
+			true => asking.reset(0),
+			false => asking.finish().unwrap(),
+		}
+		victim.poll().unwrap();
+		let mut next = || match answers.poll_message::<wire::AuthReply>(&noop()) {
+			Poll::Ready(recv) => Poll::Ready(recv.optional().unwrap()),
+			Poll::Pending => Poll::Pending,
+		};
+		assert_eq!(next(), Poll::Ready(Some(granting(Grant::all()))));
+		assert_eq!(next(), Poll::Pending);
+		assert_eq!(victim.link.issued(), Grant::all());
+
+		victim.link.grant(Grant::default());
+		victim.poll().unwrap();
+		assert_eq!(next(), Poll::Ready(Some(granting(Grant::default()))));
+		assert_eq!(next(), Poll::Pending);
+
+		victim.link.refuse(Refusal::new(CloseCode::UNAUTHORIZED, "no more"));
+		victim.poll().unwrap();
+		assert!(matches!(next(), Poll::Ready(Some(wire::AuthReply::Error { .. }))));
+		assert_eq!(next(), Poll::Ready(None));
+	}
+}
+
+/// Auth Streams for the connection's own grant take no room once the peer let go of both sides.
+#[test]
+fn auth_streams_over_both_ways_are_forgotten() {
+	let mut victim = Victim::new(wire::Setup::default(), |mut config| {
+		config.limits.credentials = 1;
+		config
+	});
+	for _ in 0..8 {
+		let (mut asking, mut answers) = ask(&victim.peer, None);
+		victim.poll().unwrap();
+		asking.finish().unwrap();
+		answers.stop(0);
+		victim.poll().unwrap();
+	}
+	assert_eq!(victim.link.issued(), Grant::all());
 }
 
 /// A claim made once the peer's grant lapsed is never told, even when the driver finds both at

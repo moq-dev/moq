@@ -155,9 +155,10 @@ Each endpoint opens one of those in its first flight.
 - The acceptor answers with `AUTH_OK`, and again whenever the grant changes, each replacing the last.
   It widens what it allows before it sends one.
 - `AUTH_ERROR` followed by a FIN refuses the credential, or revokes its grant, for good.
-  A stream reset before any answer counts as `AUTH_ERROR(NOT_SUPPORTED)`.
+  A stream the acceptor closes or resets before any answer counts as `AUTH_ERROR(NOT_SUPPORTED)`.
+- The acceptor closing or resetting its side after `AUTH_OK`, without an `AUTH_ERROR`, ends the grant too.
 - The opener withdraws a credential by closing or resetting its side.
-  The connection's own keeps its grant.
+  The connection's own keeps its grant, and the acceptor keeps its side open for as long as that stands.
 - The acceptor ends a grant itself once `Expires` passes, with `AUTH_ERROR(EXPIRED_CREDENTIAL)`.
 
 A second `AUTH` on a stream is a `PROTOCOL_VIOLATION`.
