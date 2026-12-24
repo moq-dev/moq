@@ -27,9 +27,13 @@ export class Slot<Config = unknown> {
 	/**
 	 * End the open group of `track` whole, since it is about to end for good. Set by the producer
 	 * writing it. While its codec still holds frames of that group, returns a promise settled once they
-	 * are written and the group ended, or the codec failed and left it open.
+	 * are written and the group ended, or the codec failed and the group is left to reset.
+	 *
+	 * With `taken`, only the producer is leaving: the track stays open for another to continue, so a
+	 * break is marked after the group. Aborting it says another did, which ends the group at once, at
+	 * the last frame written.
 	 */
-	drain?: (track: Moq.Track.Producer) => Promise<void> | undefined;
+	drain?: (track: Moq.Track.Producer, taken?: AbortSignal) => Promise<void> | undefined;
 
 	/** Retire an unlisted replacement superseded by another config or owner. */
 	discard(): void {
@@ -70,6 +74,8 @@ export type Entry = {
 	owner?: Rendition<unknown>;
 	// What the registration's producer keeps for this ID.
 	readonly slot: Slot;
+	// Set while the codec of a producer that left still holds frames for `track`.
+	leaving?: { taken: AbortController; drained: Promise<void> };
 };
 
 /** @internal What the catalog lists for a rendition: its kind and its config's media identity. */
@@ -201,26 +207,76 @@ export class Publication {
 		}
 	}
 
+	/**
+	 * The producer of `id` is leaving. Its track stays open for a later registration to continue, once
+	 * the frames its codec still holds are written.
+	 */
+	leave(id: string): void {
+		const entry = this.#entries.get(id);
+		if (!entry) return;
+		const { slot, track } = entry;
+		slot.discard();
+		if (slot.outgoing && slot.outgoing !== track) void end(slot.outgoing, slot.drain?.(slot.outgoing));
+		if (!track) return;
+		const taken = new AbortController();
+		const drained = slot.drain?.(track, taken.signal);
+		if (!drained) return;
+		const leaving = {
+			taken,
+			drained: bounded(drained).then((late) => {
+				if (entry.leaving !== leaving) return;
+				entry.leaving = undefined;
+				if (late) retire(track);
+			}),
+		};
+		entry.leaving = leaving;
+	}
+
+	/** Another producer registered `id`, so nothing of the last one's may land on the track any more. */
+	take(id: string): void {
+		const entry = this.#entries.get(id);
+		const leaving = entry?.leaving;
+		if (!leaving) return;
+		entry.leaving = undefined;
+		leaving.taken.abort();
+	}
+
 	/** End every track, after the frames its codec still holds. */
 	close(): void {
-		for (const { slot, track } of this.#entries.values()) {
+		for (const { slot, track, leaving } of this.#entries.values()) {
 			slot.prepare = undefined;
 			slot.discard();
-			for (const ending of new Set([slot.outgoing, track])) if (ending) void end(slot, ending);
+			for (const ending of new Set([slot.outgoing, track])) {
+				if (!ending) continue;
+				void end(ending, (ending === track ? leaving?.drained : undefined) ?? slot.drain?.(ending));
+			}
 		}
 	}
 }
 
-// End `track`, whose open group its producer ends whole first. Closing the track resets a group left
-// open, which is what one missing frames must read as.
-async function end(slot: Slot, track: Moq.Track.Producer): Promise<void> {
-	const drained = slot.drain?.(track);
-	if (drained !== undefined) {
-		// No player waits longer than this for a frame, so neither does the end behind a stuck codec.
-		const timeout = new AbortController();
-		await race([drained, sleep(Container.DELAY_MAX, { signal: timeout.signal, ref: false }).catch(() => {})]);
-		timeout.abort();
-	}
+// Wait for `drained`, returning whether it took too long. No player waits longer than this for a
+// frame, so neither does the end behind a stuck codec.
+async function bounded(drained: Promise<void>): Promise<boolean> {
+	const timeout = new AbortController();
+	const late = await race([
+		drained.then(() => false),
+		sleep(Container.DELAY_MAX, { signal: timeout.signal, ref: false }).then(
+			() => true,
+			() => false,
+		),
+	]);
+	timeout.abort();
+	return late;
+}
+
+// End `track` for good, once its producer ended its open group whole.
+async function end(track: Moq.Track.Producer, drained: Promise<void> | undefined): Promise<void> {
+	if (drained !== undefined) await bounded(drained);
+	retire(track);
+}
+
+/** @internal End `track` now. A group left open resets, which is what one missing frames must read as. */
+export function retire(track: Moq.Track.Producer): void {
 	track.finish();
 	track.close();
 }

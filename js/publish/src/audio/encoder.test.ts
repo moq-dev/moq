@@ -627,7 +627,10 @@ for (const codec of ["opus", "aac"] as const) {
 	});
 }
 
-test("an encoder closed along with its broadcast still delivers what its codec holds", async () => {
+test.each([
+	["broadcast", "encoder"],
+	["encoder", "broadcast"],
+] as const)("closing the %s and then the %s delivers what the codec holds", async (first, second) => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = 2;
 	using env = await switching();
@@ -636,14 +639,195 @@ test("an encoder closed along with its broadcast still delivers what its codec h
 	const group = await env.listener.recvGroup();
 	if (!group) throw new Error("expected the open group");
 
-	env.broadcast.close();
-	env.encoder.close();
+	env[first].close();
+	env[second].close();
 	await settle();
 
 	expect(await timestamps(group)).toEqual([0, 20_000, 40_000]);
-	expect(group.end).toBe(60_000n);
+	expect(group.closed.peek()).toBeNull();
+	// An encoder leaving first can't tell the track ends too, so it marks a break a tick before the end.
+	expect(group.end).toBe(first === "encoder" ? 59_999n : 60_000n);
+	expect(await env.listener.finished()).toBeDefined();
 	expect(codec.state).toBe("closed");
 	expect(env.encoder.out.error.peek()).toBeUndefined();
+});
+
+for (const codec of ["opus", "aac"] as const) {
+	test.each([0, 2])(`closing the encoder alone ends the open group whole (${codec}, codec lag %p)`, async (lag) => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.LAG = lag;
+		using env = await switching(codec);
+		await env.push(3);
+		const [running] = FakeAudioEncoder.instances;
+		const group = await env.listener.recvGroup();
+		if (!group) throw new Error("expected the open group");
+
+		env.encoder.close();
+		await settle();
+
+		const frame = ((codec === "aac" ? 1024 : 960) * 1_000_000) / 48_000;
+		expect(await timestamps(group)).toEqual([0, 1, 2].map((i) => Math.round(i * frame)));
+		expect(group.closed.peek()).toBeNull();
+		// The break is marked a tick before the audio ends, and the track stays for another encoder.
+		const end = BigInt(Math.round(3 * frame)) - 1n;
+		expect(group.end).toBe(end);
+		expect((await env.listener.recvGroup())?.start).toBe(end);
+		expect(env.listener.closed.peek()).toBeUndefined();
+		expect(running.state).toBe("closed");
+	});
+}
+
+test("closing an encoder draining an AAC break keeps the track open", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await switching("aac");
+	await env.push(3);
+	const group = await env.listener.recvGroup();
+	if (!group) throw new Error("expected the open group");
+	const [codec] = FakeAudioEncoder.instances;
+	const flush = codec.flush.bind(codec);
+	const gate = Promise.withResolvers<void>();
+	codec.flush = async () => {
+		await gate.promise;
+		await flush();
+	};
+
+	env.encoder.muted.set(true);
+	await settle();
+	env.encoder.close();
+	gate.resolve();
+	await settle(10);
+	expect(await timestamps(group)).toEqual([0, 21_333, 42_667]);
+	expect(group.end).toBe(63_999n);
+	expect(env.listener.closed.peek()).toBeUndefined();
+});
+
+test("an encoder replaced while its codec holds frames ends its group at the last one written", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await switching();
+	await env.push(3);
+	const [codec] = FakeAudioEncoder.instances;
+	const group = await env.listener.recvGroup();
+	if (!group) throw new Error("expected the open group");
+
+	// A stuck codec is the reason to replace one, so the replacement never waits for it.
+	codec.flush = () => new Promise<void>(() => {});
+	env.encoder.close();
+	await settle();
+	expect(group.closed.peek()).toBeUndefined();
+
+	FakeAudioEncoder.LAG = 0;
+	const feed = new Feed();
+	const replacement = new Encoder("audio", { broadcast: env.broadcast, capture: fakeCapture(feed) as never });
+	try {
+		await settle();
+		expect(codec.state).toBe("closed");
+		expect(await timestamps(group)).toEqual([0]);
+		expect(group.end).toBe(19_999n);
+		await feed.push({ timestamp: Duration.millis(100), channels: [new Float32Array(960)] });
+		await feed.drain();
+		await settle();
+		// On the same track.
+		expect((await env.listener.recvGroup())?.start).toBe(100_000n);
+
+		await clock.advance(Container.DELAY_MAX);
+		await settle();
+		expect(env.listener.closed.peek()).toBeUndefined();
+	} finally {
+		replacement.close();
+	}
+});
+
+test.each([
+	["fails", ["encoder"]],
+	["never answers", ["encoder"]],
+	["fails", ["encoder", "broadcast"]],
+	["never answers", ["encoder", "broadcast"]],
+] as const)("a codec holding frames that %s when closing the %p resets the open group", async (outcome, order) => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await switching();
+	await env.push(3);
+	const [codec] = FakeAudioEncoder.instances;
+	const group = await env.listener.recvGroup();
+	if (!group) throw new Error("expected the open group");
+	codec.flush = () => (outcome === "fails" ? Promise.reject(new Error("flush")) : new Promise<void>(() => {}));
+
+	for (const target of order) env[target].close();
+	await settle();
+	if (outcome === "never answers") {
+		expect(group.closed.peek()).toBeUndefined();
+		await clock.advance(Container.DELAY_MAX);
+		await settle();
+	}
+	expect(group.closed.peek()).toBeInstanceOf(Error);
+	expect(group.end).toBeUndefined();
+	expect(codec.state).toBe("closed");
+	if (order.length > 1) return;
+
+	// The track went with it, so another encoder starts a fresh one.
+	const replacement = new Encoder("audio", { broadcast: env.broadcast, capture: fakeCapture(new Feed()) as never });
+	try {
+		await settle(20);
+		expect(replacement.out.catalog.peek()).toBeDefined();
+		expect(replacement.out.error.peek()).toBeUndefined();
+		const demand = env.broadcast.out.active.peek()?.track("audio/1").subscribe(within(1000));
+		await settle();
+		expect(demand?.closed.peek()).toBeUndefined();
+		expect(replacement.out.active.peek()).toBe(true);
+		demand?.close();
+	} finally {
+		replacement.close();
+	}
+});
+
+test.each([false, true])(
+	"closing the encoder mid-switch ends the outgoing group whole (listed: %p)",
+	async (listed) => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.LAG = 2;
+		using env = await switching();
+		await env.push(3);
+		const group = await env.listener.recvGroup();
+		if (!group) throw new Error("expected the open group");
+		// Holding every packet keeps the replacement out of the catalog.
+		FakeAudioEncoder.LAG = listed ? 0 : 100;
+		env.channels(2);
+		await env.push(1);
+		expect(env.encoder.out.catalog.peek()?.numberOfChannels).toBe(Catalog.u53(listed ? 2 : 1));
+		if (listed) {
+			FakeAudioEncoder.LAG = 2;
+			await env.push(1);
+		}
+		const [outgoing] = FakeAudioEncoder.instances;
+		const flush = spyOn(outgoing, "flush");
+
+		env.encoder.close();
+		await settle();
+		expect(flush).toHaveBeenCalled();
+		expect(await timestamps(group)).toEqual([0, 20_000, 40_000, 60_000, ...(listed ? [80_000] : [])]);
+		// Once the catalog lists the replacement, the outgoing track ends for good.
+		expect(group.end).toBe(listed ? 100_000n : 79_999n);
+		expect(env.listener.closed.peek() === undefined).toBe(!listed);
+		expect(outgoing.state).toBe("closed");
+	},
+);
+
+// A bitrate keeps the track, so nothing drains the codec it replaces.
+test("a codec rebuilt while it holds frames ends the group at the last one written", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await switching();
+	await env.push(4);
+	const group = await env.listener.recvGroup();
+	if (!group) throw new Error("expected the open group");
+
+	env.encoder.config.set({ codec: { mime: "opus", bitrate: 24_000 } });
+	await settle(20);
+	expect(FakeAudioEncoder.instances).toHaveLength(2);
+	expect(await timestamps(group)).toEqual([0, 20_000]);
+	expect(group.end).toBe(39_999n);
 });
 
 test("a rename delivers what the codec holds to the old broadcast, and only the rest to the new one", async () => {
@@ -879,10 +1063,7 @@ async function setup(codec?: Codec, join?: Duration) {
 		stats: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
-		close: () => {
-			track.finish();
-			track.close();
-		},
+		close: () => {},
 	};
 
 	const feed = new Feed();
@@ -919,11 +1100,11 @@ async function setup(codec?: Codec, join?: Duration) {
 	};
 }
 
-// The encoder outlives a demand gap, so chunks it held when demand disappeared surface after the
-// resume. Written after the marker, they would put pre-gap media on the live edge, and a rounding
+// The encoder outlives a gap in its track, so chunks it held when the track went away surface after the
+// resume. The marker can't wait for them, so it bounds what was written. Written after it, they would put pre-gap media on the live edge, and a rounding
 // step below the marker aborts every subscriber. The resumed chunks have to carry the capture clock,
 // not the encoder's gap-blind one, or they trail the next gap's marker and are dropped as pre-gap.
-test("an on-demand gap marks where submitted audio ends and drops the chunks held across it", async () => {
+test("a lost track marks where its written audio ends and drops the chunks held across it", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = 2;
 	using env = await setup();
@@ -957,7 +1138,7 @@ test("an on-demand gap marks where submitted audio ends and drops the chunks hel
 	expect(written).toEqual([
 		[18_700, 1],
 		[38_700, 1],
-		[98_699, 0],
+		[58_699, 0],
 		[138_700, 1],
 		[158_700, 1],
 	]);
@@ -1337,12 +1518,11 @@ test("audio resumed after a multi-second mute carries its capture timestamps", a
 	expect(FakeAudioEncoder.probes).toHaveLength(1);
 });
 
-// Closing tears down the subscription and the pipeline, which both end the epoch; cleanups run
-// last-in, first-out, so the marker lands once and before the rendition closes the track.
-test("closing with a subscriber attached marks the end once before the track closes", async () => {
+// Closing tears down the subscription and the pipeline, which both end the epoch.
+test("closing with a subscriber attached marks the end once", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using env = await setup();
-	const { encoder, track, feed, written } = env;
+	const { encoder, feed, written } = env;
 
 	for (let i = 0; i < 4; i++) {
 		await feed.push({ timestamp: Duration.micros(20_000 + i * 20_000), channels: [new Float32Array(960)] });
@@ -1358,7 +1538,6 @@ test("closing with a subscriber attached marks the end once before the track clo
 		[80_000, 1],
 		[99_999, 0],
 	]);
-	expect(track.closed.peek()).toBeDefined();
 });
 
 // A push that completes several frames is still one continuous stream, so it must not break the

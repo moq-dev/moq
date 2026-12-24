@@ -305,7 +305,9 @@ export class Broadcast {
 		if (this.#renditions.peek().has(name)) {
 			throw new Error(`rendition already registered: ${name}`);
 		}
-		this.#publication.peek()?.check(name, kind);
+		const publication = this.#publication.peek();
+		publication?.check(name, kind);
+		publication?.take(name);
 
 		const handle = {
 			track: new Signal<Moq.Track.Producer | undefined>(undefined),
@@ -325,7 +327,7 @@ export class Broadcast {
 		const handle = this.#handles.get(name);
 		if (handle) {
 			// The network track stays with the broadcast, so registering the name again continues it.
-			handle.slot.peek()?.discard();
+			this.#publication.peek()?.leave(name);
 			handle.track.set(undefined);
 			handle.slot.set(undefined);
 			this.#handles.delete(name);

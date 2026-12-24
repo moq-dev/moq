@@ -472,8 +472,9 @@ export class Encoder {
 		// Set once the track is about to end, settled once the teardown below wrote what the codec held.
 		let closing: PromiseWithResolvers<void> | undefined;
 		const slot = slots.peek();
-		const drain: Slot["drain"] = (ending) => {
-			if (ending !== track) return;
+		const drain: Slot["drain"] = (ending, taken) => {
+			// Leaving the track to another encoder ends the group at the last frame written, below.
+			if (ending !== track || taken) return;
 			closing ??= Promise.withResolvers();
 			return closing.promise;
 		};

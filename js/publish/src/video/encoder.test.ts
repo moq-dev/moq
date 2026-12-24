@@ -2001,6 +2001,68 @@ for (const [name, order] of [
 	}
 }
 
+// The broadcast lives on, so the group ends right after the last picture written, never past one the
+// codec still held.
+for (const stop of ["close", "demand gap"] as const) {
+	test(`a ${stop} with a frame still in the codec ends the group at the last one written`, async () => {
+		using recording = await installRecording();
+		const onDemand = new Signal<"all" | "retain">("retain");
+		const broadcast = new Broadcast({
+			origin: new Moq.Origin.Producer(),
+			name: Moq.Path.from("alone.hang"),
+			thumbnail: false,
+			onDemand,
+		});
+		const encoder = new Encoder("video", { enabled: true, capture: recording.capture as never, broadcast });
+		let viewer: Moq.Track.Subscriber | undefined;
+		let encode: ReturnType<typeof spyOn<RecordingVideoEncoder, "encode">> | undefined;
+		try {
+			await settle();
+			viewer = broadcast.out.active
+				.peek()
+				?.track("video")
+				.subscribe({ ranges: [{}] });
+			await settle();
+			await recording.send(0);
+			await recording.send(100);
+			let group = await viewer?.recvGroup();
+			if (!group) throw new Error("expected the open group");
+			encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(() => {});
+			await recording.send(200);
+			expect(encode).toHaveBeenCalledTimes(1);
+
+			if (stop === "close") encoder.close();
+			else {
+				viewer?.close();
+				onDemand.set("all");
+			}
+			await settle();
+			if (stop === "demand gap") {
+				viewer = broadcast.out.active
+					.peek()
+					?.track("video")
+					.subscribe({ ranges: [{ start: 0n }] });
+				// The break's marker is delivered first.
+				do group = await viewer?.recvGroup();
+				while (group && group.start !== 0n);
+				if (!group) throw new Error("expected the ended group");
+			}
+			for (const at of [0, 100_000]) {
+				const frame = await group.readFrame();
+				expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(at);
+			}
+			expect(await group.readFrame()).toBeUndefined();
+			expect(group.end).toBe(100_001n);
+		} finally {
+			viewer?.close();
+			encoder.close();
+			broadcast.close();
+			encode?.mockRestore();
+			await settle();
+		}
+	});
+}
+
 test("disabling along with the broadcast ends on the last picture, not a black one", async () => {
 	using recording = await installRecording();
 	const enabled = new Signal(true);

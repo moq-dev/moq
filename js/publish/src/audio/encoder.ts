@@ -17,7 +17,7 @@ import {
 } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
-import { identity, Slot } from "../publication.ts";
+import { identity, retire, Slot } from "../publication.ts";
 import type { AudioFrame, Capture, Format } from "./capture.ts";
 import { Gain } from "./gain.ts";
 import { Gate } from "./gate.ts";
@@ -232,7 +232,7 @@ type Pipeline = {
 	// Encoding stopped: end the open group where the submitted audio ends, keeping the timeline.
 	stop(): void;
 	// End `track`, if this writes it, as {@link Slot.drain} does.
-	drainTrack(track: Moq.Track.Producer): Promise<void> | undefined;
+	drainTrack(track: Moq.Track.Producer, taken?: AbortSignal): Promise<void> | undefined;
 	// Keep encoding onto the current track past the config that built this, until the scope closes.
 	detach(): { scope: Effect; sink: Sink };
 };
@@ -244,13 +244,13 @@ type Live = {
 	producer: Container.Legacy.Producer;
 	start?: Duration;
 	end?: Duration;
-	// Set once the track is about to end: what the codec still owes it is written past `floor`, and no
-	// break is marked on it.
+	// Set once the track is about to end, or its encoder to leave it: what the codec still owes it is
+	// written past `floor`, and only the end of that marks a break on it.
 	closing?: { floor?: Duration };
 };
 
-// A track ending once the codec wrote what it owes it.
-type Closing = { live: Live; done: () => void };
+// A track ending, or with `taken` left for another encoder, once the codec wrote what it owes it.
+type Closing = { live: Live; taken?: AbortSignal; done: () => void };
 
 // Where a pipeline's chunks go.
 type Sink = {
@@ -578,14 +578,15 @@ export class Encoder {
 		if (!broadcast) return;
 
 		const rendition = broadcast.audio(this.name);
-		effect.cleanup(() => rendition.close());
 		// How far apart groups start, which the broadcast declares as the catalog's join interval when
 		// nothing longer, such as a video GOP, sits beside it.
 		effect.proxy(rendition.join, this.#spacing);
 		effect.proxy(this.#slot, rendition.slot);
 		effect.cleanup(() => this.#slot.set(undefined));
 		effect.watch(rendition.slot, (slot) => {
-			if (slot) slot.drain = (track) => this.#outgoing?.drain(track) ?? this.#pipeline?.drainTrack(track);
+			if (!slot) return;
+			slot.drain = (track, taken) =>
+				this.#outgoing?.drain(track, taken) ?? this.#pipeline?.drainTrack(track, taken);
 		});
 
 		// Publish the resolved config; undefined (no capture) drops it from the catalog.
@@ -709,6 +710,9 @@ export class Encoder {
 				effect.cleanup(() => reservation?.close());
 			});
 		});
+
+		// Last, so it runs first: the broadcast drains the codec, which the cleanups above close.
+		effect.cleanup(() => rendition.close());
 	}
 
 	// Derive the encoder config from the captured format and the codec. Re-runs whenever either changes, so a
@@ -931,10 +935,11 @@ export class Encoder {
 		return opus;
 	}
 
-	// End the epoch with a discontinuity marker (see Container.Legacy.Producer.discontinuity) at `end`,
-	// by default where the submitted media ends, so a subscriber that stays across the break, or joins
-	// during it, doesn't read the audio before it as live. A marker at or below the newest one is
-	// already covered by it.
+	// End the epoch, whose submitted media ends at `end`, with a discontinuity marker (see
+	// Container.Legacy.Producer.discontinuity), so a subscriber that stays across the break, or joins
+	// during it, doesn't read the audio before it as live. The marker and the group before it end where
+	// the newest chunk written does, since a codec cut short still holds the rest of what was
+	// submitted. A marker at or below the newest one is already covered by it.
 	#cut(sink = this.#sink, end = sink.next): void {
 		if (end === undefined) return;
 		if (sink.next?.le(end)) sink.next = undefined;
@@ -943,8 +948,8 @@ export class Encoder {
 		// it stays off the next track.
 		sink.floor = end;
 		const live = sink.live.peek();
-		if (!live || live.closing || live.track.closed.peek() !== undefined) return;
-		live.producer.discontinuity(end);
+		if (!live?.end || live.closing || live.track.closed.peek() !== undefined) return;
+		live.producer.discontinuity(live.end);
 		live.start = undefined;
 	}
 
@@ -1035,6 +1040,14 @@ export class Encoder {
 				)[] = [];
 				// The tracks ending behind what the codec owes them, oldest first.
 				const closing: Closing[] = [];
+				// End a closing track's group at the last chunk it carries.
+				const finish = ({ live, taken, done }: Closing) => {
+					if (live.end && live.track.closed.peek() === undefined) {
+						if (taken) live.producer.discontinuity(live.end);
+						else this.#endGroup(live, live.end);
+					}
+					done();
+				};
 				// Allow a default group's worth of short packets and enough inputs for codec lookahead
 				// (AAC can prime over four packets) plus a burst of capture. Count from admission through
 				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
@@ -1053,8 +1066,7 @@ export class Encoder {
 						else if ("close" in next) this.#endGroup(sink.live.peek(), next.close);
 						else {
 							closing.shift();
-							if (next.live.end) this.#endGroup(next.live, next.live.end);
-							next.done();
+							finish(next);
 						}
 					}
 				};
@@ -1123,7 +1135,16 @@ export class Encoder {
 						if (!aborted.aborted) abort(err);
 					},
 				});
-				// A fatal error already closed the codec, and closing it twice throws.
+				// Close the codec, and with it every track still waiting on it: whole, or reset for the
+				// chunks it is missing.
+				const conclude = (whole: boolean) => {
+					// A fatal error already closed the codec, and closing it twice throws.
+					if (encoder.state !== "closed") encoder.close();
+					for (const ending of closing.splice(0)) {
+						if (!whole) retire(ending.live.track);
+						finish(ending);
+					}
+				};
 				effect.cleanup(() => {
 					void (async () => {
 						// Closing the codec drops what it owes, so a closing track gets that first. The
@@ -1131,8 +1152,7 @@ export class Encoder {
 						const last = closing.at(-1);
 						if (last && encoder.state === "configured")
 							await race([encoder.flush().catch(() => {}), last.live.track.closed]);
-						if (encoder.state !== "closed") encoder.close();
-						for (const { done } of closing) done();
+						conclude(!owed.length);
 					})();
 				});
 
@@ -1377,15 +1397,20 @@ export class Encoder {
 						if (contiguous === undefined) return;
 						send({ close: contiguous });
 					},
-					drainTrack: (track) => {
+					drainTrack: (track, taken) => {
 						const live = sink.live.peek();
 						if (live?.track !== track) return;
 						live.closing ??= { floor: sink.floor };
 						const { promise, resolve: done } = Promise.withResolvers<void>();
-						const ending = { live, done };
+						const ending = { live, taken, done };
 						closing.push(ending);
 						send(ending);
-						return closing.includes(ending) ? promise : undefined;
+						if (!closing.includes(ending)) return;
+						// The encoder is leaving, so nothing else needs the codec either.
+						taken?.addEventListener("abort", () => {
+							if (closing.includes(ending)) conclude(true);
+						});
+						return promise;
 					},
 					detach: () => {
 						sink = { ...sink, live: new Signal(sink.live.peek()) };
