@@ -232,6 +232,8 @@ fn a_worker_answers_the_flows_it_receives() {
 #[test]
 fn a_flood_overflows_alone() {
 	const FLOOD: usize = 20_000;
+	/// Far below the receive pool's 256 buffers, with room for the session's own datagrams.
+	const BURST: usize = 64;
 
 	tokio_side("flood", || async {
 		let demux = Demux::default();
@@ -240,22 +242,19 @@ fn a_flood_overflows_alone() {
 		let conn = echo_client(group.addr).await;
 		let payload = vec![7; 64 * 1024];
 
-		let flood = async {
-			let peer = peer(group.addr).await;
-			let mut media = [0; 1200];
-			media[..RTP.len()].copy_from_slice(RTP);
-			let kinds: [&[u8]; 4] = [&media, QUERY, &[5; 1200], &[0x80]];
-			for i in 0..FLOOD {
-				peer.send(kinds[i % kinds.len()]).await.expect("send");
+		let flooding = peer(group.addr).await;
+		let flooder = flooding.local_addr().expect("addr");
+		let mut media = [0; 1200];
+		media[..RTP.len()].copy_from_slice(RTP);
+		let kinds: [&[u8]; 4] = [&media, QUERY, &[5; 1200], &[0x80]];
+		for sent in (0..FLOOD).step_by(BURST) {
+			for i in sent..FLOOD.min(sent + BURST) {
+				flooding.send(kinds[i % kinds.len()]).await.expect("send");
 			}
-			peer.local_addr().expect("addr")
-		};
-		let session = async {
-			for _ in 0..32 {
-				echoed(&conn, &payload).await;
-			}
-		};
-		let (flooder, ()) = tokio::join!(flood, session);
+			// The echo queues behind the burst on the worker's one socket, so its return means the
+			// worker took the burst: a sender outrunning the worker cannot fill the pool.
+			echoed(&conn, &payload).await;
+		}
 
 		let counters = demux.counters();
 		assert!(counters.get(Discard::Overflow) > 0, "the flood fit");
@@ -276,7 +275,7 @@ fn a_flood_overflows_alone() {
 			held += datagram.data.len();
 		}
 		assert!(held <= 1 << 20, "the flood held {held} bytes");
-		// The kernel's receive queue is the only place left to lose a packet.
+		// No burst fills the pool, so only a datagram keeping its receive buffer could exhaust it.
 		assert_eq!(group.metrics[0].snapshot().rx_exhausted, 0);
 	});
 }
