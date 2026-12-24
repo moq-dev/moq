@@ -1,35 +1,41 @@
-# [S] Rust releases publish through OIDC
+# [XS] Rust releases publish through OIDC
 
 ## Goal
 
-`release-rs.yml` publishes crates with crates.io trusted publishing through
-release-plz's native OIDC support, and the long-lived `CARGO_REGISTRY_TOKEN`
-secret is removed and revoked.
+A release from the `release` branch publishes every crate through crates.io
+trusted publishing, and the long-lived `CARGO_REGISTRY_TOKEN` is deleted from
+the `publish` Environment and revoked on crates.io.
 
 ## Plan
 
-Moved to m2 on 2026-11-05 (/quest-unblock) behind the cut's first publishes. All published crates now have crates.io trusted publishers configured for `moq-dev/moq`, workflow `release-rs.yml`, and environment `publish`.
+`main`'s `release-rs.yml` already publishes without the token
+([moq-dev/moq#13564](https://github.com/moq-dev/moq/pull/13564)), but releases
+run the `release` branch's copy, which still passes it.
 
+1. Backport the workflow change to `release`, unless a cut already carried it.
+   Landing it starts a run that publishes nothing, so the next release PR is
+   the first real test.
+2. After that release, check that every version it published has
+   `trustpub_data` set (`https://crates.io/api/v1/crates/<name>/versions`). If
+   it failed for any reason but the 30-minute token expiry (rerun the job for
+   that), revert the backport: the secret still works.
+3. Only then ask the maintainer to approve deleting the secret and revoking the
+   token on crates.io. Neither can be undone.
 
-Moved from m2 to m1 on 2026-10-29 (maintainer): after
-[moq-dev/moq#7166](https://github.com/moq-dev/moq/pull/7166) moved publish
-secrets into the `publish` Environment, `CARGO_REGISTRY_TOKEN` is the
-remaining long-lived registry token where npm and PyPI already use OIDC.
+Checked 2026-12-24 as a crate owner: 31 of the 32 published crates name
+`moq-dev/moq`, `release-rs.yml` and environment `publish`. `moq-e2ee` has no
+trusted publisher. `moq-watch`, not on `release` yet, has never been published;
+[the next cut](/quest/0.22.0/release/cut.md) waits on that.
 
-Decided 2026-10-22 from the repository improvement audit. release-plz (0.3.172
-in the dev shell) exchanges the GitHub OIDC token itself, so no separate
-authentication Action is needed.
+This removes a reusable credential; it does not protect against a compromised
+authorized workflow.
 
-- Grant the publishing job `id-token: write` and drop `CARGO_REGISTRY_TOKEN`
-  from its environment. Keep the existing release guards. A job-level
-  `permissions` block replaces the workflow's `contents: write` and
-  `pull-requests: write`, which release-plz needs for tags, releases, and
-  PRs, so add `id-token: write` beside them or repeat all three.
-- Verify on the next approved release that every crate published, then delete
-  the repository secret and revoke the token on crates.io.
-- This removes a reusable credential; it does not protect against a
-  compromised authorized workflow.
+## Waiting
+
+- Maintainer (action): add a trusted publisher to `moq-e2ee` on crates.io (repository `moq-dev/moq`, workflow `release-rs.yml`, environment `publish`). Check: `https://crates.io/crates/moq-e2ee/settings` lists it
+- moq-dev/moq: the security backport [moq-dev/moq#13484](https://github.com/moq-dev/moq/pull/13484) merges and the release PR after it publishes, so the switch cannot delay those fixes. Check: `kio` and `moq-e2ee` versions newer than `0.7.3` and `0.0.31` are on crates.io
 
 ## Related
 
 - [Replace release-plz with rust2-release](/quest/0.24/release-rust2.md) - replaces this quest once `kixel-ai/rust2` `m1/release` lands: whichever lands second carries the OIDC setup over (that quest deletes this one if it lands first)
+- [Cut an on-demand patch release](/quest/0.22.0/release/cut.md) - also brings `main`'s workflow to `release`

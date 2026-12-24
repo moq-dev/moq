@@ -88,11 +88,13 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
 
+      # With no CARGO_REGISTRY_TOKEN set, release-plz trades this job's OIDC token
+      # for a crates.io one. Each crate's trusted publisher names this workflow
+      # file and the `publish` Environment, so renaming either breaks publishing.
       - name: Release
         run: nix develop .#rs --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       # release-plz updates only the workspace lockfile. Refresh the Nix plan
       # and standalone path dependencies before the release queue checks them.

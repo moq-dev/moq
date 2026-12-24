@@ -62,9 +62,8 @@ before executing it.
   --since-minor` fails when a minor has no `libmoq` release.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
 - List every package the cut publishes that its registry does not have yet.
-  New crates first-publish through release-plz on `release` with the
-  `CARGO_REGISTRY_TOKEN` secret (confirm it still exists before the cut) and
-  get their trusted publisher afterward. Claim each new npm package with a
+  Claim each new crate and add its trusted publisher before the cut, as
+  [Releases](/RELEASE.md#releases) describes. Claim each new npm package with a
   `0.0.0` placeholder publish, then create its trusted publisher (`npm trust
   github @moq/<name> --file release-js.yml --repository moq-dev/moq
   --environment npm --allow-publish --allow-stage-publish`) no more than about
