@@ -322,23 +322,9 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 	}
 }
 
-async function check(c: Case): Promise<void> {
-	const wrong: string[] = [];
-	const wantArrived = (c.join?.arrived ?? c.ordered)
-		.filter((item) => item.startsWith("group") || item === "end")
-		.sort();
-	for (const links of [0, 1, 2]) {
-		for (const warm of [false, true]) {
-			const [early, ordered, arrived] = await read(c, links, warm);
-			const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
-			if (!same(early, c.early) || !same(ordered, c.ordered) || !same(arrived, wantArrived)) {
-				wrong.push(
-					`${links} links, warm ${warm}: early ${JSON.stringify(early)}, ordered ${JSON.stringify(ordered)}, arrived ${JSON.stringify(arrived)}`,
-				);
-			}
-		}
-	}
-	expect(wrong, `${c.name}: want early ${JSON.stringify(c.early)}, ordered ${JSON.stringify(c.ordered)}`).toEqual([]);
+async function check(c: Case, links: number, warm: boolean): Promise<void> {
+	const arrived = (c.join?.arrived ?? c.ordered).filter((item) => item.startsWith("group") || item === "end").sort();
+	expect(await read(c, links, warm)).toEqual([c.early, c.ordered, arrived]);
 }
 
 function fillDrops(drops: number, joined: boolean): Case {
@@ -647,10 +633,15 @@ const cases: Case[] = [
 	},
 ];
 
+// A test per path, so the longest case stays far below Bun's timeout on a busy host.
 for (const c of cases) {
-	test(`publisher accounting: ${c.name}`, async () => {
-		await check(c);
-	});
+	for (const links of [0, 1, 2]) {
+		for (const warm of [false, true]) {
+			test(`publisher accounting: ${c.name} (${links} links, ${warm ? "warm" : "cold"})`, async () => {
+				await check(c, links, warm);
+			});
+		}
+	}
 }
 
 // A track that finished and closed before the pool expired its only group: a late read through any
