@@ -570,8 +570,8 @@ fn hold(
 		// start, its wait would size this future for the session's whole life.
 		let (result, reported) = loop {
 			tokio::select! {
-				// A close withdraws every in-band credential in the same step, so the lease
-				// can end with it; the close is the cause, not a revocation.
+				// A close withdraws every in-band credential too, so the lease can end with
+				// it; the close is the cause, not a revocation.
 				biased;
 				closed = session.closed() => {
 					let reported = lease.reported();
@@ -590,7 +590,20 @@ fn hold(
 						}
 						auth::Ended::Close(why) => {
 							tracing::info!(?why, "lease ended, closing session");
-							session.abort(why.error());
+							let ours = why.error();
+							session.abort(ours.clone());
+							// A close withdraws every credential before the session reports it, so
+							// `Dropped` is that close unless the session ended by the abort above:
+							// then the peer withdrew its last credential.
+							if why.reason == moq_auth::lease::Reason::Dropped {
+								let closed = session.closed().await;
+								let reason = session::reason(&closed);
+								if reason != session::reason(&ours) {
+									let reported = lease.reported();
+									lease.close(reason, session.bytes());
+									break (Err(closed.into()), reported);
+								}
+							}
 							why
 						}
 					};
@@ -674,6 +687,9 @@ async fn nudged(registration: &Option<crate::session::Registration>) {
 #[cfg(test)]
 #[path = "../tests/integration/logs.rs"]
 pub(crate) mod logs;
+
+#[cfg(test)]
+mod close_tests;
 
 #[cfg(test)]
 mod drain_tests;

@@ -2061,6 +2061,24 @@ mod tests {
 		}
 	}
 
+	/// A peer that withdraws its last credential without closing is closed by the relay.
+	#[tokio::test(start_paused = true)]
+	async fn a_withdrawn_last_credential_closes_the_session_as_dropped() {
+		let clock = manual();
+		let (owner, _registry, client, session, lease, token) =
+			renewed(&clock, lease::Consumer::fixed(grant("a", 3000))).await;
+		drop(token);
+		crate::connection::supervise(session, lease, crate::shutdown::Observer::disabled().serve(), None)
+			.await
+			.expect("the relay closed the session");
+		assert_eq!(owner.closed().await.0, lease::Reason::Dropped);
+		let closed = client.closed().await;
+		assert!(
+			matches!(closed, moq_net::Error::Session(SessionError::Unauthorized)),
+			"{closed:?}"
+		);
+	}
+
 	/// A verdict the decider gave before the transport closed outranks the close that
 	/// withdrew its credential.
 	#[tokio::test(start_paused = true)]
