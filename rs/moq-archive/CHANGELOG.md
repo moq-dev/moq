@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.31](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.30...moq-archive-v0.0.31) - 2026-12-24
+
+### Fixed
+
+- *(archive)* end a completed recording's unfinished tracks cleanly
+
 ### Fixed
 
 - A completed archive's track recorded without an end ends cleanly just past its newest stored group again, rather than dropping there as 0.0.30 did, so a player plays out what is stored and then reports the end.

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.4...moq-relay-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(auth): judge a client certificate chain once, at the handshake (backport #13205)
+- *(auth)* judge a client certificate chain once, at the handshake (backport #13205)
+
+### Other
+
+- *(relay)* measure viewer progress after the uplink route returns (backport #12719)
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.3...moq-relay-v0.22.4) - 2026-12-20
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.32](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.31...moq-e2ee-v0.0.32) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
 ## [0.0.31](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.30...moq-e2ee-v0.0.31) - 2026-12-20
 
 ### Fixed

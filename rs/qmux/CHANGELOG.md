@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/moq-dev/moq/compare/qmux-v0.8.4...qmux-v0.8.5) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-crypto, kuic
+
 ## [0.8.4](https://github.com/moq-dev/moq/compare/qmux-v0.8.3...qmux-v0.8.4) - 2026-12-20
 
 ### Fixed
