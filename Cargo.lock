@@ -3618,9 +3618,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcb6d070dd0390efe9039ca41231c9802d09cda4178c12612795dad8f975cca3"
+checksum = "92e62d9c71925806f4bec004ef54b096f2c63354a94dd151ce7b4173c54da613"
 dependencies = [
  "thiserror 2.0.21",
 ]

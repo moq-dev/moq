@@ -15716,9 +15716,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.2.0";
+        version = "0.2.1";
         edition = "2024";
-        sha256 = "18ycfpwxinlm4xhi530plk6hjbc0r4qi594w0glyz403vmqd1dmw";
+        sha256 = "04x69p2p6hbvrr8x2kd9ahrwdwlnn1afy160pvs0cn4jf6f2vrlj";
         libName = "kodecs_opus";
         dependencies = [
           {
