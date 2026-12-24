@@ -82,7 +82,9 @@ for (const protocol of ["lite", "ietf"] as const) {
 				}
 				// A lite subscription opens its SUBSCRIBE alongside its TRACK.
 				const opened = protocol === "lite" ? 2 : 1;
-				expect(transport.options).toEqual(Array.from({ length: opened }, () => ({ waitUntilAvailable: true })));
+				expect(transport.options).toEqual(
+					Array.from({ length: opened }, () => ({ waitUntilAvailable: false })),
+				);
 			} finally {
 				track.close();
 				broadcast.close();
@@ -165,7 +167,7 @@ for (const operation of ["info", "fetch"] as const) {
 				// A fetch opens its FETCH stream alongside the TRACK stream.
 				const opened = transport.options as { sendOrder?: number; waitUntilAvailable: boolean }[];
 				expect(opened).toHaveLength(operation === "info" ? 1 : 2);
-				for (const open of opened) expect(open.waitUntilAvailable).toBe(true);
+				for (const open of opened) expect(open.waitUntilAvailable).toBe(false);
 			} finally {
 				subscriber.close();
 				installed.close();
@@ -197,7 +199,7 @@ for (const protocol of ["lite", "ietf"] as const) {
 					await clock.advance(Duration.ZERO);
 					expect(transport.written).not.toEqual([]);
 				}
-				expect(transport.options).toEqual([{ waitUntilAvailable: true }]);
+				expect(transport.options).toEqual([{ waitUntilAvailable: false }]);
 			} finally {
 				announced.close();
 				if (subscriber instanceof LiteSubscriber) subscriber.close();
@@ -283,7 +285,7 @@ test("lite-07: a subscription fails once stream credit stops returning", async (
 		transport.release();
 		await clock.advance(Duration.ZERO);
 		expect(transport.written).toEqual([]);
-		expect(transport.options).toEqual([{ waitUntilAvailable: true }, { waitUntilAvailable: true }]);
+		expect(transport.options).toEqual([{ waitUntilAvailable: false }, { waitUntilAvailable: false }]);
 	} finally {
 		track.close();
 		broadcast.close();

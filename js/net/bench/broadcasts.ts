@@ -17,6 +17,7 @@ import { createMockTransportPair } from "../src/mock.ts";
 import { Producer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
 import { Readers } from "../src/stream.ts";
+import { fakeTransport } from "../src/transport.test-util.ts";
 import { wireOf } from "../src/wire.ts";
 
 // Keep protocol diagnostics out of the measured CSV on stdout.
@@ -157,9 +158,9 @@ for (const pinned of [false, true]) {
 
 // Grant updates touch every live fetch, with pattern lookup as the independent table axis. The peer
 // never answers, so each fetch stays in setup, holding its grant watch.
-const quic = {
+const quic = fakeTransport({
 	createBidirectionalStream: async () => ({ readable: new ReadableStream(), writable: new WritableStream() }),
-} as unknown as WebTransport;
+});
 console.log("auth,prefixes,fetches,grant_update_us");
 for (const prefixCount of [8, 32, 128]) {
 	for (const fetchCount of [1, 8, 32]) {

@@ -17,6 +17,7 @@ import { Version } from "./ietf/version.ts";
 import { Version as Lite } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { acceptBudget, type Cursor, Reader, Readers, Stream, type StreamVersion, Writer } from "./stream.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 import { TimeoutError } from "./util/timeout.ts";
 import { U64 } from "./util/u64.ts";
 import { Budget } from "./util/yield.ts";
@@ -650,13 +651,13 @@ function creditTransport() {
 			streams.push("writable" in made ? (made.writable as object) : made);
 			return made;
 		};
-	const quic = {
+	const quic = fakeTransport({
 		createUnidirectionalStream: create(() => new WritableStream<Uint8Array>()),
 		createBidirectionalStream: create(() => ({
 			readable: new ReadableStream<Uint8Array>(),
 			writable: new WritableStream<Uint8Array>(),
 		})),
-	} as unknown as WebTransport;
+	});
 	const grant = async (streams = 1) => {
 		for (let i = 0; i < streams; i++) pending.shift()?.();
 		await yieldNow();
@@ -796,20 +797,19 @@ test("tryOpen rethrows a rejected cancel", async () => {
 });
 
 test("a failed create fails an open rather than leaving it waiting", async () => {
-	const quic = {
+	const quic = fakeTransport({
+		closed: Promise.reject(new Error("session closed")),
 		createUnidirectionalStream: async () => {
 			throw new Error("session closed");
 		},
-	} as unknown as WebTransport;
+	});
 	await expect(Writer.open(quic, { version: QUIC })).rejects.toThrow("session closed");
 });
 
 // A subscription hands the same `cancel` to every group it opens, so each open must not leave a
 // reaction behind on it for the life of the subscription.
 test("tryOpen shares one reaction on a cancel reused across opens", async () => {
-	const quic = {
-		createUnidirectionalStream: async () => new WritableStream<Uint8Array>(),
-	} as unknown as WebTransport;
+	const quic = fakeTransport({ createUnidirectionalStream: async () => new WritableStream<Uint8Array>() });
 
 	const cancel = new Promise<void>(() => {});
 	const reactions = spyOn(cancel, "then");
@@ -819,9 +819,9 @@ test("tryOpen shares one reaction on a cancel reused across opens", async () => 
 	expect(reactions).toHaveBeenCalledTimes(1);
 });
 
-test("opens ask the transport to wait for a stream slot at their send order", async () => {
+test("opens ask the transport for a stream at their send order, to refuse them without credit", async () => {
 	const options: unknown[] = [];
-	const quic = {
+	const quic = fakeTransport({
 		createBidirectionalStream: async (opts?: unknown) => {
 			options.push(opts);
 			return { readable: new ReadableStream<Uint8Array>(), writable: new WritableStream<Uint8Array>() };
@@ -830,12 +830,12 @@ test("opens ask the transport to wait for a stream slot at their send order", as
 			options.push(opts);
 			return new WritableStream<Uint8Array>();
 		},
-	} as unknown as WebTransport;
+	});
 
 	await Stream.open(quic, { sendOrder: 7, version: QUIC });
 	await Writer.open(quic, { version: QUIC });
 
-	expect(options).toEqual([{ sendOrder: 7, waitUntilAvailable: true }, { waitUntilAvailable: true }]);
+	expect(options).toEqual([{ sendOrder: 7, waitUntilAvailable: false }, { waitUntilAvailable: false }]);
 });
 
 // A moq-transport code has to be one the negotiated draft assigns the same meaning to, so

@@ -9,8 +9,13 @@ import { ALPN_07, Version } from "../src/lite/version.ts";
 import { createMockTransportPair, textFrame } from "../src/mock.ts";
 import { Producer as OriginProducer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
-import { Stream } from "../src/stream.ts";
+import { Stream, Writer } from "../src/stream.ts";
 import { Timescale, Timestamp } from "../src/time.ts";
+
+// Every group fails to open, so each one is dropped.
+Writer.tryOpen = async () => {
+	throw new Error("session closed");
+};
 
 const groups = 128;
 const counts = [1, 4, 16];
@@ -44,9 +49,6 @@ try {
 					origins.flatMap(({ origin }) =>
 						Array.from({ length: subscribers }, async () => {
 							const pair = createMockTransportPair(ALPN_07);
-							pair.server.createUnidirectionalStream = async () => {
-								throw new Error("no stream slot");
-							};
 							const publisher = new Publisher(
 								pair.server,
 								Version.DRAFT_07,

@@ -3938,10 +3938,10 @@ async function heldOpenEnd() {
 	const opened = new Promise<boolean>((resolve) => {
 		open = resolve;
 	});
-	const createUni = pair.server.createUnidirectionalStream.bind(pair.server);
-	spyOn(pair.server, "createUnidirectionalStream").mockImplementation(async (options) => {
-		if (!(await opened)) throw new Error("no stream credit");
-		return createUni(options);
+	const tryOpen = Writer.tryOpen;
+	const opens = spyOn(Writer, "tryOpen").mockImplementation(async (quic, options) => {
+		if (!(await opened)) throw new Error("session closed");
+		return tryOpen(quic, options);
 	});
 
 	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
@@ -3967,6 +3967,7 @@ async function heldOpenEnd() {
 		open,
 		next: () => decodeSubscribeResponse(client.reader, Version.DRAFT_07),
 		close() {
+			opens.mockRestore();
 			publisher.close();
 			client.close();
 		},
@@ -4060,8 +4061,10 @@ test("blocked DROP responses stop opening later groups", async () => {
 	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
 	const server = await Stream.accept(pair.server, Version.DRAFT_07);
 	if (!server) throw new Error("missing subscribe stream");
-	const opens = spyOn(pair.server, "createUnidirectionalStream").mockImplementation(async () => {
-		throw new Error("no stream credit");
+	const opens = spyOn(Writer, "tryOpen").mockImplementation(async () => {
+		// Every open in flight fails together, as when the session closes.
+		await yieldNow();
+		throw new Error("session closed");
 	});
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => {
@@ -4333,9 +4336,8 @@ test("lite draft-06: a capped subscription still reports the track's final bound
 	expect(end).toBe(4n);
 });
 
-// Group streams open with waitUntilAvailable, so a browser at its concurrent stream cap
-// parks the open until the peer frees a slot. That can outlast the subscription, and the
-// queued group holds its frames the whole time.
+// A session at its concurrent stream cap parks a group's open until the peer frees a slot.
+// That can outlast the subscription, and the queued group holds its frames the whole time.
 // Serves one finished group to a subscriber over a transport that has no stream slot free,
 // so the group sits queued inside the open until `freeSlot` is called. `outcome` settles
 // with what became of the group once the slot frees, so no test has to guess at a delay.
@@ -4365,7 +4367,7 @@ async function saturatedGroup() {
 
 	const groupStream = new WritableStream<Uint8Array>({ write: () => wrote(), abort: () => reset() });
 
-	// Stand in for a transport at its stream cap, which parks the open the way a browser does
+	// Stand in for a transport at its stream cap, which parks the open the way Firefox does
 	// rather than rejecting it, whatever we asked for.
 	const requested: unknown[] = [];
 	pair.server.createUnidirectionalStream = async (options?: unknown) => {
@@ -4413,7 +4415,7 @@ async function saturatedGroup() {
 test("lite draft-05: group streams wait for a slot", async () => {
 	const { requested, freeSlot, close } = await saturatedGroup();
 
-	expect(requested).toEqual([{ sendOrder: expect.any(Number), waitUntilAvailable: true }]);
+	expect(requested).toEqual([{ sendOrder: expect.any(Number), waitUntilAvailable: false }]);
 
 	freeSlot();
 	close();
