@@ -1362,11 +1362,13 @@ async fn run_container(
 			() = finished.cancelled() => {}
 		}
 	};
-	let Some(source) = follow::serving(&consumer, path, catalog, stop).await? else {
+	let Some((source, probe)) = follow::serving(&consumer, path, catalog, stop).await? else {
 		return Ok(());
 	};
 
-	let subscribe = Subscribe::new(source, catalog, args).with_finish(finish);
+	let subscribe = Subscribe::new(source, catalog, args)
+		.with_probe(probe)
+		.with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;
 	};

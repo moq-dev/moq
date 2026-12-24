@@ -124,7 +124,7 @@ pub async fn connect_export(
 	// sibling broadcast through the same origin.
 	let path = moq_net::Path::new(&name)?;
 	let format = moq_mux::catalog::CatalogFormat::Hang;
-	let Some(source) = crate::follow::serving(&origin, path, format, stop.cancelled_owned()).await? else {
+	let Some((source, _)) = crate::follow::serving(&origin, path, format, stop.cancelled_owned()).await? else {
 		return Ok(());
 	};
 

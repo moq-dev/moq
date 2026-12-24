@@ -444,11 +444,12 @@ async fn follow_report(
 ) -> anyhow::Result<()> {
 	let mut stdout = tokio::io::stdout();
 	let served = moq_net::Path::new(&path)?;
-	let Some(source) = crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
+	let Some((source, catalog)) =
+		crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
 	else {
 		return Ok(());
 	};
-	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
+	let mut catalog = Some(catalog);
 	// The catalog's answer settled the source, so the stats track and the observer read the
 	// identity that supplied it.
 	let broadcast = source.broadcast();

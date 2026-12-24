@@ -184,7 +184,7 @@ pub async fn connect_export(
 	// Wait for the broadcast to be served before dialing; the FLV export resolves any
 	// referenced sibling broadcast through the same origin.
 	let format = moq_mux::catalog::CatalogFormat::default();
-	let Some(source) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
+	let Some((source, _)) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
 		return Ok(());
 	};
 

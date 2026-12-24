@@ -542,7 +542,7 @@ mod tests {
 	async fn a_relayed_refusal_waits_for_the_publisher() {
 		let relay = moq_tokio::origin::spawn();
 		let claim = relay.claim("source", moq_net::origin::RouteOptions::default()).unwrap();
-		let (origin, _sessions) = crate::follow::test::relayed(&relay).await;
+		let (origin, _sessions) = crate::follow::test::relayed(&relay, Default::default()).await;
 		let publish = moq_tokio::origin::spawn();
 		let mut derivatives = publish.consume().follow("derived", None).unwrap();
 		let following = Following {

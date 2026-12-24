@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin};
 
-use moq_mux::catalog::CatalogFormat;
+use moq_mux::catalog::{self, CatalogFormat};
 
 /// Each identity serving one path, waiting through the gaps between them until stopped.
 ///
@@ -50,11 +50,12 @@ impl<S: Future<Output = ()>> Follower<S> {
 		None
 	}
 
-	/// A source on the next identity whose catalog answers in `format`, or `None` once stopped.
-	/// An identity whose catalog fails, as a relay's route refusing a path without a publisher
-	/// does, is skipped for the one that takes the path over next. Cancel-safe, like
-	/// [`next`](Self::next).
-	pub async fn source(&mut self, format: CatalogFormat) -> Option<moq_mux::Source> {
+	/// A source on the next identity whose catalog answers in `format`, with that catalog, or
+	/// `None` once stopped. A caller opening the catalog itself holds this one until then, so both
+	/// share one subscription upstream. An identity whose catalog fails, as a relay's route
+	/// refusing a path without a publisher does, is skipped for the one that takes the path over
+	/// next. Cancel-safe, like [`next`](Self::next).
+	pub async fn source(&mut self, format: CatalogFormat) -> Option<(moq_mux::Source, catalog::Consumer)> {
 		loop {
 			let source = match &self.probing {
 				Some(source) => source.clone(),
@@ -69,10 +70,10 @@ impl<S: Future<Output = ()>> Follower<S> {
 			tokio::select! {
 				biased;
 				() = stop.as_mut() => self.stop = None,
-				catalog = source.catalog::<()>(format) => {
+				catalog = source.catalog(format) => {
 					self.probing = None;
 					match catalog {
-						Ok(_) => return Some(source),
+						Ok(catalog) => return Some((source, catalog)),
 						// A relay's route refusing a path without a publisher, or a catalog that is
 						// not in `format`: either way, only another identity can serve it.
 						Err(err) => tracing::warn!(%err, path = %self.path, ?format, "catalog not served, waiting for the next identity"),
@@ -83,14 +84,14 @@ impl<S: Future<Output = ()>> Follower<S> {
 	}
 }
 
-/// A source on the first identity to serve `path` whose catalog answers in `format`, or `None`
-/// once `stop` resolves; see [`Follower::source`].
+/// A source on the first identity to serve `path` whose catalog answers in `format`, with that
+/// catalog, or `None` once `stop` resolves; see [`Follower::source`].
 pub async fn serving(
 	origin: &moq_net::origin::Consumer,
 	path: moq_net::Path,
 	format: CatalogFormat,
 	stop: impl Future<Output = ()>,
-) -> anyhow::Result<Option<moq_mux::Source>> {
+) -> anyhow::Result<Option<(moq_mux::Source, catalog::Consumer)>> {
 	Ok(Follower::new(origin, path, stop)?.source(format).await)
 }
 

@@ -55,7 +55,7 @@ async fn snapshot(format: SubscribeFormat, mixed: bool, name: Option<&str>) -> a
 			..Default::default()
 		},
 	};
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
+	let mut subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
 	let mut stream = subscribe.stream().await.unwrap();
 	Ok(stream.next().await?.unwrap().value)
 }
@@ -391,5 +391,53 @@ async fn an_export_records_a_live_broadcast_from_the_oldest_group() {
 		};
 		let (read, _media) = tokio::join!(exported(&origin, "live", args), rest);
 		assert_eq!(read, (start..FRAMES).collect::<Vec<_>>(), "{args:?}");
+	}
+}
+
+/// An export joins the catalog subscription that showed its broadcast is served, rather than
+/// asking the relay for the catalog again.
+#[tokio::test(start_paused = true)]
+async fn an_export_asks_for_the_catalog_once() {
+	use crate::args::{Command, Invocation};
+	use moq_net::stats;
+
+	for argv in [&["ts"][..], &["ts", "--passthrough"], &["fmp4"]] {
+		let relay = moq_tokio::origin::spawn();
+		let route = relay.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
+		let _catalog = catalog::Producer::<()>::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		route.announce().unwrap();
+		let registry = stats::Registry::new(Default::default());
+		let session = stats::SessionInfo::new(moq_net::Path::from_static(""));
+		let session = registry.tier(stats::Tier::default()).session(session);
+		let (origin, _sessions) = crate::follow::test::relayed(&relay, session).await;
+
+		let path = moq_net::Path::from_static("demo");
+		let format = CatalogFormat::Hang;
+		let (source, probe) = crate::follow::serving(&origin.consume(), path, format, std::future::pending())
+			.await
+			.unwrap()
+			.unwrap();
+		let invocation =
+			Invocation::try_parse_from([&["moq", "export", "--broadcast", "demo"][..], argv].concat()).unwrap();
+		let Command::Export(export) = &invocation.stages[0] else {
+			panic!("expected export")
+		};
+		let sink = export.sink.container().unwrap();
+		let args = sink.subscribe(export.catalog_format, export.select.clone());
+		let export = Subscribe::new(source, format, args).with_probe(probe);
+		// The session runs before the export opens its catalog, as it can on another thread.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		// The empty catalog lists nothing to write, so the export waits on it.
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), export.run()).await.is_err(),
+			"{argv:?}"
+		);
+
+		let traffic = registry.snapshot().traffic();
+		let subscriptions: u64 = (traffic.iter())
+			.filter(|(_, role, _)| *role == stats::Role::Publisher)
+			.map(|(_, _, traffic)| traffic.subscriptions_started)
+			.sum();
+		assert_eq!(subscriptions, 1, "{argv:?}");
 	}
 }
