@@ -15648,36 +15648,7 @@ rec {
         ];
 
       };
-      "kodecs-h264 0.5.3" = rec {
-        crateName = "kodecs-h264";
-        version = "0.5.3";
-        edition = "2024";
-        sha256 = "1g4zxdq8a89058w5k0bsxjxqnv8aqhvbhigh24d855x9fvakjkyy";
-        libName = "kodecs_h264";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        features = {
-          "default" = [
-            "decode"
-            "encode"
-          ];
-          "encode" = [ "decode" ];
-          "internals" = [ "encode" ];
-        };
-        resolvedDefaultFeatures = [
-          "decode"
-          "default"
-          "encode"
-        ];
-      };
-      "kodecs-h264 0.6.1" = rec {
+      "kodecs-h264" = rec {
         crateName = "kodecs-h264";
         version = "0.6.1";
         edition = "2024";
@@ -15702,6 +15673,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "decode"
+          "default"
           "encode"
         ];
       };
@@ -15719,7 +15691,7 @@ rec {
         dependencies = [
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.1";
+            packageId = "kodecs-h264";
             usesDefaultFeatures = false;
           }
           {
@@ -15924,9 +15896,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.6.1";
+        version = "0.7.1";
         edition = "2021";
-        sha256 = "00rhy58rcp47s5d25a4qhq5y2s9i13ivgh955pvpwzv61vxgqj0y";
+        sha256 = "0llzadg8hp1d14bv1l3xwzllmvpdr7cpgij5sf1m1fihkxibn6r6";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -15946,7 +15918,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.5.3";
+            packageId = "kodecs-h264";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -20251,7 +20223,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.1";
+            packageId = "kodecs-h264";
             usesDefaultFeatures = false;
           }
           {
@@ -22673,7 +22645,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.1";
+            packageId = "kodecs-h264";
             usesDefaultFeatures = false;
             features = [ "decode" ];
           }
@@ -63196,9 +63168,19 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.1";
+            packageId = "kodecs-h264";
             usesDefaultFeatures = false;
             features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "libc";
@@ -64700,9 +64682,19 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.1";
+            packageId = "kodecs-h264";
             usesDefaultFeatures = false;
             features = [ "encode" ];
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "libc";

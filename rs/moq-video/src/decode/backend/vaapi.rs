@@ -11,9 +11,9 @@
 //! missing render node, or a driver with no decode entrypoint for the codec
 //! makes `Decoder::new` return an error; under automatic selection
 //! [`backend::open`](super::open) then moves on to the next candidate, like the
-//! NVDEC backend. When every render node's driver answers that it has no decode
-//! entrypoint for the profile the catalog declares, or for H.265 Main at all,
-//! that is a refusal of the stream rather than a fault. For H.265, which has no
+//! NVDEC backend. When every render node's driver answers that it does not decode
+//! the profile the catalog declares, or H.265 at all, that is a refusal of the
+//! stream rather than a fault. For H.265, which has no
 //! software decoder behind this one, that refusal is what lets a player pick
 //! another rendition. The render node is the one the encoder and the GPU resize
 //! share, unless that one cannot decode H.265, and `Config::device` can name
@@ -57,8 +57,10 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use kodecs_vaapi::decode::{Config as VaapiConfig, DecodeExportedError, Decoder, ExportError, ExportedFrame};
-use kodecs_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
+use kodecs_vaapi::decode::{
+	Config as VaapiConfig, DecodeError, DecodeExportedError, Decoder, ExportError, ExportedFrame,
+};
+use kodecs_vaapi::{Display, DrmDeviceIterator, VA_STATUS_ERROR_DECODING_ERROR};
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
@@ -93,40 +95,29 @@ enum Export {
 	Downloading,
 }
 
-type Configuration = (kodecs_vaapi::Codec, Option<(VAProfile::Type, String)>);
-
 impl Vaapi {
-	pub(super) fn configuration(stream: &Stream) -> Result<Configuration, Error> {
+	/// The codec `stream` decodes as and the profile to ask a driver about, `None` for
+	/// the codec's own.
+	pub(super) fn configuration(stream: &Stream) -> Result<(kodecs_vaapi::Codec, Option<u8>), Error> {
 		if stream.interlaced {
 			return Err(Error::UnsupportedCodec(format!(
 				"{NAME} cannot decode interlaced video"
 			)));
 		}
-		let (codec, required) = match stream.codec {
-			Codec::H264 => {
-				let required = match stream.h264_profile {
-					// `kodecs-vaapi` fails a profile it has no mapping for at the first
-					// SPS, whatever the driver offers, so a declared one is refused
-					// here.
-					Some(profile_idc) => match va_profile(profile_idc) {
-						Some(profile) => Some((profile, format!("H.264 profile_idc {profile_idc}"))),
-						None => {
-							return Err(Error::UnsupportedCodec(format!(
-								"VA-API decodes no H.264 profile_idc {profile_idc}"
-							)));
-						}
-					},
-					None => None,
-				};
-				(kodecs_vaapi::Codec::H264, required)
-			}
-			Codec::H265 => (
-				kodecs_vaapi::Codec::H265,
-				Some((VAProfile::VAProfileHEVCMain, "H.265 Main".to_owned())),
-			),
-			other => return Err(Error::codec(anyhow::anyhow!("VAAPI cannot decode {}", other.label()))),
-		};
-		Ok((codec, required))
+		match stream.codec {
+			Codec::H264 => match stream.h264_profile {
+				None | Some(66 | 77 | 88 | 100) => Ok((kodecs_vaapi::Codec::H264, stream.h264_profile)),
+				// The catalog does not say whether a High 10 or High 4:2:2 stream is
+				// 8-bit 4:2:0. One that is decodes as High, and the decoder refuses
+				// any other at its first SPS.
+				Some(110 | 122) => Ok((kodecs_vaapi::Codec::H264, Some(100))),
+				Some(profile_idc) => Err(Error::UnsupportedCodec(format!(
+					"VA-API decodes no H.264 profile_idc {profile_idc}"
+				))),
+			},
+			Codec::H265 => Ok((kodecs_vaapi::Codec::H265, None)),
+			other => Err(Error::codec(anyhow::anyhow!("VAAPI cannot decode {}", other.label()))),
+		}
 	}
 
 	/// VA-API AV1 decode exists but is not wired up in `kodecs-vaapi`, so this
@@ -134,16 +125,10 @@ impl Vaapi {
 	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
 	/// frames themselves.
 	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
-		let (codec, required) = Self::configuration(stream)?;
-		if let Some((profile, name)) = required
-			&& offered(codec, config.device.render(), profile) == Some(false)
-		{
-			return Err(Error::UnsupportedCodec(format!("no VA-API driver here decodes {name}")));
-		}
-
+		let (codec, profile) = Self::configuration(stream)?;
 		let vaapi = VaapiConfig {
 			codec,
-			device: vaapi::device(codec, config.device.render()),
+			device: Some(node(codec, profile, config.device.render())?),
 		};
 		let decoder = Decoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI decoder init: {e:?}")))?;
 
@@ -182,7 +167,9 @@ impl Vaapi {
 		let exported = match self.decoder.decode_exported(access_unit, key) {
 			Ok(exported) => exported,
 			Err(DecodeExportedError::Decode(err)) => {
-				return Some(Err(Error::codec(anyhow::Error::from(err).context("VAAPI decode"))));
+				let failed = Error::codec(err.error.context("VAAPI decode"));
+				let queued = self.exported(err.frames);
+				return Some(Err::<(), _>(failed).and(queued));
 			}
 			// The access unit went in, so a refusal leaves its pictures queued for
 			// the next `decode` to download rather than decoding it again.
@@ -191,30 +178,38 @@ impl Vaapi {
 		Some(self.exported(exported))
 	}
 
-	/// The same for the stream's tail, so a track that ends does not switch to
-	/// downloading for its last few pictures. `None` leaves the tail to a
-	/// download, including after a refusal here, which leaves it queued.
-	fn flush_shared(&mut self) -> Option<Result<(), Error>> {
-		if self.export == Export::Downloading {
-			return None;
+	/// Drains the stream's tail into GPU-resident frames, so a track that ends does
+	/// not switch to downloading for its last few pictures. A refusal leaves the
+	/// tail queued, less a picture that failed to decode, so what is left downloads.
+	fn flush_shared(&mut self) -> Result<(), Error> {
+		match self.decoder.flush_exported() {
+			Ok(exported) => self.exported(exported),
+			Err(err) => {
+				let refused = self.refused(err);
+				let downloaded = self.flush_downloaded();
+				refused.and(downloaded)
+			}
 		}
+	}
 
-		let exported = match self.decoder.flush_exported() {
-			Ok(exported) => exported,
-			Err(err) => return self.refused(err).err().map(Err),
-		};
-		Some(self.exported(exported))
+	/// Drains the stream's tail into CPU frames.
+	fn flush_downloaded(&mut self) -> Result<(), Error> {
+		let decoded = self.decoder.flush();
+		self.downloaded(decoded, "VAAPI flush")
 	}
 
 	/// Decides what a picture `kodecs-vaapi` would not export means. The batch
 	/// it came in stays queued in the decoder either way, less a picture that
 	/// failed to decode.
 	///
-	/// A failed sync is that picture failing to decode, which says nothing about
-	/// exporting. Any other refusal is the driver's verdict, so every later
-	/// picture downloads, starting with the queued ones.
+	/// A picture that failed to decode says nothing about exporting. Any other
+	/// refusal is the driver's verdict, so every later picture downloads, starting
+	/// with the queued ones: retrying the export would hold a surface more per
+	/// picture for as long as the driver kept refusing.
 	fn refused(&mut self, err: ExportError) -> Result<(), Error> {
-		if let ExportError::Sync(_) = err {
+		if let ExportError::Sync(status) = &err
+			&& status.va_status() as u32 == VA_STATUS_ERROR_DECODING_ERROR
+		{
 			return Err(Error::codec(anyhow::Error::from(err).context("VAAPI decode")));
 		}
 		tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
@@ -230,27 +225,73 @@ impl Vaapi {
 	/// downloads, starting with these.
 	///
 	/// Once a picture has come back the question is settled, and a later failure
-	/// is an error rather than a verdict on the driver.
+	/// is an error that costs its picture alone, rather than a verdict on the
+	/// driver.
 	fn exported(&mut self, exported: Vec<ExportedFrame>) -> Result<(), Error> {
 		if self.export == Export::Trying
 			&& let Some(err) = exported.iter().find_map(|frame| vaapi::layout(frame, None).err())
 		{
 			tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
-			self.export = Export::Downloading;
-			let downloaded: anyhow::Result<Vec<_>> = exported.iter().map(ExportedFrame::download).collect();
-			return self.convert(downloaded.map_err(|err| Error::codec(err.context("VAAPI download")))?);
+			return self.stop_exporting(exported);
 		}
 
-		let pictures = share(exported).map_err(|err| Error::codec(err.context("VAAPI shared surface")))?;
-		// An access unit whose pictures are all still in the DPB proves nothing
-		// about exporting, so only a non-empty answer counts.
-		if !pictures.is_empty() {
-			self.export = Export::Exporting;
+		let mut failed = Ok(());
+		for frame in exported {
+			let key = frame.timestamp;
+			// A decode target names no color space, so the renderer infers one
+			// from the frame size exactly as it does for a downloaded picture.
+			match vaapi::adopt(frame, None) {
+				Ok(buffer) => {
+					// An access unit whose pictures are all still in the DPB proves
+					// nothing about exporting, so only one that came back counts.
+					self.export = Export::Exporting;
+					let timestamp = self.submitted.restore(key)?;
+					self.ready.push_back(Frame::new(timestamp, Surface::DmaBuf(buffer)));
+				}
+				Err(err) => failed = failed.and(Err(Error::codec(err.context("VAAPI shared surface")))),
+			}
 		}
-		for (key, surface) in pictures {
-			let timestamp = self.submitted.restore(key)?;
-			self.ready.push_back(Frame::new(timestamp, surface));
+		failed
+	}
+
+	/// Downloads `exported`, and every picture after it.
+	fn stop_exporting(&mut self, exported: Vec<ExportedFrame>) -> Result<(), Error> {
+		self.export = Export::Downloading;
+		let mut failed = Ok(());
+		for frame in exported {
+			let downloaded = match frame.download() {
+				Ok(frame) => self.convert(frame),
+				Err(err) => Err(Error::codec(err.context("VAAPI download"))),
+			};
+			failed = failed.and(downloaded);
 		}
+		failed
+	}
+
+	/// Queues the pictures of a download, including those that came out of a
+	/// failed one, whose error is still reported.
+	fn downloaded(
+		&mut self,
+		decoded: Result<Vec<kodecs_vaapi::decode::Frame>, DecodeError>,
+		what: &'static str,
+	) -> Result<(), Error> {
+		let (frames, mut failed) = match decoded {
+			Ok(frames) => (frames, Ok(())),
+			Err(err) => (err.frames, Err(Error::codec(err.error.context(what)))),
+		};
+		for frame in frames {
+			failed = failed.and(self.convert(frame));
+		}
+		failed
+	}
+
+	/// Deinterleave a decoded picture's NV12 into the CPU I420 the rest of the
+	/// crate speaks, keeping the timestamp the picture was coded with.
+	fn convert(&mut self, frame: kodecs_vaapi::decode::Frame) -> Result<(), Error> {
+		// Before the conversion can fail, so the error alone reports the picture.
+		let timestamp = self.submitted.restore(frame.timestamp)?;
+		let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
+		self.ready.push_back(Frame::new(timestamp, Surface::I420(i420)));
 		Ok(())
 	}
 }
@@ -264,11 +305,10 @@ impl Backend for Vaapi {
 		self.submitted.remember(key, timestamp, &access_unit, keyframe);
 		let decoded = match self.decode_shared(&access_unit, key) {
 			Some(shared) => shared,
-			None => self
-				.decoder
-				.decode(&access_unit, key)
-				.map_err(|e| Error::codec(anyhow::Error::from(e).context("VAAPI decode")))
-				.and_then(|decoded| self.convert(decoded)),
+			None => {
+				let decoded = self.decoder.decode(&access_unit, key);
+				self.downloaded(decoded, "VAAPI decode")
+			}
 		};
 		if decoded.is_err() {
 			self.submitted.forget(key);
@@ -282,13 +322,9 @@ impl Backend for Vaapi {
 
 	/// Queue the tail held by the DPB at the end of the stream.
 	fn flush(&mut self) -> Result<(), Error> {
-		let flushed = match self.flush_shared() {
-			Some(frames) => frames,
-			None => self
-				.decoder
-				.flush()
-				.map_err(|e| Error::codec(anyhow::anyhow!("VAAPI flush: {e:?}")))
-				.and_then(|decoded| self.convert(decoded)),
+		let flushed = match self.export {
+			Export::Downloading => self.flush_downloaded(),
+			Export::Trying | Export::Exporting => self.flush_shared(),
 		};
 		// The drain released every picture, so none is still owed a timestamp.
 		self.submitted.clear();
@@ -304,72 +340,44 @@ impl Backend for Vaapi {
 	}
 }
 
-/// The VA profile an H.264 `profile_idc` decodes under, the mapping `kodecs-vaapi`
-/// opens its config with; `None` for a profile it can't decode, such as High
-/// 4:4:4 Predictive (244), which its SPS parser rejects.
-fn va_profile(profile_idc: u8) -> Option<VAProfile::Type> {
-	match profile_idc {
-		66 => Some(VAProfile::VAProfileH264ConstrainedBaseline),
-		77 | 88 => Some(VAProfile::VAProfileH264Main),
-		100 | 110 | 122 => Some(VAProfile::VAProfileH264High),
-		_ => None,
-	}
-}
-
-/// Whether a render node a `codec` decoder could open offers VLD decode for
-/// `profile`.
+/// The first render node that decodes `profile` of `codec`, out of the `named` one
+/// alone or those [`vaapi::device`] leaves to choose from.
 ///
-/// `Some(false)` only when every node answered and none does. A node that can't
-/// be asked, such as one whose VA driver is missing, leaves the answer unknown,
-/// since a missing driver is a fault rather than the device's refusal.
-fn offered(codec: kodecs_vaapi::Codec, named: Option<&Path>, profile: VAProfile::Type) -> Option<bool> {
+/// # Errors
+///
+/// [`Error::UnsupportedCodec`] only when every node opened and none does. A node
+/// that does not open, such as one whose VA driver is missing, is a fault rather
+/// than the device's refusal. A query that fails after that reads as a refusal,
+/// since the probe does not tell the two apart.
+fn node(codec: kodecs_vaapi::Codec, profile: Option<u8>, named: Option<&Path>) -> Result<PathBuf, Error> {
 	let nodes: Vec<PathBuf> = match vaapi::device(codec, named) {
 		Some(node) => vec![node],
 		None => DrmDeviceIterator::default().collect(),
 	};
 	if nodes.is_empty() {
-		return None;
+		return Err(Error::codec(anyhow::anyhow!("no VA-API render node")));
 	}
+
+	let mut faulted = false;
+	let mut reasons = Vec::new();
 	for node in nodes {
-		let display = Display::open_drm_display(&node).ok()?;
-		if display.query_config_profiles().ok()?.contains(&profile)
-			&& display
-				.query_config_entrypoints(profile)
-				.ok()?
-				.contains(&VAEntrypoint::VAEntrypointVLD)
-		{
-			return Some(true);
-		}
+		let reason = match Display::open_drm_display(&node) {
+			Ok(display) => match kodecs_vaapi::decode::probe(&display, codec, profile) {
+				Ok(()) => return Ok(node),
+				Err(err) => format!("{err:#}"),
+			},
+			Err(err) => {
+				faulted = true;
+				err.to_string()
+			}
+		};
+		reasons.push(format!("{}: {reason}", node.display()));
 	}
-	Some(false)
-}
-
-impl Vaapi {
-	/// Deinterleave each decoded picture's NV12 into the CPU I420 the rest of the
-	/// crate speaks, keeping the timestamp the picture was coded with.
-	fn convert(&mut self, decoded: Vec<kodecs_vaapi::decode::Frame>) -> Result<(), Error> {
-		for frame in decoded {
-			// Before the conversion can fail, so the error alone reports the picture.
-			let timestamp = self.submitted.restore(frame.timestamp)?;
-			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
-			self.ready.push_back(Frame::new(timestamp, Surface::I420(i420)));
-		}
-		Ok(())
-	}
-}
-
-/// Wrap each exported picture as the DMA-BUF surface a renderer imports, with the
-/// microseconds the picture was coded with.
-fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<(u64, Surface)>> {
-	exported
-		.into_iter()
-		.map(|frame| {
-			let key = frame.timestamp;
-			// A decode target names no color space, so the renderer infers one
-			// from the frame size exactly as it does for a downloaded picture.
-			Ok((key, Surface::DmaBuf(vaapi::adopt(frame, None)?)))
-		})
-		.collect()
+	let reasons = reasons.join(", ");
+	Err(match faulted {
+		true => Error::codec(anyhow::anyhow!("no VA-API render node decodes this: {reasons}")),
+		false => Error::UnsupportedCodec(format!("no VA-API driver here decodes this: {reasons}")),
+	})
 }
 
 #[cfg(test)]

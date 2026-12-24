@@ -175,7 +175,7 @@ pub(crate) trait Backend {
 #[cfg(any(
 	apple,
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", feature = "v4l2"),
 	feature = "kodecs-h264-encode",
 	test
 ))]
@@ -195,14 +195,11 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
+	all(target_os = "linux", feature = "v4l2"),
 	feature = "kodecs-h264-encode",
 	test
 ))]
 fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
-	if codec == Codec::Av1 {
-		return keyframe_obus(annexb);
-	}
 	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
 		annexb = &annexb[at + len..];
 		let Some(&header) = annexb.first() else { break };
@@ -216,23 +213,6 @@ fn keyframe_unit(codec: Codec, mut annexb: &[u8]) -> bool {
 		}
 	}
 	false
-}
-
-/// Whether an AV1 temporal unit opens a group: its first OBU past the temporal
-/// delimiter is the sequence header every encoder here repeats on each keyframe,
-/// and on nothing else.
-#[cfg(any(
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "vaapi", feature = "v4l2")),
-	feature = "kodecs-h264-encode",
-	test
-))]
-fn keyframe_obus(unit: &[u8]) -> bool {
-	const TEMPORAL_DELIMITER: [u8; 2] = [2 << 3 | 0b10, 0];
-	const SEQUENCE_HEADER: u8 = 1;
-	let obus = unit.strip_prefix(&TEMPORAL_DELIMITER).unwrap_or(unit);
-	obus.first()
-		.is_some_and(|header| (header >> 3) & 0xf == SEQUENCE_HEADER)
 }
 
 /// Refuses a codec this backend does not encode. Selection already filters on
@@ -1504,18 +1484,5 @@ mod tests {
 		for trailing in [0, 1] {
 			assert!(!keyframe_unit(Codec::H265, &with_slice(trailing)), "type {trailing}");
 		}
-	}
-
-	/// An AV1 keyframe is the unit that carries a sequence header, with or without
-	/// a temporal delimiter ahead of it.
-	#[test]
-	fn an_av1_keyframe_carries_a_sequence_header() {
-		let sequence = [0x0a, 2, 0, 0];
-		let frame = [0x32, 2, 0x10, 0];
-		assert!(keyframe_unit(Codec::Av1, &[&[0x12, 0][..], &sequence, &frame].concat()));
-		assert!(keyframe_unit(Codec::Av1, &[&sequence[..], &frame].concat()));
-		assert!(!keyframe_unit(Codec::Av1, &[&[0x12, 0][..], &frame].concat()));
-		assert!(!keyframe_unit(Codec::Av1, &[0x12, 0]));
-		assert!(!keyframe_unit(Codec::Av1, &[]));
 	}
 }

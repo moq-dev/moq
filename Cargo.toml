@@ -139,7 +139,7 @@ kodecs-v4l = "0.4.0"
 # Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
 # checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
 # in the binary).
-kodecs-vaapi = "0.6.0"
+kodecs-vaapi = "0.7.1"
 kongest = { version = "0.1.2", path = "rs/kongest" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.3", path = "rs/kuic", default-features = false }

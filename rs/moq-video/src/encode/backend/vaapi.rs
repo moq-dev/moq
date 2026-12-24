@@ -29,10 +29,11 @@
 //! into the encoder's own surface first. RGB and YUV labelled with another
 //! space are converted into the stream's; unlabelled YUV is taken to be in it.
 //!
-//! When the driver refuses to encode a buffer, the backend says so once and
-//! sends every later buffer of the same format and modifier through the CPU
-//! path. A failure before the driver sees the buffer, such as a producer fence
-//! that times out, affects that frame only.
+//! When the driver refuses a buffer, the backend says so once and sends it and
+//! every later buffer of the same format and modifier through the CPU path. A
+//! failure before the driver sees the buffer, such as a producer fence that
+//! times out, sends that frame alone there. An encode that fails is an error, as
+//! it is for a CPU frame, and says nothing about the next buffer.
 //!
 //! Every other surface takes the CPU path: [`Surface::to_i420`], interleaved to
 //! NV12, and uploaded.
@@ -52,13 +53,14 @@
 //! and refuses at open.
 
 use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, Limits, RateControl};
+use kodecs_vaapi::encode::{Config as VaapiConfig, Encoded as Unit, Encoder, HRD_FRAMES, Limits, RateControl};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
-use super::{Backend, Encoded, Minimum, keyframe_unit};
+use super::{Backend, Encoded, Minimum};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
 use crate::{Color, Error, Frame, Size, Surface};
@@ -88,7 +90,7 @@ impl Vaapi {
 	}
 
 	fn new(config: &Config) -> Result<Self, Error> {
-		let bitrate = config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32;
+		let bitrate = rate(config.resolved_bitrate().as_bps())?;
 		let interval = config.keyframe_interval();
 		let color = check(config)?;
 		let codec = va_codec(config.codec);
@@ -107,7 +109,7 @@ impl Vaapi {
 			height: size.height,
 			framerate: config.framerate.rounded(),
 			bitrate,
-			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+			gop: NonZeroU32::new(interval).unwrap_or(NonZeroU32::MIN),
 			qp: Some(min_qp..=max_qp),
 			device,
 			color,
@@ -137,16 +139,16 @@ impl Vaapi {
 	/// Encodes `buffer` on the GPU, or returns `None` when it has to go through the CPU instead.
 	///
 	/// Holds the producer's lease until the encode has read the buffer.
-	fn encode_dmabuf(&mut self, buffer: &DmaBuf, cut: bool) -> Option<Vec<u8>> {
+	fn encode_dmabuf(&mut self, buffer: &DmaBuf, cut: bool) -> Result<Option<Unit>, Error> {
 		let key = (buffer.format(), buffer.modifier());
 		if self.refused.contains(&key) {
-			return None;
+			return Ok(None);
 		}
 		let (descriptor, lease) = match vaapi::import(buffer) {
 			Ok(imported) => imported,
 			Err(err) => {
 				tracing::debug!(encoder = NAME, %err, "DMA-BUF export failed; encoding this frame through the CPU");
-				return None;
+				return Ok(None);
 			}
 		};
 		let unit = self.encoder.encode_dmabuf(descriptor, cut);
@@ -157,9 +159,9 @@ impl Vaapi {
 				{
 					self.gpu_frames += 1;
 				}
-				Some(unit)
+				Ok(Some(unit))
 			}
-			Err(err) => {
+			Err(kodecs_vaapi::Error::Refused(err)) => {
 				tracing::warn!(
 					encoder = NAME,
 					format = ?key.0,
@@ -168,12 +170,13 @@ impl Vaapi {
 					"VAAPI cannot encode this DMA-BUF layout on the GPU; encoding it through the CPU from now on"
 				);
 				self.refused.insert(key);
-				None
+				Ok(None)
 			}
+			Err(err) => Err(Error::codec(anyhow::Error::from(err).context("VAAPI encode"))),
 		}
 	}
 
-	fn encode_cpu(&mut self, frame: &Frame, cut: bool) -> Result<Vec<u8>, Error> {
+	fn encode_cpu(&mut self, frame: &Frame, cut: bool) -> Result<Unit, Error> {
 		let i420 = frame.surface.to_i420()?;
 		i420_to_nv12(&i420, &mut self.nv12);
 		self.encoder
@@ -185,7 +188,7 @@ impl Vaapi {
 impl Backend for Vaapi {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 		let gpu = match &frame.surface {
-			Surface::DmaBuf(buffer) => self.encode_dmabuf(buffer, cut),
+			Surface::DmaBuf(buffer) => self.encode_dmabuf(buffer, cut)?,
 			_ => None,
 		};
 		let unit = match gpu {
@@ -194,11 +197,9 @@ impl Backend for Vaapi {
 		};
 
 		// Submitted and read back within the call, so this is that frame's output.
-		if !unit.is_empty() {
-			// kodecs-vaapi places the keyframes but reports only the bytes.
-			let keyframe = keyframe_unit(self.codec, &unit);
+		if !unit.data.is_empty() {
 			self.ready
-				.push_back(Encoded::new(frame.timestamp, Bytes::from(unit), keyframe));
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(unit.data), unit.keyframe));
 		}
 		Ok(())
 	}
@@ -216,9 +217,8 @@ impl Backend for Vaapi {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// The rate control parameters go out with every frame, so the new rate
 		// applies from the next one without an IDR.
-		self.encoder
-			.set_bitrate(bitrate.min(u32::MAX as u64) as u32)
-			.map_err(|e| Error::codec(e.context("VAAPI bitrate change")))
+		self.encoder.set_bitrate(rate(bitrate)?);
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {
@@ -304,6 +304,12 @@ fn place(config: &Config, mut encoders: impl Iterator<Item = (PathBuf, Limits)>)
 		let size = encoded_size(config, &limits);
 		limits.check(size.width, size.height).is_ok().then_some((node, size))
 	})
+}
+
+/// `bps` as `kodecs-vaapi` takes it, held to the highest rate it can carry.
+fn rate(bps: u64) -> Result<NonZeroU32, Error> {
+	NonZeroU32::new(bps.min(u32::MAX.into()) as u32)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("VAAPI needs a bitrate above 0")))
 }
 
 /// The minimum that keeps `config`'s picture from the first render node it is too
@@ -703,7 +709,7 @@ mod tests {
 			}
 			assert!(!backend.encode_all(frame, index == 0).expect("encode").is_empty());
 		}
-		assert_eq!(backend.encoder.config().bitrate, 250_000);
+		assert_eq!(backend.encoder.config().bitrate.get(), 250_000);
 	}
 
 	/// A calm scene spends well under a generous bitrate, held there by the

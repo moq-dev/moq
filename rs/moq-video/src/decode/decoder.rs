@@ -362,7 +362,8 @@ impl Decoder {
 	/// Pop the oldest ready raw frame, or `None` while the decoder holds the rest.
 	///
 	/// Call until it returns `None` after each [`decode`](Self::decode) and
-	/// [`flush`](Self::flush).
+	/// [`flush`](Self::flush), failed ones included: either can ready pictures and
+	/// then fail.
 	pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
 		let Some(frame) = self.backend.receive()? else {
 			// The tail is out, so a switch no picture reached still applies.

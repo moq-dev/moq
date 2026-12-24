@@ -3589,15 +3589,6 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de4f39d576a997821a11f045b836c40a6d8bbbec7a8159382a20218570eb9fbc"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kodecs-h264"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16c6e9e94c620692dd7700d819501bd7a7b0b180d797a1adacfd44f10d707bf6"
@@ -3611,7 +3602,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6560d0673de7f6e942e9819feca96df08993f6ed72e95c6b224bee794eed517d"
 dependencies = [
- "kodecs-h264 0.6.1",
+ "kodecs-h264",
  "thiserror 2.0.21",
 ]
 
@@ -3685,13 +3676,13 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.6.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e48fcfa0e667f7ef72d25c1b7e3083169e10b8698a8225ad1875c9651f13003"
+checksum = "261bbb629f30ba5083d345c677d9c9edee4ae9e77dd0b017092d5c885e539f52"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "kodecs-h264 0.5.3",
+ "kodecs-h264",
  "kodecs-h265",
  "libloading 0.9.1",
  "thiserror 2.0.21",
@@ -4607,7 +4598,7 @@ dependencies = [
  "isolang",
  "kio",
  "klaw",
- "kodecs-h264 0.6.1",
+ "kodecs-h264",
  "kodecs-h265",
  "libc",
  "memchr",
@@ -5009,7 +5000,7 @@ dependencies = [
  "jpeg-encoder",
  "kio",
  "klaw",
- "kodecs-h264 0.6.1",
+ "kodecs-h264",
  "kodecs-h265",
  "kodecs-nvenc",
  "kodecs-v4l",
@@ -10609,7 +10600,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "indexmap 2.15.0",
- "kodecs-h264 0.6.1",
+ "kodecs-h264",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",

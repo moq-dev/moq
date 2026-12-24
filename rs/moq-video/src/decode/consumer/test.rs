@@ -1372,6 +1372,58 @@ async fn a_refused_access_unit_does_not_lend_its_arrival() {
 	assert_eq!(consumer.reader().arrivals.len(), 0, "nothing stays queued");
 }
 
+/// An access unit that fails still hands over the picture that came due before it, with its
+/// own arrival, on the read after the error rather than once a later one decodes.
+#[tokio::test(start_paused = true)]
+async fn a_failed_access_unit_delivers_the_pictures_before_it() {
+	let (broadcast, track) = live_track();
+	let mut consumer = Consumer::new(
+		&broadcast.consume(),
+		&catalog(),
+		"video",
+		Options {
+			decoder: Config {
+				backend: Backend::Named(probe::BUFFERED_NAME.into()),
+				..Config::new()
+			},
+			delay: Delay {
+				max: Some(std::time::Duration::from_secs(10)),
+				..Delay::default()
+			},
+			..Options::new()
+		},
+	)
+	.await
+	.unwrap();
+
+	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+	let landed = Instant::now();
+	for (sequence, payload) in [b"access unit".as_slice(), probe::CORRUPT].into_iter().enumerate() {
+		let mut group = None;
+		wire.write(
+			&mut moq_mux::container::Writer::new(&track, &mut group),
+			&[moq_mux::container::Frame::new(
+				Timestamp::from_micros(sequence as u64 * SECOND).unwrap(),
+				Bytes::from_static(payload),
+			)
+			.with_keyframe(true)],
+		)
+		.unwrap();
+		group.unwrap().finish().unwrap();
+		tokio::time::advance(std::time::Duration::from_millis(10)).await;
+	}
+
+	assert!(consumer.next_frame().await.is_err(), "the corrupt access unit decoded");
+	// The track is still live and holds nothing more to decode.
+	let mut read = Box::pin(consumer.next_frame());
+	let std::task::Poll::Ready(frame) = futures::poll!(read.as_mut()) else {
+		panic!("the picture waits for another access unit");
+	};
+	drop(read);
+	assert_eq!(frame.unwrap().unwrap().timestamp.as_micros().unwrap(), 0);
+	assert_eq!(consumer.arrival(), Some(landed));
+}
+
 /// A timestamp two access units share, both still held by the decoder, matches either
 /// of them, so the picture reports none rather than a guess.
 #[tokio::test(start_paused = true)]

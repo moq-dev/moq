@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -78,7 +78,7 @@ fn shared() -> Option<&'static Shared> {
 				let display = kodecs_vaapi::Display::open_drm_display(&node).ok()?;
 				let codes = |codec| {
 					let limits = kodecs_vaapi::encode::probe(&display, codec).ok()?;
-					kodecs_vaapi::decode::probe(&display, codec).ok()?;
+					kodecs_vaapi::decode::probe(&display, codec, None).ok()?;
 					Some(limits)
 				};
 				let h264 = codes(Codec::H264)?;
@@ -283,12 +283,16 @@ pub(crate) fn resize(buffer: &DmaBuf, size: Size, named: Option<&Path>) -> Resul
 		// Into a surface the processor recycles once the frame drops.
 		let resized = processor
 			.import(descriptor)
+			.map_err(kodecs_vaapi::Error::Refused)
 			.and_then(|input| processor.resize(&input, (size.width, size.height), input_space, output_space));
 		// The blit has synced, so the producer's buffer is free to go back.
 		drop(lease);
 		resized.map_err(|e| {
-			REFUSED.with(|refused| refused.borrow_mut().insert(key));
-			Error::codec(e.context("scale a DMA-BUF with the VA-API video processor"))
+			// A blit that failed says nothing about the next buffer like this one.
+			if let kodecs_vaapi::Error::Refused(_) = e {
+				REFUSED.with(|refused| refused.borrow_mut().insert(key));
+			}
+			Error::codec(anyhow::Error::from(e).context("scale a DMA-BUF with the VA-API video processor"))
 		})
 	})?;
 	adopt(exported, label).map_err(Error::codec)
@@ -329,16 +333,17 @@ pub(crate) fn layout(frame: &ExportedFrame, color: Option<Color>) -> anyhow::Res
 	// `Exported::export` hands out, and one layer, because the planes are read
 	// off it as a group. Both are what `VA_EXPORT_SURFACE_COMPOSED_LAYERS` asks
 	// for; neither is what it guarantees.
-	let [object] = frame.descriptor.objects.as_slice() else {
+	let mut objects = frame.objects();
+	let (Some(object), 0) = (objects.next(), objects.len()) else {
 		anyhow::bail!(
 			"VA-API exported {} objects, expected one holding every plane",
-			frame.descriptor.objects.len()
+			frame.objects().len()
 		);
 	};
-	let [layer] = frame.descriptor.layers.as_slice() else {
+	let [layer] = frame.layers() else {
 		anyhow::bail!(
 			"VA-API exported {} layers, expected one composed layer",
-			frame.descriptor.layers.len()
+			frame.layers().len()
 		);
 	};
 	if layer.drm_format != DrmFormat::NV12.as_raw() {
@@ -356,7 +361,7 @@ pub(crate) fn layout(frame: &ExportedFrame, color: Option<Color>) -> anyhow::Res
 	let planes = (0..count)
 		.map(|plane| DmaBufPlane::new(layer.offset[plane], layer.pitch[plane]))
 		.collect();
-	let modifier = object.drm_format_modifier;
+	let modifier = object.modifier;
 
 	let layout = DmaBufLayout {
 		format: DrmFormat::NV12,
@@ -392,10 +397,10 @@ impl DmaBufFrame for Exported {
 	/// with the picture.
 	fn export(&self) -> std::io::Result<OwnedFd> {
 		let frame = self.frame.lock().expect("poisoned");
-		let object = frame.descriptor.objects.first().ok_or_else(|| {
+		let object = frame.objects().next().ok_or_else(|| {
 			std::io::Error::new(std::io::ErrorKind::InvalidData, "the VA-API export carries no object")
 		})?;
-		object.fd.as_fd().try_clone_to_owned()
+		object.try_clone_fd()
 	}
 
 	/// Read the picture back through the retained surface rather than the
@@ -427,10 +432,10 @@ mod tests {
 		};
 		let display = kodecs_vaapi::Display::open_drm_display(&shared.node).expect("reopen the shared node");
 		kodecs_vaapi::encode::probe(&display, Codec::H264).expect("the shared node encodes H.264");
-		kodecs_vaapi::decode::probe(&display, Codec::H264).expect("the shared node decodes H.264");
+		kodecs_vaapi::decode::probe(&display, Codec::H264, None).expect("the shared node decodes H.264");
 		kodecs_vaapi::vpp::probe(&display).expect("the shared node scales");
 		let h265 = kodecs_vaapi::encode::probe(&display, Codec::H265).is_ok()
-			&& kodecs_vaapi::decode::probe(&display, Codec::H265).is_ok();
+			&& kodecs_vaapi::decode::probe(&display, Codec::H265, None).is_ok();
 		assert_eq!(shared.h265.is_some(), h265, "whether the shared node does H.265");
 		let av1 = kodecs_vaapi::encode::probe(&display, Codec::Av1).is_ok();
 		assert_eq!(shared.av1.is_some(), av1, "whether the shared node encodes AV1");

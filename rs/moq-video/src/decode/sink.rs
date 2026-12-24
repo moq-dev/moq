@@ -83,7 +83,8 @@ impl Sink {
 	/// Pop the oldest ready frame, or `None` while the decoder holds the rest.
 	///
 	/// Call until it returns `None` after each [`decode`](Self::decode) and
-	/// [`flush`](Self::flush).
+	/// [`flush`](Self::flush), failed ones included: either can ready pictures and
+	/// then fail.
 	pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
 		self.0.receive()
 	}
@@ -171,11 +172,12 @@ mod threaded {
 					keyframe,
 					resp,
 				} => {
-					let decoded = decoder
-						.decode(&payload, timestamp, keyframe)
-						.and_then(|()| collect(&mut decoder, &queue));
+					// Collected even when the decode failed, so a stream whose every access unit
+					// fails leaves no pictures piling up in the decoder.
+					let decoded = decoder.decode(&payload, timestamp, keyframe);
+					let collected = collect(&mut decoder, &queue);
 					let _ = resp.send(Ok(Served {
-						outcome: decoded,
+						outcome: decoded.and(collected),
 						lost: decoder.lost(),
 					}));
 				}
@@ -367,6 +369,22 @@ mod tests {
 		assert_eq!(decode(&mut sink, 4, clean(4)), 2, "the next keyframe recovers");
 		pollster::block_on(sink.flush()).unwrap();
 		assert_eq!(sink.lost(), 2, "a flush resets nothing");
+	}
+
+	/// The pictures a failed decode readied come out with its error, so a stream whose every
+	/// access unit fails holds none of them in the decoder.
+	#[test]
+	fn a_failed_decode_hands_over_its_pictures() {
+		let mut config = Config::new();
+		config.backend = Backend::Named(probe::BUFFERED_NAME.into());
+		let mut sink = pollster::block_on(Sink::open(&probe_catalog(), &config)).unwrap();
+		let mut decode = |payload: &'static [u8], index| {
+			let decoded = pollster::block_on(sink.decode(Bytes::from_static(payload), at(index), true));
+			(decoded.is_ok(), sink.receive().unwrap().map(|frame| frame.timestamp))
+		};
+
+		assert_eq!(decode(b"au", 0), (true, None));
+		assert_eq!(decode(probe::CORRUPT, 1), (false, Some(at(0))));
 	}
 
 	/// Regression: a reader closed mid-decode drops its sink on whichever

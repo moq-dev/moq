@@ -600,8 +600,9 @@ impl Reader {
 				// arrival would be reported for a later one at the same timestamp.
 				self.arrivals.pop_back();
 			}
-			decoded?;
-			self.receive()?;
+			// A failed access unit still readies the pictures that came due before it.
+			let received = self.receive();
+			decoded.and(received)?;
 		}
 	}
 

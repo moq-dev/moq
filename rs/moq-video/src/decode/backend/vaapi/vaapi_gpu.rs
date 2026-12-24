@@ -162,6 +162,22 @@ fn native_frames_still_answer_into_i420() {
 	}
 }
 
+/// Every H.264 profile that can carry 8-bit 4:2:0 opens on the node that decodes it. High 10
+/// and High 4:2:2 do too, since a stream declaring one may still be 8-bit 4:2:0.
+#[test]
+#[ignore = "requires VA-API H.264 decode; run just rs gpu"]
+fn declared_h264_profiles_open() {
+	for profile_idc in [66, 77, 88, 100, 110, 122] {
+		let stream = Stream {
+			h264_profile: Some(profile_idc),
+			..Codec::H264.into()
+		};
+		if let Err(err) = Vaapi::open(&stream, &decode_config()) {
+			panic!("profile_idc {profile_idc}: {err}");
+		}
+	}
+}
+
 /// A driver whose exports the renderer cannot import costs no picture: the ones that found out
 /// download like every later one.
 #[test]
@@ -189,11 +205,10 @@ fn an_unimportable_export_is_downloaded() {
 		decoder
 			.submitted
 			.remember(key, unit.timestamp, &unit.payload, unit.keyframe);
-		let mut exported = decoder.decoder.decode_exported(&unit.payload, key).unwrap();
-		for frame in &mut exported {
-			frame.descriptor.layers.clear();
+		let exported = decoder.decoder.decode_exported(&unit.payload, key).unwrap();
+		if !exported.is_empty() {
+			decoder.stop_exporting(exported).unwrap();
 		}
-		decoder.exported(exported).unwrap();
 	}
 	assert_eq!(decoder.export, Export::Downloading);
 	decoder.flush().unwrap();
