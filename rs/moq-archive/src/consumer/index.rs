@@ -2,7 +2,7 @@
 //! to drop what the store pruned.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops;
+use std::ops::{self, Bound};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -296,6 +296,12 @@ impl Index {
 			.map(|(start, stored)| (*start, stored.path.clone()))
 	}
 
+	/// Where the object after the one starting at `start` starts.
+	pub fn after(&self, start: Start) -> Option<Start> {
+		let after = (Bound::Excluded(start), Bound::Unbounded);
+		self.objects.range(after).next().map(|(start, _)| *start)
+	}
+
 	/// The objects holding group `sequence` from frame `frame` on, oldest first: the last one
 	/// starting at or before it, then each continuing the group. Also the start of the first
 	/// object after them, which bounds a gap.
@@ -467,7 +473,7 @@ pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index
 			continue;
 		}
 		let record = match store.get(&path).await {
-			Ok(got) => SkipRecord::decode(got.bytes().await?)?,
+			Ok(got) => SkipRecord::decode(&got.bytes().await?)?,
 			Err(err) => {
 				if !missing(store.list(Some(&dir)), &path, None).await? {
 					return Err(err.into());

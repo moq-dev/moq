@@ -1068,7 +1068,7 @@ impl kio::Task for WatchCatalog {
 #[cfg(test)]
 mod tests {
 	#[path = "../../../tests/fixtures/avc.rs"]
-	mod avc;
+	pub(super) mod avc;
 	mod catalog_format;
 	mod cursor;
 	mod lineage;

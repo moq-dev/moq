@@ -10,8 +10,10 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::Info;
-use crate::layout::{At, Entry, Frame, SkipRecord};
+use crate::layout::{At, Entry, Frame, Object, SkipRecord};
 use crate::mock::{Mock, Op};
+
+mod traffic;
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -221,12 +223,38 @@ fn not_found(result: moq_net::Result<Vec<String>>) {
 	);
 }
 
-/// Whether the archive serves no track `name`: with no handler, its lookup finds nothing.
-fn unserved(broadcast: &broadcast::Producer, name: &str) -> bool {
+/// Whether the archive serves no track `name`: its lookup finds nothing.
+async fn unserved(broadcast: &broadcast::Producer, name: &str) -> bool {
 	matches!(
-		broadcast.consume().track(name),
+		broadcast.consume().track(name).unwrap().info().await,
 		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 	)
+}
+
+/// Run `consumer` just until `read` completes, then hand it back to refresh step by step.
+async fn answer<T>(consumer: &mut Consumer<Mock>, read: impl Future<Output = T>) -> T {
+	use futures::future::{Either, select};
+	match select(std::pin::pin!(read), std::pin::pin!(consumer.serve())).await {
+		Either::Left((read, _)) => read,
+		Either::Right((run, _)) => panic!("stopped before the read completed: {run:?}"),
+	}
+}
+
+/// Run `consumer` along `read`, both polled in turn, until it GETs a key containing `key`.
+async fn until_get<T: std::fmt::Debug>(
+	mock: &Mock,
+	mut read: std::pin::Pin<&mut impl Future<Output = T>>,
+	mut run: std::pin::Pin<&mut impl Future<Output = Result<()>>>,
+	key: &str,
+) {
+	for _ in 0..100 {
+		assert!(futures::poll!(&mut read).is_pending());
+		assert!(futures::poll!(&mut run).is_pending());
+		if mock.gets().last().is_some_and(|get| get.contains(key)) {
+			return;
+		}
+	}
+	panic!("never read {key}");
 }
 
 /// Recorded through the real producer, served back with every group, frame, form, and
@@ -528,6 +556,9 @@ async fn groups_come_from_cached_objects_and_span_them() {
 
 	let (broadcast, _run) = serve(&archive.store).await;
 	let mock = archive.store.inner().clone();
+	// The first read of the track also reads its newest group.
+	let mut live = follow(&broadcast, "video").await;
+	assert_eq!(sequence(&mut live).await, Some(3));
 	mock.take();
 	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap(), expected(true, 0, 0..2));
 	assert_eq!(fetch(&broadcast, "video", 1).await.unwrap(), expected(true, 1, 0..2));
@@ -615,6 +646,8 @@ async fn a_narrowed_read_skips_the_group_it_left() {
 	}
 
 	let (broadcast, _run) = serve(&archive.store).await;
+	let mut live = follow(&broadcast, "video").await;
+	assert_eq!(sequence(&mut live).await, Some(3000));
 	let mock = archive.store.inner().clone();
 	mock.take();
 	let gate = mock.stall_gets("rec/video/");
@@ -743,6 +776,122 @@ async fn a_failed_get_refuses_its_group_for_now() {
 	assert_eq!(fetch(&broadcast, "video", 1).await.unwrap(), expected(true, 1, 0..2));
 }
 
+/// An object of a finished recording that can't be read is asked for once, however many keys it
+/// covers, each a timestamp, and once more for the skips it records of the hole below it. The read
+/// hands over every other group, whose starts and ends bound the span
+/// missing, then fails rather than ending as if it were whole.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_object_is_not_read_per_key() {
+	for v3 in [false, true] {
+		let archive = Archive::new();
+		archive.track("video", 0, true).await;
+		for pair in [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]] {
+			let entries = pair.map(|sequence| Entry {
+				end: Some(sequence * 1_000 + 900),
+				..timed(sequence, 0..3)
+			});
+			let skips = v3.then(Vec::new);
+			archive.store_object("video", 0, entries.into(), skips).await;
+		}
+		let bad = "rec/video/0000000000000004000-0000000000000000000";
+		archive.store.inner().fail_gets(bad);
+
+		let config = Config::default().with_finished(true);
+		let consumer = async || {
+			let broadcast = broadcast::Info::new().produce();
+			let served = open(&archive.store, &broadcast, config.clone()).await;
+			archive.store.inner().take();
+			(broadcast, served)
+		};
+		let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let found = [0, 1, 2, 3, 6, 7, 8, 9].map(|sequence| (sequence * 1_000, Some(sequence * 1_000 + 900)));
+		let gets = || {
+			let gets = archive.store.inner().gets();
+			gets.iter().filter(|path| *path == bad).count()
+		};
+
+		let (broadcast, _served) = consumer().await;
+		let track = broadcast.consume().track("video").unwrap();
+		let mut reader = track.subscribe(all()).await.unwrap().ordered();
+		let mut groups = Vec::new();
+		let err = loop {
+			match timeout(5 * REFRESH, reader.next_group()).await.expect("answered") {
+				Ok(Some(mut group)) => {
+					while group.read_frame().await.unwrap().is_some() {}
+					groups.push((group.start, group.end()));
+				}
+				Ok(None) => panic!("a clean end hides the loss"),
+				Err(err) => break err,
+			}
+		};
+		assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
+			"{err}"
+		);
+		assert_eq!(groups, found, "v3 {v3}");
+		assert_eq!(gets(), 1 + usize::from(v3), "v3 {v3}");
+
+		let (broadcast, _served) = consumer().await;
+		let track = broadcast.consume().meta("video").unwrap();
+		let mut reader = track.subscribe(all()).await.unwrap().ordered();
+		let mut groups = Vec::new();
+		let err = loop {
+			match timeout(5 * REFRESH, reader.next_group()).await.expect("answered") {
+				Ok(Some(mut group)) => {
+					group.finished().await.unwrap();
+					groups.push((group.start, group.end()));
+				}
+				Ok(None) => panic!("a clean end hides the loss"),
+				Err(err) => break err,
+			}
+		};
+		assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
+			"{err}"
+		);
+		assert_eq!(groups, found, "v3 {v3} metadata");
+		assert_eq!(gets(), 1 + usize::from(v3), "v3 {v3} metadata");
+	}
+}
+
+/// A track whose newest object can't be read when a reader picks it ends that reader alone: the
+/// others keep reading, and a later reader gets the track once the store recovers.
+#[tokio::test(start_paused = true)]
+async fn a_track_that_cannot_start_ends_its_readers_alone() {
+	for finished in [false, true] {
+		let archive = Archive::new();
+		for track in ["360p", "1080p"] {
+			archive.track(track, 0, true).await;
+			for sequence in 0..3 {
+				archive.object(track, 0, vec![frames(true, sequence, 0..2)]).await;
+			}
+		}
+		let mock = archive.store.inner();
+		let broadcast = broadcast::Info::new().produce();
+		let config = Config::default().with_finished(finished);
+		let (_, run) = open(&archive.store, &broadcast, config).await;
+		let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let track = |name: &str| broadcast.consume().track(name).unwrap();
+		let mut watching = track("360p").subscribe(all()).await.unwrap().ordered();
+		assert_eq!(next(&mut watching).await, Some((0, expected(true, 0, 0..2))));
+
+		mock.fail_gets("rec/1080p/0000000000000000002-");
+		let mut refused = track("1080p").subscribe(all()).await.unwrap().ordered();
+		let read = timeout(5 * REFRESH, refused.next_group()).await.expect("answered");
+		assert!(read.is_err(), "finished {finished}");
+		assert_eq!(next(&mut watching).await, Some((1, expected(true, 1, 0..2))));
+		assert!(!run.is_finished());
+
+		mock.heal_gets();
+		let mut retried = track("1080p").subscribe(all()).await.unwrap().ordered();
+		// A growing archive leaves its newest group open.
+		for sequence in 0..2 {
+			let group = Some((sequence, expected(true, sequence, 0..2)));
+			assert_eq!(next(&mut retried).await, group, "finished {finished}");
+		}
+	}
+}
+
 /// A growing archive is followed through each track's own cursor, a key sorting before
 /// another track's cursor included, and a track added mid-recording joins.
 #[tokio::test(start_paused = true)]
@@ -769,7 +918,7 @@ async fn a_growing_archive_is_followed() {
 	assert_eq!(sequence(&mut a).await, Some(1));
 	assert_eq!(next(&mut b).await.unwrap(), (51, expected(true, 51, 0..2)));
 
-	assert!(unserved(&broadcast, "c"));
+	assert!(unserved(&broadcast, "c").await);
 	archive.track("c", 0, false).await;
 	archive.object("c", 0, vec![frames(false, 0, 0..1)]).await;
 	sleep(2 * REFRESH).await;
@@ -1994,7 +2143,7 @@ async fn a_track_without_its_info_is_skipped_until_it_returns() {
 	let mut video = subscribe(&broadcast, "video").await;
 	assert_eq!(sequence(&mut video).await, Some(0));
 	for track in ["early", "orphan"] {
-		assert!(unserved(&broadcast, track), "{track}");
+		assert!(unserved(&broadcast, track).await, "{track}");
 	}
 
 	// Rechecked by GET alone; a track new to this refresh is confirmed by a listing.
@@ -2458,6 +2607,10 @@ async fn retention_racing_refresh_keeps_following() {
 		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
 			.await
 			.unwrap();
+		let mut reader = answer(&mut consumer, follow(&broadcast, "t")).await;
+		if started {
+			assert_eq!(answer(&mut consumer, sequence(&mut reader)).await, Some(0));
+		}
 		archive.object_v3("t", groups(&[1]), vec![]).await;
 		let gate = archive.store.inner().stall_gets("rec/t/");
 		let mut pending = Box::pin(refresh(
@@ -2592,8 +2745,8 @@ async fn losing_a_continuation_aborts_only_that_group() {
 		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
 			.await
 			.unwrap();
-		let mut reader = subscribe(&broadcast, "t").await;
-		let mut group = reader.next_group().await.unwrap().unwrap();
+		let mut reader = answer(&mut consumer, subscribe(&broadcast, "t")).await;
+		let mut group = answer(&mut consumer, group(&mut reader)).await.unwrap();
 		assert!(group.read_frame().await.unwrap().is_some());
 		archive.object("t", 1, vec![frames(false, 0, 1..2)]).await;
 		if more {
@@ -2631,13 +2784,8 @@ async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
 	let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
 		.await
 		.unwrap();
-	let track = broadcast.consume().track("t").unwrap();
-	let mut reader = track
-		.subscribe(Subscription::default().with_ranges([from(1).with_order(Order::Ascending)]))
-		.await
-		.unwrap()
-		.ordered();
-	let mut group = reader.next_group().await.unwrap().unwrap();
+	let mut reader = answer(&mut consumer, follow(&broadcast, "t")).await;
+	let mut group = answer(&mut consumer, group(&mut reader)).await.unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());
 	let index = &consumer.tracks["t"].index;
 	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
@@ -2791,14 +2939,12 @@ async fn rolling_retention_expires_a_pending_get() {
 	.unwrap();
 	let mock = archive.store.inner();
 	let gate = mock.stall_gets("rec/t/");
-	let mut run = std::pin::pin!(consumer.run());
+	let mut run = Box::pin(consumer.run());
 	let mut read = std::pin::pin!(fetch(&broadcast, "t", 0));
-	assert!(futures::poll!(&mut read).is_pending());
-	assert!(futures::poll!(&mut run).is_pending());
-	assert!(mock.gets().last().unwrap().contains("0000000000000000000-"));
+	until_get(mock, read.as_mut(), run.as_mut(), "0000000000000000000-").await;
 	clock.step_wall(clock.wall() + HOUR);
-	gate.add_permits(1);
-	assert!(futures::poll!(&mut run).is_pending());
+	gate.add_permits(16);
+	let _run = tokio::spawn(run);
 	not_found(read.await);
 	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0"]);
 }
@@ -2856,9 +3002,7 @@ async fn rolling_retention_expires_the_head_during_a_time_seek() {
 	let gate = mock.stall_gets(&key);
 	let mut run = Box::pin(consumer.run());
 	let mut read = std::pin::pin!(read_range(&broadcast, "t", from(1500)));
-	assert!(futures::poll!(&mut read).is_pending());
-	assert!(futures::poll!(&mut run).is_pending());
-	assert!(mock.gets().last().unwrap().ends_with(&key));
+	until_get(mock, read.as_mut(), run.as_mut(), &key).await;
 	clock.step_wall(clock.wall() + HOUR / 2);
 	gate.add_permits(1);
 	let _run = tokio::spawn(run);
@@ -2881,13 +3025,8 @@ async fn rolling_retention_replays_continuations_already_indexed_by_a_fill() {
 	)
 	.await
 	.unwrap();
-	let mut playing = broadcast
-		.consume()
-		.track("t")
-		.unwrap()
-		.fetch_group(1, None)
-		.await
-		.unwrap();
+	let track = broadcast.consume().track("t").unwrap();
+	let mut playing = answer(&mut consumer, track.fetch_group(1, None)).await.unwrap();
 	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "1/0");
 	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
 	for sequence in [2, 3] {
@@ -2998,7 +3137,7 @@ async fn a_live_reader_after_a_pause_starts_at_the_newest_stored_group() {
 		let whole = if closed { 0..1 } else { 0..2 };
 		assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), expected(false, 1, whole));
 		assert_eq!(fetch(&broadcast, "t", 20).await.unwrap(), expected(false, 20, 0..1));
-		assert!(!unserved(&broadcast, "added"));
+		assert!(!unserved(&broadcast, "added").await);
 
 		for expected in 50..53 {
 			archive.object("t", 0, groups(&[expected])).await;
@@ -3066,6 +3205,7 @@ async fn a_read_past_a_pause_waits_for_its_listing() {
 		archive.object("t", 0, vec![entry]).await;
 	}
 	let (broadcast, _run) = serve(&archive.store).await;
+	assert_eq!(sequence(&mut follow(&broadcast, "t").await).await, Some(2000));
 	sleep(10 * REFRESH).await;
 	for start in [3, 4, 5] {
 		archive.object("t", 0, vec![timed(start, 0..1)]).await;
@@ -3139,6 +3279,7 @@ async fn a_track_emptied_during_a_pause_follows_on() {
 	archive.object("t", 0, groups(&[1])).await;
 	let broadcast = broadcast::Info::new().produce();
 	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	assert_eq!(sequence(&mut follow(&broadcast, "t").await).await, Some(1));
 	for emptied in [false, true] {
 		sleep(10 * REFRESH).await;
 		archive.prune("t", if emptied { 0 } else { 1 }).await;

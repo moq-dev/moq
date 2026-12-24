@@ -1,6 +1,7 @@
 //! A test object store: any inner store plus an operation log and injected failures.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub(crate) enum Op {
 #[derive(Debug, Default)]
 struct State {
 	ops: Vec<Op>,
+	/// The bytes each successful GET downloads, by path.
+	downloads: Vec<(String, Range<u64>)>,
 	/// PUTs whose path contains any of these fail.
 	fail_puts: Vec<String>,
 	/// GETs whose path contains any of these fail, as a store outage would.
@@ -102,6 +105,11 @@ impl Mock {
 				_ => None,
 			})
 			.collect()
+	}
+
+	/// The path and bytes of every successful GET since the last call.
+	pub fn downloads(&self) -> Vec<(String, Range<u64>)> {
+		std::mem::take(&mut self.state().downloads)
 	}
 
 	pub fn fail_puts(&self, pattern: &str) -> &Self {
@@ -377,7 +385,13 @@ impl ObjectStore for Mock {
 			Err(object_store::Error::NotFound { path, source }) if self.state().deny_missing => {
 				Err(object_store::Error::PermissionDenied { path, source })
 			}
-			got => got,
+			got => {
+				if let Ok(got) = &got {
+					let download = (location.to_string(), got.range.clone());
+					self.state().downloads.push(download);
+				}
+				got
+			}
 		}
 	}
 

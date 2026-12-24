@@ -1,11 +1,16 @@
 //! Serve one broadcast's archive as an ordinary broadcast.
 //!
-//! A [`Consumer`] lists a [`Store`] prefix a [`Producer`](crate::Producer) wrote and creates every
+//! A [`Consumer`] lists a [`Store`] prefix a [`Producer`](crate::Producer) wrote and serves every
 //! stored track on a `moq_net` broadcast, the archived catalog included, with its stored
 //! timescale and priority and no max age. [`Config::retention`] can limit playback independently
-//! of when the store deletes old objects, even after the archive has finished. Each
-//! track's live feed starts at its newest stored sequence, and every older group is served on
+//! of when the store deletes old objects, even after the archive has finished. A track's first
+//! read starts its live feed at its newest stored sequence, and every older group is served on
 //! demand from the store through [`track::Requests`](moq_net::track::Requests) fills.
+//!
+//! Opening an archive downloads no media, and each reader costs only what it reads. A metadata
+//! reader downloads the table at the front of each object it covers, up to 4 KiB of it first and
+//! twice as much each time that falls short. A payload reader then downloads the groups it asks
+//! for, neighbours in one GET, plus the track's newest group once, which places its live edge.
 //!
 //! A reader's time start older than the newest group is looked up from the object keys, each of
 //! which carries where its group starts, so the range starts at the stored group containing it
@@ -42,13 +47,14 @@
 //!
 //! let store = moq_archive::Store::new(InMemory::new(), "recordings/demo");
 //! let consumer = moq_archive::Consumer::open(store, broadcast, Default::default()).await?;
-//! // Every stored track exists now: announce its publication, then serve it.
+//! // Every stored track is listed now: announce the broadcast, then answer its readers.
 //! consumer.run().await?;
 //! # Ok(())
 //! # }
 //! ```
 
 mod index;
+mod object;
 mod track;
 
 #[cfg(test)]
@@ -57,18 +63,19 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use moq_net::broadcast;
-use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::ObjectStore;
 
-use crate::layout::{self, End, Object};
+use crate::layout::{self, End};
 use crate::{Error, Result, Store};
-use index::{Index, Start};
+use index::Index;
+use object::{Cached, Key, Weight};
+use track::Stage;
 
 /// How a [`Consumer`] follows and caches its archive.
 #[derive(Clone, Debug)]
@@ -79,7 +86,8 @@ pub struct Config {
 	/// How often a growing archive is listed for new objects and tracks while something reads it.
 	/// An unread archive is not listed.
 	pub refresh: Duration,
-	/// The most object bytes kept in memory, so neighbouring groups come from one GET.
+	/// The most object bytes kept in memory, so neighbouring groups come from one GET and a track's
+	/// frame headers are read once.
 	pub cache: u64,
 	/// Limit reads from this consumer to objects whose store last-modified time is less
 	/// than this age behind the kio wall clock. Rewriting an object restarts its window.
@@ -130,9 +138,11 @@ impl Config {
 pub struct Consumer<S> {
 	shared: Arc<Shared<S>>,
 	broadcast: broadcast::Producer,
-	/// Says when the broadcast closed. With no handler, a name the archive does not hold is
-	/// not found.
-	closed: broadcast::Consumer,
+	/// Asks for each copy of a track once something looks it up. A name the archive does not hold
+	/// is not found.
+	requests: broadcast::Requests,
+	/// Lists every stored track, looked up or not.
+	lister: broadcast::Lister,
 	refresh: Duration,
 	tracks: HashMap<String, Track>,
 	/// Tracks skipped since a listing confirmed their `.info` gone.
@@ -161,13 +171,33 @@ impl Finisher {
 struct Shared<S> {
 	retention: Option<Duration>,
 	store: Store<S>,
-	cache: quick_cache::sync::Cache<Path, Arc<Object>, Weight>,
+	cache: quick_cache::sync::Cache<Key, Cached, Weight>,
 }
 
 struct Track {
 	index: Arc<Mutex<Index>>,
-	live: track::Live,
-	dynamic: moq_net::track::Requests,
+	info: moq_net::track::Info,
+	/// The copy of whole frames, once something looked it up.
+	payload: Option<track::Live>,
+	/// The copy of frame headers alone, for metadata readers.
+	meta: Option<track::Live>,
+	/// Once the archive grows no more, how the track ended.
+	end: Option<Option<End>>,
+}
+
+impl Track {
+	/// Each copy, and whether it takes payload.
+	fn copies(&mut self) -> impl Iterator<Item = (bool, &mut track::Live)> {
+		let payload = self.payload.as_mut().map(|live| (true, live));
+		payload.into_iter().chain(self.meta.as_mut().map(|live| (false, live)))
+	}
+
+	fn copy(&mut self, payload: bool) -> &mut Option<track::Live> {
+		match payload {
+			true => &mut self.payload,
+			false => &mut self.meta,
+		}
+	}
 }
 
 /// Where a serving [`Consumer`]'s listing of its archive stands.
@@ -178,6 +208,8 @@ enum Listing {
 	Paused,
 	/// Always run to completion, since it advances index cursors before its result feeds the tracks.
 	Running(BoxFuture<'static, Result<Refreshed>>),
+	/// Held up by starting the feeds newly needed from what was listed.
+	Feeding(BoxFuture<'static, Vec<Push>>),
 	/// The archive grows no more.
 	Ended,
 }
@@ -187,8 +219,8 @@ enum Listing {
 struct Refreshed {
 	/// Tracks new since the last refresh, with their index.
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
-	/// Each track's new objects, fed live from the sequence given.
-	pushes: Vec<(String, Vec<track::Update>, u64)>,
+	/// What each copy's live feed takes.
+	pushes: Vec<Push>,
 	/// Each track's keys answered as not found that skip-only records listed since cover.
 	late: Vec<(String, Vec<std::ops::Range<u64>>)>,
 	/// Each track's clean end, if it has one, on the final listing.
@@ -197,19 +229,31 @@ struct Refreshed {
 	expired: HashSet<String>,
 }
 
-/// A track as a refresh starts: where its listing resumes and where its feed stands.
+/// What was read for the live feed of one copy of track `name`.
+struct Push {
+	name: String,
+	payload: bool,
+	/// The objects, and the group it takes them from.
+	read: Result<(Vec<track::Update>, u64)>,
+}
+
+/// A track as a refresh starts: where its listing resumes and where its feeds stand.
 struct Snapshot {
 	name: String,
 	index: Arc<Mutex<Index>>,
-	/// Whether the feed takes every new object, rather than only the newest stored group.
-	started: bool,
-	/// The newest group fed before the feed paused, which it never goes back below.
-	paused: Option<u64>,
+	payload: Stage,
+	meta: Stage,
 }
 
 impl<S: ObjectStore> Consumer<S> {
-	/// List `store`'s prefix and create every stored track on `broadcast`, so a host can announce
-	/// it with every track listed.
+	/// List `store`'s prefix and list every stored track on `broadcast`, so a host can announce
+	/// it with every track known. Downloads no media.
+	///
+	/// The consumer answers every track requested of `broadcast` from here on, once [`Self::run`]
+	/// runs, so nothing else can handle its [requests](broadcast::Producer::requests) or its
+	/// track listing, and it fails with [`moq_net::Error::Duplicate`] when something does list it.
+	/// Pass a broadcast nothing reads yet: a metadata reader asks only for frame headers once it
+	/// opened.
 	///
 	/// Fails with [`Error::NotFound`] when the prefix holds no track with its `.info`, and with
 	/// [`Error::Path`] when it holds a key the layout does not name.
@@ -224,9 +268,13 @@ impl<S: ObjectStore> Consumer<S> {
 				Weight,
 			),
 		});
+		// Metadata readers get a copy of their own, which no payload is downloaded for.
+		broadcast.serve_meta();
+		let requests = broadcast.requests();
 		let mut consumer = Self {
 			shared,
-			closed: broadcast.consume(),
+			lister: requests.lister()?,
+			requests,
 			broadcast,
 			refresh: config.refresh,
 			tracks: HashMap::new(),
@@ -240,6 +288,7 @@ impl<S: ObjectStore> Consumer<S> {
 			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
 		}
 		consumer.apply(refreshed)?;
+		consumer.lister.synced();
 		Ok(consumer)
 	}
 
@@ -252,9 +301,11 @@ impl<S: ObjectStore> Consumer<S> {
 
 	/// Serve the archive until the broadcast closes, following it while it grows.
 	///
-	/// Fails when the store does, or when it holds a key or object the layout does not name. The
-	/// broadcast then closes before every track still live drops, so their readers end with
-	/// [`moq_net::StreamError::Unroutable`] and look for another route. Dropping the consumer instead
+	/// A track whose newest group can't be read when a reader first asks for it ends its readers
+	/// alone, and the next one asks again. Any other failure of the store, or a key or object the
+	/// layout does not name, fails the archive. The broadcast then closes before every track still
+	/// live drops, so their readers end with [`moq_net::StreamError::Unroutable`] and look for
+	/// another route. Dropping the consumer instead
 	/// drops them with the broadcast left open.
 	pub async fn run(mut self) -> Result<()> {
 		let result = self.serve().await;
@@ -272,8 +323,10 @@ impl<S: ObjectStore> Consumer<S> {
 
 		enum Event {
 			List { finished: bool },
+			Feed,
 			Pause,
 			Refreshed(Result<Refreshed>),
+			Fed(Vec<Push>),
 			Closed,
 		}
 
@@ -282,24 +335,41 @@ impl<S: ObjectStore> Consumer<S> {
 				while let Poll::Ready(Ok(now)) = demand.poll_wanted_changed(waiter) {
 					wanted = now;
 				}
-				for track in self.tracks.values() {
-					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
-						let serve = track::serve(
-							self.shared.clone(),
-							track.index.clone(),
-							track.live.reach(),
-							track.dynamic.clone(),
-							fill,
-						);
-						fills.push(task(serve.boxed()));
+				let closed = self.poll_requested(waiter);
+				for track in self.tracks.values_mut() {
+					let index = track.index.clone();
+					for (payload, live) in track.copies() {
+						while let Poll::Ready(Ok(Some(fill))) = live.requests().poll_requested_fill(waiter) {
+							let serve = track::serve(
+								self.shared.clone(),
+								index.clone(),
+								live.reach(),
+								live.requests().clone(),
+								fill,
+								payload,
+							);
+							fills.push(task(serve.boxed()));
+						}
 					}
 				}
 				let _ = fills.poll(waiter);
+				let mut starting = false;
+				for track in self.tracks.values_mut() {
+					for (_, live) in track.copies() {
+						starting |= live.poll_wanted(waiter);
+					}
+				}
 				let due = match &mut listing {
 					Listing::Running(refresh) => match waiter.poll_future(refresh.as_mut()) {
 						Poll::Ready(refreshed) => return Poll::Ready(Event::Refreshed(refreshed)),
 						Poll::Pending => None,
 					},
+					Listing::Feeding(feed) => match waiter.poll_future(feed.as_mut()) {
+						Poll::Ready(pushes) => return Poll::Ready(Event::Fed(pushes)),
+						Poll::Pending => None,
+					},
+					// A reader arriving at a paused archive lists it first.
+					Listing::Scheduled(_) | Listing::Ended if starting => Some(Event::Feed),
 					Listing::Ended => None,
 					Listing::Scheduled(_) | Listing::Paused if self.finish.poll_closed(waiter).is_ready() => {
 						Some(Event::List { finished: true })
@@ -313,24 +383,42 @@ impl<S: ObjectStore> Consumer<S> {
 				if let Some(event) = due {
 					return Poll::Ready(event);
 				}
-				self.closed.poll_closed(waiter).map(|()| Event::Closed)
+				ready!(closed);
+				Poll::Ready(Event::Closed)
 			})
 			.await;
 
 			match event {
 				Event::List { finished } => {
 					let (shared, expired) = (self.shared.clone(), self.expired.clone());
+					// Nobody holds these any more, though something else reads the archive.
+					for track in self.tracks.values_mut() {
+						let index = track.index.clone();
+						for (_, live) in track.copies().filter(|(_, live)| live.is_unread()) {
+							live.pause(&index.lock().unwrap());
+						}
+					}
 					listing = Listing::Running(refresh(shared, self.snapshots(), expired, finished).boxed());
+				}
+				Event::Feed => {
+					listing = Listing::Feeding(feed(self.shared.clone(), self.snapshots()).boxed());
 				}
 				// Nobody reads, so nobody loses the live copies let go of.
 				Event::Pause => {
 					listing = Listing::Paused;
 					for track in self.tracks.values_mut() {
-						track.live.pause(self.shared.retention.is_some());
+						let index = track.index.clone();
+						for (_, live) in track.copies() {
+							live.pause(&index.lock().unwrap());
+						}
 					}
 				}
 				Event::Refreshed(refreshed) => {
 					self.apply(refreshed?)?;
+					listing = self.schedule();
+				}
+				Event::Fed(pushes) => {
+					self.feed(pushes)?;
 					listing = self.schedule();
 				}
 				Event::Closed => return Ok(()),
@@ -348,14 +436,35 @@ impl<S: ObjectStore> Consumer<S> {
 		}
 	}
 
-	fn snapshots(&self) -> Vec<Snapshot> {
+	/// Serve each copy of a track something looked up, until the broadcast closes.
+	fn poll_requested(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		loop {
+			let Ok(request) = ready!(self.requests.poll_requested_track(waiter)) else {
+				return Poll::Ready(());
+			};
+			let Some(track) = self.tracks.get_mut(request.name()) else {
+				request.reject(moq_net::StreamError::NotFound.into());
+				continue;
+			};
+			let payload = !request.meta();
+			*track.copy(payload) = Some(track::Live::new(request, track.info.clone()));
+		}
+	}
+
+	fn snapshots(&mut self) -> Vec<Snapshot> {
 		self.tracks
-			.iter()
-			.map(|(name, track)| Snapshot {
-				name: name.clone(),
-				index: track.index.clone(),
-				started: track.live.is_started(),
-				paused: track.live.paused(),
+			.iter_mut()
+			.map(|(name, track)| {
+				let mut stage = |payload| {
+					let live = track.copy(payload).as_mut();
+					live.map_or(Stage::Idle, |live| live.refresh())
+				};
+				Snapshot {
+					payload: stage(true),
+					meta: stage(false),
+					name: name.clone(),
+					index: track.index.clone(),
+				}
 			})
 			.collect()
 	}
@@ -363,50 +472,71 @@ impl<S: ObjectStore> Consumer<S> {
 	fn apply(&mut self, refreshed: Refreshed) -> Result<()> {
 		self.expired = refreshed.expired;
 		for (name, info, index) in refreshed.added {
-			let producer = self
-				.broadcast
-				.create_track(name.as_str(), info)
-				.ok_or(moq_net::Error::Duplicate)?;
-			// The store serves a fill from any frame of a stored group.
-			let dynamic = producer.requests().partial_groups();
-			self.tracks.insert(
-				name,
-				Track {
-					index,
-					live: track::Live::new(producer, dynamic.clone()),
-					dynamic,
-				},
-			);
-		}
-		for (name, objects, from) in refreshed.pushes {
-			if let Some(track) = self.tracks.get_mut(&name) {
-				let mut index = track.index.lock().unwrap();
-				track.live.push(&objects, from, &mut index)?;
-			}
-		}
-		// The listing is in, so a feed it found nothing for stands where it paused.
-		for track in self.tracks.values_mut() {
-			track.live.resume();
+			self.lister.add(name.as_str(), info.clone())?;
+			let track = Track {
+				index,
+				info,
+				payload: None,
+				meta: None,
+				end: None,
+			};
+			self.tracks.insert(name, track);
 		}
 		// A skip supersedes the drop that answered the key before its record was listed, so every
 		// later read agrees with a consumer opened after.
 		for (name, late) in refreshed.late {
-			if let Some(track) = self.tracks.get(&name) {
-				for run in late {
-					track.dynamic.skip_groups(run);
+			if let Some(track) = self.tracks.get_mut(&name) {
+				for (_, live) in track.copies() {
+					for run in &late {
+						live.requests().skip_groups(run.clone());
+					}
 				}
 			}
 		}
 		if let Some(ends) = refreshed.ends {
 			for (name, end) in ends {
 				if let Some(track) = self.tracks.get_mut(&name) {
-					let mut index = track.index.lock().unwrap();
-					track.live.end(end, &mut index)?;
+					track.end = Some(end);
 				}
 			}
 			self.ended = true;
 		}
 		self.listed = kio::clock::now();
+		self.feed(refreshed.pushes)
+	}
+
+	/// Feed each copy what a refresh read for it, then settle those it found nothing for.
+	fn feed(&mut self, pushes: Vec<Push>) -> Result<()> {
+		for push in pushes {
+			if let Some(track) = self.tracks.get_mut(&push.name) {
+				let index = track.index.clone();
+				let copy = track.copy(push.payload);
+				if let Some(live) = copy {
+					let following = live.is_started();
+					let fed =
+						(push.read).and_then(|(objects, from)| live.push(&objects, from, &mut index.lock().unwrap()));
+					match fed {
+						Ok(()) => {}
+						Err(err) if following => return Err(err),
+						// Only what one reader asked for, so only its track's readers end.
+						Err(err) => {
+							tracing::warn!(track = %push.name, %err, "archived track can't start");
+							*copy = None;
+						}
+					}
+				}
+			}
+		}
+		for track in self.tracks.values_mut() {
+			let (index, end) = (track.index.clone(), track.end);
+			for (_, live) in track.copies() {
+				// A feed nothing was found for stands where it paused.
+				live.resume();
+				if let Some(end) = end {
+					live.end(end, &mut index.lock().unwrap())?;
+				}
+			}
+		}
 		Ok(())
 	}
 }
@@ -417,7 +547,7 @@ pub(crate) fn replay_end<T>(sealed: bool, marker: Option<T>) -> Option<T> {
 }
 
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
-/// what each track's live feed takes next. `expired` names the tracks already confirmed to have
+/// what each live feed takes next, if any. `expired` names the tracks already confirmed to have
 /// lost their `.info`.
 async fn refresh<S: ObjectStore>(
 	shared: Arc<Shared<S>>,
@@ -463,18 +593,19 @@ async fn refresh<S: ObjectStore>(
 		tracks.push(Snapshot {
 			name,
 			index,
-			started: false,
-			paused: None,
+			payload: Stage::Idle,
+			meta: Stage::Idle,
 		});
 	}
 
 	let mut ends = Vec::new();
-	'tracks: for track in tracks {
-		let timed = track.index.lock().unwrap().timed();
+	for track in tracks {
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
-		// On opening, preserve fallback candidates until the newest GET succeeds.
-		if track.started {
+		if [track.payload, track.meta].contains(&Stage::Following) {
 			shared.expire(&mut track.index.lock().unwrap());
+		} else if shared.retention.is_some() {
+			// Preserve fallback candidates until a GET shows the newest object is still there.
+			newest(&shared, &track.index, None).await?;
 		}
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
 		if skips {
@@ -487,125 +618,121 @@ async fn refresh<S: ObjectStore>(
 			ends.push((track.name.clone(), listed.end));
 		}
 
-		let (objects, from, newest) = match track.started {
-			true => (
-				listed
-					.objects
-					.into_iter()
-					.map(|(start, stored)| (start, stored.path))
-					.collect(),
-				0,
-				None,
-			),
-			false => {
-				// A lifecycle batch may expire the newest before older objects.
-				// Walk strictly backwards, even if reconciliation finds newer keys.
-				let mut candidate = track.index.lock().unwrap().newest();
-				loop {
-					let Some((start, path)) = candidate else {
-						continue 'tracks;
-					};
-					let Some(newest) = object(&shared, &track.index, &path, start, timed).await? else {
-						candidate = track.index.lock().unwrap().at(start);
-						continue;
-					};
-					let sequence = newest.entries.last().ok_or(Error::Empty)?.sequence;
-					if Some(sequence) < track.paused {
-						continue 'tracks;
-					}
-					let holding = track.index.lock().unwrap().holding(sequence, 0).0;
-					break (holding, sequence, Some((start, newest)));
-				}
-			}
-		};
-		let mut fetched = Vec::with_capacity(objects.len());
-		for (start, path) in objects {
-			let loaded = match &newest {
-				Some((key, object)) if *key == start => Some(object.clone()),
-				_ => object(&shared, &track.index, &path, start, timed).await?,
-			};
-			match loaded {
-				Some(object) => fetched.push(track::Update::Media(object)),
-				None if start.1 > 0 => fetched.push(track::Update::LostContinuation(start.0)),
-				None => {}
-			}
-		}
-		if !fetched.is_empty() {
-			refreshed.pushes.push((track.name, fetched, from));
-		}
+		push(&shared, &track, &listed.objects, &mut refreshed.pushes).await;
 	}
 	refreshed.ends = ended.then_some(ends);
 	Ok(refreshed)
 }
 
-impl<S> Shared<S> {
-	fn expire(&self, index: &mut Index) {
-		index.expire(|path| {
-			self.cache.remove(path);
-		});
+/// GET what each live feed that starts now takes, from what was already listed.
+async fn feed<S: ObjectStore>(shared: Arc<Shared<S>>, tracks: Vec<Snapshot>) -> Vec<Push> {
+	let mut pushes = Vec::new();
+	for track in tracks {
+		push(&shared, &track, &[], &mut pushes).await;
+	}
+	pushes
+}
+
+/// GET what each of `track`'s live feeds takes next, given the `objects` just listed.
+async fn push<S: ObjectStore>(
+	shared: &Shared<S>,
+	track: &Snapshot,
+	objects: &[index::Listing],
+	pushes: &mut Vec<Push>,
+) {
+	// Payload first, since the GET of a new object brings the table the headers come from.
+	for (payload, stage) in [(true, track.payload), (false, track.meta)] {
+		let read = next(shared, &track.index, objects, stage, payload).await;
+		if !matches!(&read, Ok((objects, _)) if objects.is_empty()) {
+			pushes.push(Push {
+				name: track.name.clone(),
+				payload,
+				read,
+			});
+		}
 	}
 }
 
-/// The object at `path`, from the cache or one GET, checked against the key it is listed under.
-/// Only a confirming listing turns an unavailable object into a retention gap.
+/// GET what a live feed at `stage` takes next, and the group it takes it from: all of `objects`
+/// once it follows, or the newest stored group to start it.
+async fn next<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	objects: &[index::Listing],
+	stage: Stage,
+	payload: bool,
+) -> Result<(Vec<track::Update>, u64)> {
+	let (objects, from) = match stage {
+		Stage::Idle => return Ok((Vec::new(), 0)),
+		Stage::Following => {
+			let objects = objects.iter().map(|(start, stored)| (*start, stored.path.clone()));
+			(objects.collect(), 0)
+		}
+		Stage::Starting(paused) => match newest(shared, index, paused).await? {
+			Some(newest) => newest,
+			None => return Ok((Vec::new(), 0)),
+		},
+	};
+	let mut fetched = Vec::with_capacity(objects.len());
+	for (start, path) in objects {
+		match object(shared, index, start, &path, from, payload).await? {
+			Some(object) => fetched.push(track::Update::Media(object)),
+			None if start.1 > 0 => fetched.push(track::Update::LostContinuation(start)),
+			None => {}
+		}
+	}
+	Ok((fetched, from))
+}
+
+/// The newest stored group and the objects holding it, oldest first, or `None` when the track
+/// holds none, or none at or past the group a feed `paused` at.
+async fn newest<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	paused: Option<u64>,
+) -> Result<Option<(Vec<(index::Start, object_store::path::Path)>, u64)>> {
+	let timed = index.lock().unwrap().timed();
+	// A lifecycle batch may expire the newest before older objects. Reading one that is gone drops
+	// it from the index for good, so only a store pruning as fast as it is read keeps this going.
+	loop {
+		let Some((start, path)) = index.lock().unwrap().newest() else {
+			return Ok(None);
+		};
+		let Some(newest) = object::open(shared, index, &path, start, timed, false).await? else {
+			continue;
+		};
+		let sequence = newest.table.entries.last().ok_or(Error::Empty)?.sequence;
+		if Some(sequence) < paused {
+			return Ok(None);
+		}
+		let holding = index.lock().unwrap().holding(sequence, 0).0;
+		return Ok(Some((holding, sequence)));
+	}
+}
+
+/// An object for a live feed taking its groups from `from` on, with their payloads if it does.
 async fn object<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
-	path: &Path,
-	start: Start,
-	timed: bool,
-) -> Result<Option<Arc<Object>>> {
-	if shared.retention.is_some() && !index.lock().unwrap().contains(start) {
+	start: index::Start,
+	path: &object_store::path::Path,
+	from: u64,
+	payload: bool,
+) -> Result<Option<object::Object>> {
+	let timed = index.lock().unwrap().timed();
+	let whole = payload && start.0 >= from;
+	let Some(object) = object::open(shared, index, path, start, timed, whole).await? else {
 		return Ok(None);
+	};
+	if !payload {
+		return Ok(Some(object));
 	}
-	let result = shared
-		.cache
-		.get_or_insert_async(path, async {
-			let bytes = shared.store.inner().get(path).await?.bytes().await?;
-			let object = Object::decode(bytes, timed)?;
-			let found = object.start()?;
-			if (found.group, found.frame) != start {
-				return Err(Error::Path(path.to_string()));
-			}
-			Ok(Arc::new(object))
-		})
-		.await;
-	// A fill can wait for storage across the cutoff, or race another fill's pruning.
-	if shared.retention.is_some() && result.is_ok() {
-		let mut index = index.lock().unwrap();
-		shared.expire(&mut index);
-		if !index.contains(start) {
-			shared.cache.remove(path);
-			return Ok(None);
-		}
-	}
-	match result {
-		Ok(object) => Ok(Some(object)),
-		Err(err) => match index::pruned(shared.store.inner(), index, start).await {
-			Ok(true) => Ok(None),
-			Ok(false) => {
-				tracing::warn!(%path, %err, "archived object is unavailable");
-				Err(err)
-			}
-			Err(list) => {
-				tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list");
-				Err(err)
-			}
-		},
-	}
+	let entries = &object.table.entries;
+	let wanted = entries.partition_point(|entry| entry.sequence < from)..entries.len();
+	object::read(shared, index, object, wanted, |sequence| sequence >= from).await
 }
 
 /// Adapt a boxed future into a [`kio::Tasks`] task.
 fn task(mut future: BoxFuture<'static, ()>) -> impl FnMut(&kio::Waiter) -> Poll<()> + Send {
 	move |waiter| waiter.poll_future(future.as_mut())
-}
-
-/// Weighs a cached object by its payload bytes plus a small per-frame overhead.
-#[derive(Clone)]
-struct Weight;
-
-impl quick_cache::Weighter<Path, Arc<Object>> for Weight {
-	fn weight(&self, _path: &Path, object: &Arc<Object>) -> u64 {
-		object.weight()
-	}
 }

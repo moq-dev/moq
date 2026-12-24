@@ -9,7 +9,9 @@
 
 use bytes::Bytes;
 
-use crate::layout::{At, End, Entry, Frame, Name, Object, SkipRecord, Start, parse_skip, parse_track, skip_name};
+use crate::layout::{
+	At, End, Entry, Frame, Name, Object, SkipRecord, Start, Table, parse_skip, parse_track, skip_name,
+};
 use crate::path::encode_track;
 
 /// One fuzz target body: it returns whether the input decoded.
@@ -74,7 +76,24 @@ fn object(data: &[u8], timed: bool) -> bool {
 	assert_eq!(Name::parse(&name).expect("an object key parses"), Name::Object(start));
 	object.next().expect("a decoded object has a next position");
 	object.timestamp();
-	object.weight();
+
+	// A table read as a prefix is `None` until it is whole, then the same whatever follows it.
+	let size = encoded.len() as u64;
+	let table = Table::decode(&encoded, size, timed)
+		.expect("an encoded object has a table")
+		.expect("a whole object holds its table");
+	table.weight();
+	let len = table.entries[0].payload.start as usize;
+	assert_eq!(
+		Table::decode(&encoded[..len], size, timed).unwrap(),
+		Some(table),
+		"{data:?}"
+	);
+	assert_eq!(
+		Table::decode(&encoded[..len - 1], size, timed).unwrap(),
+		None,
+		"{data:?}"
+	);
 	true
 }
 
@@ -120,7 +139,7 @@ fn skip(data: &[u8]) -> bool {
 	let encoded = record
 		.encode(3)
 		.unwrap_or_else(|err| panic!("{record:?} does not encode: {err}"));
-	let again = SkipRecord::decode(encoded.clone()).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	let again = SkipRecord::decode(&encoded).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
 	assert_eq!(again, record, "{data:?}");
 	true
 }

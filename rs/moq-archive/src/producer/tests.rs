@@ -120,7 +120,7 @@ async fn skip_records(store: &Store<Mock>, track: &str) -> BTreeMap<String, Skip
 		let Some(name) = key.strip_prefix(&dir) else {
 			continue;
 		};
-		let record = SkipRecord::decode(get(store, &key).await.unwrap()).unwrap();
+		let record = SkipRecord::decode(&get(store, &key).await.unwrap()).unwrap();
 		records.insert(name.to_string(), record);
 	}
 	records

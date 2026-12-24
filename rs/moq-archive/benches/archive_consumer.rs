@@ -141,8 +141,8 @@ fn vod(case: Case) -> (Case, broadcast::Producer, Run) {
 	finished(Config::default().cache, case)
 }
 
-// About a hundred 160-byte objects (at most 32 shards for 1024 estimated items, so each holds
-// three or more), so longer replays insert and evict once per object.
+// About fifty 160-byte objects, each weighing 288 bytes as a table and a group, so longer replays
+// insert and evict both for every object.
 fn tiny(case: Case) -> (Case, broadcast::Producer, Run) {
 	finished(16 * 1024, case)
 }

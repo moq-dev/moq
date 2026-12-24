@@ -113,7 +113,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 					if dvr {
 						for (seq, path) in records {
 							let bytes = store.inner().get(&path).await?.bytes().await?;
-							let record = SkipRecord::decode(bytes)?;
+							let record = SkipRecord::decode(&bytes)?;
 							let high = record.skips.last().ok_or(Error::Empty)?.end - 1;
 							track.skips.push(StoredSkip { seq, high, path });
 						}
