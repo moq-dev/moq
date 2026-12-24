@@ -1,4 +1,8 @@
 //! Receive encoded video independently of the paced decoder and window.
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -976,15 +980,14 @@ pub(crate) mod tests {
 		let (picture, at) = first.expect("video froze: its pictures were evicted before they were due");
 		assert_eq!(picture, 0, "the first picture was kept until it was due");
 		assert!((5_000..5_100).contains(&at), "played in sync with audio: {at}");
-		let held = shared - min;
-		// The live join resolved once, so only the budget follows the shared delay.
-		assert_eq!(
-			source.subscription().map(|subscription| subscription.ranges),
-			Some(vec![moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(min),
-				max: Some(max + held),
-			})]),
-			"the subscription's budget grows with the shared delay"
+		// The live join is held where it started, then carries the grown budget.
+		let ranges = source.subscription().unwrap().ranges;
+		assert!(
+			match ranges[0].start {
+				moq_net::track::Start::Live { max: Some(budget), .. } => budget > max,
+				start => start == moq_net::track::Start::Time(0),
+			},
+			"the subscription's budget grows with the shared delay: {ranges:?}"
 		);
 		let _finished = producer.finish().unwrap();
 		task.await.unwrap().unwrap();

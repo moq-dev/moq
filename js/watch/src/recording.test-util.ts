@@ -31,6 +31,8 @@ export type RecordOptions = {
 	captions?: boolean;
 	/** Code every other picture after a keyframe as a B-frame, fed after the one following it. */
 	bframes?: boolean;
+	/** The bytes of each picture, a few unless set. */
+	size?: number;
 };
 
 // A recording whose catalog is timed like its media, with a video group per second. Each ingest
@@ -59,6 +61,11 @@ export function record(origin: Origin.Producer, options: RecordOptions = {}) {
 	const name = (tag: number, kind: string) =>
 		options.stable ? { id: kind, track: { track: `${tag}.${kind}` } } : { id: `${tag}.${kind}`, track: {} };
 	const audioGroup = options.audioGroup ?? GOP;
+	const coded = (tag: number, key: boolean) => {
+		const picture = new Uint8Array(Math.max(3, options.size ?? 0));
+		picture.set([HEIGHT / 10, tag, Number(key)]);
+		return picture;
+	};
 
 	// Publish both catalogs for a session's media at `at` ms, its video disabled unless `enabled`.
 	const publish = (tag: number, at: number, kinds: { video: boolean; audio: boolean }, enabled = true) => {
@@ -176,8 +183,7 @@ export function record(origin: Origin.Producer, options: RecordOptions = {}) {
 					text?.encode(new TextEncoder().encode(`${tag}:${pts / GOP}`), Duration.millis(pts), true);
 				if (pts % FRAME !== 0) continue;
 				const key = pts % GOP === 0;
-				const picture = (at: number) =>
-					video?.encode(new Uint8Array([HEIGHT / 10, tag, Number(key)]), Duration.millis(at), key);
+				const picture = (at: number) => video?.encode(coded(tag, key), Duration.millis(at), key);
 				// The B-frame at an odd picture follows the next one in decode order.
 				if (!options.bframes || key) picture(pts);
 				else if (((pts % GOP) / FRAME) % 2 === 0) {

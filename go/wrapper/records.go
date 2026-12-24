@@ -86,7 +86,9 @@ type Delay struct {
 	// allows, and a decoder starts it as zero. A range with a Start ignores it, and a missing
 	// group is given up by Max alone. A Min past Max starts a live join no further back than the
 	// group covering the point Max behind the live edge, since the publisher serves no older
-	// group. moq-lite-07 sends it upstream.
+	// group. No subscription carries it.
+	//
+	// Deprecated: state only Max. Delivery, a max delay and an order, replaces Delay in 0.23.
 	Min *time.Duration
 	// Max is how far a non-latest group may fall behind the live edge before it is skipped. Zero
 	// skips immediately; a larger value tolerates that much reordering. With no range Start

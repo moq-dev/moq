@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
+import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import { Identity, Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
@@ -691,7 +692,7 @@ it("renders late transcript revisions from an include without raising automatic 
 		expect(dom.nodes.map((node) => node.data).join("")).toBe("Hello");
 		expect(sync.out.delay.peek()).toEqual(targetDelay);
 		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
-			live: { min: targetDelay, max: Duration.secs(3) },
+			live: { min: null, max: Duration.secs(3).add(Container.HEADROOM) },
 		});
 
 		// Retune the open subscription, clamping a shorter allowance to the live join.
@@ -699,7 +700,7 @@ it("renders late transcript revisions from an include without raising automatic 
 		await waitFor(source.out.config, (config) => config?.delay === 10);
 		await yieldNow();
 		expect(speech.subscription.peek()?.ranges?.[0].start).toEqual({
-			live: { min: targetDelay, max: targetDelay },
+			live: { min: null, max: targetDelay.add(Container.HEADROOM) },
 		});
 	} finally {
 		renderer.close();

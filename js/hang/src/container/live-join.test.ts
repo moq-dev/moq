@@ -1,0 +1,100 @@
+// Viewers joining live at every point of a group, on a link that takes time to carry one:
+// https://github.com/moq-dev/moq/issues/13269. Pairs `rs/moq-net-tests`'s `live_join`.
+
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Duration, yieldNow } from "@moq/clock";
+import * as Net from "@moq/net";
+import { accept } from "../../../net/src/connection/accept.ts";
+import { connect } from "../../../net/src/connection/connect.ts";
+import * as Lite from "../../../net/src/lite/index.ts";
+import { type Bottleneck, createMockTransportPair, manual } from "../../../net/src/mock.ts";
+import { Consumer, type Delay, subscription } from "./consumer.ts";
+import { Format, Producer } from "./legacy.ts";
+
+const FRAME = 1000 / 30;
+/** Frames in each two-second group, and the bytes of each. */
+const GOP = 60;
+const SIZE = 1000;
+/** Bytes per second of media. */
+const RATE = 30 * SIZE;
+/** One way through a relay, a 60 ms round trip a hop. */
+const LATENCY = Duration.millis(60);
+const URL_ = new URL("https://localhost:4443/");
+
+/** One viewer joining every 100 ms over a group: the frames each was handed, by how far in it joined. */
+async function sweep(delay: Delay, bottleneck: Bottleneck, seconds: number): Promise<[number, number[]][]> {
+	using clock = manual();
+	const origin = new Net.Origin.Producer();
+	const route = origin.route(Net.Path.from("live"));
+	const track = route.broadcast.createTrack("video", {
+		timescale: Net.Time.Timescale.MICRO,
+		maxAge: Duration.secs(10),
+	});
+	if (!track) throw new Error("no track");
+	const media = new Producer(track, new Format("video"));
+	const payload = new Uint8Array(SIZE).fill(1);
+
+	const joins: [number, number[]][] = [];
+	const cleanup: (() => void)[] = [];
+	const join = async (joined: number) => {
+		const read: number[] = [];
+		joins.push([joined, read]);
+		const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY, bottleneck });
+		const viewer = new Net.Origin.Producer();
+		const [client, server] = await Promise.all([
+			connect({ url: URL_, transport: pair.client, consume: viewer }),
+			accept({ url: URL_, transport: pair.server, publish: origin.consume() }),
+		]);
+		const request = viewer.consume().request(Net.Path.from("live"));
+		while (!request.active.peek()) await request.active.changed();
+		const broadcast = request.active.peek();
+		if (!broadcast) throw new Error("offline");
+		const sub = broadcast.track("video").subscribe(subscription(delay));
+		const consumer = new Consumer(sub, { format: new Format("video"), delay });
+		cleanup.push(() => {
+			consumer.close();
+			client.close();
+			server.close();
+			viewer.close();
+		});
+		for (;;) {
+			const next = await consumer.next();
+			if (!next) return;
+			if (next.kind === "frame") read.push(Math.round(next.frame.timestamp.asMillis() / FRAME));
+		}
+	};
+
+	const from = 4 * GOP;
+	for (let index = 0; index < from + GOP + seconds * 30; index++) {
+		const since = index - from;
+		if (since >= 0 && since < GOP && since % 3 === 0) void join((since / 3) * 100);
+		media.encode(payload, Duration.micros(Math.round(index * FRAME * 1000)), index % GOP === 0);
+		await clock.advance(
+			Duration.micros(Math.round((index + 1) * FRAME * 1000)).sub(
+				Duration.micros(Math.round(index * FRAME * 1000)),
+			),
+		);
+	}
+	for (const close of cleanup) close();
+	origin.close();
+	await yieldNow();
+	return joins;
+}
+
+for (const max of [500, 5000]) {
+	test(`every max-only join within ${max} ms plays whole groups`, async () => {
+		// Quick enough to carry the group joined on before that expires.
+		const link = { rate: 6 * RATE, queue: Duration.millis(100) };
+		const warnings = spyOn(console, "warn").mockImplementation(() => {});
+		onTestFinished(() => void warnings.mockRestore());
+		for (const [joined, read] of await sweep({ max: Duration.millis(max) }, link, 3)) {
+			const [first] = read;
+			expect({ joined, whole: first % GOP === 0, read }).toEqual({
+				joined,
+				whole: true,
+				read: Array.from({ length: read.length }, (_, i) => first + i),
+			});
+			expect(read.length).toBeGreaterThan(GOP);
+		}
+	});
+}

@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { type Group, Time, Track } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { within } from "../subscription.test-util.ts";
-import { Consumer, type Read } from "./consumer.ts";
+import { Consumer, type Delay, type Read, subscription } from "./consumer.ts";
 import { encodeFrame, Format } from "./legacy.ts";
 
 const BUDGET = 500;
@@ -126,7 +126,7 @@ test("the age skip still drops a group its successor covers", async () => {
 	const { track, results, flush } = setup();
 	// Group 6 starts a whole budget behind group 7's content, so group 5 cannot cover the reach.
 	group(track, 5n, [5_000_000]);
-	group(track, 6n, [5_000_000 + (BUDGET + 100) * 1000]);
+	group(track, 6n, [5_000_000 + (BUDGET + 100) * 1000]).finish();
 	group(track, 7n, [5_000_000 + (2 * BUDGET + 200) * 1000]);
 	await flush();
 	expect(frames(results)[0]).toEqual("6@5600000");
@@ -150,13 +150,13 @@ test("an unlimited max delay still reaches the min delay", async () => {
 	expect(frames(results)).toEqual(["4@4500000", "5@5000000"]);
 });
 
-test("the covering group is kept while its warmup arrives after the first read", async () => {
+test("the covering group is kept while its warmup arrives, and read once all of it is here", async () => {
 	const { track, results, flush } = setup(200, 300);
-	// Group 4 covers the 4.5s target, and its first frame is read before the rest of it lands.
+	// Group 4 covers the 4.5s target, and was superseded before anything of it was read.
 	const covering = group(track, 4n, [4_400_000]);
 	group(track, 5n, [5_000_000]);
 	await flush();
-	expect(frames(results)).toEqual(["4@4400000"]);
+	expect(frames(results)).toEqual([]);
 
 	for (const timestamp of [4_420_000, 4_700_000, 4_900_000]) {
 		write(covering, timestamp);
@@ -171,9 +171,10 @@ test("the covering group is kept while it arrives after the first read, without 
 	const { track, results, flush } = setup(200);
 	// Group 4 covers the 4.8s target, so its media before that point is older than the max delay.
 	const covering = group(track, 4n, [4_400_000]);
-	group(track, 5n, [5_000_000]);
 	await flush();
 	expect(frames(results)).toEqual(["4@4400000"]);
+	group(track, 5n, [5_000_000]);
+	await flush();
 
 	for (const timestamp of [4_433_000, 4_700_000, 4_900_000]) {
 		write(covering, timestamp);
@@ -182,4 +183,43 @@ test("the covering group is kept while it arrives after the first read, without 
 	covering.finish();
 	await flush();
 	expect(frames(results)).toEqual(["4@4400000", "4@4433000", "4@4700000", "4@4900000", "5@5000000"]);
+});
+
+test("a join starts at the group covering its min delay, whatever its subscription reaches", async () => {
+	for (const [min, first, max] of [
+		[0, 900, 600],
+		[50, 800, 600],
+		[150, 700, 600],
+		[400, 500, 600],
+		[0, 900, null],
+		[150, 700, null],
+	] as const) {
+		const clock = new Manual();
+		const installed = clock.install();
+		const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
+		for (let i = 0; i < 10; i++) group(track, BigInt(i * 100_000), [i * 100_000]).finish();
+		const delay = { min: Duration.millis(min), max: max === null ? null : Duration.millis(max) };
+		const consumer = new Consumer(track.subscribe(subscription(delay)), { format: new Format("video"), delay });
+		await clock.advance(Duration.ZERO);
+		// The edge is where the reader joined, not where it first reads.
+		group(track, 1_000_000n, [1_000_000]).finish();
+		const read = consumer.next();
+		await clock.advance(Duration.ZERO);
+		expect(frames([(await read) as Read])).toEqual([`${first * 1000}@${first * 1000}`]);
+		consumer.close();
+		track.finish();
+		track.close();
+		installed.close();
+	}
+});
+
+test("a subscription states no min delay", () => {
+	const ms = Duration.millis;
+	const start = (delay: Delay) => subscription(delay).ranges?.[0].start;
+	expect(start({ max: ms(500) })).toEqual({ live: { min: null, max: ms(500) } });
+	expect(start({ min: ms(200), max: ms(500) })).toEqual({ live: { min: null, max: ms(500) } });
+	expect(start({ min: ms(200), max: null })).toEqual({ live: { min: null, max: null } });
+	// A zero max is a join at the latest group, and no bound at all is history.
+	expect(start({})).toEqual({ live: { min: Duration.ZERO, max: Duration.ZERO } });
+	expect(start({ max: null })).toBeUndefined();
 });

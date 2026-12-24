@@ -12063,9 +12063,9 @@ async fn a_follower_keeps_a_return_awaiting_its_catalog_when_a_stitch_goes() {
 	assert_eq!(start.elapsed(), follow);
 }
 
-/// Each track subscription states the whole delay as its max, so a relay holds a group as long as
-/// the export could still play it. A live export joins at the edge, where it starts reading, so no
-/// backlog it would skip crowds out the newest group; a replay reaches back the whole delay.
+/// A replay reaches back the whole delay, which a relay holds each group for. A live export joins at
+/// the edge alone, so no backlog it would skip crowds out the newest group, then holds the
+/// subscription at the group it started on, so a relay drops none it could still play.
 #[tokio::test(start_paused = true)]
 async fn a_subscription_states_the_whole_delay() {
 	for replay in [false, true] {
@@ -12083,17 +12083,16 @@ async fn a_subscription_states_the_whole_delay() {
 		};
 		let _ = kio::clock::timeout(Duration::from_secs(1), export.next()).await;
 		let subscription = audio.track().subscription().unwrap();
-		let min = match replay {
-			true => delay,
-			false => Duration::ZERO,
+		let start = match replay {
+			true => moq_net::track::Start::Live {
+				min: None,
+				max: Some(delay),
+			},
+			false => moq_net::track::Start::Time(audio.track().largest().unwrap().group),
 		};
 		assert_eq!(
 			subscription.ranges,
-			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(min),
-				max: Some(delay),
-			})
-			.with_order(moq_net::track::Order::Descending)],
+			[moq_net::track::Range::from(start).with_order(moq_net::track::Order::Descending)],
 			"replay: {replay}"
 		);
 		drop((live, catalog));

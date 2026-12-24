@@ -1,10 +1,11 @@
-import { Duration, Instant, now, sleepUntil } from "@moq/clock";
+import { Duration, Instant, now, sleepUntil, yieldNow } from "@moq/clock";
 import type * as Moq from "@moq/net";
 import { Time } from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Once, race, Signal } from "@moq/signals";
 import { Format as CtsFormat } from "./cts.ts";
 import type { Format } from "./format.ts";
 import { Jitter } from "./jitter.ts";
+import type { Place } from "./join.ts";
 import type { BufferedRanges, Frame, ReceivedFrame } from "./types.ts";
 
 /**
@@ -15,20 +16,21 @@ export const DELAY_MAX = Duration.secs(10);
 
 /**
  * How far behind the live edge a reader plays: its playout delay, where it starts and how late it
- * may fall. Build the subscription for it with {@link subscription}, which places each range from the
- * oldest group as a live join. The default states no minimum and a zero maximum, which reaches back
- * as far as the max allows and skips a superseded group at once. Mirrors `moq_mux::container::Delay`.
+ * may fall. Build the subscription for it with {@link subscription}, which turns each range from the
+ * oldest group into a live join. The default states no minimum and a zero maximum, which starts at the
+ * latest group and skips a superseded group at once. Mirrors `moq_mux::container::Delay`.
  */
 export interface Delay {
 	/**
-	 * How far behind the live edge the reader starts: {@link subscription} turns each range from the
-	 * oldest group into a live join this far back, as its `min`. `null` or omitted is not stated: the
-	 * join then reaches back as far as {@link max} allows, and the {@link Consumer}'s start reads it as
-	 * zero.
+	 * How far behind the live edge the reader starts. Local to the {@link Consumer}, which starts at the
+	 * group covering that point of the live edge it joined at: {@link subscription} never carries it.
+	 * `null` or omitted is not stated: the reader starts as far back as {@link max} allows.
+	 * @deprecated State only `max`. `Delivery`, a `maxDelay` and an `order`, replaces `Delay` in 0.23.0.
 	 */
 	min?: Duration | null;
 	/**
-	 * How long a superseded group stays worth delivering: each live join's `max`. Omitted is zero, and
+	 * How long a superseded group stays worth delivering: each live join's `max`, which also bounds how
+	 * far back it reaches. Omitted is zero, and
 	 * `null` is for as long as the publisher keeps it; with no {@link min} either, a range from the
 	 * oldest group then stays history, delivered in full.
 	 */
@@ -42,19 +44,22 @@ function maxOf(delay: Delay): Duration | null {
 
 /**
  * `subscription` (default one range from the oldest group) at `delay`: each range from the oldest
- * group joins live `delay.min` behind the live edge, or `delay.max` when only that is stated, and each
- * live join takes `delay.max` as its own. A time start stays history. Mirrors
+ * group joins live, reaching back as far as `delay.max` allows, and each live join takes `delay.max` as
+ * its own. A time start stays history, as does the oldest group when neither bound is stated. Mirrors
  * `moq_mux::container::Delay::subscription`.
  */
 export function subscription(delay: Delay, subscription: Moq.Track.Subscription = {}): Moq.Track.Subscription {
 	const max = maxOf(delay);
-	const lag = delay.min ?? max;
+	const live = (max !== null || (delay.min ?? null) !== null) && {
+		// The same join as reaching back by nothing, as moq-net names it.
+		live: { min: max?.isZero() ? Duration.ZERO : null, max },
+	};
 	return {
 		...subscription,
 		ranges: (subscription.ranges ?? [{}]).map((range): Moq.Track.Range => {
 			if (typeof range.start === "object")
 				return { ...range, start: { live: { min: range.start.live.min, max } } };
-			if (range.start === undefined && lag !== null) return { ...range, start: { live: { min: lag, max } } };
+			if (range.start === undefined && live) return { ...range, start: live };
 			return { ...range };
 		}),
 	};
@@ -62,9 +67,9 @@ export function subscription(delay: Delay, subscription: Moq.Track.Subscription 
 
 /**
  * {@link subscription} as an update to `current`, the subscription it replaces: a range from the
- * oldest group that `current` already joins live with the same end keeps that join's `min` and takes
- * the new `delay.max`, so changing `delay.min` places only the ranges it adds. A live join that
- * already resolved stays where it started: a change of its max alone is retuned in place. Mirrors
+ * oldest group that `current` already joins live with the same end keeps that join and takes the new
+ * `delay.max` in place. A larger one also reaches further back, asking for the groups the join left
+ * out. Mirrors
  * `moq_mux::container::Delay::update`.
  */
 export function update(
@@ -95,10 +100,11 @@ export interface ConsumerProps {
 	/**
 	 * How far behind the live edge to play (default: zero for both bounds). See {@link Delay}.
 	 *
-	 * `min` is how far behind the live edge the subscription starts, plus any
-	 * {@link ConsumerProps.warmup}: the publisher resolves a live join that far back (see
-	 * {@link subscription}), and the reader starts at the first group its ordered read hands out. An
-	 * unstated (`null`) `min` reads as zero.
+	 * `min` is how far behind the live edge the reader joined at it starts, plus any
+	 * {@link ConsumerProps.warmup}: it passes over the groups below the one covering that point,
+	 * which the subscription may reach. Unstated (`null`), it starts at the first group its ordered
+	 * read hands out. A first group already superseded may expire on its way, so nothing of it is
+	 * read until all of it is here, and it is passed over if it never is.
 	 * `max` alone gives up a missing group: the ordered read waits for one until where the group past
 	 * it begins falls `max` behind the newest content. `max` is also measured as the span from the
 	 * oldest buffered frame to the newest, so it bounds how long a late group that did arrive is
@@ -129,10 +135,9 @@ export interface ConsumerProps {
 	 * decoder that needs that much media before its output is clean starts early enough, such as an
 	 * Opus decoder. Pass the catalog audio rendition's `warmup`. Mirrors Rust's `container::Playout`.
 	 *
-	 * Put the min and max delay plus the warmup on the subscription (see {@link subscription}), since
-	 * the publisher starts a live join at the min and skips what falls outside the max, so the first
-	 * group the ordered read hands out covers the live edge less `delay.min` and the warmup. Until the reader is the warmup
-	 * past its first frame, the age skip keeps a group that covers the reach and tolerates the
+	 * Put a max delay covering the min delay plus the warmup on the subscription (see
+	 * {@link subscription}), since the publisher skips what falls outside it. Until the reader is the
+	 * warmup past its first frame, the age skip keeps a group that covers the reach and tolerates the
 	 * warmup, so the media leading up to the start is not dropped as stale. After that, the max delay
 	 * alone governs it.
 	 */
@@ -358,6 +363,14 @@ export class Consumer {
 	// The transport delivered every group up to the publisher's declared end.
 	#delivered = false;
 	#finished = new Signal(false);
+	#place = new Signal<Place | undefined>(undefined);
+	/**
+	 * Where this reader started, once it has, and whether it has caught up with the join: what its
+	 * subscription's max sizes for.
+	 * @internal
+	 */
+	readonly place: Getter<Place | undefined> = this.#place;
+
 	/**
 	 * Whether the publisher finished the track and every group up to its end has arrived and ended,
 	 * so {@link buffered} holds all the media left to read. Unlike {@link next} returning undefined,
@@ -371,8 +384,16 @@ export class Consumer {
 
 	#jitter: Jitter;
 	// The publisher's largest group when the subscription began: one at or below it was produced
-	// before, so dropping it unread skips the join's backlog.
+	// before, so dropping it unread skips the join's backlog. Undefined until the publisher reports it,
+	// which it never does for a range capped below it.
 	#joined?: bigint;
+	// The first group landed no more than a task ago, so what is known of `#joined` may still be on its way.
+	#joining = true;
+	// The subscription joined live under a limit, so its first group can expire on its way: see
+	// #startWhole.
+	#expires: boolean;
+	// The subscription joined live, limited or not, so a stated min decides where it starts.
+	#live: boolean;
 	#spread: Signal<Duration>;
 	/**
 	 * How much buffer late arrivals need, measured as frames come off the transport.
@@ -398,6 +419,11 @@ export class Consumer {
 		this.#observation = props.ordered ? "owned" : props.observer ? "paused" : "delivery";
 		const ordered = props.ordered ?? track.ordered();
 		this.#ordered = ordered;
+		const joins = (ordered.subscription.peek()?.ranges ?? []).flatMap(({ start }) =>
+			typeof start === "object" ? [start.live] : [],
+		);
+		this.#live = joins.length > 0;
+		this.#expires = joins.some(({ max }) => max !== null);
 		this.#format = props.format;
 		// A bounded history reader controls its own horizon. A burst of groups
 		// inside it says nothing about the age of its oldest frame.
@@ -490,7 +516,14 @@ export class Consumer {
 				}
 				// Delivery starts at the first group: the reader already skipped what is too stale to
 				// play, and waited for the groups below it that its feed owed.
-				if (this.#active === undefined) this.#active = item.group.start;
+				if (this.#active === undefined) {
+					this.#active = item.group.start;
+					void yieldNow().then(() => {
+						this.#joining = false;
+						this.#notify?.();
+						this.#notify = undefined;
+					});
+				}
 				if (opening) refill?.open(item.group.start);
 				this.#add(item.group, this.#gap);
 				this.#gap = false;
@@ -831,6 +864,16 @@ export class Consumer {
 	#pass(group: Group, next: bigint | undefined): void {
 		if (group.end !== undefined) this.#presentedEnd = group.end;
 		this.#active = next;
+		this.#catchUp();
+	}
+
+	// Note once the reader has read past the live edge it joined at.
+	#catchUp(): void {
+		const place = this.#place.peek();
+		if (!place || place.settled || this.#active === undefined) return;
+		const joined = this.#joined ?? place.group;
+		if (this.#active <= joined || this.#active <= place.group) return;
+		this.#place.set({ group: place.group, settled: true });
 	}
 
 	// Note a media frame read from the group being read, presenting at `at`: how many frames read before
@@ -1203,12 +1246,15 @@ export class Consumer {
 								);
 						}
 						this.#active = head.consumer.start;
+						this.#catchUp();
 					}
 				}
 			}
 
 			const head = this.#groups.at(0);
-			if (head && this.#active !== undefined && head.consumer.start <= this.#active) {
+			const start = this.#edge === undefined && this.#live ? this.#startWhole() : "read";
+			if (start === "passed") continue;
+			if (start === "read" && head && this.#active !== undefined && head.consumer.start <= this.#active) {
 				const key = head.consumer.start;
 				const frame = head.frames.shift();
 				if (frame) {
@@ -1335,6 +1381,61 @@ export class Consumer {
 		}
 	}
 
+	// Choose the group a live join starts on, before its first item: "read" the head, "wait" for more to
+	// arrive, or "passed" the head over, unread. A subscription reaches further back than the start, by
+	// the headroom its groups need to arrive in, and a first group a newer one superseded may expire on
+	// its way. Nothing read of it yet means the reader can still start on the newer one, so it waits for
+	// all of the group. Mirrors Rust's `Consumer::poll_covering` and `Consumer::poll_whole_start`.
+	#startWhole(): "read" | "wait" | "passed" {
+		const head = this.#groups.at(0);
+		if (!head || this.#active === undefined || head.consumer.start > this.#active) return "read";
+		// Decoding ahead raises its own faults, so a group that has one is read up to it.
+		if (head.fault) return "read";
+		if (this.#joining) return "wait";
+		const successor = this.#groups.at(1);
+		const joined = this.#joined;
+
+		const delay = this.#delay.peek();
+		if ((delay.min ?? null) !== null && joined !== undefined) {
+			// The edge at the join, so a reader slow to take its first item starts where it joined.
+			const edge =
+				this.#groups.find((group) => group.consumer.start === joined)?.latest ??
+				(head.scale ? (Number(joined) / head.scale) * 1_000_000 : undefined);
+			const starts = successor?.start;
+			if (edge !== undefined) {
+				const target = Math.max(0, edge - this.#reach(delay));
+				if (starts !== undefined && starts <= target) return this.#passStart(head);
+				// Alone below the live edge, a group beginning before the point is short of it until its own
+				// media passes it or the next group begins after it.
+				const more = !successor && head.consumer.start < joined && this.#closed.peek() === undefined;
+				const short = (head.start ?? 0) < target && (head.end ?? 0) <= target;
+				if (more && short && !this.#full() && !(this.#ended(head) instanceof Error)) return "wait";
+			}
+		}
+
+		if (!this.#expires || (!successor && (joined === undefined || joined <= head.consumer.start))) return "read";
+		const ended = this.#ended(head);
+		if (ended === null) return "read";
+		if (ended === undefined) {
+			// Media up to where the next group begins leaves nothing worth waiting for.
+			if (successor?.start !== undefined && head.end !== undefined && head.end >= successor.start) return "read";
+			// No more of it can be held, so it never will be whole. With nothing to start on instead, it is
+			// read as it comes.
+			if (!this.#full()) return "wait";
+			if (!successor) return "read";
+		}
+		return this.#passStart(head);
+	}
+
+	// Pass over the head before the first item: nothing was read, so it is no gap.
+	#passStart(head: Group): "passed" {
+		this.#groups.shift();
+		this.#active = this.#groups.at(0)?.consumer.start ?? head.consumer.start + 1n;
+		this.#discard(head);
+		this.#updateBuffered();
+		return "passed";
+	}
+
 	// How far behind the live edge the start reaches, in microseconds: the min delay plus the warmup.
 	// The publisher serves nothing older than the max delay, so a min delay past it reaches no further.
 	#reach(delay: Delay): number {
@@ -1366,6 +1467,7 @@ export class Consumer {
 	#emit(read: Exclude<Read, { kind: "gap" }>, timed = true): Read {
 		const resume = (read.kind === "frame" ? read.frame.timestamp : read.end).asMicros();
 		const edge = this.#edge;
+		if (this.#place.peek() === undefined) this.#place.set({ group: read.group, settled: false });
 		const gapped = this.#gapped;
 		this.#gapped = undefined;
 		let lost = this.#lost;

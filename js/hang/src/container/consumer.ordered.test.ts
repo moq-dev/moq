@@ -34,7 +34,7 @@ function setup(wait: number, opus = false) {
 					container: { kind: "legacy" },
 				})
 			: new Format("audio"),
-		delay: { min: Duration.ZERO, max: Duration.secs(2) },
+		delay: { max: Duration.secs(2) },
 		ordered,
 	});
 	const reads: Read[] = [];

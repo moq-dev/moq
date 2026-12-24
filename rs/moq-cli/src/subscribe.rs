@@ -655,9 +655,8 @@ impl Subscribe {
 		// Fmp4 builds the merged init segment from the first catalog snapshot, then
 		// yields moof+mdat fragments in timestamp order across tracks.
 		let stream = self.stream().await?;
-		// No min: an export plays nothing out, so a missing group is waited for the whole max delay.
 		let mut fmp4 = moq_mux::container::fmp4::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay))
+			.with_delay(Delay::default().with_max(self.args.max_delay))
 			.with_fragment_duration(self.args.fragment_duration);
 
 		while let Some(chunk) = fmp4.next().await? {
@@ -678,7 +677,7 @@ impl Subscribe {
 			() = finish.cancelled() => return Ok(()),
 		};
 		let mut mp4 = moq_mux::container::mp4::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay))
+			.with_delay(Delay::default().with_max(self.args.max_delay))
 			.with_fragment_duration(self.args.fragment_duration);
 		let file = tokio::fs::File::create_new(&path)
 			.await
@@ -745,7 +744,7 @@ impl Subscribe {
 		let mut mkv = moq_mux::container::mkv::Export::new(self.source, stream)
 			.with_fragment_duration(self.args.fragment_duration);
 		mkv = match self.args.delay {
-			Some(delay) => mkv.with_delay(Delay::default().with_min(delay).with_max(delay)),
+			Some(delay) => mkv.with_delay(released(delay)),
 			None => mkv.with_auto_delay(),
 		};
 
@@ -762,7 +761,7 @@ impl Subscribe {
 
 		let stream = self.stream().await?;
 		let mut h264 = moq_mux::codec::h264::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay));
+			.with_delay(Delay::default().with_max(self.args.max_delay));
 
 		while let Some(chunk) = h264.next().await? {
 			stdout.write_all(&chunk).await?;
@@ -777,7 +776,7 @@ impl Subscribe {
 
 		let stream = self.stream().await?;
 		let mut h265 = moq_mux::codec::h265::Export::new(self.source, stream)
-			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay));
+			.with_delay(Delay::default().with_max(self.args.max_delay));
 
 		while let Some(chunk) = h265.next().await? {
 			stdout.write_all(&chunk).await?;
@@ -947,7 +946,7 @@ impl Subscribe {
 		let stream = self.stream().await?;
 		let mut flv = moq_mux::container::flv::Export::new(self.source, stream);
 		flv = match self.args.delay {
-			Some(delay) => flv.with_delay(Delay::default().with_min(delay).with_max(delay)),
+			Some(delay) => flv.with_delay(released(delay)),
 			None => flv.with_auto_delay(),
 		};
 
@@ -1041,6 +1040,12 @@ mod tests {
 		assert!(err.to_string().contains("does not run at --rtp-rate"), "{err}");
 		assert!(sender.queue.len() >= 490, "{}", sender.queue.len());
 	}
+}
+
+/// The delay of an export that holds frames for `delay`, then releases them.
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+fn released(delay: Duration) -> moq_mux::container::Delay {
+	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
 }
 
 #[cfg(test)]

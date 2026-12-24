@@ -5961,24 +5961,23 @@ fn video_kind(config: &VideoConfig, name: &str) -> Result<Kind> {
 	}
 }
 
-/// The delay a track subscription states for an export running `delay` behind: all of it, as both
-/// bounds, so a relay resets a group only once it is that old and a replay reaches back that far.
-/// A live start joins at the edge whatever the min ([`ExportSource::live`]).
+/// The delay a track subscription states for an export running `delay` behind: all of it, so a
+/// relay resets a group only once it is that old and a replay reaches back that far. A live start
+/// joins at the edge whatever this says ([`ExportSource::live`]).
 pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
-	crate::container::Delay::default().with_min(delay).with_max(delay)
+	crate::container::Delay::default().with_max(delay)
 }
 
 /// Skip a stalled group once the group after it runs `delay` past it, and wait that long for a
 /// missing one, so a stall shorter than the delay loses nothing. The reader delivers in order, so a
 /// group whose tail never arrives holds the next one for the whole delay, and the next group's
-/// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
-/// group rather than reach back the delay.
+/// first frames go out late.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
 	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first saved
 	// remuxed video at 8 Mb/s but lost the passthrough tail at 6 Mb/s and failed to
 	// recover passthrough after a 9 s outage at 2 s delay. See moq-dev/moq#12601.
 	source.delivery(
-		crate::container::Delay::default().with_min(None).with_max(delay),
+		crate::container::Delay::default().with_max(delay),
 		moq_net::track::Order::Descending,
 	)
 }

@@ -507,10 +507,9 @@ impl ExportSource {
 	}
 
 	/// Start at the newest group, the live edge, rather than the oldest one the max delay still
-	/// reaches. The subscription asks to join at the edge too, whatever the delay's min, so a hop
-	/// whose protocol carries a join's min spends no path on groups this reader skips. It carries
-	/// the max delay from the start: under a zero budget every hop drops each group a newer one
-	/// supersedes, and raising it later cannot recover the groups that follow the edge.
+	/// reaches. The subscription joins at the edge too, so no hop spends its path on groups this
+	/// reader skips. A zero budget has every hop drop each group a newer one supersedes, so the
+	/// reader holds the subscription at the group it starts on at once, which recovers those.
 	pub fn live(mut self) -> Self {
 		self.start().join = Join::Live;
 		self
@@ -763,15 +762,14 @@ impl ExportSource {
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
 					let delay = match start.join {
-						Join::Live => self.delay.with_min(Duration::ZERO),
+						Join::Live => crate::container::Delay::default(),
 						Join::Delay | Join::Oldest => self.delay,
 					};
 					// Drain a buffered join in playback order before its oldest group expires.
-					// An edge join needs fresh groups first to keep up on a congested path.
+					// A live reader needs fresh groups first to keep up on a congested path.
 					let order = match self.delivery {
 						Some((_, order)) => order,
-						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
-						None => moq_net::track::Order::Ascending,
+						None => delay.order(),
 					};
 					let range = match start.join {
 						// A live join rather than history, so a later max delay still reaches it.
@@ -805,12 +803,20 @@ impl ExportSource {
 				false => Default::default(),
 			};
 			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
-			// The subscription states no min once its range starts at a time, so the consumer
-			// takes the delay from here rather than from it.
+			let mut delay = self.delivery.map_or(self.delay, |(delay, _)| delay);
+			if floor != Bound::Unbounded {
+				// It starts where the last one stopped, however far behind that has fallen.
+				delay = crate::container::Delay::default().with_max(delay.max);
+			}
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
+				.skipping_at(delay)
 				.with_opaque_groups(opaque);
+			let consumer = match self.delivery {
+				// Its muxer releases against its own clock, so what it starts behind it stays behind.
+				Some(_) => consumer,
+				None => consumer.unpaced(),
+			};
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
 				Bound::Included(group) => consumer.floored(group),
@@ -818,7 +824,8 @@ impl ExportSource {
 				Bound::Unbounded => consumer,
 			};
 			let consumer = match join {
-				Join::Live => consumer.live(),
+				// Joined at the latest group alone, and kept to the max delay from there.
+				Join::Live => consumer.live().reaching(self.delay.max),
 				Join::Delay | Join::Oldest => consumer,
 			};
 			self.bill = bill;
@@ -1411,21 +1418,21 @@ mod tests {
 		assert_eq!(worker.served(), 1);
 	}
 
-	/// The requested budget must be present on the first SUBSCRIBE, a live start's too. Updating
-	/// it after SUBSCRIBE_OK cannot recover backlog the publisher already skipped, nor the groups a
-	/// zero budget drops as superseded before the update lands. A live start joins at the edge,
-	/// since it would skip any history behind it, and on a narrow path that history delays the
-	/// newest group by a group or two.
+	/// The requested budget must be present on the first SUBSCRIBE: updating it after SUBSCRIBE_OK
+	/// cannot recover backlog the publisher already skipped. A live start joins at the edge
+	/// instead, since it would skip any history behind it, and on a narrow path that history delays
+	/// the newest group by a group or two.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 	async fn latency_is_sent_with_the_initial_subscription() {
 		use moq_net::track::{Order, Range, Start};
 
 		let max = Some(Duration::from_secs(10));
 		let edge = Some(Duration::ZERO);
 		for (min, max, live_start, join, order) in [
-			(None, max, false, max, Order::Ascending),
+			(None, max, false, max, Order::Descending),
 			(max, max, false, max, Order::Ascending),
-			(edge, max, false, edge, Order::Descending),
+			(edge, max, false, max, Order::Descending),
 			(max, max, true, edge, Order::Descending),
 			(None, None, false, None, Order::Ascending),
 		] {
@@ -1449,7 +1456,8 @@ mod tests {
 			.await;
 
 			let start = match join {
-				Some(_) => Start::Live { min: join, max },
+				Some(Duration::ZERO) => Start::LATEST,
+				Some(_) => Start::Live { min: None, max: join },
 				None => Start::Oldest,
 			};
 			assert_eq!(
@@ -1486,9 +1494,10 @@ mod tests {
 		assert_eq!(frame.timestamp.as_micros().unwrap(), 72_000);
 		assert_eq!(export.skips(), 0, "nothing below the start counts as skipped");
 	}
-	/// A live source picks the newest group without narrowing what the publisher sends: a
-	/// narrower budget on the wire, widened after the first read, lets the publisher skip the
-	/// groups of a burst written before the widening reaches it, a gap no update recovers.
+
+	/// A live source joins at the newest group alone, yet loses nothing of a burst written before
+	/// the publisher learns where it started: the subscription is held as history from there, where
+	/// widening its budget would not recover the groups the publisher already skipped.
 	#[tokio::test(start_paused = true)]
 	async fn a_live_start_loses_no_group_the_publisher_bursts() {
 		use std::time::Duration;

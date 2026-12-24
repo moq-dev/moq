@@ -176,8 +176,8 @@ type SnapshotConsumerOptions struct {
 	// Priority is the subscription's delivery priority, higher first, as
 	// moq.Range.Priority.
 	Priority int8
-	// Delay is the reader's playout delay behind the live edge, the subscription's
-	// Delay.Min and Delay.Max. Zero skips a snapshot the moment a newer one arrives. A
+	// Delay is the reader's playout delay behind the live edge: where it starts, and how long
+	// the subscription keeps a superseded snapshot. Zero skips a snapshot the moment a newer one arrives. A
 	// reader that holds each snapshot until media reaches its timestamp sets its delay, so
 	// a superseded snapshot it may still need stays deliverable that long and Next yields it.
 	Delay time.Duration

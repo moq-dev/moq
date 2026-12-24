@@ -1,4 +1,5 @@
 //! Exporting an imported playlist, whose segments each arrive whole, on a mocked clock.
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

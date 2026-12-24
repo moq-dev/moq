@@ -44,7 +44,7 @@ Delete upstream per-join tracking across `rs/moq-net` and `js/net` (keeping `Anc
 
 ### 3. Migrate direct `moq-net` callers that relied on `Live { min: Some(0), max }`
 
-Update every direct `moq-net` / `js/net` caller that previously relied on `min: Some(0)` with `max > 0` or `max = None` to suppress pre-join history (all `Delay`-based media and raw SDK callers migrate first in [live-join-delay-defaults](/quest/0.22.0/live-join-delay-defaults.md)), keeping `a_widened_reader_gets_what_was_skipped` (`rs/moq-net/tests/integration/widened_max_age.rs:221`) intact and never widening an unpinned `Live` range where pre-join backlog must not be re-downloaded:
+Update every direct `moq-net` / `js/net` caller that previously relied on `min: Some(0)` with `max > 0` or `max = None` to suppress pre-join history (all `Delay`-based media and raw SDK callers migrated in [#13477](https://github.com/moq-dev/moq/pull/13477)), keeping `a_widened_reader_gets_what_was_skipped` (`rs/moq-net/tests/integration/widened_max_age.rs:221`) intact and never widening an unpinned `Live` range where pre-join backlog must not be re-downloaded:
 
 - **`rs/moq-transcode/src/feed.rs`**: join with `Start::LATEST` (`max = 0`, `Order::Ascending`), then once group `n` resolves pin `Start::Time(n)` (switching back to `Start::Live { min: None, max: Some(SUPERSEDED) }` once `live_edge - n > SUPERSEDED` so wire-side `Max Age` resumes without re-downloading `< n`), or accept `SUPERSEDED` (`1s`) bounded backfill directly like `moq-webrtc`.
 - **`rs/moq-stats/src/consume.rs` (`OutcomeConsumer`) and `js/stats/src/consumer.ts` (`OutcomeReader`)**: join with `Start::LATEST` (`max = 0`, `Order::Ascending`), then once `SUBSCRIBE_START` / first group `n` resolves replace the range with `Start::Time(n)` (`Order::Ascending`) so pre-join retained history is never replayed and consecutive interval groups never expire.
@@ -66,12 +66,9 @@ Update every direct `moq-net` / `js/net` caller that previously relied on `min: 
 
 Public API: additive / behavior-only (zero breaking Rust, JS, CLI, or binding signature changes; passes `just api-diff --deny`). Wire: `moq-lite-07` 2-varint framing stays unchanged; `Min Age` is deprecated/ignored for `min > 0` with a temporary local-only `min = 0` inbound shim for `0.22.x` rollout compatibility.
 
-## Required
-
-- [Fix live-join Delay defaults and superseded join-group startup buffering](/quest/0.22.0/live-join-delay-defaults.md) - migrates all `Delay`-based media and raw SDK callers off wire `min` before `moq-net` stops honoring `Start::Live.min`
-
 ## Related
 
+- [Fix live-join Delay defaults and superseded join-group startup buffering](https://github.com/moq-dev/moq/pull/13477) - migrated all `Delay`-based media and raw SDK callers off wire `min` before `moq-net` stops honoring `Start::Live.min`
 - [#13128](https://github.com/moq-dev/moq/issues/13128) - sealed copies ask upstream for their final group before a live join, without `demand.joins`/`answer_join` ([#13491](https://github.com/moq-dev/moq/pull/13491))
 - [Remove wire Min Age on moq-lite-08-wip and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - `0.23` breaking removal of wire `Min Age`, `Start::Live.min`, `Delay`, and `decode::Start`
 - [#13239](https://github.com/moq-dev/moq/issues/13239) - warm relay live-join uplink RTT issue resolved by deleting per-join upstream placement

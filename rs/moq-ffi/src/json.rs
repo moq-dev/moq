@@ -16,6 +16,7 @@ use crate::consumer::{MoqBroadcastConsumer, MoqTrackConsumer};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
+use crate::join::Join;
 use crate::media::MoqTimestamp;
 use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
 
@@ -507,7 +508,7 @@ impl MoqJsonStreamProducer {
 /// Consumes an ordered log of JSON records, yielding every record in order.
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamConsumer {
-	reads: Polled<moq_json::stream::Consumer<Value>>,
+	reads: Polled<(moq_json::stream::Consumer<Value>, Join)>,
 }
 
 #[uniffi::export]
@@ -519,10 +520,10 @@ impl MoqJsonStreamConsumer {
 	#[uniffi::constructor]
 	pub fn new(track: &MoqTrackConsumer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let (track, driver) = track.take()?;
+		let (track, join, driver) = track.take()?;
 		let consumer = moq_json::stream::Consumer::<Value>::new(track, Default::default());
 		Ok(Arc::new(Self {
-			reads: Polled::new(consumer).supervised(driver),
+			reads: Polled::new((consumer, join)).supervised(driver),
 		}))
 	}
 
@@ -530,7 +531,7 @@ impl MoqJsonStreamConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|(consumer, _), waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
 			.await?;
 		MoqJsonValue::new(value)
 	}
@@ -784,7 +785,7 @@ impl MoqJsonWindowTimed {
 /// Consumes a sliding window of JSON records, yielding each push, pop, and skip in order.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowConsumer {
-	reads: Polled<moq_json::window::Consumer<Value>>,
+	reads: Polled<(moq_json::window::Consumer<Value>, Join)>,
 }
 
 #[uniffi::export]
@@ -796,10 +797,10 @@ impl MoqJsonWindowConsumer {
 	#[uniffi::constructor]
 	pub fn new(track: &MoqTrackConsumer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let (track, driver) = track.take()?;
+		let (track, join, driver) = track.take()?;
 		let consumer = moq_json::window::Consumer::<Value>::new(track, Default::default());
 		Ok(Arc::new(Self {
-			reads: Polled::new(consumer).supervised(driver),
+			reads: Polled::new((consumer, join)).supervised(driver),
 		}))
 	}
 
@@ -809,7 +810,7 @@ impl MoqJsonWindowConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonWindowTimed>, MoqError> {
 		let event = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|(consumer, _), waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
 			.await?;
 		MoqJsonWindowTimed::new(event)
 	}

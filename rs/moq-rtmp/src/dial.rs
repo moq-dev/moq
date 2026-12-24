@@ -372,8 +372,7 @@ impl<S: Stream> Client<S> {
 		};
 		// As in Play::accept, restart from the current snapshot and filter all later updates.
 		let catalog = source.catalog::<()>(CatalogFormat::default()).await?.select(select);
-		let mut export = FlvExport::new(source, catalog)
-			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		let mut export = FlvExport::new(source, catalog).with_delay(crate::released(delay));
 		let mut tags = flv::TagReader::new();
 
 		loop {

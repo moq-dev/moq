@@ -9067,6 +9067,7 @@ fn a_zeroed_config_is_the_defaults() {
 /// under the default delay, which places it as moq-net's default, and the flags reach the stated
 /// minimum and the unlimited max.
 #[test]
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 fn subscription_defaults_are_moq_net_defaults() {
 	let expected = (
 		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]),

@@ -1,4 +1,8 @@
 //! Subscribe to an encoded audio track and emit raw PCM.
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 use std::collections::VecDeque;
 use std::task::Poll;
@@ -77,8 +81,8 @@ pub enum Start {
 	Latest,
 }
 
-/// The delay a subscription for `options` carries: theirs, with the playout delay `stated` as the
-/// min, where a live join starts. [`Start::Oldest`] states none, which reaches back as far as the
+/// The delay a reader for `options` keeps: theirs, with the playout delay `stated` as the min,
+/// where a live join starts. [`Start::Oldest`] states none, which reaches back as far as the
 /// max delay allows rather than join the live edge.
 fn subscribed(options: &Options, stated: Duration) -> Delay {
 	match options.start {
@@ -128,8 +132,8 @@ pub struct Options {
 	/// [`Delay::min`] is the playout delay: the jitter buffer a player holds ahead of the
 	/// playhead, reported by [`Consumer::delay`], and where a cold join starts. With
 	/// [`estimate`](Self::estimate) it is a floor under the measured delay instead. A
-	/// [`Start::Latest`] subscription states whichever delay the player holds as its min,
-	/// following the estimate; a [`Start::Oldest`] one states none, reaching back by [`Delay::max`]
+	/// [`Start::Latest`] consumer joins no further back than whichever delay the player holds,
+	/// following the estimate, needs; a [`Start::Oldest`] one reaches back by [`Delay::max`]
 	/// plus the track's warmup.
 	/// A `min` beyond the track's max age is refused. [`Delay::max`] is how far a group may fall
 	/// behind the live edge before the subscription skips it, and how long a missing group is
@@ -248,7 +252,7 @@ pub struct Consumer {
 	terminal_start: Option<moq_net::Timestamp>,
 	/// The playout delay, fixed or estimated from arrivals.
 	target: Target,
-	/// The playout delay the subscription states as its [`Delay::min`] in place of
+	/// The playout delay the container holds as its [`Delay::min`] in place of
 	/// [`Options::delay`]'s.
 	stated: Duration,
 	/// Packets read and observed but not yet decoded, held by the [`Backpressure`] gate,
@@ -442,13 +446,10 @@ impl Prepared<'_> {
 		{
 			target.set_frame(Duration::from_secs_f64(samples as f64 / catalog.sample_rate as f64));
 		}
-		// The subscription states the playout delay as its min from the start, the estimate's cold
-		// start included, so a live join reaches back by it (see `next`).
+		// A live join reaches back by the playout delay, the estimate's cold start included (see
+		// `next`).
 		let stated = target.delay();
 		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
-		// The whole delay from the start, as the container keeps it: the transport enforces the
-		// max too, so a narrower one while joining would drop the groups queued behind a reader
-		// slow to take its first, and the publisher should never see a stated zero min first.
 		let name = hang::catalog::Reference::track(catalog, &name).to_owned();
 		let timing = options.estimate && (options.start == Start::Latest || options.delay.max.is_some());
 		let subscription = playout.subscription(
@@ -501,6 +502,8 @@ impl Prepared<'_> {
 				Some(track) => Timing::Pending(Box::new(Observer::new(
 					track,
 					moq_mux::catalog::hang::Wire::try_from(catalog)?,
+					options.delay.max.map(|max| max.saturating_add(warmup)),
+					options.start == Start::Latest,
 				))),
 				None => Timing::Ordered,
 			},
@@ -576,16 +579,9 @@ impl Consumer {
 			return;
 		}
 		self.options.delay = self.options.delay.with_max(max);
+		let kept = max.saturating_add(self.warmup);
 		if let Some(observer) = self.timing.observer() {
-			let current = observer.track.subscription();
-			let updated = self
-				.options
-				.delay
-				.with_max(max.saturating_add(self.warmup))
-				.subscription(current.clone());
-			if updated != current {
-				let _ = observer.track.update(updated);
-			}
+			observer.set_max(Some(kept));
 		}
 		self.track.set_delay(self.current_delay());
 		self.max_delay = max.min(self.max_age.unwrap_or(std::time::Duration::MAX));
@@ -1206,8 +1202,8 @@ impl Consumer {
 			self.timing = Timing::Ordered;
 		}
 		loop {
-			// The subscription states the playout delay as its min, where a join starts; the
-			// container gives a missing group up by the max delay alone. Checked before every poll,
+			// A join starts the playout delay back, and the subscription keeps groups that long;
+			// the container gives a missing group up by the max delay alone. Checked before every poll,
 			// since each arrival and each decoded frame can move it; the estimate moves in whole
 			// buckets, so each move is one update.
 			if self.stated != self.delay() {
@@ -1313,7 +1309,10 @@ impl Consumer {
 						self.target.read(&self.track, &read)
 					};
 					match &read {
-						Encoded::Frame { frame, .. } => {
+						Encoded::Frame { group, frame, .. } => {
+							if let Some(observer) = self.timing.observer() {
+								observer.read(*group);
+							}
 							// Counted as read, not as the gate admits it, so a packet held encoded is
 							// in the stats and its arrival is not delayed by the hold.
 							self.stats.frames += 1;
@@ -1707,11 +1706,11 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// The first request already states the min and max delay, each plus the warmup: a latest
+	/// The first request already covers the min delay plus the warmup and headroom: a latest
 	/// start waits for the live edge with its subscription open, before the container could
 	/// update it.
 	#[kio::test]
-	async fn the_first_subscription_states_the_min_delay() {
+	async fn the_first_subscription_covers_the_min_delay() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let mut track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -1743,8 +1742,8 @@ pub(crate) mod tests {
 			first.map(|sub| sub.ranges),
 			Some(vec![
 				moq_net::track::Range::from(moq_net::track::Start::Live {
-					min: Some(Duration::from_millis(400)),
-					max: Some(Duration::from_millis(600)),
+					min: None,
+					max: Some(Duration::from_millis(900)),
 				})
 				.with_priority(hang::catalog::PRIORITY.audio)
 			])
@@ -2541,11 +2540,10 @@ pub(crate) mod tests {
 	}
 
 	/// A latest join skips the cached backlog its reach leaves out and primes the decoder on the
-	/// live edge's own group here, as any other join does, while asking the publisher for its whole budget: the
-	/// transport enforces it too, so a narrower one would drop the groups queued behind a
-	/// reader slow to take its first.
+	/// live edge's own group here, as any other join does, asking the publisher for no more than its
+	/// cold playout delay, the warmup, and the headroom to fetch them until it starts.
 	#[tokio::test(start_paused = true)]
-	async fn warmup_latest_joins_at_the_live_edge_with_its_whole_budget() {
+	async fn warmup_latest_joins_near_the_live_edge() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -2589,7 +2587,7 @@ pub(crate) mod tests {
 		.unwrap();
 		assert_eq!(
 			live_max(&track.subscription().unwrap()),
-			Some(Duration::from_millis(10_080))
+			Some(Duration::from_millis(680))
 		);
 
 		let mut stamps = Vec::new();

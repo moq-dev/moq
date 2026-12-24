@@ -117,15 +117,15 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 		"subscribing to video track"
 	);
 
-	// Subscribe to the video track. No min delay, since this plays nothing out: a missing group is
-	// waited for the whole latency budget.
+	// Subscribe to the video track, joining the whole latency budget back and waiting as long for a
+	// missing group.
 	let latency = Duration::from_millis(500);
 	let track_consumer = broadcast
 		.track(hang::catalog::Reference::track(config, name))?
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(latency),
+					min: None,
 					max: Some(latency),
 				},
 			)

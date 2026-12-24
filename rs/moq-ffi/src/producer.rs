@@ -1135,9 +1135,16 @@ impl MoqTrackProducer {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
+		let (subscription, delay) = subscription
+			.unwrap_or_else(crate::consumer::moq_subscription_defaults)
+			.join()?;
 		let track = raw.subscribe(subscription);
-		Ok(Arc::new(MoqTrackConsumer::new(track, Background::default())))
+		Ok(Arc::new(MoqTrackConsumer::new(
+			track,
+			true,
+			delay,
+			Background::default(),
+		)))
 	}
 
 	/// Append the next group, whose first frame is `frame`, returning a producer for writing the

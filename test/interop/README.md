@@ -606,9 +606,9 @@ is not part of it.
 
 The fallback rejoins an incumbent that encodes its audio on demand, so it replays the
 audio it captured while nobody listened, as far back as the returning subscription asks.
-The player joins live, so a moq-lite viewer asks for its min delay. A relay serving a
-moq-transport SUBSCRIBE asks for a live join with no min delay, so neither wire replays
-the retention ahead of the live edge.
+The player joins live, so a moq-lite viewer asks for its delay and the time its first groups
+take to arrive. A relay serving a moq-transport SUBSCRIBE asks for a live join too, so neither
+wire replays the retention ahead of the live edge.
 
 The CLI integration suite's `identities` cases exercise the real QUIC relay with
 lite-07, lite-06, and IETF draft 22. Held catalog snapshots and media

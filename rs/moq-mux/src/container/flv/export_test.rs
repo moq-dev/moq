@@ -2,6 +2,7 @@
 //!
 //! Round-trip: ingest a synthetic FLV via the importer, re-export via the
 //! exporter, and assert the bytes parse back into the same catalog shape.
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 
 use std::time::Duration;
 

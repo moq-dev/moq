@@ -1,4 +1,8 @@
 //! Subscribe to an encoded H.264, H.265, or AV1 track and emit decoded frames.
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 use moq_mux::estimate::{Mode, Target};
 use std::collections::VecDeque;

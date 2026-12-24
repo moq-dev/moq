@@ -5,10 +5,19 @@
  * @module
  */
 
-export { Consumer, type ConsumerProps, DELAY_MAX, type Delay, type Read, subscription, update } from "./consumer.ts";
+export {
+	Consumer,
+	type ConsumerProps,
+	DELAY_MAX,
+	type Delay,
+	type Read,
+	subscription,
+	update,
+} from "./consumer.ts";
 /** The CTS varint container (PTS = transport timestamp + CTS). */
 export * as Cts from "./cts.ts";
 export type { Format } from "./format.ts";
+export * from "./join.ts";
 /** The legacy varint container. */
 export * as Legacy from "./legacy.ts";
 /** The LOC container, plus its single-frame wire encoding. */

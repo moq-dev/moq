@@ -1,4 +1,5 @@
 //! Exports of sources that hand over whole GOPs at once, on a mocked clock.
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 
 use std::time::Duration;
 

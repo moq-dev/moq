@@ -4643,9 +4643,11 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "futures",
+ "hang",
  "kio",
  "kixel-net",
  "moq-json",
+ "moq-mux",
  "moq-net",
  "serde_json",
  "tokio",

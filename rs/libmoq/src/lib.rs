@@ -37,6 +37,7 @@ mod encoder;
 mod error;
 mod ffi;
 mod id;
+mod join;
 mod origin;
 mod publish;
 mod server;

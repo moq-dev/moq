@@ -30,6 +30,10 @@
 //! # Ok(())
 //! # }
 //! ```
+#![cfg_attr(
+	not(test),
+	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
+)]
 
 mod mix;
 mod observe;

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::error::MoqError;
 use crate::ffi::{Background, Polled};
+use crate::join::{self, Join};
 use crate::media::*;
 use crate::producer::MoqTrackInfo;
 
@@ -25,15 +26,15 @@ fn raw_frame(frame: moq_net::frame::Frame) -> MoqFrame {
 /// record leaves both unset.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqDelay {
-	/// The target latency: the playout or jitter-buffer delay held behind the live edge, or null
-	/// to leave it unstated. A range with no start is a live join once this is stated, zero
-	/// included: it starts at the group containing the live edge minus `min`
-	/// ([`Start::Live`](moq_net::track::Start::Live)). Unstated, such a range joins `max` behind
-	/// the live edge, and is history from the oldest group when `max` is null too. A range with a
-	/// start ignores it, and a missing group is given up by `max` alone. A media consumer starts an unstated minimum as zero. moq-lite-07 sends each live join
-	/// upstream. A `min` past `max` starts a live join no further back than
-	/// the group covering the point `max` behind the live edge, since the publisher serves no
-	/// older group. An audio decoder refuses a `min` beyond the track's max age instead.
+	/// Deprecated: state only `max`. `Delivery { max_delay, order }` replaces this record in 0.23.
+	///
+	/// The playout or jitter-buffer delay held behind the live edge, or null to leave it
+	/// unstated. No subscription carries it, but a range with no start still joins live by it, zero
+	/// included: it starts at the group containing the live edge minus `min`, then keeps later groups
+	/// as `max` says. A `min` past `max` starts no further back than `max`. Unstated, such a
+	/// range joins `max` behind the live edge, and is history from the oldest group when `max` is
+	/// null too. A range with a start ignores it, and a missing group is given up by `max` alone. An
+	/// audio decoder refuses a `min` beyond the track's max age.
 	pub min: Option<Duration>,
 	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
 	/// far newer media may run past a missing group before it is given up, or null for no
@@ -48,12 +49,14 @@ pub struct MoqDelay {
 	pub max: Option<Duration>,
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<MoqDelay> for moq_mux::container::Delay {
 	fn from(delay: MoqDelay) -> Self {
 		Self::default().with_min(delay.min).with_max(delay.max)
 	}
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<moq_mux::container::Delay> for MoqDelay {
 	fn from(delay: moq_mux::container::Delay) -> Self {
 		Self {
@@ -77,8 +80,8 @@ pub struct MoqSubscription {
 	/// The spans of the track to deliver, or null for one range with no start, which `delay`
 	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
 	/// considers fresh when `delay.min` is unstated. An empty list asks for nothing.
-	/// With null ranges, media readers request buffered or historical groups oldest first,
-	/// including decoder warmup. Live-edge joins and ordinary tracks default to newest first.
+	/// With null ranges, media readers request history oldest first, and so the buffer a stated
+	/// `delay.min` plays from. Live joins and ordinary tracks default to newest first.
 	///
 	/// A request to the publisher, aggregated across every subscriber, and this
 	/// subscription's read filter: it reads only the groups its own ranges cover.
@@ -214,9 +217,16 @@ impl MoqSubscription {
 		}
 		Ok((subscription, self.delay.into()))
 	}
+
+	/// The subscription a raw reader first asks for, and the delay its [`Join`] then keeps.
+	pub(crate) fn join(self) -> Result<(moq_net::track::Subscription, moq_mux::container::Delay), MoqError> {
+		let (subscription, delay) = self.resolve()?;
+		Ok((join::subscription(delay, subscription), delay))
+	}
 }
 
-/// A stated `delay.min` joins each range with no start live that far behind the live edge.
+/// A stated `delay.min` or `delay.max` joins each range with no start live, reaching back as far as
+/// `delay.max` allows.
 impl TryFrom<MoqSubscription> for moq_net::track::Subscription {
 	type Error = MoqError;
 
@@ -465,9 +475,15 @@ impl MoqBroadcastConsumer {
 	) -> Result<Arc<MoqTrackConsumer>, MoqError> {
 		self.driver
 			.watch(async {
-				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
+				let (subscription, delay) = subscription.unwrap_or_else(moq_subscription_defaults).join()?;
 				let (_, track) = self.binding(None)?.subscribe(&name, subscription).await?;
-				Ok(Arc::new(MoqTrackConsumer::new(track, self.driver.clone())))
+				let local = self.source.is_none();
+				Ok(Arc::new(MoqTrackConsumer::new(
+					track,
+					local,
+					delay,
+					self.driver.clone(),
+				)))
 			})
 			.await
 	}
@@ -486,12 +502,12 @@ impl MoqBroadcastConsumer {
 	) -> Result<Arc<MoqMetaConsumer>, MoqError> {
 		self.driver
 			.watch(async {
-				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
+				let (subscription, delay) = subscription.unwrap_or_else(moq_subscription_defaults).join()?;
 				let (_, track) = self
 					.binding(None)?
 					.open(move |broadcast| Ok(broadcast.meta(&name)?.subscribe(subscription.clone()).into_inner()))
 					.await?;
-				Ok(Arc::new(MoqMetaConsumer::new(track, self.driver.clone())))
+				Ok(Arc::new(MoqMetaConsumer::new(track, delay, self.driver.clone())))
 			})
 			.await
 	}
@@ -560,9 +576,11 @@ struct OrderedCursor {
 
 struct TrackInner {
 	track: Cursor,
-	/// Held beside the cursor so [`MoqTrackConsumer::cancel`] releases both: a `Control` keeps
+	/// Held beside the cursor so [`MoqTrackConsumer::cancel`] releases both: its `Control` keeps
 	/// the subscription's ranges and priority in the track's demand while it lives.
-	control: moq_net::track::Control,
+	join: Join,
+	/// The latest group the track reported while a join was still to start.
+	latest: Option<u64>,
 }
 
 impl TrackInner {
@@ -606,27 +624,47 @@ impl TrackInner {
 		}
 	}
 
-	fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>, MoqError>> {
-		match self.arrival() {
-			Ok(track) => track.poll_recv_group(waiter).map(|r| r.map_err(Into::into)),
-			Err(e) => Poll::Ready(Err(e)),
+	/// Tell the join where it started, ready once it needs to know no more.
+	fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), MoqError>> {
+		while self.join.starting() {
+			let (largest, floor) = match &mut self.track {
+				Cursor::Uncommitted(track) | Cursor::Arrival(track) => (track.poll_largest(waiter), track.floor()),
+				Cursor::Ordered(ordered) => (ordered.track.poll_largest(waiter), ordered.track.floor()),
+				Cursor::Converting => break,
+			};
+			if let Poll::Ready(Some(largest)) = largest {
+				self.latest = Some(largest.group);
+			}
+			self.join.start(floor, self.latest);
+			match largest {
+				Poll::Ready(Some(_)) => {}
+				Poll::Ready(None) => break,
+				Poll::Pending if self.join.starting() => return Poll::Pending,
+				Poll::Pending => break,
+			}
 		}
+		Poll::Ready(Ok(()))
+	}
+
+	fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>, MoqError>> {
+		let group = self.arrival()?.poll_recv_group(waiter);
+		// Read first, which resolves the ranges an update asked.
+		let _ = self.poll_start(waiter);
+		Poll::Ready(Ok(ready!(group)?))
 	}
 
 	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>, MoqError>> {
-		match self.ordered() {
-			Ok(ordered) => {
-				if let Some(group) = ordered.pending.take() {
-					// A frame reader parked on it would otherwise wait for a frame it no longer
-					// reads. The waker wakes every call parked on this handle, once it unlocks.
-					waiter.waker().wake_by_ref();
-					return Poll::Ready(Ok(Some(group)));
-				}
-				// The bindings report no gaps, so a group the track gave up on is passed over.
-				ordered.track.poll_next_group(waiter).map_err(Into::into)
-			}
-			Err(e) => Poll::Ready(Err(e)),
+		let ordered = self.ordered()?;
+		if let Some(group) = ordered.pending.take() {
+			// A frame reader parked on it would otherwise wait for a frame it no longer
+			// reads. The waker wakes every call parked on this handle, once it unlocks.
+			waiter.waker().wake_by_ref();
+			return Poll::Ready(Ok(Some(group)));
 		}
+		// The bindings report no gaps, so a group the track gave up on is passed over.
+		let group = ordered.track.poll_next_group(waiter);
+		let _ = self.poll_start(waiter);
+		Poll::Ready(Ok(ready!(group)?))
 	}
 
 	/// The first frame of the next group in start order, skipping completed empty and failed groups.
@@ -636,19 +674,15 @@ impl TrackInner {
 	/// sends makes this acquire the next one. A group still waiting on its first frame stays
 	/// in `pending`, so a cancelled call leaves it for the next `read_frame` or `next_group`.
 	fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::frame::Frame>, MoqError>> {
-		let ordered = match self.ordered() {
-			Ok(ordered) => ordered,
-			Err(e) => return Poll::Ready(Err(e)),
-		};
 		loop {
-			let group = match &mut ordered.pending {
-				Some(group) => group,
-				None => match ready!(ordered.track.poll_next_group(waiter)) {
-					Ok(Some(group)) => ordered.pending.insert(group),
-					Ok(None) => return Poll::Ready(Ok(None)),
-					Err(err) => return Poll::Ready(Err(err.into())),
-				},
-			};
+			if self.ordered()?.pending.is_none() {
+				match ready!(self.poll_next_group(waiter))? {
+					Some(group) => self.ordered()?.pending = Some(group),
+					None => return Poll::Ready(Ok(None)),
+				}
+			}
+			let ordered = self.ordered()?;
+			let group = ordered.pending.as_mut().expect("just filled");
 			let result = ready!(group.poll_read_frame(waiter));
 			// Drop a completed or failed group so the next pass moves on.
 			ordered.pending = None;
@@ -666,32 +700,52 @@ impl TrackInner {
 #[derive(uniffi::Object)]
 pub struct MoqTrackConsumer {
 	/// Reads poll in place without holding a lock across a wait.
-	reads: Polled<TrackInner>,
+	reads: Arc<Polled<TrackInner>>,
 	info: moq_net::track::Info,
 	/// The owner whose panic ends this track's reads, handed to every group and reader taken from it.
 	driver: Background,
 }
 
 impl MoqTrackConsumer {
-	pub(crate) fn new(track: moq_net::track::Subscriber, driver: Background) -> Self {
-		let control = track.control();
+	/// Read `track`, subscribed at `delay` with [`MoqSubscription::join`]. A `local` one with no group
+	/// yet has none to come from elsewhere.
+	pub(crate) fn new(
+		track: moq_net::track::Subscriber,
+		local: bool,
+		delay: moq_mux::container::Delay,
+		driver: Background,
+	) -> Self {
 		let info = track.info().clone();
-		Self {
-			reads: Polled::new(TrackInner {
-				track: Cursor::Uncommitted(track),
-				control,
-			})
-			.supervised(driver.clone()),
-			info,
-			driver,
+		let (join, keeper) = Join::new(track.control(), delay);
+		let mut inner = TrackInner {
+			track: Cursor::Uncommitted(track),
+			join,
+			latest: None,
+		};
+		let started = inner.poll_start(&kio::Waiter::noop());
+		if local && inner.latest.is_none() {
+			// Every group to come follows the join, however many land before the first read.
+			inner.join.start(Some(0), Some(0));
 		}
+		let starting = started.is_pending() && inner.join.starting();
+		let reads = Arc::new(Polled::new(inner).supervised(driver.clone()));
+		// Detached: both end with the join, which the caller may be slow to read from.
+		crate::ffi::spawn(keeper.run());
+		if starting {
+			let reads = reads.clone();
+			crate::ffi::spawn(async move {
+				let _ = reads.wait(|inner, waiter| inner.poll_start(waiter)).await;
+			});
+		}
+		Self { reads, info, driver }
 	}
 
-	/// Hand the subscription to a typed reader (a JSON consumer, say), closing this handle.
+	/// Hand the subscription to a typed reader (a JSON consumer, say), closing this handle. The
+	/// reader holds the [`Join`] beside it, which keeps the live joins and the demand.
 	///
 	/// Errors with [`MoqError::AlreadyCommitted`] once a group read has started, since the reader
 	/// would miss whatever that read consumed.
-	pub(crate) fn take(&self) -> Result<(moq_net::track::Subscriber, Background), MoqError> {
+	pub(crate) fn take(&self) -> Result<(moq_net::track::Subscriber, Join, Background), MoqError> {
 		let inner = self
 			.reads
 			.take(|inner| match inner.track {
@@ -702,10 +756,15 @@ impl MoqTrackConsumer {
 				MoqError::Cancelled => MoqError::Closed,
 				err => err,
 			})?;
-		let Cursor::Uncommitted(track) = inner.track else {
+		let TrackInner {
+			track: Cursor::Uncommitted(track),
+			join,
+			..
+		} = inner
+		else {
 			unreachable!("just checked Uncommitted");
 		};
-		Ok((track, self.driver.clone()))
+		Ok((track, join, self.driver.clone()))
 	}
 
 	fn group(&self, group: Option<moq_net::group::Consumer>) -> Option<Arc<MoqGroupConsumer>> {
@@ -715,18 +774,14 @@ impl MoqTrackConsumer {
 	/// The preferences control, or [`MoqError::Cancelled`] once the subscription is released.
 	pub(crate) fn control(&self) -> Result<moq_net::track::Control, MoqError> {
 		self.reads
-			.peek(|inner| inner.control.clone())
+			.peek(|inner| inner.join.control().clone())
 			.ok_or(MoqError::Cancelled)
 	}
 }
 
-/// Apply `subscription` through `control`, ignoring a track that already ended.
-fn update(control: &moq_net::track::Control, subscription: MoqSubscription) -> Result<(), MoqError> {
-	let (subscription, delay) = subscription.resolve()?;
-	let subscription = delay.update(&control.subscription(), subscription);
-	match control.update(subscription) {
-		Ok(()) | Err(moq_net::Error::Closed) => Ok(()),
-		Err(err) => Err(err.into()),
+impl Drop for MoqTrackConsumer {
+	fn drop(&mut self) {
+		self.reads.cancel();
 	}
 }
 
@@ -791,7 +846,11 @@ impl MoqTrackConsumer {
 	/// that point. Errors on a range time the track can't serve, leaving the
 	/// preferences as they were, and with [`MoqError::Cancelled`] after [`Self::cancel`].
 	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
-		update(&self.control()?, subscription)
+		let (subscription, delay) = subscription.resolve()?;
+		(self.reads)
+			.peek(|inner| inner.join.update(subscription, delay))
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Ask the publisher for a group starting after the newest one this node holds, judged by
@@ -886,18 +945,20 @@ impl MoqGroupConsumer {
 /// A metadata subscription: a track's groups, each frame as its header alone.
 #[derive(uniffi::Object)]
 pub struct MoqMetaConsumer {
-	/// The subscriber and its preferences control, released together by [`Self::cancel`].
-	reads: Polled<(moq_net::meta::Subscriber, moq_net::track::Control)>,
+	/// The subscriber and its preferences, released together by [`Self::cancel`].
+	reads: Polled<(moq_net::meta::Subscriber, Join)>,
 	info: moq_net::track::Info,
 	driver: Background,
 }
 
 impl MoqMetaConsumer {
-	pub(crate) fn new(track: moq_net::meta::Subscriber, driver: Background) -> Self {
-		let control = track.control();
+	/// Read `track`, subscribed at `delay` with [`MoqSubscription::join`].
+	pub(crate) fn new(track: moq_net::meta::Subscriber, delay: moq_mux::container::Delay, driver: Background) -> Self {
 		let info = track.info().clone();
+		let (join, keeper) = Join::new(track.control(), delay);
+		crate::ffi::spawn(keeper.run());
 		Self {
-			reads: Polled::new((track, control)).supervised(driver.clone()),
+			reads: Polled::new((track, join)).supervised(driver.clone()),
 			info,
 			driver,
 		}
@@ -911,7 +972,14 @@ impl MoqMetaConsumer {
 	pub async fn recv_group(&self) -> Result<Option<Arc<MoqMetaGroup>>, MoqError> {
 		let group = self
 			.reads
-			.wait(|(track, _), waiter| Poll::Ready(Ok(ready!(track.poll_recv_group(waiter))?)))
+			.wait(|(track, join), waiter| {
+				let group = ready!(track.poll_recv_group(waiter))?;
+				if let Some(group) = &group {
+					// Newest first, this need not be where the join started, unless that is the latest group.
+					join.start(None, Some(group.start));
+				}
+				Poll::Ready(Ok(group))
+			})
 			.await?;
 		Ok(group.map(|group| Arc::new(MoqMetaGroup::new(group, self.driver.clone()))))
 	}
@@ -923,11 +991,11 @@ impl MoqMetaConsumer {
 
 	/// Change this subscriber's delivery preferences, as [`MoqTrackConsumer::update`] does.
 	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
-		let control = self
-			.reads
-			.peek(|(_, control)| control.clone())
-			.ok_or(MoqError::Cancelled)?;
-		update(&control, subscription)
+		let (subscription, delay) = subscription.resolve()?;
+		(self.reads)
+			.peek(|(_, join)| join.update(subscription, delay))
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Cancel all current and future reads.

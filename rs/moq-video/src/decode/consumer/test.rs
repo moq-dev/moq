@@ -174,19 +174,16 @@ async fn live_join(estimate: bool) {
 		"a fresh consumer replayed the groups an earlier reader still holds",
 	);
 
-	// The skip names no cached group. The ranges are aggregated across every live
-	// subscriber and tell the publisher what to send, so a start at a cached group would
+	// The skip names no group below the first one read. The ranges are aggregated across every
+	// live subscriber and tell the publisher what to send, so a start at an older one would
 	// rewind the track for everyone reading it. A rendition switched away from and back to
 	// is the case that bites, because its cached groups are stale by then and the publisher
-	// resends the broadcast from them. The live join starts from each hop's live edge.
+	// resends the broadcast from them.
+	let start = moq_net::track::Start::Time(if estimate { 1_000_000 } else { 2_000_000 });
 	assert_eq!(
 		published.subscription().map(|sub| sub.ranges),
 		Some(vec![
-			moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(if estimate { 100 } else { 0 })),
-				max: Some(std::time::Duration::from_secs(10)),
-			})
-			.with_priority(hang::catalog::PRIORITY.video)
+			moq_net::track::Range::from(start).with_priority(hang::catalog::PRIORITY.video)
 		]),
 		"the publisher was asked to rewind the track",
 	);
@@ -1245,10 +1242,10 @@ fn live_track() -> (moq_net::broadcast::Producer, moq_net::track::Producer) {
 	(broadcast, track)
 }
 
-/// The first request already states the min delay: a latest start waits for the live edge
-/// with its subscription open, before the container could update it.
+/// The first request already covers the min delay and the headroom to fetch it: a latest start
+/// waits for the live edge with its subscription open, before the container could update it.
 #[tokio::test]
-async fn the_first_subscription_states_the_min_delay() {
+async fn the_first_subscription_covers_the_min_delay() {
 	let (broadcast, mut track) = live_track();
 	let delay = Delay {
 		min: Some(std::time::Duration::from_millis(300)),
@@ -1280,8 +1277,8 @@ async fn the_first_subscription_states_the_min_delay() {
 		first.map(|sub| sub.ranges),
 		Some(vec![
 			moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(300)),
-				max: delay.max,
+				min: None,
+				max: Some(std::time::Duration::from_millis(800)),
 			})
 			.with_priority(hang::catalog::PRIORITY.video)
 		])

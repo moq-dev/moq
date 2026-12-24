@@ -329,7 +329,16 @@ function feed() {
 		close.call(this);
 	});
 
+	// A read the stand-in hands over, past the live edge like any after the first.
+	const place = (read: Read | undefined) => {
+		if (!currentConsumer || !read || read.kind === "gap") return;
+		const at = currentConsumer.place as Signal<Container.Place | undefined>;
+		const group = at.peek()?.group ?? read.group;
+		at.set({ group, settled: at.peek() !== undefined });
+	};
+
 	const push = (read: Read | Error) => {
+		if (!(read instanceof Error)) place(read);
 		const current = waiter;
 		waiter = undefined;
 		if (!current) queue.push(read);
@@ -881,21 +890,22 @@ function liveMax(subscription: Moq.Track.Subscription | undefined): Duration | n
 // joins the whole lookahead further back, where live playback joins at the delay. Fixed-delay mode
 // opens only the delivery subscription (skipping the 2 s NetEQ observer); `"auto"` mode opens both.
 for (const buffered of [false, true]) {
-	it(`joins ${buffered ? "a buffered" : "live"} subscription ${buffered ? "delay + lookahead" : "the delay"} behind the live edge`, async () => {
-		const joins: (Duration | null | undefined)[] = [];
+	it(`joins ${buffered ? "a buffered" : "live"} subscription within reach of ${buffered ? "delay + lookahead" : "the delay"}`, async () => {
+		const joins: [Duration | null | undefined, Duration | null | undefined][] = [];
 		const subscribe = Moq.Track.Consumer.prototype.subscribe;
 		const subscribes = spyOn(Moq.Track.Consumer.prototype, "subscribe").mockImplementation(function (
 			this: Moq.Track.Consumer,
 			...args: Parameters<typeof subscribe>
 		) {
 			const start = args[0]?.ranges?.[0]?.start;
-			joins.push(typeof start === "object" ? start.live.min : undefined);
+			joins.push(typeof start === "object" ? [start.live.min, start.live.max] : [undefined, undefined]);
 			return subscribe.apply(this, args);
 		});
 		const playback = await play(Duration.millis(100), buffered);
 		try {
 			await playback.play();
-			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100)]);
+			// The headroom to fetch it, and no min.
+			expect(joins).toEqual([[null, Duration.millis(buffered ? 1600 : 600)]]);
 			// Switching to `"auto"` opens the arrival-order observer subscription without restarting `read`.
 			playback.delay.set("auto");
 			await waitFor(
@@ -939,7 +949,8 @@ describe("Decoder across a delay change", () => {
 			playback.restore({ warmup: 3_600_000 });
 			await waitFor(
 				() => asked.at(-1),
-				(value) => value?.eq(base.add(DELAY_MAX)) === true,
+				// Joining, the headroom to fetch the delay replaces the wait for a hole.
+				(value) => value?.eq(Duration.millis(100).add(Container.HEADROOM).add(DELAY_MAX)) === true,
 			);
 			await playback.play();
 			expect(asked.at(-1)).toEqual(base);

@@ -23,6 +23,7 @@ pub mod demand;
 pub mod error;
 mod ffi;
 pub mod identity;
+mod join;
 pub mod json;
 mod log;
 pub mod media;

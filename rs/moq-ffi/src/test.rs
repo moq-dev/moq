@@ -191,6 +191,8 @@ fn streaming_track_with(
 	let subscription = subscription.map(|subscription| moq_net::track::Subscription::try_from(subscription).unwrap());
 	let consumer = Arc::new(MoqTrackConsumer::new(
 		track.subscribe(subscription),
+		true,
+		Default::default(),
 		crate::ffi::Background::default(),
 	));
 	(broadcast, track, consumer)
@@ -1466,53 +1468,48 @@ async fn raw_track_update_does_not_wait_for_pending_read() {
 	assert_eq!(micros(frame.timestamp), 20_000);
 }
 
-/// An update changing `delay.min` keeps the live join a range with no start was subscribed with,
-/// as a media reader's delay change does, and joins only a range the update adds at the new one.
+/// A stated `delay.min` joins no further back, and holds that join where it started: a reader that
+/// has yet to read loses nothing written since.
 #[tokio::test]
-async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
-	use moq_net::track::{Range, Start};
+async fn a_stated_min_keeps_everything_since_the_join() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
-	let subscription = |min: u64, ranges: Option<Vec<MoqRange>>| MoqSubscription {
+	let track = broadcast
+		.publish_track("status".into(), Some(unlimited_info()))
+		.unwrap();
+	let subscription = MoqSubscription {
 		delay: MoqDelay {
-			min: Some(Duration::from_secs(min)),
+			min: Some(Duration::ZERO),
 			max: None,
 		},
-		ranges,
+		ranges: None,
 	};
-	let consumer = track.consume(Some(subscription(1, None))).unwrap();
-	let joined = |min: u64, end: Option<u64>| {
-		Range::from(Start::Live {
-			min: Some(Duration::from_secs(min)),
-			max: None,
-		})
-		.with_end(end)
+	let consumer = broadcast.consume().unwrap();
+	let remote = async || {
+		let track = consumer.subscribe_track("status".into(), Some(subscription.clone()));
+		track.await.unwrap()
 	};
-	assert_eq!(consumer.control().unwrap().subscription().ranges, [joined(1, None)]);
+	let write = |at: std::ops::Range<u64>| {
+		for at in at {
+			let group = track.append_group(frame(us(at * 20_000), at.to_string().as_bytes()));
+			group.unwrap().finish().unwrap();
+		}
+	};
 
-	consumer.update(subscription(2, None)).unwrap();
-	assert_eq!(
-		consumer.control().unwrap().subscription().ranges,
-		[joined(1, None)],
-		"the range already asked keeps its join"
-	);
+	let first = [track.consume(Some(subscription.clone())).unwrap(), remote().await];
+	write(1..4);
+	let second = [track.consume(Some(subscription.clone())).unwrap(), remote().await];
+	write(4..7);
+	track.finish().unwrap();
 
-	let bounded = MoqRange {
-		start: None,
-		end: Some(MoqTimestamp::unscaled(5_000_000)),
-		..Default::default()
-	};
-	let open = MoqRange {
-		start: None,
-		end: None,
-		..Default::default()
-	};
-	consumer.update(subscription(2, Some(vec![open, bounded]))).unwrap();
-	assert_eq!(
-		consumer.control().unwrap().subscription().ranges,
-		[joined(1, None), joined(2, Some(5_000_000))],
-		"only the added range joins at the new minimum"
-	);
+	for (consumers, expected) in [(first, 1..7), (second, 3..7)] {
+		for consumer in consumers {
+			for at in expected.clone() {
+				let group = kio::clock::timeout(TIMEOUT, consumer.next_group()).await.unwrap();
+				assert_eq!(group.unwrap().unwrap().start(), at * 20_000);
+			}
+			assert!(consumer.next_group().await.unwrap().is_none());
+		}
+	}
 }
 
 /// A subscription from the oldest group, urgent, which a default reader's demand never asks.
@@ -1531,7 +1528,12 @@ async fn cancelled_track_consumer_releases_its_demand() {
 	let _other = track.subscribe(None);
 	let alone = track.subscription();
 
-	let consumer = MoqTrackConsumer::new(track.subscribe(history()), crate::ffi::Background::default());
+	let consumer = MoqTrackConsumer::new(
+		track.subscribe(history()),
+		true,
+		Default::default(),
+		crate::ffi::Background::default(),
+	);
 	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
 	consumer.cancel();
 	assert_eq!(
@@ -1564,7 +1566,7 @@ async fn cancelled_meta_consumer_releases_its_demand() {
 	.await
 	.unwrap()
 	.unwrap();
-	let consumer = MoqMetaConsumer::new(meta, crate::ffi::Background::default());
+	let consumer = MoqMetaConsumer::new(meta, Default::default(), crate::ffi::Background::default());
 	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
 	consumer.cancel();
 	assert_eq!(
@@ -6871,7 +6873,12 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 			Some(moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)),
 		)
 		.unwrap();
-	let consumer = MoqTrackConsumer::new(track.subscribe(None), crate::ffi::Background::default());
+	let consumer = MoqTrackConsumer::new(
+		track.subscribe(None),
+		true,
+		Default::default(),
+		crate::ffi::Background::default(),
+	);
 
 	let expired = open_frame(&track, 0, 1);
 	// The read holds the group when the reset lands, as one arriving over the wire does.

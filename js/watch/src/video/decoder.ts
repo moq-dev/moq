@@ -847,7 +847,7 @@ class Rendition {
 	// is only held until the first one opens.
 	consumer?: Container.Consumer;
 	#predecessor?: Container.Consumer;
-	#seekGroup?: Once<bigint>;
+	readonly #place = new Signal<Container.Place | undefined>(undefined);
 	#refill?: Container.ConsumerProps["refill"];
 	#resume?: Duration;
 	// Where a seek or switch presents from: earlier pictures only prime the codec, except, at a history
@@ -944,6 +944,7 @@ class Rendition {
 		effect.cleanup(() => consumer.close());
 		this.consumer = consumer;
 		this.#predecessor = undefined;
+		effect.run((inner) => this.#place.set(inner.get(consumer.place)));
 		effect.run((inner) => {
 			this.complete.set(inner.get(consumer.finished) || inner.get(consumer.drained));
 		});
@@ -955,7 +956,7 @@ class Rendition {
 		// The serving hop can be several groups ahead of the outgoing reader during a burst.
 		// Only an absolute time places both renditions at the same picture. Older peers may
 		// have no track info, in which case keep the ordinary live join.
-		let seek: { time: bigint; group: Once<bigint> } | undefined;
+		let seek: bigint | undefined;
 		const dvr = this.sync.mode.peek() === "dvr";
 		if (playhead && !dvr) {
 			const info = await this.broadcast
@@ -965,13 +966,13 @@ class Rendition {
 			if (effect.abort.aborted) return;
 			if (info?.timescale) {
 				const at = Moq.Time.Timestamp.fromMicros(playhead.asMicros());
-				seek = { time: BigInt(Moq.Time.floorAt(at, info.timescale)), group: new Once() };
+				seek = BigInt(Moq.Time.floorAt(at, info.timescale));
 			}
 		}
-		this.#seekGroup = seek?.group;
+		this.#place.set(undefined);
 		const props = { broadcast: this.broadcast, track: this.name, priority: this.#priority };
 		const history = dvr ? await subscribeDvr(effect, this.sync, props) : undefined;
-		this.#start = seek || dvr ? playhead : undefined;
+		this.#start = seek !== undefined || dvr ? playhead : undefined;
 		// A startup window holding only pictures before the start probes on rather than waiting on a
 		// clock that this track's first picture must start. It primes until a picture that shows comes
 		// out of the codec.
@@ -985,6 +986,7 @@ class Rendition {
 			subscribeMedia(effect, {
 				...props,
 				seek,
+				place: this.#place,
 				delay: this.#delay,
 				order: this.#order,
 			});
@@ -1373,10 +1375,6 @@ class Rendition {
 	// whose tail a zero max delay gave up on. Only a declared end followed by a later group establishes
 	// another timeline; a marker from older history cannot end live media.
 	#onRead(read: Container.Read, latest: bigint | undefined): void {
-		if (this.#seekGroup && read.kind !== "gap") {
-			this.#seekGroup.set(read.group);
-			this.#seekGroup = undefined;
-		}
 		if (read.kind === "gap") {
 			// Gap handling runs in decode order via #queue so #resetAtKeyframe sees #holed
 			// against the exact #submitted frontier.

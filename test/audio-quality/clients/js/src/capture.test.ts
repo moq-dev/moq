@@ -106,12 +106,11 @@ test("the observer shares playback demand and closes without ending playback", a
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		// The player's live join: its delay behind the live edge, and a reach of the delay plus the
-		// estimator's 2 s ceiling.
+		// The player's live join, reaching the delay plus the estimator's 2 s ceiling.
 		const join = {
 			ranges: [
 				{
-					start: { live: { min: Duration.millis(250), max: Duration.millis(2250) } },
+					start: { live: { min: null, max: Duration.millis(2250) } },
 					priority: Catalog.PRIORITY.audio,
 				},
 			],
@@ -158,9 +157,9 @@ test("the observer asks for the decoder's delay plus its stretch and warmup, not
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		// The live join starts the delay plus the warmup back, and reaches that plus the stretch.
+		// The live join reaches back the delay plus the warmup and the stretch.
 		expect(track.subscription.peek()).toMatchObject({
-			ranges: [{ start: { live: { min: Duration.millis(180), max: Duration.millis(2180) } } }],
+			ranges: [{ start: { live: { min: null, max: Duration.millis(2180) } } }],
 		});
 	} finally {
 		await capture.close();

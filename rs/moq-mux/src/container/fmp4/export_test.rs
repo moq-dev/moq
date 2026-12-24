@@ -3278,6 +3278,7 @@ async fn reordered_video_cut_inside_a_gop_keeps_decode_times_increasing() {
 /// [`Delay::max`](crate::container::Delay::max) only bounds the skips. Leaving the min unstated
 /// starts as far back as the max reaches.
 #[tokio::test(start_paused = true)]
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
 	for (min, expected) in [(Some(std::time::Duration::ZERO), 3), (None, 30)] {
 		let mut live = Live::avc3();
@@ -3380,11 +3381,7 @@ async fn declared_slots_survive_a_stall_and_an_exact_repeat() {
 	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(
-			crate::container::Delay::default()
-				.with_min(std::time::Duration::from_secs(1))
-				.with_max(std::time::Duration::from_secs(1)),
-		)
+		.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(1)))
 		.with_fragment_duration(std::time::Duration::ZERO);
 	chunk_now(&mut export).await.init().unwrap();
 	let fragments = drain_now(&mut export).await;
@@ -3651,11 +3648,7 @@ async fn declared_gop_tails_do_not_accumulate_drift() {
 		live.track.finish_in_place().unwrap();
 		live.catalog.finish().unwrap();
 		let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(
-				crate::container::Delay::default()
-					.with_max(std::time::Duration::from_secs(2))
-					.with_min(std::time::Duration::from_secs(2)),
-			)
+			.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(2)))
 			.with_fragment_duration(std::time::Duration::ZERO);
 		chunk_now(&mut export).await.init().unwrap();
 		let fragments = drain_now(&mut export).await;

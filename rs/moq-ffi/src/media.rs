@@ -1825,7 +1825,8 @@ mod read_tests {
 	}
 
 	/// A catalog rendition's warmup survives conversion and widens the raw subscription past the
-	/// caller's min and max delay, so a live join reaches back far enough to warm the decoder.
+	/// caller's delay and the headroom to fetch it, so a live join reaches back far enough to warm
+	/// the decoder.
 	#[tokio::test]
 	async fn raw_media_catalog_warmup_widens_the_subscription() {
 		let (_broadcast, track, _reader) = subscribe_warmup().await;
@@ -1833,8 +1834,8 @@ mod read_tests {
 		assert_eq!(
 			subscription.ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(DELAY + WARMUP),
-				max: Some(DELAY + WARMUP),
+				min: None,
+				max: Some(DELAY + Duration::from_millis(500) + WARMUP),
 			})
 			.with_order(moq_net::track::Order::Ascending)]
 		);
@@ -2078,9 +2079,9 @@ impl MoqMediaTrackConsumer {
 	/// Follows the rendition's broadcast reference and track name, so a rendition served by a
 	/// sibling broadcast or under another track name subscribes to the right track.
 	///
-	/// An audio rendition's [`warmup`](MoqAudio::warmup) starts the read that much further back than
-	/// the subscription's min delay, and widens the max delay the publisher serves by as much,
-	/// while the reader still skips at the max delay alone.
+	/// An audio rendition's [`warmup`](MoqAudio::warmup) starts the read that much further back, and
+	/// widens the max delay the publisher serves by as much, while the reader still skips at the max
+	/// delay alone.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
@@ -2098,8 +2099,12 @@ impl MoqMediaTrackConsumer {
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
 		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
-		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
-		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
+		// Oldest first to fill the buffer a stated min plays from, or to drain a history.
+		let ascending = match options.delay.min {
+			Some(min) => !min.is_zero(),
+			None => options.delay.max.is_none(),
+		};
+		let (subscription, delay) = if options.ranges.is_none() && ascending {
 			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
 			(range.into(), options.delay.into())
 		} else {

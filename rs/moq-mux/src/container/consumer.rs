@@ -1,4 +1,7 @@
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, ready};
@@ -167,6 +170,46 @@ pub struct Consumer<F: Container> {
 
 	// How far we may drift from the live edge before skipping a group.
 	max_delay: std::time::Duration,
+
+	// The max each live join of the subscription should carry: see `wire_max`.
+	wire_max: Option<std::time::Duration>,
+
+	// What `wire_max` falls to once the reader has caught up with where it joined, if it is larger
+	// until then: the reader's own max. Holding the headroom on would hold a hole open that much
+	// longer, since the subscription's max alone gives a missing group up.
+	settles: Option<std::time::Duration>,
+
+	// The reader has read past the live edge it joined at, so nothing it still wants is older than
+	// its own delay.
+	settled: bool,
+
+	// A live join is narrower than `wire_max` and waits for the start to be held at: see `retune`.
+	joining: bool,
+
+	// The group the start was decided at.
+	began: Option<u64>,
+
+	// The live joins held as history from the group the cursor was on, by the start and end of the
+	// range each became.
+	pins: Vec<(u64, Option<u64>)>,
+
+	// When the first live join was held.
+	held: Option<Instant>,
+
+	// Wakes a reader parked behind a missing group once the held joins return to live, since history
+	// waits for one without limit. A panic part way through a poll leaves it valid, at worst late.
+	release: Option<AssertUnwindSafe<std::pin::Pin<Box<kio::clock::Sleep>>>>,
+
+	// The subscription joined live with a limit, so its first group can expire on its way: see
+	// `poll_whole_start`.
+	expires: bool,
+
+	// The subscription joined live alone, limited or not, so a stated min decides where it starts: see
+	// `poll_covering`.
+	live: bool,
+
+	// Nothing paces what is read, so starting with a whole old group costs no latency.
+	unpaced: bool,
 	// Group keys carry no timing, and the object reader has only placeholder timestamps.
 	opaque_groups: bool,
 
@@ -381,23 +424,22 @@ fn gap(edge: std::time::Duration, resume: Timestamp) -> Result<Item, moq_net::Er
 
 /// How far behind the live edge a media reader plays: where it starts, and how late it may fall.
 ///
-/// The default states no minimum and a zero maximum, which reaches back as far as the max allows
-/// and skips a superseded group at once.
+/// The default states no minimum and a zero maximum, which starts at the latest group and skips a
+/// superseded group at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delay {
 	/// The playout delay held behind the live edge, or `None` when the reader did not state one.
 	///
-	/// Each subscription range starting at [`Start::Oldest`](moq_net::track::Start::Oldest)
-	/// joins live this far behind the live edge instead, as a
-	/// [`Start::Live`](moq_net::track::Start::Live) `min`, so a player's buffer arrives full; a
-	/// range with a time start keeps it. Unstated, the join reaches back as far as [`Self::max`]
-	/// allows. A reader also keeps the group covering the live edge less this as it starts,
-	/// reading an unstated one as zero. A missing group is given up by [`Self::max`] alone,
-	/// whatever the minimum.
+	/// Local to the reader: no subscription carries it. A [`Playout`] joins live no further back
+	/// than it needs to cover this, and keeps the group covering the live edge less this as it
+	/// starts, reading an unstated one as zero. A missing group is given up by [`Self::max`]
+	/// alone, whatever the minimum.
+	#[deprecated(note = "State only `max`. `Delivery { max_delay, order }` replaces `Delay` in 0.23.0.")]
 	pub min: Option<std::time::Duration>,
 	/// How long a superseded group stays worth delivering, or `None` for as long as the publisher
-	/// keeps it: each live join's [`Start::Live`](moq_net::track::Start::Live) `max`. With no
-	/// [`Self::min`] either, a range starting at the oldest group stays history, delivered in full.
+	/// keeps it: each live join's [`Start::Live`](moq_net::track::Start::Live) `max`, which also
+	/// bounds how far back it reaches. With no [`Self::min`] either, a range starting at the
+	/// oldest group stays history, delivered in full.
 	pub max: Option<std::time::Duration>,
 }
 
@@ -412,6 +454,7 @@ impl Default for Delay {
 
 impl Delay {
 	/// Set [`Self::min`], returning `self` for chaining.
+	#[deprecated(note = "State only `max`. `Delivery { max_delay, order }` replaces `Delay` in 0.23.0.")]
 	pub fn with_min(mut self, min: impl Into<Option<std::time::Duration>>) -> Self {
 		self.min = min.into();
 		self
@@ -423,9 +466,20 @@ impl Delay {
 		self
 	}
 
-	/// `subscription` at this delay: each range starting at the oldest group joins live
-	/// [`Self::min`] behind the live edge, or [`Self::max`] when only that is stated, and each
-	/// live join takes [`Self::max`] as its own. A time start stays history.
+	/// Which of a reader's groups to send first: oldest first to fill the buffer a stated
+	/// [`Self::min`] plays from, or to drain a history. Otherwise newest first, so a congested path
+	/// sheds the backlog rather than the live edge.
+	pub(crate) fn order(&self) -> moq_net::track::Order {
+		let buffered = self.min.is_some_and(|min| !min.is_zero());
+		match buffered || (self.min.is_none() && self.max.is_none()) {
+			true => moq_net::track::Order::Ascending,
+			false => moq_net::track::Order::Descending,
+		}
+	}
+
+	/// `subscription` at this delay: each range starting at the oldest group joins live, reaching
+	/// back as far as [`Self::max`] allows, and each live join takes [`Self::max`] as its own. A
+	/// time start stays history, as does the oldest group when neither bound is stated.
 	///
 	/// [`Subscription::default`](moq_net::track::Subscription::default) is already a live join,
 	/// at the latest group, so a range this delay should place starts at
@@ -436,13 +490,14 @@ impl Delay {
 			.ranges
 			.iter()
 			.map(|range| {
-				let start = match (range.start, self.min.or(self.max)) {
-					(Start::Oldest, Some(min)) => Start::Live {
-						min: Some(min),
+				let start = match range.start {
+					Start::Oldest if self.max == Some(std::time::Duration::ZERO) => Start::LATEST,
+					Start::Oldest if self.min.is_some() || self.max.is_some() => Start::Live {
+						min: None,
 						max: self.max,
 					},
-					(Start::Live { min, .. }, _) => Start::Live { min, max: self.max },
-					(start, _) => start,
+					Start::Live { min, .. } => Start::Live { min, max: self.max },
+					start => start,
 				};
 				let mut range = *range;
 				range.start = start;
@@ -454,9 +509,7 @@ impl Delay {
 
 	/// [`Self::subscription`] as an update to `current`, the subscription it replaces: a range
 	/// starting at the oldest group that `current` already joins live with the same end keeps
-	/// that join's `min` and takes the new [`Self::max`], so changing [`Self::min`] places only
-	/// the ranges it adds. A live join that already resolved stays where it started, as
-	/// [`Consumer::set_delay`] leaves it.
+	/// that join and takes the new [`Self::max`], in place.
 	pub fn update(
 		&self,
 		current: &moq_net::track::Subscription,
@@ -520,14 +573,16 @@ fn widest(subscription: &moq_net::track::Subscription) -> Option<std::time::Dura
 /// decoder's pre-roll: pass the catalog audio rendition's `warmup`. Subscribe with
 /// [`subscription`](Self::subscription), then build the consumer with [`consumer`](Self::consumer).
 ///
-/// The subscription carries the min and max delay plus the warmup: the publisher starts a live
-/// join that far back, and it and the transport skip what falls outside that budget, while the
-/// consumer skips at the max delay alone.
+/// The subscription carries no minimum, only how late a group may fall: the max delay plus the
+/// warmup, and at least half a second past a stated [`Delay::min`], so the groups a player's buffer
+/// starts with outlive their transfer. The publisher and the transport skip what falls outside
+/// that budget, while the consumer skips at the max delay alone once it started.
 ///
-/// A live join starts at the group covering the live edge less [`Delay::min`] and the warmup,
-/// which the publisher resolves, and the ordered reader waits for the groups from there. Until the
-/// reader is the warmup past its first frame, the skip also tolerates the warmup, so the media
-/// leading up to the start is not dropped as stale.
+/// A live join reaches back as far as that budget. A stated [`Delay::min`] narrows the join to
+/// what covers it, rather than download a longer max delay's backlog: the consumer then holds the
+/// subscription at the group it started on, and lets go once it falls the whole budget behind.
+/// Until the reader is the warmup past its first frame, the skip also tolerates the warmup, so the
+/// media leading up to the start is not dropped as stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Playout {
 	/// The delay the consumer plays at, and skips past.
@@ -540,15 +595,30 @@ pub struct Playout {
 /// so a publisher cannot hold a reader's media without bound. Mirrored by `@moq/hang`'s `DELAY_MAX`.
 pub const DELAY_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The delay a subscription carries for a reader starting `warmup` further back than `delay`:
-/// both bounds widened, so a live join reaches back far enough and the budget keeps what it reaches.
-fn warmed(delay: Delay, warmup: std::time::Duration) -> Delay {
-	Delay {
-		// An unstated minimum already reaches back as far as the max delay allows, further than
-		// any live join, so it stays unstated.
-		min: delay.min.map(|min| min.saturating_add(warmup)),
-		max: delay.max.map(|max| max.saturating_add(warmup)),
+/// How much longer than a player's own delay the wire keeps a group. The group its buffer starts
+/// with is that old as it is asked for, so without this it expires on its way. Half a second, what
+/// the exporters' auto delay allows for network variation. Mirrored by `@moq/hang`'s `HEADROOM`.
+const HEADROOM: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How far behind the live edge a player at `delay` needs groups to stay available, before any
+/// warmup: its min delay, no further than its max, and the [`HEADROOM`] to fetch them. Zero at the
+/// live edge.
+fn covering(delay: Delay) -> std::time::Duration {
+	let min = delay.min.unwrap_or_default();
+	match delay.max.map_or(min, |max| min.min(max)) {
+		std::time::Duration::ZERO => std::time::Duration::ZERO,
+		min => min.saturating_add(HEADROOM),
 	}
+}
+
+/// The max a subscription carries for a reader at `delay` starting `warmup` further back.
+fn wire_max(delay: Delay, warmup: std::time::Duration) -> Option<std::time::Duration> {
+	delay.max.map(|max| max.max(covering(delay)).saturating_add(warmup))
+}
+
+/// Whether `max` keeps a group longer than `held`, reading `None` as no limit.
+fn widens(max: Option<std::time::Duration>, held: Option<std::time::Duration>) -> bool {
+	held.is_some_and(|held| max.is_none_or(|max| max > held))
 }
 
 impl Playout {
@@ -557,27 +627,31 @@ impl Playout {
 		Self { delay, warmup }
 	}
 
-	/// `subscription` with this playout's delay, both bounds widened by the warmup: see
-	/// [`Delay::subscription`].
+	/// `subscription` at this playout: see [`Delay::subscription`]. A live join reaches back by
+	/// the max delay, or by the min delay when one is stated, and the warmup.
 	pub fn subscription(&self, subscription: moq_net::track::Subscription) -> moq_net::track::Subscription {
-		self.subscribed().subscription(subscription)
+		let max = wire_max(self.delay, self.reach());
+		let join = match self.delay.min {
+			Some(_) => {
+				let join = covering(self.delay).saturating_add(self.reach());
+				Some(max.map_or(join, |max| max.min(join)))
+			}
+			None => max,
+		};
+		Delay { min: None, max: join }.subscription(subscription)
 	}
 
 	/// Decode `track` as `format` at this playout.
 	///
 	/// Subscribe `track` with [`subscription`](Self::subscription): the publisher may already
 	/// have skipped what a narrower one left out, and the live join starts where it was
-	/// subscribed. A track subscribed otherwise has its max delay set here, widened or narrowed.
+	/// subscribed. A track subscribed otherwise has its max delay set here, as
+	/// [`Consumer::set_delay`] does.
 	pub fn consumer<F: Container>(&self, track: moq_net::track::Subscriber, format: F) -> Consumer<F> {
 		let mut consumer = Consumer::new(track, format);
 		consumer.warmup = self.reach();
 		consumer.set_delay(self.delay);
 		consumer
-	}
-
-	/// The delay the subscription carries.
-	fn subscribed(&self) -> Delay {
-		warmed(self.delay, self.reach())
 	}
 
 	/// The warmup, capped at [`DELAY_MAX`].
@@ -597,7 +671,8 @@ impl<F: Container> Consumer<F> {
 		let subscription = track.subscription();
 		// The budget is clamped to the track's max age, since a group the publisher already marks
 		// stale can't be waited for and would otherwise stall the catch-up by the excess.
-		let max_delay = widest(&subscription)
+		let widest = widest(&subscription);
+		let max_delay = widest
 			.unwrap_or(std::time::Duration::MAX)
 			.min(track.info().max_age.unwrap_or(std::time::Duration::MAX));
 		Self {
@@ -616,6 +691,17 @@ impl<F: Container> Consumer<F> {
 			warmup: std::time::Duration::ZERO,
 			warmed: None,
 			max_delay,
+			wire_max: widest,
+			settles: None,
+			settled: false,
+			joining: false,
+			began: None,
+			pins: Vec::new(),
+			held: None,
+			release: None,
+			expires: widest.is_some(),
+			live: (subscription.ranges.iter()).all(|range| matches!(range.start, moq_net::track::Start::Live { .. })),
+			unpaced: false,
 			opaque_groups: false,
 			edge: None,
 			start: None,
@@ -668,6 +754,24 @@ impl<F: Container> Consumer<F> {
 	/// reader; what arrived below the start is discarded.
 	pub(crate) fn live(mut self) -> Self {
 		self.startup = Startup::Newest;
+		self.expires = false;
+		self
+	}
+
+	/// Judge the group this reader starts on by where it ends rather than where it begins: the
+	/// caller drains what it is handed at once, so a whole group whose end is within the max delay
+	/// is media to keep, not latency.
+	pub(crate) fn unpaced(mut self) -> Self {
+		self.unpaced = true;
+		self
+	}
+
+	/// Keep each live join of the subscription at `max` rather than what it was subscribed with,
+	/// as [`set_delay`](Self::set_delay) would, leaving the reader's own skip as it is.
+	pub(crate) fn reaching(mut self, max: Option<std::time::Duration>) -> Self {
+		self.wire_max = max;
+		self.settles = None;
+		self.retune();
 		self
 	}
 
@@ -903,7 +1007,22 @@ impl<F: Container> Consumer<F> {
 			Startup::Started => {}
 		}
 
+		// The start is decided, so a join narrower than the budget can be held there.
+		if matches!(self.startup, Startup::Started) {
+			self.poll_retune(waiter);
+		}
+
 		loop {
+			// A live join may reach further back than the start, by the headroom its groups need to
+			// arrive in. And a first group a newer one superseded may expire on its way, so nothing of
+			// it is read until all of it is here.
+			let partial = match self.poll_first(!finished, waiter) {
+				Poll::Ready(Ok(true)) => false,
+				Poll::Ready(Ok(false)) => continue,
+				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+				Poll::Pending => true,
+			};
+
 			// Until the first item, a backlog that landed whole starts within the budget: nothing
 			// blocks, so the skip below would play it from its oldest group and stay that far behind
 			// for good. The start moves past each group whose first frame trails the newest content
@@ -917,8 +1036,9 @@ impl<F: Container> Consumer<F> {
 			// the content read so far ended, which may take frames after its first to show: an open
 			// GOP's leading pictures decode after its keyframe but present before it. The group holds
 			// its first frame until it shows, so a gap is still read ahead of it.
-			let mut held = false;
-			if self.unproven
+			let mut held = partial;
+			if !partial
+				&& self.unproven
 				&& let Some(group) = self.pending.front_mut()
 				&& group.start <= self.current
 			{
@@ -1096,7 +1216,8 @@ impl<F: Container> Consumer<F> {
 					continue;
 				}
 				match polled {
-					Poll::Ready(Some(_)) => current.max_end,
+					// A picture still on its way may present before the furthest one here.
+					Poll::Ready(Some(_)) if !partial => current.max_end,
 					_ => None,
 				}
 			} else {
@@ -1115,6 +1236,11 @@ impl<F: Container> Consumer<F> {
 			let budget = match self.warming() {
 				true => self.max_delay.saturating_add(self.warmup),
 				false => self.max_delay,
+			};
+			// Until the first item, the first group has as long to arrive as the wire keeps it.
+			let budget = match (self.edge, self.wire_max) {
+				(None, Some(max)) => budget.max(max),
+				_ => budget,
 			};
 			let target = if self.opaque_groups {
 				None
@@ -1162,10 +1288,120 @@ impl<F: Container> Consumer<F> {
 		}
 	}
 
+	// Before the first item, settle which group is read first. Ready with whether the cursor's group
+	// may be read, false having dropped it, unread, for a later one.
+	fn poll_first(&mut self, more: bool, waiter: &kio::Waiter) -> Poll<Result<bool, F::Error>> {
+		if self.edge.is_some() || self.opaque_groups || !matches!(self.startup, Startup::Started) {
+			return Poll::Ready(Ok(true));
+		}
+		match ready!(self.poll_covering(more, waiter)) {
+			Ok(true) => self.poll_whole_start(waiter),
+			moved => Poll::Ready(moved),
+		}
+	}
+
+	// Before the first item, wait for all of the cursor's group when a newer one superseded it: the
+	// budget may expire it partway through, and nothing read of it yet means the reader can still
+	// start on the newer one instead. Ready with whether the cursor's group may be read, false
+	// having dropped it, unread, for the next one.
+	fn poll_whole_start(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool, F::Error>> {
+		if !self.expires {
+			return Poll::Ready(Ok(true));
+		}
+		// Named before its stream lands, which oldest first may be only once this group is through.
+		self.poll_largest(waiter);
+		let Some(group) = self.pending.front().map(|group| group.start) else {
+			return Poll::Ready(Ok(true));
+		};
+		let successor = self.pending.len() > 1;
+		if group > self.current || !(successor || self.largest.is_some_and(|largest| largest > group)) {
+			return Poll::Ready(Ok(true));
+		}
+		let front = self.pending.front_mut().expect("just read");
+		let whole = front.poll_whole(waiter, &self.format);
+		// Media up to where the next group begins leaves nothing worth waiting for.
+		let end = front.max_end;
+		let covers =
+			|start: Option<std::time::Duration>| start.is_some_and(|start| end.is_some_and(|end| end >= start));
+		match whole {
+			Poll::Ready(true) => return Poll::Ready(Ok(true)),
+			Poll::Ready(false) => {}
+			Poll::Pending if covers(self.poll_next_group(waiter).map(|(_, start)| start)) => {
+				return Poll::Ready(Ok(true));
+			}
+			// No more of it can be held, so it never will be whole. With nothing to start on
+			// instead, it is read as it comes.
+			Poll::Pending if self.memory.full() && !successor => return Poll::Ready(Ok(true)),
+			Poll::Pending if self.memory.full() => {}
+			Poll::Pending => return Poll::Pending,
+		}
+		tracing::debug!(
+			track = &*self.name,
+			group,
+			"first group superseded and incomplete; starting on the next"
+		);
+		if let Err(err) = self.discard_front(1) {
+			return Poll::Ready(Err(err));
+		}
+		self.current = self.pending.front().map_or(group + 1, |group| group.start);
+		Poll::Ready(Ok(false))
+	}
+
+	// How far behind the live edge this reader starts.
+	fn reach(&self) -> std::time::Duration {
+		self.min_delay
+			.unwrap_or_default()
+			.min(self.max_delay)
+			.saturating_add(self.warmup)
+	}
+
+	// Before the first item of a live join at a stated min, move the cursor to the group covering the
+	// live edge the reader joined at less the reach. The edge at the join, so a reader slow to take
+	// its first item starts where it joined. Ready with whether the cursor's group may be read, false
+	// having moved it, and pending while a group still to come may cover the point instead.
+	fn poll_covering(&mut self, more: bool, waiter: &kio::Waiter) -> Poll<Result<bool, F::Error>> {
+		if self.min_delay.is_none() || !self.live {
+			return Poll::Ready(Ok(true));
+		}
+		let Some((joined, start)) = self.joined.and_then(|joined| Some((joined, self.key(joined)?))) else {
+			return Poll::Ready(Ok(true));
+		};
+		let end = (self.pending.iter_mut().find(|group| group.start == joined)).and_then(|group| {
+			match group.poll_max_timestamp(waiter, &self.format) {
+				Poll::Ready(max) => max.and_then(time),
+				Poll::Pending => None,
+			}
+		});
+		let target = end.unwrap_or(start).max(start).saturating_sub(self.reach());
+		let covers = |group: &GroupBuffer<F>| self.key(group.start).is_some_and(|start| start <= target);
+		if let Some(covering) = self.pending.iter().rposition(covers).filter(|covering| *covering > 0) {
+			// Nothing was read, so what lies below is no gap.
+			if let Err(err) = self.discard_front(covering) {
+				return Poll::Ready(Err(err));
+			}
+			self.current = self.pending.front().expect("the covering group").start;
+			return Poll::Ready(Ok(false));
+		}
+		// Alone below the live edge, a group beginning before the point is short of it until its own media
+		// passes it or the next group begins after it.
+		let short = (self.pending.front().and_then(|group| self.key(group.start))).is_some_and(|start| start < target);
+		if more
+			&& short && !self.memory.full()
+			&& self.pending.len() == 1
+			&& let Some(group) = self.pending.front_mut()
+			&& group.start < joined
+			&& !matches!(group.poll_whole(waiter, &self.format), Poll::Ready(false))
+			&& group.max_end.is_none_or(|end| end <= target)
+		{
+			return Poll::Pending;
+		}
+		Poll::Ready(Ok(true))
+	}
+
 	// Before the first item, move the cursor past its group when that group's first frame trails the
 	// newest content by more than the budget and the next group still starts at or before the live
 	// edge less the reach, so it is not what the start covers, and repeat for the group it lands on.
-	// Returns whether it moved.
+	// An unpaced reader measures from where the group ends instead. Returns whether it moved.
 	fn start_skip(&mut self, waiter: &kio::Waiter) -> Result<bool, F::Error> {
 		// The newest content lies in the highest group with a timestamp, which a skip never drops, so
 		// one read serves every skip and a long backlog is walked once.
@@ -1195,16 +1431,18 @@ impl<F: Container> Consumer<F> {
 				break;
 			};
 			let newest = *newest.get_or_insert_with(|| self.poll_newest(waiter));
+			let from = match self.unpaced {
+				true => self.pending[0]
+					.whole_end(waiter)
+					.map_or(next_start, |end| end.min(next_start)),
+				false => first,
+			};
 			// Nothing has been read, so the reader still warms.
-			if newest.saturating_sub(first) <= self.max_delay.saturating_add(self.warmup) {
+			if newest.saturating_sub(from) <= self.max_delay.saturating_add(self.warmup) {
 				break;
 			}
 			// The group the start reaches back to is kept: the next one begins past that point.
-			let reach = self
-				.min_delay
-				.unwrap_or_default()
-				.min(self.max_delay)
-				.saturating_add(self.warmup);
+			let reach = self.reach();
 			if !reach.is_zero() && next_start > newest.saturating_sub(reach) {
 				break;
 			}
@@ -1513,35 +1751,132 @@ impl<F: Container> Consumer<F> {
 
 	/// Set the [`Delay`], mid-stream or before the first read.
 	///
-	/// [`Delay::max`] is clamped to the track's max age like [`new`](Self::new). The
-	/// subscription keeps the requested max verbatim, plus any [`Playout::warmup`]; its ranges
-	/// keep the live join they were subscribed with (see [`Delay::subscription`]). A
-	/// [`Delay::min`] moves where this reader keeps a start still to come, reading an unstated one
-	/// as zero. A min past the max starts at the max, since the publisher serves nothing older. A
-	/// missing group is given up by the subscription's max alone.
+	/// [`Delay::max`] is clamped to the track's max age like [`new`](Self::new). Each live join of
+	/// the subscription keeps where it started and takes the requested max verbatim, plus any
+	/// [`Playout::warmup`]. A [`Delay::min`] moves where this reader keeps a start still to come,
+	/// reading an unstated one as zero. A min past the max starts at the max, since the publisher
+	/// serves nothing older. A missing group is given up by the subscription's max alone.
 	pub fn set_delay(&mut self, delay: Delay) {
 		self.set_skip(delay);
-		// An ended reader has no subscription left to tune.
-		let (Reader::Reading(track) | Reader::Failed(track, _)) = &mut self.reader else {
-			return;
-		};
 		// The transport enforces the same budget on the subscription itself, so a
 		// tolerance set here has to reach it: otherwise moq-net skips the very groups
-		// this consumer was told to wait for, before they ever get here. It keeps the
-		// warmup too, as [`Playout::subscription`] does.
-		// Only each live join's max, retuned in place: a replaced range resolves again, so the
-		// ranges keep the join they were subscribed with, and history stays history.
-		let max = warmed(delay, self.warmup).max;
+		// this consumer was told to wait for, before they ever get here.
+		let kept = delay.max.map(|max| max.saturating_add(self.warmup));
+		self.wire_max = match self.settled {
+			true => kept,
+			false => wire_max(delay, self.warmup),
+		};
+		self.settles = kept.filter(|_| self.wire_max != kept);
+		self.retune();
+	}
+
+	// Carry `wire_max` on each live join, without reaching below the group the reader started at: a
+	// widened join asks again for every group it reaches. So one narrowed to a stated min, or to the
+	// latest group, is held as history from the start instead, the latest one as soon as the
+	// publisher names it, before the reader takes its first item. Nothing from the start on can be
+	// older than the max until the max has passed since, so holding it keeps nothing the live join
+	// would drop. After that it joins live again, and the publisher sheds what falls behind.
+	fn retune(&mut self) {
+		use moq_net::track::Start;
+		let max = self.wire_max;
+		let released = self.released();
+		let narrowed = self.min_delay.is_some() || matches!(self.startup, Startup::Newest);
+		let started = matches!(self.startup, Startup::Started);
+		if !started {
+			self.join(&kio::Waiter::noop());
+		}
+		let (Reader::Reading(track) | Reader::Failed(track, _)) = &mut self.reader else {
+			// An ended reader has no subscription left to tune.
+			return;
+		};
 		let current = track.subscription();
 		let mut subscription = current.clone();
+		self.joining = false;
 		for range in &mut subscription.ranges {
-			if let moq_net::track::Start::Live { max: held, .. } = &mut range.start {
-				*held = max;
+			match range.start {
+				Start::Live { min, max: held } => {
+					let narrow = widens(max, held) && (started || narrowed) && !released;
+					// Only a join at the latest group starts where the publisher stood.
+					let latest = held.is_some_and(|held| held.is_zero());
+					let start = match started {
+						true => Some(self.current),
+						false => self.joined.filter(|_| latest),
+					};
+					match start {
+						_ if !narrow => range.start = Start::Live { min, max },
+						Some(start) if range.end.is_none_or(|end| end >= start) => {
+							range.start = Start::Time(start);
+							self.pins.push((start, range.end));
+							self.held.get_or_insert_with(kio::clock::now);
+						}
+						Some(_) => {}
+						None => self.joining = true,
+					}
+				}
+				Start::Time(start) if released => {
+					if let Some(pin) = self.pins.iter().position(|pin| *pin == (start, range.end)) {
+						self.pins.swap_remove(pin);
+						range.start = Start::Live { min: None, max };
+					}
+				}
+				_ => {}
 			}
 		}
 		if subscription != current {
 			let _ = track.update(subscription);
 		}
+	}
+
+	// Retune once the start is decided, and from there as the reader's place calls for it.
+	fn poll_retune(&mut self, waiter: &kio::Waiter) {
+		let first = self.began.is_none();
+		let began = *self.began.get_or_insert(self.current);
+		let caught = self.current > self.joined.map_or(began, |joined| joined.max(began));
+		let settles = match !self.settled && self.edge.is_some() && caught {
+			true => {
+				self.settled = true;
+				self.settles.take()
+			}
+			false => None,
+		};
+		if let Some(max) = settles {
+			self.wire_max = Some(max);
+		}
+		if settles.is_some() || (first && self.joining) {
+			self.retune();
+		}
+		if let Some(at) = self.releases() {
+			let timer = self
+				.release
+				.get_or_insert_with(|| AssertUnwindSafe(Box::pin(kio::clock::sleep_until(at))));
+			if timer.deadline() != at {
+				timer.as_mut().reset(at);
+			}
+			if waiter.poll_future(timer.as_mut()).is_ready() {
+				self.retune();
+			}
+		}
+	}
+
+	// When the held joins return to live: once the max has passed since, the start may be older than it.
+	fn releases(&self) -> Option<Instant> {
+		let held = self.held.filter(|_| !self.pins.is_empty())?;
+		Some(held.saturating_add(self.wire_max?))
+	}
+
+	// Whether the max has passed since a join was held.
+	fn released(&self) -> bool {
+		self.held
+			.zip(self.wire_max)
+			.is_some_and(|(held, max)| held.saturating_add(max) <= kio::clock::now())
+	}
+
+	// The time a group start names, `None` on a track with no timescale.
+	fn key(&self, start: u64) -> Option<std::time::Duration> {
+		let (Reader::Reading(track) | Reader::Failed(track, _)) = &self.reader else {
+			return None;
+		};
+		time(Timestamp::new(start, track.info().timescale?).ok()?)
 	}
 
 	/// Skip at `delay`, clamped like [`set_delay`](Self::set_delay), leaving the subscription's
@@ -1860,6 +2195,33 @@ impl<F: Container> GroupBuffer<F> {
 		}
 	}
 
+	/// Buffer all of this group: ready with whether nothing of it was lost, a payload that failed
+	/// to decode included, since the reader reports that. Pends without registering the waiter
+	/// while the max buffer is full.
+	fn poll_whole(&mut self, waiter: &kio::Waiter, format: &F) -> Poll<bool> {
+		// Before the cap, which the group's last frame may fill.
+		while !self.whole(waiter) {
+			if !ready!(self.look_once(waiter, format, !self.buffered.is_empty())) {
+				break;
+			}
+		}
+		Poll::Ready(self.fault.is_some() || !self.poll_aborted(waiter))
+	}
+
+	/// Whether this group finished and all of it was read.
+	fn whole(&mut self, waiter: &kio::Waiter) -> bool {
+		// Finished answers for the producer, and the count for what this reader has yet to read of it.
+		matches!(self.group.poll_finished(waiter), Poll::Ready(Ok(_)))
+			&& self.group.index() >= self.group.frame_count() as u64
+	}
+
+	/// Where this group's media ends, once all of it was read.
+	fn whole_end(&mut self, waiter: &kio::Waiter) -> Option<std::time::Duration> {
+		self.whole(waiter)
+			.then(|| self.max_end.max(self.presentation.end(&self.group).and_then(time)))
+			.flatten()
+	}
+
 	fn look_all(&mut self, waiter: &kio::Waiter, format: &F) -> Poll<()> {
 		while ready!(self.look_once(waiter, format, true)) {}
 		Poll::Ready(())
@@ -2053,6 +2415,14 @@ mod tests {
 		async fn reader(&self, delay: Delay) -> Consumer<Wire> {
 			Consumer::new(self.subscribe(delay).await, Wire::legacy(crate::container::Kind::Data))
 		}
+	}
+
+	/// A live join placed `min` behind the live edge on the wire, which no [`Delay`] states.
+	fn joined(min: Duration) -> moq_net::track::Subscription {
+		moq_net::track::Subscription::from(moq_net::track::Range::from(moq_net::track::Start::Live {
+			min: Some(min),
+			max: Some(Duration::from_secs(10)),
+		}))
 	}
 
 	/// Let the session carry what was written to the copy, without moving the clock.
@@ -2287,10 +2657,7 @@ mod tests {
 	fn container_max_delay_only(track: moq_net::track::Subscriber, max_delay: std::time::Duration) -> Consumer<Wire> {
 		let control = track.control();
 		let mut consumer = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
-		consumer.set_delay(Delay {
-			max: Some(max_delay),
-			..Delay::default()
-		});
+		consumer = consumer.skipping_at(Delay::default().with_max(max_delay));
 		control
 			.update(crate::container::test_util::live(Duration::from_secs(30)))
 			.unwrap();
@@ -2985,11 +3352,13 @@ mod tests {
 		Wire::legacy(crate::container::Kind::Data)
 			.write(&mut stalled.writer(), &[frame])
 			.unwrap();
+		carried().await;
+		assert_eq!(drain(&mut reader), ["frame 0"]);
 		follow_group(&copy.track, &requests, &[ts(500_000)]);
 		carried().await;
 		tokio::time::advance(Duration::from_millis(500)).await;
 		carried().await;
-		assert_eq!(drain(&mut reader), ["frame 0"]);
+		assert!(drain(&mut reader).is_empty());
 		stalled.finish().unwrap();
 		carried().await;
 		assert_eq!(drain(&mut reader), ["frame 500000"]);
@@ -3893,6 +4262,93 @@ mod tests {
 				.chain([ts(5_000_000)])
 				.collect();
 			assert_eq!(read, expected, "sixth group open: {open}");
+		}
+	}
+
+	/// A group superseded before anything of it was read may expire on its way, so it is held until
+	/// all of it is here, whether its successor is held or only named as the largest, and passed over
+	/// with no gap if its tail never comes. `js/hang`'s `consumer.startup.test.ts` pairs this case.
+	#[kio::test]
+	async fn a_superseded_first_group_is_read_whole_or_not_at_all() {
+		for (held, evicted) in [(true, true), (true, false), (false, true), (false, false)] {
+			let waiter = kio::Waiter::noop();
+			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let requests = track.requests();
+			let budget = Duration::from_millis(500);
+			let mut consumer = Consumer::new(
+				track.subscribe(crate::container::test_util::live(budget)),
+				Wire::legacy(crate::container::Kind::Data),
+			);
+			let first = open_group(&track, ts(0));
+			create_group(&track, &requests, &[ts(200_000), ts(233_000)]);
+			// The hole between them keeps the successor from the reader until it is settled.
+			let settle = || requests.skip_groups(1..200_000);
+			if held {
+				settle();
+			}
+			assert!(
+				drain_with(&mut consumer, &waiter).is_empty(),
+				"held {held}, evicted {evicted}"
+			);
+			match evicted {
+				true => {
+					first.abort();
+				}
+				false => {
+					first.finish().unwrap();
+				}
+			}
+			if !held {
+				settle();
+			}
+			let mut expected = vec!["frame 200000"; 2];
+			if !evicted {
+				expected.insert(0, "frame 0");
+			}
+			assert_eq!(
+				drain_with(&mut consumer, &waiter),
+				expected,
+				"held {held}, evicted {evicted}"
+			);
+		}
+	}
+
+	/// The first group is read as it comes while nothing supersedes it, and history always is.
+	#[kio::test]
+	async fn a_first_group_nothing_superseded_is_read_at_once() {
+		let waiter = kio::Waiter::noop();
+		let live = crate::container::test_util::live(Duration::from_millis(500));
+		let history = moq_net::track::Subscription::from(moq_net::track::Range::from(moq_net::track::Start::Time(0)));
+		for (subscription, superseded) in [(live, false), (history, true)] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let mut consumer = Consumer::new(
+				track.subscribe(subscription),
+				Wire::legacy(crate::container::Kind::Data),
+			);
+			let _first = open_group(&track, ts(0));
+			if superseded {
+				write_group(&mut track, &[ts(200_000)]);
+			}
+			assert_eq!(drain_with(&mut consumer, &waiter), ["frame 0"]);
+		}
+	}
+
+	/// Joining 300 ms into a 2 s GOP under a 500 ms max: a reader that paces from its first frame
+	/// starts at the live group, or it would play 2.3 s behind for good, while an export that plays
+	/// nothing out keeps the whole group before it, which ended within the max.
+	#[kio::test]
+	async fn an_unpaced_start_judges_a_group_by_its_end() {
+		for (unpaced, first) in [(false, "frame 2000000"), (true, "frame 0")] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_millis(500));
+			if unpaced {
+				consumer = consumer.unpaced();
+			}
+			write_group(&mut track, &(0..20).map(|i| ts(i * 100_000)).collect::<Vec<_>>());
+			write_group(&mut track, &(20..23).map(|i| ts(i * 100_000)).collect::<Vec<_>>());
+			let read = drain_with(&mut consumer, &kio::Waiter::noop());
+			assert_eq!(read[0], first, "unpaced {unpaced}");
+			assert_eq!(read.len(), if unpaced { 23 } else { 3 }, "unpaced {unpaced}");
 		}
 	}
 
@@ -4830,15 +5286,38 @@ mod tests {
 		);
 	}
 
-	/// The warmup reaches a live join further back, even one at the live edge, while an unstated
-	/// min delay stays unstated: it reaches back from the oldest group already.
+	/// No min reaches the wire: a live join reaches back by its max alone, which covers the delay a
+	/// player states with the headroom to fetch it, no further than the wire keeps groups at all.
 	#[test]
-	fn the_warmup_widens_only_a_stated_min() {
-		let warmup = Duration::from_millis(300);
-		let unstated = Delay::default().with_min(None);
-		assert_eq!(warmed(unstated, warmup).min, None);
-		assert_eq!(warmed(unstated, Duration::ZERO).min, None);
-		assert_eq!(warmed(unstated.with_min(Duration::ZERO), warmup).min, Some(warmup));
+	fn a_subscription_states_no_min() {
+		use moq_net::track::{Range, Start, Subscription};
+		let ms = |ms| Some(Duration::from_millis(ms));
+		let live = |max| match max {
+			Some(Duration::ZERO) => Start::LATEST,
+			max => Start::Live { min: None, max },
+		};
+		let subscription = || Subscription::from(Range::ALL);
+		for (min, max, warmup, plain, played) in [
+			(None, ms(200), 300, live(ms(200)), live(ms(500))),
+			(None, ms(0), 0, live(ms(0)), live(ms(0))),
+			(None, None, 300, Start::Oldest, Start::Oldest),
+			(ms(0), ms(200), 0, live(ms(200)), live(ms(0))),
+			(ms(0), None, 80, live(None), live(ms(80))),
+			(ms(200), ms(200), 0, live(ms(200)), live(ms(700))),
+			(ms(200), ms(200), 300, live(ms(200)), live(ms(1_000))),
+			(ms(200), ms(5_000), 0, live(ms(5_000)), live(ms(700))),
+			(ms(5_000), ms(200), 0, live(ms(200)), live(ms(700))),
+			(ms(200), None, 0, live(None), live(ms(700))),
+		] {
+			let delay = Delay { min, max };
+			assert_eq!(delay.subscription(subscription()).ranges[0].start, plain, "{delay:?}");
+			let playout = Playout::new(delay, Duration::from_millis(warmup));
+			assert_eq!(
+				playout.subscription(subscription()).ranges[0].start,
+				played,
+				"{playout:?}"
+			);
+		}
 	}
 
 	/// The warmup reaches past the min delay for the start: the subscription widens the max by it,
@@ -4891,10 +5370,10 @@ mod tests {
 		assert_eq!(frame.timestamp, ts(100_000));
 	}
 
-	/// The group covering the reach stays while the rest of its warmup arrives after the first read,
-	/// though its successor starts past the max delay alone.
+	/// The group covering the reach stays while the rest of its warmup arrives, though its successor
+	/// starts past the max delay alone, and is read once all of it is here.
 	#[tokio::test]
-	async fn the_covering_group_is_kept_while_its_warmup_arrives_after_the_first_read() {
+	async fn the_covering_group_is_kept_while_its_warmup_arrives() {
 		tokio::time::pause();
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let mut consumer = reach_consumer(&mut track, Duration::ZERO, Duration::ZERO, Duration::from_millis(80));
@@ -4903,7 +5382,7 @@ mod tests {
 		let requests = track.requests();
 		requests.skip_groups(4_900_001..5_000_000);
 		create_group(&track, &requests, &[ts(5_000_000)]);
-		// Group 4 covers the 4.92s target, and its first frame is read before the rest of it lands.
+		// Group 4 covers the 4.92s target.
 		let mut covering = Lazy::creating(&track, &requests);
 		let write = |group: &mut Lazy, micros| {
 			let frame = Frame {
@@ -4918,12 +5397,6 @@ mod tests {
 				.unwrap();
 		};
 		write(&mut covering, 4_900_000);
-		let frame = kio::clock::timeout(Duration::from_millis(50), consumer.read_frame())
-			.await
-			.expect("group 4 covers the reach")
-			.unwrap()
-			.unwrap();
-		assert_eq!(frame.timestamp, ts(4_900_000));
 		assert!(
 			kio::clock::timeout(Duration::from_millis(50), consumer.read())
 				.await
@@ -4940,7 +5413,11 @@ mod tests {
 			.iter()
 			.map(|f| f.timestamp.as_micros().unwrap())
 			.collect();
-		assert_eq!(micros, vec![4_950_000, 5_000_000], "the warmup is not skipped as stale");
+		assert_eq!(
+			micros,
+			vec![4_900_000, 4_950_000, 5_000_000],
+			"the warmup is not skipped as stale"
+		);
 	}
 
 	/// The start keeps the group covering the reach though its first frame trails the newest
@@ -4957,8 +5434,9 @@ mod tests {
 			Duration::from_millis(300),
 		);
 
-		// Held, so group 4 can still be created below group 5, and nothing else starts between them.
+		// Held, so group 4 can still be created below group 5, and nothing else starts around it.
 		let requests = track.requests();
+		requests.skip_groups(0..4_400_000);
 		requests.skip_groups(4_400_001..5_000_000);
 		create_group(&track, &requests, &[ts(5_000_000)]);
 		// Group 4 begins 600ms before the newest content, past the 500ms reach, yet covers its 4.5s target.
@@ -5118,10 +5596,48 @@ mod tests {
 		assert_eq!(micros, vec![4_700_000, 5_000_000], "group 3 is past the max delay");
 	}
 
-	/// The subscription carries the min and max delay, each plus the warmup, so a live join
-	/// reaches back far enough to warm the decoder before its first played frame.
+	/// The headroom only covers what the join asked for: once the reader has read past the live edge
+	/// it joined at, a missing group is given up at the max delay again, as it was found missing at.
+	#[tokio::test(start_paused = true)]
+	async fn a_hole_past_the_join_waits_no_headroom() {
+		let copy = Received::with_info(hang::container::track_info(hang::catalog::PRIORITY.video)).await;
+		let requests = copy.track.requests();
+		let delay = Delay {
+			min: Some(Duration::from_millis(200)),
+			max: Some(Duration::from_millis(200)),
+		};
+		let playout = Playout::new(delay, Duration::ZERO);
+		let subscriber = copy
+			.subscribe_with(playout.subscription(moq_net::track::Range::ALL.into()))
+			.await;
+		let mut reader = playout.consumer(subscriber, Wire::legacy(crate::container::Kind::Data));
+		let max = |reader: &Consumer<Wire>| match subscribed(reader).subscription().ranges[0].start {
+			moq_net::track::Start::Live { max, .. } => max,
+			start => panic!("{start:?}"),
+		};
+		assert_eq!(max(&reader), Some(Duration::from_millis(700)));
+		follow_group(&copy.track, &requests, &[ts(0)]);
+		carried().await;
+		assert_eq!(drain_with(&mut reader, &kio::Waiter::noop()), ["frame 0"]);
+		follow_group(&copy.track, &requests, &[ts(100_000)]);
+		carried().await;
+		assert_eq!(drain_with(&mut reader, &kio::Waiter::noop()), ["frame 100000"]);
+		assert_eq!(max(&reader), Some(Duration::from_millis(200)));
+
+		create_group(&copy.track, &requests, &[ts(300_000)]);
+		carried().await;
+		tokio::time::advance(Duration::from_millis(199)).await;
+		carried().await;
+		assert!(drain_with(&mut reader, &kio::Waiter::noop()).is_empty());
+		tokio::time::advance(Duration::from_millis(1)).await;
+		carried().await;
+		assert_eq!(drain_with(&mut reader, &kio::Waiter::noop()), ["gap", "frame 300000"]);
+	}
+
+	/// The subscription keeps groups the headroom past the delay plus the warmup as it joins, while
+	/// the reader skips at the max delay alone.
 	#[tokio::test]
-	async fn the_subscription_carries_the_warmed_min_and_max_delay() {
+	async fn the_subscription_carries_the_headroom_and_the_warmup() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = reach_consumer(
 			&mut track,
@@ -5133,37 +5649,205 @@ mod tests {
 		assert_eq!(
 			subscription.ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(Duration::from_millis(2_300)),
-				max: Some(Duration::from_millis(500)),
+				min: None,
+				max: Some(Duration::from_millis(1_000)),
 			})]
 		);
 		assert_eq!(consumer.max_delay, Duration::from_millis(200));
 	}
 
-	/// A track subscribed without the warmup has its max widened by the playout, keeping the live
-	/// join it resolved, and its consumer still starts the warmup further back.
-	#[tokio::test]
-	async fn the_playout_widens_a_narrow_subscription() {
-		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let delay = Delay {
-			min: Some(Duration::from_millis(100)),
-			max: Some(Duration::from_millis(200)),
+	/// A join narrower than the max is held where the reader starts: widening it would ask again for
+	/// what the join left out, and leaving it would drop groups the max says to wait for. It joins
+	/// live again once the max has passed.
+	#[tokio::test(start_paused = true)]
+	async fn a_narrow_join_is_held_at_its_start_until_the_max_passes() {
+		use moq_net::track::Start;
+		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let max = Duration::from_secs(10);
+		let playout = Playout::new(
+			Delay {
+				min: Some(Duration::from_millis(200)),
+				max: Some(max),
+			},
+			Duration::ZERO,
+		);
+		let subscription = playout.subscription(moq_net::track::Range::ALL.into());
+		let mut consumer = playout.consumer(
+			track.subscribe(subscription),
+			Wire::legacy(crate::container::Kind::Data),
+		);
+		let starts = |consumer: &Consumer<Wire>| subscribed(consumer).subscription().ranges[0].start;
+		let live = |max| Start::Live {
+			min: None,
+			max: Some(max),
 		};
-		let consumer_track = track.subscribe(
-			delay.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
-		);
-		let consumer = Playout::new(delay, Duration::from_millis(300))
-			.consumer(consumer_track, Wire::legacy(crate::container::Kind::Data));
-		let subscription = subscribed(&consumer).subscription();
-		assert_eq!(
-			subscription.ranges,
-			[moq_net::track::Range::from(moq_net::track::Start::Live {
+		assert_eq!(starts(&consumer), live(Duration::from_millis(700)));
+
+		let mut elapsed = Duration::ZERO;
+		for (at, held) in [(0, true), (9_999, true), (10_000, false)] {
+			tokio::time::advance(Duration::from_millis(at) - elapsed).await;
+			elapsed = Duration::from_millis(at);
+			write_group(&mut track, &[ts(at * 1_000)]);
+			assert!(consumer.read_frame().await.unwrap().is_some());
+			match held {
+				true => assert!(matches!(starts(&consumer), Start::Time(_)), "{:?}", starts(&consumer)),
+				false => assert_eq!(starts(&consumer), live(max)),
+			}
+		}
+	}
+
+	/// The join reaches the headroom further back than the reader starts: at the group covering the
+	/// live edge it joined at less its min.
+	#[tokio::test(start_paused = true)]
+	async fn a_stated_min_starts_at_its_covering_group() {
+		for (min, first) in [(0, 900_000), (50, 800_000), (150, 700_000), (400, 500_000)] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			for i in 0..10 {
+				write_group(&mut track, &[ts(i * 100_000)]);
+			}
+			let playout = Playout::new(
+				Delay {
+					min: Some(Duration::from_millis(min)),
+					max: Some(Duration::from_millis(600)),
+				},
+				Duration::ZERO,
+			);
+			let subscription = playout.subscription(moq_net::track::Range::ALL.into());
+			let mut consumer = playout.consumer(
+				track.subscribe(subscription),
+				Wire::legacy(crate::container::Kind::Data),
+			);
+			// The edge is where the reader joined, not where it first reads.
+			write_group(&mut track, &[ts(1_000_000)]);
+			assert_eq!(
+				consumer.read_frame().await.unwrap().unwrap().timestamp,
+				ts(first),
+				"min {min}"
+			);
+		}
+	}
+
+	/// So does a join without a limit, whose subscription reaches back to the oldest group.
+	#[tokio::test(start_paused = true)]
+	async fn a_stated_min_starts_an_unlimited_join() {
+		for (min, first) in [(None, 0), (Some(0), 900_000), (Some(150), 700_000)] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			for i in 0..10 {
+				write_group(&mut track, &[ts(i * 100_000)]);
+			}
+			let delay = Delay {
+				min: min.map(Duration::from_millis),
+				max: None,
+			};
+			let subscriber = track.subscribe(delay.subscription(moq_net::track::Range::ALL.into()));
+			let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
+			consumer.set_delay(delay);
+			assert_eq!(
+				consumer.read_frame().await.unwrap().unwrap().timestamp,
+				ts(first),
+				"min {min:?}"
+			);
+		}
+	}
+
+	/// Oldest first, a group older than the min landing alone waits for the one that covers it, bounded
+	/// or not, and is never read.
+	#[kio::test]
+	async fn a_stated_min_waits_for_its_covering_group() {
+		for max in [Some(Duration::from_secs(10)), None] {
+			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let delay = Delay {
+				min: Some(Duration::from_millis(150)),
+				max,
+			};
+			let mut range = moq_net::track::Range::ALL;
+			range.order = moq_net::track::Order::Ascending;
+			// The ordered reader waits for the keys below a group while something may still fill them.
+			let requests = track.requests();
+			let subscriber = track.subscribe(delay.subscription(range.into()));
+			let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
+			consumer.set_delay(delay);
+			for at in [0, 500_000, 700_000] {
+				create_group(&track, &requests, &[ts(at)]);
+			}
+			let mut read = Box::pin(consumer.read_frame());
+			let early = kio::clock::timeout(Duration::from_millis(1), read.as_mut()).await;
+			assert!(early.is_err(), "max {max:?}");
+			requests.skip_groups(1..500_000);
+			requests.skip_groups(500_001..700_000);
+			assert_eq!(read.await.unwrap().unwrap().timestamp, ts(500_000), "max {max:?}");
+		}
+	}
+
+	/// Holding a join as history must not leave the reader behind a missing group for good: it joins
+	/// live again by the clock alone, with nothing else arriving to wake it.
+	#[tokio::test(start_paused = true)]
+	async fn a_held_join_gives_up_a_missing_group_after_the_max() {
+		let copy = Received::with_info(hang::container::track_info(hang::catalog::PRIORITY.video)).await;
+		let requests = copy.track.requests();
+		let playout = Playout::new(
+			Delay {
 				min: Some(Duration::from_millis(100)),
-				max: Some(Duration::from_millis(500)),
-			})]
+				max: Some(Duration::from_secs(2)),
+			},
+			Duration::ZERO,
 		);
-		assert_eq!(consumer.max_delay, Duration::from_millis(200));
-		assert_eq!(consumer.warmup, Duration::from_millis(300));
+		let subscriber = copy
+			.subscribe_with(playout.subscription(moq_net::track::Range::ALL.into()))
+			.await;
+		let mut consumer = playout.consumer(subscriber, Wire::legacy(crate::container::Kind::Data));
+		follow_group(&copy.track, &requests, &[ts(0)]);
+		carried().await;
+		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(0));
+		// Group 100000 never comes, and the publisher goes quiet after the next.
+		create_group(&copy.track, &requests, &[ts(200_000)]);
+		carried().await;
+		let next = kio::clock::timeout(Duration::from_secs(5), consumer.read_frame()).await;
+		assert_eq!(
+			next.expect("stuck behind the hole").unwrap().unwrap().timestamp,
+			ts(200_000)
+		);
+	}
+
+	/// A join at the latest group is held there at once, whatever lands before the first read, until
+	/// the max has passed. An unlimited one is held for good.
+	#[tokio::test(start_paused = true)]
+	async fn a_join_at_the_latest_group_is_held_where_it_starts() {
+		use moq_net::track::Start;
+		for max in [Some(Duration::from_millis(300)), None] {
+			let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+			let playout = Playout::new(
+				Delay {
+					min: Some(Duration::ZERO),
+					max,
+				},
+				Duration::ZERO,
+			);
+			write_group(&mut track, &[ts(0)]);
+			write_group(&mut track, &[ts(100_000)]);
+			let subscription = playout.subscription(moq_net::track::Range::ALL.into());
+			let mut consumer = playout.consumer(
+				track.subscribe(subscription),
+				Wire::legacy(crate::container::Kind::Data),
+			);
+			let starts = |consumer: &Consumer<Wire>| subscribed(consumer).subscription().ranges[0].start;
+			assert_eq!(starts(&consumer), Start::Time(100_000));
+			for i in 2..5 {
+				write_group(&mut track, &[ts(i * 100_000)]);
+			}
+			for i in 1..5 {
+				assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(i * 100_000));
+				assert_eq!(starts(&consumer), Start::Time(100_000));
+			}
+			tokio::time::advance(Duration::from_millis(301)).await;
+			write_group(&mut track, &[ts(1_000_000)]);
+			assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(1_000_000));
+			let held = match max {
+				Some(_) => Start::Live { min: None, max },
+				None => Start::Time(100_000),
+			};
+			assert_eq!(starts(&consumer), held);
+		}
 	}
 
 	/// A catalog warmup past the cap reaches back, and widens the subscription, by the cap alone.
@@ -5181,7 +5865,7 @@ mod tests {
 		assert_eq!(
 			subscribed(&consumer).subscription().ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(Duration::from_millis(200) + DELAY_MAX),
+				min: None,
 				max: Some(Duration::from_millis(200) + DELAY_MAX),
 			})]
 		);
@@ -5420,14 +6104,13 @@ mod tests {
 		// The current group stays open, so the reader looks ahead into the next one.
 		let mut slow = Lazy::new(&track);
 		write_failing(&mut slow, Some(0));
+		let first = consumer.read_frame().await.unwrap().unwrap();
+		assert_eq!(first.timestamp, ts(0));
 		let mut group = Lazy::new(&track);
 		write_failing(&mut group, Some(10_000));
 		write_failing(&mut group, None);
 		write_failing(&mut group, Some(20_000));
 		group.finish().unwrap();
-
-		let first = consumer.read_frame().await.unwrap().unwrap();
-		assert_eq!(first.timestamp, ts(0));
 		// Lookahead finds the error while the reader waits on the open group, which comes first.
 		assert!(
 			kio::clock::timeout(Duration::from_millis(50), consumer.read())
@@ -5921,11 +6604,7 @@ mod tests {
 		for sequence in 5..=9 {
 			write_group(&mut track, &[ts(sequence * 100_000)]);
 		}
-		let subscription = Delay::default()
-			.with_min(Duration::from_millis(200))
-			.with_max(Duration::from_secs(10))
-			.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
-		let consumer_track = track.subscribe(subscription);
+		let consumer_track = track.subscribe(joined(Duration::from_millis(200)));
 		assert_eq!(consumer_track.floor(), Some(700_000));
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 		let _track = track.finish().unwrap();
@@ -5942,14 +6621,7 @@ mod tests {
 		for sequence in [7, 8, 9, 10] {
 			write_group(&mut copy.track, &[ts(sequence * 100_000)]);
 		}
-		let subscriber = copy
-			.subscribe_with(
-				Delay::default()
-					.with_min(Duration::from_millis(200))
-					.with_max(Duration::from_secs(10))
-					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
-			)
-			.await;
+		let subscriber = copy.subscribe_with(joined(Duration::from_millis(200))).await;
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
 		let _track = copy.track.finish().unwrap();
 
@@ -5966,14 +6638,7 @@ mod tests {
 			write_group(&mut copy.track, &[ts(sequence * 100_000)]);
 		}
 		let (mut newest, rest) = in_flight(&copy.track, ts(500_000));
-		let subscriber = copy
-			.subscribe_with(
-				Delay::default()
-					.with_min(Duration::ZERO)
-					.with_max(Duration::from_secs(10))
-					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
-			)
-			.await;
+		let subscriber = copy.subscribe_with(joined(Duration::ZERO)).await;
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
 
 		newest.write(rest).unwrap();
@@ -6419,10 +7084,11 @@ mod tests {
 		consumer.set_max_buffer(MAX_BUFFER);
 
 		let _stalled = open_group(&track, ts(0));
+		let mut reads = vec![consumer.read().await.unwrap().unwrap()];
 		write_group(&mut track, &vec![ts(10_000); 2_000]);
 		let _track = track.finish().unwrap();
 
-		let reads = read_bounded(&mut consumer, MAX_BUFFER).await;
+		reads.extend(read_bounded(&mut consumer, MAX_BUFFER).await);
 		let timestamps = timestamps(&reads);
 		assert_eq!(timestamps.len(), 1 + 2_000);
 		assert_eq!(timestamps.first(), Some(&ts(0)));
@@ -6467,6 +7133,8 @@ mod tests {
 		consumer.set_max_buffer(MAX_BUFFER);
 
 		let _stalled = open_group(&track, ts(0));
+		let mut reads = Vec::new();
+		read_first(&mut consumer, &mut reads);
 		let mut markers = Lazy::new(&track);
 		for _ in 0..2_000 {
 			write_marker(&mut markers, ts(10_000));
@@ -6488,7 +7156,7 @@ mod tests {
 		// The markers fill the max buffer behind the stalled group, which moves the cursor on to them,
 		// and the media past them still plays.
 		let slack = 2 * std::mem::size_of::<GroupBuffer<Wire>>() + MARKER_COST;
-		let mut frames = Vec::new();
+		let mut frames: Vec<_> = reads.into_iter().flatten().collect();
 		loop {
 			let read = consumer.poll_read(&waiter);
 			let used = consumer.buffered_bytes();
@@ -6572,10 +7240,11 @@ mod tests {
 		consumer.set_max_buffer(2 * std::mem::size_of::<GroupBuffer<Wire>>());
 
 		let _stalled = open_group(&track, ts(0));
+		let mut reads = Vec::new();
+		read_first(&mut consumer, &mut reads);
 		let _empty = Lazy::new(&track);
 		write_group(&mut track, &[ts(20_000)]);
 
-		let mut reads = Vec::new();
 		while let Poll::Ready(read) = consumer.poll_read(&waiter) {
 			match read.unwrap() {
 				Some(Read::Frame { frame, .. }) => reads.push(Some(frame.timestamp)),
@@ -6753,6 +7422,14 @@ mod tests {
 		assert_eq!(reads, ["frame 0", "gap", "end 30000", "gap", "end 50000"]);
 	}
 
+	/// Read the frame at zero of a group that then stalls, before a later one supersedes it.
+	fn read_first(consumer: &mut Consumer<Wire>, reads: &mut Vec<Option<Timestamp>>) {
+		match consumer.poll_read(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(Read::Frame { frame, .. }))) => reads.push(Some(frame.timestamp)),
+			other => panic!("unexpected read: {other:?}"),
+		}
+	}
+
 	/// No cap is too small to read through: the cursor's group and one successor are always pulled, so
 	/// a stalled group can be moved past even when one group's overhead fills the max buffer.
 	#[kio::test]
@@ -6763,9 +7440,10 @@ mod tests {
 		consumer.set_max_buffer(0);
 
 		let _stalled = open_group(&track, ts(0));
+		let mut reads = Vec::new();
+		read_first(&mut consumer, &mut reads);
 		write_group(&mut track, &[ts(10_000)]);
 
-		let mut reads = Vec::new();
 		while let Poll::Ready(read) = consumer.poll_read(&waiter) {
 			match read.unwrap() {
 				Some(Read::Frame { frame, .. }) => reads.push(Some(frame.timestamp)),

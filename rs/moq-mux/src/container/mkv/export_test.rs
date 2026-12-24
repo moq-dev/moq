@@ -3,6 +3,7 @@
 //! Round-trip tests: ingest a synthetic WebM via the importer, re-export via the
 //! exporter, and assert that the re-exported bytes parse back into the same catalog
 //! shape.
+#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 
 use std::io::Cursor;
 

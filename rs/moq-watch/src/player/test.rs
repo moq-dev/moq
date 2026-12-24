@@ -771,10 +771,14 @@ async fn listen(pcm: &mut audio::Pcm, end: Instant) -> Vec<u64> {
 	heard
 }
 
-/// Whether `subscription` joins further back than any playout delay in these tests.
-fn reaches_back(subscription: &moq_net::track::Subscription) -> bool {
-	(subscription.ranges.iter())
-		.any(|range| !matches!(range.start, moq_net::track::Start::Live { min: Some(min), .. } if min < REACH))
+/// Whether `subscription` asks for media further behind the live edge, group `edge`, than any
+/// playout delay in these tests needs, headroom included.
+fn reaches_back(subscription: &moq_net::track::Subscription, edge: u64) -> bool {
+	(subscription.ranges.iter()).any(|range| match range.start {
+		moq_net::track::Start::Live { max: Some(max), .. } => max >= REACH,
+		moq_net::track::Start::Time(start) => u128::from(edge.saturating_sub(start)) >= REACH.as_micros(),
+		_ => true,
+	})
 }
 
 /// Write the first second of an eight second burst, join it, then write the rest, and return
@@ -817,7 +821,7 @@ async fn no_lookahead_joins_a_burst_live() {
 	for delay in [Delay::Auto, Delay::Fixed(Duration::from_millis(100))] {
 		let (heard, joined) = join_burst(delay, Duration::ZERO).await;
 		// The clock skips a backlog either way, so check that none was asked for.
-		assert!(!reaches_back(&joined), "{delay:?}: {joined:?}");
+		assert!(!reaches_back(&joined, 49 * 20_000), "{delay:?}: {joined:?}");
 		assert!(heard.first().is_some_and(|first| *first >= 40), "{delay:?}: {heard:?}");
 	}
 }
@@ -906,8 +910,8 @@ async fn lookahead_resumes_at_the_live_edge() {
 			}
 		};
 		until(&mut player, playing(true, true)).await;
-		assert!(reaches_back(&pictures.subscription().unwrap()));
-		assert!(reaches_back(&speech.subscription().unwrap()));
+		assert!(reaches_back(&pictures.subscription().unwrap(), 0));
+		assert!(reaches_back(&speech.subscription().unwrap(), 0));
 
 		control(&player, true);
 		until(&mut player, playing(!pauses_video, false)).await;
@@ -915,9 +919,9 @@ async fn lookahead_resumes_at_the_live_edge() {
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		control(&player, false);
 		until(&mut player, playing(true, true)).await;
-		assert!(!reaches_back(&speech.subscription().unwrap()));
+		assert!(!reaches_back(&speech.subscription().unwrap(), 0));
 		if pauses_video {
-			assert!(!reaches_back(&pictures.subscription().unwrap()));
+			assert!(!reaches_back(&pictures.subscription().unwrap(), 0));
 		}
 	}
 }

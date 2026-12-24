@@ -953,13 +953,17 @@ async fn missing_group_does_not_hold_playout_for_the_observation_window() {
 	let budget = clock.consume().delay() + DEFAULT_STRETCH;
 	// A stall without a later group keeps the full observation window.
 	kio::clock::sleep(budget * 2).await;
+	// Held as history where it started until the window passes, then live by the whole of it.
 	let observing = || {
 		track
 			.subscription()
 			.unwrap()
 			.ranges
 			.iter()
-			.any(|range| matches!(range.start, moq_net::track::Start::Live { max: Some(max), .. } if max >= REACH))
+			.any(|range| match range.start {
+				moq_net::track::Start::Live { max: Some(max), .. } => max >= REACH,
+				start => matches!(start, moq_net::track::Start::Time(_)),
+			})
 	};
 	assert!(observing());
 	let since = Instant::now();

@@ -159,8 +159,8 @@ class SnapshotConsumer(_Stream[Timed]):
     ``broadcast`` itself, at ``priority`` (higher first) and ``delay``; a read waits for that
     subscription and raises if it fails. Usable as an async context manager that cancels on exit.
 
-    ``delay`` is the reader's playout delay behind the live edge, the subscription's ``delay.min``
-    and ``delay.max``. Zero skips a snapshot the moment a newer one arrives. A reader that holds
+    ``delay`` is the reader's playout delay behind the live edge: where it starts, and how long the
+    subscription keeps a superseded snapshot. Zero skips a snapshot the moment a newer one arrives. A reader that holds
     each snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
     still need stays deliverable that long and iteration yields it.
     """

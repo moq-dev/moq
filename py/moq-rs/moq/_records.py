@@ -211,6 +211,10 @@ class Delay:
     alone to bound it. It bounds only ranges with no start; a range with a start is history.
 
     A bare ``Delay()`` is moq-net's default: no ``min`` and a zero ``max``.
+
+    .. deprecated:: 0.22
+        ``min``, which no subscription carries: state only ``max``. ``Delivery``, a max delay and
+        an order, replaces this class in 0.23.
     """
 
     min: timedelta | None = None

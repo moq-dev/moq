@@ -1,6 +1,6 @@
 [package]
 name = "moq-net-tests"
-description = "moq-net tests that need its `fuzz` module or JSON consumers."
+description = "moq-net tests that need its `fuzz` module, JSON consumers, or media."
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 version = "0.0.0"
@@ -11,9 +11,11 @@ publish = false
 [dev-dependencies]
 bytes = { workspace = true }
 futures = { workspace = true }
+hang = { path = "../hang" }
 kio = { path = "../kio", features = ["sim"] }
 kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 moq-json = { path = "../moq-json", features = ["async"] }
+moq-mux = { path = "../moq-mux", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }

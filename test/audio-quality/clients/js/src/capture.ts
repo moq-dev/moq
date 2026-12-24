@@ -44,7 +44,7 @@ export class Capture {
 				const decoder = format(config);
 				const active = broadcast.relativeBroadcast(effect, config.broadcast);
 				if (!active) return;
-				// The decoder's live join: its delay behind the live edge and its max, both with the warmup.
+				// The decoder's delay and max, both with the warmup: its live join reaches back the max.
 				const asked = { ranges: [{ priority: Catalog.PRIORITY.audio }] };
 				const playout = (delay: Duration, max: Duration, warmup: number): Container.Delay => ({
 					min: delay.add(Duration.millis(warmup)),

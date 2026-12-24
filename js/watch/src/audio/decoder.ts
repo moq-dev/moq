@@ -178,6 +178,9 @@ type Attempt = {
 	// A live observer can come and go while the ordered delivery subscription stays open.
 	observer?: Getter<Moq.Track.Subscriber | undefined>;
 	read: Moq.Track.Subscriber;
+	// Where the read started against its join, and the latest group it read.
+	place: Signal<Container.Place | undefined>;
+	reached?: bigint;
 	refill?: Container.ConsumerProps["refill"];
 };
 
@@ -252,16 +255,14 @@ export class Decoder {
 	#active?: Attempt;
 	#pending = new Signal<Attempt | undefined>(undefined);
 
-	// The subscription's live join max: the shared budget, raised to the delay plus the estimator's ceiling.
-	#subscribeMaxDelay = new Signal<Duration>(Duration.ZERO);
-	// The subscription's min delay: the join's lag (the shared max delay) plus the warmup, where the
-	// publisher starts a live join.
-	#subscribeMinDelay = new Signal<Duration>(Duration.ZERO);
+	// The live observer's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
+	#observeMaxDelay = new Signal<Duration>(Duration.ZERO);
 	// The ordered reader's max delay, how long it waits for a missing group before reporting a gap:
 	// each joining attempt adds its own priming span until it reaches playable media.
 	#readMaxDelay = new Signal<Duration>(Duration.ZERO);
-	// The container consumer's delay: the join's lag to start at and the shared budget. Its warmup
-	// reaches the start further back, to the media the decoder primes on.
+	// The ordered reader's delay: the join's lag (the shared max delay) to start at, and its max. Its
+	// warmup reaches the start further back, to the media the decoder primes on. The subscription
+	// keeps groups longer than this as it joins: see subscribeMedia.
 	#delay = new Signal<Container.Delay>({});
 
 	// The codec's frame duration: the catalog constant, refined by each frame's own duration.
@@ -461,8 +462,6 @@ export class Decoder {
 	#runSubscribeMaxDelay(effect: Effect): void {
 		const budget = this.#budget(effect);
 		const delay = budget.delay;
-		const config = effect.get(this.source.out.config);
-		const lead = config ? warmup(config) : Duration.ZERO;
 		const ring = effect.get(this.#ring);
 		if (ring) effect.get(ring.output);
 		const held = ring ? ring.held(delay) : delay;
@@ -480,8 +479,7 @@ export class Decoder {
 		// must not retain an open group for the estimator's two-second observation window.
 		const observeMax = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
 		this.#delay.set({ min: join, max: readMax });
-		this.#subscribeMinDelay.set(join.add(lead));
-		this.#subscribeMaxDelay.set(observeMax.add(lead));
+		this.#observeMaxDelay.set(observeMax);
 		this.#readMaxDelay.set(readMax);
 	}
 
@@ -793,14 +791,14 @@ export class Decoder {
 			const history = dvr ? await subscribeDvr(run, this.sync, { ...props, preroll: warmup(config) }) : undefined;
 			if (run.abort.aborted) return;
 			const priming = new Signal(warmup(config));
+			const place = new Signal<Container.Place | undefined>(undefined);
 			const read =
 				history?.sub ??
 				subscribeMedia(run, {
 					...props,
-					delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay, priming], (min, max, lead) => ({
-						min,
-						max: max.add(lead),
-					})),
+					place,
+					delay: this.#delay,
+					warmup: priming,
 					order,
 				});
 			if (!read) {
@@ -832,12 +830,14 @@ export class Decoder {
 			if (!history)
 				run.run((obs) => {
 					if (obs.get(this.sync.in.delay) !== "auto") return;
+					// One opened after the read caught up observes from what is being read, since its wider
+					// max would otherwise reach back for audio already played.
+					const caught = place.peek()?.settled ? attempt.reached : undefined;
 					const sub = subscribeMedia(obs, {
 						...props,
-						delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({
-							min,
-							max,
-						})),
+						place: caught === undefined ? place : new Signal({ group: caught, settled: true }),
+						delay: new Derived([this.#delay, this.#observeMaxDelay], ({ min }, max) => ({ min, max })),
+						warmup: warmup(config),
 						order,
 					});
 					if (!sub) return;
@@ -851,6 +851,7 @@ export class Decoder {
 				key: rendition,
 				observer: history ? undefined : observer,
 				read,
+				place,
 				refill: history && { ...history.refill, priming: this.sync.now() === undefined },
 				playhead: history?.playhead.asMicros(),
 				effect: run,
@@ -976,6 +977,7 @@ export class Decoder {
 				continue;
 			}
 			const { frame } = next;
+			attempt.reached = next.group;
 
 			// Classify ingress before decoder backpressure changes the delivery clock.
 			const timestamp = frame.timestamp;
@@ -1195,6 +1197,7 @@ export class Decoder {
 			observer: attempt.observer,
 		});
 		effect.cleanup(() => consumer.close());
+		effect.run((inner) => attempt.place.set(inner.get(consumer.place)));
 		const read = new Signal<Queued>({ newest: undefined, buffered: [] });
 		effect.run((effect) => {
 			if (!effect.get(attempt.active)) return;

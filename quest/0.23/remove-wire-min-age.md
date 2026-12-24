@@ -78,7 +78,7 @@ Public API: breaking removal of `Start::Live.min`, replacement of `Delay` with `
 
 ## Related
 
-- [Fix live-join Delay defaults and superseded join-group startup buffering](/quest/0.22.0/live-join-delay-defaults.md) - `0.22.0` consumer-side fix deprecating `Delay::min` and closing [#13269](https://github.com/moq-dev/moq/issues/13269)
+- [Fix live-join Delay defaults and superseded join-group startup buffering](https://github.com/moq-dev/moq/pull/13477) - `0.22.0` consumer-side fix deprecating `Delay::min` and closing [#13269](https://github.com/moq-dev/moq/issues/13269)
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - may retire hand-written `js/net` and `js/hang` before this quest runs
 - [#13239](https://github.com/moq-dev/moq/issues/13239) - warm relay live-join uplink RTT issue resolved by [drop-lite-07-min-age](/quest/0.22.0/drop-lite-07-min-age.md)
-- [#13269](https://github.com/moq-dev/moq/issues/13269) - originating live-join frame-drop issue closed by [live-join-delay-defaults](/quest/0.22.0/live-join-delay-defaults.md)
+- [#13269](https://github.com/moq-dev/moq/issues/13269) - originating live-join frame-drop issue closed by [#13477](https://github.com/moq-dev/moq/pull/13477)

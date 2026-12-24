@@ -80,6 +80,12 @@ mod wire;
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
+/// The delay of an export that holds frames for `delay`, then releases them.
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
+fn released(delay: Duration) -> moq_mux::container::Delay {
+	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
+}
+
 pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
 pub use receive::Receive;

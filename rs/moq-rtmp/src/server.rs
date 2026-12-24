@@ -1243,7 +1243,7 @@ impl<S: Stream> Play<S> {
 			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?
 			.select(select);
 		let mut export = FlvExport::new(source, stream)
-			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+			.with_delay(crate::released(delay))
 			.with_multitrack(capabilities.multitrack);
 
 		// Resolve the catalog and codec headers before Play.Start, too. Otherwise a

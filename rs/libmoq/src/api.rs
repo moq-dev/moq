@@ -916,13 +916,15 @@ pub enum moq_refresh {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_delay {
-	/// The target latency in microseconds: the playout or jitter-buffer delay held behind the
-	/// live edge, read only when `min_stated` is set. A range with no start is a live join once
-	/// it is stated, zero included: it starts at the group containing the live edge minus this.
-	/// A range with a start ignores it, and a missing group is given up by the max alone.
-	/// moq-lite-07 sends it upstream. A `min_us` past the max starts a live join no further back
-	/// than the group covering the point the max behind the live edge, since the publisher
-	/// serves no older group.
+	/// Deprecated: state only the max. `Delivery { max_delay, order }` replaces this struct in
+	/// 0.23.
+	///
+	/// The playout or jitter-buffer delay held behind the live edge, in microseconds, read only
+	/// when `min_stated` is set. No subscription carries it, but a range with no start still
+	/// joins live by it, zero included: it starts at the group containing the live edge minus
+	/// this, then keeps later groups as the max says. A range with a start ignores it, and a
+	/// missing group is given up by the max alone. A `min_us` past the max starts a live join no
+	/// further back than the max.
 	pub min_us: u64,
 	/// How far a non-latest group may fall behind the live edge before it is skipped, in
 	/// microseconds. Zero skips immediately. Enforced by the publisher's cache and by any
@@ -938,6 +940,7 @@ pub struct moq_delay {
 	pub min_stated: bool,
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<moq_delay> for moq_mux::container::Delay {
 	fn from(delay: moq_delay) -> Self {
 		Self {
@@ -947,6 +950,7 @@ impl From<moq_delay> for moq_mux::container::Delay {
 	}
 }
 
+#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
 impl From<moq_mux::container::Delay> for moq_delay {
 	fn from(delay: moq_mux::container::Delay) -> Self {
 		Self {

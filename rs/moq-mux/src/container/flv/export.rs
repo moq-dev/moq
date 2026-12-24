@@ -554,20 +554,21 @@ impl<S: Stream> Export<S> {
 	/// Set how far behind the live edge the export plays.
 	///
 	/// [`Delay::min`](crate::container::Delay::min) releases each frame that long after its decode
-	/// time, dropping frames that arrive later, and is where each per-track source starts. A source
+	/// time, dropping frames that arrive later. A source
 	/// whose clock runs further off ours than the output's may follow fails the export once it has
 	/// used half of it. A feed more than 0.1 % off real time, as an importer starved of CPU or a
 	/// path narrower than the media drained oldest first, is no clock: the export re-anchors a
 	/// delay behind it once per timeline, and fails if it falls that far behind again once a new
 	/// upstream group arrived, or once a track's frames have missed every deadline for ten
-	/// minutes. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
-	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
+	/// minutes. [`Delay::max`](crate::container::Delay::max) is how far back each per-track source
+	/// starts, and how late its group may fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	/// Whatever the delay, video that may reorder waits until its decode order settles.
+	#[expect(deprecated, reason = "the release delay until `Delivery` replaces `Delay` in 0.23.0")]
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.auto = false;
-		self.delay = delay;
 		self.jitter = self.jitter.resized(delay.min.unwrap_or_default());
+		self.delay = crate::container::Delay::default().with_max(delay.max);
 		self
 	}
 
@@ -586,7 +587,7 @@ impl<S: Stream> Export<S> {
 
 	/// Run `delay` behind the source from here on, before any frame reached the jitter buffer.
 	fn resize(&mut self, delay: std::time::Duration) {
-		self.delay = crate::container::Delay::default().with_min(delay).with_max(delay);
+		self.delay = crate::container::Delay::default().with_max(delay);
 		self.jitter = self.jitter.resized(delay);
 		for track in self.video.iter_mut().chain(&mut self.audio) {
 			track.source.set_delay(self.delay);

@@ -79,7 +79,79 @@ impl Conn {
 	}
 
 	fn arrival(&self) -> Instant {
-		now().saturating_add(self.latency())
+		self.lands(now())
+	}
+
+	/// When what leaves at `departure` reaches the peer.
+	fn lands(&self, departure: Instant) -> Instant {
+		departure.saturating_add(self.latency())
+	}
+}
+
+/// The most one write puts on a [`Pipe`], a few packets, so streams share it.
+const BURST: usize = 2048;
+
+/// A side's bottleneck: bytes leave at a rate behind a bounded queue, as a bufferbloated link
+/// holds what its sender's congestion window put there. A writer finding the queue full waits, and
+/// the streams waiting go in send order.
+#[derive(Default)]
+struct Pipe {
+	/// Bits per second, and how much delay the queue holds.
+	limit: Mutex<Option<(u64, Duration)>>,
+	/// When the last byte accepted leaves.
+	busy: Mutex<Option<Instant>>,
+	/// The send order of each stream waiting for room, by line.
+	waiting: Mutex<BTreeMap<usize, i64>>,
+}
+
+impl Pipe {
+	fn id(line: &Arc<Line>) -> usize {
+		Arc::as_ptr(line) as usize
+	}
+
+	/// How many bytes `line` may write now.
+	fn poll_admit(&self, waiter: &kio::Waiter, line: &Arc<Line>) -> Poll<usize> {
+		let Some((rate, queue)) = *self.limit.lock().unwrap() else {
+			return Poll::Ready(usize::MAX);
+		};
+		let mut waiting = self.waiting.lock().unwrap();
+		let order = line.priority.load(Ordering::Relaxed);
+		waiting.insert(Self::id(line), order);
+		let now = now();
+		let full = (*self.busy.lock().unwrap()).filter(|busy| *busy > now.saturating_add(queue));
+		let retry = match full {
+			Some(busy) => busy.saturating_sub(queue),
+			// Room goes to the stream first in line, which gets a burst's time to take it.
+			None if waiting.values().any(|other| *other > order) => now.saturating_add(Self::time(BURST, rate)),
+			None => {
+				waiting.remove(&Self::id(line));
+				return Poll::Ready(BURST);
+			}
+		};
+		let waker = waiter.waker().clone();
+		deliver(async move {
+			kio::clock::sleep_until(retry).await;
+			waker.wake();
+		});
+		Poll::Pending
+	}
+
+	fn time(size: usize, rate: u64) -> Duration {
+		Duration::from_nanos(size as u64 * 8 * 1_000_000_000 / rate)
+	}
+
+	/// When `size` bytes accepted now have left.
+	fn departs(&self, size: usize) -> Instant {
+		let Some((rate, _)) = *self.limit.lock().unwrap() else {
+			return now();
+		};
+		let mut busy = self.busy.lock().unwrap();
+		let from = busy.map_or(now(), |busy| busy.max(now()));
+		*busy.insert(from.saturating_add(Self::time(size, rate)))
+	}
+
+	fn forget(&self, line: &Arc<Line>) {
+		self.waiting.lock().unwrap().remove(&Self::id(line));
 	}
 }
 
@@ -194,6 +266,7 @@ pub struct MockSendStream {
 	inner: memory::SendStream,
 	line: Arc<Line>,
 	conn: Arc<Conn>,
+	pipe: Arc<Pipe>,
 	/// Waits for the session close while FIN acknowledgements are held.
 	session: memory::Session,
 	/// Every code the owning side reset a stream with.
@@ -245,7 +318,7 @@ impl MockSendStream {
 				history.opened.lock().push(kind);
 				self.bidi = Some(Bidi::Started(history.clone(), kind));
 			}
-			let mut arrival = self.conn.arrival();
+			let mut arrival = self.conn.lands(self.pipe.departs(size));
 			if self.line.uni {
 				arrival = arrival.saturating_add(*self.conn.uni_delay.lock().unwrap());
 			}
@@ -300,6 +373,8 @@ impl poll::SendStream for MockSendStream {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
 			return self.wrote(buf.first().copied(), written);
 		}
+		let room = ready!(self.pipe.poll_admit(waiter, &self.line));
+		let buf = &buf[..buf.len().min(room)];
 		let written = self.inner.poll_write(waiter, buf);
 		if let (Some(log), Poll::Ready(Ok(size))) = (&self.log, &written) {
 			log.lock().unwrap().extend_from_slice(&buf[..*size]);
@@ -313,8 +388,9 @@ impl poll::SendStream for MockSendStream {
 			let written = poll::Session::poll_closed(&self.session, waiter).map(Err);
 			return self.wrote(first, written);
 		}
-		// A logged stream writes one chunk at a time, so the log sees each byte.
-		if self.log.is_some() {
+		// A logged stream writes one chunk at a time, so the log sees each byte, and one behind a
+		// bottleneck a burst at a time.
+		if self.log.is_some() || self.pipe.limit.lock().unwrap().is_some() {
 			let written = poll::SendStream::poll_write(self, waiter, buf.chunk());
 			if let Poll::Ready(Ok(size)) = written {
 				buf.advance(size);
@@ -349,12 +425,14 @@ impl poll::SendStream for MockSendStream {
 		self.inner.finish()?;
 		self.done = true;
 		self.finished = true;
-		self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
+		let arrival = self.conn.lands(self.pipe.departs(0));
+		self.line.arrivals.lock().unwrap().push_back(arrival);
 		self.conn.finishes.fetch_add(1, Ordering::Relaxed);
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u32) {
+		self.pipe.forget(&self.line);
 		if !self.done {
 			self.done = true;
 			self.resets.lock().unwrap().push(code);
@@ -385,6 +463,7 @@ impl poll::SendStream for MockSendStream {
 
 impl Drop for MockSendStream {
 	fn drop(&mut self) {
+		self.pipe.forget(&self.line);
 		if let Some(Bidi::Started(history, kind)) = &self.bidi {
 			history.retired.lock().push(*kind);
 		}
@@ -579,6 +658,8 @@ struct History {
 /// One side's knobs.
 struct Side {
 	conn: Arc<Conn>,
+	/// What this side sends through; see [`MockSession::set_bottleneck`].
+	pipe: Arc<Pipe>,
 	/// Streams this side opens.
 	out: Arc<Link>,
 	/// Streams the peer opens.
@@ -659,6 +740,7 @@ impl MockSession {
 			log: line.log.clone(),
 			line,
 			conn: self.side.conn.clone(),
+			pipe: self.side.pipe.clone(),
 			session: self.inner.clone(),
 			resets: self.side.resets.clone(),
 			withhold_fin: None,
@@ -1147,6 +1229,11 @@ impl MockSession {
 		*self.side.conn.latency.lock().unwrap() = latency;
 	}
 
+	/// Send at `rate` bits per second from now on, behind a queue holding up to `queue` of delay.
+	pub fn set_bottleneck(&self, rate: u64, queue: Duration) {
+		*self.side.pipe.limit.lock().unwrap() = Some((rate, queue));
+	}
+
 	/// Delay subsequent unidirectional writes so bidirectional requests can overtake them.
 	pub fn delay_unis(&self, delay: Duration) {
 		*self.side.conn.uni_delay.lock().unwrap() = delay;
@@ -1269,6 +1356,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 		inner,
 		side: Arc::new(Side {
 			conn: conn.clone(),
+			pipe: Default::default(),
 			out: out.clone(),
 			inc: inc.clone(),
 			withheld: Default::default(),

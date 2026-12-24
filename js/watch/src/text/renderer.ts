@@ -1,8 +1,9 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
 import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
@@ -313,16 +314,25 @@ export class Renderer {
 		// A seek reads the captions again from its origin.
 		if (dvr) effect.get(this.sync.origin);
 		const props = { broadcast: active, track: Catalog.track(config, track), priority: Catalog.PRIORITY.text };
-		// Recognition can trail live audio. Widen only the subscription's tolerance, keeping the
-		// live join and shared playout clock at the media delay.
+		// Recognition can trail live audio. Widen only how late a cue may be, keeping where the
+		// captions start and the shared playout clock at the media delay.
 		const delay = new Derived([this.sync.out.maxDelay, this.source.out.config], (min, current) => {
 			if (dvr || current?.format !== "transcript") return { min, max: min };
 			return { min, max: min.max(Duration.millis(current.delay ?? DEFAULT_DELAY_MS)) };
 		});
 		const order = new Derived([this.sync.out.buffered], mediaOrder);
+		// A late transcript is within its tolerance as the captions join too.
+		const reach = new Derived([delay], ({ max }) => ({ min: max, max }));
+		const place = new Signal<Container.Place | undefined>(undefined);
+		const consume = (sub: Moq.Track.Subscriber, refill: Container.ConsumerProps["refill"]) => {
+			const consumer = new Container.Consumer(sub, { format, delay, refill });
+			effect.cleanup(() => consumer.close());
+			effect.run((inner) => place.set(inner.get(consumer.place)));
+			return consumer;
+		};
 		const subscribe = async () => {
 			if (dvr) return subscribeDvr(effect, this.sync, props);
-			return { sub: subscribeMedia(effect, { ...props, delay, order }), refill: undefined };
+			return { sub: subscribeMedia(effect, { ...props, place, delay: reach, order }), refill: undefined };
 		};
 
 		if (config.format === "cea608") {
@@ -332,8 +342,7 @@ export class Renderer {
 				if (effect.abort.aborted) return;
 				const { sub, refill } = await subscribe();
 				if (!sub || effect.abort.aborted) return;
-				const consumer = new Container.Consumer(sub, { format, delay, refill });
-				effect.cleanup(() => consumer.close());
+				const consumer = consume(sub, refill);
 				this.#runCea608(effect, container, new Feed(config.channel), Grid, consumer);
 			});
 			return;

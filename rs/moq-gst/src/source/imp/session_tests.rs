@@ -498,10 +498,9 @@ fn a_rendition_subscribes_with_the_session_max_delay() {
 	assert_eq!(
 		request.subscription().unwrap().ranges,
 		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(max_delay),
+			min: None,
 			max: Some(max_delay),
-		})
-		.with_order(moq_net::track::Order::Ascending)]
+		})]
 	);
 
 	let _ = shutdown.send(true);
@@ -539,10 +538,9 @@ fn a_rendition_subscribes_with_its_catalog_warmup() {
 	assert_eq!(
 		request.subscription().unwrap().ranges,
 		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(max_delay + warmup),
+			min: None,
 			max: Some(max_delay + warmup),
-		})
-		.with_order(moq_net::track::Order::Ascending)]
+		})]
 	);
 
 	let _ = shutdown.send(true);

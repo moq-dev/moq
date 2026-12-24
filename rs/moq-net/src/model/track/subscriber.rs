@@ -1336,8 +1336,10 @@ impl Subscriber {
 	/// Consumes the subscriber, so one handle carries exactly one cursor: an
 	/// arrival-order [`Subscriber`] or a key-order [`Ordered`], never both at once.
 	/// After arrival reads, ordering starts above the highest group handed out.
-	/// Lower keys are passed even if they arrive later.
+	/// Lower keys are passed even if they arrive later. [`Ordered::poll_largest`] reports the
+	/// current largest location again, whatever [`Self::poll_largest`] already reported.
 	pub fn ordered(mut self) -> Ordered {
+		self.largest = Reported::default();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.withdrawn = Some(RangeSet::new());

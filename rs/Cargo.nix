@@ -20512,6 +20512,10 @@ rec {
             packageId = "futures";
           }
           {
+            name = "hang";
+            packageId = "hang";
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -20525,6 +20529,11 @@ rec {
           {
             name = "moq-json";
             packageId = "moq-json";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
             features = [ "async" ];
           }
           {
