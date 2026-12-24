@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { coverage } from "./alert";
 
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/alert.yml").text());
 const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.alert.if});`);
@@ -72,10 +73,6 @@ test("post-land NVIDIA alerts Discord on failure or timeout without filing relea
 test("alert coverage excludes CI-only workflows and retains release and nightly workflows", () => {
 	const root = mkdtempSync(join(tmpdir(), "moq-alert-"));
 	try {
-		mkdirSync(join(root, "sh/gh"), { recursive: true });
-		mkdirSync(join(root, ".github/workflows"), { recursive: true });
-		copyFileSync("sh/gh/alert.sh", join(root, "sh/gh/alert.sh"));
-		copyFileSync("sh/jq.sh", join(root, "sh/jq.sh"));
 		const configs = {
 			alert: { name: "Alert", on: { workflow_run: { workflows: ["Release", "Nightly"] } } },
 			check: { name: "Check", on: { pull_request: null } },
@@ -92,12 +89,15 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 			nightly: { name: "Nightly", on: "schedule" },
 		};
 		for (const [name, config] of Object.entries(configs)) {
-			writeFileSync(join(root, `.github/workflows/${name}.yml`), Bun.YAML.stringify(config));
+			writeFileSync(join(root, `${name}.yml`), Bun.YAML.stringify(config));
 		}
-		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", "check-coverage"], { cwd: root });
-		expect(result.stderr.toString()).toBe("");
-		expect(result.exitCode).toBe(0);
-		expect(result.stdout.toString()).toContain("watches all 2");
+		expect(coverage(root)).toEqual({ expected: ["Nightly", "Release"], missing: [], stale: [] });
+
+		writeFileSync(
+			join(root, "alert.yml"),
+			Bun.YAML.stringify({ name: "Alert", on: { workflow_run: { workflows: ["Release", "Quest"] } } }),
+		);
+		expect(coverage(root)).toEqual({ expected: ["Nightly", "Release"], missing: ["Nightly"], stale: ["Quest"] });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

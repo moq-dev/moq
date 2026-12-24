@@ -12,7 +12,7 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     # Matched by workflow `name:`, not filename. Watch cron and publishing
     # workflows only, avoiding a skipped Alert run on every CI completion.
-    # `just gh check` enforces coverage and the exclusions in alert.sh.
+    # `just gh check` enforces coverage and the exclusions in alert.ts.
     workflows:
       - Action smoke
       - apt-repo
