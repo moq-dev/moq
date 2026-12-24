@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fmt::Display;
 
 use bytes::Bytes;
-use kodecs_h264::{Decoder, Error as Refusal};
+use kodecs_h264::{Decoder, Error as Refusal, decode};
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
@@ -69,12 +69,15 @@ impl KodecsH264 {
 	}
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
 		Self::configuration(stream)?;
-		Ok(Box::new(Self::new()))
+		Ok(Box::new(Self::new(stream.reorder)))
 	}
 
-	fn new() -> Self {
+	/// `reorder` is the catalog's depth, for a stream whose SPS declares none.
+	fn new(reorder: Option<u8>) -> Self {
+		let mut config = decode::Config::default();
+		config.reorder = reorder;
 		Self {
-			decoder: Decoder::new(),
+			decoder: Decoder::with_config(config),
 			ready: VecDeque::new(),
 			submitted: Submitted::new(Codec::H264),
 			missing: 0,

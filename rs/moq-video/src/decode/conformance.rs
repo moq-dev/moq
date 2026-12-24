@@ -618,22 +618,27 @@ const BFRAMES_PRESENTATION: [u64; 30] = [
 	0, 4, 2, 1, 3, 6, 5, 9, 7, 8, 12, 10, 11, 14, 13, 15, 19, 17, 16, 18, 23, 21, 20, 22, 24, 26, 25, 28, 27, 29,
 ];
 
-/// Decode the B-frame fixture with `decoder`, each access unit stamped with its
-/// presentation time, and check that the pictures come out in presentation
-/// order, flush included, each with its own access unit's timestamp.
-pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
+/// The B-frame fixture's access units, in decode order, each stamped with its
+/// presentation time.
+pub(super) fn b_frames() -> Vec<AccessUnit> {
 	let mut units = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
 	assert_eq!(units.len(), BFRAMES_PRESENTATION.len(), "the fixture split wrongly");
 	for (unit, place) in units.iter_mut().zip(BFRAMES_PRESENTATION) {
 		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
 	}
+	units
+}
 
+/// Decode the B-frame fixture with `decoder`, each access unit stamped with its
+/// presentation time, and check that the pictures come out in presentation
+/// order, flush included, each with its own access unit's timestamp.
+pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 	// Only timestamps are kept, so each picture's surface returns to its
 	// backend's pool (MediaCodec has a few) as soon as it is read. Timestamps
 	// have no total order across scales, so they compare as microseconds.
 	let micros = |frames: Vec<Frame>| frames.into_iter().map(|frame| frame.timestamp.as_micros().unwrap());
 	let mut got: Vec<u128> = Vec::new();
-	for unit in units {
+	for unit in b_frames() {
 		got.extend(micros(
 			decoder
 				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
@@ -742,11 +747,7 @@ pub(super) fn check_reset(codec: Codec, config: &Config, units: &[AccessUnit]) -
 /// The H.264 streams [`check_reset`] runs: one without reordering, and one whose decoder holds
 /// pictures back when the damage arrives.
 pub(super) fn check_h264_reset(config: &Config) -> usize {
-	let mut reordered = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
-	for (unit, place) in reordered.iter_mut().zip(BFRAMES_PRESENTATION) {
-		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
-	}
-	check_reset(Codec::H264, config, &access_units(&SEQ_PATTERN)) + check_reset(Codec::H264, config, &reordered)
+	check_reset(Codec::H264, config, &access_units(&SEQ_PATTERN)) + check_reset(Codec::H264, config, &b_frames())
 }
 
 /// A decoder that met damaged input decodes a clean stream exactly once flushed, so a caller

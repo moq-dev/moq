@@ -123,7 +123,6 @@ pub(crate) struct Stream {
 	pub parameter_sets: Option<Bytes>,
 	/// The catalog's `reorder`: the most pictures the publisher declares any
 	/// picture follows in decode order and precedes in presentation order.
-	#[cfg_attr(not(apple), expect(dead_code, reason = "only VideoToolbox reorders its output"))]
 	pub reorder: Option<u8>,
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::decode::conformance::{AccessUnit, BUFFERED_IDR, PARTIAL_P, split};
+use crate::decode::conformance::{AccessUnit, BUFFERED_IDR, PARTIAL_P, b_frames, split};
 
 fn at(millis: u64) -> Timestamp {
 	Timestamp::from_millis(millis).unwrap()
@@ -44,7 +44,7 @@ fn recovers(decoder: &mut KodecsH264, timestamp: Timestamp) {
 #[test]
 fn missing_reference_recovers_at_the_next_keyframe() {
 	let units = sequence();
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	assert_eq!(
 		decoder.decode_all(units[0].payload.clone(), at(0), true).unwrap().len(),
 		1
@@ -63,7 +63,7 @@ fn damaged_later_slice_loses_the_picture() {
 	let second = second_slice();
 	// Cut in the slice's data, and in its header, which leaves the picture open.
 	for end in [BUFFERED_IDR.len() - 4, second + 4] {
-		let mut decoder = KodecsH264::new();
+		let mut decoder = KodecsH264::new(None);
 		lose(&mut decoder, &BUFFERED_IDR[..end], at(1), true);
 		lose(&mut decoder, PARTIAL_P, at(2), false);
 		recovers(&mut decoder, at(3));
@@ -74,7 +74,7 @@ fn damaged_later_slice_loses_the_picture() {
 /// picture's first slice, which must not cost that picture too.
 #[test]
 fn missing_last_slice_spares_the_next_picture() {
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	let partial = Bytes::from_static(&BUFFERED_IDR[..second_slice()]);
 	assert!(decoder.decode_all(partial, at(1), true).unwrap().is_empty());
 	assert!(
@@ -94,7 +94,7 @@ fn missing_last_slice_spares_the_next_picture() {
 fn flush_clears_damage() {
 	let second = second_slice();
 	for end in [second, second + 4, BUFFERED_IDR.len() - 4] {
-		let mut decoder = KodecsH264::new();
+		let mut decoder = KodecsH264::new(None);
 		let damaged = Bytes::from_static(&BUFFERED_IDR[..end]);
 		assert!(decoder.decode_all(damaged, at(1), true).unwrap().is_empty());
 		assert!(decoder.flush_all().unwrap().is_empty());
@@ -107,7 +107,7 @@ fn flush_clears_damage() {
 fn unsupported_stream_fails_until_flushed() {
 	// Data partition B, which only the Extended profile codes.
 	const PARTITION: &[u8] = b"\0\0\0\x01\x63\x80";
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	assert!(decoder.decode(Bytes::from_static(PARTITION), at(1), true).is_err());
 	assert!(decoder.flush_all().unwrap().is_empty());
 	recovers(&mut decoder, at(2));
@@ -117,7 +117,7 @@ fn unsupported_stream_fails_until_flushed() {
 #[test]
 fn an_access_unit_without_a_slice_loses_nothing() {
 	let units = sequence();
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	let pictures = decoder
 		.decode_all(units[0].payload.clone(), units[0].timestamp, true)
 		.unwrap();
@@ -134,7 +134,7 @@ fn an_unfinished_picture_counts_beside_the_damage_after_it() {
 	const HEADER: &[u8] = b"\0\0\0\x01\x41";
 	let partial = Bytes::from_static(&BUFFERED_IDR[..second_slice()]);
 	for next in [None, Some(BUFFERED_IDR)] {
-		let mut decoder = KodecsH264::new();
+		let mut decoder = KodecsH264::new(None);
 		assert!(decoder.decode_all(partial.clone(), at(1), true).unwrap().is_empty());
 		assert_eq!(decoder.lost(), 0);
 		lose(&mut decoder, HEADER, at(2), false);
@@ -152,7 +152,7 @@ fn an_unfinished_picture_counts_beside_the_damage_after_it() {
 #[test]
 fn an_unfinished_picture_dropped_unannounced_is_counted_by_the_flush() {
 	let partial = Bytes::from_static(&BUFFERED_IDR[..second_slice()]);
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	assert!(decoder.decode_all(partial.clone(), at(1), true).unwrap().is_empty());
 	// The start of a picture of its own, cut in its first slice's data.
 	let cut = partial.slice(..partial.len() - 4);
@@ -164,9 +164,110 @@ fn an_unfinished_picture_dropped_unannounced_is_counted_by_the_flush() {
 /// A picture whose own damage is counted is not counted again when it never finishes.
 #[test]
 fn a_damaged_unfinished_picture_is_counted_once() {
-	let mut decoder = KodecsH264::new();
+	let mut decoder = KodecsH264::new(None);
 	let damaged = Bytes::from_static(&BUFFERED_IDR[..second_slice() + 4]);
 	lose(&mut decoder, damaged, at(1), true);
 	assert!(decoder.flush_all().unwrap().is_empty());
 	assert_eq!(decoder.lost(), 1);
+}
+
+/// The B-frame fixture with the VUI cut from its SPS, so nothing in the stream declares the two
+/// pictures it reorders by.
+fn undeclared_b_frames() -> Vec<AccessUnit> {
+	let mut units = b_frames();
+	for unit in &mut units {
+		let mut input = unit.payload.as_ref();
+		let mut payload = Vec::new();
+		while let Some(nal) = kodecs_h264::split_annex_b(&mut input, usize::MAX).unwrap() {
+			if nal[0] & 0x1f == 7 {
+				let mut sps = kodecs_h264::Sps::parse(nal, usize::MAX).unwrap();
+				assert!(sps.vui.take().is_some(), "the fixture declares its depth");
+				sps.write(nal[0] >> 5, &mut payload).unwrap();
+			} else {
+				payload.extend_from_slice(&[0, 0, 0, 1]);
+				payload.extend_from_slice(nal);
+			}
+		}
+		unit.payload = payload.into();
+	}
+	units
+}
+
+/// What came of a stream opened with a catalog `reorder`.
+struct Reordered {
+	/// The pictures' times, in the order they came out.
+	times: Vec<u128>,
+	/// The most pictures left held after an access unit.
+	held: usize,
+	lost: u64,
+}
+
+fn decode_with(reorder: Option<u8>, units: &[AccessUnit]) -> Reordered {
+	let stream = Stream {
+		reorder,
+		..Codec::H264.into()
+	};
+	let mut decoder = KodecsH264::open(&stream, &Config::new()).unwrap();
+	let micros = |frame: Frame| frame.timestamp.as_micros().unwrap();
+	let mut times = Vec::new();
+	let mut held = 0;
+	for (index, unit) in units.iter().enumerate() {
+		let frames = decoder.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe);
+		times.extend(frames.unwrap().into_iter().map(micros));
+		held = held.max(index + 1 - times.len() - decoder.lost() as usize);
+	}
+	times.extend(decoder.flush_all().unwrap().into_iter().map(micros));
+	Reordered {
+		times,
+		held,
+		lost: decoder.lost(),
+	}
+}
+
+fn presentation(units: &[AccessUnit]) -> Vec<u128> {
+	let mut times: Vec<_> = units.iter().map(|unit| unit.timestamp.as_micros().unwrap()).collect();
+	times.sort_unstable();
+	times
+}
+
+/// Without a depth in the SPS, the catalog's keeps pictures from waiting for the buffer to fill.
+#[test]
+fn the_catalog_depth_bounds_an_undeclared_stream() {
+	let units = undeclared_b_frames();
+	let filled = decode_with(None, &units);
+	assert!(filled.held > 2, "held only {} without a depth", filled.held);
+	let bounded = decode_with(Some(2), &units);
+	assert_eq!(bounded.held, 2);
+	for decoded in [filled, bounded] {
+		assert_eq!(decoded.times, presentation(&units));
+		assert_eq!(decoded.lost, 0);
+	}
+}
+
+/// The depth the SPS declares wins over a catalog that disagrees.
+#[test]
+fn the_declared_depth_wins_over_the_catalog() {
+	let units = b_frames();
+	for reorder in [Some(0), Some(16)] {
+		let decoded = decode_with(reorder, &units);
+		assert_eq!(decoded.times, presentation(&units));
+		assert_eq!((decoded.held, decoded.lost), (2, 0));
+	}
+}
+
+/// A catalog depth below the true one costs only the pictures that come too late to present, not
+/// the ones that reference them.
+#[test]
+fn a_catalog_depth_too_low_loses_only_late_pictures() {
+	let units = undeclared_b_frames();
+	let mut punctual: Vec<u128> = Vec::new();
+	for unit in &units {
+		let time = unit.timestamp.as_micros().unwrap();
+		if punctual.last().is_none_or(|last| time > *last) {
+			punctual.push(time);
+		}
+	}
+	let decoded = decode_with(Some(0), &units);
+	assert_eq!(decoded.times, punctual);
+	assert_eq!(decoded.lost as usize, units.len() - punctual.len());
 }
