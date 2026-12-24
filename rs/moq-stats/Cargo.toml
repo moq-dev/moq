@@ -22,6 +22,8 @@ async = ["kio/async"]
 # Exposes one producer tick to the producer_tick bench, through the
 # `produce::bench` module, and moq-net's counter bump. Off by default.
 bench = ["moq-net/_fuzz"]
+# `Publisher::hold`, for a relay serving beside the one it replaces. `_` keeps it out of the API diff.
+_relay = []
 
 [dependencies]
 kio = { workspace = true, features = ["runtime"] }
@@ -39,7 +41,7 @@ futures = { workspace = true }
 # Compile the generated wrappers used by the tests and benches.
 moq-json = { path = "../moq-json", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["async", "_fuzz"] }
-moq-stats = { path = ".", features = ["async"] }
+moq-stats = { path = ".", features = ["_relay", "async"] }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }

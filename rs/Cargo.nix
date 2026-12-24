@@ -20810,7 +20810,10 @@ rec {
           {
             name = "moq-stats";
             packageId = "moq-stats";
-            features = [ "async" ];
+            features = [
+              "_relay"
+              "async"
+            ];
           }
           {
             name = "moq-tokio";
@@ -21719,7 +21722,10 @@ rec {
           {
             name = "moq-stats";
             packageId = "moq-stats";
-            features = [ "async" ];
+            features = [
+              "_relay"
+              "async"
+            ];
           }
           {
             name = "swole";
@@ -21745,6 +21751,7 @@ rec {
           "bench" = [ "moq-net/_fuzz" ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "async"
           "bench"
           "default"

@@ -1029,6 +1029,57 @@ async fn mount_egress_counts_under_the_named_path() {
 	assert_eq!(paths, ["p1/.svc/foo"]);
 }
 
+/// The paths `registry` holds a stats row for.
+#[cfg(feature = "async")]
+fn stats_rows(registry: &stats::Registry) -> Vec<String> {
+	let mut report = stats::Report::default();
+	registry.report(&mut report, crate::clock::Instant::now());
+	report.traffic.iter().map(|entry| entry.path.to_string()).collect()
+}
+
+/// A request opens a stats row only once it is served: none for one out of scope, without a
+/// route, waiting on its claim, or refused by it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_request_counts_only_once_it_is_served() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let producer = origin(1).produce();
+	let claim = producer.claim("room", RouteOptions::default()).unwrap();
+	let consumer = producer
+		.consume()
+		.scope("", &scopes(&["room", "void"]))
+		.unwrap()
+		.with_stats(
+			registry
+				.tier(stats::Tier::default())
+				.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer"))),
+		);
+	let waiter = &kio::Waiter::noop();
+	let none: [&str; 0] = [];
+
+	for path in ["other/alice", "void/alice"] {
+		let lookup = consumer.lookup(Path::from_static(path), None);
+		assert!(matches!(lookup.poll_ok(waiter), Poll::Ready(Err(_))), "{path}");
+		assert_eq!(stats_rows(&registry), none, "{path}");
+		assert!(consumer.request(path, None).await.is_err(), "{path}");
+		assert_eq!(stats_rows(&registry), none, "{path}");
+	}
+
+	let refused = consumer.lookup(Path::from_static("room/alice"), None);
+	let request = claim.requested().await.unwrap();
+	assert!(refused.poll_ok(waiter).is_pending());
+	assert_eq!(stats_rows(&registry), none, "a request still waiting on its claim");
+	request.reject(Error::Stream(crate::StreamError::Unroutable));
+	assert!(kio::wait(|waiter| refused.poll_ok(waiter)).await.is_err());
+	assert_eq!(stats_rows(&registry), none, "a request its claim refused");
+
+	let source = broadcast::Info::new().produce();
+	let served = consumer.lookup(Path::from_static("room/bob"), None);
+	claim.requested().await.unwrap().serve(&source);
+	let _broadcast = kio::wait(|waiter| served.poll_ok(waiter)).await.expect("served");
+	assert_eq!(stats_rows(&registry), ["room/bob"]);
+}
+
 /// Reads through an unmetered track handle count toward no session, while the metered
 /// handle on the same broadcast still counts the same group.
 #[kio::test]
@@ -13720,6 +13771,54 @@ async fn unlisted_selections_keep_their_identity_source_and_bill() {
 	let explicit = consumer.request_gate(&auth, &path, None);
 	assert!(!explicit.pending());
 	assert!(!explicit.auth.allows());
+}
+
+/// A handler's selection opens a stats row only when the request takes it, which it does after
+/// its own grant covers the selected source, and a handler's refusal opens none.
+#[cfg(feature = "async")]
+#[test]
+fn an_unlisted_request_counts_only_once_it_is_admitted() {
+	let producer = origin(1).produce();
+	let source = Path::from_static("camera");
+	let claim = producer.claim("camera", RouteOptions::default()).unwrap();
+	let served = broadcast::Info::new().produce();
+	let answer = Unlisted::new(source, &served);
+	let handler = move |miss: Request<UnlistedClaim>| match miss.path().as_str() {
+		"alias" => miss.serve_unlisted(answer.clone()),
+		_ => miss.reject(Error::Stream(crate::StreamError::Unroutable)),
+	};
+	let registry = stats::Registry::new(stats::Config::new());
+	let consumer = producer
+		.consume()
+		.with_stats(
+			registry
+				.tier(stats::Tier::default())
+				.session(stats::SessionInfo::new(Path::empty())),
+		)
+		.with_unlisted(handler);
+	let auth = crate::auth::Link::new(true);
+	let waiter = &kio::Waiter::noop();
+	let none: [&str; 0] = [];
+
+	let mut grant = crate::auth::Grant::default();
+	auth.handle().authorize(&grant);
+	let mut denied = consumer.request_gate(&auth, &Path::from_static("alias"), None);
+	assert!(matches!(denied.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(denied.auth.poll_denied(waiter).is_ready());
+	assert_eq!(stats_rows(&registry), none, "the grant does not cover the source");
+
+	grant.subscribe = scopes(&["camera"]);
+	auth.handle().authorize(&grant);
+	let mut refused = consumer.request_gate(&auth, &Path::from_static("missing"), None);
+	assert!(matches!(refused.poll_select(waiter), Poll::Ready(Err(_))));
+	assert_eq!(stats_rows(&registry), none, "the handler refused");
+
+	let mut admitted = consumer.request_gate(&auth, &Path::from_static("alias"), None);
+	assert!(matches!(admitted.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(admitted.auth.poll_denied(waiter).is_pending());
+	let _broadcast = admitted.selected().expect("selected");
+	assert_eq!(stats_rows(&registry), ["alias"]);
+	drop(claim);
 }
 
 #[cfg(feature = "async")]

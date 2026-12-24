@@ -2019,7 +2019,7 @@ impl<R: Request> RequestServe<R> {
 						if admission.auth.poll_denied(waiter).is_ready() {
 							return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
 						}
-						admission.selected().expect("unlisted selection").clone()
+						admission.selected().expect("unlisted selection")
 					};
 					// Any placeholder but `Decode`, so a failed start is answered on the stream.
 					let RequestState::Resolve { mut msg, .. } = std::mem::replace(
