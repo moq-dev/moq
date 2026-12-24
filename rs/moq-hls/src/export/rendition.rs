@@ -682,6 +682,8 @@ pub(crate) struct Demand(Option<Arc<Rendition>>);
 impl Drop for Demand {
 	fn drop(&mut self) {
 		let Some(rendition) = self.0.take() else { return };
+		// Read ahead of the watcher lock, as `Rendition::cut` takes the two in that order.
+		let window = rendition.fanout.window();
 		let mut watcher = rendition.watcher.lock().expect("watcher lock poisoned");
 		watcher.requests -= 1;
 		if watcher.requests != 0 || watcher.stopped {
@@ -694,9 +696,7 @@ impl Drop for Demand {
 		// eviction happens only as a later segment is listed. Start at completion, so an encode or
 		// slow fetch never expires mid-request.
 		let target = Duration::from_secs(rendition.target_duration());
-		let duration = target
-			.saturating_mul(3)
-			.max(rendition.fanout.window().saturating_add(target));
+		let duration = target.saturating_mul(3).max(window.saturating_add(target));
 		watcher.idle = Some(rendition.fanout.spawn(Idle {
 			rendition: Arc::downgrade(&rendition),
 			duration,
