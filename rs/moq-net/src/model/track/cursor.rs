@@ -2200,9 +2200,7 @@ impl Cursor {
 		let best = self.filter.window.ranked().find_map(|(&policy, layer)| {
 			let ascending = policy.order == Order::Ascending;
 			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
-				layer
-					.at(key)
-					.is_some_and(|budget| !judge.is_stale(key, budget))
+				layer.at(key).is_some_and(|budget| !judge.is_stale(key, budget))
 			})?;
 			Some((
 				key,
