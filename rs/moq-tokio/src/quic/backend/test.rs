@@ -3,10 +3,7 @@
 use super::*;
 use url::Url;
 
-fn sim_server(
-	network: &driver::sim::Network,
-	addr: net::SocketAddr,
-) -> Server {
+fn sim_server(network: &driver::sim::Network, addr: net::SocketAddr) -> Server {
 	let config = listen::Config {
 		bind: Some(listen::Bind::Addr(addr)),
 		tls: crate::tls::generated(),
