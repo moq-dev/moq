@@ -1033,6 +1033,7 @@ impl Subscriber {
 
 	/// Whether `err`, which a group read failed with, says only that a finished track's history
 	/// could not be recovered: every group handed out before it is good.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn lost_history(&mut self, err: &Error) -> bool {
 		err.retryable()
 			&& self.exceeded().is_none()

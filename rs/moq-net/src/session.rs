@@ -59,41 +59,64 @@ fn poll_ended<R>(
 /// task sent it, including one ending the session from inside a single request.
 #[derive(Default)]
 pub(crate) struct Closing {
-	/// The handles closed it by dropping or draining: a clean close, whatever the protocol reports.
-	local: std::sync::atomic::AtomicBool,
-	/// The first close this side sent: its code, and the error behind it when the closer had one.
-	sent: std::sync::Mutex<Option<(u32, Option<Error>)>>,
+	sent: std::sync::Mutex<Option<Sent>>,
+}
+
+/// The close this side sent.
+struct Sent {
+	/// The first close's code.
+	code: u32,
+	/// The error behind the first close, when the closer had one.
+	cause: Option<Error>,
+	/// The handles closed it by dropping or draining, even after another close: a clean
+	/// close, whatever the protocol reports.
+	local: bool,
 }
 
 impl Closing {
+	fn lock(&self) -> std::sync::MutexGuard<'_, Option<Sent>> {
+		self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
 	/// Remember that this side closed the transport with `code`, over `cause` when known,
 	/// unless it already closed it.
 	pub(crate) fn sent(&self, code: u32, cause: Option<&Error>) {
-		let mut sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		sent.get_or_insert_with(|| (code, cause.cloned()));
+		self.lock().get_or_insert_with(|| Sent {
+			code,
+			cause: cause.cloned(),
+			local: false,
+		});
+	}
+
+	/// [`sent`](Self::sent), by the handles dropping or draining.
+	fn close_local(&self, code: u32, cause: &Error) {
+		self.lock()
+			.get_or_insert_with(|| Sent {
+				code,
+				cause: Some(cause.clone()),
+				local: true,
+			})
+			.local = true;
 	}
 
 	/// Whether this side closed the transport.
 	pub(crate) fn is_sent(&self) -> bool {
-		self.sent
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.is_some()
+		self.lock().is_some()
 	}
 
 	/// Whether the handles closed the transport by dropping or draining.
 	pub(crate) fn is_local(&self) -> bool {
-		self.local.load(std::sync::atomic::Ordering::Relaxed)
+		self.lock().as_ref().is_some_and(|sent| sent.local)
 	}
 
 	/// Why this side closed the transport, reading a bare code with `version`'s registry.
 	pub(crate) fn cause(&self, version: Version) -> Option<Error> {
-		let sent = self.sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		let (code, cause) = sent.as_ref()?;
+		let sent = self.lock();
+		let sent = sent.as_ref()?;
 		Some(
-			cause
+			sent.cause
 				.clone()
-				.unwrap_or_else(|| version.decode_session_code(*code).into()),
+				.unwrap_or_else(|| version.decode_session_code(sent.code).into()),
 		)
 	}
 }
@@ -266,9 +289,8 @@ pub struct Session {
 	/// The registry whose viewers this session sends its peer as the PROBE target.
 	viewers: bandwidth::Viewers,
 	goaway: Arc<goaway::Handle>,
-	auth: auth::Handle,
-	/// This session's side of `auth`, kept so a close the driver records before the
-	/// reconnect loop reads it still answers the connection credential.
+	/// This session's side of its [`auth`](Self::auth) handle, kept so a close the driver
+	/// records before the reconnect loop reads it still answers the connection credential.
 	tokens: auth::Link,
 	credential: Option<auth::Credential>,
 	/// The Kixel link it runs on; see [`Self::link`].
@@ -770,7 +792,7 @@ impl Session {
 	/// On moq-lite-07 each side presents its connection's credential right after setup.
 	/// Older versions and moq-transport leave the grant `None`.
 	pub fn auth(&self) -> auth::Handle {
-		self.auth.clone()
+		self.tokens.handle().clone()
 	}
 
 	/// The Kixel link it is a [service](crate::link) of, or `None` for a session with a connection
@@ -944,8 +966,7 @@ impl Session {
 			bandwidth,
 			viewers,
 			goaway,
-			auth: auth.handle().clone(),
-			tokens: auth.clone(),
+			tokens: auth,
 			credential,
 			link: None,
 			work,
@@ -1091,17 +1112,14 @@ enum SamplerMode {
 
 impl Supervisor {
 	pub(crate) fn panicked(&mut self, error: Error) {
-		self.session
-			.closing()
-			.local
-			.store(true, std::sync::atomic::Ordering::Relaxed);
+		let code = self.version.session_code(&SessionError::Internal);
+		self.session.closing().close_local(code, &error);
 		if let Ok(mut closed) = self.closed.write() {
 			*closed = Some(Ended {
 				err: error.clone(),
 				drain: Some(Err(error.clone())),
 			});
 		}
-		let code = self.version.session_code(&SessionError::Internal);
 		self.session.abort(&error, code, "session driver panicked");
 	}
 	const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -1244,11 +1262,7 @@ impl Supervisor {
 			match request {
 				// The last handle dropped without asking for anything: the implicit cancel.
 				None => {
-					self.session
-						.closing()
-						.local
-						.store(true, std::sync::atomic::Ordering::Relaxed);
-					self.close(Error::Stream(crate::StreamError::Cancel), "dropped");
+					self.close_local("dropped");
 					self.drain = Drain::Idle;
 					self.close = None;
 				}
@@ -1306,6 +1320,14 @@ impl Supervisor {
 		self.session.abort(&cause, code, reason);
 	}
 
+	/// Close the transport cleanly, for handles that dropped or drained.
+	fn close_local(&mut self, reason: &str) {
+		let cause = Error::Stream(crate::StreamError::Cancel);
+		let code = self.version.session_code(&SessionError::from(&cause));
+		self.session.closing().close_local(code, &cause);
+		self.close(cause, reason);
+	}
+
 	/// Finish a requested drain once the protocol owes the peer nothing, or at
 	/// the deadline. Returns whether this closed the transport.
 	///
@@ -1320,11 +1342,7 @@ impl Supervisor {
 			false if deadline.poll(waiter).is_ready() => Err(Error::Timeout),
 			false => return false,
 		};
-		self.session
-			.closing()
-			.local
-			.store(true, std::sync::atomic::Ordering::Relaxed);
-		self.close(Error::Stream(crate::StreamError::Cancel), "");
+		self.close_local("");
 		self.drain = Drain::Done(res);
 		// The transport is closed, so no later request can change anything.
 		self.close = None;

@@ -119,6 +119,31 @@ async fn connect(
 	}
 }
 
+/// Handles dropping after the protocol closed make the close clean, but the first reason stands.
+#[test]
+fn a_local_close_keeps_the_first_cause() {
+	use crate::{Error, SessionError};
+
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let violation = Error::Session(SessionError::ProtocolViolation);
+	let cancel = Error::Stream(crate::StreamError::Cancel);
+
+	let closing = super::Closing::default();
+	assert!(!closing.is_sent() && !closing.is_local());
+	closing.sent(1, Some(&violation));
+	assert!(closing.is_sent() && !closing.is_local());
+	closing.close_local(2, &cancel);
+	assert!(closing.is_local());
+	assert_eq!(closing.cause(version).unwrap().to_string(), violation.to_string());
+
+	// A later close never makes a local one the protocol's.
+	let closing = super::Closing::default();
+	closing.close_local(2, &cancel);
+	closing.sent(1, Some(&violation));
+	assert!(closing.is_sent() && closing.is_local());
+	assert_eq!(closing.cause(version).unwrap().to_string(), cancel.to_string());
+}
+
 /// An empty inventory loses sync across both hops until route news permits a retry.
 #[kio::test]
 async fn parked_listing_recovers_across_two_hops() {

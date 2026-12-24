@@ -10,7 +10,7 @@ Non-goals: changing reconnect runtime behavior.
 
 Imported 2026-12-06 from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (breaking public API half, placed in `0.23` for `phase = "breaking"`).
 
-Decided 2026-12-06 (maintainer, `/quest-import` of [#10895](https://github.com/moq-dev/moq/issues/10895)): ✅ split the internal connection-layer cleanups into [net-connection-cleanups](/quest/0.22.x/net-connection-cleanups.md) and propagate the breaking `Mode` enum with full API parity across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi` + all retained bindings (Python, Go, Swift, Kotlin, C, C++), and `moq-cli` (rejected: Rust and CLI only leaving `libmoq`/`moq-ffi` with `once: bool`).
+Decided 2026-12-06 (maintainer, `/quest-import` of [#10895](https://github.com/moq-dev/moq/issues/10895)): ✅ split the internal connection-layer cleanups into net-connection-cleanups and propagate the breaking `Mode` enum with full API parity across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi` + all retained bindings (Python, Go, Swift, Kotlin, C, C++), and `moq-cli` (rejected: Rust and CLI only leaving `libmoq`/`moq-ffi` with `once: bool`).
 
 Decided 2026-12-21 (maintainer, repository audit): ✅ [`libmoq`](/quest/0.24/c-retire.md) keeps its C API and maps it onto `Mode` internally, since 0.22 is its final line (rejected: exposing `Mode` there).
 
@@ -27,7 +27,3 @@ Public API: breaking across `moq-net`, `moq-tokio`, `moq-ffi`, all retained bind
 ## Closes
 
 - [#10895](https://github.com/moq-dev/moq/issues/10895)
-
-## Related
-
-- [Clean up moq-net session and reconnect internal state](/quest/0.22.x/net-connection-cleanups.md) - internal half of the same audit; both rewrite `reconnect.rs`, so whichever lands second rebases

@@ -122,15 +122,22 @@ impl Consumer {
 	/// `Ready(Err(Error::Closed))` once the session closes without one, so a caller can stop
 	/// watching rather than parking forever.
 	pub fn poll(&self, waiter: &kio::Waiter) -> Poll<Result<Goaway, Error>> {
-		match self.state.poll(waiter, |state| match &**state {
-			Some(goaway) => Poll::Ready(goaway.clone()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(goaway)) => Poll::Ready(Ok(goaway)),
-			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Closed)),
-			Poll::Pending => Poll::Pending,
-		}
+		poll_set(&self.state, waiter, Option::clone).map(|goaway| goaway.ok_or(Error::Closed))
 	}
+}
+
+/// Ready with what `read` finds once it is set, or `None` once the session closes without it.
+fn poll_set<T, R>(
+	state: &kio::Consumer<T>,
+	waiter: &kio::Waiter,
+	read: impl FnOnce(&T) -> Option<R>,
+) -> Poll<Option<R>> {
+	state
+		.poll(waiter, |state| match read(state) {
+			Some(value) => Poll::Ready(value),
+			None => Poll::Pending,
+		})
+		.map(Result::ok)
 }
 
 /// What this side said of leaving the session.
@@ -199,15 +206,12 @@ impl GoingAway {
 /// Presence only, rather than [`Consumer::poll`]: this stays ready for the rest of the
 /// session, and every wakeup of every per-source task would otherwise clone the URI just to
 /// throw it away.
-fn poll_present<T>(state: &kio::Consumer<T>, waiter: &kio::Waiter, present: impl Fn(&T) -> bool) -> Poll<()> {
-	match state.poll(waiter, |state| match present(state) {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
-	}) {
-		Poll::Ready(Ok(())) => Poll::Ready(()),
+fn poll_present<T>(state: &kio::Consumer<T>, waiter: &kio::Waiter, present: impl FnOnce(&T) -> bool) -> Poll<()> {
+	match poll_set(state, waiter, |state| present(state).then_some(())) {
+		Poll::Ready(Some(())) => Poll::Ready(()),
 		// The session closed without one: nothing is draining, and the caller's own loop is
 		// about to end on the same close.
-		Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		Poll::Ready(None) | Poll::Pending => Poll::Pending,
 	}
 }
 
@@ -339,14 +343,7 @@ impl Protocol {
 	/// `None` if the trigger was dropped without firing (the session is closing
 	/// without a drain), so nothing should be sent.
 	pub fn poll_triggered(&self, waiter: &kio::Waiter) -> Poll<Option<Goaway>> {
-		match self.trigger.poll(waiter, |state| match &state.goaway {
-			Some(goaway) => Poll::Ready(goaway.clone()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(goaway)) => Poll::Ready(Some(goaway)),
-			Poll::Ready(Err(_)) => Poll::Ready(None),
-			Poll::Pending => Poll::Pending,
-		}
+		poll_set(&self.trigger, waiter, |state| state.goaway.clone())
 	}
 }
 
@@ -366,12 +363,9 @@ impl Deadline {
 	/// Ready with the timeout once it expires, or without one if nothing is to enforce.
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<Duration>> {
 		if let Some(trigger) = &self.trigger {
-			let timeout = match std::task::ready!(trigger.poll(waiter, |state| match &state.goaway {
-				Some(goaway) => Poll::Ready(goaway.timeout),
-				None => Poll::Pending,
-			})) {
-				Ok(timeout) => timeout,
-				Err(_) => return Poll::Ready(None),
+			let sent = poll_set(trigger, waiter, |state| state.goaway.as_ref().map(Goaway::timeout));
+			let Some(timeout) = std::task::ready!(sent) else {
+				return Poll::Ready(None);
 			};
 			self.trigger = None;
 			self.armed = timeout.map(|timeout| (crate::clock::Deadline::after(&self.runtime, timeout), timeout));
