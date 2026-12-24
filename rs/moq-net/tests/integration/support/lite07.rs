@@ -1,9 +1,10 @@
 //! Reading what a side wrote on its lite-07 Announce and Group Streams.
 
-/// The first byte of a lite-07 Announce Stream, and its ANNOUNCE_START and
-/// ANNOUNCE_REQUEST messages.
+/// The first byte of a lite-07 Announce Stream, and its ANNOUNCE_START,
+/// ANNOUNCE_END, and ANNOUNCE_REQUEST messages.
 pub const ANNOUNCE_STREAM: u8 = 3;
 pub const ANNOUNCE_START: u64 = 0;
+pub const ANNOUNCE_END: u64 = 1;
 pub const ANNOUNCE_REQUEST: u64 = 5;
 
 /// A lite-07 varint off the front of `buf`: as many leading ones as bytes follow.

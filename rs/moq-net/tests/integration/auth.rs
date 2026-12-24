@@ -18,6 +18,7 @@ use moq_net::{
 	origin,
 };
 use support::harness::{now, spawn};
+use support::lite07::{ANNOUNCE_END, ANNOUNCE_START, sent};
 use support::mock::{MockSession, create_mock_session_pair};
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -3034,4 +3035,66 @@ async fn lite_07_a_peer_close_releases_a_waiting_publication_unjudged() {
 	})
 	.await
 	.expect("timed out");
+}
+
+/// A peer that finished its Announce Stream did nothing wrong, so a grant that narrows or widens
+/// while it drains leaves the session be.
+#[kio::test]
+async fn lite_07_a_grant_change_after_the_peer_finished_announcing_keeps_the_session() {
+	let origin = produce_origin(1);
+	let _pair = regrant_after_the_peer_finished_announcing(origin.clone(), origin).await;
+}
+
+/// Publishing from an origin apart from the one it receives into, the server still answers a peer
+/// that finished its Announce Stream, so it still ends what a narrowed grant hides.
+#[kio::test]
+async fn lite_07_a_grant_change_after_the_peer_finished_announcing_still_applies() {
+	let pair = regrant_after_the_peer_finished_announcing(produce_origin(1), produce_origin(3)).await;
+	assert_eq!(sent(&pair.server_transport, ANNOUNCE_END), 1, "b/x ended");
+	assert_eq!(sent(&pair.server_transport, ANNOUNCE_START), 3, "b/x came back");
+}
+
+/// Narrow then widen what the server, publishing `publish` and receiving into `subscribe`, may
+/// tell a client that finished its Announce Stream and keeps the session open.
+async fn regrant_after_the_peer_finished_announcing(publish: origin::Producer, subscribe: origin::Producer) -> Pair {
+	within(async {
+		let held = ["a/x", "b/x"].map(|path| {
+			let route = publish.route(path, origin::RouteOptions::hidden()).unwrap();
+			route.announce().unwrap();
+			route
+		});
+		let client_origin = produce_origin(2);
+		let peer = client_origin.route("c/x", origin::RouteOptions::hidden()).unwrap();
+		peer.announce().unwrap();
+		let pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(client_origin.clone()),
+			client_subscribe: Some(client_origin.clone()),
+			server_publish: Some(publish),
+			server_subscribe: Some(subscribe.clone()),
+			..Default::default()
+		})
+		.await;
+		let _reader = client_origin.consume().routes();
+		wait_announced(&client_origin.consume(), "a/x", true).await;
+		wait_announced(&client_origin.consume(), "b/x", true).await;
+		wait_announced(&subscribe.consume(), "c/x", true).await;
+
+		// The client finishes its stream, and keeps the session until that is acknowledged.
+		pair.client_transport.hold_fin_acknowledgements();
+		let closing = kio::clock::sim::spawn(pair.client.clone().close());
+		wait_announced(&subscribe.consume(), "c/x", false).await;
+
+		for subscribe in [&["a"][..], &["a", "b"]] {
+			pair.server.auth().authorize(&grant(&["c"], subscribe));
+			// Well within what is left of the client's one-second drain.
+			kio::clock::sleep(Duration::from_millis(10)).await;
+			assert_eq!(pair.server_transport.close_reason(), None, "granted {subscribe:?}");
+			assert_eq!(pair.client_transport.close_reason(), None, "granted {subscribe:?}");
+		}
+		drop((held, closing));
+		pair
+	})
+	.await
+	.expect("timed out")
 }

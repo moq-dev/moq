@@ -575,6 +575,11 @@ impl Running {
 				Poll::Ready(Recv::Ended) => {
 					self.finished = true;
 					self.routed.finish();
+					// Reading another node, the answer keeps a key of its own, which still
+					// follows the grant.
+					if self.streams.len() == 1 {
+						self.answer.finish();
+					}
 					return Ok(true);
 				}
 				// The Announce Stream lives as long as the session. Its reset loses routes,
