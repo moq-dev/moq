@@ -211,14 +211,11 @@ pub(crate) fn open(role: &Role, named: Option<&Path>) -> Result<Device, Error> {
 
 	let mut nodes = kodecs_v4l::context::enum_devices();
 	nodes.sort_by_key(kodecs_v4l::context::Node::index);
-	// A Jetson's codec nodes are named, not numbered, and only `libnvv4l2` reaches them, so they
-	// are tried first where it and the surface libraries load and never where they do not.
-	let jetson = match jetson_lib() {
-		Ok(_) => nv::NODES.iter().map(Path::new).filter(|path| path.exists()).collect(),
-		Err(_) => Vec::new(),
-	};
-	let paths = jetson
-		.into_iter()
+	// A Jetson's codec nodes are named, not numbered, so they are tried first where they exist.
+	let paths = nv::NODES
+		.iter()
+		.map(Path::new)
+		.filter(|path| path.exists())
 		.chain(nodes.iter().map(kodecs_v4l::context::Node::path));
 
 	let mut refused = Vec::new();
@@ -329,7 +326,9 @@ impl Device {
 		// `wait`, and always bounded.
 		let jetson = nv::NODES.iter().any(|node| Path::new(node) == path);
 		let node = match (jetson, jetson_lib()) {
-			(true, Ok(lib)) => nv::Fd::open(lib, path, libc::O_RDWR | libc::O_NONBLOCK).map(Node::Jetson),
+			(true, Ok(lib)) => nv::reachable(Path::new("/dev"))
+				.and_then(|()| nv::Fd::open(lib, path, libc::O_RDWR | libc::O_NONBLOCK))
+				.map(Node::Jetson),
 			// Without the library the node is a stand-in for `/dev/null`, which answers no ioctl.
 			(true, Err(missing)) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, missing)),
 			(false, _) => std::fs::OpenOptions::new()
@@ -1571,12 +1570,19 @@ impl Linear {
 
 /// The surface libraries, which a Jetson node's frames cannot be read without.
 fn nvbuf_lib(device: &Device) -> Result<&'static nvbuf::Lib, Error> {
-	nvbuf::lib().ok_or_else(|| {
+	let lib = nvbuf::lib().ok_or_else(|| {
 		Error::codec(anyhow::anyhow!(
 			"{}: block-linear pictures need libnvbufsurface and libnvbufsurftransform",
 			device.path().display()
 		))
-	})
+	})?;
+	nvbuf::gpu().map_err(|err| {
+		Error::codec(anyhow::anyhow!(
+			"{}: block-linear pictures need the GPU: {err}",
+			device.path().display()
+		))
+	})?;
+	Ok(lib)
 }
 
 /// Hand a pooled surface out as a frame's DMA-BUF.

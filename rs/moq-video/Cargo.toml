@@ -355,6 +355,8 @@ moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }
+# A stand-in `/dev` for the Jetson node check.
+tempfile = { workspace = true }
 # Runs the portal handshake test in a child with the Flatpak's environment.
 test-env = { path = "../test-env" }
 # `start_paused`, so the capture driver tests run on mocked time.

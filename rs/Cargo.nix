@@ -22987,6 +22987,10 @@ rec {
             packageId = "swole";
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
             name = "test-env";
             packageId = "test-env";
           }

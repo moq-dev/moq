@@ -5041,6 +5041,7 @@ dependencies = [
  "pollster",
  "swole",
  "sync_wrapper",
+ "tempfile",
  "test-env",
  "thiserror 2.0.21",
  "tokio",

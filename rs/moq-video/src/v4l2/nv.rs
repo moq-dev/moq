@@ -28,6 +28,36 @@ const LIBRARY: [&str; 3] = [
 /// The placeholder nodes `libnvv4l2` drives, which no `/dev/video*` search finds.
 pub(super) const NODES: [&str; 2] = ["/dev/v4l2-nvdec", "/dev/v4l2-nvenc"];
 
+/// Whether the hardware under `libnvv4l2` can be reached through the device nodes in `dev`, or what
+/// is missing.
+///
+/// A container can hold the placeholder nodes and the libraries without these, and there the
+/// library crashes the process while a format is set (seen on JetPack 7) rather than returning an
+/// error. So they are opened before it is called: `nvmap` for its memory, and the host1x its
+/// engines sit behind, which is a DRM render node from JetPack 6 on and `nvhost-ctrl` before.
+pub(super) fn reachable(dev: &Path) -> io::Result<()> {
+	// Opened rather than looked up, since a container's device rules refuse a node it can see.
+	let open = |path: &Path| std::fs::OpenOptions::new().read(true).write(true).open(path);
+	let named = |path: &Path, err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
+
+	let nvmap = dev.join("nvmap");
+	open(&nvmap).map_err(|err| named(&nvmap, err))?;
+
+	let nvhost = dev.join("nvhost-ctrl");
+	if open(&nvhost).is_ok() {
+		return Ok(());
+	}
+	let dri = dev.join("dri");
+	let render = std::fs::read_dir(&dri)
+		.map_err(|err| named(&dri, err))?
+		.flatten()
+		.any(|node| node.file_name().as_bytes().starts_with(b"renderD") && open(&node.path()).is_ok());
+	match render {
+		true => Ok(()),
+		false => Err(named(&dri, io::Error::other("no render node opens"))),
+	}
+}
+
 type Open = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
 type Ioctl = unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int;
@@ -177,6 +207,32 @@ mod tests {
 	#[test]
 	fn an_absent_library_is_an_error() {
 		assert!(super::Lib::load(&["libmoq-video-absent-nvv4l2.so"]).is_err());
+	}
+
+	/// The engines are out of reach until both the memory node and a host1x node open, which the
+	/// library itself would answer with a crash.
+	#[test]
+	fn the_engines_need_nvmap_and_host1x() {
+		let dev = tempfile::tempdir().expect("a directory");
+		let add = |name: &str| std::fs::write(dev.path().join(name), []).expect("a node");
+		let missing = || super::reachable(dev.path()).expect_err("reachable").to_string();
+
+		std::fs::create_dir(dev.path().join("dri")).expect("a directory");
+		add("dri/renderD128");
+		assert!(missing().contains("nvmap"), "{}", missing());
+
+		add("nvmap");
+		super::reachable(dev.path()).expect("JetPack 6 and later");
+
+		// A display's card is not the host1x render node.
+		std::fs::rename(dev.path().join("dri/renderD128"), dev.path().join("dri/card0")).expect("rename");
+		assert!(missing().contains("dri"), "{}", missing());
+
+		std::fs::remove_dir_all(dev.path().join("dri")).expect("remove");
+		assert!(missing().contains("dri"), "{}", missing());
+
+		add("nvhost-ctrl");
+		super::reachable(dev.path()).expect("JetPack 5");
 	}
 
 	/// The libraries are loaded at runtime, so no build depends on them: nothing this binary

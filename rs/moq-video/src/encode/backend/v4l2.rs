@@ -1408,12 +1408,26 @@ mod tests {
 			eprintln!("skipping: no V4L2 H.264 encoder");
 			return;
 		};
-		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		let ceiling = |max| still_keyframe(&at(Qp::default().with_max(max))).unwrap();
+		let (sharp, controls) = ceiling(34);
 		if controls.contains("no QP ceiling") {
 			eprintln!("skipping: the driver has no quantizer ceiling ({controls})");
 			return;
 		}
 		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
+		if crate::v4l2::jetson_codecs() {
+			// A Jetson's rate control spends about 0.6 s of the bitrate on this keyframe unasked, so a
+			// ceiling has less to add than where the keyframe is held near one frame's share. What
+			// shows the bound at work is that each finer ceiling costs more: an Orin NX codes 103042
+			// bytes without one, 120078 at QP 34 and 170218 at QP 22.
+			let (sharper, _) = ceiling(22);
+			let grew = |from: usize, to: usize| to * 10 > from * 11;
+			assert!(
+				grew(held, sharp) && grew(sharp, sharper),
+				"the keyframe did not sharpen with the ceiling: {held} -> {sharp} -> {sharper}"
+			);
+			return;
+		}
 		assert!(
 			sharp > 2 * held,
 			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"

@@ -58,7 +58,9 @@ fn a_jetson_decodes_a_4k_keyframe_over_a_megabyte() {
 	);
 	let mut encoder = Encoder::new(&encode::Config {
 		backend: encode::Backend::Named(NAME.into()),
-		bitrate: Some(moq_net::bandwidth::Rate::from_bps(200_000_000)),
+		// An Orin NX takes a rate of 95 Mbit/s or more at 4K, then fails the first frame. At 80 the
+		// noise codes to about 3.5 MB.
+		bitrate: Some(moq_net::bandwidth::Rate::from_bps(80_000_000)),
 		..encode::Config::new(size.width, size.height, crate::FrameRate::integer(30))
 	})
 	.expect("open the encoder");

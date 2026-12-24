@@ -16,7 +16,7 @@
 //! sooner, so the padding JetPack 7 added reaches that library only as zeros it never reads.
 
 use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::io;
 #[cfg(target_pointer_width = "64")]
 use std::mem::{offset_of, size_of};
@@ -345,6 +345,43 @@ pub(crate) fn lib() -> Option<&'static Lib> {
 		}
 	})
 	.as_ref()
+}
+
+/// Whether CUDA finds the GPU, asked once per process, or why not.
+///
+/// `NvBufSurfTransform` asks CUDA about the GPU even for a copy the VIC makes, and exits the
+/// process where there is none (seen on JetPack 7), as in a container given the codecs without
+/// the GPU's nodes. So CUDA is asked first, before any surface is copied.
+pub(crate) fn gpu() -> Result<(), &'static str> {
+	static GPU: OnceLock<Result<(), String>> = OnceLock::new();
+	let found = GPU.get_or_init(|| {
+		// SAFETY: loading runs the library's initializers, which `libnvbufsurftransform` runs in
+		// this process in any case.
+		let cuda = unsafe { libloading::Library::new("libcuda.so.1") }.map_err(|err| err.to_string())?;
+		type Init = unsafe extern "C" fn(c_uint) -> c_int;
+		type GetCount = unsafe extern "C" fn(*mut c_int) -> c_int;
+		let mut count = 0;
+		// SAFETY: each type is the prototype `cuda.h` declares for the symbol, with `CUresult` as a
+		// `c_int`, and the out-pointer is valid for its call.
+		unsafe {
+			let init = cuda.get::<Init>(b"cuInit\0").map_err(|err| err.to_string())?;
+			let devices = cuda
+				.get::<GetCount>(b"cuDeviceGetCount\0")
+				.map_err(|err| err.to_string())?;
+			check("cuInit", init(0)).map_err(|err| err.to_string())?;
+			check("cuDeviceGetCount", devices(&mut count)).map_err(|err| err.to_string())?;
+		}
+		// CUDA starts threads of its own, so it stays loaded.
+		std::mem::forget(cuda);
+		match count {
+			0 => Err("CUDA finds no device".to_owned()),
+			_ => Ok(()),
+		}
+	});
+	match found {
+		Ok(()) => Ok(()),
+		Err(err) => Err(err),
+	}
 }
 
 /// Whether this is an L4T release whose VIC is not exact in an unscaled copy, read from
