@@ -2,6 +2,7 @@ python3 sh/version.test.py
 python3 sh/release-audit.test.py
 python3 sh/local.test.py
 python3 test/smoke/runner.test.py
+python3 test/interop/staging.test.py
 python3 sh/coverage.test.py
 python3 sh/size/report.test.py
 python3 sh/size/release.test.py

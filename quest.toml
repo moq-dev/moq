@@ -282,6 +282,22 @@ tags = ["tooling"]
 paths = ["test/smoke/runner.test.py", "test/smoke/runner.py", "test/smoke/"]
 run = "python3 test/smoke/runner.test.py"
 
+[tests.tooling-staging]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "test/interop/staging.test.py",
+    "test/interop/interop.sh",
+    "test/interop/run.sh",
+    "test/interop/compat.sh",
+    "test/interop/compat/container.rs",
+    "test/lib/harness.sh",
+    "test/lib/release.sh",
+    "rs/moq-gst/smoke.sh",
+    "rs/libmoq/native-libs/",
+]
+run = "python3 test/interop/staging.test.py"
+
 [tests.tooling-coverage]
 tier = "pr"
 tags = ["tooling"]
