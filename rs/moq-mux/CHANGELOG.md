@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.7...moq-mux-v0.22.8) - 2026-12-24
+
+### Fixed
+
+- *(moq-mux)* refuse a PAT listing more than 253 programs ([#13079](https://github.com/moq-dev/moq/pull/13079))
+
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.6...moq-mux-v0.22.7) - 2026-12-22
 
 ### Fixed

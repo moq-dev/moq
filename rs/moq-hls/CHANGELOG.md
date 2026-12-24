@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.7...moq-hls-v0.22.8) - 2026-12-24
+
+### Fixed
+
+- *(hls)* read the playlist window before a rendition's watcher lock (backport #12733)
+
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.6...moq-hls-v0.22.7) - 2026-12-22
 
 ### Other

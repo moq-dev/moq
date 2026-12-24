@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.4...moq-uring-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed (backport #13203)
+- *(quic)* bound a public listener's handshakes, with a Retry past the bound (backport #12830)
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.3...moq-uring-v0.22.4) - 2026-12-20
 
 ### Added
