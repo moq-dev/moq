@@ -1,20 +1,10 @@
 use crate::run;
 use anyhow::{Context, Result, ensure};
-use std::{
-	env, fs,
-	path::Path,
-	process::{Command, Stdio},
-	sync::Mutex,
-	thread,
-};
+use std::{env, fs, process::Command, sync::Mutex, thread};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Pool {
 	Check,
-	StandaloneLocks {
-		#[arg(long)]
-		check: bool,
-	},
 	Test {
 		#[arg(allow_hyphen_values = true)]
 		changed: String,
@@ -80,27 +70,6 @@ impl Pool {
 						command.env("BENCH_XTASK", env::current_exe()?);
 					}
 					jobs.push(command);
-				}
-			}
-			Self::StandaloneLocks { check } => {
-				let files = Command::new("git").args(["ls-files", "-z", "**/Cargo.lock"]).output()?;
-				ensure!(files.status.success(), "{}", String::from_utf8_lossy(&files.stderr));
-				// Standalone dependencies can be absent from the root workspace's cache.
-				// Let Cargo fetch them and retain existing pins when repairing the graph.
-				for lock in std::str::from_utf8(&files.stdout)?.split_terminator('\0') {
-					if lock == "Cargo.lock" {
-						continue;
-					}
-					let mut cargo = Command::new("cargo");
-					cargo.args(["metadata", "--format-version", "1"]);
-					if check {
-						cargo.arg("--locked");
-					}
-					cargo
-						.arg("--manifest-path")
-						.arg(Path::new(lock).with_file_name("Cargo.toml"));
-					cargo.stdout(Stdio::null());
-					jobs.push(cargo);
 				}
 			}
 			Self::Lint { args } => {

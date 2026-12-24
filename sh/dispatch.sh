@@ -192,7 +192,7 @@ module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
 module rs_send_depth "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix python3' compiles=check lane=rust parallel=rs_send_depth strict memo
 # Standalone manifests can live outside the Rust workspace selection.
-module standalone_locks '(^|/)Cargo\.(toml|lock)$' tools='cargo cc' compiles='check fix' fix
+module standalone_locks '((^|/)Cargo\.(toml|lock)|^sh/rs/standalone-locks\.py)$' tools='cargo python3' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.

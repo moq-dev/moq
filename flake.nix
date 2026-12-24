@@ -812,14 +812,15 @@
         };
 
         # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
-        # stale rs/Cargo.nix with this, run from the merged tree's root. It
-        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
-        # read, crate2nix included, so it runs no nested `nix build`.
-        apps.cargo-nix-land = {
+        # stale rs/Cargo.nix and standalone Cargo.lock files with this, run from
+        # the merged tree's root. It needs no dev shell, only what the scripts
+        # and cargo metadata read, crate2nix included, so it runs no nested
+        # `nix build`.
+        apps.land-generated = {
           type = "app";
           program = pkgs.lib.getExe (
             pkgs.writeShellApplication {
-              name = "cargo-nix-land";
+              name = "land-generated";
               runtimeInputs = with pkgs; [
                 bash
                 rust-stable
@@ -830,9 +831,13 @@
                 diffutils
                 gnugrep
                 gnused
+                python3
               ];
               runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
-              text = "exec bash sh/rs/cargo-nix.sh --land";
+              text = ''
+                bash sh/rs/cargo-nix.sh --land
+                python3 sh/rs/standalone-locks.py --land
+              '';
             }
           );
         };

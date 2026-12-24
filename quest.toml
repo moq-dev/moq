@@ -18,12 +18,29 @@ shell = ["nix/"]
 # without credentials. Only a host holding a write token shares its own passes.
 task_cache = "public"
 
-# `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
-# Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack
-# would change, since those carry upgrade intent or need a verified git revision.
+# Two PRs that each finish one of an epic's last quests land together: the queue deletes the README
+# they empty, which `quest check` would otherwise reject.
+[land]
+prune_empty_epics = true
+
+# `quest land` regenerates a dropped PR's stale rs/Cargo.nix and standalone Cargo.lock files itself
+# instead of handing it back. The app fails when the root Cargo.lock, rs/crate-hashes.json, or the
+# Hakari workspace-hack would change, or a standalone lock would take a version the root lock does
+# not pin, since those carry upgrade intent or need a verified git revision.
+# sh/quest-tasks.test.py holds the paths to the tracked standalone locks.
 [land.generated]
-paths = ["rs/Cargo.nix"]
-command = ["nix", "run", ".#cargo-nix-land"]
+paths = [
+    "rs/Cargo.nix",
+    "bench/cc-sim/Cargo.lock",
+    "bench/fanout/session/Cargo.lock",
+    "demo/carla/bridge/Cargo.lock",
+    "demo/relay-free/Cargo.lock",
+    "rs/kio/verify/Cargo.lock",
+    "rs/kongest/verify/Cargo.lock",
+    "rs/moq-net/verify-verus/Cargo.lock",
+    "rs/moq-relay/verify/Cargo.lock",
+]
+command = ["nix", "run", ".#land-generated"]
 
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
@@ -704,7 +721,7 @@ run = "sh/rs/tsan.test.sh"
 [tests.tooling-standalone-locks]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/standalone-locks.test.py", "sh/xtask", "rs/xtask/", "Cargo.toml", "Cargo.lock", "rs/**/Cargo.toml", ".cargo/"]
+paths = ["sh/rs/standalone-locks.test.py", "sh/rs/standalone-locks.py"]
 run = "python3 sh/rs/standalone-locks.test.py"
 
 [tests.tooling-rs-audit]

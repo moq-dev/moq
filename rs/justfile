@@ -60,7 +60,7 @@ fix *args:
 # Refresh tracked standalone Cargo.lock files, or verify them with --check.
 [positional-arguments]
 standalone-locks *args:
-    sh/xtask jobs standalone-locks "$@"
+    python3 sh/rs/standalone-locks.py "$@"
 
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
