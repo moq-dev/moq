@@ -6,5 +6,5 @@
 	"compilerOptions": {
 		"rootDir": "./src"
 	},
-	"exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.test-util.ts"]
+	"exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.test-util.ts", "src/**/*.preload.ts"]
 }

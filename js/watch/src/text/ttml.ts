@@ -44,26 +44,26 @@ const READ = new Set(
 );
 
 /** The longest document decoded, in UTF-16 code units; a longer one is refused before it is parsed. */
-const MAX_LENGTH = 256 * 1024;
+export const MAX_LENGTH = 256 * 1024;
 
 /** The most cues one document yields; a document asking for more is refused. */
-const MAX_CUES = 256;
+export const MAX_CUES = 256;
 
 /** The most regions presented at one time (IMSC 1.1 §7.12.1.3); a document presenting more is refused. */
-const MAX_REGIONS = 4;
+export const MAX_REGIONS = 4;
 
 /** The most styled runs one cue keeps; later ones are dropped. */
-const MAX_RUNS = 256;
+export const MAX_RUNS = 256;
 
 /** The most characters of text (UTF-16 code units) one cue keeps; the rest is cut. */
-const MAX_TEXT = 4096;
+export const MAX_TEXT = 4096;
 
 /**
  * The longest styling or style-reference value read, in characters; a longer one is ignored. An
  * element that sets styling of its own re-parses the values it resolves, so this bounds the total
  * style work by the element limit times the attributes read times this.
  */
-const MAX_STYLE_VALUE = 256;
+export const MAX_STYLE_VALUE = 256;
 
 // The size unsized text draws at, as a percentage of the video height: the renderer's default, not
 // IMSC's one cell (6.67% at 15 rows), so a TTML caption sits with WebVTT ones; a percentage size
