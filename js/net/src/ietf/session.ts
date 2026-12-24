@@ -1,8 +1,12 @@
 import { type OpenOptions, Stream } from "../stream.ts";
 import type { IetfVersion } from "./version.ts";
 
-/** How {@link Session.openBi} opens: its send order, and a signal that gives up the wait. */
-export type BiOptions = Partial<OpenOptions> & { signal?: AbortSignal };
+/** How {@link Session.openBi} opens: its send order, and what gives up the wait. */
+export type BiOptions = Partial<OpenOptions> & {
+	signal?: AbortSignal;
+	/** Fail with `StreamCredit` once the peer stops returning stream credit. */
+	stall?: boolean;
+};
 
 /** Opens request streams and allocates request IDs. Implemented by {@link NativeSession}; tests substitute their own. */
 export interface Session {
@@ -33,11 +37,9 @@ export class NativeSession implements Session {
 	}
 
 	async openBi(options: BiOptions = {}): Promise<Stream> {
-		const { signal, ...rest } = options;
-		const open = { ...rest, version: this.version };
-		if (!signal) return Stream.open(this.#quic, open);
+		const { signal = new AbortController().signal, ...rest } = options;
 		// Giving up leaves the line, so the stream it waited for goes to the next open.
-		const stream = await Stream.tryOpen(this.#quic, { ...open, signal });
+		const stream = await Stream.tryOpen(this.#quic, { ...rest, version: this.version, signal });
 		if (!stream) throw signal.reason;
 		return stream;
 	}

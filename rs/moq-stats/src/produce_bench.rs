@@ -43,6 +43,7 @@ impl Driver {
 			linger: Duration::from_secs(300),
 			interval: Duration::from_secs(1),
 			roots: false,
+			hold: None,
 		};
 		Some(Self {
 			drain: Drain::new(task)?,

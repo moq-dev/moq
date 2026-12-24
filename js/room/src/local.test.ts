@@ -4,6 +4,7 @@ import { Signal } from "@moq/signals";
 
 const sources: FakeSource[] = [];
 const encoders: Record<string, unknown>[] = [];
+const videos: FakePipeline[] = [];
 class FakeSource {
 	out = { source: new Signal<unknown>(undefined), state: new Signal<unknown>({ kind: "off" }) };
 	constructor() {
@@ -12,9 +13,21 @@ class FakeSource {
 	close() {}
 }
 class FakePipeline {
-	out = { display: new Signal(undefined), frame: new Signal(undefined) };
+	out = {
+		display: new Signal(undefined),
+		frame: new Signal(undefined),
+		error: new Signal<Error | undefined>(undefined),
+	};
+	retries = 0;
 	constructor(name?: unknown, props?: Record<string, unknown>) {
 		if (typeof name === "string" && props) encoders.push(props);
+		if (typeof name === "string" && name.startsWith("video/")) videos.push(this);
+	}
+	// Recovers, as the encoder does once its retry succeeds, and ignores a healthy one.
+	retry() {
+		if (!this.out.error.peek()) return;
+		this.retries++;
+		this.out.error.set(undefined);
 	}
 	close() {}
 }
@@ -44,6 +57,7 @@ function setup() {
 	// Each test counts only its own Local's sources and encoders.
 	sources.length = 0;
 	encoders.length = 0;
+	videos.length = 0;
 	broadcasts.length = 0;
 	const bandwidth = new Signal(undefined);
 	const local = new Local({
@@ -126,6 +140,52 @@ test("a dismissed screen picker turns sharing off", async () => {
 		local.close();
 	}
 });
+
+for (const kind of ["camera", "screen"] as const) {
+	test(`a failed ${kind} rendition surfaces and retries on the same source`, async () => {
+		const { local } = setup();
+		const [cameraHd, cameraSd, screenHd, screenSd] = videos;
+		if (!cameraHd || !cameraSd || !screenHd || !screenSd) throw new Error("expected four video encoders");
+		const [hd, sd] = kind === "camera" ? [cameraHd, cameraSd] : [screenHd, screenSd];
+		const other = kind === "camera" ? local.screen : local.camera;
+		const { error, retry } = local[kind];
+		if (!error || !retry) throw new Error("expected an error and a retry");
+		const seen: (string | undefined)[] = [];
+		const dispose = error.subscribe((value) => seen.push(value?.message));
+		try {
+			expect(error).not.toHaveProperty("set");
+			expect(error.peek()).toBeUndefined();
+
+			sd.out.error.set(new Error("no supported codec"));
+			await flush();
+			expect(seen).toEqual(["no supported codec"]);
+			expect(other.error?.peek()).toBeUndefined();
+
+			local[kind].enabled.set(true);
+			const captures = sources.length;
+			retry();
+			await flush();
+			expect(seen).toEqual(["no supported codec", undefined]);
+			expect([hd.retries, sd.retries]).toEqual([0, 1]);
+
+			hd.out.error.set(new Error("GPU encoder failed"));
+			sd.out.error.set(new Error("no supported codec"));
+			await flush();
+			expect(error.peek()?.message).toBe("GPU encoder failed");
+			hd.out.error.set(undefined);
+			await flush();
+			expect(error.peek()?.message).toBe("no supported codec");
+			retry();
+			expect(error.peek()).toBeUndefined();
+			expect([hd.retries, sd.retries]).toEqual([0, 2]);
+			expect(local[kind].enabled.peek()).toBe(true);
+			expect(sources).toHaveLength(captures);
+		} finally {
+			dispose();
+			local.close();
+		}
+	});
+}
 
 test("a read-only switch is refused before anything captures", () => {
 	sources.length = 0;

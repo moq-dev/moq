@@ -278,7 +278,8 @@ enum Presenting<S: Session> {
 /// An Auth Stream the peer opened.
 struct Deciding<S: Session> {
 	writer: Writer<S>,
-	reader: Reader<S>,
+	/// `None` once the peer ended its side of the connection's own, whose grant stands.
+	reader: Option<Reader<S>>,
 	/// The credential it presented, once it has.
 	id: Option<u64>,
 	/// What it was last told.
@@ -306,7 +307,7 @@ impl<S: Session> Streams<S> {
 	pub fn accept(&mut self, (send, recv): BiStreams<S>) {
 		self.deciding.push(Deciding {
 			writer: Writer::<S>::new(send),
-			reader: Reader::<S>::new(recv),
+			reader: Some(Reader::<S>::new(recv)),
 			id: None,
 			sent: None,
 		});
@@ -409,7 +410,13 @@ impl<S: Session> Streams<S> {
 								(Verdict::Refused(Refusal::new(CloseCode(code), reason)), true)
 							}
 							None => {
-								let refusal = Refusal::new(CloseCode::NOT_SUPPORTED, "no answer");
+								// A refusal is the last word, so an answer already in is a grant.
+								let answered =
+									(state.read().auth.asking.get(id)).is_some_and(|asking| asking.verdict.is_some());
+								let refusal = match answered {
+									true => Refusal::new(CloseCode::UNAUTHORIZED, "ended"),
+									false => Refusal::new(CloseCode::NOT_SUPPORTED, "no answer"),
+								};
 								(Verdict::Refused(refusal), true)
 							}
 						};
@@ -485,7 +492,10 @@ impl<S: Session> Deciding<S> {
 		presented: &mut Vec<Auth>,
 		waiter: &kio::Waiter,
 	) -> Result<Poll<()>, Error> {
-		while let Poll::Ready(recv) = self.reader.poll_message::<wire::Auth>(waiter) {
+		while let Some(reader) = &mut self.reader {
+			let Poll::Ready(recv) = reader.poll_message::<wire::Auth>(waiter) else {
+				return Ok(Poll::Pending);
+			};
 			match (recv.optional()?, self.id) {
 				(Some(_), Some(_)) => return Err(violation("a second AUTH on one stream")),
 				(Some(wire::Auth { credential: None }), None) => self.id = Some(CONNECTION),
@@ -508,6 +518,8 @@ impl<S: Session> Deciding<S> {
 						},
 					});
 				}
+				// The connection's own keeps its grant, and this side open to say how that changes.
+				(None, Some(CONNECTION)) => self.reader = None,
 				// Withdrawn.
 				(None, _) => {
 					self.writer.finish();
@@ -515,7 +527,8 @@ impl<S: Session> Deciding<S> {
 				}
 			}
 		}
-		Ok(Poll::Pending)
+		// Nobody hears of the grant any more once the peer stops this side too.
+		Ok(self.writer.poll_stopped(waiter).map(drop))
 	}
 
 	/// Tell the peer what its credential earns. Ready once there is no more to tell.

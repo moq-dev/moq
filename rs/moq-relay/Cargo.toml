@@ -58,7 +58,8 @@ kixel-net = { workspace = true, features = ["async"] }
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
 moq-net = { workspace = true, features = ["_loopback"] }
-moq-stats = { workspace = true, features = ["async"] }
+# `_relay` for `Publisher::hold`, which a relay beside the one it replaces takes.
+moq-stats = { workspace = true, features = ["_relay", "async"] }
 # `_relay` offers the lite-07 `ietf` extension on the relay's own links.
 moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.

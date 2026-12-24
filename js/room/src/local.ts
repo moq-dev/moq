@@ -6,7 +6,16 @@
 
 import type * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
-import { Effect, type Getter, type GetterInit, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import {
+	Derived,
+	Effect,
+	type Getter,
+	type GetterInit,
+	getter,
+	type Inputs,
+	type Readonlys,
+	Signal,
+} from "@moq/signals";
 import { publishScreen } from "./flow.ts";
 import { type Preview, serve, type UserProps, userFields } from "./metadata.ts";
 import { broadcastPath, KIND } from "./path.ts";
@@ -306,7 +315,13 @@ export class Local {
 		});
 		this.#signals.cleanup(() => screenAudio.close());
 
-		this.camera = { enabled: cameraEnabled, source: webcam, capture: cameraCapture, broadcast: cameraBroadcast };
+		this.camera = {
+			enabled: cameraEnabled,
+			source: webcam,
+			capture: cameraCapture,
+			broadcast: cameraBroadcast,
+			...recovery(cameraHd, cameraSd),
+		};
 		this.microphone = {
 			enabled: microphoneEnabled,
 			source: mic,
@@ -320,6 +335,7 @@ export class Local {
 			capture: screenCapture,
 			broadcast: screenBroadcast,
 			audio: { root: screenAudioCapture.out.root, config: screenAudio.config },
+			...recovery(screenHd, screenSd),
 		};
 
 		this.#signals.run((effect) => {
@@ -355,6 +371,17 @@ export class Local {
 	}
 }
 
+// The first failure across a source's renditions, and a retry that leaves the healthy ones alone.
+function recovery(hd: Publish.Video.Encoder, sd: Publish.Video.Encoder) {
+	return {
+		error: new Derived([hd.out.error, sd.out.error], (hd, sd) => hd ?? sd),
+		retry: () => {
+			hd.retry();
+			sd.retry();
+		},
+	};
+}
+
 // A switch as a writable Signal. A read-only readable, as this once accepted, would be stored as the
 // value and read as truthy, so it is refused before anything captures or announces.
 function knob(name: string, value: boolean | Signal<boolean> | undefined): Signal<boolean> {
@@ -375,6 +402,16 @@ export namespace Local {
 		readonly capture: Publish.Video.Capture;
 		/** Camera+mic broadcast at `{identity}/camera.hang`. */
 		readonly broadcast: Publish.Broadcast;
+		/**
+		 * The first failure among the camera renditions, which can stop encoding while the device stays live.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		readonly error?: Getter<Error | undefined>;
+		/**
+		 * Retry the failed camera renditions on the same device, leaving healthy ones alone.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		retry?(): void;
 	}
 
 	/** The microphone: its switch, device, and gain. It publishes on the camera's broadcast. */
@@ -408,5 +445,15 @@ export namespace Local {
 			/** The share audio encoder's codec and join; see {@link Publish.Audio.Encoder.config}. */
 			readonly config: Signal<Publish.Audio.Config | undefined>;
 		};
+		/**
+		 * The first failure among the screen renditions, which can stop encoding while the share stays live.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		readonly error?: Getter<Error | undefined>;
+		/**
+		 * Retry the failed screen renditions on the same share, leaving healthy ones alone.
+		 * Always set on {@link Local}; optional for existing implementations.
+		 */
+		retry?(): void;
 	}
 }

@@ -4819,10 +4819,10 @@ impl Resolve {
 		waiter: &kio::Waiter,
 		publisher: &Publisher,
 		stream: &mut Stream<Transport, Version>,
-		selected: Option<&crate::broadcast::Consumer>,
+		selected: Option<crate::broadcast::Consumer>,
 	) -> Poll<Result<Option<crate::broadcast::Consumer>, Error>> {
 		if let Some(broadcast) = selected {
-			return Poll::Ready(Ok(Some(broadcast.clone())));
+			return Poll::Ready(Ok(Some(broadcast)));
 		}
 		let origin = wait!(Origin => match publisher.poll_withdrawn(&mut self.session, stream, self.fin_cancels, waiter) {
 			Poll::Ready(()) => Poll::Ready(None),

@@ -412,6 +412,75 @@ async fn explicit_auth_server_refusal_counts_once() {
 	server.await.unwrap();
 }
 
+/// `moq auth serve` at its cap: every transport reports the limit rather than a bad credential, and
+/// the refusals count apart.
+#[tokio::test]
+async fn a_session_limit_is_refused_as_too_many_requests() {
+	// The auth server bounds its grants by the wall clock, over real sockets.
+	kio::clock::host_time();
+	let mut policy = moq_auth::serve::Policy::default();
+	policy.public.subscribe = moq_auth::Prefixes::all();
+	policy.limits.remote = Some(1);
+	policy.revalidate = Some(Duration::from_secs(60));
+	policy.expires = Some(Duration::from_secs(3600));
+	let server = moq_auth::serve::Server::new(policy).unwrap();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let auth_url = format!("http://{}/", listener.local_addr().unwrap());
+	let mut tasks = tokio::task::JoinSet::new();
+	tasks.spawn(async move { axum::serve(listener, server.router()).await });
+
+	let dir = tempfile::tempdir().unwrap();
+	let mut config = config(dir.path(), true);
+	config.auth.url = Some(auth_url.parse().unwrap());
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
+	let relay = start(config).await;
+	let dial = async |url: String| {
+		let client = client().with_subscriber(moq_tokio::origin::spawn());
+		let connecting = client.with_reconnect(false).connect(url.parse::<url::Url>().unwrap());
+		kio::clock::timeout(TIMEOUT, connecting).await.expect("connect timeout")
+	};
+	// Holds the address's only place.
+	let _admitted = dial(format!("https://{}/room", relay.quic)).await.unwrap();
+
+	for url in [
+		format!("https://{}/room", relay.quic),
+		format!("ws://{}/room", relay.http),
+	] {
+		// A client may finish connecting before the relay's verdict lands.
+		let error = match dial(url.clone()).await {
+			Ok(session) => kio::clock::timeout(TIMEOUT, session.closed())
+				.await
+				.expect("the relay kept a session past the limit")
+				.expect_err("the refusal ended the session cleanly"),
+			Err(error) => error,
+		};
+		assert!(
+			matches!(
+				error,
+				moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::TooManyRequests))
+			),
+			"{url}: {error:?}"
+		);
+		assert!(!error.is_auth(), "{url}: a limit is no fault of the credential");
+	}
+	for path in ["announced/room", "fetch/room/video"] {
+		let response = reqwest::get(format!("http://{}/{path}", relay.http)).await.unwrap();
+		assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS, "{path}");
+	}
+
+	assert_eq!(relay.refused("limit").await, 4);
+	assert_eq!(relay.refused("refused").await, 0);
+	let refused: u64 = relay
+		.stats
+		.snapshot()
+		.sessions()
+		.iter()
+		.map(|(_, presence)| presence.sessions_refused.limit)
+		.sum();
+	assert_eq!(refused, 4);
+	relay.stop().await;
+}
+
 #[tokio::test]
 async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 	let keys = tempfile::tempdir().unwrap();

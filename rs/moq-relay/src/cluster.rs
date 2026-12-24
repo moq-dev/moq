@@ -1450,10 +1450,11 @@ pub struct Options {
 	/// Stats publishing on the cluster's origin. Disabled by default.
 	pub stats: crate::stats::Config,
 
-	/// Holds the stats publisher back until this resolves, or its sender drops, so a
-	/// relay serving beside the one it replaces announces the node's broadcast only once
-	/// that one is gone. `None` publishes from the start. Counters still accumulate
-	/// meanwhile, and the first publish carries them.
+	/// Holds the stats broadcasts unannounced until this resolves, or its sender drops, so
+	/// a relay serving beside the one it replaces announces the node's broadcast only once
+	/// that one is gone. `None` announces from the start. Counters are still drained
+	/// meanwhile, and the first announced totals carry them; a bucket that empties leaves
+	/// after its [`linger`](crate::stats::Config::linger) as it does once announced.
 	pub stats_hold: Option<tokio::sync::oneshot::Receiver<()>>,
 
 	/// The relay's drain, which every peer link this cluster dialed joins: once it
@@ -2464,16 +2465,23 @@ impl Cluster {
 		let (stats_producer, publisher) = stats.build(origin.clone())?;
 		let stats_producer = Arc::new(stats_producer);
 		let shutdown = shutdown.unwrap_or_else(crate::shutdown::Observer::disabled);
-		if let Some(publisher) = publisher {
+		if let Some(mut publisher) = publisher {
 			let producer = Arc::downgrade(&stats_producer);
 			let accepted_left = shutdown.clone().accepted_left();
+			let held = stats_hold.map(|release| (publisher.hold(), release));
 			work.push(Child::new("stats publisher", async move {
 				let mut publishing = std::pin::pin!(async move {
-					if let Some(hold) = stats_hold {
-						// A dropped sender releases it as well as a send.
-						let _ = hold.await;
+					// Runs from the start even while held: the publisher is what prunes the registry.
+					let mut running = std::pin::pin!(publisher.run());
+					if let Some((hold, release)) = held {
+						tokio::select! {
+							biased;
+							() = &mut running => return,
+							// A dropped sender releases it as well as a send.
+							_ = release => drop(hold),
+						}
 					}
-					publisher.run().await;
+					running.await;
 				});
 				tokio::select! {
 					biased;
@@ -4540,6 +4548,43 @@ mod tests {
 		drop(driver);
 		assert!(broadcast.is_closed(), "dropping the driver stopped the publisher");
 		drop(cluster);
+	}
+
+	/// A relay serving beside its predecessor drains its registry from the start, so a row that
+	/// ended is pruned, and announces the node's stats only once released.
+	#[kio::test]
+	async fn held_stats_drain_before_they_are_announced() {
+		let (release, hold) = tokio::sync::oneshot::channel();
+		let mut options = with_stats();
+		options.stats_hold = Some(hold);
+		let (cluster, driver) = Cluster::new(options).unwrap();
+		let check = async {
+			let ingress = cluster.origin.clone().with_stats(
+				cluster
+					.stats
+					.tier(Tier::default())
+					.session(moq_net::stats::SessionInfo::new(Path::empty())),
+			);
+			drop(ingress.route("room", moq_net::origin::RouteOptions::default()).unwrap());
+			kio::clock::sleep(Duration::from_secs(3)).await;
+			let mut report = moq_net::stats::Report::default();
+			cluster.stats.report(&mut report, kio::clock::now());
+			assert!(report.traffic.is_empty(), "nothing drained the registry while held");
+
+			let path = Path::from_static(".stats/node");
+			let consumer = cluster.origin.consume();
+			let mut node = consumer.follow(&path, None).unwrap();
+			assert!(
+				futures::FutureExt::now_or_never(node.available()).is_none(),
+				"announced while held"
+			);
+			release.send(()).unwrap();
+			node.available().await.unwrap().unwrap();
+		};
+		let futures::future::Either::Right(_) = futures::future::select(Box::pin(driver.run()), Box::pin(check)).await
+		else {
+			panic!("the driver stopped before publishing stats");
+		};
 	}
 
 	/// Only cluster peers publish under the stats prefix: a client grant of everything

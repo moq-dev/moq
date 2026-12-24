@@ -52,13 +52,12 @@ capture = [
 # building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
-# feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
-# libloading probe for NVDEC's) and one code path: NVDEC hands NVENC a
-# CUDA frame to encode in place, so splitting them saves no build and costs the
-# zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
-# this on still links GPU-less and starts driverless, falling back to the next
-# encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+# feature because they are one dependency stack (cudarc + kodecs-nvenc) and one
+# code path: NVDEC hands NVENC a CUDA frame to encode in place, so splitting them
+# saves no build and costs the zero-copy transcode path. Everything is dlopen'd at
+# runtime, so a build with this on still links GPU-less and starts driverless,
+# falling back to the next encoder or decoder.
+nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc"]
 # Vulkan Video encoding of external images on Linux. Opt in to compile the
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
@@ -88,10 +87,10 @@ vaapi = ["dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
 # equivalent block on Rockchip / Amlogic / Allwinner / Exynos), and an NVIDIA
-# Jetson's through the `libnvv4l2` its board support ships, dlopen'd at runtime
-# so nothing links it. One feature
-# because they are one dependency and one code path: both drive the same device
-# node through `src/v4l2.rs`, so splitting them would save no build. Both have
+# Jetson's H.264, H.265 and AV1 through the `libnvv4l2` its board support ships,
+# dlopen'd at runtime so nothing links it. One feature because they are one
+# dependency: the encoder and decoder of a kernel node share `kodecs_v4l::m2m`,
+# and a Jetson's share `src/device/v4l2/jetson.rs`. Both kernel codecs have
 # run on a Raspberry Pi 4 (bcm2835-codec, Raspberry Pi OS Bookworm): the encoder
 # on `/dev/video11` produced Constrained Baseline 640x360 that plays back
 # correctly, and the decoder played a 640x360 stream for a minute without a
@@ -254,9 +253,7 @@ kodecs-nvenc = { workspace = true, optional = true }
 # codecs. A fork of `v4l` (moq-dev/kodecs) with the videodev2.h
 # bindings checked in, so the build needs no libclang or kernel headers. It
 # streams MMAP buffers; MJPEG cameras are decoded with the pure-Rust `zune-jpeg`
-# (no libjpeg/IJG). The codec backends use its raw layer (`kodecs_v4l::sys` for the
-# videodev2.h structs, `kodecs_v4l::v4l2::vidioc` for the request codes) rather
-# than a second V4L2 crate, so no ioctl struct is hand-rolled.
+# (no libjpeg/IJG). Its safe API covers every ioctl either half needs.
 kodecs-v4l = { workspace = true, optional = true }
 # Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
 # default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
@@ -265,14 +262,14 @@ kodecs-v4l = { workspace = true, optional = true }
 # selection then falls back to the next candidate instead of failing at load,
 # matching the NVENC and NVDEC backends.
 kodecs-vaapi = { workspace = true, optional = true }
-# Mapping a linear DMA-BUF for the universal CPU I420 fallback, and the V4L2 M2M
-# codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
-# an honest error instead of treating tiled memory as rows.
+# Mapping a linear DMA-BUF for the universal CPU I420 fallback. Non-linear
+# modifiers stay GPU-only and return an honest error instead of treating tiled
+# memory as rows.
 libc = { workspace = true }
-# Probe for libcuda before NVDEC calls cudarc, which panics if it is absent.
-# Lets a GPU-less host fall back to the next decoder instead of crashing.
+# Loads a Jetson's `libnvv4l2` and surface libraries for `v4l2`, which no crate wraps.
 libloading = { workspace = true, optional = true }
-# Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
+# Architecture-correct request values for DMA_BUF_IOCTL_SYNC and for the V4L2 calls
+# a Jetson takes through `libnvv4l2`.
 linux-raw-sys = { workspace = true }
 naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the

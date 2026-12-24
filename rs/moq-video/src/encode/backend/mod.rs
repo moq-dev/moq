@@ -108,7 +108,7 @@ pub(crate) trait Backend {
 			feature = "openh264",
 			feature = "kodecs-h264-encode",
 			apple,
-			all(target_os = "linux", feature = "vaapi")
+			all(target_os = "linux", any(feature = "vaapi", feature = "v4l2"))
 		)
 	))]
 	fn receive_all(&mut self) -> Result<Vec<Encoded>, Error> {
@@ -414,7 +414,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: v4l2::NAME,
 		codecs: &[Codec::H264, Codec::H265],
-		open: v4l2::V4l2::open,
+		open: v4l2::open,
 		below: unknown_minimum,
 		cuts: v4l2::always_cuts,
 		drives: Drives::Video,
@@ -1266,11 +1266,12 @@ mod tests {
 			};
 			let honors = open(&named).map_or(true, |encoder| encoder.can_cut());
 			assert_eq!(always_cuts(codec, &Choice::Auto, &Device::Auto), honors, "{codec:?}");
+			// V4L2 is passed over, which leaves nothing to open where it is the only encoder.
 			let render = Device::Render("/dev/dri/renderD128".into());
-			assert!(
-				always_cuts(codec, &Choice::Auto, &render),
-				"{codec:?}: V4L2 is passed over"
-			);
+			let others = attempts(codec, &Choice::Auto)
+				.iter()
+				.any(|attempt| attempt.candidate.name != v4l2::NAME);
+			assert_eq!(always_cuts(codec, &Choice::Auto, &render), others, "{codec:?}");
 		}
 	}
 

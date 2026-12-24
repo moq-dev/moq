@@ -15908,9 +15908,9 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.3.3";
+        version = "0.4.0";
         edition = "2021";
-        sha256 = "0g20q358l68zcgr96fi290xcm851f61krl0byyw0rjyb67krak6z";
+        sha256 = "16xys05nrmyafyhkawlzf84qpm3vzylpq6lxz33c9rlgf5w2dbfd";
         libName = "kodecs_v4l";
         dependencies = [
           {
@@ -20810,7 +20810,10 @@ rec {
           {
             name = "moq-stats";
             packageId = "moq-stats";
-            features = [ "async" ];
+            features = [
+              "_relay"
+              "async"
+            ];
           }
           {
             name = "moq-tokio";
@@ -21719,7 +21722,10 @@ rec {
           {
             name = "moq-stats";
             packageId = "moq-stats";
-            features = [ "async" ];
+            features = [
+              "_relay"
+              "async"
+            ];
           }
           {
             name = "swole";
@@ -21745,6 +21751,7 @@ rec {
           "bench" = [ "moq-net/_fuzz" ];
         };
         resolvedDefaultFeatures = [
+          "_relay"
           "async"
           "bench"
           "default"
@@ -23046,7 +23053,6 @@ rec {
             "dep:ash"
             "dep:cudarc"
             "dep:kodecs-nvenc"
-            "dep:libloading"
           ];
           "openh264" = [
             "dep:openh264"

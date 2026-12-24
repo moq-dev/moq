@@ -12,7 +12,7 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12148](https://g
 
 H.264, H.265 and AV1 decode, VIC scaling in NVMM, and H.264 and H.265 encode landed in [moq-dev/moq#12900](https://github.com/moq-dev/moq/pull/12900). `Codec::Av1` landed with the VA-API encoder.
 
-- Add the AV1 output format and controls to `rs/moq-video/src/encode/backend/v4l2.rs`, with a round trip in `a_jetson_round_trips_each_codec`.
+- Add the AV1 output format and controls to the Jetson encoder, `rs/moq-video/src/encode/backend/v4l2/jetson.rs`, with a round trip in `a_jetson_round_trips_each_codec`. The kernel encoder beside it stays H.264 only.
 - `libnvv4l2` runs only on a board. `bgreenway` has run the backend's tests on an Orin NX (JetPack 7) and can be asked on the pull request.
 
 Public API: none (reuses `Backend::Named("v4l2")` and `Codec::Av1`). Wire: none.
@@ -29,5 +29,4 @@ Public API: none (reuses `Backend::Named("v4l2")` and `Codec::Av1`). Wire: none.
 
 - [AV1 hardware encoding](/quest/parked/av1-encode/README.md) - the other AV1 encoders
 - [CLI packaging](/quest/parked/cli-packaging.md) - board hardware notes in `doc/bin/cli.md`
-- [Adopt kodecs-v4l's safe listing, capture, and M2M codec APIs](/quest/0.22.x/kodecs-apis/v4l2.md) - moves the kernel V4L2 codecs out of `rs/moq-video/src/v4l2.rs`, keeping the Jetson layer
 - [Verify V4L2 M2M codecs on a Pi 4](/quest/parked/v4l2-m2m-device.md) - standard kernel V4L2 M2M path

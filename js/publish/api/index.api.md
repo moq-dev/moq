@@ -423,6 +423,7 @@ export namespace Video {
 		readonly in: Readonlys<Video.EncoderInput>;
 		readonly name: string;
 		readonly out: Readonlys<Video.EncoderOutput>;
+		retry(): void;
 	}
 	export type EncoderInput = {
 		bandwidth: Getter<Bandwidth.Handle | undefined>;

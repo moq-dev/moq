@@ -236,6 +236,7 @@ impl Producer {
 			linger,
 			interval,
 			roots,
+			hold: None,
 		};
 		let publisher = Publisher(Run::Idle(Box::new(task), finished.consume(), tracing::Span::current()));
 		let producer = Self {
@@ -285,9 +286,17 @@ impl Producer {
 #[must_use = "nothing is published until the publisher runs"]
 pub struct Publisher(Run);
 
+/// Keeps a [`Publisher`]'s broadcasts unannounced until it drops. See [`Publisher::hold`].
+#[cfg(feature = "_relay")]
+#[must_use = "dropping the hold announces the broadcasts"]
+pub struct Hold {
+	/// Closes on drop, which is the release.
+	_held: kio::Producer<()>,
+}
+
 /// Where a [`Publisher`] is in its run.
 enum Run {
-	/// Not polled yet: announces on the first poll.
+	/// Not polled yet: announces on the first poll, unless held.
 	Idle(Box<Task>, kio::Consumer<bool>, tracing::Span),
 	Running(Box<Running>),
 	Done,
@@ -303,6 +312,21 @@ struct Running {
 }
 
 impl Publisher {
+	/// Announce nothing until the returned [`Hold`] drops. Taken before the first poll; a running
+	/// publisher has already announced.
+	///
+	/// The registry is drained from the first poll all the same, so entries that end meanwhile
+	/// are pruned, and the counters announced at the release include them. A producer that
+	/// finishes while held announces nothing.
+	#[cfg(feature = "_relay")]
+	pub fn hold(&mut self) -> Hold {
+		let held = kio::Producer::new(());
+		if let Run::Idle(task, ..) = &mut self.0 {
+			task.hold = Some(held.consume());
+		}
+		Hold { _held: held }
+	}
+
 	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	///
 	/// The broadcast is announced on the first poll and ends when this resolves or
@@ -336,8 +360,8 @@ impl Publisher {
 }
 
 impl Running {
-	/// Announce the stats broadcast, unless the producer already finished, every
-	/// [`Producer`] clone is gone, or the origin refused it.
+	/// Announce the stats broadcast, or only create it while held, unless the producer already
+	/// finished, every [`Producer`] clone is gone, or the origin refused it.
 	fn start(task: Task, finished: kio::Consumer<bool>, span: tracing::Span) -> Option<Self> {
 		// A publisher first run after its producer ended announces nothing, so it
 		// cannot replace a newer producer's broadcast on the same path.
@@ -370,6 +394,9 @@ impl Running {
 			});
 			// Closing without a finish leaves the exit to the next tick.
 			let finished = matches!(finished, Poll::Ready(Ok(())));
+			if !finished && self.drain.poll_release(waiter).is_err() {
+				return Poll::Ready(());
+			}
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
 			let tick = self.ticker.poll_tick(&mut waiter.context());
@@ -405,6 +432,8 @@ struct Task {
 	linger: Duration,
 	interval: Duration,
 	roots: bool,
+	/// Every broadcast stays unannounced until this closes. `None` once it has, or if never held.
+	hold: Option<kio::Consumer<()>>,
 }
 
 /// The publish task's state, kept across drains so a steady-state drain
@@ -459,8 +488,8 @@ fn unix_millis(at: kio::clock::Wall) -> u64 {
 }
 
 impl Drain {
-	/// Announce the node's broadcast, which lives for the producer's life;
-	/// `None` if the origin refused it.
+	/// Announce the node's broadcast, or only create it while held, which lives for the
+	/// producer's life; `None` if the origin refused it.
 	fn new(task: Task) -> Option<Self> {
 		let advertised = advertised_path(&task.prefix, task.node.as_ref())
 			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
@@ -477,6 +506,21 @@ impl Drain {
 			base: (now, since_epoch(now)),
 			last: None,
 		})
+	}
+
+	/// Announce every broadcast once the hold releases, each carrying the counters drained
+	/// meanwhile. Fails if the origin refused the node's.
+	fn poll_release(&mut self, waiter: &kio::Waiter) -> Result<(), moq_net::Error> {
+		match &self.task.hold {
+			Some(hold) if hold.poll_closed(waiter).is_ready() => self.task.hold = None,
+			_ => return Ok(()),
+		}
+		self.node.announce()?;
+		for view in self.roots.values_mut() {
+			// A refused view stays without a broadcast, as one refused at creation does.
+			view.node.take_if(|node| node.announce().is_err());
+		}
+		Ok(())
 	}
 
 	/// Stamp a drain at `at`, with the interval it falls in.
@@ -596,7 +640,8 @@ impl Drain {
 		self.node.serve_requests(&self.report, self.tick, stamp);
 		let linger = self.task.linger;
 		// Dropping a view's publisher ends its broadcast.
-		self.roots.retain(|_, view| !view.retired(stamp.at, linger));
+		let held = self.task.hold.is_some();
+		self.roots.retain(|_, view| !view.retired(stamp.at, linger, held));
 		for view in self.roots.values_mut() {
 			if let Some(node) = &mut view.node {
 				node.flush(self.tick, stamp, view.depth, linger);
@@ -926,7 +971,7 @@ struct RootView {
 }
 
 impl RootView {
-	/// Announce `root`'s view at `<root prefix>/node/<node>`.
+	/// Announce `root`'s view at `<root prefix>/node/<node>`, or only create it while held.
 	fn create(task: &Task, root: &Path) -> Self {
 		let node = crate::root_prefix(&task.prefix, root)
 			.and_then(|prefix| advertised_path(&prefix, task.node.as_ref()))
@@ -961,13 +1006,14 @@ impl RootView {
 
 	/// Whether this drain left the root without a session and the view without a reader, or
 	/// without a session for at least `linger`: the linger keeps a reader's view across a gap
-	/// in sessions, and an unread one has nobody to keep it for.
-	fn retired(&mut self, now: Instant, linger: Duration) -> bool {
+	/// in sessions, and an unread one has nobody to keep it for. Nobody can read a `held` view
+	/// yet, so it lingers for whoever does once it is announced.
+	fn retired(&mut self, now: Instant, linger: Duration, held: bool) -> bool {
 		if self.live {
 			self.empty_since = None;
 			return false;
 		}
-		if !self.node.as_ref().is_some_and(NodePublisher::wanted) {
+		if !held && !self.node.as_ref().is_some_and(NodePublisher::wanted) {
 			return true;
 		}
 		let since = *self.empty_since.get_or_insert(now);
@@ -988,11 +1034,11 @@ struct OutcomeTrack {
 impl OutcomeTrack {
 	fn publish(&mut self, waiter: &kio::Waiter, boundary: bool) -> moq_json::Result<()> {
 		while let Poll::Ready(event) = self.receiver.poll_next(waiter) {
-			self.write(&event)?;
+			self.write(event)?;
 		}
 		if boundary {
 			if let Some(summary) = self.receiver.flush() {
-				self.write(&summary)?;
+				self.write(summary)?;
 			}
 			if let Some(group) = self.group.take() {
 				group.finish()?;
@@ -1001,8 +1047,17 @@ impl OutcomeTrack {
 		Ok(())
 	}
 
-	fn write(&mut self, event: &crate::Outcome) -> moq_json::Result<()> {
-		let payload = moq_json::stream::Encoder::new(Default::default()).encode(event)?;
+	fn write(&mut self, mut event: crate::Outcome) -> moq_json::Result<()> {
+		use moq_net::stats::RefusalKind;
+		// TEMPORARY MIGRATION: moq-stats and @moq/stats readers up to 0.22.4 fail on a reason they do
+		// not know, so a record spells `limit` as `refused`; counters and summaries carry `limit`.
+		// Delete in 0.23 (quest/0.23/auth-limit-refusal-023.md).
+		if let crate::Outcome::Refused { reason, .. } = &mut event
+			&& *reason == RefusalKind::Limit
+		{
+			*reason = RefusalKind::Refused;
+		}
+		let payload = moq_json::stream::Encoder::new(Default::default()).encode(&event)?;
 		let frame = moq_net::frame::Frame::new(self.at, payload);
 		if let Some(group) = &mut self.group {
 			group.write_frame(frame)?;
@@ -1606,20 +1661,24 @@ fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 }
 
 impl NodePublisher {
-	/// Announce a broadcast at `advertised` with its totals track and, at depth 0,
-	/// the one bucket's track, which are both listed for the publisher's life and exist
-	/// when `serve` says.
+	/// Announce a broadcast at `advertised`, or only create it while `task` is held, with its
+	/// totals track and, at depth 0, the one bucket's track, which are both listed for the
+	/// publisher's life and exist when `serve` says.
 	fn create(task: &Task, advertised: &Path, serve: Serve) -> Option<Self> {
 		// A fresh identity per announcement: a restart is a new broadcast, so no relay
 		// resumes it from groups cached under the old one.
-		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
+		let options = match task.hold {
+			Some(_) => origin::RouteOptions::hidden(),
+			None => origin::RouteOptions::default(),
+		};
+		let route = match task.origin.route(advertised, options) {
 			Ok(route) => route,
 			Err(err) => {
 				tracing::warn!(advertised = ?advertised.as_str(), ?err, "stats: origin rejected stats broadcast");
 				return None;
 			}
 		};
-		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
+		tracing::debug!(advertised = %advertised, held = task.hold.is_some(), "stats: publishing broadcast");
 
 		let dynamic = route.broadcast().requests();
 		let name = TOTALS_TRACK;
@@ -1672,6 +1731,13 @@ impl NodePublisher {
 			buckets,
 			retired: HashMap::new(),
 		})
+	}
+
+	/// Make a broadcast created while held visible.
+	fn announce(&self) -> Result<(), moq_net::Error> {
+		self.route
+			.announce()
+			.inspect_err(|err| tracing::warn!(?err, "stats: origin rejected stats broadcast"))
 	}
 
 	/// Whether anyone reads the broadcast: one of its tracks, or its listing, as a reader
@@ -2065,6 +2131,7 @@ pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 #[cfg(test)]
 mod tests {
 	mod finish;
+	mod hold;
 	mod path_lifetime;
 	mod root_views;
 
@@ -2294,6 +2361,7 @@ mod tests {
 				// Hundreds of drains, each an interval apart, stay inside the relays' cache.
 				interval: Duration::from_millis(10),
 				roots: false,
+				hold: None,
 			})
 			.unwrap();
 			let (middle, middle_cache) = relay();
@@ -2852,6 +2920,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval,
 			roots: false,
+			hold: None,
 		})
 		.unwrap();
 		let start = kio::clock::now();
@@ -3514,6 +3583,67 @@ mod tests {
 		assert_eq!(reader.next().await.unwrap(), None);
 	}
 
+	/// Released readers fail on a record reason they do not know, so a record spells `limit` as
+	/// `refused` until 0.23, while every counter names it.
+	#[tokio::test(start_paused = true)]
+	async fn limit_refusals_keep_released_record_readers_working() {
+		use moq_net::stats::{Outcome, Refusal, RefusalKind};
+		let (producer, origin) = test_producer(None);
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let label = Path::from_static("acme");
+		let consumer = crate::Consumer::new(broadcast.clone());
+		let mut reader = consumer.outcomes(&label).unwrap();
+		let mut totals = consumer.totals().unwrap();
+		let mut presence = hold_presence(&broadcast, "acme").await;
+		let mut local = producer.registry().outcomes(&label).unwrap();
+		let handle = producer.registry().tier(Tier::default());
+		for _ in 0..40 {
+			handle.refuse(Refusal::new(&label, RefusalKind::Limit));
+		}
+		assert!(matches!(
+			local.next().await,
+			Outcome::Refused {
+				reason: RefusalKind::Limit,
+				..
+			}
+		));
+		for _ in 0..32 {
+			let event = reader.next().await.unwrap().unwrap();
+			assert!(
+				matches!(
+					event,
+					Outcome::Refused {
+						reason: RefusalKind::Refused,
+						..
+					}
+				),
+				"{event:?}"
+			);
+		}
+		drive_tick().await;
+		let Some(Outcome::Summary { refused, .. }) = reader.next().await.unwrap() else {
+			panic!("expected overflow")
+		};
+		assert_eq!((refused.limit, refused.refused), (8, 0));
+
+		let mut last = None;
+		while let Some(frame) = try_presence(&mut presence) {
+			last = Some(frame);
+		}
+		let counts = last.expect("a presence frame")[""].sessions_refused;
+		assert_eq!((counts.limit, counts.refused), (40, 0));
+		loop {
+			let frame = totals.next().await.unwrap().expect("a totals frame");
+			let Some(total) = frame.get("") else { continue };
+			let counts = total.sessions.sessions_refused;
+			assert_eq!(counts.refused, 0);
+			if counts.limit == 40 {
+				break;
+			}
+		}
+	}
+
 	/// A held presence track is cumulative from when it was first held: it
 	/// starts at the label's current counters, keeps a session that ended and
 	/// was pruned, and continues across the label's return.
@@ -3590,6 +3720,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval: Duration::from_secs(1),
 			roots: false,
+			hold: None,
 		})
 		.expect("drain");
 		let mut tick = || {
@@ -3895,6 +4026,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval: Duration::from_secs(1),
 			roots: false,
+			hold: None,
 		})
 		.expect("drain");
 		let mut tick = || {
@@ -4131,6 +4263,7 @@ mod tests {
 					linger: DEFAULT_LINGER,
 					interval: Duration::from_secs(1),
 					roots: false,
+					hold: None,
 				})
 				.expect("drain");
 
@@ -4237,6 +4370,7 @@ mod tests {
 			linger: Duration::from_secs(10),
 			interval: Duration::from_secs(1),
 			roots: false,
+			hold: None,
 		})
 		.unwrap();
 		let (edge, _cache) = relay();
@@ -4414,6 +4548,7 @@ mod tests {
 			linger: Duration::ZERO,
 			interval: Duration::from_secs(1),
 			roots: false,
+			hold: None,
 		})
 		.unwrap();
 		let stats = crate::Consumer::new(drain.node.route.broadcast().consume());

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Surface;
 
 /// The engine test's picture decodes on a conforming decoder, and a decoder that takes it without
 /// giving a picture back, as a Jetson's does where a container leaves the engines out, fails.
@@ -9,7 +10,7 @@ fn only_a_decoder_that_gives_the_picture_back_answers() {
 			backend: Choice::Named(name.to_owned()),
 			..Config::new()
 		};
-		super::super::open(&Codec::H264.into(), &config).expect("open")
+		super::super::super::open(&Codec::H264.into(), &config).expect("open")
 	};
 	answers(open("kodecs-h264").as_mut()).expect("a software decoder answers");
 
@@ -19,7 +20,7 @@ fn only_a_decoder_that_gives_the_picture_back_answers() {
 			Ok(())
 		}
 
-		fn receive(&mut self) -> Result<Option<super::super::Picture>, Error> {
+		fn receive(&mut self) -> Result<Option<Picture>, Error> {
 			Ok(None)
 		}
 
@@ -38,11 +39,11 @@ fn only_a_decoder_that_gives_the_picture_back_answers() {
 /// selection does not report a fault where NVDEC refused the stream too.
 #[test]
 fn a_host_without_a_node_refuses_the_stream() {
-	if v4l2::jetson() {
+	if DECODER.node(None).is_some() {
 		return;
 	}
 	for codec in [Codec::H265, Codec::Av1] {
-		match V4l2::open(&codec.into(), &Config::new()) {
+		match super::super::open(&codec.into(), &Config::new()) {
 			Ok(_) => eprintln!("skipping {codec:?}: this host decodes it"),
 			Err(err) => assert!(matches!(err, Error::UnsupportedCodec(_)), "{codec:?}: {err:?}"),
 		}
@@ -55,7 +56,7 @@ fn a_host_without_a_node_refuses_the_stream() {
 fn a_jetson_decodes_a_4k_keyframe_over_a_megabyte() {
 	use crate::encode::{self, Encoder};
 
-	if !v4l2::jetson_codecs() {
+	if !v4l2::jetson::present() {
 		return;
 	}
 	let size = Size::new(3840, 2160);
@@ -83,7 +84,7 @@ fn a_jetson_decodes_a_4k_keyframe_over_a_megabyte() {
 	encoder.flush().expect("flush");
 	let unit = encoder.receive().expect("receive").expect("a keyframe");
 	assert!(
-		unit.payload.len() > CODED_SIZE as usize,
+		unit.payload.len() > super::super::CODED_SIZE as usize,
 		"the keyframe is only {} bytes",
 		unit.payload.len()
 	);
@@ -92,7 +93,7 @@ fn a_jetson_decodes_a_4k_keyframe_over_a_megabyte() {
 		backend: Choice::Named(NAME.to_owned()),
 		..Config::new()
 	};
-	let mut decoder = V4l2::open(&Codec::H264.into(), &config).expect("open the decoder");
+	let mut decoder = super::super::open(&Codec::H264.into(), &config).expect("open the decoder");
 	decoder.decode(unit.payload, unit.timestamp, true).expect("decode");
 	decoder.flush().expect("flush the decoder");
 	let picture = decoder.receive().expect("receive").expect("a picture");

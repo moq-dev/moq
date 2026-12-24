@@ -1,14 +1,12 @@
-//! Hardware H.264, H.265 and AV1 decode via the V4L2 stateful M2M decoder (Linux).
+//! Hardware H.264 decode via the V4L2 stateful M2M decoder (Linux).
 //!
-//! The mirror of the encode backend, on the same device abstraction and usually
+//! The mirror of the encode backend, on the same `kodecs-v4l` codec API and usually
 //! on a sibling node of the same driver: a Raspberry Pi decodes on
 //! `/dev/video10` and encodes on `/dev/video11`, both `bcm2835-codec`. Behind
-//! the same `v4l2` feature.
+//! the same opt-in `v4l2` feature.
 //!
 //! Access units go in on the OUTPUT queue in decode order and pictures come back
-//! on CAPTURE as CPU [`Surface::I420`](crate::Surface), except a Jetson's under
-//! [`Output::Native`]: those stay in NVMM as [`Surface::DmaBuf`](crate::Surface),
-//! which the VIC scales and the Jetson's encoder takes without the CPU. The driver copies each
+//! on CAPTURE as CPU [`Surface::I420`](crate::Surface). The driver copies each
 //! input buffer's timestamp onto the picture it produced, so presentation times
 //! survive decoder delay without any bookkeeping here.
 //!
@@ -19,8 +17,7 @@
 //! buffering the trait already allows for. The same event later means the stream
 //! changed size, and the CAPTURE queue is torn down and renegotiated.
 //!
-//! H.265 and AV1 open only on a driver that takes them statefully, which today means a Jetson
-//! through `libnvv4l2`. Only stateful: a Raspberry Pi 4's separate HEVC block and
+//! Only H.264, and only stateful. A Raspberry Pi 4's separate HEVC block and
 //! Rockchip's `rkvdec` are *stateless* V4L2 decoders: they take per-slice
 //! parameters through the media request API and expect userspace to have parsed
 //! the bitstream, which is a different interface rather than another format
@@ -34,98 +31,59 @@
 //! cares about delay more than CPU may prefer openh264 there. The ioctl
 //! sequence follows the kernel's stateful decoder documentation and an
 //! implementation that also ran on a Pi Zero 2 W and a Pi 3.
+//!
+//! An NVIDIA Jetson's decoder opens through [`open`] too, but is driven by [`jetson`].
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kodecs_v4l::sys::{V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, V4L2_DEC_CMD_START, V4L2_DEC_CMD_STOP};
+use kodecs_v4l::buffer::Flags;
+use kodecs_v4l::control;
+use kodecs_v4l::m2m::{Capture, Decoder, Dequeue, Format, Layout, Output, Queue, Ready, Rect, Request};
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
-use super::{Backend, Choice, Codec, Config, Stream};
-use crate::v4l2::{self, Dequeue, Device, Dir, Engine, Format, Linear, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Output, Size, Surface};
+use super::{Backend, Codec, Config, Stream};
+use crate::device::v4l2::jetson::DECODER;
+use crate::device::v4l2::{self, Node, Role};
+use crate::{Error, Frame, I420, Size, Surface};
+
+mod jetson;
 
 pub(crate) const NAME: &str = "v4l2";
 
-/// Which node decodes `codec`: one that takes it in, under either name, and gives raw 4:2:0
-/// back, or `None` for a codec no stateful driver here takes.
-fn role(codec: Codec) -> Option<Role> {
-	let input: &'static [u32] = match codec {
-		Codec::H264 => &[v4l2::H264],
-		Codec::H265 => &[v4l2::HEVC, v4l2::H265],
-		Codec::Av1 => &[v4l2::AV1, v4l2::AV10],
-		_ => return None,
-	};
-	Some(Role {
-		input,
-		output: v4l2::RAW,
-	})
-}
-
-/// `libnvv4l2`'s control saying whether each OUTPUT buffer holds a whole picture
-/// (`V4L2_CID_MPEG_BASE + 515` in `v4l2_nv_extensions.h`).
-const V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT: u32 = 0x0099_0900 + 515;
-
-/// Access units the driver may hold at once.
-const CODED_BUFFERS: u32 = 4;
-
-/// Bytes to reserve per access unit. The stream's resolution is not known until
-/// its first keyframe, and one megabyte clears a 1080p keyframe at any bitrate
-/// worth sending over a network.
-const CODED_SIZE: u32 = 1024 * 1024;
-
-/// The same on a Jetson, which decodes 4K: the most our own V4L2 encoder reserves for an access
-/// unit, and what `00_video_decode` gives every stream (4,000,000 bytes).
-const JETSON_CODED_SIZE: u32 = 4 * 1024 * 1024;
-
-/// The first picture [`answers`] decodes: a flat grey 160x144 IDR, no smaller than a picture a
-/// Jetson is known to decode.
-///
-/// ```text
-/// ffmpeg -f lavfi -i "color=c=gray:s=160x144:r=30" -frames:v 1 -c:v libx264 -profile:v baseline \
-///     -x264-params "keyint=1:bframes=0:no-info=1:slices=1" -bsf:v "filter_units=remove_types=6" \
-///     -pix_fmt yuv420p -f h264 keyframe.h264
-/// ```
-const KEYFRAME: &[u8] = b"\
-	\0\0\0\x01\x67\x42\xc0\x0b\xdc\x28\x4e\xc0\x44\0\0\x03\0\x04\0\0\x03\0\xf0\x3c\x50\xae\
-	\0\0\0\x01\x68\xce\x0f\x2c\x80\0\0\x01\x65\x88\x84\x04\xbc\x98\xa0\0\x20\x2f\x27\x27\x27\x27\
-	\x27\x27\x27\x27\x27\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\
-	\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\
-	\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x80\
-	";
-
-/// Whether this process's Jetson can decode, from the first open that has to know.
-static ENGINE: Engine = Engine::new();
-
-/// Decode one picture on the Jetson's engine, read out through the VIC.
-fn try_engine() -> Result<(), Error> {
-	let config = Config {
-		// Named, which opens without asking for the verdict this is for.
-		backend: Choice::Named(NAME.to_owned()),
-		..Config::new()
-	};
-	answers(V4l2::open(&Codec::H264.into(), &config)?.as_mut())
-}
-
-/// Whether `decoder` gives back [`KEYFRAME`]'s picture.
-fn answers(decoder: &mut dyn Backend) -> Result<(), Error> {
-	decoder.decode(Bytes::from_static(KEYFRAME), Timestamp::from_micros(0)?, true)?;
-	decoder.flush()?;
-	match decoder.receive()? {
-		Some(_) => Ok(()),
-		None => Err(Error::codec(anyhow::anyhow!("a keyframe decoded to no picture"))),
+/// Open the V4L2 decoder for `stream`: the Jetson's where the host has one or `config` names it,
+/// the kernel's anywhere else.
+pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	match DECODER.node(config.device.video()) {
+		Some(node) => jetson::Jetson::open(node, stream, config),
+		None => V4l2::open(stream, config),
 	}
 }
+
+/// Which node decodes: one that takes H.264 in and gives raw 4:2:0 back.
+const ROLE: Role = Role {
+	input: &[v4l2::H264],
+	output: v4l2::RAW,
+};
+
+/// Access units the driver may hold at once.
+const CODED_BUFFERS: NonZeroU32 = NonZeroU32::new(4).unwrap();
+
+/// Bytes to reserve per access unit. The catalog does not reach a backend, so
+/// there is no resolution to size this from, and one megabyte clears a 1080p
+/// keyframe at any bitrate worth sending over a network.
+const CODED_SIZE: u32 = 1024 * 1024;
 
 /// Pictures to allocate beyond the driver's stated minimum, so a caller holding
 /// a frame or two does not stall decoding.
 const SPARE_PICTURES: u32 = 3;
 
 /// Pictures to allocate when the driver will not say what it needs.
-const DEFAULT_PICTURES: u32 = 8;
+const DEFAULT_PICTURES: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// How long [`Backend::decode`] waits for the driver to take an access unit
 /// before giving up on it.
@@ -153,23 +111,14 @@ const SOURCE_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 /// stream, so it is bounded rather than waited out.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long a Jetson decode call waits for a picture when it has produced none; see
-/// [`V4l2::await_picture`].
-const PICTURE_WAIT: Duration = Duration::from_millis(20);
-
-/// How long a Jetson waits for the first picture after negotiating, which also starts the
-/// decoder's engines and the VIC. Spent once per negotiation: a decoder holding its first
-/// pictures back for reordering would otherwise pay it again on every access unit until one
-/// comes out.
-const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(250);
-
 /// How long each wait inside those loops parks for.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(crate) struct V4l2 {
-	device: Device,
+	node: Node,
+	decoder: Decoder,
 	/// The OUTPUT queue: access units going in.
-	coded: Queue,
+	coded: Output,
 	phase: Phase,
 	/// Access units the driver has taken, for the timestamp to give their
 	/// pictures: the buffer carries whole microseconds, which would change a
@@ -177,8 +126,6 @@ pub(crate) struct V4l2 {
 	submitted: Submitted,
 	/// Pictures copied out of the driver, waiting for `receive`.
 	ready: VecDeque<Frame>,
-	/// Whether a Jetson's pictures go out as NVMM DMA-BUFs rather than I420.
-	native: bool,
 }
 
 /// Where the decoder stands, with what each stage needs.
@@ -201,165 +148,127 @@ fn failed() -> Error {
 
 /// The CAPTURE queue plus where a picture sits in one of its buffers.
 struct Pictures {
-	queue: Queue,
-	planes: Planes,
-	/// Whether a picture has come back since the queue was negotiated.
-	seen: bool,
-	/// Whether [`FIRST_PICTURE_WAIT`] has been spent on this queue.
-	started: bool,
-	/// Whether the sequence has ended since the queue was negotiated, restarted or resumed. A Jetson
-	/// marks the end once, with an empty picture, so a source change taken after it was
-	/// dequeued must not wait for it again.
-	ended: bool,
-	/// The reader for a Jetson's block-linear pictures, which `planes` cannot address.
-	linear: Option<Box<Linear>>,
+	queue: Capture,
+	layout: Layout,
+	size: Size,
 }
 
 impl V4l2 {
-	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = stream.codec;
-		let Some(role) = role(codec) else {
+		if codec != Codec::H264 {
 			return Err(Error::UnsupportedCodec(format!(
-				"{NAME} decodes H.264, H.265 and AV1 only"
+				"{NAME} decodes H.264 only, except on an NVIDIA Jetson"
 			)));
-		};
-
-		let device = v4l2::open(&role, config.device.video()).map_err(|err| {
-			// Only a Jetson is known to take these statefully, so any other host cannot decode the
-			// stream, which is no fault in the decoder it lacks.
-			match codec != Codec::H264 && config.device.video().is_none() && !v4l2::jetson() {
-				true => Error::UnsupportedCodec(err.to_string()),
-				false => err,
-			}
-		})?;
-		// A caller that named this backend gets it, and any fault at the first picture.
-		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
-			ENGINE.check(try_engine)?;
 		}
-		// The name this node takes the codec under, which `open` checked it offers.
-		let offered = device.formats(Dir::Output)?;
-		let input = role
-			.input
-			.iter()
-			.copied()
-			.find(|code| offered.contains(code))
-			.ok_or_else(|| Error::codec(anyhow::anyhow!("the V4L2 decoder stopped offering {codec:?}")))?;
-		// Before the first access unit, so the announcement of the stream's size
-		// cannot be missed.
-		device.subscribe_source_change()?;
 
-		let coded = device.set_format(
-			Dir::Output,
-			&Request {
-				pixelformat: input,
-				// The driver reads the real dimensions out of the bitstream. This is
-				// only a hint for how large a coded buffer to allocate, which the
-				// explicit `sizeimage` overrides anyway.
-				size: Size::new(1920, 1088),
-				sizeimage: Some(match device.jetson() {
-					true => JETSON_CODED_SIZE,
-					false => CODED_SIZE,
-				}),
-				color: None,
-			},
-		)?;
-		if coded.pixelformat != input {
+		// Opening the codec subscribes to source changes, so the announcement of the
+		// stream's size cannot be missed.
+		let (node, decoder) = Node::open(&ROLE, config.device.video(), Decoder::new)?;
+
+		let format = decoder
+			.set_format(
+				Queue::Output,
+				&Request {
+					size: Some(CODED_SIZE),
+					// The driver reads the real dimensions out of the bitstream. This is
+					// only a hint for how large a coded buffer to allocate, which the
+					// explicit `size` overrides anyway.
+					..Request::new(1920, 1088, v4l2::H264)
+				},
+			)
+			.map_err(node.err("set the coded format"))?;
+		if format.fourcc != v4l2::H264 {
 			return Err(Error::codec(anyhow::anyhow!(
-				"V4L2 decoder answered a {} request with {}",
-				v4l2::name(input),
-				v4l2::name(coded.pixelformat)
+				"V4L2 decoder answered an H264 request with {}",
+				format.fourcc
 			)));
 		}
 
-		if device.jetson() {
-			// Every buffer holds one whole access unit, so the decoder need not wait for the next
-			// one's start code to know a picture is complete.
-			device.set_control(V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT, 0)?;
-		}
-		let mut coded = Queue::alloc(&device, Dir::Output, coded, CODED_BUFFERS)?;
+		let mut coded = decoder
+			.output(CODED_BUFFERS)
+			.map_err(node.err("allocate coded buffers"))?;
 		// Started immediately, unlike the encoder's: a stateful decoder has to be
 		// consuming before it can parse a stream and report its size.
-		coded.stream_on(&device)?;
+		coded.start().map_err(node.err("start the coded queue"))?;
 
 		tracing::info!(
 			decoder = NAME,
-			device = %device.path().display(),
-			codec = v4l2::name(input),
-			"opened decoder"
+			device = %node.path().display(),
+			"opened H.264 decoder"
 		);
 
 		Ok(Box::new(Self {
-			device,
+			node,
+			decoder,
 			coded,
 			phase: Phase::Sizing { since: None },
 			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
-			// The renderer has no import for the Jetson's surfaces, so it takes I420.
-			native: config.output == Output::Native,
 		}))
 	}
 
 	/// Hand one access unit to the driver, waiting for a free buffer.
 	fn submit(&mut self, access_unit: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
-		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
-		let key = Duration::from_micros(self.submitted.key(timestamp)?);
-		let mut deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
-		let index = loop {
-			// A source change stops the decoder at the old format, and the access units queued
-			// behind it stay on OUTPUT until CAPTURE is renegotiated, so the change is followed
-			// here rather than waited out, and the decoder timed from its restart. Before the
-			// first negotiation `decode` takes it.
-			if let Phase::Decoding(_) = self.phase
-				&& self.follow_source_change()?
-			{
-				deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
-			}
+		let key = self.submitted.key(timestamp)?;
+		let stamp = Duration::from_micros(key)
+			.try_into()
+			.map_err(|_| moq_net::TimeOverflow)?;
+		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
+		loop {
 			self.reclaim_coded()?;
-			// A decoder whose CAPTURE queue is full stops taking input, so the pictures go
-			// out while the wait for an input buffer lasts.
-			self.drain()?;
-			if let Some(index) = self.coded.take_free() {
-				break index;
+			if self.coded.buffer().is_some() || Instant::now() >= deadline {
+				break;
 			}
-			if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
-		};
-
-		let capacity = self.coded.plane(index, 0).len();
-		if access_unit.len() > capacity {
-			// The buffer goes back on the free list: losing one to a single oversized
-			// access unit would shrink the pool for the rest of the stream.
-			self.coded.reclaim(index);
-			return Err(Error::codec(anyhow::anyhow!(
-				"access unit of {} bytes exceeds the V4L2 decoder's {capacity} byte buffer",
-				access_unit.len()
-			)));
+			self.wait(Ready::OUTPUT)?;
 		}
-		self.coded.plane_mut(index, 0)[..access_unit.len()].copy_from_slice(access_unit);
+		let mut buffer = self.coded.buffer().ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
+			))
+		})?;
 
-		let bytesused = [access_unit.len() as u32];
-		self.coded.queue(&self.device, index, &bytesused, key)?;
-		self.submitted
-			.remember(key.as_micros() as u64, timestamp, access_unit, keyframe);
+		let plane = buffer.plane_mut(0).unwrap_or_default();
+		let capacity = plane.len();
+		plane
+			.get_mut(..access_unit.len())
+			.ok_or_else(|| {
+				Error::codec(anyhow::anyhow!(
+					"access unit of {} bytes exceeds the V4L2 decoder's {capacity} byte buffer",
+					access_unit.len()
+				))
+			})?
+			.copy_from_slice(access_unit);
+
+		buffer
+			.queue(&[access_unit.len()], stamp)
+			.map_err(self.node.err("queue an access unit"))?;
+		self.submitted.remember(key, timestamp, access_unit, keyframe);
 		Ok(())
+	}
+
+	/// Park until any of `interest` comes, or [`POLL_INTERVAL`] elapses.
+	fn wait(&self, interest: Ready) -> Result<(), Error> {
+		self.decoder
+			.wait(interest, POLL_INTERVAL)
+			.map_err(self.node.err("wait"))?;
+		Ok(())
+	}
+
+	/// Whether the driver has reported a new picture size since the last call.
+	fn take_source_change(&self) -> Result<bool, Error> {
+		self.decoder
+			.take_source_change()
+			.map_err(self.node.err("read source changes"))
 	}
 
 	/// Reclaim every access-unit buffer the driver has finished reading.
 	fn reclaim_coded(&mut self) -> Result<usize, Error> {
 		let mut reclaimed = 0;
-		while let Some(buffer) = self.coded.dequeue(&self.device)?.buffer() {
-			if buffer.failed() {
-				tracing::warn!(
-					decoder = NAME,
-					buffer = buffer.index,
-					"V4L2 decoder could not decode an access unit"
-				);
+		while let Some(read) = self.coded.reclaim().map_err(self.node.err("reclaim an access unit"))? {
+			if read.flags.contains(Flags::ERROR) {
+				tracing::warn!(decoder = NAME, "V4L2 decoder could not decode an access unit");
 			}
-			self.coded.reclaim(buffer.index);
 			reclaimed += 1;
 		}
 		Ok(reclaimed)
@@ -372,56 +281,55 @@ impl V4l2 {
 	/// already consumed the source change, so nothing would announce the size
 	/// again.
 	fn negotiate(&mut self) -> Result<(), Error> {
-		if let Phase::Decoding(pictures) = std::mem::replace(&mut self.phase, Phase::Failed) {
-			pictures.queue.release(&self.device)?;
-		}
+		// Dropping the old queue stops it and frees its buffers, which the driver
+		// needs before it takes another format.
+		self.phase = Phase::Failed;
 
 		let format = self.capture_format()?;
-		// Read after the format is settled, since `VIDIOC_S_FMT` on CAPTURE resets
+		// Read after the format is settled, since setting the CAPTURE format resets
 		// the compose rectangle to the default for the format it just took.
 		//
 		// The coded size is rounded up to whole macroblocks, so the picture is the
-		// compose rectangle inside it. A driver that reports none codes exactly the
+		// compose rectangle inside it: 1080p codes as 1088 rows, of which the last 8
+		// are not part of the picture. A driver that reports none codes exactly the
 		// picture.
 		let visible = self
-			.device
-			.visible(Dir::Capture)
-			.unwrap_or_else(|| Rect::whole(format.size));
-		let planes = Planes::new(&format, visible)?;
-		let linear = Linear::new(&self.device, visible, self.native)?.map(Box::new);
+			.decoder
+			.visible()
+			.map_err(self.node.err("read the visible rectangle"))?
+			.unwrap_or_else(|| Rect::new(format.width, format.height));
+		let size = Size::new(visible.width, visible.height);
+		size.validate("V4L2 decoded picture")?;
+		let layout = Layout::new(&format, visible).map_err(self.node.err("lay out a picture"))?;
 
 		// The driver needs a minimum of its own to hold reference frames; anything
 		// below it decodes wrong or not at all.
 		let minimum = self
+			.node
 			.device
-			.control(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE)
-			.map_or(DEFAULT_PICTURES, |minimum| minimum.max(1) as u32 + SPARE_PICTURES);
+			.control(control::MIN_BUFFERS_FOR_CAPTURE)
+			.ok()
+			.and_then(|minimum| NonZeroU32::new(minimum.max(1) as u32 + SPARE_PICTURES))
+			.unwrap_or(DEFAULT_PICTURES);
 
 		tracing::info!(
 			decoder = NAME,
-			format = v4l2::name(format.pixelformat),
-			coded = %format.size,
-			visible = %visible.size,
+			format = %format.fourcc,
+			coded = %Size::new(format.width, format.height),
+			visible = %size,
 			left = visible.left,
 			top = visible.top,
 			buffers = minimum,
 			"V4L2 decoder negotiated its output"
 		);
 
-		let mut queue = Queue::alloc(&self.device, Dir::Capture, format, minimum)?;
-		while let Some(index) = queue.take_free() {
-			queue.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		queue.stream_on(&self.device)?;
+		let mut queue = self
+			.decoder
+			.capture(minimum)
+			.map_err(self.node.err("allocate pictures"))?;
+		queue.start().map_err(self.node.err("start the picture queue"))?;
 
-		self.phase = Phase::Decoding(Pictures {
-			queue,
-			planes,
-			seen: false,
-			started: false,
-			ended: false,
-			linear,
-		});
+		self.phase = Phase::Decoding(Pictures { queue, layout, size });
 		Ok(())
 	}
 
@@ -436,36 +344,33 @@ impl V4l2 {
 	/// `Documentation/userspace-api/media/v4l/dev-decoder.rst`, "Capture Setup",
 	/// steps 3 and 4.
 	fn capture_format(&self) -> Result<Format, Error> {
-		let format = self.device.format(Dir::Capture)?;
-		if v4l2::RAW.contains(&format.pixelformat) {
+		let format = self
+			.decoder
+			.format(Queue::Capture)
+			.map_err(self.node.err("read the picture format"))?;
+		if v4l2::RAW.contains(&format.fourcc) {
 			return Ok(format);
 		}
 
-		let offered = self.device.formats(Dir::Capture)?;
-		let Some(&pixelformat) = v4l2::RAW.iter().find(|code| offered.contains(code)) else {
+		let offered = self.node.formats(Queue::Capture)?;
+		let Some(&fourcc) = v4l2::RAW.iter().find(|code| offered.contains(code)) else {
 			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 decoder defaults to {} and offers no 8-bit 4:2:0 format for this stream",
-				v4l2::name(format.pixelformat)
+				format.fourcc
 			)));
 		};
 
 		tracing::debug!(
 			decoder = NAME,
-			default = v4l2::name(format.pixelformat),
-			selected = v4l2::name(pixelformat),
+			default = %format.fourcc,
+			selected = %fourcc,
 			"V4L2 decoder defaulted to a format this cannot read"
 		);
-		self.device.set_format(
-			Dir::Capture,
-			&Request {
-				pixelformat,
-				// Unchanged from what the driver parsed out of the stream: this has no
-				// compose or scaling to ask for.
-				size: format.size,
-				sizeimage: None,
-				color: None,
-			},
-		)
+		// The size is unchanged from what the driver parsed out of the stream: this
+		// has no compose or scaling to ask for.
+		self.decoder
+			.set_format(Queue::Capture, &Request::new(format.width, format.height, fourcc))
+			.map_err(self.node.err("set the picture format"))
 	}
 
 	/// Queue every picture the driver has finished, re-queueing each buffer as
@@ -480,76 +385,39 @@ impl V4l2 {
 		};
 
 		loop {
-			let buffer = match pictures.queue.dequeue(&self.device)? {
-				Dequeue::Buffer(buffer) => buffer,
+			let frame = match pictures.queue.dequeue().map_err(self.node.err("dequeue a picture"))? {
+				Dequeue::Frame(frame) => frame,
 				Dequeue::Empty => return Ok(false),
-				Dequeue::Ended => {
-					pictures.ended = true;
-					return Ok(true);
-				}
+				Dequeue::Ended => return Ok(true),
 			};
 
-			// A zero-length picture is the driver marking the end of a sequence
-			// rather than a frame, which is what arrives just before a source change.
-			let decoded = match buffer.written(0) {
-				0 => None,
-				// A buffer flagged `V4L2_BUF_FLAG_ERROR` dequeues successfully and holds
-				// a picture the driver could not decode, so reading it out would publish
+			let metadata = frame.metadata();
+			// Some drivers return an empty buffer, which holds no picture, before a
+			// source change.
+			let decoded = if frame.plane(0).is_none_or(<[u8]>::is_empty) {
+				None
+			} else if metadata.flags.contains(Flags::ERROR) {
+				// A picture the driver could not decode, so reading it out would publish
 				// garbage under a valid timestamp.
-				_ if buffer.failed() => {
-					tracing::warn!(
-						decoder = NAME,
-						buffer = buffer.index,
-						"V4L2 decoder flagged a picture bad"
-					);
-					None
-				}
-				_ => Some(match &mut pictures.linear {
-					Some(linear) => linear.read(&pictures.queue, &buffer),
-					None => pictures.planes.read(&pictures.queue, &buffer).map(Surface::I420),
-				}),
+				tracing::warn!(decoder = NAME, "V4L2 decoder flagged a picture bad");
+				None
+			} else {
+				Some(I420::read_v4l2(&frame, &pictures.layout, pictures.size))
 			};
-			// Back to the driver before anything can fail, a bad read included: a
-			// picture buffer left out of the pool is one the decoder never gets to
-			// write again.
-			pictures.queue.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
+			// Back to the driver before anything can fail, a bad read included.
+			drop(frame);
 
 			if let Some(decoded) = decoded {
-				pictures.seen = true;
-				// Before a bad read fails, so the error alone reports the picture.
-				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
-				self.ready.push_back(Frame::new(timestamp, decoded?));
+				// Before a bad read fails, so the error alone reports the picture. A
+				// negative timestamp is no time, so it matches nothing as zero.
+				let key = Duration::try_from(metadata.timestamp).unwrap_or_default();
+				let timestamp = self.submitted.restore(key.as_micros() as u64)?;
+				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded?)));
 			}
-			// `libnvv4l2` ends a drain with an empty picture rather than `V4L2_BUF_FLAG_LAST`.
-			if buffer.last() || (buffer.written(0) == 0 && self.device.jetson()) {
-				pictures.ended = true;
+			if metadata.flags.contains(Flags::LAST) {
 				return Ok(true);
 			}
 		}
-	}
-
-	/// Wait a little for a picture when the call has produced none.
-	///
-	/// A Jetson decodes on its own thread and hands a picture back a few milliseconds after the
-	/// access unit that made it, so a caller that feeds faster than that would otherwise run
-	/// further behind with every call. Bounded, so a decoder holding pictures for reordering costs
-	/// at most [`PICTURE_WAIT`] a call.
-	fn await_picture(&mut self) -> Result<(), Error> {
-		let wait = match &mut self.phase {
-			Phase::Decoding(pictures) if !pictures.seen && !pictures.started => {
-				pictures.started = true;
-				FIRST_PICTURE_WAIT
-			}
-			_ => PICTURE_WAIT,
-		};
-		let deadline = Instant::now().saturating_add(wait);
-		while self.ready.is_empty() && matches!(self.phase, Phase::Decoding(_)) && Instant::now() < deadline {
-			self.device.wait(POLL_INTERVAL);
-			if self.drain()? {
-				break;
-			}
-		}
-		Ok(())
 	}
 
 	/// Queue the pictures still in the CAPTURE queue when a sequence ends.
@@ -562,11 +430,6 @@ impl V4l2 {
 	/// `Documentation/userspace-api/media/v4l/dev-decoder.rst`, "Dynamic Resolution
 	/// Change".
 	fn drain_tail(&mut self) -> Result<(), Error> {
-		if let Phase::Decoding(pictures) = &self.phase
-			&& pictures.ended
-		{
-			return Ok(());
-		}
 		let start = self.ready.len();
 		let deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
 		loop {
@@ -584,7 +447,7 @@ impl V4l2 {
 				);
 				return Ok(());
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE)?;
 		}
 	}
 
@@ -600,7 +463,7 @@ impl V4l2 {
 		loop {
 			let before = self.ready.len();
 			let reclaimed = self.reclaim_coded()?;
-			changed |= self.device.take_source_change();
+			changed |= self.take_source_change()?;
 			if !ended {
 				ended = self.drain()?;
 			}
@@ -609,7 +472,7 @@ impl V4l2 {
 			// the new format may remain on OUTPUT. Renegotiation is what lets those
 			// continue, so do not wait here for buffers the stopped decoder cannot
 			// return yet.
-			if ended && (changed || self.coded.outstanding() == 0) {
+			if ended && (changed || self.coded.queued() == 0) {
 				return Ok(changed);
 			}
 
@@ -618,10 +481,13 @@ impl V4l2 {
 			} else if Instant::now() >= deadline {
 				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 decoder did not finish its drain within {DRAIN_TIMEOUT:?}, holding {} access unit(s)",
-					self.coded.outstanding()
+					self.coded.queued()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			// Past the end CAPTURE stays ready, so waiting on it would spin.
+			let mut interest = Ready::OUTPUT | Ready::SOURCE_CHANGE;
+			interest.set(Ready::CAPTURE, !ended);
+			self.wait(interest)?;
 		}
 	}
 
@@ -646,27 +512,21 @@ impl V4l2 {
 	/// Restart both queues, handing every CAPTURE buffer back to the driver.
 	fn restart(&mut self) -> Result<(), Error> {
 		self.submitted.clear();
-		self.coded.restart(&self.device)?;
+		self.coded.stop().map_err(self.node.err("stop the coded queue"))?;
+		self.coded.start().map_err(self.node.err("start the coded queue"))?;
 		let Phase::Decoding(pictures) = &mut self.phase else {
 			return Ok(());
 		};
-		pictures.queue.restart(&self.device)?;
-		pictures.ended = false;
-		while let Some(index) = pictures.queue.take_free() {
-			pictures.queue.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		Ok(())
+		pictures.queue.stop().map_err(self.node.err("stop the picture queue"))?;
+		pictures.queue.start().map_err(self.node.err("start the picture queue"))
 	}
 
 	/// End the stream and drain it, leaving the decoder ready for the next
 	/// stream's keyframe or [`Phase::Failed`].
 	fn drain_stream(&mut self) -> Result<(), Error> {
-		if self.device.jetson() {
-			return self.drain_jetson();
-		}
 		loop {
 			// Refused, no drain began, so the decoder carries on as it was.
-			self.device.decoder_cmd(V4L2_DEC_CMD_STOP)?;
+			self.decoder.drain().map_err(self.node.err("start a drain"))?;
 			let changed = match self.drain_sequence() {
 				Ok(changed) => changed,
 				Err(err) => {
@@ -678,14 +538,9 @@ impl V4l2 {
 			if changed {
 				self.negotiate()?;
 			}
-			if let Err(err) = self.device.decoder_cmd(V4L2_DEC_CMD_START) {
+			if let Err(err) = self.decoder.resume().map_err(self.node.err("resume after a drain")) {
 				self.reset()?;
 				return Err(err);
-			}
-			// Resumed, the sequence goes on in the same CAPTURE queue, so a later source change
-			// has a tail of its own to collect.
-			if let Phase::Decoding(pictures) = &mut self.phase {
-				pictures.ended = false;
 			}
 
 			// A source change can leave work for the new format inside the decoder
@@ -698,103 +553,10 @@ impl V4l2 {
 	}
 }
 
-impl V4l2 {
-	/// Drain a Jetson, which takes no `V4L2_DEC_CMD_STOP`: an empty access unit ends the stream,
-	/// and the decoder answers with an empty picture once every picture before it is out. It then
-	/// takes nothing more until both queues restart.
-	fn drain_jetson(&mut self) -> Result<(), Error> {
-		let mut deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
-		let index = loop {
-			if self.follow_source_change()? {
-				deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
-			}
-			self.reclaim_coded()?;
-			self.drain()?;
-			if let Some(index) = self.coded.take_free() {
-				break index;
-			}
-			if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
-		};
-		self.coded.queue(&self.device, index, &[0], Duration::ZERO)?;
-
-		// Once the decoder has the empty access unit it takes nothing more until both queues
-		// restart, so every way out of here restarts them, whatever stopped the drain.
-		match self.await_jetson_eos() {
-			Ok(()) => self.reset(),
-			Err(err) => {
-				self.reset()?;
-				Err(err)
-			}
-		}
-	}
-
-	/// Take a pending source change on a Jetson: collect the old format's last pictures and
-	/// negotiate the new one. Returns whether there was one.
-	fn follow_source_change(&mut self) -> Result<bool, Error> {
-		if !self.device.take_source_change() {
-			return Ok(false);
-		}
-		self.change_format()?;
-		Ok(true)
-	}
-
-	/// Collect the old format's last pictures and negotiate the new one, once a source change
-	/// has been taken. Taking it consumed the event, so nothing would announce the new format
-	/// again: the decoder is [`Phase::Failed`] unless both succeed.
-	fn change_format(&mut self) -> Result<(), Error> {
-		if let Err(err) = self.drain_tail() {
-			self.phase = Phase::Failed;
-			return Err(err);
-		}
-		self.negotiate()
-	}
-
-	/// Wait for the empty picture that answers a Jetson's end of stream, collecting every
-	/// picture before it.
-	fn await_jetson_eos(&mut self) -> Result<(), Error> {
-		let mut deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
-		loop {
-			let before = self.ready.len();
-			// The decoder stops at the old format until it is renegotiated, so a change still
-			// pending when the flush began holds back every access unit after it, the empty one
-			// included. The end of the old format's pictures is not the end of the stream.
-			if self.follow_source_change()? {
-				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
-				continue;
-			}
-			if self.drain()? {
-				if !self.follow_source_change()? {
-					return Ok(());
-				}
-				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
-				continue;
-			}
-			if self.reclaim_coded()? > 0 || self.ready.len() > before {
-				deadline = Instant::now().saturating_add(DRAIN_TIMEOUT);
-			} else if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 decoder did not finish its drain within {DRAIN_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
-		}
-	}
-}
-
 impl Backend for V4l2 {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		if let Phase::Failed = self.phase {
 			return Err(failed());
-		}
-		// An empty buffer on OUTPUT is how a Jetson's decoder is told the stream ended (see
-		// `drain_jetson`), so an access unit with nothing in it is never queued as one.
-		if access_unit.is_empty() {
-			return Ok(());
 		}
 		self.submit(&access_unit, timestamp, keyframe)?;
 
@@ -805,7 +567,7 @@ impl Backend for V4l2 {
 		if let Phase::Sizing { since } = &mut self.phase {
 			let since = *since.get_or_insert_with(Instant::now);
 			let deadline = Instant::now().saturating_add(SOURCE_CHANGE_TIMEOUT);
-			while !self.device.take_source_change() {
+			while !self.take_source_change()? {
 				if Instant::now() >= deadline {
 					let waited = since.elapsed();
 					if waited >= SOURCE_CHANGE_LIMIT {
@@ -820,19 +582,17 @@ impl Backend for V4l2 {
 					);
 					return Ok(());
 				}
-				self.device.wait(POLL_INTERVAL);
+				self.wait(Ready::SOURCE_CHANGE)?;
 			}
 			self.negotiate()?;
-		} else if self.device.take_source_change() {
+		} else if self.take_source_change()? {
 			// The pictures decoded before the change are still in the CAPTURE queue,
 			// and the kernel wants them taken before the queue is released.
-			self.change_format()?;
+			self.drain_tail()?;
+			self.negotiate()?;
 		}
 
 		self.drain()?;
-		if self.device.jetson() {
-			self.await_picture()?;
-		}
 		Ok(())
 	}
 
@@ -869,6 +629,3 @@ impl Backend for V4l2 {
 		NAME
 	}
 }
-
-#[cfg(test)]
-mod test;

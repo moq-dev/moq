@@ -1,6 +1,6 @@
 //! A pool of device allocations for the GPU frame path.
 //!
-//! Every CUDA frame draws its buffer from here. A buffer goes back when its
+//! Every CUDA frame this crate writes draws its buffer from here. A buffer goes back when its
 //! last frame drops, and a later frame of the same or a smaller size reuses
 //! it: `cuMemAlloc` and `cuMemFree` go through the driver's per-GPU lock, which
 //! every process on the device shares, and `cuMemFree` also synchronizes the
@@ -8,9 +8,9 @@
 //!
 //! A bounded pool caps the buffers a stream holds at once, so a producer
 //! that outruns its encoder is refused rather than handed unbounded device
-//! memory. An unbounded one serves a decoder, which cannot refuse a picture:
-//! its consumers bound how many frames stay alive, and the pool keeps at most
-//! as many buffers as were ever alive together.
+//! memory. An unbounded one serves copies scaled from a decoder's pictures, which
+//! it cannot refuse: its consumers bound how many frames stay alive, and the pool
+//! keeps at most as many buffers as were ever alive together.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,12 @@ impl<A: Alloc> Pool<A> {
 				idle: Vec::new(),
 			}),
 		}
+	}
+
+	/// What allocates this pool's buffers.
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	pub(crate) fn allocator(&self) -> &A {
+		&self.alloc
 	}
 
 	/// The most buffers this pool holds at once, or `None` when unbounded.

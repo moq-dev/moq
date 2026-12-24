@@ -92,7 +92,7 @@ signal-only suite (including Interop) finds, becomes a child of the open
 `test-flakes-N` epic in the active fixes and velocity milestone (currently
 `0.22.0`), or of a fresh one carrying the last epic's rules from git history
 when none is open (the last,
-[test-flakes-6](https://github.com/moq-dev/moq/blob/758b58d57e2c678efefc3510aa6b702adbe2b474/quest/0.22.0/test-flakes-6/README.md),
+[test-flakes-8](https://github.com/moq-dev/moq/blob/b4a2b70402c241f63eccb6137e95ab20c5137caa/quest/0.22.0/test-flakes-8/README.md),
 closed 2026-12-23 with no children left). Skills that plan follow-ups
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.

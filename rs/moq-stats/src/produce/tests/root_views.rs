@@ -13,6 +13,7 @@ fn root_drain(registry: &Registry, origin: &origin::Producer, depth: usize, ling
 		linger,
 		interval: Duration::from_secs(1),
 		roots: true,
+		hold: None,
 	})
 	.unwrap()
 }

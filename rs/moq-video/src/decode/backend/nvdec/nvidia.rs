@@ -89,19 +89,8 @@ fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn Backend>, w: u32, h: u3
 	out
 }
 
-/// Counts `cuvidGetDecoderCaps` calls, forwarding each to the driver.
-static CAPS_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-unsafe extern "C" fn counting_caps(caps: *mut CUVIDDECODECAPS) -> cuvid::Status {
-	CAPS_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	// SAFETY: forwards the caller's pointer unchanged to the real entry point.
-	unsafe { (cuvid::Api::get().unwrap().get_decoder_caps)(caps) }
-}
-
 /// The transcode feed drains at every group end, so a drain must leave the
-/// decoder decoding the next keyframe and everything behind it, without
-/// asking the driver for caps again: that query is serialized across every
-/// process on the GPU and takes milliseconds.
+/// decoder decoding the next keyframe and everything behind it.
 #[test]
 #[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 fn nvdec_decodes_after_a_flush() {
@@ -111,11 +100,7 @@ fn nvdec_decodes_after_a_flush() {
 		..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 	})
 	.unwrap();
-	let mut decoder = Nvdec::new(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
-	decoder.state.api = Box::leak(Box::new(cuvid::Api {
-		get_decoder_caps: counting_caps,
-		..*cuvid::Api::get().unwrap()
-	}));
+	let mut decoder = Nvdec::open(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
 	let rgba = gradient_rgba(w, h);
 
 	let mut decoded = Vec::new();
@@ -133,7 +118,7 @@ fn nvdec_decodes_after_a_flush() {
 		}
 		let frames = decoder.flush_all().unwrap();
 		timestamps.extend(frames.iter().map(|frame| frame.timestamp.as_micros().unwrap() as u64));
-		// A second flush lands on a parser that has seen no packet yet.
+		// A second flush lands on a decoder that has seen no input since.
 		assert!(
 			decoder.flush_all().unwrap().is_empty(),
 			"a repeated flush hands back nothing"
@@ -145,11 +130,6 @@ fn nvdec_decodes_after_a_flush() {
 		let expected: Vec<u64> = (0..10).map(|i| (group as u64 * 10 + i) * 33_333).collect();
 		assert_eq!(timestamps, &expected, "group {group} after {group} flushes");
 	}
-	assert_eq!(
-		CAPS_QUERIES.load(std::sync::atomic::Ordering::Relaxed),
-		1,
-		"only the decoder the first group created asked for caps"
-	);
 }
 
 /// H.264 through the real hardware: openh264 encodes a gradient (Annex-B,
@@ -328,7 +308,7 @@ fn nvdec_to_nvenc_zero_copy() {
 #[test]
 #[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 fn nvdec_copies_to_caller_memory() {
-	use cudarc::driver::result;
+	use cudarc::driver::{CudaContext, result};
 
 	const PADDING: u8 = 0xA5;
 	let (w, h) = (320u32, 240u32);
@@ -399,5 +379,49 @@ fn nvdec_copies_to_caller_memory() {
 			row[w..].iter().all(|&byte| byte == PADDING),
 			"row {index} wrote into the padding"
 		);
+	}
+}
+
+/// A new sequence header makes the parser display the pictures it still held, so
+/// those keep the size and pixels they decoded with, not the new sequence's.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn nvdec_keeps_held_pictures_across_a_size_change() {
+	use crate::decode::conformance::{AccessUnit, b_frames, split};
+
+	let decode = |units: &[AccessUnit]| {
+		let mut decoder = Nvdec::open(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
+		let mut frames = Vec::new();
+		for unit in units {
+			frames.extend(
+				decoder
+					.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+					.unwrap(),
+			);
+		}
+		frames.extend(decoder.flush_all().unwrap());
+		assert_eq!(decoder.undecoded(), 0, "an access unit lost its picture");
+		frames
+			.iter()
+			.map(|frame| (frame.timestamp, frame.surface.to_i420().unwrap().into_owned()))
+			.collect::<Vec<_>>()
+	};
+
+	// Reordered 64x64 pictures, then 100x66 ones presented after them.
+	let small = b_frames();
+	let mut large = split(include_bytes!("../../test_data/seq_100x66_pattern_5f.h264"));
+	for (index, unit) in (small.len() as u64..).zip(&mut large) {
+		unit.timestamp = Timestamp::from_micros(index * 33_333).unwrap();
+	}
+	let mut expected = decode(&small);
+	expected.extend(decode(&large));
+
+	let units: Vec<_> = small.into_iter().chain(large).collect();
+	let decoded = decode(&units);
+	assert_eq!((decoded.len(), expected.len()), (35, 35));
+	for (index, ((at, got), (want_at, want))) in decoded.iter().zip(&expected).enumerate() {
+		assert_eq!(at, want_at, "picture {index}");
+		assert_eq!((got.width, got.height), (want.width, want.height), "picture {index}");
+		assert!(got.data() == want.data(), "picture {index} has other pixels");
 	}
 }

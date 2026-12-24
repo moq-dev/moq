@@ -3,7 +3,17 @@ import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
-import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
+import {
+	type Computed,
+	Derived,
+	Effect,
+	type Getter,
+	getter,
+	type Inputs,
+	type Readonlys,
+	race,
+	Signal,
+} from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
@@ -122,7 +132,11 @@ export type EncoderProps = Inputs<EncoderInput> & {
 
 /** Signals the encoder derives. */
 export type EncoderOutput = {
-	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
+	/**
+	 * Why nothing is encoding: a fatal encoder error, an invalid setting, or no codec the browser can
+	 * encode. Cleared by a new capture source or format, new encoder settings, or
+	 * {@link Encoder.retry}, which can't clear an invalid setting.
+	 */
 	error: Getter<Error | undefined>;
 	/**
 	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
@@ -183,8 +197,19 @@ export class Encoder {
 		return this.in.capture.peek();
 	}
 
+	// The current slot's terminal failure, which ends its track. Internal steps read this rather than
+	// `out.error`, which also reports their own failures and would rerun the step that failed.
+	#fatal = new Signal<Error | undefined>(undefined);
+
+	// The resolution runs that threw for their current inputs (no supported codec, an invalid knob),
+	// oldest first, so no config is coming until one reruns.
+	#failures = new Signal<{ error: Error }[]>([]);
+
+	// Bumped by {@link retry} to rerun a failed probe with the same inputs.
+	#retries = new Signal(0);
+
 	readonly #out = {
-		error: new Signal<Error | undefined>(undefined),
+		error: new Derived([this.#fatal, this.#failures], (fatal, failures) => fatal ?? failures[0]?.error),
 		catalog: new Signal<Catalog.VideoConfig | undefined>(undefined),
 		resolved: new Signal<VideoEncoderConfig | undefined>(undefined),
 		active: new Signal<boolean>(false),
@@ -224,11 +249,7 @@ export class Encoder {
 	// A keyframe asked for by {@link cut} and not yet encoded.
 	#cut = false;
 
-	// How many resolution runs threw for their current inputs (no supported codec, an invalid knob),
-	// so no config is coming until one reruns.
-	#failures = new Signal(0);
-
-	/** @internal Whether the encoder failed, or no config is coming until an input changes. */
+	/** @internal Whether `out.error` is set, so no frames are coming until a retry or an input changes. */
 	readonly failed: Computed<boolean>;
 
 	/**
@@ -281,14 +302,12 @@ export class Encoder {
 				maxBitrate: user.maxBitrate,
 			};
 		});
-		this.failed = this.#signals.computed(
-			(effect) => effect.get(this.#out.error) !== undefined || effect.get(this.#failures) > 0,
-		);
+		this.failed = this.#signals.computed((effect) => effect.get(this.#out.error) !== undefined);
 		this.settled = this.#signals.computed(
 			(effect) => effect.get(this.#out.catalog) !== undefined || !!effect.get(this.failed),
 		);
 
-		// Every step that resolves the config counts a throw as a failure, so a bad input settles the
+		// Every step that resolves the config records a throw as a failure, so a bad input settles the
 		// gate instead of holding the announce forever.
 		for (const run of [
 			this.#runCatalog,
@@ -301,7 +320,7 @@ export class Encoder {
 				try {
 					run.call(this, effect);
 				} catch (err) {
-					this.#fail(effect);
+					this.#fail(effect, err);
 					throw err;
 				}
 			});
@@ -324,15 +343,16 @@ export class Encoder {
 		return effect.get(this.#slot) ?? this.#local;
 	}
 
-	// The public error is the current slot's, so a new network broadcast starts without one.
+	// The fatal error is the current slot's, so a new network broadcast starts without one.
 	#runError(effect: Effect): void {
-		effect.set(this.#out.error, effect.get(this.#current(effect).error));
+		effect.set(this.#fatal, effect.get(this.#current(effect).error));
 	}
 
-	// Count a failure until `effect` reruns with new inputs.
-	#fail(effect: Effect): void {
-		this.#failures.update((n) => n + 1);
-		effect.cleanup(() => this.#failures.update((n) => n - 1));
+	// Report a failure until `effect` reruns.
+	#fail(effect: Effect, cause: unknown): void {
+		const failure = { error: asError(cause) };
+		this.#failures.update((failures) => [...failures, failure]);
+		effect.cleanup(() => this.#failures.update((failures) => failures.filter((other) => other !== failure)));
 	}
 
 	// Any notification of the encoder settings re-arms a failure, including a setting mutated in place.
@@ -399,7 +419,7 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled);
 			const track = effect.get(rendition.track);
-			const error = effect.get(this.#out.error);
+			const error = effect.get(this.#fatal);
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
@@ -414,7 +434,7 @@ export class Encoder {
 			const enabled = effect.get(this.in.enabled);
 			const track = effect.get(rendition.track);
 			const allocator = effect.get(this.in.bandwidth);
-			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
+			if (!enabled || !track || !allocator || effect.get(this.#fatal)) return;
 
 			const demanded = track.demand().wanted;
 			effect.run((effect) => {
@@ -715,8 +735,7 @@ export class Encoder {
 	#abort(error: unknown, track: Moq.Track.Producer): void {
 		const failure = (this.#slot.peek() ?? this.#local).error;
 		if (failure.peek()) return;
-		const cause = error instanceof Error ? error : new Error(String(error));
-		failure.set(cause);
+		failure.set(asError(error));
 		track.close();
 	}
 
@@ -726,7 +745,7 @@ export class Encoder {
 	// stays disabled after re-enabling until the reopened capture resolves, so an unmute is one field
 	// changing too.
 	#runCatalog(effect: Effect): void {
-		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
+		const enabled = effect.get(this.in.enabled) && !effect.get(this.#fatal);
 		const slot = this.#current(effect);
 		if (!enabled) this.#paused = true;
 		const live = enabled ? effect.get(this.#live) : undefined;
@@ -764,7 +783,7 @@ export class Encoder {
 	// changed.
 	#runCodec(effect: Effect): void {
 		// A failure drops the probe too, since it may be what failed, so a recovery waits on a new one.
-		const failed = effect.get(this.#out.error) !== undefined;
+		const failed = effect.get(this.#fatal) !== undefined;
 		const enabled = !failed && effect.get(this.in.enabled);
 		const dimensions = enabled ? effect.get(this.#coded) : undefined;
 		const target = enabled ? effect.get(this.#target) : undefined;
@@ -772,6 +791,7 @@ export class Encoder {
 			this.#codec.set(undefined);
 			return;
 		}
+		effect.get(this.#retries);
 
 		// Captured now: the run's signal is replaced once a rerun starts.
 		const superseded = effect.abort;
@@ -815,7 +835,7 @@ export class Encoder {
 				if (superseded.aborted) return;
 
 				this.#codec.set(undefined);
-				this.#fail(effect);
+				this.#fail(effect, err);
 				throw err;
 			}
 		});
@@ -1025,10 +1045,20 @@ export class Encoder {
 		this.#cut = true;
 	}
 
+	/** Retry after a failure with the same capture and settings. Does nothing unless `out.error` is set. */
+	retry(): void {
+		if (this.#fatal.peek()) this.#rearm();
+		else if (this.#failures.peek().length > 0) this.#retries.update((n) => n + 1);
+	}
+
 	/** Stop and release everything this holds. */
 	close() {
 		this.#signals.close();
 	}
+}
+
+function asError(cause: unknown): Error {
+	return cause instanceof Error ? cause : new Error(String(cause));
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream

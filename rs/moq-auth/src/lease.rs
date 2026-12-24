@@ -595,6 +595,7 @@ mod tests {
 			(refusal::Reason::Forbidden, Reason::Forbidden, Some(detail.clone())),
 			(refusal::Reason::Expired, Reason::Expired, None),
 			(refusal::Reason::Malformed, Reason::Refused, None),
+			(refusal::Reason::Limit, Reason::Refused, None),
 		] {
 			let (producer, consumer) = Producer::new(grant("a"));
 			assert_eq!(consumer.detail(), None);

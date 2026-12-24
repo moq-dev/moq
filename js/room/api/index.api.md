@@ -54,6 +54,8 @@ export namespace Local {
 		readonly broadcast: import("@moq/publish").Broadcast;
 		readonly capture: Video.Capture;
 		readonly enabled: Signal<boolean>;
+		readonly error?: Getter<Error | undefined>;
+		retry?(): void;
 		readonly source: Source.Camera;
 	}
 	export interface Microphone {
@@ -71,6 +73,8 @@ export namespace Local {
 		readonly broadcast: import("@moq/publish").Broadcast;
 		readonly capture: Video.Capture;
 		readonly enabled: Signal<boolean>;
+		readonly error?: Getter<Error | undefined>;
+		retry?(): void;
 		readonly source: Source.Screen;
 	}
 }

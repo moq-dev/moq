@@ -11105,12 +11105,27 @@ pub(crate) struct Lookup {
 	// resolved broadcast (see [`broadcast::Info::path`]) because a handler is free to
 	// serve a broadcast created somewhere else entirely, or at no path at all.
 	path: Path,
-	// Egress scope applied to the resolved broadcast, so its reads are attributed.
-	// Empty (no-op) for an untagged consumer.
-	stats: stats::Scope,
+	// Who the resolved broadcast's reads are attributed to. A request counts only once it
+	// resolves: a scope opens a stats row, and a refusal must leave none.
+	egress: Egress,
 	// The identity the requester named, if any: the front may resolve on another one
 	// when the route changes while the request is in flight.
 	identity: Option<Identity>,
+}
+
+/// The egress a request is attributed to once it is served: the requester's stats session,
+/// and the absolute path it named.
+#[derive(Default)]
+struct Egress {
+	session: stats::Session,
+	named: Path,
+}
+
+impl Egress {
+	/// Open the scope, creating the path's stats row.
+	fn open(&self) -> stats::Scope {
+		self.session.egress(&self.named)
+	}
 }
 
 enum RequestState {
@@ -11145,7 +11160,7 @@ impl Lookup {
 		Self {
 			inner,
 			path: Path::default(),
-			stats: stats::Scope::default(),
+			egress: Egress::default(),
 			identity: None,
 		}
 	}
@@ -11161,9 +11176,9 @@ impl Lookup {
 		self
 	}
 
-	/// The egress scope the resolved broadcast's reads are attributed to.
-	fn with_stats(mut self, scope: stats::Scope) -> Self {
-		self.stats = scope;
+	/// What the resolved broadcast's reads are attributed to.
+	fn with_egress(mut self, egress: Egress) -> Self {
+		self.egress = egress;
 		self
 	}
 
@@ -11172,7 +11187,7 @@ impl Lookup {
 	fn hand_out(&self, broadcast: broadcast::Consumer, incarnation: Incarnation) -> broadcast::Consumer {
 		broadcast
 			.with_path(self.path.clone())
-			.with_incarnation(incarnation, self.stats.clone())
+			.with_incarnation(incarnation, self.egress.open())
 	}
 
 	/// Poll for the requested broadcast without blocking.
@@ -11583,14 +11598,22 @@ struct Miss {
 	handler: Arc<Handler>,
 	name: Path,
 	requester: Arc<Requester>,
-	stats: stats::Scope,
+	egress: Egress,
+}
+
+/// A handler's answer, which the request's own grant may still refuse.
+#[cfg(feature = "async")]
+struct Pick {
+	broadcast: broadcast::Consumer,
+	identity: Identity,
+	egress: Egress,
 }
 
 #[cfg(feature = "async")]
 enum Source {
 	Table,
 	Miss(Box<Miss>),
-	Selected(Box<broadcast::Consumer>),
+	Selected(Box<Pick>),
 }
 
 /// A session request retains its own authority, never shared with other
@@ -11614,9 +11637,16 @@ impl Admission {
 		matches!(self.source, Source::Miss(_))
 	}
 
-	pub fn selected(&self) -> Option<&broadcast::Consumer> {
+	/// The broadcast the handler selected, counted as served from here on: take it only
+	/// once [`Self::auth`] allows the request.
+	pub fn selected(&self) -> Option<broadcast::Consumer> {
 		match &self.source {
-			Source::Selected(broadcast) => Some(broadcast),
+			Source::Selected(selected) => Some(
+				selected
+					.broadcast
+					.clone()
+					.with_incarnation(Incarnation(selected.identity.clone(), 0), selected.egress.open()),
+			),
 			_ => None,
 		}
 	}
@@ -11662,12 +11692,11 @@ impl Admission {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		};
 		self.auth.select(source, binding.clone());
-		self.source = Source::Selected(Box::new(
-			answer
-				.broadcast
-				.with_path(miss.path.clone())
-				.with_incarnation(Incarnation(answer.identity, 0), miss.stats.clone()),
-		));
+		self.source = Source::Selected(Box::new(Pick {
+			broadcast: answer.broadcast.with_path(miss.path.clone()),
+			identity: answer.identity,
+			egress: std::mem::take(&mut miss.egress),
+		}));
 		Poll::Ready(Ok(()))
 	}
 }
@@ -11736,7 +11765,10 @@ impl Consumer {
 			handler: handler.clone(),
 			name: named.clone(),
 			requester,
-			stats: self.stats.egress(&named),
+			egress: Egress {
+				session: self.stats.clone(),
+				named,
+			},
 		}));
 		admission
 	}
@@ -12585,7 +12617,6 @@ impl Consumer {
 		if publish_path(&named).is_err() {
 			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
 		}
-		let scope = self.stats.egress(&named);
 		// The resolved handle is named by what *this* cursor asked for, not by the absolute
 		// path: a rooted cursor cannot name anything above its own root, so that is what a
 		// catalog it reads may reference.
@@ -12659,6 +12690,11 @@ impl Consumer {
 			},
 		};
 
+		let egress = Egress {
+			session: self.stats.clone(),
+			named,
+		};
+
 		// Pin the answer, not the shared front: a local requester on the same
 		// front can still follow a claim onto its job.
 		let answer = (serving || identity.is_some()).then(|| best.clone());
@@ -12689,7 +12725,7 @@ impl Consumer {
 			if let Some(held) = held {
 				let pending = Lookup::queued(front.request.consume(), held)
 					.with_path(requested)
-					.with_stats(scope)
+					.with_egress(egress)
 					.with_identity(answer);
 				return kio::Pending::new(pending);
 			}
@@ -12740,7 +12776,7 @@ impl Consumer {
 		kio::Pending::new(
 			Lookup::queued(consumer, held)
 				.with_path(requested)
-				.with_stats(scope)
+				.with_egress(egress)
 				.with_identity(answer),
 		)
 	}

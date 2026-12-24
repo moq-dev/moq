@@ -415,6 +415,41 @@ fn outcome_wire_fields_default_and_roundtrip_without_changing_live_count() {
 }
 
 #[test]
+fn every_refusal_kind_counts_and_round_trips() {
+	let registry = Registry::new(Default::default());
+	let handle = registry.tier(Tier::default());
+	for (index, kind) in RefusalKind::ALL.iter().copied().enumerate() {
+		for _ in 0..=index {
+			handle.refuse(Refusal::new(crate::Path::empty(), kind));
+		}
+	}
+	let counts = registry.snapshot().sessions()[0].1.sessions_refused;
+	let mut sum = counts;
+	sum.add(counts);
+	for (index, kind) in RefusalKind::ALL.iter().copied().enumerate() {
+		let count = index as u64 + 1;
+		assert_eq!(counts.count(kind), count, "{kind:?}");
+		assert_eq!(sum.count(kind), 2 * count, "{kind:?}");
+
+		let name = serde_json::json!(kind.as_str());
+		assert_eq!(serde_json::to_value(kind).unwrap(), name);
+		assert_eq!(serde_json::from_value::<RefusalKind>(name).unwrap(), kind);
+
+		// The struct's fields are named as its kinds, and each going backwards alone is a reset.
+		let mut json = serde_json::to_value(counts).unwrap();
+		json[kind.as_str()] = (count - 1).into();
+		let less: Refusals = serde_json::from_value(json).unwrap();
+		assert_eq!(less.count(kind), count - 1);
+		assert!(less.regressed(&counts), "{kind:?}");
+		assert!(!counts.regressed(&less), "{kind:?}");
+	}
+	assert_eq!(
+		serde_json::from_value::<RefusalKind>("future".into()).unwrap(),
+		RefusalKind::Refused
+	);
+}
+
+#[test]
 fn default_tier_has_empty_label() {
 	let tier = Tier::default();
 	assert_eq!(tier.as_str(), "");

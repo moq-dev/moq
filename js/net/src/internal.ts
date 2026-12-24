@@ -770,7 +770,14 @@ export interface Expiry {
 	 * wakeup on {@link changed} for when it would.
 	 */
 	aged?: (budget: number) => boolean;
+	/** What can change a verdict, whether or not it does. */
 	changed: readonly Getter<unknown>[];
+	/**
+	 * Notifies once {@link expired} turns true, so a parked read sleeps through every change that
+	 * leaves the group fresh. Judge {@link expired} before waiting on it, as with any signal.
+	 * Without it, wait on {@link changed}.
+	 */
+	stale?: Getter<unknown>;
 }
 
 /**

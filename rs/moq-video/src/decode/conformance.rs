@@ -580,7 +580,7 @@ fn non_square_cropped() {
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 #[test]
 fn a_jetson_opens_its_decoder() {
-	if crate::v4l2::jetson_codecs() {
+	if crate::device::v4l2::jetson::present() {
 		open("v4l2").expect("the Jetson decoder would not open");
 	}
 }
@@ -1063,7 +1063,7 @@ mod jetson {
 
 	/// The Jetson's decoder for `codec`, or `None` on a host without one.
 	fn open(codec: Codec) -> Option<Box<dyn Backend>> {
-		if !crate::v4l2::jetson_codecs() {
+		if !crate::device::v4l2::jetson::present() {
 			return None;
 		}
 		let config = Config {
@@ -1157,7 +1157,7 @@ mod jetson {
 	/// the NVIDIA backends ahead of it fail there and fall through to it.
 	#[test]
 	fn auto_chooses_the_jetson_decoder() {
-		if !crate::v4l2::jetson_codecs() {
+		if !crate::device::v4l2::jetson::present() {
 			return;
 		}
 		for codec in [Codec::H264, Codec::H265, Codec::Av1] {

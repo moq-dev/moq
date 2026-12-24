@@ -238,9 +238,14 @@ test("outcomes preserve distinct records across groups", async () => {
 	const reader = new Consumer(broadcast.consume()).outcomes("team");
 	const encoder = new Json.Stream.Encoder();
 	const events: unknown[] = await Bun.file(new URL("../../../rs/moq-stats/outcomes.json", import.meta.url)).json();
-	const future = { type: "refused", at: 0, endpoint: null, reason: "future" };
-	track.appendGroup({ timestamp: key(), payload: encoder.encode(future) }).finish();
-	await expect(reader.next()).rejects.toThrow();
+	for (const [reason, read] of [
+		["limit", "limit"],
+		["future", "refused"],
+	]) {
+		const record = { type: "refused", at: 0, endpoint: null, reason };
+		track.appendGroup({ timestamp: key(), payload: encoder.encode(record) }).finish();
+		expect(await reader.next()).toEqual({ ...record, reason: read } as never);
+	}
 	for (const event of events) {
 		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
 		group.finish();

@@ -1322,6 +1322,41 @@ test("a broadcast published mid-advertisement is still announced", async () => {
 });
 
 /**
+ * An advertisement out of stream credit gives up its wait, since the loop has to get back to
+ * the withdrawal that frees some.
+ */
+test("a broadcast that closes frees its stream for one waiting on stream credit", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const create = pair.server.createBidirectionalStream.bind(pair.server);
+	let credit = 1;
+	// Without credit, Chrome refuses a create.
+	pair.server.createBidirectionalStream = async (options) => {
+		if (credit === 0) throw new DOMException("Failed to create bidirectional stream.", "NetworkError");
+		credit--;
+		return create(options);
+	};
+	const { pub, origin } = publisher(pair.server);
+	const first = publish(origin, Path.from("first"));
+	void pub.runPublishNamespaces();
+	const one = await nextStream(pair.client);
+	await readPublishNamespace(one);
+	await acceptPublishNamespace(one);
+
+	publish(origin, Path.from("second"));
+	await clock.advance(Duration.ZERO);
+	first.close();
+	const withdrawn = one.reader.done().catch(error);
+	await clock.advance(Duration.secs(10));
+	expect(await withdrawn).toMatchObject({ code: StreamCode.Cancel });
+
+	credit = 1;
+	const two = await clock.drive(nextStream(pair.client));
+	expect(await readPublishNamespace(two)).toBe(Path.from("second"));
+	origin.close();
+});
+
+/**
  * A peer may decline an advertisement and stay connected. Recording it as advertised
  * anyway would strand the namespace: nothing re-adds it to the diff, so it would never
  * be offered again for the life of the session.
@@ -3803,49 +3838,46 @@ test("draft-22: a fill works on a dynamically requested track", async () => {
 });
 
 // A failed group stream must release that group while the subscription serves later ones.
-// Chromium can throw synchronously after closure; other transports reject their open promise.
-for (const synchronous of [true, false]) {
-	test(`a ${synchronous ? "thrown" : "rejected"} group open does not escape the subscription`, async () => {
-		using clock = manual();
-		const fx = fixture();
-		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-		const attempted = Promise.withResolvers<void>();
-		const failure = new Error("stream opening failed");
-		const create = spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(() => {
-			attempted.resolve();
-			if (synchronous) throw failure;
-			return Promise.reject(failure);
-		});
-		const { client } = await runSubscribe(
-			fx,
-			new Subscribe({
-				requestId: 7n,
-				trackNamespace: Path.from("test"),
-				trackName: "video",
-				subscriberPriority: 0,
-				filter: { kind: "absolute", startGroup: 0n, startObject: 0n },
-			}),
-		);
-
-		try {
-			writeGroup(track, 1);
-			await attempted.promise;
-			await clock.advance(Duration.ZERO);
-			writeGroup(track, 1);
-
-			const next = await fx.uni.read();
-			if (next.done) throw new Error("subscription ended after its first group failed");
-			const served = await readGroup(next.value);
-			expect(served.sequence).toBe(1n);
-			expect(served.objects).toEqual([{ id: 0, payload: "1.0" }]);
-			expect(create).toHaveBeenCalledTimes(2);
-		} finally {
-			client.close();
-			fx.close();
-			await clock.advance(Duration.ZERO);
-		}
+test("a failed group open does not escape the subscription", async () => {
+	using clock = manual();
+	const fx = fixture();
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const attempted = Promise.withResolvers<void>();
+	const failure = new Error("stream opening failed");
+	const opens = spyOn(Writer, "tryOpen").mockImplementationOnce(() => {
+		attempted.resolve();
+		return Promise.reject(failure);
 	});
-}
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 7n,
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			subscriberPriority: 0,
+			filter: { kind: "absolute", startGroup: 0n, startObject: 0n },
+		}),
+	);
+
+	try {
+		writeGroup(track, 1);
+		await attempted.promise;
+		await clock.advance(Duration.ZERO);
+		writeGroup(track, 1);
+
+		const next = await fx.uni.read();
+		if (next.done) throw new Error("subscription ended after its first group failed");
+		const served = await readGroup(next.value);
+		expect(served.sequence).toBe(1n);
+		expect(served.objects).toEqual([{ id: 0, payload: "1.0" }]);
+		expect(opens).toHaveBeenCalledTimes(2);
+	} finally {
+		opens.mockRestore();
+		client.close();
+		fx.close();
+		await clock.advance(Duration.ZERO);
+	}
+});
 
 // PUBLISH_DONE MUST wait until every stream the subscription will open is closed, so its
 // Stream Count is final. A group still queued for a stream slot when the track ends is one.

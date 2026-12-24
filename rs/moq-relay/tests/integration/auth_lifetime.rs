@@ -2524,6 +2524,7 @@ async fn websocket_refusal_is_in_band() {
 			Answer::Refuse(Reason::Malformed),
 			moq_net::SessionError::MalformedAuthToken,
 		),
+		(Answer::Refuse(Reason::Limit), moq_net::SessionError::TooManyRequests),
 	] {
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		script.on_connect(answer);

@@ -1,4 +1,4 @@
-//! NVIDIA Jetson's userspace V4L2 codec path.
+//! `libnvv4l2`, the userspace driver behind a Jetson's codec nodes.
 //!
 //! On a Jetson, `/dev/v4l2-nvdec` and `/dev/v4l2-nvenc` are placeholders: character device 1,3,
 //! the same as `/dev/null`, so the kernel never sees an ioctl meant for the codec. `libnvv4l2`
@@ -15,6 +15,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use super::sys::Ioctl;
+
 /// Where to look for the library: its own name, which resolves through `LD_LIBRARY_PATH`, then
 /// where JetPack installs it. The installed copy's soname is `libv4l2.so.0`, so the loader cache
 /// files it under the stock libv4l's name and a bare `libnvv4l2.so` finds nothing; JetPack 7 puts
@@ -24,9 +26,6 @@ const LIBRARY: [&str; 3] = [
 	"/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so",
 	"/usr/lib/aarch64-linux-gnu/tegra/libnvv4l2.so",
 ];
-
-/// The placeholder nodes `libnvv4l2` drives, which no `/dev/video*` search finds.
-pub(super) const NODES: [&str; 2] = ["/dev/v4l2-nvdec", "/dev/v4l2-nvenc"];
 
 /// Whether the hardware under `libnvv4l2` can be reached through the device nodes in `dev`, or what
 /// is missing.
@@ -60,13 +59,13 @@ pub(super) fn reachable(dev: &Path) -> io::Result<()> {
 
 type Open = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
 type Close = unsafe extern "C" fn(c_int) -> c_int;
-type Ioctl = unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int;
+type IoctlFn = unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int;
 
 /// `libnvv4l2`'s entry points, kept alongside the library that backs them.
 pub(super) struct Lib {
 	open: Open,
 	close: Close,
-	ioctl: Ioctl,
+	ioctl: IoctlFn,
 	_library: libloading::Library,
 }
 
@@ -108,7 +107,7 @@ impl Lib {
 			Ok(Self {
 				open: *library.get::<Open>(b"v4l2_open\0")?,
 				close: *library.get::<Close>(b"v4l2_close\0")?,
-				ioctl: *library.get::<Ioctl>(b"v4l2_ioctl\0")?,
+				ioctl: *library.get::<IoctlFn>(b"v4l2_ioctl\0")?,
 				_library: library,
 			})
 		}
@@ -141,10 +140,10 @@ impl Fd {
 	///
 	/// # Safety
 	///
-	/// `arg` must point to the struct `request` is defined for, valid for the call.
-	pub(super) unsafe fn ioctl(&self, request: c_ulong, arg: *mut c_void) -> io::Result<()> {
-		// SAFETY: the caller's contract.
-		match unsafe { (self.lib.ioctl)(self.fd, request, arg) } {
+	/// A pointer in `arg` must be valid for the call, for what `request` reads or writes there.
+	pub(super) unsafe fn ioctl<T>(&self, request: Ioctl<T>, arg: &mut T) -> io::Result<()> {
+		// SAFETY: `request` takes a `T`, and the caller vouches for what it points to.
+		match unsafe { (self.lib.ioctl)(self.fd, request.code, (&raw mut *arg).cast::<c_void>()) } {
 			-1 => Err(io::Error::last_os_error()),
 			_ => Ok(()),
 		}

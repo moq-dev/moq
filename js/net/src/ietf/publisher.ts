@@ -2655,15 +2655,16 @@ export class Publisher {
 		if (requestId === undefined) return "dropped";
 
 		// Opening is inside the try because it fails like any other advertisement does:
-		// a peer out of stream credit rejects here, and letting that escape would unwind
-		// the announce loop and take discovery down for the whole session, rather than
-		// leaving this one namespace unadvertised.
+		// a peer that returns no stream credit rejects here, and letting that escape would
+		// unwind the announce loop and take discovery down for the whole session, rather than
+		// leaving this one namespace unadvertised. The loop waits on each advertisement, so
+		// waiting on forever for credit would also hold back the withdrawals that free it.
 		let request: RequestStream | undefined;
 		try {
 			const deadline = new Deadline(Duration.millis(ADVERTISE_TIMEOUT_MS));
 			const answer = await deadline.wait(
 				(async (): Promise<Answer> => {
-					const opened = await RequestStream.open(this.#session, deadline, { quic: this.#quic });
+					const opened = await RequestStream.open(this.#session, deadline, { quic: this.#quic, stall: true });
 					request = opened;
 					const version = this.#session.version;
 					const token = this.#auth?.carried(auth);

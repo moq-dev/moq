@@ -20,7 +20,7 @@ A grant specifies which **path prefixes** a session may publish and subscribe to
 
 With `[auth] url`, the relay POSTs JSON to your auth server on each session event:
 
-- **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed", "detail": "...", "root": "...", "tier": "..."}`) to reject.
+- **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed"|"limit", "detail": "...", "root": "...", "tier": "..."}`) to reject. `"limit"` says the credential or address has too many live sessions: sessions close with `TOO_MANY_REQUESTS` and HTTP requests get `429`. A token presented in band is retried with backoff, but a client whose first connect is refused stops, so your app decides when to try again. In 0.22, `@moq/auth` parses it as `"refused"`.
 - **`attach`**: an additional credential presented [in band](#in-band-renewal) on a live session.
 - **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries.
 - **`end`**: sent on close with duration, close reason, and byte counts.

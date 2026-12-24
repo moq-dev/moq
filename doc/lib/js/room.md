@@ -38,6 +38,7 @@ const room = new Room({
 ```
 
 - **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Viewers need publish access under `echoPath`: a prefix like `viewers` is shared by camera and screen, so give each player its own echo name, while `""` keeps feedback under each broadcast's own path. `echoPath` is deprecated: 0.23.0 replaces it with `feedbackPath`.
+- **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it.
 - **Remote participants**: `room.out.remotes` maps each participant ID to a `Remote` exposing `out.camera` and `out.screen` members (`member.canvas.set(canvas)`, `member.muted.set(true)`, and `member.player` for stats).
 - **Chat**: `Chat` adds a text chat track with short retained history.
 - **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).

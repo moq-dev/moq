@@ -2,7 +2,7 @@
 
 ## Goal
 
-Complete the breaking `0.23` half of [auth-limit-refusal-reason.md](/quest/0.22.x/auth-limit-refusal-reason.md): add `"limit"` to `@moq/auth`'s `RefusalSchema.reason` union (matching Rust's `moq_auth::refusal::Reason::Limit`), and delete the `0.22.x` `TEMPORARY MIGRATION` shim in `rs/moq-stats/src/produce.rs` so `outcomes.json` emits `"limit"` on individual `Outcome::Refused` records now that `0.22.x`+ readers carry `#[serde(other)]` and `z.catch(..., "refused")`.
+Complete the breaking `0.23` half of [moq-dev/moq#13501](https://github.com/moq-dev/moq/pull/13501): add `"limit"` to `@moq/auth`'s `RefusalSchema.reason` union (matching Rust's `moq_auth::refusal::Reason::Limit`), and delete the `0.22.x` `TEMPORARY MIGRATION` shim in `rs/moq-stats/src/produce.rs` so `outcomes.json` emits `"limit"` on individual `Outcome::Refused` records now that `0.22.x`+ readers carry `#[serde(other)]` and `z.catch(..., "refused")`.
 
 Non-goals: any change to `moq-auth` Rust types, `moq-relay` session/HTTP status mappings, or `sessions_refused.limit` aggregate counters (already landed in `0.22.x`).
 
@@ -19,10 +19,6 @@ Steps:
 - Run `just check` and `just api-diff js` (PR title takes `!` for the `@moq/auth` union widening).
 
 Public API: breaking for `@moq/auth` (`Refusal["reason"]` gains `"limit"`). Wire: `outcomes.json` individual `Outcome::Refused` frames now emit `"limit"` directly (handled by `0.22.x`+ `moq-stats` and `@moq/stats` readers via `#[serde(other)]` / `z.catch`).
-
-## Required
-
-- [Add limit refusal reason across moq-auth, moq-net, moq-relay, and stats](/quest/0.22.x/auth-limit-refusal-reason.md) - lands `Reason::Limit`, `RefusalKind::Limit`, reader fallbacks, and the temporary `outcomes.json` compatibility shim in `0.22.x`
 
 ## Related
 

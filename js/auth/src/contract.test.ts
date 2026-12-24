@@ -332,7 +332,9 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 		});
 		expect(RefusalSchema.parse({ reason })).toEqual({ reason });
 	}
-	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
+	for (const reason of ["limit", "future"]) {
+		expect(RefusalSchema.parse({ reason })).toEqual({ reason: "refused" });
+	}
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
 });
 

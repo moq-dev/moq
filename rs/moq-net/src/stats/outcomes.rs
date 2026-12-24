@@ -13,19 +13,23 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
+// Explicit discriminants keep existing `as` values: `#[serde(other)]` must stay last.
 pub enum RefusalKind {
-	/// The admission decider refused the session.
-	Refused,
 	/// The admission decider could not answer.
-	Unavailable,
+	Unavailable = 1,
 	/// The admission request cannot be decided.
-	Request,
+	Request = 2,
 	/// The grant covers none of the requested operations.
-	Forbidden,
+	Forbidden = 3,
 	/// A membership proof was missing or invalid.
-	Membership,
+	Membership = 4,
 	/// The verified credential expired before admission.
-	Expired,
+	Expired = 5,
+	/// The credential or address is at its limit of live sessions.
+	Limit = 6,
+	/// The admission decider refused the session, or a kind this version does not know.
+	#[serde(other)]
+	Refused = 0,
 }
 
 impl RefusalKind {
@@ -37,6 +41,7 @@ impl RefusalKind {
 		Self::Forbidden,
 		Self::Membership,
 		Self::Expired,
+		Self::Limit,
 	];
 	/// The stable stats and metrics name.
 	pub const fn as_str(self) -> &'static str {
@@ -47,6 +52,7 @@ impl RefusalKind {
 			Self::Forbidden => "forbidden",
 			Self::Membership => "membership",
 			Self::Expired => "expired",
+			Self::Limit => "limit",
 		}
 	}
 }
@@ -68,6 +74,8 @@ pub struct Refusals {
 	pub membership: u64,
 	/// The verified credential expired before admission.
 	pub expired: u64,
+	/// The credential or address is at its limit of live sessions.
+	pub limit: u64,
 }
 
 impl Refusals {
@@ -80,6 +88,7 @@ impl Refusals {
 			RefusalKind::Forbidden => self.forbidden,
 			RefusalKind::Membership => self.membership,
 			RefusalKind::Expired => self.expired,
+			RefusalKind::Limit => self.limit,
 		}
 	}
 	/// Add every kind from another readout.
@@ -90,6 +99,7 @@ impl Refusals {
 		self.forbidden = self.forbidden.saturating_add(other.forbidden);
 		self.membership = self.membership.saturating_add(other.membership);
 		self.expired = self.expired.saturating_add(other.expired);
+		self.limit = self.limit.saturating_add(other.limit);
 	}
 	/// Whether any cumulative count went backwards.
 	pub fn regressed(&self, previous: &Self) -> bool {
@@ -99,6 +109,7 @@ impl Refusals {
 			|| self.forbidden < previous.forbidden
 			|| self.membership < previous.membership
 			|| self.expired < previous.expired
+			|| self.limit < previous.limit
 	}
 }
 
@@ -110,6 +121,7 @@ pub(super) struct RefusalCounters {
 	forbidden: AtomicU64,
 	membership: AtomicU64,
 	expired: AtomicU64,
+	limit: AtomicU64,
 }
 
 impl RefusalCounters {
@@ -121,6 +133,7 @@ impl RefusalCounters {
 			RefusalKind::Forbidden => &self.forbidden,
 			RefusalKind::Membership => &self.membership,
 			RefusalKind::Expired => &self.expired,
+			RefusalKind::Limit => &self.limit,
 		}
 	}
 	pub(super) fn snapshot(&self) -> Refusals {
@@ -131,6 +144,7 @@ impl RefusalCounters {
 			forbidden: self.forbidden.load(Ordering::Relaxed),
 			membership: self.membership.load(Ordering::Relaxed),
 			expired: self.expired.load(Ordering::Relaxed),
+			limit: self.limit.load(Ordering::Relaxed),
 		}
 	}
 }

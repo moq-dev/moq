@@ -1,18 +1,18 @@
-//! Hardware H.264 and H.265 backend via the V4L2 stateful M2M encoder (Linux).
+//! Hardware H.264 backend via the V4L2 stateful M2M encoder (Linux).
 //!
 //! The encoder most ARM SoCs ship: a Raspberry Pi's VideoCore (`bcm2835-codec`),
 //! and the equivalent block on Rockchip, Amlogic, Allwinner, and Samsung parts.
 //! Without it a Pi either republishes what `rpicam-vid` already encoded or
 //! spends its CPU on openh264.
 //!
-//! Behind the `v4l2` feature. It costs nothing at build or run time (the
+//! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
 //! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.
 //!
 //! Feeds the driver 8-bit 4:2:0 and takes back Annex-B with in-band SPS/PPS
 //! ahead of every IDR, which is the avc3 shape the H.264 importer expects.
-//! [`Planes`](crate::v4l2::Planes) owns the layout: the driver picks the raw
+//! [`Layout`] owns where the samples go: the driver picks the raw
 //! fourcc, the stride, and the padded row count, and none of the three has to be
 //! what was asked for.
 //!
@@ -33,116 +33,68 @@
 //! and plays back with a correct picture. The ioctl sequence is carried over
 //! from an implementation that also ran on a Pi Zero 2 W and a Pi 3; those two
 //! have not been re-run with this port.
+//!
+//! An NVIDIA Jetson's encoder opens through [`open`] too, but is driven by [`jetson`].
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use kodecs_v4l::sys::{
-	V4L2_CID_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE, V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE, V4L2_CID_MPEG_VIDEO_BITRATE,
-	V4L2_CID_MPEG_VIDEO_BITRATE_MODE, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
-	V4L2_CID_MPEG_VIDEO_GOP_SIZE, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
-	V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-	V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
-	V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, V4L2_ENC_CMD_START, V4L2_ENC_CMD_STOP,
-	v4l2_mpeg_mfc51_video_force_frame_type_V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_I_FRAME,
-	v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED,
-	v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
-	v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED, v4l2_mpeg_video_h264_level,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_0,
-	v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
-	v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
-	v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
-};
+use kodecs_v4l::buffer::Flags;
+use kodecs_v4l::control::{self, BitrateMode, Control, FrameSkipMode, H264Level, H264Profile, HeaderMode};
+use kodecs_v4l::m2m::{self, Capture, Dequeue, Encoder, Layout, Output, Queue, Ready, Rect, Request};
+use kodecs_v4l::{Device, Fraction};
 use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Choice, Encoded, keyframe_unit};
-use crate::v4l2::{self, Dequeue, Device, Dir, Engine, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, FrameRate, I420, Size, Surface};
+use super::{Backend, Encoded, keyframe_unit};
+use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::device::v4l2::jetson::ENCODER;
+use crate::device::v4l2::{self, Node, Role};
+use crate::{Color, Error, Frame, Size};
+
+mod jetson;
 
 pub(crate) const NAME: &str = "v4l2";
 
-/// Which node encodes `codec`: one that takes raw 4:2:0 in and gives the codec back under
-/// either of its names, or `None` for a codec this backend does not encode.
-fn role(codec: Codec) -> Option<Role> {
-	let output: &'static [u32] = match codec {
-		Codec::H264 => &[v4l2::H264],
-		Codec::H265 => &[v4l2::HEVC, v4l2::H265],
-		Codec::Av1 => return None,
-	};
-	Some(Role {
-		input: v4l2::RAW,
-		output,
-	})
-}
+/// Which node encodes: one that takes raw 4:2:0 in and gives H.264 back.
+const ROLE: Role = Role {
+	input: v4l2::RAW,
+	output: &[v4l2::H264],
+};
 
-/// `libnvv4l2`'s controls, as offsets from `V4L2_CID_MPEG_BASE` in `v4l2_nv_extensions.h`: how
-/// many frames apart IDR pictures fall, whether each carries the parameter sets, whether the SPS
-/// carries a VUI, and whether that VUI says the samples are full range.
-const V4L2_CID_MPEG_VIDEO_IDR_INTERVAL: u32 = 0x0099_0900 + 514;
-const V4L2_CID_MPEG_VIDEOENC_INSERT_SPS_PPS_AT_IDR: u32 = 0x0099_0900 + 535;
-const V4L2_CID_MPEG_VIDEOENC_INSERT_VUI: u32 = 0x0099_0900 + 546;
-const V4L2_CID_MPEG_VIDEOENC_EXTENDED_COLORFORMAT: u32 = 0x0099_0900 + 548;
-
-/// Whether this process's Jetson can encode, from the first open that has to know.
-static ENGINE: Engine = Engine::new();
-
-/// Encode one picture on the Jetson's engine.
-fn try_engine() -> Result<(), Error> {
-	let size = Size::new(320, 240);
-	let config = Config {
-		// Named, which opens without asking for the verdict this is for.
-		backend: Choice::Named(NAME.to_owned()),
-		..Config::new(size.width, size.height, FrameRate::integer(30))
-	};
-	answers(V4l2::open(&config)?.as_mut(), size)
-}
-
-/// Whether `encoder`, opened at `size`, gives back an access unit for a picture.
-fn answers(encoder: &mut dyn Backend, size: Size) -> Result<(), Error> {
-	let grey = I420::new(size, vec![0x80; I420::len(size)?])?;
-	encoder.encode(&Frame::new(Timestamp::from_micros(0)?, Surface::I420(grey)), false)?;
-	encoder.flush()?;
-	match encoder.receive()? {
-		Some(_) => Ok(()),
-		None => Err(Error::codec(anyhow::anyhow!("a picture encoded to no access unit"))),
+/// Open the V4L2 encoder for `config`: the Jetson's where the host has one or `config` names it,
+/// the kernel's anywhere else.
+pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+	match ENCODER.node(config.device.video()) {
+		Some(node) => jetson::Jetson::open(node, config),
+		None => V4l2::open(config),
 	}
 }
 
-/// Whether the node [`V4l2::open`] would pick for `codec` honors a cut, or there is none to pick.
+/// Whether the encoder [`open`] would pick for `codec` honors a cut, or there is none to pick.
 pub(super) fn always_cuts(codec: Codec, device: &crate::Device) -> bool {
-	role(codec).is_none_or(|role| v4l2::open(&role, device.video()).map_or(true, |device| takes_cuts(&device)))
-}
-
-/// Whether `device` takes a keyframe request. `libnvv4l2` answers no `VIDIOC_QUERYCTRL`; its
-/// request is the one in `v4l2_nv_extensions.h`.
-fn takes_cuts(device: &Device) -> bool {
-	device.jetson() || device.has_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)
+	let device = device.video();
+	if codec != Codec::H264 || ENCODER.node(device).is_some() {
+		return true;
+	}
+	let Ok((node, _)) = Node::open(&ROLE, device, Encoder::new) else {
+		return true;
+	};
+	// A driver that cannot be asked fails the open as well.
+	node.device.has_control(control::FORCE_KEY_FRAME).unwrap_or(true)
 }
 
 /// Raw frames the driver may hold at once. Enough to keep the hardware fed
 /// while the caller converts the next frame, and no more: every buffer is a
 /// full picture of memory on a board that has little.
-const RAW_BUFFERS: u32 = 4;
+const RAW_BUFFERS: NonZeroU32 = NonZeroU32::new(4).unwrap();
 
 /// Coded buffers. More than [`RAW_BUFFERS`] so a run of large access units
 /// never leaves the encoder with nowhere to write.
-const CODED_BUFFERS: u32 = 8;
+const CODED_BUFFERS: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// How long [`Backend::encode`] waits for the driver to hand a raw buffer back
 /// before giving up on the frame. Reached only if the hardware has stalled:
@@ -167,13 +119,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CARRY_LIMIT: usize = 64 * 1024;
 
 pub(crate) struct V4l2 {
-	device: Device,
+	node: Node,
+	encoder: Encoder,
 	/// The OUTPUT queue: raw frames going in.
-	raw: Queue,
+	raw: Output,
 	/// The CAPTURE queue: coded access units coming back.
-	coded: Queue,
+	coded: Capture,
 	/// Where a raw frame's samples go in a `raw` buffer.
-	planes: Planes,
+	layout: Layout,
+	/// Bytes a raw frame takes in each plane of a `raw` buffer.
+	used: Vec<usize>,
 	size: Size,
 	/// Frames the driver has taken and not yet answered with an access unit.
 	pending: Pending,
@@ -195,9 +150,6 @@ pub(crate) struct V4l2 {
 	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
 	/// when [`Config::qp`] sets none.
 	qp: String,
-	/// Whether a Jetson surface has had to cross on the CPU for its colour format, which is
-	/// logged once.
-	recolored: bool,
 }
 
 /// Whether the queues stream.
@@ -221,76 +173,165 @@ fn failed() -> Error {
 }
 
 impl V4l2 {
-	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+	fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		if config.codec != Codec::H264 {
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} encodes H.264 only, except on an NVIDIA Jetson"
+			)));
+		}
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
 
-		let Some(role) = role(config.codec) else {
-			return Err(Error::UnsupportedCodec(format!("{NAME} encodes H.264 and H.265 only")));
-		};
-		let device = v4l2::open(&role, config.device.video())?;
-		// A caller that named this backend gets it, and any fault at the first frame.
-		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
-			ENGINE.check(try_engine)?;
+		let (node, encoder) = Node::open(&ROLE, config.device.video(), Encoder::new)?;
+		let device = &node.device;
+
+		// Before `VIDIOC_S_FMT`: bcm2835-codec picks its encoder configuration
+		// from the profile and level at format time, and a level set afterwards
+		// does not take.
+		device
+			.set_control(control::H264_PROFILE, H264Profile::ConstrainedBaseline)
+			.map_err(node.err("set the H.264 profile"))?;
+		device
+			.set_control(control::H264_LEVEL, h264_level(config)?)
+			.map_err(node.err("set the H.264 level"))?;
+		device
+			.set_control(
+				control::GOP_SIZE,
+				config.keyframe_interval().min(i32::MAX as u32) as i32,
+			)
+			.map_err(node.err("set the GOP size"))?;
+		set_bitrate(device, config.resolved_bitrate().as_bps()).map_err(node.err("set the bitrate"))?;
+		// Constant rate is what a live uplink wants: the congestion controller
+		// already owns the rate, and a variable-rate encoder would spend it on the
+		// wrong frames.
+		node.try_control(control::BITRATE_MODE, BitrateMode::Cbr);
+		// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
+		// limits) does so by default, so only a request to rule skips out touches
+		// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
+		// one existed. A driver that takes neither may still skip, so it refuses.
+		if config.frame_drops == FrameDrops::Never {
+			let disabled = node.try_control(control::FRAME_SKIP_MODE, FrameSkipMode::Disabled)
+				| node.try_control(control::MFC51_FRAME_SKIP_MODE, FrameSkipMode::Disabled);
+			if !disabled {
+				return Err(super::refuse_frame_drops(
+					NAME,
+					"the driver took no frame-skip control set to disabled",
+				));
+			}
+		}
+		let frame_drops = config.frame_drops;
+		let qp = set_qp(&node, config.qp).map_err(node.err("query the quantizer controls"))?;
+
+		// The parameter sets belong in the first access unit rather than on a coded
+		// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
+		// s5p-mfc's default, emits them matched to no source frame and with no
+		// timestamp worth publishing them under. Optional because not every driver
+		// has the control, and [`Pending`] carries them into the next access unit
+		// where it does not land.
+		node.try_control(control::HEADER_MODE, HeaderMode::JoinedWithFirstFrame);
+
+		// The two spellings of "repeat the parameter sets", neither of which every
+		// driver has. A subscriber joining at any keyframe needs SPS/PPS in band
+		// ahead of it, so if neither lands the track is only joinable at its first
+		// keyframe and that is worth a warning.
+		let repeat = node.try_control(control::REPEAT_SEQUENCE_HEADER, true)
+			| node.try_control(control::PREPEND_SPS_PPS_TO_IDR, true);
+		if !repeat {
+			tracing::warn!(
+				encoder = NAME,
+				device = %node.path().display(),
+				"driver repeats no parameter sets; subscribers can only join at the first keyframe"
+			);
 		}
 
-		let codec = config.codec;
-		// The name this node takes the codec under, which `open` checked it offers.
-		let offered = device.formats(Dir::Capture)?;
-		let output = role
-			.output
-			.iter()
-			.copied()
-			.find(|code| offered.contains(code))
-			.ok_or_else(|| Error::codec(anyhow::anyhow!("the V4L2 encoder stopped offering {codec:?}")))?;
+		// A driver without the control keeps to `V4L2_CID_MPEG_VIDEO_GOP_SIZE`
+		// alone, so every group falls on its boundary rather than the caller's.
+		// Said once here; each refused cut then names the backend in its error.
+		let cuts = device
+			.has_control(control::FORCE_KEY_FRAME)
+			.map_err(node.err("query the keyframe control"))?;
+		if !cuts {
+			tracing::info!(
+				encoder = NAME,
+				device = %node.path().display(),
+				"driver takes no keyframe request; cuts are refused and groups fall on the GOP boundary"
+			);
+		}
 
-		// bcm2835-codec takes its configuration only before the formats, and `libnvv4l2` only
-		// after them.
-		let (settings, (coded, raw)) = match device.jetson() {
-			false => {
-				let settings = configure(&device, config)?;
-				(settings, negotiate(&device, config, size, output)?)
-			}
-			true => {
-				let formats = negotiate(&device, config, size, output)?;
-				(configure(&device, config)?, formats)
-			}
-		};
-		let Settings { frame_drops, qp, cuts } = settings;
+		// Coded first, raw second, which is the order
+		// `Documentation/userspace-api/media/v4l/dev-encoder.rst` gives under
+		// "Initialization" and not just a preference: an encoder derives a new
+		// OUTPUT format from the CAPTURE format it is given, so a raw format
+		// negotiated first is one the driver is free to have replaced by the time
+		// its stride is read.
+		let coded = encoder
+			.set_format(
+				Queue::Capture,
+				&Request {
+					size: Some(coded_size(size)),
+					..Request::new(size.width, size.height, v4l2::H264)
+				},
+			)
+			.map_err(node.err("set the coded format"))?;
+		if coded.fourcc != v4l2::H264 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"V4L2 encoder answered an H264 request with {}",
+				coded.fourcc
+			)));
+		}
 
-		let planes = Planes::new(&raw, Rect::whole(size))?;
+		let raw = encoder
+			.set_format(
+				Queue::Output,
+				&Request {
+					color: Some(color(config.resolved_color())?),
+					..Request::new(size.width, size.height, v4l2::NV12)
+				},
+			)
+			.map_err(node.err("set the raw format"))?;
+
+		// Rate control spends the bitrate per unit of time, so it needs to know how
+		// much time a frame is. A driver without the ioctl assumes 30.
+		if let Err(err) = encoder.set_frame_interval(Fraction::new(
+			config.framerate.denominator(),
+			config.framerate.numerator(),
+		)) {
+			tracing::debug!(encoder = NAME, %err, "driver does not take a framerate");
+		}
+
+		let layout = Layout::new(&raw, Rect::new(size.width, size.height)).map_err(node.err("lay out a raw frame"))?;
+		let used = raw.planes.iter().map(|plane| plane.size as usize).collect();
 
 		tracing::info!(
 			encoder = NAME,
-			device = %device.path().display(),
-			format = v4l2::name(raw.pixelformat),
+			device = %node.path().display(),
+			format = %raw.fourcc,
 			stride = raw.planes[0].stride,
 			width = size.width,
 			height = size.height,
-			codec = v4l2::name(coded.pixelformat),
-			"opened encoder"
+			"opened H.264 encoder"
 		);
 
-		let raw = Queue::alloc(&device, Dir::Output, raw, RAW_BUFFERS)?;
-		let coded = Queue::alloc(&device, Dir::Capture, coded, CODED_BUFFERS)?;
+		let raw = encoder.output(RAW_BUFFERS).map_err(node.err("allocate raw buffers"))?;
+		let coded = encoder
+			.capture(CODED_BUFFERS)
+			.map_err(node.err("allocate coded buffers"))?;
 
 		Ok(Box::new(Self {
-			device,
+			node,
+			encoder,
 			raw,
 			coded,
-			planes,
+			layout,
+			used,
 			size,
-			pending: Pending {
-				codec: config.codec,
-				..Pending::default()
-			},
+			pending: Pending::default(),
 			ready: VecDeque::new(),
 			phase: Phase::Stopped,
 			drainable: true,
 			cuts,
 			frame_drops,
 			qp,
-			recolored: false,
 		}))
 	}
 
@@ -317,11 +358,8 @@ impl V4l2 {
 	}
 
 	fn start_queues(&mut self) -> Result<(), Error> {
-		self.raw.stream_on(&self.device)?;
-		while let Some(index) = self.coded.take_free() {
-			self.coded.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		self.coded.stream_on(&self.device)
+		self.raw.start().map_err(self.node.err("start the raw queue"))?;
+		self.coded.start().map_err(self.node.err("start the coded queue"))
 	}
 
 	/// Stop both queues, which takes every buffer back from the driver and ends
@@ -335,8 +373,8 @@ impl V4l2 {
 	/// "Reset".
 	fn stop(&mut self) -> Result<(), Error> {
 		self.phase = Phase::Failed;
-		self.raw.stop(&self.device)?;
-		self.coded.stop(&self.device)?;
+		self.raw.stop().map_err(self.node.err("stop the raw queue"))?;
+		self.coded.stop().map_err(self.node.err("stop the coded queue"))?;
 		// Frames the driver handed back unencoded, which no access unit answers,
 		// and a header carried for a stream the reset encoder starts over.
 		self.pending.forget();
@@ -345,22 +383,25 @@ impl V4l2 {
 		Ok(())
 	}
 
-	/// Take a raw buffer, waiting for the driver to release one if it holds them
-	/// all.
-	fn free_buffer(&mut self) -> Result<u32, Error> {
+	/// Wait for the driver to release a raw buffer if it holds them all, for up to
+	/// [`BUFFER_TIMEOUT`].
+	fn wait_free(&mut self) -> Result<(), Error> {
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		loop {
 			self.reclaim()?;
-			if let Some(index) = self.raw.take_free() {
-				return Ok(index);
+			if self.raw.buffer().is_some() || Instant::now() >= deadline {
+				return Ok(());
 			}
-			if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 encoder held every input buffer for {BUFFER_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::OUTPUT)?;
 		}
+	}
+
+	/// Park until any of `interest` comes, or [`POLL_INTERVAL`] elapses.
+	fn wait(&self, interest: Ready) -> Result<(), Error> {
+		self.encoder
+			.wait(interest, POLL_INTERVAL)
+			.map_err(self.node.err("wait"))?;
+		Ok(())
 	}
 
 	/// Take back every raw buffer the driver has finished reading.
@@ -368,12 +409,11 @@ impl V4l2 {
 	/// A buffer flagged `V4L2_BUF_FLAG_ERROR` is one the driver gave up on, so no
 	/// access unit will ever answer that frame.
 	fn reclaim(&mut self) -> Result<(), Error> {
-		while let Some(buffer) = self.raw.dequeue(&self.device)?.buffer() {
-			if buffer.failed() {
-				tracing::warn!(encoder = NAME, buffer = buffer.index, "V4L2 encoder dropped a frame");
-				self.pending.dropped(buffer.timestamp);
+		while let Some(read) = self.raw.reclaim().map_err(self.node.err("reclaim a raw frame"))? {
+			if read.flags.contains(Flags::ERROR) {
+				tracing::warn!(encoder = NAME, "V4L2 encoder dropped a frame");
+				self.pending.dropped(stamped(read.timestamp));
 			}
-			self.raw.reclaim(buffer.index);
 		}
 		Ok(())
 	}
@@ -387,42 +427,41 @@ impl V4l2 {
 		self.reclaim()?;
 
 		loop {
-			let buffer = match self.coded.dequeue(&self.device)? {
-				Dequeue::Buffer(buffer) => buffer,
+			let frame = match self.coded.dequeue().map_err(self.node.err("dequeue an access unit"))? {
+				Dequeue::Frame(frame) => frame,
 				Dequeue::Empty => return Ok(false),
-				// Past the buffer flagged `V4L2_BUF_FLAG_LAST`, which is the end of a
-				// sequence just as much as the flag itself is.
 				Dequeue::Ended => return Ok(true),
 			};
 
-			let payload = access_unit(self.coded.payload(&buffer, 0), buffer.written(0));
+			let metadata = frame.metadata();
+			let key = stamped(metadata.timestamp);
+			let payload = access_unit(frame.plane(0).unwrap_or_default());
 			// Back to the driver before anything can fail: a coded buffer left out
 			// of the pool is one the encoder never gets to write again.
-			self.coded.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
+			drop(frame);
 
-			if buffer.failed() {
+			if metadata.flags.contains(Flags::ERROR) {
 				// Whatever is in the buffer is not a whole access unit, which is what a
 				// `coded_size` too small for a keyframe produces. Publishing it would
 				// put a truncated NAL in the middle of the track.
 				tracing::warn!(
 					encoder = NAME,
-					buffer = buffer.index,
-					bytes = buffer.bytesused[0],
+					bytes = payload.len(),
 					"V4L2 encoder flagged an access unit bad"
 				);
-				self.pending.dropped(buffer.timestamp);
+				self.pending.dropped(key);
 			} else if !payload.is_empty()
-				&& let Some((payload, timestamp)) = self.pending.matched(buffer.timestamp, payload)
+				&& let Some((payload, timestamp)) = self.pending.matched(key, payload)
 			{
 				// The driver copies the raw buffer's timestamp onto the coded buffer its
 				// work came out on, so this is the picture that was encoded rather than
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
-				let keyframe = keyframe_unit(self.pending.codec, &payload);
+				let keyframe = keyframe_unit(Codec::H264, &payload);
 				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
-			if buffer.last() {
+			if metadata.flags.contains(Flags::LAST) {
 				return Ok(true);
 			}
 		}
@@ -451,15 +490,8 @@ impl V4l2 {
 			Phase::Streaming => {}
 		}
 
-		// `libnvv4l2` hands back every frame it takes without being told the stream stopped,
-		// and takes `V4L2_ENC_CMD_STOP` without acting on it; the empty buffer it does end a
-		// stream on leaves the encoder producing nothing until it is opened again.
-		if self.device.jetson() {
-			return self.wait_out();
-		}
-
 		if self.drainable
-			&& let Err(err) = self.device.encoder_cmd(V4L2_ENC_CMD_STOP)
+			&& let Err(err) = self.encoder.drain()
 		{
 			// A driver with no encoder command cannot be asked to stop, so the most
 			// that can be done is to take what it has already finished: complete on a
@@ -505,7 +537,7 @@ impl V4l2 {
 					self.pending.len()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE | Ready::OUTPUT)?;
 		}
 
 		if !self.pending.is_empty() {
@@ -522,8 +554,7 @@ impl V4l2 {
 
 		// A stopped encoder accepts OUTPUT buffers but does not process them, so
 		// without this the frames after the boundary would sit in the driver.
-		self.device.encoder_cmd(V4L2_ENC_CMD_START)?;
-		Ok(())
+		self.encoder.resume().map_err(self.node.err("resume after a drain"))
 	}
 
 	/// Take what the codec has already finished, for a driver that cannot be told
@@ -547,7 +578,7 @@ impl V4l2 {
 					self.pending.len()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE | Ready::OUTPUT)?;
 		}
 	}
 }
@@ -566,77 +597,37 @@ impl Backend for V4l2 {
 		}
 
 		if cut {
-			// `libnvv4l2` applies the request to the next frame its engine picks up, not the next
-			// one queued: with a frame still waiting the key lands a frame early (seen on JetPack 6).
-			// Taking everything already queued first makes it this frame. A group boundary has
-			// just flushed anyway, so this waits on nothing there.
-			if self.device.jetson() && self.phase == Phase::Streaming {
-				self.wait_out()?;
-			}
-			// A button control: the value is ignored, the write is the request. It
+			// A button control, whose write is the request. It
 			// applies to the next frame queued, so it goes in ahead of this one, and
 			// before a raw buffer is taken so a refusal strands none. Open already
 			// asked whether the driver has the control, so a refusal here is the
 			// driver going back on its word, which is an error rather than a
 			// quietly mislaid group boundary.
-			let (control, value) = match self.device.jetson() {
-				true => (
-					V4L2_CID_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE,
-					v4l2_mpeg_mfc51_video_force_frame_type_V4L2_MPEG_MFC51_VIDEO_FORCE_FRAME_TYPE_I_FRAME as i32,
-				),
-				false => (V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0),
-			};
-			self.device.set_control(control, value).map_err(|err| {
-				Error::codec(anyhow::anyhow!(
-					"driver refused the keyframe request it advertised: {err}"
-				))
-			})?;
+			self.node
+				.device
+				.set_control(control::FORCE_KEY_FRAME, ())
+				.map_err(|err| {
+					Error::codec(anyhow::anyhow!(
+						"driver refused the keyframe request it advertised: {err}"
+					))
+				})?;
 		}
 
-		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
 		let key = key(frame.timestamp)?;
-		// A frame the Jetson decoded or scaled is already in NVMM, which the VIC copies into the
-		// encoder's buffer without the CPU. Anything else is written from I420.
-		let source = match &frame.surface {
-			Surface::DmaBuf(buffer) if self.device.jetson() => v4l2::nvmm(buffer).map(Source::Nvmm),
-			_ => None,
-		};
-		let source = match source {
-			Some(source) => source,
-			None => Source::Cpu(frame.surface.to_i420()?),
-		};
+		let stamp = key.try_into().map_err(|_| moq_net::TimeOverflow)?;
+		let i420 = frame.surface.to_i420()?;
 		// Also reclaims finished input buffers, so the codec is drained even when
 		// the caller never asks for output.
-		let index = self.free_buffer()?;
-		let written = match &source {
-			Source::Nvmm(nvmm) => match v4l2::write_nvmm(&self.raw, index, nvmm) {
-				Ok(true) => Ok(()),
-				// The encoder's buffers declare other colorimetry than the surface, which the VIC
-				// would convert the samples to. The frame's `Color` describes them as they are, so
-				// they cross unchanged on the CPU instead.
-				Ok(false) => {
-					if !std::mem::replace(&mut self.recolored, true) {
-						tracing::debug!(
-							encoder = NAME,
-							"NVMM frames differ from the encoder's colour format; writing them from the CPU"
-						);
-					}
-					frame
-						.surface
-						.to_i420()
-						.and_then(|i420| self.planes.write(&mut self.raw, index, &i420))
-				}
-				Err(err) => Err(err),
-			},
-			Source::Cpu(i420) => self.planes.write(&mut self.raw, index, i420),
-		};
-		if let Err(err) = written {
-			self.raw.reclaim(index);
-			return Err(err);
-		}
-
-		let bytesused: Vec<u32> = self.raw.format().planes.iter().map(|plane| plane.sizeimage).collect();
-		self.raw.queue(&self.device, index, &bytesused, key)?;
+		self.wait_free()?;
+		let mut buffer = self.raw.buffer().ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"V4L2 encoder held every input buffer for {BUFFER_TIMEOUT:?}"
+			))
+		})?;
+		i420.write_v4l2(&mut buffer, &self.layout)?;
+		buffer
+			.queue(&self.used, stamp)
+			.map_err(self.node.err("queue a raw frame"))?;
 		self.pending.queued(key, frame.timestamp);
 
 		if self.phase == Phase::Stopped {
@@ -660,7 +651,7 @@ impl Backend for V4l2 {
 		// exactly what the congestion controller wants. A driver that refuses gets
 		// `BitrateUnsupported`, which leaves it encoding at its current rate rather
 		// than stopping it.
-		set_bitrate(&self.device, bitrate).map_err(|err| {
+		set_bitrate(&self.node.device, bitrate).map_err(|err| {
 			tracing::debug!(encoder = NAME, %err, "driver refused a bitrate change");
 			Error::BitrateUnsupported(NAME)
 		})
@@ -702,60 +693,40 @@ impl Backend for V4l2 {
 /// driver has a ceiling control, and is put back when the driver refuses the
 /// ceiling, so a ceiling that does not take leaves the floor as it was. A
 /// floor `qp` asks for itself stays set either way.
-///
-/// A Jetson takes both bounds in one control and reads neither back, so they are reported
-/// unconfirmed.
-fn set_qp(device: &Device, codec: Codec, qp: Qp) -> String {
-	if device.jetson() {
-		if qp == Qp::default() {
-			return String::new();
-		}
-		let outcome = match device.set_qp_range(qp.min, qp.max) {
-			Ok(()) => "unconfirmed",
-			Err(err) => {
-				tracing::warn!(encoder = NAME, %err, "the Jetson's encoder refused the quantizer bounds");
-				"refused"
-			}
-		};
-		return [("floor", qp.min), ("ceiling", qp.max)]
-			.into_iter()
-			.filter_map(|(name, value)| Some(format!(", QP {name} {} {outcome}", value?)))
-			.collect();
-	}
-	// Each codec has its own pair: an H.265 encoder never reads the H.264 one.
-	let (floor_id, ceiling_id) = match codec {
-		Codec::H265 => (V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP),
-		_ => (V4L2_CID_MPEG_VIDEO_H264_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_MAX_QP),
-	};
+fn set_qp(node: &Node, qp: Qp) -> std::io::Result<String> {
+	const FLOOR: Control<i32> = control::H264_MIN_QP;
+	const CEILING: Control<i32> = control::H264_MAX_QP;
+	let device = &node.device;
 	// Writes `value` and names what the driver took, `None` when it refuses.
-	let write = |id: u32, value: u8, name: &str| {
-		device.try_control(id, value.into()).then(|| match device.control(id) {
+	let write = |id: Control<i32>, value: u8, name: &str| {
+		node.try_control(id, value.into()).then(|| match device.control(id) {
 			Ok(took) => format!(", QP {name} {took}"),
 			Err(_) => format!(", QP {name} {value} unconfirmed"),
 		})
 	};
-	let bound = |id: u32, value: Option<u8>, name: &str| {
-		let value = value?;
-		if !device.has_control(id) {
-			return Some(format!(", no QP {name}"));
+	let bound = |id: Control<i32>, value: Option<u8>, name: &str| {
+		let Some(value) = value else { return Ok(None) };
+		if !device.has_control(id)? {
+			return Ok(Some(format!(", no QP {name}")));
 		}
-		Some(write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused")))
+		let wrote = write(id, value, name).unwrap_or_else(|| format!(", QP {name} {value} refused"));
+		Ok::<_, std::io::Error>(Some(wrote))
 	};
 	// The driver's floor, read only when a ceiling might have to lower it.
-	let driver_floor = qp.max.and_then(|_| device.control(floor_id).ok());
+	let driver_floor = qp.max.and_then(|_| device.control(FLOOR).ok());
 	let lowered = qp.max.zip(driver_floor).filter(|&(max, floor)| floor > i32::from(max));
 	let (floor, ceiling) = match (qp.min, lowered) {
 		// Only the ceiling asked for, below the driver's floor.
 		(None, Some((max, was))) => {
-			if !device.has_control(ceiling_id) {
+			if !device.has_control(CEILING)? {
 				(None, Some(", no QP ceiling".to_string()))
 			} else {
-				let floor = bound(floor_id, Some(max), "floor");
-				match write(ceiling_id, max, "ceiling") {
+				let floor = bound(FLOOR, Some(max), "floor")?;
+				match write(CEILING, max, "ceiling") {
 					Some(ceiling) => (floor, Some(ceiling)),
 					None => {
 						let ceiling = Some(format!(", QP ceiling {max} refused"));
-						match device.try_control(floor_id, was) {
+						match node.try_control(FLOOR, was) {
 							true => (None, ceiling),
 							false => (floor, ceiling),
 						}
@@ -764,15 +735,15 @@ fn set_qp(device: &Device, codec: Codec, qp: Qp) -> String {
 			}
 		}
 		(Some(_), Some(_)) => {
-			let floor = bound(floor_id, qp.min, "floor");
-			(floor, bound(ceiling_id, qp.max, "ceiling"))
+			let floor = bound(FLOOR, qp.min, "floor")?;
+			(floor, bound(CEILING, qp.max, "ceiling")?)
 		}
 		(_, None) => {
-			let ceiling = bound(ceiling_id, qp.max, "ceiling");
-			(bound(floor_id, qp.min, "floor"), ceiling)
+			let ceiling = bound(CEILING, qp.max, "ceiling")?;
+			(bound(FLOOR, qp.min, "floor")?, ceiling)
 		}
 	};
-	[floor, ceiling].into_iter().flatten().collect()
+	Ok([floor, ceiling].into_iter().flatten().collect())
 }
 
 /// The `struct timeval` a frame rides the driver under.
@@ -786,12 +757,10 @@ fn key(timestamp: Timestamp) -> Result<Duration, moq_net::TimeOverflow> {
 	Ok(Duration::from_micros(timestamp.as_micros()? as u64))
 }
 
-/// Where a frame's pixels come into the encoder from.
-enum Source<'a> {
-	/// A Jetson surface, copied in by the VIC.
-	Nvmm(&'a crate::v4l2::NvmmSurface),
-	/// CPU pixels, written in row by row.
-	Cpu(std::borrow::Cow<'a, crate::I420>),
+/// The [`key`] a buffer came back with. A negative one is no time, so it reads as
+/// zero.
+fn stamped(timestamp: kodecs_v4l::Timestamp) -> Duration {
+	timestamp.try_into().unwrap_or_default()
 }
 
 /// Which frame each coded buffer answers, and what to do with one that answers
@@ -926,168 +895,39 @@ fn join(header: &[u8], payload: &[u8]) -> Bytes {
 	joined.freeze()
 }
 
-/// What [`configure`] settled.
-struct Settings {
-	frame_drops: FrameDrops,
-	qp: String,
-	cuts: bool,
+fn set_bitrate(device: &Device, bitrate: u64) -> std::io::Result<()> {
+	device.set_control(control::BITRATE, bitrate.min(i32::MAX as u64) as i32)
 }
 
-/// Set the codec controls: profile, level, rate, keyframes and parameter sets.
-fn configure(device: &Device, config: &Config) -> Result<Settings, Error> {
-	// bcm2835-codec picks its encoder configuration from the profile and level at format time,
-	// and a level set afterwards does not take. H.265 keeps the driver's own profile and level,
-	// which no driver here needs told.
-	if config.codec == Codec::H264 {
-		device.set_control(
-			V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-			v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE as i32,
-		)?;
-		device.set_control(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264_level(config)?)?;
-	}
-	device.set_control(
-		V4L2_CID_MPEG_VIDEO_GOP_SIZE,
-		config.keyframe_interval().min(i32::MAX as u32) as i32,
-	)?;
-	set_bitrate(device, config.resolved_bitrate().as_bps())?;
-	// Constant rate is what a live uplink wants: the congestion controller
-	// already owns the rate, and a variable-rate encoder would spend it on the
-	// wrong frames.
-	device.try_control(
-		V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
-		v4l2_mpeg_video_bitrate_mode_V4L2_MPEG_VIDEO_BITRATE_MODE_CBR as i32,
-	);
-	// A driver that skips frames to hold the rate (s5p-mfc's level and buffer
-	// limits) does so by default, so only a request to rule skips out touches
-	// it. Both spellings, since s5p-mfc took the MFC51 one before the generic
-	// one existed. A driver that takes neither may still skip, so it refuses.
-	if config.frame_drops == FrameDrops::Never {
-		let disabled = device.try_control(
-			V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE,
-			v4l2_mpeg_video_frame_skip_mode_V4L2_MPEG_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-		) | device.try_control(
-			V4L2_CID_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE,
-			v4l2_mpeg_mfc51_video_frame_skip_mode_V4L2_MPEG_MFC51_VIDEO_FRAME_SKIP_MODE_DISABLED as i32,
-		);
-		if !disabled {
-			return Err(super::refuse_frame_drops(
-				NAME,
-				"the driver took no frame-skip control set to disabled",
-			));
-		}
-	}
-	let frame_drops = config.frame_drops;
-	let qp = set_qp(device, config.codec, config.qp);
-
-	// The parameter sets belong in the first access unit rather than on a coded
-	// buffer of their own. A driver left in `HEADER_MODE_SEPARATE`, which is
-	// s5p-mfc's default, emits them matched to no source frame and with no
-	// timestamp worth publishing them under. Optional because not every driver
-	// has the control, and [`Pending`] carries them into the next access unit
-	// where it does not land.
-	device.try_control(
-		V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-		v4l2_mpeg_video_header_mode_V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME as i32,
-	);
-
-	// The two spellings of "repeat the parameter sets", neither of which every
-	// driver has. A subscriber joining at any keyframe needs SPS/PPS in band
-	// ahead of it, so if neither lands the track is only joinable at its first
-	// keyframe and that is worth a warning.
-	let repeat = device.try_control(V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1)
-		| device.try_control(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1)
-		| (device.jetson() && device.try_control(V4L2_CID_MPEG_VIDEOENC_INSERT_SPS_PPS_AT_IDR, 1));
-	// `libnvv4l2` codes the GOP's keyframes as non-IDR I pictures unless told how often an IDR
-	// falls, and only an IDR starts a group a subscriber can join.
-	if device.jetson() {
-		device.set_control(
-			V4L2_CID_MPEG_VIDEO_IDR_INTERVAL,
-			config.keyframe_interval().min(i32::MAX as u32) as i32,
-		)?;
-		// Without a VUI the stream names no colour at all, and a decoder guesses one from the size.
-		// It is filled from the colorimetry of the raw format, except the range, which has a control
-		// of its own.
-		let full = config.resolved_color().range == crate::color::Range::Full;
-		let described = device.try_control(V4L2_CID_MPEG_VIDEOENC_INSERT_VUI, 1)
-			&& (!full || device.try_control(V4L2_CID_MPEG_VIDEOENC_EXTENDED_COLORFORMAT, 1));
-		if !described {
-			tracing::warn!(
-				encoder = NAME,
-				"the Jetson's encoder takes no colour description; players will guess the stream's colour"
-			);
-		}
-	}
-	if !repeat {
-		tracing::warn!(
-			encoder = NAME,
-			device = %device.path().display(),
-			"driver repeats no parameter sets; subscribers can only join at the first keyframe"
-		);
-	}
-
-	// A driver without the control keeps to `V4L2_CID_MPEG_VIDEO_GOP_SIZE`
-	// alone, so every group falls on its boundary rather than the caller's.
-	// Said once here; each refused cut then names the backend in its error.
-	let cuts = takes_cuts(device);
-	if !cuts {
-		tracing::info!(
-			encoder = NAME,
-			device = %device.path().display(),
-			"driver takes no keyframe request; cuts are refused and groups fall on the GOP boundary"
-		);
-	}
-	Ok(Settings { frame_drops, qp, cuts })
-}
-
-/// Negotiate the CAPTURE format for `output`, then the OUTPUT format, and declare the frame rate.
-fn negotiate(device: &Device, config: &Config, size: Size, output: u32) -> Result<(v4l2::Format, v4l2::Format), Error> {
-	// Coded first, raw second, which is the order
-	// `Documentation/userspace-api/media/v4l/dev-encoder.rst` gives under
-	// "Initialization" and not just a preference: an encoder derives a new
-	// OUTPUT format from the CAPTURE format it is given, so a raw format
-	// negotiated first is one the driver is free to have replaced by the time
-	// its stride is read.
-	let coded = device.set_format(
-		Dir::Capture,
-		&Request {
-			pixelformat: output,
-			size,
-			sizeimage: Some(coded_size(size)),
-			color: None,
+/// How V4L2 names a color space, which the encoder may write into the stream so
+/// it says what the pixels actually are.
+///
+/// # Errors
+///
+/// The HLG transfer, which V4L2 has no name for.
+fn color(color: Color) -> Result<m2m::Color, Error> {
+	Ok(m2m::Color {
+		space: match color.primaries {
+			Primaries::Smpte170m => m2m::ColorSpace::Smpte170m,
+			Primaries::Bt470bg => m2m::ColorSpace::Bt470bg,
+			Primaries::Bt709 => m2m::ColorSpace::Bt709,
+			Primaries::Bt2020 => m2m::ColorSpace::Bt2020,
 		},
-	)?;
-	if coded.pixelformat != output {
-		return Err(Error::codec(anyhow::anyhow!(
-			"V4L2 encoder answered a {} request with {}",
-			v4l2::name(output),
-			v4l2::name(coded.pixelformat)
-		)));
-	}
-
-	// `libnvv4l2` takes its raw frames only with the planes in separate buffers.
-	let raw = device.set_format(
-		Dir::Output,
-		&Request {
-			pixelformat: match device.jetson() {
-				true => v4l2::NV12M,
-				false => v4l2::NV12,
-			},
-			size,
-			sizeimage: None,
-			color: Some(config.resolved_color()),
+		encoding: match color.matrix {
+			Matrix::Bt601 => m2m::Encoding::Bt601,
+			Matrix::Bt709 => m2m::Encoding::Bt709,
+			Matrix::Bt2020 => m2m::Encoding::Bt2020,
 		},
-	)?;
-
-	// Rate control spends the bitrate per unit of time, so it needs to know how
-	// much time a frame is. A driver without the ioctl assumes 30.
-	if let Err(err) = device.set_framerate(Dir::Output, config.framerate) {
-		tracing::debug!(encoder = NAME, %err, "driver does not take a framerate");
-	}
-	Ok((coded, raw))
-}
-
-fn set_bitrate(device: &Device, bitrate: u64) -> Result<(), Error> {
-	device.set_control(V4L2_CID_MPEG_VIDEO_BITRATE, bitrate.min(i32::MAX as u64) as i32)
+		transfer: match color.transfer {
+			Transfer::Bt709 => m2m::Transfer::Bt709,
+			Transfer::Pq => m2m::Transfer::Pq,
+			Transfer::Hlg => return Err(Error::Unsupported("V4L2 cannot signal the HLG transfer".into())),
+		},
+		quantization: match color.range {
+			Range::Limited => m2m::Quantization::Limited,
+			Range::Full => m2m::Quantization::Full,
+		},
+	})
 }
 
 /// Whether an Annex-B buffer holds a coded picture.
@@ -1105,7 +945,7 @@ fn has_picture(codec: Codec, annexb: &[u8]) -> bool {
 
 /// One row of H.264 Table A-1 (level limits), in the units the table uses.
 struct Level {
-	code: v4l2_mpeg_video_h264_level,
+	code: H264Level,
 	/// `MaxMBPS`: macroblocks per second.
 	per_second: u32,
 	/// `MaxFS`: macroblocks per frame.
@@ -1114,135 +954,126 @@ struct Level {
 	kbps: u32,
 }
 
-/// The four menu entries added in Linux 5.7, which `videodev2.h` on an older
-/// build host does not have. The values are fixed by the UAPI, so they are
-/// spelled here rather than taken from the bindings.
-const LEVEL_5_2: v4l2_mpeg_video_h264_level = 16;
-const LEVEL_6_0: v4l2_mpeg_video_h264_level = 17;
-const LEVEL_6_1: v4l2_mpeg_video_h264_level = 18;
-const LEVEL_6_2: v4l2_mpeg_video_h264_level = 19;
-
-/// Table A-1, as far as `V4L2_CID_MPEG_VIDEO_H264_LEVEL` spells it. Level 1b
+/// Table A-1, as far as [`H264Level`] spells it. Level 1b
 /// is left out: it fits nothing 1.1 does not.
 const LEVELS: &[Level] = &[
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+		code: H264Level::L1_0,
 		per_second: 1_485,
 		per_frame: 99,
 		kbps: 64,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_1,
+		code: H264Level::L1_1,
 		per_second: 3_000,
 		per_frame: 396,
 		kbps: 192,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_2,
+		code: H264Level::L1_2,
 		per_second: 6_000,
 		per_frame: 396,
 		kbps: 384,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_1_3,
+		code: H264Level::L1_3,
 		per_second: 11_880,
 		per_frame: 396,
 		kbps: 768,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_0,
+		code: H264Level::L2_0,
 		per_second: 11_880,
 		per_frame: 396,
 		kbps: 2_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_1,
+		code: H264Level::L2_1,
 		per_second: 19_800,
 		per_frame: 792,
 		kbps: 4_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_2_2,
+		code: H264Level::L2_2,
 		per_second: 20_250,
 		per_frame: 1_620,
 		kbps: 4_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_0,
+		code: H264Level::L3_0,
 		per_second: 40_500,
 		per_frame: 1_620,
 		kbps: 10_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_1,
+		code: H264Level::L3_1,
 		per_second: 108_000,
 		per_frame: 3_600,
 		kbps: 14_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_3_2,
+		code: H264Level::L3_2,
 		per_second: 216_000,
 		per_frame: 5_120,
 		kbps: 20_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
+		code: H264Level::L4_0,
 		per_second: 245_760,
 		per_frame: 8_192,
 		kbps: 20_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
+		code: H264Level::L4_1,
 		per_second: 245_760,
 		per_frame: 8_192,
 		kbps: 50_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
+		code: H264Level::L4_2,
 		per_second: 522_240,
 		per_frame: 8_704,
 		kbps: 50_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_0,
+		code: H264Level::L5_0,
 		per_second: 589_824,
 		per_frame: 22_080,
 		kbps: 135_000,
 	},
 	Level {
-		code: v4l2_mpeg_video_h264_level_V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+		code: H264Level::L5_1,
 		per_second: 983_040,
 		per_frame: 36_864,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_5_2,
+		code: H264Level::L5_2,
 		per_second: 2_073_600,
 		per_frame: 36_864,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_6_0,
+		code: H264Level::L6_0,
 		per_second: 4_177_920,
 		per_frame: 139_264,
 		kbps: 240_000,
 	},
 	Level {
-		code: LEVEL_6_1,
+		code: H264Level::L6_1,
 		per_second: 8_355_840,
 		per_frame: 139_264,
 		kbps: 480_000,
 	},
 	Level {
-		code: LEVEL_6_2,
+		code: H264Level::L6_2,
 		per_second: 16_711_680,
 		per_frame: 139_264,
 		kbps: 800_000,
 	},
 ];
 
-/// The lowest H.264 level the config fits in, as the
-/// `V4L2_CID_MPEG_VIDEO_H264_LEVEL` menu spells it.
+/// The lowest H.264 level the config fits in.
 ///
 /// All three limits count, not just the frame size: 1080p fits level 4.0 at
 /// 30fps and needs 4.2 at 60, and a level that understates the stream is one a
@@ -1255,7 +1086,7 @@ const LEVELS: &[Level] = &[
 /// A config past level 6.2, which no H.264 level fits and so nothing should be
 /// asked to encode. A driver whose menu stops short of the level chosen refuses
 /// the control instead, which fails the open the same way.
-fn h264_level(config: &Config) -> Result<i32, Error> {
+fn h264_level(config: &Config) -> Result<H264Level, Error> {
 	let size = config.size();
 	let per_frame = size.width.div_ceil(16) * size.height.div_ceil(16);
 	let per_second = (u64::from(per_frame) * u64::from(config.framerate.numerator()))
@@ -1266,7 +1097,7 @@ fn h264_level(config: &Config) -> Result<i32, Error> {
 		.find(|level| {
 			per_frame <= level.per_frame && per_second <= level.per_second as u64 && kbps <= level.kbps as u64
 		})
-		.map(|level| level.code as i32)
+		.map(|level| level.code)
 		.ok_or_else(|| {
 			Error::codec(anyhow::anyhow!(
 				"{size} at {}fps and {kbps} kbit/s exceeds H.264 level 6.2",
@@ -1294,13 +1125,9 @@ fn coded_size(size: Size) -> u32 {
 /// the exact length. Dropping them is only safe because the profile is
 /// constrained baseline, hence CAVLC: a CABAC stream can carry meaningful
 /// `cabac_zero_words` in the same position.
-fn access_unit(buffer: &[u8], bytesused: u32) -> Bytes {
-	let used = (bytesused as usize).min(buffer.len());
-	let end = buffer[..used]
-		.iter()
-		.rposition(|byte| *byte != 0)
-		.map_or(0, |at| at + 1);
-	Bytes::copy_from_slice(&buffer[..end])
+fn access_unit(coded: &[u8]) -> Bytes {
+	let end = coded.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
+	Bytes::copy_from_slice(&coded[..end])
 }
 
 #[cfg(test)]
@@ -1340,7 +1167,7 @@ mod tests {
 		let controls = encoder.applied().controls;
 		for name in ["floor", "ceiling"] {
 			// A Jetson reads no bound back; `a_qp_ceiling_keeps_a_still_keyframe_sharp` sees it act.
-			let taken = crate::v4l2::jetson_codecs() && controls.contains(&format!("QP {name} "));
+			let taken = v4l2::jetson::present() && controls.contains(&format!("QP {name} "));
 			assert!(
 				taken && !controls.contains("refused") || reached(&controls, name),
 				"{name}: {controls}"
@@ -1415,7 +1242,7 @@ mod tests {
 			return;
 		}
 		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
-		if crate::v4l2::jetson_codecs() {
+		if v4l2::jetson::present() {
 			// A Jetson's rate control spends about 0.6 s of the bitrate on this keyframe unasked, so a
 			// ceiling has less to add than where the keyframe is held near one frame's share. What
 			// shows the bound at work is that each finer ceiling costs more: an Orin NX codes 103042
@@ -1439,11 +1266,11 @@ mod tests {
 	/// a driver with a different menu ordering still gets a correct level.
 	#[test]
 	fn the_level_clears_the_resolution() {
-		assert_eq!(h264_level(&config(320, 240, 30)).unwrap(), 4); // 1.3
-		assert_eq!(h264_level(&config(640, 480, 30)).unwrap(), 8); // 3.0
-		assert_eq!(h264_level(&config(1280, 720, 30)).unwrap(), 9); // 3.1
-		assert_eq!(h264_level(&config(1920, 1080, 30)).unwrap(), 11); // 4.0
-		assert_eq!(h264_level(&config(3840, 2160, 30)).unwrap(), 15); // 5.1
+		assert_eq!(h264_level(&config(320, 240, 30)).unwrap(), H264Level::L1_3);
+		assert_eq!(h264_level(&config(640, 480, 30)).unwrap(), H264Level::L3_0);
+		assert_eq!(h264_level(&config(1280, 720, 30)).unwrap(), H264Level::L3_1);
+		assert_eq!(h264_level(&config(1920, 1080, 30)).unwrap(), H264Level::L4_0);
+		assert_eq!(h264_level(&config(3840, 2160, 30)).unwrap(), H264Level::L5_1);
 	}
 
 	/// The same picture at twice the rate is twice the macroblocks per second,
@@ -1451,9 +1278,9 @@ mod tests {
 	/// 4.0, and 720p60 is 3.2.
 	#[test]
 	fn the_level_clears_the_framerate() {
-		assert_eq!(h264_level(&config(1920, 1080, 60)).unwrap(), 13); // 4.2
-		assert_eq!(h264_level(&config(1280, 720, 60)).unwrap(), 10); // 3.2
-		assert_eq!(h264_level(&config(320, 240, 60)).unwrap(), 6); // 2.1
+		assert_eq!(h264_level(&config(1920, 1080, 60)).unwrap(), H264Level::L4_2);
+		assert_eq!(h264_level(&config(1280, 720, 60)).unwrap(), H264Level::L3_2);
+		assert_eq!(h264_level(&config(320, 240, 60)).unwrap(), H264Level::L2_1);
 	}
 
 	/// The bitrate is the third column. A 720p30 stream is level 3.1 until it is
@@ -1462,9 +1289,9 @@ mod tests {
 	fn the_level_clears_the_bitrate() {
 		let mut config = config(1280, 720, 30);
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(14_000_000));
-		assert_eq!(h264_level(&config).unwrap(), 9); // 3.1
+		assert_eq!(h264_level(&config).unwrap(), H264Level::L3_1);
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(14_000_001));
-		assert_eq!(h264_level(&config).unwrap(), 10); // 3.2
+		assert_eq!(h264_level(&config).unwrap(), H264Level::L3_2);
 	}
 
 	/// The menu runs to 6.2, and 4K60 is already past 5.1: nothing is quietly
@@ -1472,9 +1299,9 @@ mod tests {
 	/// level to ask for at all.
 	#[test]
 	fn the_level_runs_to_the_end_of_the_menu() {
-		assert_eq!(h264_level(&config(3840, 2160, 60)).unwrap(), 16); // 5.2
-		assert_eq!(h264_level(&config(7680, 4320, 60)).unwrap(), 18); // 6.1
-		assert_eq!(h264_level(&config(7680, 4320, 120)).unwrap(), 19); // 6.2
+		assert_eq!(h264_level(&config(3840, 2160, 60)).unwrap(), H264Level::L5_2);
+		assert_eq!(h264_level(&config(7680, 4320, 60)).unwrap(), H264Level::L6_1);
+		assert_eq!(h264_level(&config(7680, 4320, 120)).unwrap(), H264Level::L6_2);
 		assert!(h264_level(&config(7680, 4320, 240)).is_err());
 	}
 
@@ -1668,10 +1495,8 @@ mod tests {
 	#[test]
 	fn padding_is_not_part_of_the_access_unit() {
 		let buffer = [0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 0];
-		assert_eq!(&access_unit(&buffer, 10)[..], &[0, 0, 0, 1, 0x65, 0x88]);
-		assert!(access_unit(&[0; 8], 8).is_empty());
-		// `bytesused` past the mapping is clamped rather than trusted.
-		assert_eq!(access_unit(&buffer, 64).len(), 6);
+		assert_eq!(&access_unit(&buffer)[..], &[0, 0, 0, 1, 0x65, 0x88]);
+		assert!(access_unit(&[0; 8]).is_empty());
 	}
 
 	/// A driver that took the frame-skip control codes every frame, even under a
@@ -1696,421 +1521,5 @@ mod tests {
 		}
 		let (fed, units) = noise_units(&config, 30).unwrap();
 		assert_eq!(units, fed, "a frame dropped with frame skipping disabled");
-	}
-
-	/// On a Jetson, each codec's encoder gives back a stream its decoder turns into the
-	/// pictures that went in, opening on a keyframe that carries the parameter sets and keying
-	/// again where the caller cut. Skips on a host without a Jetson's codecs.
-	#[test]
-	fn a_jetson_round_trips_each_codec() {
-		if !crate::v4l2::jetson_codecs() {
-			return;
-		}
-		for codec in [Codec::H264, Codec::H265] {
-			jetson_round_trip(codec);
-		}
-	}
-
-	/// An encoder that takes a picture without coding it, as a Jetson's does where a container
-	/// leaves the engines out, does not pass for one that works.
-	#[test]
-	fn only_an_encoder_that_codes_the_picture_answers() {
-		use super::super::{open, probe};
-
-		let _exclusive = probe::exclusive();
-		let config = Config {
-			backend: Choice::Named(probe::NAME.to_owned()),
-			..config(320, 240, 30)
-		};
-		let mut encoder = open(&config).expect("open the probe");
-		answers(encoder.as_mut(), config.size()).expect("the probe answers");
-
-		probe::lose_tail();
-		let mut encoder = open(&config).expect("open the probe again");
-		assert!(answers(encoder.as_mut(), config.size()).is_err());
-	}
-
-	/// Pictures the CPU writes into the encoder's reused buffers are the ones coded, with none of
-	/// the previous picture's bytes: the hardware reads through the CPU's caches. Skips on a host
-	/// without a Jetson's codecs.
-	#[test]
-	fn cpu_frames_reach_the_jetson_encoder() {
-		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
-
-		if !crate::v4l2::jetson_codecs() {
-			return;
-		}
-		let size = Size::new(320, 240);
-		let config = Config {
-			backend: Choice::Named(NAME.into()),
-			..config(size.width, size.height, 30)
-		};
-		let mut encoder = V4l2::open(&config).expect("open the encoder");
-		let luma = |index: usize| [40u8, 200][index % 2];
-		let mut units = Vec::new();
-		for index in 0..40 {
-			let mut data = vec![128u8; I420::len(size).unwrap()];
-			data[..size.pixels() as usize].fill(luma(index));
-			let picture = Surface::I420(I420::new(size, data).unwrap());
-			encoder
-				.encode(&Frame::new(micros(index as u64 * 33_333), picture), false)
-				.expect("encode");
-			units.extend(encoder.receive_all().expect("receive"));
-		}
-		units.extend(encoder.flush_all().expect("flush"));
-
-		let config = crate::decode::Config {
-			backend: crate::decode::Backend::Named(NAME.into()),
-			..crate::decode::Config::new()
-		};
-		let mut decoder = decode::open(&DecodeCodec::H264.into(), &config).expect("open the decoder");
-		let mut pictures = Vec::new();
-		for unit in units {
-			pictures.extend(
-				decoder
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.expect("decode"),
-			);
-		}
-		pictures.extend(decoder.flush_all().expect("decoder flush"));
-		assert_eq!(pictures.len(), 40, "pictures went missing");
-		for (index, picture) in pictures.iter().enumerate() {
-			let i420 = picture.surface.to_i420().unwrap();
-			let stale = i420.y().iter().filter(|&&y| y.abs_diff(luma(index)) > 40).count();
-			assert_eq!(stale, 0, "picture {index} carries samples of the one before it");
-		}
-	}
-
-	/// A flush that starts with a size change still pending gives back every picture: the old
-	/// size's end of sequence is not taken for the end of the stream, so the picture after the
-	/// change is not dropped. Skips on a host without a Jetson's codecs.
-	#[test]
-	fn a_jetson_flush_keeps_a_pending_size_change() {
-		use crate::Surface;
-		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
-
-		if !crate::v4l2::jetson_codecs() {
-			return;
-		}
-		// The last size has one frame, so its source change is still pending when the flush
-		// begins rather than handled by a later decode call.
-		let sizes = [(crate::Size::new(320, 240), 4u64), (crate::Size::new(640, 480), 1)];
-		let mut units = Vec::new();
-		let mut index = 0u64;
-		for (size, frames) in sizes {
-			let config = Config {
-				backend: crate::encode::Backend::Named(NAME.into()),
-				..config(size.width, size.height, 30)
-			};
-			let mut encoder = V4l2::open(&config).expect("open the encoder");
-			let rgba = vec![128u8; size.width as usize * size.height as usize * 4];
-			for frame in 0..frames {
-				let picture = Frame::new(micros(index * 33_333), Surface::rgba(&rgba, size).unwrap());
-				encoder.encode(&picture, frame == 0).expect("encode");
-				units.extend(encoder.receive_all().expect("receive"));
-				index += 1;
-			}
-			units.extend(encoder.flush_all().expect("flush"));
-		}
-		assert_eq!(units.len() as u64, index, "access units went missing");
-
-		let decode_config = crate::decode::Config {
-			backend: crate::decode::Backend::Named(NAME.into()),
-			..crate::decode::Config::new()
-		};
-		let mut decoder = decode::open(&DecodeCodec::H264.into(), &decode_config).expect("open the decoder");
-		let mut pictures = Vec::new();
-		for unit in units {
-			pictures.extend(
-				decoder
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.expect("decode"),
-			);
-		}
-		pictures.extend(decoder.flush_all().expect("decoder flush"));
-		let got: Vec<_> = pictures
-			.iter()
-			.map(|picture| (picture.surface.width(), picture.surface.height()))
-			.collect();
-		assert_eq!(got, [(320, 240), (320, 240), (320, 240), (320, 240), (640, 480)]);
-	}
-
-	/// With no backend named, a Jetson's encoder is the one chosen for every codec it encodes:
-	/// the NVIDIA backends ahead of it fail there and fall through to it.
-	#[test]
-	fn auto_chooses_the_jetson_encoder() {
-		if !crate::v4l2::jetson_codecs() {
-			return;
-		}
-		for codec in [Codec::H264, Codec::H265] {
-			let config = Config {
-				codec,
-				backend: crate::encode::Backend::Auto,
-				..config(320, 240, 30)
-			};
-			let encoder = super::super::open(&config).unwrap_or_else(|e| panic!("open {codec:?}: {e}"));
-			assert_eq!(encoder.name(), NAME, "{codec:?}");
-		}
-	}
-
-	fn jetson_round_trip(codec: Codec) {
-		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
-		use crate::{I420, Surface};
-
-		const FRAMES: u64 = 8;
-		// A group boundary drains the encoder, after which it has to take frames again.
-		const FLUSH: u64 = 3;
-		const CUT: u64 = 5;
-
-		let size = crate::Size::new(320, 240);
-		let config = Config {
-			codec,
-			backend: crate::encode::Backend::Named(NAME.into()),
-			..config(size.width, size.height, 30)
-		};
-		let mut encoder = V4l2::open(&config).unwrap_or_else(|e| panic!("open the {codec:?} encoder: {e}"));
-
-		// A gradient in both axes, so a stride or chroma-order slip shows as a large error.
-		let (w, h) = (size.width as usize, size.height as usize);
-		let mut rgba = vec![255u8; w * h * 4];
-		for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-			let (x, y) = (index % w, index / w);
-			pixel[..3].copy_from_slice(&[
-				(x * 255 / w) as u8,
-				(y * 255 / h) as u8,
-				((x + y) * 255 / (w + h)) as u8,
-			]);
-		}
-		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
-
-		let mut units = Vec::new();
-		for index in 0..FRAMES {
-			let frame = Frame::new(micros(index * 33_333), Surface::rgba(&rgba, size).unwrap());
-			let cut = index == 0 || index == CUT;
-			encoder.encode(&frame, cut).expect("encode");
-			units.extend(encoder.receive_all().expect("receive"));
-			if index == FLUSH {
-				units.extend(encoder.flush_all().expect("flush mid-stream"));
-			}
-		}
-		units.extend(encoder.flush_all().expect("flush"));
-
-		assert_eq!(units.len() as u64, FRAMES, "{codec:?}: access units went missing");
-		assert!(units[0].keyframe, "{codec:?}: the stream does not open on a keyframe");
-		let parameters = |annexb: &[u8]| {
-			annexb.windows(4).any(|bytes| match (codec, bytes) {
-				(Codec::H265, [0, 0, 1, header]) => (header >> 1) & 0x3f == 33,
-				(_, [0, 0, 1, header]) => header & 0x1f == 7,
-				_ => false,
-			})
-		};
-		assert!(
-			parameters(&units[0].payload),
-			"{codec:?}: the first keyframe carries no SPS"
-		);
-		// The transfer curves of BT.601 and BT.709 are one curve under two code points.
-		let declared = match codec {
-			Codec::H264 => moq_mux::codec::h264::config(&units[0].payload),
-			Codec::H265 => moq_mux::codec::h265::config(&units[0].payload),
-			Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
-		};
-		let color = declared.expect("parameter sets").color;
-		let color = color.unwrap_or_else(|| panic!("{codec:?}: the SPS describes no colour"));
-		assert_eq!(
-			(color.primaries, color.matrix),
-			(Some(6), Some(6)),
-			"{codec:?}: {color:?}"
-		);
-		assert!(encoder.can_cut(), "{codec:?}: the encoder takes no keyframe request");
-		assert!(units[CUT as usize].keyframe, "{codec:?}: the cut did not key");
-		for (index, unit) in units.iter().enumerate() {
-			assert_eq!(
-				unit.timestamp,
-				micros(index as u64 * 33_333),
-				"{codec:?}: unit {index} out of order"
-			);
-			assert_eq!(
-				unit.keyframe,
-				keyframe_unit(codec, &unit.payload),
-				"{codec:?}: unit {index}"
-			);
-		}
-
-		let decode_config = crate::decode::Config {
-			backend: crate::decode::Backend::Named(NAME.into()),
-			..crate::decode::Config::new()
-		};
-		let target = match codec {
-			Codec::H264 => DecodeCodec::H264,
-			Codec::H265 => DecodeCodec::H265,
-			Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
-		};
-		let mut decoder = decode::open(&target.into(), &decode_config).expect("open the decoder");
-		let mut pictures = Vec::new();
-		for unit in units {
-			pictures.extend(
-				decoder
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.expect("decode"),
-			);
-		}
-		pictures.extend(decoder.flush_all().expect("decoder flush"));
-		assert_eq!(pictures.len() as u64, FRAMES, "{codec:?}: pictures went missing");
-
-		// A lossy round trip of this smooth gradient lands within a few code values; a swapped
-		// chroma plane or a stride bug misses by 30 or more.
-		for (index, picture) in pictures.iter().enumerate() {
-			let i420 = picture.surface.to_i420().unwrap();
-			assert_eq!((i420.width(), i420.height()), (expected.width(), expected.height()));
-			for (plane, (a, b)) in [
-				(i420.y(), expected.y()),
-				(i420.u(), expected.u()),
-				(i420.v(), expected.v()),
-			]
-			.into_iter()
-			.enumerate()
-			{
-				let error = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum::<u64>() / a.len() as u64;
-				assert!(
-					error < 8,
-					"{codec:?}: picture {index} plane {plane} is off by {error} on average"
-				);
-			}
-		}
-	}
-
-	/// On a Jetson, a transcode keeps its frames in NVMM from the decoder through the VIC's
-	/// scaling into the encoder, and the pictures that come out the far end are the ones that
-	/// went in. Skips on a host without a Jetson's codecs.
-	#[test]
-	fn a_jetson_transcodes_without_the_cpu() {
-		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
-		use crate::{I420, Output, Surface};
-
-		if !crate::v4l2::jetson_codecs() {
-			return;
-		}
-		const FRAMES: u64 = 6;
-		let (size, scaled) = (crate::Size::new(320, 240), crate::Size::new(160, 120));
-
-		let (w, h) = (size.width as usize, size.height as usize);
-		let mut rgba = vec![255u8; w * h * 4];
-		for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-			let (x, y) = (index % w, index / w);
-			pixel[..3].copy_from_slice(&[
-				(x * 255 / w) as u8,
-				(y * 255 / h) as u8,
-				((x + y) * 255 / (w + h)) as u8,
-			]);
-		}
-		let source = I420::from_rgba_inferred(&rgba, size).unwrap();
-
-		let encoder = |size: crate::Size| {
-			V4l2::open(&Config {
-				codec: Codec::H264,
-				backend: crate::encode::Backend::Named(NAME.into()),
-				..config(size.width, size.height, 30)
-			})
-			.expect("open the encoder")
-		};
-		let decoder = |output: Output| {
-			let config = crate::decode::Config {
-				backend: crate::decode::Backend::Named(NAME.into()),
-				output,
-				..crate::decode::Config::new()
-			};
-			decode::open(&DecodeCodec::H264.into(), &config).expect("open the decoder")
-		};
-		let close = |picture: &I420, expected: &I420, what: &str| {
-			assert_eq!(
-				(picture.width(), picture.height()),
-				(expected.width(), expected.height()),
-				"{what}"
-			);
-			for (plane, (a, b)) in [
-				(picture.y(), expected.y()),
-				(picture.u(), expected.u()),
-				(picture.v(), expected.v()),
-			]
-			.into_iter()
-			.enumerate()
-			{
-				let error = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum::<u64>() / a.len() as u64;
-				assert!(error < 8, "{what}: plane {plane} is off by {error} on average");
-			}
-		};
-
-		// The source stream, from CPU frames.
-		let mut first = encoder(size);
-		let mut units = Vec::new();
-		for index in 0..FRAMES {
-			let frame = Frame::new(micros(index * 33_333), Surface::rgba(&rgba, size).unwrap());
-			first.encode(&frame, index == 0).expect("encode the source");
-			units.extend(first.receive_all().expect("receive"));
-		}
-		units.extend(first.flush_all().expect("flush"));
-
-		// Decoded into NVMM, scaled on the VIC, encoded from NVMM.
-		let mut native = decoder(Output::Native);
-		let mut second = encoder(scaled);
-		let mut transcoded = Vec::new();
-		let mut pictures = Vec::new();
-		for unit in units {
-			pictures.extend(
-				native
-					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.expect("decode"),
-			);
-		}
-		pictures.extend(native.flush_all().expect("decoder flush"));
-		assert_eq!(pictures.len() as u64, FRAMES, "pictures went missing");
-		for (index, picture) in pictures.into_iter().enumerate() {
-			let Surface::DmaBuf(buffer) = &picture.surface else {
-				panic!("picture {index} left NVMM for the CPU");
-			};
-			assert!(v4l2::nvmm(buffer).is_some(), "picture {index} is not a Jetson surface");
-			// What a consumer off the Jetson's engines imports.
-			buffer.export().expect("export the NVMM DMA-BUF");
-			// What a consumer without the Jetson's engines gets, read back through the mapping.
-			close(
-				&picture.surface.to_i420().unwrap(),
-				&source,
-				"a decoded picture read back",
-			);
-
-			let small = picture
-				.resize(scaled, &crate::resize::Config::default())
-				.expect("resize");
-			let Surface::DmaBuf(buffer) = &small.surface else {
-				panic!("picture {index} was scaled on the CPU");
-			};
-			assert!(
-				v4l2::nvmm(buffer).is_some(),
-				"scaled picture {index} is not a Jetson surface"
-			);
-			second.encode(&small, index == 0).expect("encode from NVMM");
-			transcoded.extend(second.receive_all().expect("receive"));
-		}
-		transcoded.extend(second.flush_all().expect("flush"));
-		assert_eq!(transcoded.len() as u64, FRAMES, "transcoded access units went missing");
-
-		// The far end, read on the CPU, against the source scaled on the CPU.
-		let expected = source.resize(scaled).unwrap();
-		let mut cpu = decoder(Output::Cpu);
-		let mut decoded = Vec::new();
-		for unit in transcoded {
-			decoded.extend(
-				cpu.decode_all(unit.payload, unit.timestamp, unit.keyframe)
-					.expect("decode the transcode"),
-			);
-		}
-		decoded.extend(cpu.flush_all().expect("decoder flush"));
-		assert_eq!(decoded.len() as u64, FRAMES, "transcoded pictures went missing");
-		for picture in &decoded {
-			let Surface::I420(i420) = &picture.surface else {
-				panic!("Output::Cpu handed out a GPU surface");
-			};
-			close(i420, &expected, "a transcoded picture");
-		}
 	}
 }

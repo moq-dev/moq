@@ -15,8 +15,8 @@ Decided 2026-12-22 (maintainer, `/quest-import` of [#13196](https://github.com/m
 Verified locations on `origin/main` (refreshed 2026-12-23 after [#13191](https://github.com/moq-dev/moq/pull/13191) and [#13422](https://github.com/moq-dev/moq/pull/13422) merged):
 
 - `rs/moq-video/src/decode/backend/nvdec.rs`:
-  - Currently uses raw `kodecs_nvenc::cuvid` / `sys`, but [Adopt kodecs-nvenc 0.6's safe NVDEC decoder in moq-video](/quest/0.22.x/kodecs-apis/nvdec.md) (`0.22.x`, runs ahead of `0.24`) replaces raw `cuvid` calls with `kodecs_nvenc::decode::Decoder` from `kodecs-nvenc` `0.6.0`.
-  - `kodecs-nvenc` `0.6.0` binds `cuvidGetDecodeStatus` in `sys::cuviddec`, but does not yet expose decode-status or concealed-picture reporting on `kodecs_nvenc::decode::Decoder` / `Picture`. Once `nvdec.md` lands, `moq-video` will no longer hold the raw `CUvideodecoder` handle, so NVDEC concealed-picture reporting requires adding decode-status support upstream in `moq-dev/kodecs` (`kodecs-nvenc`) first and bumping `kodecs-nvenc` here.
+  - Decodes through `kodecs_nvenc::decode::Decoder` since [#13480](https://github.com/moq-dev/moq/pull/13480), and calls no raw `cuvid`.
+  - `kodecs-nvenc` `0.6.0` binds `cuvidGetDecodeStatus` in `sys::cuviddec`, but does not yet expose decode-status or concealed-picture reporting on `kodecs_nvenc::decode::Decoder` / `Picture`. `moq-video` does not hold the raw `CUvideodecoder` handle, so NVDEC concealed-picture reporting requires adding decode-status support upstream in `moq-dev/kodecs` (`kodecs-nvenc`) first and bumping `kodecs-nvenc` here.
 - `rs/moq-video/src/decode/backend/mediafoundation.rs`:
   - Imports (line 44): imports sample extension GUIDs (`MFSampleExtension_Discontinuity`, `MFSampleExtension_Interlaced`) from `windows::Win32::Media::MediaFoundation`.
   - `process_output` (lines 335-383): reads `MFSampleExtension_Interlaced` on each output `IMFSample` (`line 368`) and pushes `super::Picture` to `self.ready`.
@@ -26,8 +26,7 @@ Verified locations on `origin/main` (refreshed 2026-12-23 after [#13191](https:/
 Implementation steps:
 
 1. **NVDEC (`moq-dev/kodecs` `kodecs-nvenc` + `rs/moq-video/src/decode/backend/nvdec.rs`)**:
-   - Once [nvdec](/quest/0.22.x/kodecs-apis/nvdec.md) has migrated `nvdec.rs` onto `kodecs_nvenc::decode::Decoder`, add `cuvidGetDecodeStatus` support upstream in `moq-dev/kodecs` (`kodecs-nvenc`, querying `cuvidGetDecodeStatus` inside `decode::state::State::display` right after `cuvidMapVideoFrame` / synchronize for H.264/HEVC, treating `CUDA_ERROR_NOT_SUPPORTED` / missing symbol / AV1 as no report, dropping pictures flagged `cuvidDecodeStatus_Error` or `cuvidDecodeStatus_Error_Concealed`, and exposing the dropped/lost picture count or outcome on `kodecs_nvenc::decode::Decoder`), then bump `kodecs-nvenc` in `moq-dev/moq` and wire `Nvdec::lost(&self) -> u64` (consuming each dropped picture's `self.submitted` entry and keeping the counter cumulative and monotonic across recovery and flush).
-   - If started before `nvdec.md` lands (not expected given milestone order), coordinate with `nvdec.md` so no raw `libloading` / `cuvid` shim is re-introduced only to be deleted.
+   - Add `cuvidGetDecodeStatus` support upstream in `moq-dev/kodecs` (`kodecs-nvenc`, querying `cuvidGetDecodeStatus` inside `decode::state::State::display` right after `cuvidMapVideoFrame` / synchronize for H.264/HEVC, treating `CUDA_ERROR_NOT_SUPPORTED` / missing symbol / AV1 as no report, dropping pictures flagged `cuvidDecodeStatus_Error` or `cuvidDecodeStatus_Error_Concealed`, and exposing the dropped/lost picture count or outcome on `kodecs_nvenc::decode::Decoder`), then bump `kodecs-nvenc` in `moq-dev/moq` and wire `Nvdec::lost(&self) -> u64` (consuming each dropped picture's `self.submitted` entry and keeping the counter cumulative and monotonic across recovery and flush).
 2. **Media Foundation (`rs/moq-video/src/decode/backend/mediafoundation.rs`)**:
    - In `process_output`, query `sample.GetUINT32(&MFSampleExtension_FrameCorruption)` on each returned `IMFSample` before converting it to a surface (treating absent attribute / `MF_E_ATTRIBUTENOTFOUND` / unsupported as `0`, i.e., no report).
    - When `MFSampleExtension_FrameCorruption` is nonzero, consume its timestamp via `self.take_timestamp(sample_time)`, **drop** the corrupt sample instead of pushing `super::Picture` to `self.ready`, and increment a cumulative monotonic `lost: u64` counter (also verifying whether MF drops damaged AUs silently without emitting a sample and counting them so `out + refused + lost == units.len()` holds).
@@ -60,4 +59,4 @@ Public API: none (implements existing `Decoder::lost` on NVDEC and Media Foundat
 
 ## Related
 
-- [Adopt kodecs-nvenc 0.6's safe NVDEC decoder in moq-video](/quest/0.22.x/kodecs-apis/nvdec.md) - migrates NVDEC off raw `cuvid`, after which decode-status reporting lives upstream in `kodecs-nvenc`
+- [moq-dev/moq#13480](https://github.com/moq-dev/moq/pull/13480) - moved NVDEC off raw `cuvid`, so decode-status reporting lives upstream in `kodecs-nvenc`

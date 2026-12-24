@@ -189,10 +189,10 @@ export class RequestStream {
 	static open(
 		session: Session,
 		deadline: Deadline,
-		options: { quic?: WebTransport; signal?: AbortSignal } = {},
+		options: { quic?: WebTransport; signal?: AbortSignal; stall?: boolean } = {},
 	): Promise<RequestStream> {
 		return deadline.open(
-			session.openBi({ signal: options.signal }),
+			session.openBi({ signal: options.signal, stall: options.stall }),
 			(stream) => new RequestStream(stream, session, options.quic),
 		);
 	}

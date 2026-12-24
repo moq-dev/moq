@@ -663,9 +663,12 @@ export class Producer {
 	 * Frames written so far are replayed synchronously; later writes and close are teed
 	 * in as they happen.
 	 *
+	 * Without `frames`, a finished group's handle carries its metadata alone, for a timeline that
+	 * never reads it.
+	 *
 	 * @internal Track fan-out and fetch coalescing only. Use {@link consume} instead.
 	 */
-	mirror(): Consumer {
+	mirror({ frames = true }: { frames?: boolean } = {}): Consumer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
@@ -678,7 +681,7 @@ export class Producer {
 		// A track restamps its own mirror with when the group joined it.
 		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
-			for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
+			if (frames) for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
 		} else {
 			dst.flate = undefined;
 			const closed = this.#state.closed.peek();
@@ -1200,6 +1203,11 @@ interface Attempt {
 	outcome?: { kind: "short" } | { kind: "settled"; replacement?: Replacement };
 }
 
+// What a wait on `expiry` giving its group up watches.
+function staleWaits(expiry: Expiry | undefined): readonly Getter<unknown>[] {
+	return expiry?.stale ? [expiry.stale] : (expiry?.changed ?? []);
+}
+
 // `Consumer.expired`: judges the drift budget only while something listens, so racing it once
 // per write leaks nothing, and a group nobody watches pays nothing. The verdict latches.
 class Expired implements GetPromise<Error> {
@@ -1573,7 +1581,7 @@ export class Consumer {
 				const verdict = this.#verdict.peek();
 				return verdict instanceof StreamError && verdict.code === StreamCode.Old ? verdict : undefined;
 			},
-			() => this.#expiry?.changed ?? [],
+			() => staleWaits(this.#expiry),
 		);
 		return this.#expired;
 	}
@@ -1718,7 +1726,7 @@ export class Consumer {
 				this.#refresh();
 				return true;
 			}
-			await Signal.race(flying.changed, this.#wake, ...(this.#expiry?.changed ?? []));
+			await Signal.race(flying.changed, this.#wake, ...staleWaits(this.#expiry));
 		}
 		// Given up meanwhile: look again.
 		if (this.#flying !== flying) return true;
@@ -1989,7 +1997,7 @@ export class Consumer {
 		const changed: Getter<unknown>[] = [this.#state.frames, this.#state.closed];
 		if (mode === "header" && this.#state.flate) changed.push(this.#state.open);
 		if (mode === "finish") changed.push(this.#wake);
-		if (this.#expiry) changed.push(...this.#expiry.changed);
+		changed.push(...staleWaits(this.#expiry));
 		if (this.#recover) changed.push(this.#recover.changed);
 		return Signal.race(...changed);
 	}
@@ -2444,7 +2452,7 @@ export class Consumer {
 			frame.done,
 			this.#wake,
 			this.#verdict,
-			...(this.#expiry?.changed ?? []),
+			...staleWaits(this.#expiry),
 		];
 		if (recover) waits.push(recover.changed);
 		const previous = this.#frameAttempt;
@@ -2503,7 +2511,7 @@ export class Consumer {
 				// A refused replay no longer has a header reader watching its delay budget.
 				const expiry = result && attempt.route?.expiry;
 				if (this.#stale() || (expiry && this.#stale(expiry))) throw this.#verdict.peek();
-				const changed = Signal.race(...waits, ...(expiry?.changed ?? []));
+				const changed = Signal.race(...waits, ...staleWaits(expiry || undefined));
 				const pending = result ? [changed] : [attempt.ready, changed];
 				if (closed && (await race([...pending, closed])) === undefined) return undefined;
 				if (!closed) await race(pending);

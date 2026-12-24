@@ -47,6 +47,8 @@ use crate::{Color, Error, Size};
 
 #[cfg(any(target_os = "windows", test))]
 mod processor;
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+mod v4l2;
 
 /// One raw (uncompressed) video frame: the pixels plus when they are shown.
 ///
@@ -692,10 +694,10 @@ impl Surface {
 			Surface::DmaBuf(buffer)
 				if output == crate::Output::Native
 					&& config.device.render().is_none()
-					&& crate::v4l2::nvmm(buffer).is_some() =>
+					&& crate::device::v4l2::jetson::nvmm(buffer).is_some() =>
 			{
-				let source = crate::v4l2::nvmm(buffer).expect("checked by the guard");
-				match crate::v4l2::resize(source, size) {
+				let source = crate::device::v4l2::jetson::nvmm(buffer).expect("checked by the guard");
+				match crate::device::v4l2::jetson::resize(source, size) {
 					Ok(scaled) => Surface::DmaBuf(scaled),
 					Err(err) => {
 						static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -1307,7 +1309,10 @@ impl I420 {
 
 /// Interleave separate U and V planes into a packed NV12 chroma plane
 /// (`u[i], v[i]` -> `uv[2i], uv[2i+1]`). `uv` must be twice the length of `u`.
-#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "nvidia")))]
+#[cfg(any(
+	target_os = "windows",
+	all(target_os = "linux", any(feature = "nvidia", feature = "v4l2"))
+))]
 pub(crate) fn interleave_uv(u: &[u8], v: &[u8], uv: &mut [u8]) {
 	for (pair, (u, v)) in uv.as_chunks_mut::<2>().0.iter_mut().zip(u.iter().zip(v)) {
 		pair[0] = *u;
@@ -1319,7 +1324,7 @@ pub(crate) fn interleave_uv(u: &[u8], v: &[u8], uv: &mut [u8]) {
 /// [`interleave_uv`].
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi")),
+	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi", feature = "v4l2")),
 	all(target_os = "linux", feature = "nvidia", test)
 ))]
 pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {

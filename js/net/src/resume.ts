@@ -170,6 +170,12 @@ function unroutable(err: Error): boolean {
 	return retry(err) === Retry.Reroute;
 }
 
+// The peer failing one stream on a session that serves on, so no route change follows. Mirrors the
+// Rust `Error::stream_failed`.
+function streamFailed(err: Error): boolean {
+	return err instanceof StreamError && retry(err) === Retry.Same && !closing(err);
+}
+
 // A reset gives up this delivery, without judging the group's content.
 function deliveryLoss(error: Error): boolean {
 	return (
@@ -183,6 +189,8 @@ function deliveryLoss(error: Error): boolean {
 
 // Charge at issue, including a reset before the first frame. Progress cannot
 // replenish the allowance: replaying a compressed prefix would cost quadratic work.
+// Only an unroutable refusal gives its charge back: with no route to ask, it sent
+// nothing the limit bounds.
 class Attempts {
 	#route?: number;
 	#count = 0;
@@ -194,6 +202,14 @@ class Attempts {
 		}
 		if (this.#count === 2) throw failure;
 		this.#count++;
+	}
+
+	spent(route: number): boolean {
+		return route === this.#route && this.#count === 2;
+	}
+
+	refused(route: number, error: Error): void {
+		if (route === this.#route && unroutable(error)) this.#count--;
 	}
 }
 
@@ -344,13 +360,15 @@ class Route {
 	#stranded?: { source: Source; delivered: boolean };
 	/** The furthest a copy that failed was written; see {@link progressed}. */
 	#reached?: track.Position;
+	/** Bumped each time the table moves while the same route still wins; see {@link Front.moved}. */
+	readonly news: Getter<number>;
 	/**
-	 * Whether the table moved since the route last asked a source for a copy. A route's loss can
-	 * arrive after the table moved past it, on another stream than the route news, so a read that
-	 * strands then asks again at once rather than wait. The Rust front's `Track::asked`, which
-	 * counts every selection and every ask, plays the same part.
+	 * The {@link news} when the route last asked a source for a copy. A route's loss can arrive
+	 * after the table moved past it, on another stream than the route news, so a read that loses
+	 * its copy then asks again at once rather than wait. Mirrors the Rust front's `Track::asked`
+	 * and the Rust route's `served_at`.
 	 */
-	#moved = false;
+	asked: number;
 	/**
 	 * The source the front is splicing in while its copy's info is in flight: a short close on the
 	 * serving copy waits for it rather than standing. Mirrors the Rust route's `staged`.
@@ -376,9 +394,11 @@ class Route {
 	/** Called once a read strands after the table already moved, to ask again. */
 	again: () => void = () => {};
 
-	constructor(name: string, meta: boolean) {
+	constructor(name: string, meta: boolean, news: Getter<number>) {
 		this.name = name;
 		this.meta = meta;
+		this.news = news;
+		this.asked = news.peek();
 	}
 
 	/** The copy of this track `source` serves. */
@@ -419,7 +439,7 @@ class Route {
 		// A refusal ends the track: no later source continues it, compatible or not.
 		if (this.concluded || this.refusal || this.source === source) return;
 		this.#stranded = undefined;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.generation++;
 		// An undelivered source hands over the incumbent it held, not itself.
 		if (!this.incumbent) this.#hold(this.source);
@@ -465,7 +485,7 @@ class Route {
 	/** The front asks `source` to take over, until {@link unstage} settles it. */
 	stage(source: Source): void {
 		this.staged = source;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.#bump();
 	}
 
@@ -483,12 +503,7 @@ class Route {
 	 */
 	strand(source: Source, delivered: boolean): void {
 		this.#stranded = { source, delivered };
-		if (this.#moved) queueMicrotask(() => this.again());
-	}
-
-	/** The table moved for the path while the same route still wins. */
-	moved(): void {
-		this.#moved = true;
+		if (this.news.peek() !== this.asked) queueMicrotask(() => this.again());
 	}
 
 	/** The read idling on a lost route, which the table moving ends, if any. */
@@ -513,7 +528,7 @@ class Route {
 	/** Subscribe every reader afresh to the source that still serves, once its copy failed. */
 	resubscribe(): void {
 		if (!this.source) return;
-		this.#moved = false;
+		this.asked = this.news.peek();
 		this.generation++;
 		this.#bump();
 		for (const reader of [...this.readers]) reader.sync();
@@ -1170,12 +1185,16 @@ class Reader implements ResumeSource {
 			const cap = copyEnd(copy);
 			// A failover cap at or below where a range starts empties the copy's range, which then
 			// says nothing of where the reader's own range starts. One at or below where it ends cut
-			// that end short, so it says nothing of where the reader's range ends.
+			// that end short, so it says nothing of where the reader's range ends. A backfill asked from
+			// at or below a range's time start is capped past it, so one answering at or past its cap
+			// still says where the range starts.
 			const resolved = own.map((at, index) => {
 				// A copy asked from above a range's time start says nothing of where it starts: a
 				// backfill asked from below places it; see #backfillGaps.
 				if (!at || raised(ranges[index], copy.floor) !== undefined) return undefined;
-				if (cap !== undefined && at.end !== undefined && at.end <= at.start) return undefined;
+				const time = rangeTime(ranges[index]);
+				const places = copy.fills && time !== undefined && cap !== undefined && time < cap;
+				if (cap !== undefined && !places && at.end !== undefined && at.end <= at.start) return undefined;
 				return cap === undefined || (at.end !== undefined && at.end < cap) ? at : { ...at, end: undefined };
 			});
 			this.#resolve(resolved);
@@ -3825,6 +3844,7 @@ function startFetch(
 	generation: number,
 	signal: AbortSignal,
 	options: FetchOptions,
+	refused: (error: Error) => void,
 ): Fetch {
 	// Its own controller, so a fetch a later route supersedes stops without ending the recovery.
 	const controller = new AbortController();
@@ -3839,6 +3859,10 @@ function startFetch(
 			if (fetch.outcome && "group" in fetch.outcome) fetch.outcome.group.close();
 		},
 	};
+	const refuse = (error: Error) => {
+		fetch.outcome = { error };
+		refused(error);
+	};
 	fetchGroup(name, key, { ...options, signal: controller.signal })
 		.then(
 			(group) => {
@@ -3846,16 +3870,14 @@ function startFetch(
 				const failed = group.closed.peek();
 				if (failed instanceof Error && !deliveryLoss(failed)) {
 					group.close();
-					fetch.outcome = { error: failed };
+					refuse(failed);
 					return;
 				}
 				fetch.outcome = { group };
 				// Abandoned while it was out: nobody reads it.
 				if (controller.signal.aborted) group.close();
 			},
-			(err: unknown) => {
-				fetch.outcome = { error: err instanceof Error ? err : new Error(String(err)) };
-			},
+			(err: unknown) => refuse(err instanceof Error ? err : new Error(String(err))),
 		)
 		.finally(() => {
 			signal.removeEventListener("abort", onAbort);
@@ -3921,6 +3943,11 @@ class Recover implements GroupRecover {
 	/** The reader's own fetch delivers the copy being read, for one no track took. */
 	#fetched = false;
 	#attempts = new Attempts();
+	/**
+	 * The route's {@link Route.news} when it was last asked: a refusal that may pass asks the same
+	 * route again once there is news since. Mirrors the Rust `Recover::news`.
+	 */
+	#news: number;
 
 	/**
 	 * Puts the group on the reader's list of those still read, so the other copies that hold it,
@@ -3932,6 +3959,7 @@ class Recover implements GroupRecover {
 		this.key = group.start;
 		this.#copy = copy;
 		this.#generation = copy.generation;
+		this.#news = reader.route.asked;
 		copy.lease++;
 		reader.out.add(this);
 	}
@@ -4043,6 +4071,26 @@ class Recover implements GroupRecover {
 		return !settles(run, this.#reader.within.budget(), this.#reader.coverage());
 	}
 
+	/**
+	 * Whether the table moved since `serving`'s route was last asked while it still wins, and that
+	 * copy still serves: a failed one waits for the copy replacing it. A claim whose identity lost
+	 * the path has no news. Mirrors the Rust `Recover::renewed`.
+	 */
+	#renewed(serving: Copy): boolean {
+		return this.#news !== this.#reader.route.news.peek() && !copyFailed(serving) && !serving.source.claimLost();
+	}
+
+	/**
+	 * Whether `serving` may answer now what it refused with `err`: its route has news, or only the
+	 * request's stream failed. Past the route's request limit, such a refusal is its verdict
+	 * instead. Mirrors the Rust `Recover::again`.
+	 */
+	#again(serving: Copy, err: Error): boolean {
+		return (
+			(streamFailed(err) && !routeLost(serving)) || (sourceFailed(err, serving.source) && this.#renewed(serving))
+		);
+	}
+
 	async replace(index: number, cause: RecoverCause, signal: AbortSignal): Promise<Replacement> {
 		let fetch: Fetch | undefined;
 		let kept: GroupConsumer | undefined;
@@ -4101,7 +4149,7 @@ class Recover implements GroupRecover {
 			if (terminal) throw terminal;
 			const lost = current.sub.closed.peek();
 			if (lost instanceof Error && (localDropped(lost, current.source) || reader.lost(current, lost))) throw lost;
-			// An unroutable copy waits for another route rather than asking its own again.
+			// An unroutable copy waits for another route, or for news of its own.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
 			// A read of the group's frames may be all that polls: once the serving subscription fails
 			// unroutable too, which may land after the group's reset, strand the route here, so a
@@ -4169,17 +4217,30 @@ class Recover implements GroupRecover {
 				// none holds it, so it ends as the copy left it.
 				const fetchGroup = route.view(serving.source).fetchGroup;
 				if (!fetchGroup && settled) throw verdict ?? failed ?? standing();
-				if (fetchGroup && !verdict && !withdrawn && fetch?.generation !== generation) {
-					this.#attempts.take(generation, failed ?? standing());
-					fetch = startFetch(fetchGroup, route.name, this.key, generation, signal, {
-						...reader.recovery(index),
-						recovering,
-					});
-					started(fetch);
-				}
 				// A fetch from an earlier route answers for that route, not this one.
-				const asked = fetch?.generation === generation ? fetch : undefined;
+				let asked = fetch?.generation === generation ? fetch : undefined;
+				const refusal = asked?.outcome && "error" in asked.outcome ? asked.outcome.error : undefined;
+				const ask = refusal
+					? !this.#attempts.spent(generation) && this.#again(serving, refusal)
+					: !asked && (!withdrawn || this.#renewed(serving));
+				if (fetchGroup && !verdict && ask) {
+					this.#attempts.take(generation, failed ?? standing());
+					// Before the request goes out, so news that comes while it is in flight counts.
+					this.#news = route.news.peek();
+					asked = startFetch(
+						fetchGroup,
+						route.name,
+						this.key,
+						generation,
+						signal,
+						{ ...reader.recovery(index), recovering },
+						(error) => this.#attempts.refused(generation, error),
+					);
+					fetch = asked;
+					started(asked);
+				}
 				const outcome = asked?.outcome;
+				if (!asked || outcome) waits.push(route.news);
 				// An answer carries its own expiry; the verdict and the budget only end the wait.
 				if (outcome && "group" in outcome) return this.#replacement(outcome.group, serving, true);
 				if (verdict) throw verdict;
@@ -4188,10 +4249,15 @@ class Recover implements GroupRecover {
 				const stale = hooks.staleAt(serving.sub, this.key, undefined, reader.within);
 				if (stale.expired()) throw new StreamError(StreamCode.Old, { message: "group is past the budget" });
 				waits.push(...stale.changed, ...(asked && !asked.outcome ? [asked.settled] : []));
-				// That route failing too waits for the next one, and a refusal is a verdict only for
-				// a copy that delivers no more, once the serving subscription will not deliver the
-				// group either.
-				if (outcome && settled && !sourceFailed(outcome.error, serving.source) && !copyFailed(serving)) {
+				// That route failing too waits for the next one or for news, up to its request limit.
+				// Any other refusal is a verdict only for a copy that delivers no more, once the
+				// serving subscription will not deliver the group either.
+				if (
+					outcome &&
+					settled &&
+					!copyFailed(serving) &&
+					(!sourceFailed(outcome.error, serving.source) || this.#again(serving, outcome.error))
+				) {
 					const subscription = serving.sub.subscription.peek();
 					const maxDelay = Duration.millis(widest(subscription?.ranges ?? []));
 					const land = { start: this.key, end: this.key + 1n, floor: true, grace: grace(maxDelay) };
@@ -4226,7 +4292,10 @@ class Recover implements GroupRecover {
 				copy.lease++;
 				// A group its subscription holds is its route delivering, which a later failure of it
 				// judges as one mid-serve.
-				if (!fetched) this.#reader.deliver(copy);
+				if (!fetched) {
+					this.#reader.deliver(copy);
+					this.#news = this.#reader.route.asked;
+				}
 				this.#release();
 				this.#copy = copy;
 				// Only a failure moves the read backwards onto a replaced copy's cache.
@@ -4647,10 +4716,7 @@ export class Front {
 	 */
 	moved(): void {
 		this.#moves.update((n) => n + 1);
-		for (const route of this.#everyRoute()) {
-			route.moved();
-			this.#unstrand(route);
-		}
+		for (const route of this.#everyRoute()) this.#unstrand(route);
 	}
 
 	// Ask the serving source again for the read stranded on `route`, if any; see `moved`.
@@ -5202,7 +5268,7 @@ export class Front {
 		const routes = meta ? this.#metaRoutes : this.#routes;
 		let route = routes.get(name);
 		if (route) return route;
-		route = new Route(name, meta);
+		route = new Route(name, meta, this.#moves);
 		const created = route;
 		created.idle = () => {
 			if (routes.get(name) === created) routes.delete(name);
@@ -5425,17 +5491,11 @@ export class Front {
 				}
 				const avoid = failed && undelivered(failed) ? undefined : current;
 				const frameStart = this.#info.get(name)?.info.compression === "none" ? index : 0;
-				const next = await this.#fetch(
-					target,
-					key,
-					{ ...options, signal, frameStart },
-					avoid,
-					withdrawn,
-					(source) => {
-						attempts.take(source.id, failed ?? new NotFound(`group ${key}`));
-						return source === current && failed !== undefined && deliveryLoss(failed);
-					},
-				);
+				const next = await this.#fetch(target, key, { ...options, signal, frameStart }, avoid, withdrawn, {
+					attempts,
+					failed: failed ?? new NotFound(`group ${key}`),
+					recovering: (source) => source === current && failed !== undefined && deliveryLoss(failed),
+				});
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
 					group: next.group,
@@ -5479,13 +5539,14 @@ export class Front {
 	// Fetch a group from whichever route serves the track, asking the next one when a route
 	// fails, and never `avoid`. The source comes back retained for as long as the group is read,
 	// with the move it was asked at. Once no route will come, it ends with `ended`, or as not found.
+	// A `recovery` of a group whose copy failed is bounded by its `attempts`, like a subscribed one's.
 	async #fetch(
 		target: TrackKey,
 		key: bigint,
 		options: FetchOptions | undefined,
 		avoid?: Source,
 		ended?: Error,
-		charge?: (source: Source) => boolean,
+		recovery?: { attempts: Attempts; failed: Error; recovering: (source: Source) => boolean },
 	): Promise<{ group: GroupConsumer; source: Source; asked: number }> {
 		const { name, meta } = target;
 		for (;;) {
@@ -5495,7 +5556,8 @@ export class Front {
 				await this.#next(options?.signal);
 				continue;
 			}
-			const recovering = charge?.(source);
+			recovery?.attempts.take(source.id, recovery.failed);
+			const recovering = recovery?.recovering(source);
 			source.retain();
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
@@ -5536,7 +5598,7 @@ export class Front {
 				});
 				// A copy that already failed continues nothing: that is the route failing again.
 				const failed = group.closed.peek();
-				if (failed instanceof Error && !(charge && deliveryLoss(failed))) {
+				if (failed instanceof Error && !(recovery && deliveryLoss(failed))) {
 					group.close();
 					throw failed;
 				}
@@ -5560,6 +5622,12 @@ export class Front {
 					options?.signal?.aborted
 				)
 					throw error;
+				recovery?.attempts.refused(source.id, error);
+				// No news follows a stream failing on a route that serves on: ask once more at once.
+				if (recovery && streamFailed(error) && source.from.closed.peek() === undefined) {
+					if (recovery.attempts.spent(source.id)) throw error;
+					continue;
+				}
 				await this.#retry(source, asked, options?.signal);
 			}
 		}

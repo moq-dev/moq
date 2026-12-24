@@ -24,6 +24,8 @@ use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use kodecs_v4l::m2m;
+
 use crate::Size;
 use crate::frame::Cache;
 
@@ -300,7 +302,7 @@ type SetSessionParams = unsafe extern "C" fn(*mut ConfigParams) -> c_int;
 
 /// The entry points of `libnvbufsurface` and `libnvbufsurftransform`, kept alongside the
 /// libraries that back them.
-pub(crate) struct Lib {
+pub(super) struct Lib {
 	allocate: Allocate,
 	destroy: Destroy,
 	map: Map,
@@ -316,7 +318,7 @@ pub(crate) struct Lib {
 
 /// The process's surface libraries, loaded on first use, or `None` where either is absent.
 /// Only aarch64 looks for them: the structs above are JetPack's aarch64 layouts.
-pub(crate) fn lib() -> Option<&'static Lib> {
+pub(super) fn lib() -> Option<&'static Lib> {
 	static LIB: OnceLock<Option<Lib>> = OnceLock::new();
 	if !cfg!(target_arch = "aarch64") {
 		return None;
@@ -336,7 +338,7 @@ pub(crate) fn lib() -> Option<&'static Lib> {
 /// `NvBufSurfTransform` asks CUDA about the GPU even for a copy the VIC makes, and exits the
 /// process where there is none (seen on JetPack 7), as in a container given the codecs without
 /// the GPU's nodes. So CUDA is asked first, before any surface is copied.
-pub(crate) fn gpu() -> Result<(), &'static str> {
+pub(super) fn gpu() -> Result<(), &'static str> {
 	static GPU: OnceLock<Result<(), String>> = OnceLock::new();
 	let found = GPU.get_or_init(|| {
 		// SAFETY: loading runs the library's initializers, which `libnvbufsurftransform` runs in
@@ -421,7 +423,7 @@ impl Lib {
 	/// `libnvv4l2` tags a decoder's buffers with the colorimetry it read from the stream, and
 	/// `00_video_decode` (`video_decode_main.cpp`, `query_and_set_capture`) allocates its
 	/// pitch-linear target in the matching format for the same reason.
-	pub(crate) fn pooled_format(&self, fd: c_int) -> io::Result<Option<c_int>> {
+	pub(super) fn pooled_format(&self, fd: c_int) -> io::Result<Option<c_int>> {
 		let format = color_format(self.surface_of(fd)?);
 		Ok(NV12_FORMATS.contains(&format).then_some(format))
 	}
@@ -477,29 +479,24 @@ impl Lib {
 	}
 
 	/// Have the VIC copy `src` of `source` onto `dst` of `target`, scaling if they differ in size.
-	fn transform(
-		&self,
-		source: *mut Surface,
-		src: super::Rect,
-		target: *mut Surface,
-		dst: super::Rect,
-	) -> io::Result<()> {
-		if src.size.width == 0 || src.size.height == 0 {
+	fn transform(&self, source: *mut Surface, src: m2m::Rect, target: *mut Surface, dst: m2m::Rect) -> io::Result<()> {
+		if src.width == 0 || src.height == 0 {
 			return Err(io::Error::other("NvBufSurfTransform given an empty source"));
 		}
-		let rect = |at: super::Rect| Rect {
+		let rect = |at: m2m::Rect| Rect {
 			top: at.top,
 			left: at.left,
-			width: at.size.width,
-			height: at.size.height,
+			width: at.width,
+			height: at.height,
 			_reserved: [ptr::null_mut(); PADDING],
 		};
 		let (mut src_rect, mut dst_rect) = (rect(src), rect(dst));
-		self.choose_engine(src.size == dst.size);
+		let unscaled = (src.width, src.height) == (dst.width, dst.height);
+		self.choose_engine(unscaled);
 		let mut params = TransformParams {
 			transform_flag: TRANSFORM_FILTER | TRANSFORM_CROP_SRC | TRANSFORM_CROP_DST,
 			transform_flip: FLIP_NONE,
-			transform_filter: match src.size == dst.size {
+			transform_filter: match unscaled {
 				true => INTER_NEAREST,
 				false => INTER_DEFAULT,
 			},
@@ -557,6 +554,11 @@ impl Lib {
 	}
 }
 
+/// The whole of a `size` surface.
+fn whole(size: Size) -> m2m::Rect {
+	m2m::Rect::new(size.width, size.height)
+}
+
 /// The colour format of `surface`'s first buffer.
 fn color_format(surface: *mut Surface) -> c_int {
 	// SAFETY: a live surface the library allocated or registered, whose first buffer it filled in.
@@ -602,7 +604,7 @@ const SCALED_LIMIT: usize = 16;
 ///
 /// Each surface is mapped for reading once, when allocated, so a frame read back on the CPU pays
 /// a cache sync rather than a map.
-pub(crate) struct Pool {
+pub(super) struct Pool {
 	lib: &'static Lib,
 	size: Size,
 	format: c_int,
@@ -612,7 +614,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-	pub(crate) fn new(lib: &'static Lib, size: Size, format: c_int) -> Arc<Self> {
+	pub(super) fn new(lib: &'static Lib, size: Size, format: c_int) -> Arc<Self> {
 		Arc::new(Self {
 			lib,
 			size,
@@ -634,12 +636,12 @@ impl Pool {
 	}
 
 	/// The colour format of every surface the pool hands out.
-	pub(crate) fn format(&self) -> c_int {
+	pub(super) fn format(&self) -> c_int {
 		self.format
 	}
 
 	/// A surface no frame holds, reused or newly allocated.
-	pub(crate) fn take(self: &Arc<Self>) -> io::Result<Nvmm> {
+	pub(super) fn take(self: &Arc<Self>) -> io::Result<Nvmm> {
 		let reused = self.idle.lock().unwrap_or_else(|poison| poison.into_inner()).pop();
 		let surface = match reused {
 			Some(Owned(surface)) => surface,
@@ -751,23 +753,23 @@ unsafe impl Sync for Nvmm {}
 
 impl Nvmm {
 	/// The surface's size, which is its pool's.
-	pub(crate) fn size(&self) -> Size {
+	pub(super) fn size(&self) -> Size {
 		self.pool.size
 	}
 
 	/// An unwritten surface of `size` to scale this one into, in this one's colour format.
-	pub(crate) fn take_scaled(&self, size: Size) -> io::Result<Nvmm> {
+	pub(super) fn take_scaled(&self, size: Size) -> io::Result<Nvmm> {
 		self.pool.scaled(size).take()
 	}
 
 	/// The surface's colour format, which is its pool's.
-	pub(crate) fn format(&self) -> c_int {
+	pub(super) fn format(&self) -> c_int {
 		self.pool.format
 	}
 
 	/// The byte offset and row stride of the luma and then the chroma plane within the
 	/// surface's one DMA-BUF.
-	pub(crate) fn planes(&self) -> [(u32, u32); 2] {
+	pub(super) fn planes(&self) -> [(u32, u32); 2] {
 		[
 			(self.y.offset, self.y.stride as u32),
 			(self.uv.offset, self.uv.stride as u32),
@@ -778,7 +780,7 @@ impl Nvmm {
 	///
 	/// A duplicate, which `NvBufSurfaceFromFd` does not resolve: the library looks surfaces up
 	/// by the number it registered. Consumers on the Jetson take the surface itself instead.
-	pub(crate) fn export(&self) -> io::Result<OwnedFd> {
+	pub(super) fn export(&self) -> io::Result<OwnedFd> {
 		// SAFETY: the surface is live while `self` is, and its descriptor with it.
 		let fd = unsafe { (*(*self.surface).surface_list).buffer_desc } as RawFd;
 		// SAFETY: borrowed only to duplicate it; the surface keeps the original open.
@@ -787,7 +789,7 @@ impl Nvmm {
 
 	/// Copy `src` of the surface behind `fd`, such as a decoder buffer's `VIDIOC_EXPBUF`
 	/// descriptor, onto the whole of this surface, scaling if the sizes differ.
-	pub(crate) fn fill_from_fd(&mut self, fd: c_int, src: super::Rect) -> io::Result<()> {
+	pub(super) fn fill_from_fd(&mut self, fd: c_int, src: m2m::Rect) -> io::Result<()> {
 		let source = self.pool.lib.surface_of(fd)?;
 		// SAFETY: the library's own record for a live surface, which it keeps while the buffer
 		// behind the descriptor exists; only its first buffer's size is read.
@@ -798,27 +800,20 @@ impl Nvmm {
 		// The source's own size can fall short of the rectangle: on r39 a decoder's surface
 		// reports the visible size (1920x1080) while its V4L2 format reports the coded one
 		// (1920x1088). Read only what it holds.
-		let src = super::Rect {
+		let src = m2m::Rect {
 			left: src.left,
 			top: src.top,
-			size: Size::new(
-				src.size.width.min(width.saturating_sub(src.left)),
-				src.size.height.min(height.saturating_sub(src.top)),
-			),
+			width: src.width.min(width.saturating_sub(src.left)),
+			height: src.height.min(height.saturating_sub(src.top)),
 		};
-		self.pool
-			.lib
-			.transform(source, src, self.surface, super::Rect::whole(self.size()))
+		self.pool.lib.transform(source, src, self.surface, whole(self.size()))
 	}
 
 	/// Copy the whole of `source` onto the whole of this surface, scaling if the sizes differ.
-	pub(crate) fn fill_from(&mut self, source: &Nvmm) -> io::Result<()> {
-		self.pool.lib.transform(
-			source.surface,
-			super::Rect::whole(source.size()),
-			self.surface,
-			super::Rect::whole(self.size()),
-		)
+	pub(super) fn fill_from(&mut self, source: &Nvmm) -> io::Result<()> {
+		self.pool
+			.lib
+			.transform(source.surface, whole(source.size()), self.surface, whole(self.size()))
 	}
 
 	/// Copy the whole of this surface onto the top left of the surface behind `fd`, such as an
@@ -828,18 +823,18 @@ impl Nvmm {
 	/// between the two colorimetries, while the frame's [`Color`](crate::Color) describes them as
 	/// they are. `libnvv4l2` formats an encoder's buffers from the colorspace it was configured
 	/// with, as `01_video_encode` (`video_encode_main.cpp`) chooses its own buffers' format.
-	pub(crate) fn copy_to_fd(&self, fd: c_int) -> io::Result<bool> {
+	pub(super) fn copy_to_fd(&self, fd: c_int) -> io::Result<bool> {
 		let target = self.pool.lib.surface_of(fd)?;
 		if color_format(target) != self.format() {
 			return Ok(false);
 		}
-		let whole = super::Rect::whole(self.size());
-		self.pool.lib.transform(self.surface, whole, target, whole)?;
+		let all = whole(self.size());
+		self.pool.lib.transform(self.surface, all, target, all)?;
 		Ok(true)
 	}
 
 	/// Run `read` on CPU views of the surface's planes, after the VIC's writes are visible.
-	pub(crate) fn read<R>(&self, read: impl FnOnce(Pitch<'_>) -> R) -> io::Result<R> {
+	pub(super) fn read<R>(&self, read: impl FnOnce(Pitch<'_>) -> R) -> io::Result<R> {
 		let _cpu = self.cpu.lock().unwrap_or_else(|poison| poison.into_inner());
 		// SAFETY: a mapped surface of this pool; -1 syncs every plane of its one buffer.
 		check("NvBufSurfaceSyncForCpu", unsafe {
@@ -879,7 +874,7 @@ impl Drop for Nvmm {
 ///
 /// Each plane is `stride` bytes a row for its whole allocated height, which may run past the
 /// surface's size.
-pub(crate) struct Pitch<'a> {
+pub(super) struct Pitch<'a> {
 	pub y: &'a [u8],
 	pub y_stride: usize,
 	pub uv: &'a [u8],
@@ -927,9 +922,7 @@ mod tests {
 		);
 		let pool = Pool::new(lib, size, format);
 		let mut target = pool.take().expect("pooled surface");
-		target
-			.fill_from_fd(fd, super::super::Rect::whole(size))
-			.expect("convert");
+		target.fill_from_fd(fd, whole(size)).expect("convert");
 		let (y_stride, uv_stride) = target
 			.read(|pitch| {
 				assert!(pitch.y.len() >= pitch.y_stride * 240 && pitch.uv.len() >= pitch.uv_stride * 120);
