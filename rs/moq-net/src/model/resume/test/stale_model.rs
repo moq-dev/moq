@@ -23,7 +23,7 @@
 use super::*;
 use crate::model::cache;
 use klaw::{Disabled, Explore, Machine};
-use std::num::NonZeroUsize;
+use std::cell::RefCell;
 use std::result::Result;
 
 /// A reader's, or a live join's, budget.
@@ -817,39 +817,45 @@ fn key(stale: &Stale) -> (Seen, Option<&'static str>) {
 	(seen, stale.broken)
 }
 
-/// What a search runs on, which `.config/nextest.toml` reserves for it.
-const THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+/// Something a search must reach, and whether a state has.
+type Goal = (&'static str, fn(&Stale) -> bool);
 
+/// Ticks each goal off as states are keyed: klaw's `cover` replays most histories a second time
+/// for traces nothing here reads.
 fn search(reader: Budget, first: u64) {
-	let checker = klaw::checker(Stale::new(reader, first, Fault::None))
-		.threads(THREADS)
-		.canonical(key)
-		.cover("recovered whole", |m, _| m.seen.saw.recovered)
-		.cover("lost both answers", |m, _| m.seen.saw.spent)
-		.cover("the publisher's verdict on a fill stands", |m, _| {
-			m.seen.saw.expired_fill
-		});
-	let covered = match reader {
+	let mut goals: Vec<Goal> = vec![
+		("recovered whole", |m| m.seen.saw.recovered),
+		("lost both answers", |m| m.seen.saw.spent),
+		("the publisher's verdict on a fill stands", |m| m.seen.saw.expired_fill),
+	];
+	match reader {
 		// No budget is narrower, so no verdict is ever asked past.
-		Budget::Narrow => checker
-			.cover("its own budget ran out", |m, _| m.seen.ended == Some(Ended::Old))
-			.check(),
-		_ => checker
-			.cover("asked past a reset", |m, _| m.seen.saw.past_reset)
-			.cover("asked past a drop", |m, _| m.seen.saw.past_drop)
-			.cover("asked past a live replacement's verdict", |m, _| {
+		Budget::Narrow => goals.push(("its own budget ran out", |m| m.seen.ended == Some(Ended::Old))),
+		Budget::Wide => goals.extend::<[Goal; 7]>([
+			("asked past a reset", |m| m.seen.saw.past_reset),
+			("asked past a drop", |m| m.seen.saw.past_drop),
+			("asked past a live replacement's verdict", |m| {
 				m.seen.saw.past_replacement
-			})
-			.cover("a filled head", |m, _| m.seen.saw.past_filled_head)
+			}),
+			("a filled head", |m| m.seen.saw.past_filled_head),
 			// The search whose reader races the switch reaches it.
-			.cover("a fill from the route before", |m, _| {
+			("a fill from the route before", |m| {
 				m.first > 0 || m.seen.saw.past_next_route
-			})
-			.cover("asked past a narrower recovery", |m, _| m.seen.saw.past_recovery)
-			.cover("a live redelivery", |m, _| m.seen.saw.past_redelivery)
-			.check(),
-	};
-	covered.unwrap_or_else(|err| panic!("{err}"));
+			}),
+			("asked past a narrower recovery", |m| m.seen.saw.past_recovery),
+			("a live redelivery", |m| m.seen.saw.past_redelivery),
+		]),
+	}
+	let unmet = RefCell::new(goals);
+	klaw::checker(Stale::new(reader, first, Fault::None))
+		.canonical(|stale: &Stale| {
+			unmet.borrow_mut().retain(|(_, met)| !met(stale));
+			key(stale)
+		})
+		.check()
+		.unwrap_or_else(|err| panic!("{err}"));
+	let unmet: Vec<_> = unmet.into_inner().into_iter().map(|(name, _)| name).collect();
+	assert!(unmet.is_empty(), "never reached {unmet:?}");
 }
 
 #[test]
