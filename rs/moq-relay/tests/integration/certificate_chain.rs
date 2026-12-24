@@ -231,6 +231,8 @@ async fn check(ending: &str) {
 	config.listen.tcp.tls = Some(true);
 	config.listen.tls.cert = vec![cert];
 	config.listen.tls.key = vec![key];
+	config.web.https.cert = config.listen.tls.cert.clone();
+	config.web.https.key = config.listen.tls.key.clone();
 	config.listen.tls.root = vec![dir.path().join("root.pem")];
 	config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.web.https.root = config.listen.tls.root.clone();
