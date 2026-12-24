@@ -103,6 +103,9 @@ mod device;
 mod error;
 pub mod frame;
 mod frame_rate;
+// Built for host tests too, so the merge gate runs them.
+#[cfg(any(test, all(target_os = "android", feature = "mediacodec")))]
+mod mediacodec;
 mod output;
 mod size;
 mod worker;

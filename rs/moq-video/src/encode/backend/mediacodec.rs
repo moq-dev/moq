@@ -47,6 +47,7 @@ use ndk::media_error::MediaError;
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::mediacodec::{Drained, STUCK, Stall};
 use crate::{Error, Frame, I420};
 
 pub(crate) const NAME: &str = "mediacodec";
@@ -109,25 +110,10 @@ const FLAG_KEY_FRAME: u32 = 1;
 const FLAG_CODEC_CONFIG: u32 = 2;
 const FLAG_END_OF_STREAM: u32 = 4;
 
-/// Wait briefly between output drains. A live capture skips to the newest
-/// frame after this encode returns, but this frame and any output drained
-/// while waiting can be delayed by up to INPUT_TIMEOUT.
+/// How long each wait for a free input buffer runs before output is collected
+/// again. A live capture skips to the newest frame after this encode returns,
+/// but output that readies while waiting can be delayed by up to this much.
 const INPUT_POLL: Duration = Duration::from_millis(10);
-const INPUT_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Share one timeout across all native waits and the output drains between them.
-#[expect(
-	clippy::disallowed_methods,
-	clippy::disallowed_types,
-	reason = "MediaCodec blocks in host time even when the caller's clock is paused"
-)]
-fn input_polls() -> impl Iterator<Item = Duration> {
-	let start = std::time::Instant::now();
-	std::iter::from_fn(move || {
-		let remaining = INPUT_TIMEOUT.saturating_sub(start.elapsed());
-		(!remaining.is_zero()).then_some(INPUT_POLL.min(remaining))
-	})
-}
 
 /// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
 /// both sides of every submission, so output that isn't ready yet is collected
@@ -137,10 +123,6 @@ const OUTPUT_TIMEOUT: Duration = Duration::ZERO;
 
 /// How long each round of a tail drain waits for the next access unit.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
-
-/// How many rounds a tail drain runs before giving up on an end-of-stream that
-/// never arrives, so a wedged codec fails the group rather than the process.
-const DRAIN_ROUNDS: u32 = 20;
 
 pub(crate) struct MediaCodec {
 	session: Session,
@@ -300,10 +282,11 @@ impl MediaCodec {
 		let i420 = frame.surface.to_i420()?;
 		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
-		for timeout in input_polls() {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			let codec = self.session.codec()?;
 			if let DequeuedInputBufferResult::Buffer(mut buffer) = codec
-				.dequeue_input_buffer(timeout)
+				.dequeue_input_buffer(INPUT_POLL)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				// Draining while waiting for this slot may have satisfied the cut.
@@ -331,20 +314,22 @@ impl MediaCodec {
 				self.frame_index += 1;
 				return Ok(());
 			}
-			self.drain(OUTPUT_TIMEOUT)?;
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec wedged: no input buffer within {INPUT_TIMEOUT:?} with {} frames in flight",
+			"MediaCodec is stuck: no input buffer or output in {STUCK:?} with {} frames in flight",
 			self.pending.len()
 		)))
 	}
 
 	/// Queue every access unit the codec has ready, waiting `timeout` on each
-	/// round. Returns whether it reported end of stream, which is the only thing
-	/// that says the tail is out rather than still coming.
-	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
+	/// round. Only [`Drained::Ended`] says the tail is out rather than still
+	/// coming.
+	fn drain(&mut self, timeout: Duration) -> Result<Drained, Error> {
 		let codec = self.session.codec()?;
+		let mut drained = Drained::Nothing;
 		loop {
 			let taken = match codec
 				.dequeue_output_buffer(timeout)
@@ -360,13 +345,14 @@ impl MediaCodec {
 						.map_err(|e| codec_err("release an output buffer", e))?;
 					Some((info, unit))
 				}
-				DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(false),
+				DequeuedOutputBufferInfoResult::TryAgainLater => return Ok(drained),
 				// A codec revising its output format or rotating its buffer set says
 				// nothing about the bitstream: the parameter sets arrive as a
 				// codec-config buffer either way.
 				DequeuedOutputBufferInfoResult::OutputFormatChanged
 				| DequeuedOutputBufferInfoResult::OutputBuffersChanged => None,
 			};
+			drained = Drained::Output;
 			let Some((info, unit)) = taken else { continue };
 
 			let flags = info.flags();
@@ -386,7 +372,7 @@ impl MediaCodec {
 			}
 
 			if flags & FLAG_END_OF_STREAM != 0 {
-				return Ok(true);
+				return Ok(Drained::Ended);
 			}
 		}
 	}
@@ -402,18 +388,20 @@ impl MediaCodec {
 	fn drain_tail(&mut self) -> Result<(), Error> {
 		self.signal_end_of_input()?;
 
-		for _ in 0..DRAIN_ROUNDS {
-			if self.drain(DRAIN_TIMEOUT)? {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
+			let drained = self.drain(DRAIN_TIMEOUT)?;
+			if drained == Drained::Ended {
 				// Anything still outstanding was discarded by the codec rather than
 				// encoded, so it will never be paired with an output.
 				self.pending.clear();
 				return Ok(());
 			}
+			stall.waited(DRAIN_TIMEOUT, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec did not reach end of stream within {:?}",
-			DRAIN_TIMEOUT * DRAIN_ROUNDS
+			"MediaCodec is stuck: no output or end of stream in {STUCK:?}"
 		)))
 	}
 
@@ -423,7 +411,8 @@ impl MediaCodec {
 	/// for a codec fed through a surface.
 	fn signal_end_of_input(&mut self) -> Result<(), Error> {
 		let sample_time = self.sample_time();
-		for _ in 0..DRAIN_ROUNDS {
+		let mut stall = Stall::new(STUCK);
+		while !stall.stuck() {
 			let codec = self.session.codec()?;
 			let queued = match codec
 				.dequeue_input_buffer(INPUT_POLL)
@@ -442,11 +431,12 @@ impl MediaCodec {
 			}
 			// Every input buffer is still with the codec; collecting its output is
 			// what frees one.
-			self.drain(OUTPUT_TIMEOUT)?;
+			let drained = self.drain(OUTPUT_TIMEOUT)?;
+			stall.waited(INPUT_POLL, drained);
 		}
 
 		Err(Error::codec(anyhow::anyhow!(
-			"MediaCodec never freed an input buffer for the end of stream"
+			"MediaCodec is stuck: no input buffer for the end of stream, or output, in {STUCK:?}"
 		)))
 	}
 }
@@ -778,9 +768,6 @@ fn clamp_i32(value: u64) -> i32 {
 }
 
 #[cfg(test)]
-mod test;
-
-#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -820,9 +807,11 @@ mod tests {
 		let mut key = key.request(true, 6).unwrap();
 		key.observe(4, true);
 		key.observe(6, false);
-		assert!(key.request(false, 7).is_some());
-		key.observe(7, true);
-		assert!(key.request(false, 8).is_none());
+		assert!(key.request(false, 7).is_none());
+		key.observe(7, false);
+		assert!(key.request(false, 8).is_some());
+		key.observe(8, true);
+		assert!(key.request(false, 9).is_none());
 	}
 
 	#[test]
