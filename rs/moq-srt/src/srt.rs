@@ -164,7 +164,7 @@ impl Connection {
 
 	/// Queue `payload` to go out with `at` as its origin time, which the receiver's TSBPD
 	/// releases it a latency after.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_sim"))]
 	pub async fn send(&mut self, at: Instant, payload: Bytes) -> io::Result<()> {
 		self.send
 			.send((at, payload))

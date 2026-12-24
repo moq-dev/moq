@@ -356,7 +356,10 @@ def main() -> int:
         source = packets(source_data)
         placement = place(source, packets(capture_data), layout(source).pcr_pid if args.restart else None)
         if args.restart:
-            first, second = (place(source, packets(path.read_bytes())) for path in args.restart)
+            killed, restarted = (path.read_bytes() for path in args.restart)
+            # The kill cuts the first record wherever it lands, and no import carries half a packet.
+            first = place(source, packets(killed[: len(killed) // PACKET * PACKET]))
+            second = place(source, packets(restarted))
             bound = restart(source, first, second)
             clock = Clock(source, layout(source).pcr_pid)
     except Mismatch as err:

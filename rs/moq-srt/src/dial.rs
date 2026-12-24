@@ -93,7 +93,7 @@ impl Client {
 	}
 
 	/// Call the remote, encrypting with `encryption` when there is one.
-	async fn call(&self, mode: Mode, encryption: Option<&Encryption>) -> Result<Connection> {
+	pub(crate) async fn call(&self, mode: Mode, encryption: Option<&Encryption>) -> Result<Connection> {
 		let (stream_id, direction) = match mode {
 			Mode::Publish => (&self.publish, MediaDirection::Send),
 			Mode::Request => (&self.request, MediaDirection::Receive),
@@ -122,7 +122,7 @@ impl Client {
 
 /// The SRT stream-id `m=` mode sent to the remote, i.e. the remote's role.
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
 	/// `m=publish`: the remote receives media from us (a local push).
 	Publish,
 	/// `m=request`: the remote sends media to us (a local pull).

@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Grade an MPEG-TS stream's PCR against its own asserted clock.
 
+    ./pcr-timing.py capture.ts [--arrivals arrivals.txt]
     moq ... export ts | ./pcr-timing.py --live --seconds 45
-    ./pcr-timing.py capture.ts
 
 A PCR is three claims at once, and a fix in one of them is invisible to an
 instrument pointed at another:
 
     value       the intervals between PCR values         (ISO 13818-1 / TR 101 290)
-    release     when the bytes carrying them were handed over  (--live only)
+    release     when the bytes carrying them were handed over  (--arrivals or --live)
     position    where the PCR packets sit among the media bytes
 
 and a constant-rate stream makes a fourth, which `schedule` grades: that the bytes
 between consecutive PCRs are the bytes the mux rate implies for that interval.
-`rate` (--live only) grades the clock's rate against arrival, within the 30 ppm
+`rate` (--arrivals or --live) grades the clock's rate against arrival, within the 30 ppm
 ISO 13818-1 2.4.2.1 allows.
+
+`--arrivals` takes when each run of bytes was released from a file, as `run.sh --sim` records
+it on simulated time, where nothing but the exporter and its path moves it. `--live` stamps a
+pipe on this host's clock, so its verdict covers the host's scheduling too: a tool for looking
+at a real exporter, never a gate.
 
 Every check is an invariant on the stream, not an assertion about how the stream
 was produced. `release` grades arrival against the PCR's *own* values rather than
@@ -45,6 +50,11 @@ from tslib import pid as pid_of
 
 HARD, SHAPE = "hard", "shape"
 TICKS_PER_MS = 27_000.0
+# The shortest graded sample, in seconds, whose rate means anything at the 30 ppm limit. A line fit
+# across one step of D in the release reads it as up to 1.5 D / T, and a sender may move its release
+# by a datagram once without its clock changing, as `export ts` does by 0.75 ms when a stream joins
+# the program: 1.05 ms at 10 Mb/s takes 53 s to stay under 30 ppm.
+RATE_SPAN = 60.0
 
 
 def percentile(xs, p):
@@ -176,9 +186,30 @@ def scan_file(path):
             scan.feed(p)
 
 
-def scan_live(seconds, until_eof=False):
-    """Read stdin one packet at a time, stamping each read, for `seconds` or with `until_eof`
-    through the writer's EOF (its own process deadline bounds that).
+def scan_arrivals(path, arrivals):
+    """A file's packets, each stamped when the run that completed it was released.
+
+    `arrivals` holds a line per run: the bytes released through it, and when, in seconds.
+    """
+    with open(arrivals) as f:
+        runs = [(int(end), float(at)) for end, at in (line.split() for line in f)]
+    if any(b[0] <= a[0] or b[1] < a[1] for a, b in zip(runs, runs[1:])):
+        sys.exit(f"error: {arrivals} steps back")
+    scan = Scan()
+    run = 0
+    with open(path, "rb") as f:
+        while len(p := f.read(PKT)) == PKT:
+            end = (scan.packets + 1) * PKT
+            while run < len(runs) and runs[run][0] < end:
+                run += 1
+            if run == len(runs):
+                sys.exit(f"error: {arrivals} ends before {path} does")
+            scan.feed(p, runs[run][1])
+    return scan
+
+
+def scan_live(seconds):
+    """Read stdin one packet at a time, stamping each read, for `seconds`.
 
     The granularity is deliberate: a coarser read cannot distinguish a run of
     packets released together from a run released on a cadence, which is the
@@ -187,7 +218,7 @@ def scan_live(seconds, until_eof=False):
     """
     scan = Scan()
     fd = sys.stdin.buffer
-    deadline = math.inf if until_eof else time.monotonic() + seconds
+    deadline = time.monotonic() + seconds
 
     def read_exactly(n):
         """Read n bytes, or return None once the capture window has expired.
@@ -201,7 +232,7 @@ def scan_live(seconds, until_eof=False):
         buf = b""
         while len(buf) < n:
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], None if math.isinf(left) else left)[0]:
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
                 return None
             chunk = fd.read1(n - len(buf))
             if not chunk:
@@ -338,30 +369,30 @@ def check_release(scan, args):
     # scan.new_base indexes scan.pcr; pts drops the unstamped entries, so remap.
     live_new_base = {j for j, i in enumerate(stamped) if i in scan.new_base}
     # A file has no arrival stamps in it, so there is nothing to grade and saying so is
-    # the honest verdict. Live is the opposite case: arrivals were expected, and too few
+    # the honest verdict. With --arrivals or --live they were expected, and too few
     # of them is a truncated capture rather than a clean stream. Passing that is how a
     # gate reports success on a producer that died, which is the state this tool exists
     # to catch, so the two have to be told apart rather than sharing one branch.
-    if not args.live:
+    if not (args.live or args.arrivals):
         if len(pts) < 3:
             return ("pcr-release-timing", HARD, True, "not measured (no arrival stamps)", {})
     else:
         covered_ms = (pts[-1][0] - pts[0][0]) / TICKS_PER_MS if len(pts) >= 2 else 0.0
-        want_ms = 1000.0 * args.seconds * args.live_cover_pct / 100.0
-        short = len(pts) < args.live_min_pcr or covered_ms < want_ms
+        want_ms = 1000.0 * args.seconds * args.cover_pct / 100.0
+        short = len(pts) < args.min_pcr or covered_ms < want_ms
         if short:
             return (
                 "pcr-release-timing",
                 HARD,
                 False,
-                f"insufficient live sample: {len(pts)} PCR with arrival stamps spanning "
-                f"{covered_ms / 1000.0:.3f} s, against a floor of {args.live_min_pcr} PCR and "
-                f"{want_ms / 1000.0:g} s ({args.live_cover_pct:g} % of the {args.seconds:g} s "
+                f"insufficient sample: {len(pts)} PCR with arrival stamps spanning "
+                f"{covered_ms / 1000.0:.3f} s, against a floor of {args.min_pcr} PCR and "
+                f"{want_ms / 1000.0:g} s ({args.cover_pct:g} % of the {args.seconds:g} s "
                 f"window). A truncated capture cannot be graded and must not pass",
                 {
                     "count": len(pts),
                     "covered_s": round(covered_ms / 1000.0, 3),
-                    "required_pcr": args.live_min_pcr,
+                    "required_pcr": args.min_pcr,
                     "required_s": round(want_ms / 1000.0, 3),
                 },
             )
@@ -448,11 +479,22 @@ def check_rate(scan, args):
     mid-sample fails a 30 ppm limit forty times over, though `release` already bounds it
     as lag. A clock off rate moves the floor by microseconds a second, so it never steps
     and stays measured.
+
+    A sample too short to tell a sub-tolerance step from a rate (RATE_SPAN) is not measured.
     """
     stamped = [i for i, (_, _, arrival, _) in enumerate(scan.pcr) if arrival is not None]
     if len(stamped) < 3:
         return ("pcr-rate", HARD, True, "not measured (no arrival stamps)", {})
     cut = len(stamped) // 3
+    span = scan.pcr[stamped[-1]][2] - scan.pcr[stamped[cut]][2]
+    if span < RATE_SPAN:
+        return (
+            "pcr-rate",
+            HARD,
+            True,
+            f"not measured ({span:.0f} s graded, under the {RATE_SPAN:g} s a rate takes)",
+            {},
+        )
     bases = [[]]
     for i in stamped[cut:]:
         if i in scan.new_base:
@@ -685,11 +727,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path", nargs="?", help="TS file; omit with --live to read stdin")
     ap.add_argument("--live", action="store_true", help="read stdin and stamp arrivals, grading release timing")
-    ap.add_argument("--seconds", type=float, default=45.0, help="live capture window (default 45)")
+    ap.add_argument("--arrivals", metavar="FILE", help="when each run of the file's bytes was released")
     ap.add_argument(
-        "--until-eof",
-        action="store_true",
-        help="with --live, read through the writer's EOF; --seconds then only sets the coverage floor",
+        "--seconds",
+        type=float,
+        default=45.0,
+        help="live capture window, or the length --arrivals should cover (default 45)",
     )
     ap.add_argument(
         "--repetition-ms", type=float, default=100.0, help="max PCR value interval, TR 101 290 V1.4.1 (default 100)"
@@ -707,17 +750,17 @@ def main():
         help="share of intervals allowed outside the release tolerance (default 0)",
     )
     ap.add_argument(
-        "--live-min-pcr",
+        "--min-pcr",
         type=int,
         default=20,
-        help="fewest PCR samples a --live run may grade before it is a truncated capture "
+        help="fewest PCR samples --arrivals or --live may grade before it is a truncated capture "
         "rather than a result (default 20)",
     )
     ap.add_argument(
-        "--live-cover-pct",
+        "--cover-pct",
         type=float,
         default=50.0,
-        help="share of the --seconds window a --live sample must span, or it is treated as truncated (default 50)",
+        help="share of --seconds the arrivals must span, or the sample is treated as truncated (default 50)",
     )
     ap.add_argument(
         "--drift-ms",
@@ -776,8 +819,13 @@ def main():
     if args.mux_rate is not None and args.mux_rate <= 0:
         ap.error("--mux-rate must be positive")
 
+    if args.arrivals and (args.live or not args.path):
+        ap.error("--arrivals times a file, not --live")
+
     if args.live:
-        scan = scan_live(args.seconds, args.until_eof)
+        scan = scan_live(args.seconds)
+    elif args.arrivals:
+        scan = scan_arrivals(args.path, args.arrivals)
     elif args.path:
         scan = scan_file(args.path)
     else:
@@ -821,7 +869,7 @@ def main():
                     "first_null": scan.first_null,
                     "pcr_count": len(scan.pcr),
                     "live": args.live,
-                    "clock": "time.monotonic" if args.live else None,
+                    "clock": "time.monotonic" if args.live else "simulated" if args.arrivals else None,
                     "pcr_samples": scan.pcr,
                     "new_base": sorted(scan.new_base),
                     "wraps": scan.wraps,

@@ -18968,6 +18968,11 @@ rec {
             packageId = "moq-shaper";
           }
           {
+            name = "moq-srt";
+            packageId = "moq-srt";
+            features = [ "_sim" ];
+          }
+          {
             name = "moq-watch";
             packageId = "moq-watch";
             usesDefaultFeatures = false;

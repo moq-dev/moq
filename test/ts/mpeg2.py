@@ -7,8 +7,8 @@ The importer does not decode MPEG-2 video: it carries each PES whole and the exp
 back unchanged but for its PTS and DTS. So FFmpeg must read the capture's video as MPEG-2, decode
 it without an error, and produce the source's pictures: once its first whole GOP starts, every
 decoded picture is the source's next one, through the source's last. The subscriber joins at the
-relay's latest group, so the run may start up to holes.JOIN into the source, and the pictures of
-the GOP it joins in, whose references never arrived, may decode to garbage or not at all.
+relay's latest group, which a real host decides, and the pictures of the GOP it joins in, whose
+references never arrived, may decode to garbage or not at all.
 
 Exit status is 0 when every check passes, 1 otherwise.
 """
@@ -17,10 +17,7 @@ import argparse
 import json
 import subprocess
 import sys
-from fractions import Fraction
 from pathlib import Path
-
-import holes
 
 
 def codecs(path):
@@ -54,7 +51,7 @@ def pictures(path):
     return digests, [line for line in result.stderr.splitlines() if line.strip()]
 
 
-def grade(source, capture, gop, rate):
+def grade(source, capture, gop):
     """Raise SystemExit naming the first miss; return a summary otherwise."""
     if codecs(capture) != codecs(source):
         raise SystemExit(f"error: the capture's streams are {codecs(capture)}, the source's {codecs(source)}")
@@ -80,8 +77,6 @@ def grade(source, capture, gop, rate):
         raise SystemExit(f"error: decoded picture {lead + miss} is not the source's picture {first + miss}")
     if first + len(run) != len(ours):
         raise SystemExit(f"error: the capture ends at picture {first + len(run)} of the source's {len(ours)}")
-    if Fraction(first, rate) > holes.JOIN:
-        raise SystemExit(f"error: the capture starts at picture {first}, past the {float(holes.JOIN)}s join")
     # Damage past the join already shows as a picture that is not the source's, so an error is
     # only allowed for missing references at the join.
     if errors and not lead:
@@ -94,9 +89,8 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--gop", type=int, default=25, help="pictures per GOP in the source")
-    parser.add_argument("--rate", type=int, default=25, help="pictures per second in the source")
     args = parser.parse_args()
-    report = grade(args.source, args.capture, args.gop, args.rate)
+    report = grade(args.source, args.capture, args.gop)
     print(
         f"MPEG-2 video: {report['pictures']} of {report['source']} pictures decoded as the source's, "
         f"from picture {report['first']} ({report['joined']} joined pictures skipped)"

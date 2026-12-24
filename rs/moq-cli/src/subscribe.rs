@@ -789,7 +789,7 @@ impl Subscribe {
 
 	async fn run_ts(self) -> anyhow::Result<()> {
 		if self.args.passthrough {
-			return self.run_ts_passthrough().await;
+			return self.write_ts_passthrough(tokio::io::stdout()).await;
 		}
 
 		self.write_ts(tokio::io::stdout()).await
@@ -863,10 +863,9 @@ impl Subscribe {
 		replaced(end)
 	}
 
-	/// Write the multiplex the broadcast's passthrough track carries, each run of packets as its
-	/// time on the source's PCR comes round, or with `--rtp` send it.
-	async fn run_ts_passthrough(self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
+	/// Write the multiplex the broadcast's passthrough track carries to a writer, each run of packets
+	/// as its time on the source's PCR comes round, or with `--rtp` send it.
+	async fn write_ts_passthrough(self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		let mut rtp = match &self.args.rtp {
 			Some(args) => Some(RtpSender::open(args).await?),
 			None => None,

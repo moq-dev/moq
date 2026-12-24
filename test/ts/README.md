@@ -19,7 +19,7 @@ software profiles below; it does not certify a hardware IRD or every TS layout.
   model for supported profiles.
 - `accuracy.py` requires measured PCRs within 500 ns of their CBR byte position.
 - `pcr-timing.py` checks PCR values and byte schedules from files, and release
-  timing from a live pipe.
+  timing from the arrivals a simulated run records.
 - `table-anchor.py` compares table emission points between two subscribers.
 - `open-gop.py` checks the coded access units and leading pictures of open GOPs.
 - `overhead.py` counts the packets a capture spends on clocks and audio framing
@@ -32,8 +32,6 @@ software profiles below; it does not certify a hardware IRD or every TS layout.
   with nothing lost.
 - `passthrough.py` places every packet of an `export ts --passthrough` capture
   at its source position and compares the compliance verdicts.
-- `first-byte.py` runs a late export, captures its output, and records how long
-  its first byte took.
 - `splice.py` generates an unflagged encoder switch, the whole multiplex moving
   onto another clock at one packet, for `--passthrough --splice`.
 
@@ -47,7 +45,7 @@ just test ts --source cap.ts    # round-trip a real capture instead
 just test ts --analyze-only x.ts # skip the round-trip, analyze a file
 just test ts --strict           # also fail on broadcast-shape warnings
 just test ts --with-eit         # add a synthetic EPG first, report which SI survived
-just test ts --live             # grade PCR release timing off the live pipe
+just test ts --sim              # the round-trip on simulated time, also grading PCR release timing
 just test ts --pair             # two exporters of one broadcast, grade table anchoring
 just test ts --open-gop         # open-GOP clip; orphan leading pictures are trimmed
 just test ts --hrd              # 1080p video filling a broadcast-sized 9 Mbit CPB
@@ -59,7 +57,7 @@ just test ts --klv              # KLV carried as whole PES beside DVB AC-3, grad
 just test ts --mpeg2            # MPEG-2 video carried as whole PES, decoded from the capture
 just test ts --revision         # the PMT revised mid-stream, a KLV stream joining and leaving
 just test ts --delay 2s         # pass the exporter's --delay
-just test ts --hrd --rate 7000000 # congest the subscriber's leg below the media rate
+just test ts --hrd --rate 7000000 # congest the subscriber's leg below the media rate (simulated)
 just test ts --passthrough      # carry the multiplex whole, grade it packet by packet
 just test ts --passthrough --mpts # the same with two programs on their own clocks
 just test ts --passthrough --splice [forward] # the same across an unflagged encoder switch
@@ -119,15 +117,26 @@ one after drops it once its last packet is out. `revision.py grade` holds the
 capture's PMTs to the source's layouts in order, each at the version after the one
 before and the KLV entry byte-equal, every packet of the stream between the PMT
 listing it and the one dropping it, and every PES of the stream in order and
-byte-equal. The default revision arm runs the importer and exporter in one process
-on a paused clock driven by the input's constant bitrate. A host stall adds no
-media time to the decoded picture and audio comparisons. With `--rate`, the arm
-uses the live relay and shaper to grade the impaired path.
+byte-equal. The arm runs on simulated time, so a host stall adds no media time to
+the decoded picture and audio comparisons.
 
-`--live` swaps the analyzer, not the rig: the same round-trip runs, but the
-subscriber's stdout goes straight into `pcr-timing.py` instead of a capture file.
-That is the only arm that can see release timing at all, and it is what nightly
-runs (see [CI](#ci)).
+`--sim` runs the same importer, relay and exporter in one process on simulated
+time ([`ts-roundtrip.rs`](../../rs/moq-cli/examples/ts-roundtrip.rs)), each on its
+own simulated host, joined by real QUIC sessions over simulated links, with the clip fed at its
+constant bitrate. The clock moves only once every task has nothing left to do, so
+when a byte leaves the export depends on the code and `TSC_SEED`, never on how busy
+the host is. **It is the only arm that grades arrival**: `pcr-release-timing`,
+`pcr-rate`, how soon a late join's first byte comes, and everything `--rate` and
+`--outage` do. Those two and `--revision` imply it, and `--srt` adds simulated SRT
+legs in place of libsrt.
+
+Every other arm runs the real binaries over real sockets (UDP, libsrt, FFmpeg) and grades what
+came out: content, order, and the byte schedule. It says nothing about when, since a
+shared host's scheduler stalls by more than the 10 ms tolerance
+([moq-dev/moq#13541](https://github.com/moq-dev/moq/issues/13541)). The CLI's own
+write to stdout, which the simulation has no pipe for, is held to the same 10 ms on
+a paused clock by `ts_reaches_stdout_as_it_is_released` in
+`rs/moq-cli/src/subscribe/test.rs`.
 
 The default arm runs `pcr-timing.py` over its capture too, after `compliance.py`,
 for the PCR checks `compliance.py` leaves to it: the value interval (hard), and
@@ -140,9 +149,7 @@ at the rate: the `PCR_accuracy_error` an IRD or a TR 101 290 probe reports, whic
 
 Publisher and captured subscriber processes must exit successfully. Captures drain
 through EOF within the existing process deadline; a nonempty partial file cannot
-hide a failed pipeline or timeout. The live arm also requires its grader to pass;
-after its measurement window, the reader drains through source EOF so neither a
-broken pipe nor another exporter failure needs to be ignored.
+hide a failed pipeline or timeout.
 
 `--analyze-only` needs only TSDuck + Python, so you can point it at any captured
 subscriber output:
@@ -389,37 +396,44 @@ cannot see the other two:
 | release | the bytes carrying a PCR were handed over when that PCR asserts | arrival stamps |
 | position | a PCR packet sits among the media bytes it describes | packet offsets |
 
-`pcr-timing.py` grades `value` and `position` from a file, and all three from a
-pipe. A file carries no arrival stamps, so a change to *when* the exporter hands
-bytes over is invisible to any harness that does not stamp them.
+`pcr-timing.py` grades `value` and `position` from a file, and all three given
+`--arrivals`, the time each run of bytes left the export, which `--sim` records. A
+file carries no arrival stamps, so a change to *when* the exporter hands bytes over
+is invisible to any harness that does not stamp them.
 
 A constant-rate stream makes a fourth claim, graded by `pcr-schedule`: that the
 bytes between consecutive PCRs are the bytes the mux rate implies for that
 interval.
 
-From a pipe, `pcr-rate` also grades the PCR clock's rate against the arrival
+With arrivals, `pcr-rate` also grades the PCR clock's rate against the arrival
 clock, as the least-squares slope over each time base after the start-up third:
 within 30 ppm (`--rate-ppm`), the tolerance ISO 13818-1 2.4.2.1 gives a system
 clock. `release` cannot see a clock running at a steady wrong rate, which keeps
-its intervals and only adds to the drift. At 30 ppm a 77 s window moves only
-2.3 ms, so the fit excludes two arrival effects that are not the clock. Reads only
-ever land late, so it fits the least-delayed PCR in each second, the floor that
-scheduling and pipe delay sit on; a live control's mean read delay wandered by
-2.4 ms while that floor held within 0.7 ms. And it breaks wherever that floor
-steps by more than the `release` tolerance from one second to the next, pooling
-the runs either side: a stall the sender caught up from leaves a standing lag,
-which a single line reads as a rate (70 ms mid-sample is over 1,000 ppm), though
-it is the bounded lag `release` already grades. A clock off rate moves the floor
-by microseconds a second, so it never steps and stays measured.
+its intervals and only adds to the drift. The line goes through the least-delayed PCR in each
+second, and breaks wherever that floor steps by more than the `release` tolerance
+from one second to the next, pooling the runs either side: a lag the sender keeps
+after a stall is what `release` grades, and a single line would read it as a rate. A
+clock off rate moves the floor by microseconds a second, so it never steps.
+
+The fit needs 60 s after the start-up third, and reports `not measured` below that. A
+PCR leaves in a datagram, about 1 ms of a 10 Mb/s multiplex, and one that moves by a
+datagram mid-sample tilts the line by up to 1.5 times that over the span: 30 ppm at
+53 s. So the rate arms run `--duration 120`.
 
 ```bash
-# live: every domain, reading the exporter directly
+# every domain, from a simulated run's capture and its arrivals
+./pcr-timing.py capture.ts --arrivals arrivals.txt --mux-rate 10000000
+
+# value, position and schedule (a file has no release timing left in it)
+./pcr-timing.py capture.ts --mux-rate 10000000
+
+# by hand: stamp a real exporter's pipe as it is read
 moq --connect http://localhost:4443 --broadcast live.hang export ts \
   | ./pcr-timing.py --live --seconds 45
-
-# offline: value, position and schedule (a file has no release timing left in it)
-./pcr-timing.py capture.ts --mux-rate 10000000
 ```
+
+`--live` is a diagnostic for a real deployment, not a gate: it stamps with the host's
+clock, so its verdict includes the host's scheduling. No arm runs it.
 
 It needs only `python3`, with no TSDuck, no source file and no declared mux rate,
 because every check is graded against the stream's **own** PCR values. If two
@@ -437,8 +451,8 @@ are laid over the PCRs.
 | `sync` | hard | no invalid sync bytes / transport-error packets (`--live` only) |
 | `continuity` | hard | no discontinuities, and a payload-less packet must not advance the counter (ISO 13818-1 2.4.3.3) (`--live` only) |
 | `pcr-value-interval` | hard | no interval above `--repetition-ms` (default 100, TR 101 290 V1.4.1), within one time base |
-| `pcr-release-timing` | hard | no more than `--release-pct-max` of intervals arrive further than `--release-ms` from the interval their own values assert, and accumulated drift stays within `--drift-ms`, being the standing lag the sender is allowed to hold; a sample below `--live-min-pcr` PCRs or `--live-cover-pct` of the window is a failure, not a pass (`--live` only) |
-| `pcr-rate` | hard | the PCR rate fitted against each second's least-delayed read stays within `--rate-ppm` (default 30), after excluding the first third, separating declared time bases and breaking where that floor steps by more than `--release-ms` (`--live` only) |
+| `pcr-release-timing` | hard | no more than `--release-pct-max` of intervals arrive further than `--release-ms` from the interval their own values assert, and accumulated drift stays within `--drift-ms`, being the standing lag the sender is allowed to hold; a sample below `--min-pcr` PCRs or `--cover-pct` of the window is a failure, not a pass (`--arrivals` or `--live`) |
+| `pcr-rate` | hard | the PCR rate fitted against each second's least-delayed arrival stays within `--rate-ppm` (default 30), after excluding the first third, separating declared time bases and breaking where that floor steps by more than `--release-ms`; not measured below 60 s (`--arrivals` or `--live`) |
 | `pcr-position` | shape | share of PCR packets within `--adjacent-packets` of the previous one |
 | `pcr-schedule` | shape | share of PCR intervals whose bytes are within `--schedule-tolerance-pct` (default 1) or one packet of what `--mux-rate` implies (estimated from the capture if not given); hard, at that share, when `--schedule-pct-min` is given |
 
@@ -449,12 +463,13 @@ grades both through TSDuck's `tsanalyze`, which also catches a payload-less
 packet advancing the counter. A pipe cannot go through TSDuck first without
 rebuffering the arrivals `release` stamps.
 
-Live runs write `pcr-timing.json` beside `timing.out`. Failures retain their run;
+Runs with arrivals write `pcr-timing.json` beside `timing.out`. Failures retain their run;
 set `HARNESS_KEEP=1` to retain passing controls too. The JSON report keeps the
 graded PID's raw `[packet_index, unwrapped_pcr_ticks, arrival_seconds, pid]` samples,
 the indices that begin new time bases, wrap count, and grading parameters. PCR ticks
-are at 27 MHz; arrivals use the reader's `time.monotonic()` clock and are upper
-bounds on when the exporter released those bytes. These preserve the inputs to
+are at 27 MHz; arrivals are simulated seconds since the export started or, under
+`--live`, the reader's `time.monotonic()`, an upper bound on when the exporter
+released those bytes. These preserve the inputs to
 the rate, release and byte-position checks so their verdicts can be replayed.
 Arrival delays alone do not establish whether a source clock, exporter, pipe or
 reader caused the discrepancy.
@@ -482,7 +497,7 @@ signalled splice as an 820 ms repetition breach and a continuity error at once.
 
 Separately, "not measured" and "passed" are different answers and only one of them
 belongs to a file. A file carries no arrival stamps, so release timing genuinely
-cannot be graded and the check says so. Under `--live` the stamps were expected, and
+cannot be graded and the check says so. Given arrivals the stamps were expected, and
 a sample too small to mean anything is a truncated capture rather than a clean
 stream, so it fails: without that, a producer which emitted two packets and exited
 turned the gate green, and an exporter exiting early is common enough that the route
@@ -709,22 +724,17 @@ PID it carries, and fails when their total exceeds the source's.
 
 ## Impaired path (`--rate`, `--outage`)
 
-`--rate` or `--outage` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
-the relay and the subscriber, with 25 ms each way by default.
-`--rtt 100ms` sets the total round trip on each shaped link. Unlike `netem` in two network
-namespaces, the shaper needs no privileges and
-leaves the host's network alone. The run prints the shaper's counters beside the
-exporter's `dropped` (missed their deadline), `trimmed` (before the output began)
-and `gaps` (skipped upstream).
+`--rate` or `--outage` runs the [simulated round-trip](#running) with the relay's
+link to the subscriber impaired, 25 ms each way by default (`--rtt 100ms` sets the
+round trip). The run prints a limited link's counters beside the exporter's `dropped`
+(missed their deadline), `trimmed` (before the output began) and `gaps` (skipped
+upstream). Release timing is graded too: shedding media must not move a PCR.
 
-`--outage 9s` drops every downstream datagram for nine seconds starting
-halfway through the configured duration on the shaper clock. Recovery is
-unlimited in bandwidth unless you also set `--rate`. The restore must fall
-before the clip ends. The capture deadline remains the clip duration plus 20 s. The shaper must report lost datagrams.
-With `--srt`, the subscriber dials through this independent QUIC shaper
-while the SRT ingest retains its own shaper. An impaired SRT capture is
-graded for media or packet gaps instead of clean-path arrival timing.
-Use the negotiated 1 s latency for SRT and omit `--delay` and `--squeeze`.
+`--outage 9s` drops every downstream datagram for nine seconds starting halfway
+through the configured duration. Recovery is unlimited in bandwidth unless you also
+set `--rate`. The restore must fall before the clip ends. With `--srt`, the subscriber's QUIC link is impaired and the SRT
+ingest keeps its own, and the capture is graded for media or packet gaps. Use the
+negotiated 1 s latency for SRT and omit `--delay` and `--squeeze`.
 
 For the [delivery-order comparison](https://github.com/moq-dev/moq/pull/12601),
 use this harness on [newest-first](https://github.com/moq-dev/moq/commit/6b7e4e562d3d36a80d7dd482e10755912ffc3e32)
@@ -746,7 +756,8 @@ The generated clips go through `holes.py --shed`, which matches the capture's
 frames to the source's by presentation timestamp, since the export derives each
 picture's decode timestamp and a group cut short moves it. Verbatim MP2, AC-3
 and E-AC-3 timestamps are compared after their exact legacy microsecond wire
-conversion back to 90 kHz, rather than allowing an arbitrary timestamp error.
+conversion back to 90 kHz, rather than allowing an arbitrary timestamp error. AAC
+frames share a PES, so each may land one tick before its source.
 Of each source group,
 the capture keeps a prefix in decode order (all, part, or none) and never resumes
 mid-group, so it also joins on a sync frame, and a frame reordered, repeated, or
@@ -776,7 +787,8 @@ delay. A loss-based run fails unless the queue overflowed.
 MOQ_QUIC_CONGESTION_CONTROL=cubic just test ts --headroom --rate 7000000 --queue 250ms
 ```
 
-Measured on 2026-10-18 and 2026-10-19 with other test runs sharing the host:
+Measured on 2026-10-18 and 2026-10-19 through `moq-shaper` on the host's clock, with
+other test runs sharing the host. The nightly arms pass on the simulated link too:
 
 | Run | Queue | Duration | Result |
 |---|---:|---:|---|
@@ -786,7 +798,6 @@ Measured on 2026-10-18 and 2026-10-19 with other test runs sharing the host:
 | `--hrd --rate 7000000` | 75 ms | 60 s, two runs | 70 and 103 overflowed |
 | `--hrd --rate 7000000` | 50 ms | 60-120 s, two runs | graders pass; 111 and 269 overflowed |
 | `--hrd --rate 3500000` | 2 s | 60 s | fails: none overflowed, 56 s of video shed and the last group lost |
-| `--hrd --rate 7000000 --live` | 2 s | 60 s | passes; 99.8 % of PCRs released on time, drift -28 ms |
 | `--passthrough --rate 7000000` | 2 s | 120 s | passes; its gaps leave 463 continuity errors (reported) |
 | `--hrd --rate 7000000`, CUBIC | 250 ms | 120 s, four runs | passes; 423-430 overflowed, 18-42 units missed their deadline, 36.5-39.9 s shed |
 | `--hrd --rate 7000000`, CUBIC | 500 ms | 60-120 s, three runs | passes; 541-625 overflowed, 79-229 units missed their deadline |
@@ -797,16 +808,18 @@ Measured on 2026-10-18 and 2026-10-19 with other test runs sharing the host:
 | `--passthrough --rate 7000000`, CUBIC | 250 ms | 120 s | passes; 428 overflowed, 116 gaps, no missing tail; 458 continuity errors reported |
 
 ```bash
-./holes.py capture.ts source.ts [--shed] [--program N [--join S]]
+./holes.py capture.ts source.ts [--shed] [--program N] [--join S]
 ```
 
 Without `--shed`, `holes.py` grades a path that should lose nothing: a capture's
 step past one and a half of its source's is a hole, and every source stream must
 be in the capture and end within half a frame of the source's. Each stream of a
 generated clip keeps one frame step, so it reads the capture's timestamps against
-the source's, independently of what the exporter reports. Either way a stream may
-start up to 3 s late: the subscriber joins at the relay's latest group once the
-catalog is out, which skips the first 1-2 s on a clean path. The export starts every
+the source's, independently of what the exporter reports. Every stream must
+start together. How far in is a question of when the subscriber joined, so only
+`--join S`, which simulated arms pass, bounds it, at 3 s past the join: the subscriber
+joins at the relay's latest group once the catalog is out, which skips the first
+1-2 s on a clean path. The export starts every
 stream on its first video keyframe, so audio may also start on its first frame from
 where the capture's video starts. Omitting MoQ content
 on purpose is graded on a paused clock in
@@ -847,11 +860,10 @@ trip. The bucket must throttle, so the shaper is proved to be in the path. The
 capture is then graded as the default round trip's is, `decode.py` and `gst.py`
 included (`passthrough.py` and `decode.py` with `--passthrough`).
 
-It is also graded on arrival. FFmpeg writes the capture to a pipe that `tee`
-keeps whole while `pcr-timing.py --live --until-eof` stamps every packet as it
-arrives through FFmpeg's EOF, as in the `--live` arm; the capture's own timeout
-bounds it, and the duration still sets its coverage floor. A stall the export later caught up on leaves the file
-intact, but fails the release and drift checks.
+libsrt runs on the host's clock, so these arms grade nothing on arrival.
+`--sim --srt` does: it publishes and requests through moq-srt's own SRT caller over
+simulated links, the uplink shaped the same way, and grades each PCR as the receiver
+gets it. It covers moq-srt's pacing and the protocol engine it uses, not libsrt's.
 
 The export follows the finished broadcast for 3 s (`--follow 3s`) before
 closing. moq-srt's sender closes as soon as the receiver has acknowledged
@@ -955,11 +967,12 @@ capture in `fixture.rs`.
 (`<name>/1.hang`, `<name>/2.hang`), and starts one `export ts` of program N's
 broadcast S seconds into the run (default 5), mid-broadcast. The two programs'
 keyframes rarely line up, so program 2 joins on its own groups, not program
-1's. The export must write its first byte within 3 s of starting
-(`first-byte.py`), and `holes.py --program N --join S` grades the capture: its
+1's. `holes.py --program N` grades the capture: its
 PAT lists program N alone, whose PMT names the source program's PCR PID and
 elementary streams, and its video and audio lose nothing from the group they
-joined on to the source's end. The export may write its own PMT PID.
+joined on to the source's end. The export may write its own PMT PID. With `--sim` the
+export must also write its first byte within 3 s of starting, and `--join S` holds it
+to the group that join allows.
 
 ## EIT fixtures
 
@@ -1141,19 +1154,19 @@ outcomes deterministically in Rust CI, without retries or implicit `--stitch`.
 [`.github/workflows/ts.yml`](../../.github/workflows/ts.yml) is independent of
 browser interop. It runs nightly on `main`, and on demand:
 `just test ts-controls`, `just test ts-pair-controls`, the default and 2 Mb/s round trips, HRD, leak, full, headroom,
-open-GOP, KLV (strict), MPEG-2 video, PMT revision, passthrough (generated, Kyrion, MPTS, an encoder switch back and forward, and a restarted import), one program of the MPTS joined late, EIT, and T-STD controls. Each step runs even after another test fails.
+open-GOP, KLV (strict), MPEG-2 video, PMT revision, passthrough (generated, Kyrion, MPTS, an encoder switch back and forward, and a restarted import), one program of the MPTS joined late (real and simulated), EIT, and T-STD controls. Each step runs even after another test fails.
 A second job runs in parallel, so that neither nears its hour: HEVC, Opus, E-AC-3,
 the clock wrap, `ts-captures`, and the four SRT arms (semantic and passthrough, each
-clean and squeezed).
+clean and squeezed) with the two simulated ones.
 All recipes use the same pinned Nix FFmpeg and TSDuck locally and in CI.
 
 Nightly and manual runs also invoke `just test ts --pair`,
-`just test ts --live --duration 120`, `just test ts --headroom --rate 7000000 --duration 120`,
+`just test ts --sim --duration 120` (and with `--passthrough`), `just test ts --headroom --rate 7000000 --duration 120`,
 the same with `--queue 250ms` and `MOQ_QUIC_CONGESTION_CONTROL=cubic`,
 and `just test ts --passthrough --rate 7000000 --queue 250ms --duration 120`
 with `MOQ_QUIC_CONGESTION_CONTROL=cubic`, and `just rs ts-recovery`.
-The pair exercises late-joining subscribers; the live window distinguishes ongoing
-clock drift from initial buffer filling; the congested paths judge what the export
+The pair exercises late-joining subscribers; the simulated arms' two minutes distinguish
+clock drift from a one-off step; the congested paths judge what the export
 does when the path cannot carry the media.
 These are actual test invocations, not optional tools installed on a runner.
 
@@ -1169,4 +1182,4 @@ version fixtures; `ts-tstd` retains its existing model controls.
   from a file; TSDuck notes the same limitation.
 - Wall-clock delivery jitter/burstiness is out of scope *for `compliance.py`*:
   all of its timing is derived from the stream's PCR, not from arrival times.
-  `pcr-timing.py --live` covers that axis separately, by stamping a pipe.
+  `--sim` covers that axis separately, on simulated time.

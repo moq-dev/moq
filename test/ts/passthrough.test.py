@@ -1,6 +1,10 @@
+import contextlib
 import importlib.util
+import io
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("passthrough", pathlib.Path(__file__).with_name("passthrough.py"))
 passthrough = importlib.util.module_from_spec(spec)
@@ -220,6 +224,35 @@ class Restart(unittest.TestCase):
         self.assertIn("runs", passthrough.restart_shortfall(passthrough.place(PROGRAM, gapped), self.clock, self.bound))
         short = PROGRAM[: interval(102)] + PROGRAM[interval(125) : -10]
         self.assertIn("ends", passthrough.restart_shortfall(passthrough.place(PROGRAM, short), self.clock, self.bound))
+
+    def test_only_the_killed_imports_record_may_end_mid_packet(self):
+        capture = stitched(PROGRAM[: interval(102)], PROGRAM[interval(125) :])
+        records = {
+            "source": b"".join(PROGRAM),
+            "capture": b"".join(capture),
+            "first": b"".join(PROGRAM[: interval(102) + 3])[:-80],
+            "second": b"".join(PROGRAM[interval(120) - 3 :]),
+        }
+
+        def grade(**cut: bytes) -> int:
+            with tempfile.TemporaryDirectory() as tmp:
+                paths = {name: pathlib.Path(tmp, name) for name in records}
+                for name, data in (records | cut).items():
+                    paths[name].write_bytes(data)
+                argv = [
+                    "passthrough.py",
+                    paths["source"],
+                    paths["capture"],
+                    "--restart",
+                    paths["first"],
+                    paths["second"],
+                ]
+                with mock.patch("sys.argv", [str(arg) for arg in argv]), contextlib.redirect_stdout(io.StringIO()):
+                    return passthrough.main()
+
+        self.assertEqual(grade(), 0)
+        self.assertEqual(grade(second=records["second"][:-80]), 1)
+        self.assertEqual(grade(capture=records["capture"][:-80]), 1)
 
     def test_a_capture_missing_the_restart_fails(self):
         # Only the restarted import's output, whole from its first group: nothing before the restart.
