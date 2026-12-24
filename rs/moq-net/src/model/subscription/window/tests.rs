@@ -729,6 +729,26 @@ fn a_time_start_waits_for_a_group() {
 	);
 }
 
+/// No group has the reserved key, so a range from it holds none, even answered as before every
+/// group left.
+#[test]
+fn a_time_start_at_the_reserved_key_holds_no_group() {
+	for keys in [
+		Keys {
+			dropped: u64::MAX,
+			held: BTreeSet::from([u64::MAX]),
+			..Keys::default()
+		},
+		Keys {
+			complete: true,
+			..Keys::default()
+		},
+	] {
+		let window = Window::new(&[range(time(u64::MAX), None)], Some(9), &keys);
+		assert!(!window.holds(9));
+	}
+}
+
 /// A coverage check resumes where the last stopped, but not below its floor or past its
 /// cap: a lower floor or a wider cap reaches groups no check has seen.
 #[test]

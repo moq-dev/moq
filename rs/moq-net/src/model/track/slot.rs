@@ -486,6 +486,10 @@ impl Holdings for TrackState {
 		self.joins_answered()
 	}
 
+	fn awaits_tail(&self) -> bool {
+		self.tail_asks().next().is_some()
+	}
+
 	fn answered_join(
 		&self,
 		min: Option<Duration>,

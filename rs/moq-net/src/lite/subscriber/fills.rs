@@ -1085,6 +1085,10 @@ impl Recovery {
 							}
 							active.started = Some(start.start);
 							self.start = Some(start.start);
+							// The copy's own feed may have ended short of it.
+							if let lite::Edge::Largest(largest) = start.largest {
+								self.serving.report_largest(largest.position, largest.ended);
+							}
 							// Starting past the run answers all of it, so nothing more is asked.
 							if !self.capped && from >= groups.end {
 								self.capped = true;

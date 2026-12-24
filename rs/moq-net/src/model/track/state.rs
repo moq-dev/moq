@@ -1996,6 +1996,14 @@ impl TrackState {
 		}
 	}
 
+	/// Wake `waiter` once the largest group starts, which changes only the group; see
+	/// [`Self::tail_asks`].
+	pub(super) fn watch_final_start(&self, waiter: &kio::Waiter) {
+		if let Some(slot) = (self.cache.largest()).and_then(|largest| self.data.lookup.get(&largest.group)) {
+			let _ = slot.group.poll_started(waiter);
+		}
+	}
+
 	/// Wake `waiter` once the group held at or before each of `times` places it: a frame past
 	/// the time or the group ending changes only the group, yet lets
 	/// [`Self::containing_received`] place the time.
@@ -4601,13 +4609,87 @@ impl TrackState {
 		}
 	}
 
-	/// An ended wire copy can still place time ranges through an upstream probe.
+	/// An ended wire copy can still place time ranges through an upstream probe, and learn the
+	/// final group that `window` reads on to.
 	pub(super) fn awaits_time_answer(&self, window: &Window) -> bool {
+		(window.asks().next().is_some() && self.probes_ended()) || self.tail_asks_of(window).next().is_some()
+	}
+
+	/// [`Self::tail_asks`], when `window` reads the final group whichever it is: a live join
+	/// waits to learn it, or a range stays open over the last time below the end.
+	pub(super) fn tail_asks_of(&self, window: &Window) -> impl Iterator<Item = u64> + use<> {
+		let last = || self.final_key()?.checked_sub(1);
+		let reads = window.is_reaching() || (window.is_open() && last().is_some_and(|last| window.holds(last)));
+		reads.then(|| self.tail_asks()).into_iter().flatten()
+	}
+
+	/// Whether a session still asks upstream to place a time on this wire copy once it ended.
+	fn probes_ended(&self) -> bool {
 		self.data.upstream.anchors == Anchors::Wire
 			&& !self.data.upstream.starts_at_keys
 			&& !self.outcome.is_final()
-			&& window.asks().next().is_some()
 			&& self.data.fills.read().has_handlers()
+	}
+
+	/// Whether this copy ended and its session still places times.
+	fn places_ended(&self) -> bool {
+		self.is_complete() && self.probes_ended()
+	}
+
+	/// The last time below the declared end of a completed lite-07 copy that does not know the
+	/// track's final group: asking its upstream which group contains that time names it.
+	///
+	/// The subscription that ended the copy owed only what it asked, so the newest group known
+	/// here may be far from the last one. It is the last once it reaches the end, every key
+	/// between is gone, or upstream answered. The end alone names no group: the final one
+	/// starts anywhere below it. `None` with nobody left to ask, when what is held has to do.
+	pub(super) fn unknown_tail(&self) -> Option<u64> {
+		if !self.places_ended() {
+			return None;
+		}
+		let end = self.final_key()?;
+		let last = end.checked_sub(1)?;
+		let past = self.cache.largest().map_or(0, |largest| {
+			let key = largest.group;
+			(self.data.lookup.get(&key)).map_or(key.saturating_add(1), |slot| Self::past_span(key, slot))
+		});
+		let known = self.data.upstream.tail_answered.contains(&last)
+			|| self.gone_cover(past..end.max(past))
+			|| self.containing_received(last) != Containing::Unknown;
+		(!known).then_some(last)
+	}
+
+	/// The times this completed copy's upstream still has to place before a read on to its final
+	/// group knows it: [`Self::unknown_tail`], until the group it leads to presents a frame,
+	/// since nothing measures how stale the groups below are before that. An answer may only
+	/// report that group, and a fetch bring only part of it, so its own start asks for it whole.
+	/// Empty once it is known, as when nothing below was ever held: a fill then brings it.
+	pub(super) fn tail_asks(&self) -> impl Iterator<Item = u64> + use<> {
+		let pending = || {
+			let largest = self.cache.largest().filter(|_| self.places_ended())?.group;
+			match self.data.lookup.get(&largest).filter(|slot| slot.visible) {
+				Some(slot) if slot.is_live() && !slot.group.is_started() => self.final_key()?.checked_sub(1),
+				Some(_) => None,
+				None => (self.data.newest_produced.is_some_and(|received| received < largest)
+					&& !self.gone_cover(largest..largest.saturating_add(1))
+					&& !self.data.upstream.tail_answered.contains(&largest))
+				.then_some(largest),
+			}
+		};
+		self.unknown_tail().or_else(pending).into_iter()
+	}
+
+	/// Keep which of [`Self::tail_asks`] `starts` answers: a copy that ended learns its final
+	/// group once, as a cold one does, where another answer stands only while a reader asks.
+	pub(super) fn answer_tail(&mut self, starts: &BTreeMap<u64, TimeStart>) {
+		let answered: Vec<u64> = (self.tail_asks())
+			.filter(|time| (starts.get(time)).is_some_and(|start| start.containing(*time).is_some()))
+			.collect();
+		// One below the largest is never asked again, so an upstream naming ever later ones holds none.
+		let largest = self.cache.largest().map_or(0, |largest| largest.group);
+		let kept = &mut self.data.upstream.tail_answered;
+		kept.extend(answered);
+		*kept = kept.split_off(&largest);
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
@@ -4643,6 +4725,15 @@ impl TrackState {
 			_ => true,
 		};
 		self.is_complete() && filled && !self.cache.largest_open()
+	}
+
+	/// Ready while no reader waits on this copy's upstream to name its final group, which may
+	/// raise the largest past [`Self::largest_settled`].
+	pub(super) fn poll_tail_unasked(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.unknown_tail() {
+			Some(last) => self.subscriptions.lock().poll_unasked(last, waiter),
+			None => Poll::Ready(()),
+		}
 	}
 
 	/// Whether a group below `fin` the wire subscription still owes has yet to arrive.

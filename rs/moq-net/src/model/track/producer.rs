@@ -1013,6 +1013,7 @@ impl Producer {
 		if let Ok(mut state) = self.modify()
 			&& state.data.upstream.time_starts != merged
 		{
+			state.answer_tail(&merged);
 			state.data.upstream.time_starts = merged;
 			state.data.upstream.placing += 1;
 		}

@@ -1499,6 +1499,37 @@ function timeStartContaining(reported: TimeStart | undefined, time: bigint): Con
 	return reported.start === undefined ? "before" : { at: reported.start };
 }
 
+// Where `time` falls among the groups `producer`, a received copy, holds: placed from a held span and
+// the publisher's skips in `drops`, or by the upstream's answers in `starts`. A reader giving up a key
+// says nothing about where a group started. Mirrors the Rust `TrackState::containing_received`.
+function containingReceived(
+	producer: Producer,
+	drops: DropSet,
+	starts: ReadonlyMap<bigint, TimeStart>,
+	time: bigint,
+): Containing {
+	const keys = keysOf(producer);
+	const index = keyIndex(keys, time + 1n);
+	const below = index > 0 ? keys[index - 1] : undefined;
+	// An open group's End may yet land at or before the time, so only a frame past it, or the group
+	// finishing, proves the group reaches it: an aborted copy may have lost its End.
+	if (
+		below !== undefined &&
+		(below === time || placesAt(producer, below, time)) &&
+		drops.skipsCover(pastSpan(producer, below), time + 1n)
+	)
+		return { at: reached(below, time, wholeAt(producer, below)) };
+	const reported = timeStartContaining(starts.get(time), time);
+	if (reported !== undefined) return reported;
+	if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
+	return "unknown";
+}
+
+// The times an ended copy's upstream still has to place before its final group is known (see
+// `Producer.#tailAsks`), and those `window` waits on. Assigned in the producer's static block.
+let tailAsks: (producer: Producer) => bigint[];
+let tailAsksOf: (producer: Producer, window: Window) => bigint[];
+
 // Whether a received copy's range asked from `time` had no group at or before it: the live feed
 // brings it none of the range's groups there. Assigned in the producer's static block. Mirrors the
 // Rust `TrackState::answered_empty`.
@@ -1935,6 +1966,10 @@ export class Producer {
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
+	// The times asked for an ended copy's final group that its upstream answered (see #tailAsks): it
+	// learns that group once, as a cold one does, where another answer stands only while a reader asks.
+	// Mirrors the Rust `Upstream::tail_answered`.
+	readonly #tailAnswered = new Set<bigint>();
 	// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a live join,
 	// by `joinKey`, then the range's Range ID: only those answers place a reader's join, the live edge
 	// being the upstream's. Ranges asking one join under different maxes answer for different readers,
@@ -2673,6 +2708,11 @@ export class Producer {
 			ended: () => producer.#state.outcome.peek() !== undefined || producer.#settled(),
 			placing: producer.#placing,
 		});
+		tailAsks = (producer) => producer.#tailAsks();
+		tailAsksOf = (producer, window) => {
+			const end = producer.#state.end.peek();
+			return end !== undefined && window.wantsTail(finalKey(end.at) - 1n) ? producer.#tailAsks() : [];
+		};
 		hooks.startsAtKeys = (producer) => {
 			producer.#startsAtKeys = true;
 			producer.#placing++;
@@ -2693,10 +2733,16 @@ export class Producer {
 					return was?.start === held.start && was?.past === held.past;
 				});
 			if (same) return;
+			for (const time of producer.#tailAsks())
+				if (timeStartContaining(merged.get(time), time) !== undefined) producer.#tailAnswered.add(time);
+			// One below the largest is never asked again, so an upstream naming ever later ones holds none.
+			const largest = producer.#state.largest.peek()?.group ?? 0n;
+			for (const time of producer.#tailAnswered) if (time < largest) producer.#tailAnswered.delete(time);
 			producer.#timeStarts = merged;
 			producer.#placing++;
 			// The answer may place a time start an ordered read waits at.
 			for (const state of [producer.#state, ...producer.#sinks]) state.timelineChanged.update((rev) => rev + 1);
+			producer.#endLargest();
 		};
 		answeredEmpty = (producer, time) => timeStartContaining(producer.#timeStarts.get(time), time) === "before";
 		countAsks = (producer, sink, times, joins) => producer.#countAsks(sink, times, joins);
@@ -3686,6 +3732,7 @@ export class Producer {
 			for (const ask of times) if (!held.includes(ask)) this.#requested.ask(ask, refuse, true);
 			for (const ask of held) if (!times.includes(ask)) this.#requested.ask(ask, refuse, false);
 			sink.asks = [...times];
+			this.#endLargest();
 		}
 		const waiting = sink.joins;
 		if (joins.length === waiting.length && joins.every((join, i) => sameJoin(join, waiting[i]))) return;
@@ -4982,12 +5029,70 @@ export class Producer {
 		return this.#state.largest.peek() !== undefined && this.#state.largestGroup === "open";
 	}
 
+	// The last time below the declared end of a completed lite-07 copy that does not know the track's
+	// final group: asking its upstream which group contains that time names it. The subscription that
+	// ended the copy owed only what it asked, so the newest group known here may be far from the last
+	// one. It is the last once it reaches the end, every key between is gone, or upstream answered. The
+	// end alone names no group: the final one starts anywhere below it. Undefined with nobody left to
+	// ask, when what is held has to do. Mirrors the Rust `TrackState::unknown_tail`.
+	#unknownTail(): bigint | undefined {
+		if (!this.#placesEnded()) return undefined;
+		const declared = this.#state.end.peek();
+		const end = declared === undefined ? 0n : finalKey(declared.at);
+		if (end === 0n) return undefined;
+		const last = end - 1n;
+		const largest = this.#state.largest.peek()?.group;
+		const past = largest === undefined ? 0n : pastSpan(this, largest);
+		const drops = this.#state.drops;
+		if (this.#tailAnswered.has(last) || drops.givenUp(past, end, Number.POSITIVE_INFINITY)) return undefined;
+		return containingReceived(this, drops, this.#timeStarts, last) === "unknown" ? last : undefined;
+	}
+
+	// The times this completed copy's upstream still has to place before a read on to its final group
+	// knows it: the last below the end (see #unknownTail), until the group it leads to presents a frame,
+	// since nothing measures how stale the groups below are before that. An answer may only report that
+	// group, and a fetch bring only part of it, so its own start asks for it whole. Empty once it is
+	// known, as when nothing below is held: a fill then brings it. Mirrors the Rust
+	// `TrackState::tail_asks`.
+	#tailAsks(): bigint[] {
+		const unknown = this.#unknownTail();
+		if (unknown !== undefined) return [unknown];
+		const end = this.#state.end.peek();
+		const largest = this.#state.largest.peek()?.group;
+		if (end === undefined || largest === undefined || !this.#placesEnded()) return [];
+		const held = this.#cached.get(largest)?.group;
+		if (held && !hooks.groupHeadless(held))
+			return held.closed.peek() === undefined && hooks.groupFrameCount(held) === 0 ? [finalKey(end.at) - 1n] : [];
+		const lowest = this.#keys[0];
+		if (lowest === undefined || lowest >= largest) return [];
+		if (this.#state.drops.covers(largest, largest + 1n) || this.#tailAnswered.has(largest)) return [];
+		return [largest];
+	}
+
+	// Whether this lite-07 copy ended and its session still asks upstream to place a time on it.
+	// Mirrors the Rust `TrackState::places_ended`.
+	#placesEnded(): boolean {
+		return (
+			this.#wire !== undefined &&
+			!this.#startsAtKeys &&
+			!this.#state.dropsAnchors.peek() &&
+			this.#state.closed.peek() === undefined &&
+			this.#fills.serving &&
+			this.#complete()
+		);
+	}
+
 	// End the largest stream while the track stays open, once it can no longer advance: the
 	// declared end is reached, and the largest group's content is final. Every key below
 	// the end raised it already, so neither a late group below it nor a recreated copy of it
-	// moves it after this.
+	// moves it after this. Reopened while a reader waits on the upstream to name the final group.
 	#endLargest(): void {
 		this.#settle();
+		const asked = this.#unknownTail();
+		if (asked !== undefined && this.#requested.asks().includes(asked)) {
+			for (const state of [this.#state, ...this.#sinks]) state.largestEnded.set(false);
+			return;
+		}
 		if (this.#state.largestEnded.peek() || this.#largestOpen) return;
 		const end = this.#state.end.peek();
 		if (end === undefined || !reaches(this.#received, this.#state.drops, end) || this.#owes(finalKey(end.at)))
@@ -5732,6 +5837,9 @@ export class Subscriber {
 	// A time start's refusal, which every read fails with until the ranges change. Mirrors the Rust
 	// `Filter::refused`.
 	#refusal?: Error;
+	// Whether a read parked on an ended copy's unknown final group since the ranges resolved; see
+	// #parksOnAnswer. Mirrors the Rust `Filter::awaits_tail`.
+	#awaitsTail = false;
 
 	// A fetch has no budget of its own. The publisher's Max Age can still expire it.
 	#expiryBudget(): Budget {
@@ -6698,6 +6806,7 @@ export class Subscriber {
 	#resolve(): void {
 		const update = this.#state.update;
 		this.#refusal = undefined;
+		this.#awaitsTail = false;
 		// By the keys the ranges hold, which an edit's Range IDs set, as the Rust `Change::All` has it.
 		this.#window = Window.keyed(
 			update.given() ? update.entries() : [[0n, {}]],
@@ -6725,7 +6834,10 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (!producer) return;
 		const wire = !this.#resume && receivedCopy(producer) && !this.#state.dropsAnchors.peek();
-		const times = wire && !this.#refusal ? this.#window.asks() : [];
+		// A read on to an ended copy's unknown final group asks for that: a live join before it starts,
+		// and an open range before it ends.
+		const tail = this.#window.reaching || this.#awaitsTail ? tailAsksOf(producer, this.#window) : [];
+		const times = wire && !this.#refusal ? [...this.#window.asks(), ...tail] : [];
 		const joins = !this.#resume && !this.#refusal && timeAnchors(producer).answersJoins ? this.#window.joins() : [];
 		if (times.length === 0 && joins.length === 0 && this.#state.asks.length === 0 && this.#state.joins.length === 0)
 			return;
@@ -6737,16 +6849,27 @@ export class Subscriber {
 		);
 	}
 
-	// A settled wire feed can still recover the group containing an unresolved time.
+	// A settled wire feed can still recover the group containing an unresolved time, and the final group
+	// a live join waits on.
 	#awaitsTimeAnswer(): boolean {
 		const producer = this.#state.producer;
 		return (
 			producer !== undefined &&
 			receivedCopy(producer) &&
 			!this.#state.dropsAnchors.peek() &&
-			this.#window.asks().length > 0 &&
-			fillsOf(producer).serving
+			fillsOf(producer).serving &&
+			(this.#window.asks().length > 0 || tailAsksOf(producer, this.#window).length > 0)
 		);
+	}
+
+	// Whether a read that handed out every group held waits on upstream to place a time. It asks for an
+	// ended copy's unknown final group from then on, so a refusal costs it none of them. Mirrors the
+	// Rust `Cursor::park_tail`.
+	#parksOnAnswer(): boolean {
+		if (!this.#awaitsTimeAnswer()) return false;
+		this.#awaitsTail = true;
+		this.#ask();
+		return true;
 	}
 
 	// The groups this reader's track holds, by start, for resolving its time starts and live joins:
@@ -6793,22 +6916,7 @@ export class Subscriber {
 				const below = index > 0 ? keys[index - 1] : undefined;
 				// No group contains a time past a whole group's span, so one there starts at its End.
 				const at = (below: bigint): { at: bigint } => ({ at: reached(below, time, wholeAt(producer, below)) });
-				// A wire copy can place a time from a held span and publisher skips, or an upstream
-				// answer. A reader giving up a key says nothing about where a group started.
-				if (wire) {
-					// An open group's End may yet land at or before the time, so only a frame past it, or the
-					// group finishing, proves the group reaches it: an aborted copy may have lost its End.
-					if (
-						below !== undefined &&
-						(below === time || placesAt(producer, below, time)) &&
-						drops.skipsCover(pastSpan(producer, below), time + 1n)
-					)
-						return at(below);
-					const reported = timeStartContaining(anchors.starts.get(time), time);
-					if (reported !== undefined) return reported;
-					if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
-					return "unknown";
-				}
+				if (wire) return containingReceived(producer, drops, anchors.starts, time);
 				// A live group the cache let go of between them starts after it, so this one does not
 				// contain the time: a range from it starts there, though nothing is held. A handler that
 				// looks it up finds it from the group held instead, as for any group the cache let go of.
@@ -6870,6 +6978,7 @@ export class Subscriber {
 				return answer.start === undefined ? "empty" : { group: answer.start };
 			},
 			answersJoins: () => answers,
+			awaitsTail: () => tailAsks(producer).length > 0,
 			answeredJoin: joinAnswer,
 			neverProduced: (start, end) => drops.skipsCover(start, end),
 		};
@@ -7004,7 +7113,12 @@ export class Subscriber {
 	// exists, and a time start as groups arrive. Returns the refusal of ranges this copy cannot
 	// resolve, which every read reports.
 	#settle(): Error | undefined {
-		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
+		if (this.#refusal || this.#resume) return this.#refusal;
+		if (this.#window.settled) {
+			// The final group an open range parked on may be known by now.
+			this.#ask();
+			return undefined;
+		}
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
 		// Settling may add a lookup. Only the lookup can place its start.
@@ -7527,7 +7641,7 @@ export class Subscriber {
 		const state = this.#state;
 		const at = this.#judgedAt;
 		const edge = this.#fillHorizon(producer);
-		const opened = fills.opened.peek();
+		const opened = fills.servingChanged.peek();
 		const removed = at && state.drops.removedSince(at.drops);
 		if (
 			!at ||
@@ -9148,7 +9262,7 @@ export class Subscriber {
 		// Nothing buffered: ask a fill for what this reader misses, and wait while one owes it.
 		const owed = this.#askFills(start, end ?? UNBOUNDED, drift);
 		// A time start still looked up may yet take in a group held already.
-		const waiting = owed !== undefined || this.#window.lookups().length > 0 || this.#awaitsTimeAnswer();
+		const waiting = owed !== undefined || this.#window.lookups().length > 0 || this.#parksOnAnswer();
 		// Checking a bounded window for exhaustion can ask for fills too.
 		const exhausted = !waiting && this.#exhausted();
 		// A fill can refuse a miss synchronously, before the publisher arms its next wakeup.
@@ -9589,7 +9703,9 @@ export class Subscriber {
 			),
 			// A handler opening takes a miss nobody could ask before, and a release that keeps this read
 			// open for the history below its cut ends what it reads past that.
-			...(producer ? [fillsOf(producer).opened.changed(fn), hooks.trackReleased(producer).changed(fn)] : []),
+			...(producer
+				? [fillsOf(producer).servingChanged.changed(fn), hooks.trackReleased(producer).changed(fn)]
+				: []),
 			// A frame past a time start a received copy waits on, or its group ending, places it with
 			// no change to the track. Mirrors the Rust `TrackState::watch_places`.
 			...(producer && receivedCopy(producer) && !this.#state.dropsAnchors.peek()
@@ -9601,8 +9717,9 @@ export class Subscriber {
 			this.#state.startChanged.changed(fn),
 			// A group lost, gained, or started below the newest may make a gap below it fillable.
 			this.#state.lostChanged.changed(fn),
-			// A group starting may settle a time end, or move the cap it holds reads back with.
-			...(this.#window.settled ? [] : [this.#state.timelineChanged.changed(fn)]),
+			// A group starting may settle a time end, or move the cap it holds reads back with, and an
+			// answer about an ended copy's final group lets an open range go on to it or end.
+			...(this.#window.settled && this.#state.asks.length === 0 ? [] : [this.#state.timelineChanged.changed(fn)]),
 			// Accepting the track may refuse a time anchor, with no group arriving to say so.
 			this.#state.info.changed(fn),
 			this.#state.dropsAnchors.changed(fn),
@@ -9629,6 +9746,10 @@ export class Subscriber {
 			);
 			const source = edge && cachedSource(producer, edge.start);
 			if (source) dispose.push(hooks.groupWrites(source).changed(fn));
+			// An ended copy's final group places the join with its first frame.
+			const last = this.#state.largest.peek()?.group;
+			const tail = last === undefined || last === edge?.start ? undefined : cachedSource(producer, last);
+			if (tail) dispose.push(hooks.groupWrites(tail).changed(fn), tail.closed.changed(fn));
 		}
 		if (this.#state.waitingOrdered)
 			dispose.push(this.#state.timelineChanged.changed(fn), this.#wall.revision.changed(fn));
@@ -10582,7 +10703,7 @@ export class Subscriber {
 		}
 		const end = this.#state.end.peek()?.at;
 		// A time start still looked up may yet take in a group held already.
-		if (this.#window.lookups().length > 0 || this.#awaitsTimeAnswer()) return { kind: "idle" };
+		if (this.#window.lookups().length > 0 || this.#parksOnAnswer()) return { kind: "idle" };
 		if (this.#exhausted()) {
 			this.#passEnd();
 			return { kind: "done" };

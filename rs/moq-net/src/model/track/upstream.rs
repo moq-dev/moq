@@ -45,6 +45,9 @@ pub(super) struct Upstream {
 	/// asks its upstream with a range of its own (see [`Subscriptions::asks`](demand::Subscriptions::asks)). Replaced whole as
 	/// the ranges change, so it holds at most one entry per time asked from.
 	pub(super) time_starts: BTreeMap<u64, TimeStart>,
+	/// The times asked for an ended copy's final group that its upstream answered: the last
+	/// below the end, and the start of each group a later answer reported as the largest.
+	pub(super) tail_answered: BTreeSet<u64>,
 	/// How the upstream publisher answered the live joins a lite-07 copy asked it. Behind a lock
 	/// of its own, so recording one never writes the track, which would wake every reader.
 	pub(super) join_answers: kio::Lock<JoinAnswers>,

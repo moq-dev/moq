@@ -6684,6 +6684,227 @@ fn a_live_reader_fills_the_tail_beyond_a_settled_history_read() {
 	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))));
 }
 
+/// A lite-07 copy holding groups 0 and 2000, with the session's handler that recovers groups.
+#[cfg(feature = "async")]
+fn short() -> (Producer, Requests) {
+	let producer = track_producer("test", Info::timed().with_max_age(None));
+	producer.received();
+	producer.anchored();
+	producer.proven();
+	producer.answers_joins();
+	let requests = producer.requests();
+	write_group(&producer, 0);
+	write_group(&producer, 2000);
+	(producer, requests)
+}
+
+/// End the subscription feeding `producer` where it is, on a track ending at 8001.
+#[cfg(feature = "async")]
+fn seal(producer: &Producer) {
+	producer.clone().finish_at(Position::group(8001)).unwrap();
+	producer.finish_shared().unwrap();
+}
+
+/// A [`short`] copy whose subscription ended far short of the track's end.
+#[cfg(feature = "async")]
+fn sealed_short() -> (Producer, Requests) {
+	let (producer, requests) = short();
+	seal(&producer);
+	(producer, requests)
+}
+
+/// The final group of a sealed copy is unknown until its upstream names it, so while a live
+/// join asks for it the largest held is not final, and the join reads nothing below.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copy_asks_for_its_final_group_before_a_live_join() {
+	let (producer, _requests) = sealed_short();
+	let noop = kio::Waiter::noop();
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	assert!(reader.poll_recv_group(&noop).is_pending());
+	assert_eq!(producer.subscription().unwrap().asks, [8000]);
+	let mut edge = producer.consume();
+	assert_eq!(edge.poll_largest(&noop), Poll::Ready(Some(Position::group(2000))));
+	assert!(edge.poll_largest(&noop).is_pending(), "the final group may be newer");
+
+	// Nothing starts past 2000: the publisher skipped the rest.
+	producer.time_starts([(8000, Some(2000))]);
+	assert_eq!(drain_groups(&mut reader), [2000]);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))));
+	assert_eq!(edge.poll_largest(&noop), Poll::Ready(None));
+
+	// The copy keeps that answer once nobody asks, so a later join starts at once.
+	drop(reader);
+	producer.time_starts([]);
+	let mut later = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	assert_eq!(drain_groups(&mut later), [2000]);
+	assert!(producer.subscription().unwrap().asks.is_empty());
+}
+
+/// A read already open when its copy is sealed asks for the final group before it ends, having
+/// read what is held.
+#[test]
+#[cfg(feature = "async")]
+fn an_open_read_asks_for_a_sealed_copys_final_group_before_it_ends() {
+	for ordered in [false, true] {
+		let (producer, _requests) = short();
+		let waiter = kio::Waiter::noop();
+		producer.drop_groups(1..2000);
+		let open = Range::from(Start::Oldest).with_order(Order::Ascending);
+		let mut reader = producer.subscribe(Subscription::default().with_ranges([open]));
+		let mut read = |waiter: &kio::Waiter| match ordered {
+			true => reader.poll_next_group(waiter),
+			false => reader.poll_recv_group(waiter),
+		};
+		for start in [0, 2000] {
+			assert!(matches!(read(&waiter), Poll::Ready(Ok(Some(group))) if group.start == start));
+		}
+		assert!(read(&waiter).is_pending());
+		seal(&producer);
+		assert!(read(&waiter).is_pending(), "ordered={ordered}: 8000 is unknown");
+		assert_eq!(producer.subscription().unwrap().asks, [8000], "ordered={ordered}");
+		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let parked = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		assert!(read(&parked).is_pending());
+		producer.time_starts([(8000, Some(2000))]);
+		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
+		assert!(matches!(read(&waiter), Poll::Ready(Ok(None))), "ordered={ordered}");
+	}
+}
+
+/// A refusal to name the final group costs an open read none of the groups held: it asks only once
+/// it handed them all out.
+#[test]
+#[cfg(feature = "async")]
+fn an_open_read_asks_for_a_sealed_copys_final_group_after_every_group_held() {
+	for ordered in [false, true] {
+		let (producer, _requests) = sealed_short();
+		producer.drop_groups(1..2000);
+		let noop = kio::Waiter::noop();
+		let every = Range::from(Start::Live { min: None, max: None }).with_order(Order::Ascending);
+		let mut reader = producer.subscribe(Subscription::default().with_ranges([every]));
+		let mut read = || match ordered {
+			true => reader.poll_next_group(&noop),
+			false => reader.poll_recv_group(&noop),
+		};
+		for start in [0, 2000] {
+			assert!(matches!(read(), Poll::Ready(Ok(Some(group))) if group.start == start));
+			assert!(producer.subscription().unwrap().asks.is_empty(), "ordered={ordered}");
+		}
+		assert!(read().is_pending());
+		assert_eq!(producer.subscription().unwrap().asks, [8000], "ordered={ordered}");
+		producer.refuse_time(8000, Error::Stream(StreamError::NotFound));
+		assert!(matches!(read(), Poll::Ready(Err(_))), "ordered={ordered}");
+	}
+}
+
+/// The final group's first frame ends an open read that already took the group, though nothing else
+/// about the track changes.
+#[test]
+#[cfg(feature = "async")]
+fn an_open_read_on_a_sealed_copy_wakes_at_its_final_groups_first_frame() {
+	for ordered in [false, true] {
+		let (producer, _requests) = sealed_short();
+		producer.drop_groups(1..2000);
+		producer.drop_groups(2001..8000);
+		let open = Range::from(Start::Oldest).with_order(Order::Ascending);
+		let mut reader = producer.subscribe(Subscription::default().with_ranges([open]));
+		let mut read = |waiter: &kio::Waiter| match ordered {
+			true => reader.poll_next_group(waiter),
+			false => reader.poll_recv_group(waiter),
+		};
+		let noop = kio::Waiter::noop();
+		let mut last = producer.create_empty(group::Info { start: 8000 }).unwrap();
+		for start in [0, 2000, 8000] {
+			assert!(matches!(read(&noop), Poll::Ready(Ok(Some(group))) if group.start == start));
+		}
+		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let parked = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		assert!(read(&parked).is_pending(), "ordered={ordered}");
+		last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
+		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
+	}
+}
+
+/// The publisher dropping every group past the newest held leaves none to ask for.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copy_asks_for_no_dropped_final_group() {
+	let (producer, _requests) = sealed_short();
+	producer.drop_groups(2001..8001);
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	assert_eq!(drain_groups(&mut reader), [2000]);
+	assert!(producer.subscription().unwrap().asks.is_empty());
+}
+
+/// A reader following the largest waits for the tail only as long as another asks for it: the
+/// last one leaving unanswered wakes it to the end.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copys_largest_ends_once_no_join_asks_for_its_tail() {
+	let (producer, _requests) = sealed_short();
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	assert!(reader.poll_recv_group(&kio::Waiter::noop()).is_pending());
+	let mut edge = producer.consume();
+	assert_eq!(
+		edge.poll_largest(&kio::Waiter::noop()),
+		Poll::Ready(Some(Position::group(2000)))
+	);
+	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	assert!(edge.poll_largest(&waiter).is_pending());
+	drop(reader);
+	assert!(
+		woken.load(std::sync::atomic::Ordering::Relaxed),
+		"nothing asks for the tail any more"
+	);
+	assert_eq!(edge.poll_largest(&waiter), Poll::Ready(None));
+}
+
+/// Until the final group's first frame, nothing says the groups below it are too old for the
+/// join, so none is delivered.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copy_holds_a_live_join_until_its_final_group_starts() {
+	let (producer, _requests) = sealed_short();
+	let noop = kio::Waiter::noop();
+	let max = Some(Duration::from_secs(1));
+	let mut reader =
+		producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Live { min: None, max })]));
+	assert!(reader.poll_recv_group(&noop).is_pending());
+	let mut last = producer.create_empty(group::Info { start: 8000 }).unwrap();
+	assert!(reader.poll_recv_group(&noop).is_pending(), "no frame measures 2000 yet");
+	last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
+	last.finish().unwrap();
+	assert_eq!(drain_groups(&mut reader), [8000]);
+}
+
+/// A fetched slice of the final group names it, but a live join reads it whole.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copy_asks_past_a_fetched_slice_of_its_final_group() {
+	let (producer, requests) = sealed_short();
+	let noop = kio::Waiter::noop();
+	let _fetch = producer.consume().fetch_group(
+		7000,
+		group::Fetch {
+			frame_start: 1,
+			..Default::default()
+		},
+	);
+	let Poll::Ready(Ok(fill)) = requests.poll_requested_fill_group(&noop) else {
+		panic!("no fill for the fetch");
+	};
+	let mut slice = fill.accept(Info::timed().with_max_age(None)).unwrap().unwrap();
+	slice.write_frame(Frame::new(slice.key_time(), &b"tail"[..])).unwrap();
+	slice.finish().unwrap();
+
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	assert!(reader.poll_recv_group(&noop).is_pending(), "neither 2000 nor the slice");
+	let asks = producer.subscription().unwrap().asks;
+	assert!(asks.contains(&8000), "{asks:?}");
+}
+
 /// A lite-07 copy's end alone leaves a waiting join to its upstream's answer, which may come
 /// as late as the end: the read neither ends nor places it from the cache. Its settled end
 /// can land on another thread between a read settling its window and walking the track: the

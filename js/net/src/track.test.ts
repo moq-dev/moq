@@ -6090,6 +6090,163 @@ test("an end no subscription feeds owes no tail", async () => {
 	producer.close();
 });
 
+// A lite-07 copy holding groups 0 and 2000, with the handler that recovers groups. Mirrors the Rust
+// `short`.
+function short() {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	const requests = producer.requests();
+	putGroup(producer, 0n, 0);
+	putGroup(producer, 2000n, 2000);
+	return { producer, requests };
+}
+
+// End the subscription feeding `producer` where it is, on a track ending at 8001. Mirrors the Rust
+// `seal`.
+function seal(producer: TrackProducer) {
+	hooks.endTrack(producer, { group: 8001n, frame: 0 });
+	hooks.settleTail(producer);
+}
+
+// A `short` copy whose subscription ended far short of the track's end, and a live reader on it.
+// Mirrors the Rust `sealed_short`.
+function sealedShort(max = Duration.ZERO) {
+	const { producer, requests } = short();
+	seal(producer);
+	const reader = producer.subscribe({ ranges: [{ start: { live: { min: max, max } }, order: "ascending" }] });
+	return { producer, requests, reader };
+}
+
+// Mirrors the Rust `a_sealed_copy_asks_for_its_final_group_before_a_live_join`.
+test("a sealed copy asks for its final group before a live join", async () => {
+	const { producer, requests, reader } = sealedShort();
+	const next = reader.recvGroup();
+	expect(await settled(next)).toBe(false);
+	expect(hooks.requested(producer).asks()).toEqual([8000n]);
+	expect(hooks.peekLargest(reader)).toEqual({ largest: { group: 2000n, frame: 0 }, ended: false });
+
+	// Nothing starts past 2000: the publisher skipped the rest.
+	hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+	expect((await next)?.start).toBe(2000n);
+	expect(await reader.recvGroup()).toBeUndefined();
+	expect(await reader.largest()).toEqual({ group: 2000n, frame: 0 });
+	expect(await reader.largest()).toBeUndefined();
+
+	// The copy keeps that answer once nobody asks, so a later join starts at once.
+	reader.close();
+	hooks.timeStarts(producer, new Map());
+	const later = producer.subscribe({
+		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, order: "ascending" }],
+	});
+	expect((await later.recvGroup())?.start).toBe(2000n);
+	expect(hooks.requested(producer).asks()).toEqual([]);
+	requests.close();
+});
+
+// Mirrors the Rust `an_open_read_asks_for_a_sealed_copys_final_group_before_it_ends`.
+test("an open read asks for a sealed copy's final group before it ends", async () => {
+	for (const ordered of [false, true]) {
+		const { producer, requests } = short();
+		const reader = producer.subscribe({ ranges: [{ order: "ascending" }] });
+		const items = ordered ? reader.ordered() : undefined;
+		const read = async () => {
+			if (!items) return (await reader.recvGroup())?.start;
+			const item = await items.nextItem();
+			return item?.kind === "group" ? item.group.start : item?.kind;
+		};
+		expect(await read()).toBe(0n);
+		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		if (ordered) expect(await read()).toBe("gap");
+		expect(await read()).toBe(2000n);
+		const next = read();
+		expect(await settled(next)).toBe(false);
+		seal(producer);
+		expect(await settled(next)).toBe(false);
+		expect(hooks.requested(producer).asks()).toEqual([8000n]);
+		hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+		expect(await settled(next)).toBe(true);
+		requests.close();
+	}
+});
+
+// Mirrors the Rust `an_open_read_asks_for_a_sealed_copys_final_group_after_every_group_held`.
+test("an open read asks for a sealed copy's final group after every group held", async () => {
+	for (const ordered of [false, true]) {
+		const { producer, requests } = short();
+		seal(producer);
+		const reader = producer.subscribe({
+			ranges: [{ start: { live: { min: null, max: null } }, order: "ascending" }],
+		});
+		const items = ordered ? reader.ordered() : undefined;
+		const read = async () => {
+			if (!items) return (await reader.recvGroup())?.start;
+			const item = await items.nextItem();
+			return item?.kind === "group" ? item.group.start : item?.kind;
+		};
+		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		for (const item of ordered ? ([0n, "gap", 2000n] as const) : [0n, 2000n]) {
+			expect(hooks.requested(producer).asks()).toEqual([]);
+			expect(await read()).toBe(item);
+		}
+		const next = read();
+		expect(await settled(next)).toBe(false);
+		expect(hooks.requested(producer).asks()).toEqual([8000n]);
+		hooks.requested(producer).refuseTime(8000n, new NotFound("time 8000"));
+		await expect(next).rejects.toBeInstanceOf(NotFound);
+		requests.close();
+	}
+});
+
+// Mirrors the Rust `a_sealed_copy_asks_for_no_dropped_final_group`.
+test("a sealed copy asks for no dropped final group", async () => {
+	const { producer, requests } = short();
+	seal(producer);
+	hooks.dropTrackGroups(producer, 2001n, 8001n, { reason: "drop" });
+	const reader = producer.subscribe({
+		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, order: "ascending" }],
+	});
+	expect((await reader.recvGroup())?.start).toBe(2000n);
+	expect(hooks.requested(producer).asks()).toEqual([]);
+	requests.close();
+});
+
+// Until the final group's first frame nothing says the groups below it are too old for the join.
+test("a live join on a sealed copy waits for the final group's first frame", async () => {
+	const { producer, requests, reader } = sealedShort(Duration.millis(1_000));
+	const next = reader.recvGroup();
+	const last = hooks.createFetched(producer, 8000n);
+	expect(await settled(next)).toBe(false);
+	expect(hooks.requested(producer).asks()).toEqual([8000n]);
+	last.writeFrame(textFrame("x", Timestamp.fromMillis(8000)));
+	last.finish();
+	expect((await next)?.start).toBe(8000n);
+	// Measured from that frame, the join starts a second before it, which upstream places too.
+	expect(hooks.requested(producer).asks()).toEqual([7000n]);
+	hooks.timeStarts(producer, new Map([[7000n, 8000n]]));
+	expect(await reader.recvGroup()).toBeUndefined();
+	requests.close();
+});
+
+// Upstream refusing to name the tail fails the join with its error, rather than answering it with the
+// newest group held, and the copy serves on.
+test("a live join on a sealed copy fails with the refusal of its tail", async () => {
+	const { producer, requests, reader } = sealedShort();
+	const next = reader.recvGroup();
+	hooks.requested(producer).refuseTime(8000n, new NotFound("time 8000"));
+	await expect(next).rejects.toBeInstanceOf(NotFound);
+	const held = producer.subscribe({ ranges: [{ start: 2000n, end: 2000n }] });
+	expect((await held.recvGroup())?.start).toBe(2000n);
+	requests.close();
+});
+
+// A session that recovers nothing more leaves the join the newest group held.
+test("a live join on a sealed copy nobody serves starts at the newest group held", async () => {
+	const { requests, reader } = sealedShort();
+	const next = reader.recvGroup();
+	requests.close();
+	expect((await next)?.start).toBe(2000n);
+	expect(await reader.recvGroup()).toBeUndefined();
+});
+
 // A group still in flight when the subscription ended may refine the end, but no subscription
 // feeds the tail `cacheTrack` cleared anymore.
 test("an end refined after the subscription ended owes no tail", async () => {

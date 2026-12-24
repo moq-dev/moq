@@ -115,6 +115,7 @@ mod route_race;
 mod route_stats;
 mod routeless_domain;
 mod same_groups;
+mod sealed_copy_tail;
 mod segmented_frame;
 mod server_cost;
 mod session_close;

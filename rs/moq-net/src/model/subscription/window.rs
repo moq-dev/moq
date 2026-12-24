@@ -98,6 +98,12 @@ pub(in crate::model) trait Holdings {
 		false
 	}
 
+	/// Whether this hop's track ended with its final group still unknown here, which an upstream
+	/// can name: a live join no answer placed waits for it, whatever groups are held.
+	fn awaits_tail(&self) -> bool {
+		false
+	}
+
 	/// The upstream's answer to the live join `min` through `end`, for a reader within `budget`
 	/// whose range was added at join tick `since`: the group it starts at, or `None` for nothing
 	/// to deliver. It stands once the end is declared too, when [`Self::answers_joins`] no
@@ -997,6 +1003,11 @@ impl Window {
 		!self.reaching.is_empty()
 	}
 
+	/// Whether a range placed so far stays open.
+	pub fn is_open(&self) -> bool {
+		self.groups.highest() == Some(u64::MAX)
+	}
+
 	/// Whether a time start still waits on the groups held to place it, where the group
 	/// containing it may start above `floor`. One at or below the floor needs no placing: the
 	/// floor already keeps out every group but one starting there, and serves the first group
@@ -1506,7 +1517,7 @@ impl Window {
 					}
 				}
 			}
-			Start::Live { min, .. } => {
+			Start::Live { min, max } => {
 				let since = match self.joining.get(&key) {
 					Some(Joining::Since(since)) => *since,
 					_ => 0,
@@ -1521,6 +1532,13 @@ impl Window {
 				};
 				match (answered, latest) {
 					(Some(group), _) => (Some(group), false),
+					// The newest group held is not the track's last: read none of them until its
+					// upstream says which is, unless every group is wanted whatever it is.
+					(None, _) if (min.is_some() || max.is_some()) && holdings.awaits_tail() => {
+						self.reaching.insert(key);
+						self.provisional(key, 1);
+						return;
+					}
 					// Nothing to measure the live edge by yet: wait for the first group, reading
 					// everything meanwhile.
 					(None, None) => {
@@ -1774,6 +1792,11 @@ enum Placed {
 }
 
 fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &impl Holdings) -> Placed {
+	// No group has the reserved key, so a range from it that no group held reaches holds none.
+	let oldest = |time| match time {
+		u64::MAX => Placed::At(time, true),
+		_ => Placed::At(0, false),
+	};
 	match anchor {
 		// Nothing sits below group 0, so the oldest start needs no latest group.
 		None => Placed::At(0, false),
@@ -1782,12 +1805,12 @@ fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &
 		Some(time) => match holdings.containing(time, budget) {
 			Containing::At(start) => Placed::At(start, true),
 			// The group holding it is older than any held, so reach back to the oldest.
-			Containing::Before => Placed::At(0, false),
+			Containing::Before => oldest(time),
 			// Before any group, which a hop that holds none (such as a reader following route
 			// copies) leaves to the copies to resolve.
 			Containing::Unknown if latest.is_none() && !holdings.resolves() => Placed::Pending,
 			// Nothing can arrive any more, so nothing held reaches past it.
-			Containing::Unknown if holdings.complete() => Placed::At(0, false),
+			Containing::Unknown if holdings.complete() => oldest(time),
 			// Leave it to a lookup or a group. A copy can see the live edge before the
 			// groups its publisher resolved the time to.
 			Containing::Unknown => Placed::Waiting,

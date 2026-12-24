@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The group a poll's drift is measured against, identified well enough to tell it apart
 /// from whatever may occupy its key by the time a candidate is judged.
@@ -1356,6 +1357,9 @@ pub(super) struct Filter {
 	pub(super) lookups: Vec<Lookup>,
 	/// Whether the window is a fetch, as of [`Self::resolved`]; see [`demand::Prefs::fetches`].
 	pub(super) fetch: bool,
+	/// Whether a read parked on an ended copy's unknown final group, which [`Cursor::ask`] asks
+	/// for from then on; see [`Cursor::park_tail`].
+	awaits_tail: AtomicBool,
 }
 
 impl Cursor {
@@ -1397,6 +1401,7 @@ impl Cursor {
 				proven: Proven::default(),
 				arrived: Vec::new(),
 				lookups: Vec::new(),
+				awaits_tail: AtomicBool::new(false),
 			};
 			(filter, state.cache.clone())
 		};
@@ -1653,6 +1658,7 @@ impl Cursor {
 		// Ranges resolved afresh ask afresh, even before the reads took an earlier refusal.
 		if self.filter.resolved != resolved {
 			self.asked.forget_refused();
+			*self.filter.awaits_tail.get_mut() = false;
 		}
 		moved
 	}
@@ -1665,6 +1671,7 @@ impl Cursor {
 		let mut joins = window.joins().peekable();
 		if times.peek().is_none()
 			&& joins.peek().is_none()
+			&& !self.filter.awaits_tail.load(Ordering::Relaxed)
 			&& self.asked.times.is_empty()
 			&& self.asked.joins.is_empty()
 		{
@@ -1673,7 +1680,9 @@ impl Cursor {
 		let state = self.state.read();
 		// A failed read waits on no time start until its ranges change.
 		let times = match state.data.upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
-			true => times.collect(),
+			// A read on to an ended copy's unknown final group asks for that: a live join before it
+			// starts, and an open range before it ends.
+			true => times.chain(state.tail_asks_of(window)).collect(),
 			false => Vec::new(),
 		};
 		let bound = state.demand_bound();
@@ -1795,7 +1804,13 @@ impl Cursor {
 	/// group parks on the track, which every arrival wakes. Returns whether the window
 	/// moved, so the read goes again rather than parking.
 	pub(super) fn watch_time(&mut self) -> bool {
-		if self.filter.window.is_settled() || self.filter.refused.is_some() {
+		if self.filter.refused.is_some() {
+			return false;
+		}
+		if self.filter.window.is_settled() {
+			if *self.filter.awaits_tail.get_mut() {
+				self.ask();
+			}
 			return false;
 		}
 		self.sync()
@@ -2453,6 +2468,15 @@ impl Cursor {
 			}
 			self.filter.proven.forget(owed.clone());
 			self.filter.owed.insert(owed);
+		}
+	}
+
+	/// Park a read that handed out every group held on an ended copy's unknown final group, for
+	/// [`Self::watch_time`] to ask for: a refusal then costs it none of them.
+	fn park_tail(&self, state: &TrackState, waiter: &kio::Waiter) {
+		if state.tail_asks_of(&self.filter.window).next().is_some() {
+			self.filter.awaits_tail.store(true, Ordering::Relaxed);
+			state.watch_final_start(waiter);
 		}
 	}
 
@@ -3618,6 +3642,10 @@ impl Cursor {
 								parked.set(true);
 								Poll::Pending
 							}
+							Poll::Pending => {
+								self.park_tail(state, waiter);
+								Poll::Pending
+							}
 							res => res,
 						}
 					});
@@ -4153,9 +4181,11 @@ impl Cursor {
 			let began = Cell::new(None);
 			let polled = self.poll(waiter, |state| {
 				began.set(Some(state.data.cached));
-				state
-					.poll_next_in_range(floor, end, window)
-					.map_ok(|group| (group, snapshot(state)))
+				let next = state.poll_next_in_range(floor, end, window);
+				if next.is_pending() {
+					self.park_tail(state, waiter);
+				}
+				next.map_ok(|group| (group, snapshot(state)))
 			});
 			self.ordered_seen = seen.map(|(cached, ..)| cached).or(began.get());
 			// A moved window moved the servable edge `drift` was judged against. A feed found ended

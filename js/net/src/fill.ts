@@ -223,8 +223,9 @@ export class FillState {
 	// The time starts' fills out, by their key, which no live part holds: a group landing there
 	// answers each, as the Rust `FillGroups::wanted` finds it cached.
 	readonly #starts = new Map<bigint, Set<Pending>>();
-	// Bumped as each handler opens, so readers parked on a miss nobody could take ask again.
-	readonly #opened = new Signal(0);
+	// Bumped as each handler opens, so readers parked on a miss nobody could take ask again, and as the
+	// last one closes, so readers parked on an answer it owed stop waiting.
+	readonly #servingChanged = new Signal(0);
 
 	constructor(track: FillTrack) {
 		this.#track = track;
@@ -475,15 +476,15 @@ export class FillState {
 		for (const run of runs) cutRun(this.#live, run.start, run.end);
 	}
 
-	/** Bumped as each handler opens: a reader parked on a miss watches it to ask again. */
-	get opened(): Getter<number> {
-		return this.#opened;
+	/** Bumped as each handler opens or the last one closes: a parked reader watches it to ask again. */
+	get servingChanged(): Getter<number> {
+		return this.#servingChanged;
 	}
 
 	/** Open a handler, waking the readers parked on a miss to ask it. */
 	addHandler(): void {
 		this.#handlers++;
-		this.#opened.update((opened) => opened + 1);
+		this.#servingChanged.update((revision) => revision + 1);
 	}
 
 	/**
@@ -502,6 +503,7 @@ export class FillState {
 			else this.#settle(pending);
 		}
 		this.#track.idle();
+		this.#servingChanged.update((revision) => revision + 1);
 	}
 
 	/**

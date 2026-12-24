@@ -417,10 +417,11 @@ pub(super) fn largest_live(state: &TrackState, waiter: &kio::Waiter) -> Poll<()>
 	}
 }
 
-/// Ready once the track's largest can no longer advance; see [`TrackState::largest_settled`].
+/// Ready once the track's largest can no longer advance; see [`TrackState::largest_settled`] and
+/// [`TrackState::poll_tail_unasked`].
 pub(super) fn largest_ended(state: &TrackState, waiter: &kio::Waiter) -> Poll<()> {
 	match state.largest_settled() {
-		true => Poll::Ready(()),
+		true => state.poll_tail_unasked(waiter),
 		false => {
 			state.watch_tail(waiter);
 			Poll::Pending

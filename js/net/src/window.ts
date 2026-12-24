@@ -633,6 +633,12 @@ export interface Holdings {
 	 */
 	answersJoins?(): boolean;
 	/**
+	 * Whether this hop's track ended with its final group still unknown here, which an upstream can
+	 * name: a live join no answer placed waits for it, whatever groups are held. Absent for none.
+	 * Mirrors the Rust `Holdings::awaits_tail`.
+	 */
+	awaitsTail?(): boolean;
+	/**
 	 * The upstream's answer to the live join `min` through `end`, for a reader within `budget` whose
 	 * range was added at tick `since`: the group it starts at, or none for nothing to deliver. It
 	 * stands once the end is declared too, when {@link answersJoins} no longer holds: a copy holds
@@ -1030,6 +1036,14 @@ export class Window {
 	 */
 	get reaching(): boolean {
 		return this.#reaching.size > 0;
+	}
+
+	/**
+	 * Whether this reads a track's final group whichever it is, `last` being the last time below its
+	 * end: a live join waits to learn it, or a range stays open over `last`.
+	 */
+	wantsTail(last: bigint): boolean {
+		return this.reaching || (this.#groups.openFrom() !== undefined && this.#groups.contains(last));
 	}
 
 	/**
@@ -1485,6 +1499,12 @@ export class Window {
 				const answered = answer?.start ?? (answer && range.end !== undefined ? range.end + 1n : undefined);
 				if (answered !== undefined) {
 					join = { group: answered };
+				} else if ((live !== null || budget < NO_MAX_DELAY) && holdings.awaitsTail?.()) {
+					// The newest group held is not the track's last: read none of them until its upstream says
+					// which is, unless every group is wanted whatever it is.
+					this.#reaching.add(key);
+					this.#budget = undefined;
+					return;
 				} else if (latest === undefined) {
 					// Nothing to measure the live edge by yet: wait for the first group, reading everything
 					// meanwhile.

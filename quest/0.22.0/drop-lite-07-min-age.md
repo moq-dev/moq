@@ -72,6 +72,6 @@ Public API: additive / behavior-only (zero breaking Rust, JS, CLI, or binding si
 
 ## Related
 
-- [Store largest known position on sealed copies so live joins fetch the missing tail](/quest/0.22.0/sealed-copy-largest-edge.md) - fixes [#13128](https://github.com/moq-dev/moq/issues/13128) without `demand.joins`/`answer_join`
+- [#13128](https://github.com/moq-dev/moq/issues/13128) - sealed copies ask upstream for their final group before a live join, without `demand.joins`/`answer_join` ([#13491](https://github.com/moq-dev/moq/pull/13491))
 - [Remove wire Min Age on moq-lite-08-wip and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - `0.23` breaking removal of wire `Min Age`, `Start::Live.min`, `Delay`, and `decode::Start`
 - [#13239](https://github.com/moq-dev/moq/issues/13239) - warm relay live-join uplink RTT issue resolved by deleting per-join upstream placement

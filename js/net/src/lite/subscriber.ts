@@ -3051,6 +3051,9 @@ export class Subscriber {
 				// One start, for its one range.
 				if (started || resp.start.id !== 0n) throw new ProtocolViolation("unexpected recovery SUBSCRIBE_START");
 				started = true;
+				// The copy's own feed may have ended short of it.
+				const { largest } = resp.start;
+				if (typeof largest === "object") hooks.reportedLargest(entry.track, largest.position, largest.ended);
 				onStart(resp.start.start);
 				prefixEnd = max(groups.start, min(resp.start.start ?? groups.end, groups.end));
 				if (!hasSkip(this.version))

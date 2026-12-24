@@ -337,6 +337,15 @@ impl Subscriptions {
 		self.asks.keys().copied().collect()
 	}
 
+	/// Ready while no reader waits on time start `time`.
+	pub(super) fn poll_unasked(&mut self, time: u64, waiter: &kio::Waiter) -> Poll<()> {
+		if !self.asks.contains_key(&time) {
+			return Poll::Ready(());
+		}
+		waiter.register(&mut self.waiters);
+		Poll::Pending
+	}
+
 	/// Count a reader waiting on time start `time`, or uncount one when not `waits`, waking the
 	/// aggregate's watchers when the first starts or the last stops waiting on it. `since` is
 	/// the [`Self::refusals`] it began waiting at, which a reader waiting returns.
