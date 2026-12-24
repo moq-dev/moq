@@ -120,6 +120,26 @@ fn shared_references_accept_exact_resolved_byte_limit() {
 }
 
 #[test]
+fn writing_refuses_what_the_reader_refuses_for_resolved_init_data() {
+	const TRACKS: usize = 128;
+	// Deduplicated on the wire, so only the resolved limit can refuse it.
+	let payload: Arc<str> = "A".repeat(MAX_INIT_BYTES / TRACKS).into();
+	let track = |name: String, data: Arc<str>| {
+		let mut track = Track::new(name, Packaging::Loc);
+		track.init_data = Some(data);
+		track
+	};
+	let mut catalog = Catalog::new((0..TRACKS).map(|i| track(format!("v{i}"), payload.clone())).collect());
+	let json = catalog.to_json().unwrap();
+	assert_eq!(Catalog::<()>::from_str(&json).unwrap(), catalog);
+
+	catalog.tracks.push(track("extra".to_string(), "A".into()));
+	let expected = "MSF catalog exceeds 33554432 resolved initData bytes";
+	assert_eq!(catalog.to_json().unwrap_err().to_string(), expected);
+	assert_eq!(serde_json::to_value(&catalog).unwrap_err().to_string(), expected);
+}
+
+#[test]
 fn serialized_catalog_byte_limit_is_exact_and_precedes_parsing() {
 	let mut json = r#"{"version":"draft-01","tracks":[]}"#.to_string();
 	json.extend(std::iter::repeat_n(' ', MAX_BYTES - json.len()));

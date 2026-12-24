@@ -270,7 +270,8 @@ impl<E: CatalogExt> Catalog<E> {
 		}
 	}
 
-	/// Serialize the MSF catalog to a JSON string, refusing one over 1 MiB or 256 renditions.
+	/// Serialize the MSF catalog to a JSON string, refusing one over 1 MiB, 256 renditions, or 32 MiB
+	/// of init data summed across tracks.
 	pub fn to_json(&self) -> Result<String, serde_json::Error> {
 		let json = serde_json::to_string(self)?;
 		if json.len() > MAX_BYTES {
@@ -285,7 +286,8 @@ impl<E: CatalogExt> Catalog<E> {
 impl<E: CatalogExt> FromStr for Catalog<E> {
 	type Err = serde_json::Error;
 
-	/// Deserialize an MSF catalog from a JSON string, refusing one over 1 MiB or 256 renditions.
+	/// Deserialize an MSF catalog from a JSON string, refusing one over 1 MiB, 256 renditions, or 32 MiB
+	/// of init data summed across tracks.
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		// A catalog is peer input: refuse an oversized one before parsing any of it.
 		if s.len() > MAX_BYTES {
@@ -431,6 +433,8 @@ impl<E: CatalogExt> Serialize for Catalog<E> {
 		use std::collections::HashMap;
 
 		check_renditions(&self.tracks).map_err(serde::ser::Error::custom)?;
+		check_init_bytes(self.tracks.iter().map(|track| track.init_data.as_deref()))
+			.map_err(serde::ser::Error::custom)?;
 
 		// Hoist inline init payloads into a shared, deduplicated initDataList and
 		// point each track at its entry via initRef. That's the draft-01 wire
@@ -506,21 +510,13 @@ impl<'de, E: CatalogExt> Deserialize<'de> for Catalog<E> {
 		// `serde_json::from_reader`), so this is the only bound a generic serde caller gets.
 		// Checked before resolving, so an oversized catalog fails here rather than on a later
 		// missing reference.
-		let mut remaining = MAX_INIT_BYTES;
-		for track in &wire.tracks {
-			let data = track.init_data.as_ref().or_else(|| {
-				track
-					.init_ref
-					.as_ref()
-					.and_then(|id| by_id.get(id.as_str()).map(|entry| &entry.data))
-			});
-			let len = data.map_or(0, |data| data.len());
-			remaining = remaining.checked_sub(len).ok_or_else(|| {
-				<D::Error as serde::de::Error>::custom(format!(
-					"MSF catalog exceeds {MAX_INIT_BYTES} resolved initData bytes"
-				))
-			})?;
-		}
+		check_init_bytes(wire.tracks.iter().map(|track| {
+			track.init_data.as_deref().or_else(|| {
+				let entry = by_id.get(track.init_ref.as_deref()?)?;
+				Some(&*entry.data)
+			})
+		}))
+		.map_err(serde::de::Error::custom)?;
 
 		let tracks = wire
 			.tracks
@@ -574,6 +570,17 @@ fn check_renditions(tracks: &[Track]) -> Result<(), String> {
 		.count();
 	if count > MAX_RENDITIONS {
 		return Err(format!("MSF catalog lists more than {MAX_RENDITIONS} renditions"));
+	}
+	Ok(())
+}
+
+/// Refuse tracks whose init data, given per track, sums past [`MAX_INIT_BYTES`].
+fn check_init_bytes<'a>(tracks: impl Iterator<Item = Option<&'a str>>) -> Result<(), String> {
+	let mut remaining = MAX_INIT_BYTES;
+	for data in tracks.flatten() {
+		remaining = remaining
+			.checked_sub(data.len())
+			.ok_or_else(|| format!("MSF catalog exceeds {MAX_INIT_BYTES} resolved initData bytes"))?;
 	}
 	Ok(())
 }

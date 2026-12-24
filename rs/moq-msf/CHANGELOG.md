@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Parsing refuses a catalog over 1 MiB (was 32 MiB) or 256 renditions, and `Catalog::to_json` refuses to write one.
+- Serializing a `Catalog` refuses one resolving to over 32 MiB of init data summed across tracks, as parsing already did.
 
 ## [0.5.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.5.1...moq-msf-v0.5.2) - 2026-11-23
 
