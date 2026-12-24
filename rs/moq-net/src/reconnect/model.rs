@@ -284,6 +284,9 @@ impl Model {
 			restart,
 			..Config::default()
 		};
+		// One delay instead of a doubling ladder: only its expiry matters here, and each
+		// extra step would multiply the graph without adding a behavior.
+		config.backoff.initial = config.backoff.healthy;
 		config.backoff.max = Some(config.backoff.healthy);
 		let io = World {
 			links: Default::default(),
