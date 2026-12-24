@@ -22677,6 +22677,12 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "libvpx-native-sys";
             packageId = "libvpx-native-sys";
             optional = true;
@@ -22962,6 +22968,10 @@ rec {
             packageId = "swole";
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
             name = "test-env";
             packageId = "test-env";
           }
@@ -23017,6 +23027,7 @@ rec {
             "dep:ash"
             "dep:cudarc"
             "dep:kodecs-nvenc"
+            "dep:libloading"
           ];
           "openh264" = [
             "dep:openh264"
@@ -23037,7 +23048,10 @@ rec {
             "objc2-core-video/objc2-metal"
           ];
           "v4l2" = [ "dep:kodecs-v4l" ];
-          "vaapi" = [ "dep:kodecs-vaapi" ];
+          "vaapi" = [
+            "dep:ash"
+            "dep:kodecs-vaapi"
+          ];
           "vpx" = [ "dep:libvpx-native-sys" ];
           "vulkan-video" = [
             "dep:ash"

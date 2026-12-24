@@ -15,11 +15,14 @@ use ash::vk;
 use moq_net::Timestamp;
 
 use crate::encode::{Applied, Config, Encoded, Preset};
+use crate::gpu::record as gpu;
 use crate::{Error, Frame, Surface};
 
 use self::codec::{Order, Rate};
 use self::convert::{Bindings, Pipeline};
 use self::device::Device;
+#[cfg(test)]
+pub(crate) use self::device::lose;
 use self::import::Import;
 use self::resources::{Buffer, Command, Image};
 use self::session::{Picture, Session};
@@ -39,6 +42,7 @@ pub(super) struct Encoder {
 	session: Session,
 	stream: Stream,
 	desired: Rate,
+	gpu: gpu::Session,
 }
 
 impl Encoder {
@@ -67,7 +71,9 @@ impl Encoder {
 		let jobs = (0..DEPTH)
 			.map(|_| Job::new(&session, &pipeline))
 			.collect::<Result<_, _>>()?;
+		let gpu = session.device.gpu.clone().session(gpu::Role::Encoder);
 		Ok(Box::new(Self {
+			gpu,
 			jobs,
 			pending: VecDeque::with_capacity(DEPTH),
 			ready: VecDeque::new(),
@@ -85,7 +91,9 @@ impl Encoder {
 			return Ok(None);
 		};
 		let result = self.jobs[index].read(&self.session.headers).map(Some);
-		if result.is_err() {
+		if result.is_ok() {
+			self.gpu.worked();
+		} else {
 			// Later P-pictures may reference this failed reconstruction.
 			self.stream = Stream::Failed;
 			self.ready.clear();
@@ -185,7 +193,7 @@ impl super::Backend for Encoder {
 			})?;
 			check("reset encode fence", api.reset_fences(&[job.fence]))?;
 			self.session.device.compute.submit(
-				api,
+				&self.session.device,
 				job.compute.raw,
 				None,
 				Some((job.timeline, value)),
@@ -193,10 +201,13 @@ impl super::Backend for Encoder {
 			)?;
 			job.timeline_value = value;
 			job.phase = Phase::Converted;
-			self.session
-				.device
-				.video
-				.submit(api, job.video.raw, Some((job.timeline, value)), None, job.fence)?;
+			self.session.device.video.submit(
+				&self.session.device,
+				job.video.raw,
+				Some((job.timeline, value)),
+				None,
+				job.fence,
+			)?;
 		}
 		job.phase = Phase::Encoded {
 			timestamp: frame.timestamp,
@@ -328,10 +339,12 @@ impl Job {
 					let info = vk::SemaphoreWaitInfo::default()
 						.semaphores(std::slice::from_ref(&self.timeline))
 						.values(std::slice::from_ref(&self.timeline_value));
-					check("wait for conversion", api.wait_semaphores(&info, u64::MAX))?;
+					self.device
+						.check("wait for conversion", api.wait_semaphores(&info, u64::MAX))?;
 				}
 				Phase::Encoded { .. } => {
-					check("wait for encode", api.wait_for_fences(&[self.fence], true, u64::MAX))?;
+					self.device
+						.check("wait for encode", api.wait_for_fences(&[self.fence], true, u64::MAX))?;
 				}
 			}
 		}
@@ -348,7 +361,7 @@ impl Job {
 		// SAFETY: the fence finished the query and made the bitstream visible to
 		// the host. The query writes offset, length and status in that order.
 		unsafe {
-			check(
+			self.device.check(
 				"read encode feedback",
 				self.device.raw.get_query_pool_results(
 					self.query,
@@ -378,8 +391,8 @@ impl Drop for Job {
 	fn drop(&mut self) {
 		if let Err(error) = self.wait() {
 			tracing::warn!(%error, "Vulkan encode did not drain");
-			self.device.compute.wait_idle(&self.device.raw);
-			self.device.video.wait_idle(&self.device.raw);
+			self.device.compute.wait_idle(&self.device);
+			self.device.video.wait_idle(&self.device);
 		}
 		// SAFETY: this slot's GPU work has finished.
 		unsafe {

@@ -52,7 +52,10 @@ impl Importer {
 	}
 
 	pub(crate) fn import(&self, frame: &vulkan::Frame) -> Result<Frame, Error> {
-		let imported = frame.import(|| Imported::new(self.backend.clone(), frame.handles()?, frame.image().clone()))?;
+		let imported = frame.import(
+			|_| true,
+			|| Imported::new(self.backend.clone(), frame.handles()?, frame.image().clone()),
+		)?;
 		frame.read(imported.clone())?;
 		Ok(Frame {
 			imported,
@@ -180,11 +183,7 @@ impl Imported {
 			return Err(Error::Unsupported("CUDA accepts only OPAQUE_FD Vulkan images".into()));
 		}
 		backend.ctx.bind_to_thread().map_err(cuda("bind CUDA context"))?;
-		let actual = backend.ctx.uuid().map_err(cuda("read CUDA device UUID"))?;
-		// `CUuuid.bytes` is `[c_char; 16]`, which is `i8` on x86_64 and `u8` on
-		// aarch64. Reinterpret per element: an `as u8` cast fails clippy's
-		// `unnecessary_cast` where `c_char` is already `u8`.
-		let actual = actual.bytes.map(|b| u8::from_ne_bytes(b.to_ne_bytes()));
+		let actual = super::cuda::uuid(backend.ctx.cu_device())?;
 		if actual != image.device.device_uuid {
 			return Err(Error::Unsupported(format!(
 				"Vulkan device UUID {} does not match CUDA device UUID {}",

@@ -37,12 +37,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
+use kodecs_nvenc::ErrorKind;
 use kodecs_nvenc::encode::{self, Force, Framerate, Rate};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Color, Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, vulkan};
+use crate::gpu::record as gpu;
 use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "nvenc";
@@ -138,12 +140,14 @@ pub(crate) struct Nvenc {
 	/// Only CUDA input needs a resize capability check. Probes feed exact-size CPU frames.
 	scaler: cuda::Scaler,
 	ready: VecDeque<Encoded>,
+	gpu: gpu::Session,
 }
 
 impl Nvenc {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = nvenc_codec(config.codec)?;
 		let cuda = input_context(config.input, &config.device)?;
+		let gpu = gpu::Context::open(gpu::Identity::Uuid(cuda::uuid(cuda.cu_device())?));
 
 		// Constant quality under a peak: the target quality alone decides what a
 		// frame spends until the peak, the cap, binds. Every NVENC generation has
@@ -179,8 +183,7 @@ impl Nvenc {
 		};
 		options.gop = NonZeroU32::new(config.keyframe_interval());
 
-		let encoder =
-			encode::Encoder::open(&cuda, &options).map_err(|e| Error::codec(anyhow::anyhow!("NVENC open: {e}")))?;
+		let encoder = encode::Encoder::open(&cuda, &options).map_err(failed(&gpu, "open"))?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -192,6 +195,7 @@ impl Nvenc {
 		let bounds = qp_bounds(config.qp);
 		Ok(Box::new(Self {
 			encoder,
+			gpu: gpu.session(gpu::Role::Encoder),
 			// Every control above is checked, so a session that started has them all.
 			// NVENC's rate control has no frame skip: under VBV pressure it raises the
 			// quantizer, and every picture still yields a bitstream.
@@ -259,7 +263,8 @@ impl Backend for Nvenc {
 		let encoded = self
 			.encoder
 			.encode(target.buffer(), force)
-			.map_err(|e| Error::codec(anyhow::anyhow!("NVENC encode: {e}")))?;
+			.map_err(failed(&self.gpu, "encode"))?;
+		self.gpu.worked();
 		self.target = Some(target);
 
 		if !encoded.data.is_empty() {
@@ -286,7 +291,7 @@ impl Backend for Nvenc {
 		// at open still applies; only the peak moves.
 		self.encoder
 			.set_bitrate(bitrate.min(u32::MAX as u64) as u32)
-			.map_err(|e| Error::codec(anyhow::anyhow!("NVENC set bitrate to {bitrate}: {e}")))
+			.map_err(failed(&self.gpu, format_args!("set bitrate to {bitrate}")))
 	}
 
 	fn can_cut(&self) -> bool {
@@ -303,6 +308,18 @@ impl Backend for Nvenc {
 
 	fn applied(&self) -> Applied {
 		self.applied.clone()
+	}
+}
+
+/// Name a failed `operation`, and record the device as lost if that is why.
+fn failed(gpu: &gpu::Context, operation: impl std::fmt::Display) -> impl FnOnce(encode::Error) -> Error {
+	move |error| {
+		if let encode::Error::Call { error, .. } | encode::Error::Ended { error, .. } = &error
+			&& error.kind() == ErrorKind::DeviceNotExist
+		{
+			gpu.lost();
+		}
+		Error::codec(anyhow::anyhow!("NVENC {operation}: {error}"))
 	}
 }
 
@@ -327,7 +344,10 @@ fn open_context(ordinal: usize) -> Result<Arc<CudaContext>, Error> {
 
 /// The CUDA ordinal of the declared Vulkan device, matched by UUID.
 fn vulkan_ordinal(device: vulkan::Device) -> Result<usize, Error> {
-	matching_driver(device)?;
+	// Opaque memory belongs to the exporting Vulkan driver as well as its device.
+	crate::gpu::vulkan::Instance::open()?
+		.find(|id| id.device_uuid == device.device_uuid && id.driver_uuid == device.driver_uuid)?
+		.ok_or_else(|| Error::Unsupported(format!("no Vulkan driver matches external {device}")))?;
 	for ordinal in 0..cuda::device_count()? {
 		let physical = cudarc::driver::result::device::get(ordinal)
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA device {ordinal}: {e:?}")))?;
@@ -340,37 +360,6 @@ fn vulkan_ordinal(device: vulkan::Device) -> Result<usize, Error> {
 	Err(Error::Unsupported(format!(
 		"no CUDA device matches external Vulkan {device}"
 	)))
-}
-
-/// Opaque memory belongs to the exporting Vulkan driver as well as its device.
-fn matching_driver(device: vulkan::Device) -> Result<(), Error> {
-	use ash::vk;
-	// SAFETY: load the system Vulkan implementation and retain it through the query.
-	let entry = unsafe { ash::Entry::load() }
-		.map_err(|e| Error::Unsupported(format!("Vulkan unavailable for {device}: {e}")))?;
-	let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-	// SAFETY: the create info has no borrowed pointers beyond this call.
-	let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-		.map_err(|e| Error::Unsupported(format!("Vulkan instance for {device}: {e}")))?;
-	let result = (|| {
-		// SAFETY: the instance and queried physical devices stay alive throughout.
-		for physical in unsafe { instance.enumerate_physical_devices() }
-			.map_err(|e| Error::Unsupported(format!("Vulkan devices: {e}")))?
-		{
-			let mut id = vk::PhysicalDeviceIDProperties::default();
-			let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
-			unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-			if id.device_uuid == device.device_uuid && id.driver_uuid == device.driver_uuid {
-				return Ok(());
-			}
-		}
-		Err(Error::Unsupported(format!(
-			"no Vulkan driver matches external {device}"
-		)))
-	})();
-	// SAFETY: no children or outstanding device work were created by this query.
-	unsafe { instance.destroy_instance(None) };
-	result
 }
 
 #[cfg(test)]

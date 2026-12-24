@@ -57,7 +57,7 @@ mediacodec = ["dep:ndk"]
 # saves no build and costs the zero-copy transcode path. Everything is dlopen'd at
 # runtime, so a build with this on still links GPU-less and starts driverless,
 # falling back to the next encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc"]
+nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # Vulkan Video encoding of external images on Linux. Opt in to compile the
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
@@ -82,8 +82,8 @@ vpx = ["dep:libvpx-native-sys"]
 # kodecs-vaapi checks its libva bindings in, so the build needs nothing beyond
 # cargo, and libva is dlopen'd at runtime, so the binary carries no NEEDED libva
 # and still starts on a libva-less host, where automatic backend selection falls
-# back to the next candidate.
-vaapi = ["dep:kodecs-vaapi"]
+# back to the next candidate. `ash`, loaded at runtime too, is for the `gpu` monitor.
+vaapi = ["dep:ash", "dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
 # equivalent block on Rockchip / Amlogic / Allwinner / Exynos). One feature
@@ -264,6 +264,8 @@ kodecs-vaapi = { workspace = true, optional = true }
 # modifiers stay GPU-only and return an honest error instead of treating tiled
 # memory as rows.
 libc = { workspace = true }
+# Loads NVML, which the `gpu` monitor reads an NVIDIA device through.
+libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
 naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
@@ -347,6 +349,8 @@ moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }
+# Stand-ins for the sysfs directories the `gpu` sources read.
+tempfile = { workspace = true }
 # Runs the portal handshake test in a child with the Flatpak's environment.
 test-env = { path = "../test-env" }
 # `start_paused`, so the capture driver tests run on mocked time.

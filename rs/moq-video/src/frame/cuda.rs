@@ -151,6 +151,15 @@ pub(crate) fn ordinal(device: &crate::Device) -> Result<Option<usize>, Error> {
 		.ok_or_else(|| Error::Unsupported(format!("no CUDA device is {device}")))
 }
 
+/// The UUID CUDA and Vulkan both name `device` by.
+pub(crate) fn uuid(device: cudarc::driver::sys::CUdevice) -> Result<[u8; 16], Error> {
+	let uuid = result::device::get_uuid(device).map_err(|e| Error::codec(anyhow::anyhow!("CUDA UUID: {e:?}")))?;
+	// `CUuuid.bytes` is `[c_char; 16]`, which is `i8` on x86_64 and `u8` on
+	// aarch64. Reinterpret per element: an `as u8` cast fails clippy's
+	// `unnecessary_cast` where `c_char` is already `u8`.
+	Ok(uuid.bytes.map(|byte| u8::from_ne_bytes(byte.to_ne_bytes())))
+}
+
 /// An owned device allocation. Plain `cuMemAlloc` on purpose: NVENC's
 /// [`Target`]s read it on streams of their own, so it belongs to none, unlike
 /// the stream-ordered pool memory (`cuMemAllocAsync`) that cudarc's `CudaSlice`

@@ -50,6 +50,7 @@ ignore rs/moq-video/src/frame.rs::wgc_conversion_scales_to_the_asked_size /quest
 ignore rs/moq-video/src/frame.rs::wgc_conversion_workload /quest/parked/video-hardware.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::radv_encodes_a_native_bgra_slot_at_two_sizes /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::vulkan_gpu_device /quest/0.24/gpu-ci.md
+ignore rs/moq-video/src/gpu/vaapi_gpu.rs::vaapi_sessions_move_the_snapshot /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/render/export/dx12/tests.rs::exports_an_nv12_texture /quest/parked/video-hardware.md
 ignore rs/moq-video/src/render/export/dx12/tests.rs::media_foundation_encodes_on_each_adapter /quest/parked/video-hardware.md
 ignore rs/moq-video/src/render/export/dx12/tests.rs::media_foundation_encodes_the_export_in_place /quest/parked/video-hardware.md

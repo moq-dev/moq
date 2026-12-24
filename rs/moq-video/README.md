@@ -224,6 +224,18 @@ good, since nothing signalled its timeline, so drop excess captures before
 publishing. Non-exportable application images need a GPU copy into an exportable
 slot. External Vulkan images have no CPU mapping or download fallback.
 
+### Capacity and health
+
+On Linux, `gpu::Monitor::new(&device)` watches the GPU a `frame::vulkan::Device`
+names, and `monitor.snapshot()`, called about once a second, reports what deciding
+on one more encode or decode needs: the codec sessions this crate holds open and
+the memory it may still allocate under `process`, and the model, health, sessions,
+memory, and video engine load across every process under `device`. The caller
+writes no vendor code. A value the driver does not report is `None`: only NVIDIA
+counts every process's encoders, and of Intel's drivers only `i915` reports engine
+load, to a process with `CAP_PERFMON` or where `kernel.perf_event_paranoid` is 0 or
+less. The `gpu` module's docs list which driver reports what.
+
 Run `just rs gpu` for the opt-in hardware tests. On NVIDIA, they check CUDA
 imports, slot reuse, and NVENC renditions. On AMD with both Vulkan Video encode
 extensions, they decode two renditions of each codec and check that wgpu

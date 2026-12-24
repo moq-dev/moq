@@ -57,6 +57,9 @@
 //! - [`convert`] downloads readback-capable [`Surface`]s to owned, tightly packed
 //!   RGBA pixels for CPU image and UI toolkits, honoring native color metadata.
 //!   Vulkan/CUDA surfaces deliberately expose no CPU pixel fallback.
+//! - `gpu` reports one Linux GPU's codec sessions, memory, engine load, and health
+//!   the same way on NVIDIA, AMD, and Intel, for deciding whether another encode
+//!   or decode fits.
 //! - `render` draws a [`Frame`] on the GPU and hands back a `wgpu` texture to
 //!   present, importing a GPU frame's surface directly where the platform
 //!   allows and uploading I420 otherwise. Behind the opt-in `render` feature,
@@ -88,6 +91,8 @@ pub mod color;
 pub mod convert;
 pub mod decode;
 pub mod encode;
+#[cfg(gpu)]
+pub mod gpu;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod resize;

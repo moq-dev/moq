@@ -25,6 +25,7 @@ use moq_net::Timestamp;
 use super::submitted::Submitted;
 use super::{Backend, Codec, Stream};
 use crate::frame::{Surface, cuda};
+use crate::gpu::record as gpu;
 use crate::{Deinterlace, Error, Frame};
 
 pub(crate) const NAME: &str = "nvdec";
@@ -47,6 +48,7 @@ pub(crate) struct Nvdec {
 	submitted: Submitted,
 	/// Pictures given their timestamps, waiting for `receive`.
 	ready: VecDeque<super::Picture>,
+	gpu: gpu::Session,
 }
 
 impl Nvdec {
@@ -77,6 +79,7 @@ impl Nvdec {
 		let ordinal = cuda::ordinal(&config.device)?.unwrap_or(0);
 		let ctx = kodecs_nvenc::cuda::open(ordinal)
 			.map_err(|e| Error::codec(anyhow::anyhow!("NVDEC unavailable: CUDA device {ordinal}: {e}")))?;
+		let gpu = gpu::Context::open(gpu::Identity::Uuid(cuda::uuid(ctx.cu_device())?));
 		let decoder = decode::Decoder::open(&ctx, &options).map_err(decode_err)?;
 		tracing::info!(decoder = NAME, codec = ?codec, resize = ?config.scale_hint, "opened video decoder");
 		Ok(Box::new(Self {
@@ -84,12 +87,14 @@ impl Nvdec {
 			frames: cuda::Frames::new(&ctx),
 			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
+			gpu: gpu.session(gpu::Role::Decoder),
 		}))
 	}
 
 	/// Give every picture the decoder readied its access unit's timestamp.
 	fn collect(&mut self) -> Result<(), Error> {
 		while let Some(picture) = self.decoder.receive() {
+			self.gpu.worked();
 			let timestamp = self.submitted.restore(picture.timestamp)?;
 			self.ready.push_back(super::Picture {
 				frame: Frame::new(timestamp, Surface::Cuda(self.frames.wrap(picture.buffer))),

@@ -55,7 +55,7 @@ else
     export __EGL_VENDOR_LIBRARY_FILENAMES=$egl_vendor
 fi
 
-for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ptxjitcompiler.so.1; do
+for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ml.so.1 libnvidia-ptxjitcompiler.so.1; do
     [[ -r "$host_lib/$library" ]] || fail "missing $host_lib/$library"
     ln -sf "$host_lib/$library" "$driver_dir/$library"
     loaded+=("$driver_dir/$library")

@@ -1134,6 +1134,7 @@ dependencies = [
  "kodecs-h265",
  "kodecs-nvenc",
  "libc",
+ "libloading 0.9.1",
  "linux-raw-sys",
  "moq-mux",
  "moq-net",

@@ -66,6 +66,7 @@ use moq_net::Timestamp;
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
 use crate::frame::{I420, Surface, vaapi};
+use crate::gpu::record as gpu;
 use crate::{Error, Frame, Output};
 
 pub(crate) const NAME: &str = "vaapi";
@@ -78,6 +79,7 @@ pub(crate) struct Vaapi {
 	/// [`Timestamp`] at its own scale.
 	submitted: Submitted,
 	ready: VecDeque<Frame>,
+	gpu: gpu::Session,
 }
 
 /// Whether pictures are handed out as DMA-BUFs rather than downloaded.
@@ -126,9 +128,11 @@ impl Vaapi {
 	/// frames themselves.
 	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let (codec, profile) = Self::configuration(stream)?;
+		let device = node(codec, profile, config.device.render())?;
+		let gpu = vaapi::context(&device)?;
 		let vaapi = VaapiConfig {
 			codec,
-			device: Some(node(codec, profile, config.device.render())?),
+			device: Some(device),
 		};
 		let decoder = Decoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI decoder init: {e:?}")))?;
 
@@ -154,6 +158,7 @@ impl Vaapi {
 			export,
 			submitted: Submitted::new(stream.codec),
 			ready: VecDeque::new(),
+			gpu: gpu.session(gpu::Role::Decoder),
 		}))
 	}
 
@@ -317,7 +322,11 @@ impl Backend for Vaapi {
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
-		Ok(self.ready.pop_front().map(Into::into))
+		let ready = self.ready.pop_front();
+		if ready.is_some() {
+			self.gpu.worked();
+		}
+		Ok(ready.map(Into::into))
 	}
 
 	/// Queue the tail held by the DPB at the end of the stream.

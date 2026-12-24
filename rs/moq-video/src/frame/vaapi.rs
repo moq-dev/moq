@@ -30,6 +30,7 @@ use kodecs_vaapi::{Codec, Matrix};
 
 use super::{DmaBuf, DmaBufExport, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFormat, I420};
 use crate::color::{self, Color};
+use crate::gpu::record::{Context, Identity};
 use crate::{Error, Size};
 
 #[cfg(test)]
@@ -124,6 +125,14 @@ pub(crate) fn device(codec: Codec, named: Option<&Path>) -> Option<PathBuf> {
 	shared()
 		.filter(|shared| shared.limits(codec).is_some())
 		.map(|shared| shared.node.clone())
+}
+
+/// The process-wide record of the GPU behind the render node at `path`.
+pub(crate) fn context(path: &Path) -> Result<Context, Error> {
+	use std::os::unix::fs::MetadataExt;
+
+	let node = std::fs::metadata(path).map_err(|e| Error::codec(anyhow::anyhow!("{}: {e}", path.display())))?;
+	Ok(Context::open(Identity::RenderNode(node.rdev())))
 }
 
 /// Yields the render nodes that encode `codec` and the sizes each driver takes: `named` alone when

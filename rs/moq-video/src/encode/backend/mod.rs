@@ -51,7 +51,7 @@ mod v4l2;
 mod vaapi;
 
 #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
-mod vulkan;
+pub(crate) mod vulkan;
 
 /// An opened video encoder. Submit frames at the configured resolution, then
 /// receive zero or more access units in the codec's wire framing, each stamped

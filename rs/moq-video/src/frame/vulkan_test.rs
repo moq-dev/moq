@@ -547,6 +547,7 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 	let device = producer.contract().device;
 	let mut slot = producer.slot();
 	let mut renditions = Vec::new();
+	let mut reopen = None;
 	for codec in [Codec::H264, Codec::H265] {
 		for output in [size, Size::new(166, 98)] {
 			let mut config = Config::new(output.width, output.height, FrameRate::new(30, 1).unwrap());
@@ -562,8 +563,11 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 			let encoder = Encoder::new(&config).expect("open an AMD Vulkan encoder with this profile");
 			assert_eq!(encoder.name(), "vulkan");
 			renditions.push((codec, output, encoder));
+			reopen.get_or_insert(config);
 		}
 	}
+	let mut monitor = crate::gpu::Monitor::new(&device).expect("monitor the producer's GPU");
+	assert_eq!(monitor.snapshot().process.encoders, renditions.len());
 	// Vary both axes and the capture identity. Decoding on the host verifies
 	// cropping, chroma order, scaling, references, and which capture survived.
 	for capture in 0..6 {
@@ -605,6 +609,28 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 		drop(frame);
 		slot = completion.wait().await.unwrap();
 	}
+	assert_eq!(monitor.snapshot().device.health, crate::gpu::Health::Usable);
+
+	// An encoder reopened after a loss gets a new device, so it must not read the slot
+	// through the import the lost one left on it.
+	crate::encode::backend::vulkan::lose(device);
+	assert_eq!(monitor.snapshot().device.health, crate::gpu::Health::Lost);
+	let mut reopened = Encoder::new(&reopen.unwrap()).expect("reopen after a loss");
+	slot.owner_mut()
+		.upload(&vec![90; size.pixels() as usize * 4], Some(12), 13);
+	// Slot contract: as above.
+	let (surface, completion) = slot.publish(Timeline::new(13, 14).unwrap()).unwrap();
+	reopened
+		.encode(&crate::Frame::new(Timestamp::ZERO, Surface::Vulkan(surface)))
+		.unwrap();
+	reopened.flush().unwrap();
+	let packet = reopened.receive().unwrap().expect("a picture from the new device");
+	completion.wait().await.expect("the new device releases the slot");
+	let picture = decode_rgb(Codec::H264, &[packet]);
+	assert!(picture.iter().all(|channel| channel.abs_diff(90) < 5));
+	assert_eq!(monitor.snapshot().device.health, crate::gpu::Health::Reset);
+	assert_eq!(monitor.snapshot().device.health, crate::gpu::Health::Usable);
+
 	for (codec, size, mut encoder) in renditions {
 		let mut packets = Vec::new();
 		encoder.flush().unwrap();

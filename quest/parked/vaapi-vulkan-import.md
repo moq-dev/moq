@@ -46,8 +46,8 @@ sync_file import, so an explicit-sync producer races it.
   encode on one node per DMA-BUF. Decided 2026-10-05: the producer puts the
   render node's `dev_t` in the surface, read from
   its own `VK_EXT_physical_device_drm`, and VA-API opens that node.
-  [GPU health](/quest/0.22.x/gpu-health.md) keys by `device_uuid` and uses the
-  node only as a lookup hint.
+  `gpu::Monitor` keys by `device_uuid` and matches VA-API's own sessions, which
+  know only the node, through it.
   It landed in #4975 as `frame::vulkan::Device { device_uuid, driver_uuid,
   render_node: Option<u64> }`. VA-API refuses a surface with no
   `render_node`, since it has no other way to pick a node.
@@ -80,5 +80,4 @@ Public API: none; the surface landed in #4975. Wire: none.
 
 ## Related
 
-- [GPU capacity and health](/quest/0.22.x/gpu-health.md) - reports per device, keyed by `device_uuid`
 - [Video hardware validation](/quest/parked/video-hardware.md) - VA-API so far ran only on Meteor Lake

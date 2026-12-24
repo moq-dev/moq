@@ -5,6 +5,8 @@ fn main() {
 	cfg_aliases::cfg_aliases! {
 		apple: { any(target_os = "macos", target_os = "ios") },
 		ios_capture: { all(target_os = "ios", feature = "capture") },
+		// The Linux backends that name the GPU they open, so its sessions can be counted.
+		gpu: { all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "vulkan-video")) },
 		apple_capture: { any(target_os = "macos", ios_capture) },
 	}
 }

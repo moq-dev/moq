@@ -120,6 +120,34 @@ fn nvidia(_path: &Path) -> Result<bool, Error> {
 	Ok(false)
 }
 
+/// The kernel's side of a GPU: where sysfs keeps it and the driver running it.
+#[cfg(gpu)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Kernel {
+	/// The device's own directory, such as `/sys/devices/pci0000:00/0000:00:02.0`.
+	pub path: PathBuf,
+	pub driver: String,
+}
+
+#[cfg(gpu)]
+impl Kernel {
+	/// The device behind the render node `dev_t`, or `None` where sysfs does not show it.
+	pub(crate) fn of(node: u64) -> Option<Self> {
+		let path = std::fs::canonicalize(sysfs(node)).ok()?;
+		let uevent = std::fs::read_to_string(path.join("uevent")).ok()?;
+		Some(Self {
+			driver: field(&uevent, "DRIVER")?.to_owned(),
+			path,
+		})
+	}
+}
+
+/// The sysfs link to the device behind the character node `dev_t`.
+#[cfg(target_os = "linux")]
+fn sysfs(node: u64) -> PathBuf {
+	format!("/sys/dev/char/{}:{}/device", libc::major(node), libc::minor(node)).into()
+}
+
 /// The sysfs `uevent` of the device behind the character node at `path`.
 #[cfg(target_os = "linux")]
 fn uevent(path: &Path) -> Result<String, Error> {
@@ -130,13 +158,8 @@ fn uevent(path: &Path) -> Result<String, Error> {
 	if !meta.file_type().is_char_device() {
 		return Err(failed(&"not a device node"));
 	}
-	let rdev = meta.rdev();
-	let sysfs = format!(
-		"/sys/dev/char/{}:{}/device/uevent",
-		libc::major(rdev),
-		libc::minor(rdev)
-	);
-	std::fs::read_to_string(&sysfs).map_err(|err| failed(&format_args!("{sysfs}: {err}")))
+	let sysfs = sysfs(meta.rdev()).join("uevent");
+	std::fs::read_to_string(&sysfs).map_err(|err| failed(&format_args!("{}: {err}", sysfs.display())))
 }
 
 /// The value of `key` in a sysfs `uevent`'s `KEY=value` lines.

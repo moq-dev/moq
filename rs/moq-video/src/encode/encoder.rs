@@ -360,7 +360,7 @@ impl Qp {
 			feature = "openh264",
 			apple,
 			target_os = "windows",
-			all(target_os = "linux", feature = "vaapi")
+			all(target_os = "linux", any(feature = "vaapi", feature = "vulkan-video"))
 		)),
 		expect(dead_code, reason = "only the backends with a floor of their own resolve one")
 	)]

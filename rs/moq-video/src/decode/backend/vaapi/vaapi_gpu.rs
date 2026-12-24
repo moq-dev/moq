@@ -193,6 +193,7 @@ fn an_unimportable_export_is_downloaded() {
 		export: Export::Trying,
 		submitted: Submitted::new(Codec::H264),
 		ready: VecDeque::new(),
+		gpu: vaapi::context(&vaapi::test_node()).unwrap().session(gpu::Role::Decoder),
 	};
 	for unit in &units {
 		if decoder.export == Export::Downloading {

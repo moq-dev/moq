@@ -63,6 +63,7 @@ use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, Minimum};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
+use crate::gpu::record as gpu;
 use crate::{Color, Error, Frame, Size, Surface};
 
 pub(crate) const NAME: &str = "vaapi";
@@ -78,6 +79,7 @@ pub(crate) struct Vaapi {
 	/// allocation.
 	nv12: Vec<u8>,
 	ready: VecDeque<Encoded>,
+	gpu: gpu::Session,
 	/// Frames encoded from a DMA-BUF on the GPU, for the tests to tell the two
 	/// paths apart.
 	#[cfg(test)]
@@ -124,7 +126,13 @@ impl Vaapi {
 			height = size.height,
 			"opened encoder"
 		);
+		let node = encoder
+			.config()
+			.device
+			.as_deref()
+			.expect("kodecs-vaapi records the node it opened");
 		Ok(Self {
+			gpu: vaapi::context(node)?.session(gpu::Role::Encoder),
 			encoder,
 			codec: config.codec,
 			size,
@@ -195,6 +203,7 @@ impl Backend for Vaapi {
 			Some(unit) => unit,
 			None => self.encode_cpu(frame, cut)?,
 		};
+		self.gpu.worked();
 
 		// Submitted and read back within the call, so this is that frame's output.
 		if !unit.data.is_empty() {
