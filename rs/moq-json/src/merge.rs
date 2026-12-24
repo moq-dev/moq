@@ -1,5 +1,7 @@
 //! Apply a JSON merge patch directly into the retained value.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use crate::strict::{Key, Scratch};
@@ -100,6 +102,7 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 			*self.target = Value::Object(Map::new());
 		}
 		let object = self.target.as_object_mut().expect("target is an object");
+		let mut deleted = HashSet::new();
 		while let Some(key) = map.next_key_seed(Key)? {
 			if let Some(value) = object.get_mut(key.as_ref()) {
 				let remove = map.next_value_seed(Patch {
@@ -107,9 +110,7 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 					deletion: true,
 				})?;
 				if remove {
-					// `Map::remove` swap-removes under `serde_json`'s `preserve_order`, scrambling
-					// remaining member order; `retain` keeps order both with and without it.
-					object.retain(|k, _| k != key.as_ref());
+					deleted.insert(key);
 				}
 			} else {
 				let mut value = Value::Null;
@@ -120,6 +121,12 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 					object.insert(key.into_owned(), value);
 				}
 			}
+		}
+		// `Map::remove` swap-removes under `serde_json`'s `preserve_order`, scrambling remaining
+		// member order; `retain` keeps order both with and without it. It walks the whole object,
+		// so it runs once for the patch, not once per deletion.
+		if !deleted.is_empty() {
+			object.retain(|key, _| !deleted.contains(key.as_str()));
 		}
 		Ok(false)
 	}
@@ -191,5 +198,30 @@ mod test {
 		let mut target: Value = serde_json::from_str(r#"{"a":1,"b":2,"c":3}"#).unwrap();
 		apply_bytes(&mut target, br#"{"a":null}"#, &mut Scratch::default()).unwrap();
 		assert_eq!(serde_json::to_string(&target).unwrap(), r#"{"b":2,"c":3}"#);
+
+		let mut target: Value = serde_json::from_str(r#"{"a":1,"b":2,"c":3,"d":4}"#).unwrap();
+		apply_bytes(
+			&mut target,
+			br#"{"c":null,"e":5,"a":null,"b":6}"#,
+			&mut Scratch::default(),
+		)
+		.unwrap();
+		assert_eq!(serde_json::to_string(&target).unwrap(), r#"{"b":6,"d":4,"e":5}"#);
+	}
+
+	/// A patch walks the object once, however many members it deletes.
+	#[test]
+	fn a_patch_deletes_many_members_in_one_pass() {
+		const KEYS: usize = 200_000;
+		let mut target: Value = (0..KEYS).map(|n| (n.to_string(), Value::from(n))).collect();
+		let patch: Value = (1..KEYS).rev().map(|n| (n.to_string(), Value::Null)).collect();
+
+		apply_bytes(
+			&mut target,
+			serde_json::to_string(&patch).unwrap().as_bytes(),
+			&mut Scratch::default(),
+		)
+		.unwrap();
+		assert_eq!(target, json!({ "0": 0 }));
 	}
 }
