@@ -17,6 +17,8 @@ const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/
 /// Bytes fed every [`PACE`], which keeps [`CLIP`] near real time.
 const CHUNK: usize = 188 * 40;
 const PACE: Duration = Duration::from_millis(150);
+/// The part of [`CLIP`] that has its catalog and the start of the first of its two video groups.
+const HEAD: usize = 188 * 120;
 
 struct Relay {
 	url: String,
@@ -92,14 +94,25 @@ async fn assert_refused(child: Child, broadcast: &str) {
 	assert!(errors.lines().any(|line| line == verdict), "{errors}");
 }
 
-/// Import [`CLIP`] into `broadcast` at about real time, then end its input.
-async fn import(relay: &Relay, broadcast: &str, flags: &[&str]) -> Child {
+/// Import [`CLIP`] into `broadcast` at about real time, then end its input. Only [`HEAD`] is fed
+/// until `joined`.
+async fn import(
+	relay: &Relay,
+	broadcast: &str,
+	flags: &[&str],
+	joined: impl Future<Output = ()> + Send + 'static,
+) -> Child {
 	let args = [&["import"], flags, &["ts"]].concat();
 	let mut child = moq(relay, broadcast, &args).spawn().unwrap();
 	let mut stdin = child.stdin.take().unwrap();
 	tokio::spawn(async move {
+		let (head, rest) = CLIP.split_at(HEAD);
+		if stdin.write_all(head).await.is_err() {
+			return;
+		}
+		joined.await;
 		let mut pace = kio::clock::interval(PACE);
-		for chunk in CLIP.chunks(CHUNK) {
+		for chunk in rest.chunks(CHUNK) {
 			pace.tick().await;
 			if stdin.write_all(chunk).await.is_err() {
 				return;
@@ -138,7 +151,7 @@ async fn a_short_import_outside_the_grant_fails_naming_its_broadcast() {
 #[tokio::test]
 async fn an_import_inside_the_grant_exits_cleanly_at_eof() {
 	let relay = relay().await;
-	let child = import(&relay, "room/live.hang", &["--linger", "0s"]).await;
+	let child = import(&relay, "room/live.hang", &["--linger", "0s"], std::future::ready(())).await;
 	let (status, errors) = exited(child).await;
 	assert!(status.success(), "moq exited with {status}: {errors}");
 	assert!(!errors.contains("outside our"), "{errors}");
@@ -172,7 +185,8 @@ async fn warned(lines: &mut Lines<BufReader<ChildStderr>>) {
 }
 
 /// A viewer whose catalog solicits feedback at `viewers`, outside its grant, warns and still
-/// reads the broadcast to its end.
+/// reads the broadcast to its end. Most of [`CLIP`] is published after that warning, so a viewer
+/// that starts late still joins during the first group.
 async fn echo_warns(args: &[&str]) -> Vec<u8> {
 	let relay = relay().await;
 	let mut viewer = moq(&relay, "room/live.hang", args)
@@ -186,9 +200,14 @@ async fn echo_warns(args: &[&str]) -> Vec<u8> {
 		stdout.read_to_end(&mut output).await.unwrap();
 		output
 	});
-	let publisher = import(&relay, "room/live.hang", &["--echo-path", "../viewers"]).await;
+	let (join, joined) = tokio::sync::oneshot::channel::<()>();
+	let publisher = import(&relay, "room/live.hang", &["--echo-path", "../viewers"], async {
+		let _ = joined.await;
+	})
+	.await;
 
 	warned(&mut stderr).await;
+	let _ = join.send(());
 	let mut rest = String::new();
 	let status = kio::clock::timeout(TIMEOUT, async {
 		while let Some(line) = stderr.next_line().await.unwrap() {
@@ -207,7 +226,7 @@ async fn echo_warns(args: &[&str]) -> Vec<u8> {
 #[tokio::test]
 async fn an_export_whose_echo_is_outside_the_grant_warns_and_keeps_exporting() {
 	let output = echo_warns(&["export", "--echo", "alice", "ts"]).await;
-	// Most of a clip that arrives in real time, well past the warning at its catalog.
+	// Most of the clip, though little of it was published before the warning.
 	assert!(output.len() > CLIP.len() / 2, "exported only {} bytes", output.len());
 }
 
