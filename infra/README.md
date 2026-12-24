@@ -156,12 +156,13 @@ regenerates the repository metadata, signs it, and uploads the diff.
 
 PRs land through GitHub's merge queue, one at a time, squashed on `main` and
 as merge commits on `release`. Each
-`merge_group` build runs `just ci "$BASE"` against the group's base on the
-self-hosted `public` runners (labels `self-hosted` and `public`, with their
-local caches, `perf`, and `/dev/kvm`), without secrets beyond the read-only job
+`merge_group` build runs `just ci "$BASE"` against the group's base on
+self-hosted runners with local caches and `perf`: arm64 for `main` (label
+`public-linux-arm64`) and x86-64 for `release` (label `public`). It runs
+without secrets beyond the read-only job
 token (a `release` group's API diff lists release assets with it), and read-only
-(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). The
-`public` runner group admits only allowlisted workflows (kixel-ai/dotfiles
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Both
+runner groups admit only allowlisted workflows (kixel-ai/dotfiles
 `nixos/modules/ci-public-workflows.nix`), this repository's `queue-build.yml`
 at `refs/heads/main` among them, so no workflow outside that list, a fork's
 included, reaches them. The `main` and `release`

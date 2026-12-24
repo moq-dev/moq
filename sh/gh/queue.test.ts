@@ -21,7 +21,7 @@ assert.equal(
 // release rulesets require the `Merge queue / CI` context, which queue-pr.yml
 // reports (skipped) on release PRs (main lands via Kixel Queue with
 // `--candidate-check`) and the build below reports from the queue, on a
-// `public` runner, without secrets.
+// self-hosted runner, without secrets.
 const candidateRef = "refs/heads/quest-queue/main/candidate";
 const candidatePush = `github.event_name == 'push' && !github.event.deleted && github.ref == '${candidateRef}'`;
 const assertExactCandidateGuard = (
@@ -64,7 +64,7 @@ assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
-	"the `public` runner group admits this repository's queue-build.yml only at main",
+	"its runner groups admit this repository's queue-build.yml only at main",
 );
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
@@ -324,31 +324,25 @@ try {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the workflow the
-// `public` runner group admits for this repository. Only that call runs it, and it builds
-// only in the merge queue or Kixel Queue's main candidate, on a `public` runner,
-// read-only and without secrets.
+// queue-build.yml is the build queue.yml calls at main, the workflow its
+// runner groups admit for this repository. Only that call runs it, and it builds
+// only in the merge queue or Kixel Queue's main candidate, on a self-hosted
+// runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(build.jobs), ["build", "arm"]);
+assert.deepEqual(Object.keys(build.jobs), ["build"]);
 assert.equal(build.jobs.build.name, "CI");
 assert.equal(
 	build.jobs.build.if,
 	`github.repository == 'moq-dev/moq' && (github.event_name == 'merge_group' || (${candidatePush}))`,
 );
-assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
+// `main` builds on arm64. `release` ships x86-64 binaries and has no Nightly behind it, so it builds there.
+assert.deepEqual(build.jobs.build["runs-on"], [
+	"self-hosted",
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release' && 'public' || 'public-linux-arm64' }}",
+]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
-// The arm64 trial runs the same steps on main's candidate alone, and its failure must not fail the run.
-const { steps: armSteps, env: armEnv, ...arm } = build.jobs.arm;
-assert.deepEqual(armSteps, build.jobs.build.steps);
-assert.deepEqual(armEnv, build.jobs.build.env);
-assert.deepEqual(arm, {
-	name: "CI (arm64 trial)",
-	if: `github.repository == 'moq-dev/moq' && ${candidatePush}`,
-	"runs-on": ["self-hosted", "public-linux-arm64"],
-	"continue-on-error": true,
-	"timeout-minutes": 80,
-});
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
 assert.equal(
@@ -670,7 +664,9 @@ assert.deepEqual(
 // The queue's Rust modules overlap only when both are set: the lanes, and the jobs to run them.
 assert.equal(build.jobs.build.env.CHECK_PARALLEL_RUST, "1");
 assert.equal(build.jobs.build.env.CHECK_JOBS, "6");
-// Nightly runs the whole gate over every package on a GitHub-hosted runner.
+// Nightly runs the whole gate over every package on a GitHub-hosted runner, on
+// x86-64, which `main`'s arm64 queue never builds.
+assert.equal(nightly.jobs.gate["runs-on"], "ubuntu-24.04");
 // The exact command: `just gate -rs` would skip a module.
 assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
 // It reads the Rust cache only: a read-write build of every package overflows the runner's disk.

@@ -22,8 +22,8 @@ runs:
 
     # The runners in one self-hosted guest share its network, but each has a private
     # /tmp, where the test harness would keep its port reservations (test/README.md).
-    # They also share its 64 cores with the merge queue, which runs the same 24 tests
-    # at once (queue-build.yml).
+    # They also share its 64 cores with `release`'s merge queue, which runs the same
+    # 24 tests at once (queue-build.yml), and with other repositories' queues.
     - name: Share the host between self-hosted runners
       if: runner.environment == 'self-hosted'
       shell: bash

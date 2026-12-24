@@ -276,9 +276,8 @@ module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-
 module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
     tools='cargo bun uv' lane=rust parallel=relay_free compiles=check
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
-# real gate. Its formatter is absent where nixpkgs cannot build it (see
-# flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
-# queue then checks a formatter bump.
+# real gate. Every Linux dev shell carries its formatter (see flake.nix), so
+# flake.lock selects it and the queue checks a formatter bump.
 module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
 module go '^(sdk/|\.cargo/config\.toml$|go/|test/interop/clients/go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \

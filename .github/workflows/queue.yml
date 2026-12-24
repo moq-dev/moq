@@ -1,7 +1,7 @@
 name: Queue
 
 # GitHub's merge queue and Kixel Queue test each picked PR on top of its base,
-# `main` or `release`, on moq-dev's self-hosted `public` runners, and land
+# `main` or `release`, on moq-dev's self-hosted runners, and land
 # exactly the tree they tested. When a queue drops a PR, kixel-ai/quest's queue
 # watcher for that base runs the land fixer and re-enqueues it
 # (https://github.com/moq-dev/moq/blob/17a81d6c64/quest/m0/ci/land.md).
@@ -28,14 +28,14 @@ permissions:
 
 jobs:
   # The build, whose `Merge queue / CI` context both rulesets require, runs in
-  # queue-build.yml so the `public` runner group can admit that workflow by name; see that
+  # queue-build.yml so its runner groups can admit that workflow by name; see that
   # file. No job here needs a GitHub-hosted runner, so landing never waits on
   # one. It calls main's copy, not the merge group's or candidate's, since the
   # group admits that workflow only at refs/heads/main: a PR's edit to
   # queue-build.yml runs only after it lands.
   build:
     name: Merge queue
-    uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the only ref the `public` runner group admits for this repository's queue-build.yml
+    uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the only ref its runner groups admit for this repository's queue-build.yml
   nvidia:
     name: NVIDIA gate
     needs: build

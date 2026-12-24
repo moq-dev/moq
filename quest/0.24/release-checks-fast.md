@@ -28,7 +28,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `platform / Windows` | `windows-2022` | 47 | the Windows PC; shard |
 | `Tests (test route-sweep)`, `(test route-race)` | `ubuntu-24.04-arm` | 30, 25 | shard by seed range |
 | `moq-cli / release / Build macOS tarball` | `macos-latest` | 30 | the dry run ships nothing, so it may read `mbx` |
-| `Gate` | `ubuntu-24.04-arm` | 26 | task-cache hits for an unchanged tree; shard what misses |
+| `Gate` | `ubuntu-24.04` | 64 ([2026-12-24](https://github.com/moq-dev/moq/actions/runs/51600869660)) | task-cache hits for an unchanged tree; shard what misses |
 | `moq-cli / release / Build Windows zip` | `windows-latest` | 25 | the Windows PC, with `mbx` |
 | `libmoq / Build (aarch64-apple-darwin)` | `macos-latest` | 24 | `mbx` |
 | `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; the Python repeats wait for [ffi-exporter](/quest/0.23/ffi-exporter.md) |
