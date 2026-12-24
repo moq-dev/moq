@@ -39,7 +39,7 @@ async fn snapshot(format: SubscribeFormat, mixed: bool, name: Option<&str>) -> a
 		.unwrap();
 	let args = SubscribeArgs {
 		format,
-		max_delay: Duration::ZERO,
+		max_delay: None,
 		delay: None,
 		follow: Duration::ZERO,
 		stitch: false,
@@ -191,7 +191,7 @@ async fn ts_reaches_stdout_as_it_is_released() {
 				.unwrap();
 			let args = SubscribeArgs {
 				format: SubscribeFormat::Ts,
-				max_delay: Duration::ZERO,
+				max_delay: None,
 				delay: Some(Duration::from_secs(1)),
 				follow: Duration::ZERO,
 				stitch: false,
@@ -229,5 +229,167 @@ async fn ts_reaches_stdout_as_it_is_released() {
 				"PCR at {asserted:.3} s reached the pipe {error:.3} ms off it, passthrough {passthrough}"
 			);
 		}
+	}
+}
+
+/// Frames in each two-second group.
+const GOP: u64 = 4;
+
+/// Frame `index` of an H.264 track, whose slice names it.
+fn numbered(index: u64) -> moq_mux::container::Frame {
+	let keyframe = index.is_multiple_of(GOP);
+	let mut payload = Vec::new();
+	if keyframe {
+		payload.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xde, 0xad, 0xbe, 0xef]);
+		payload.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+	}
+	payload.extend_from_slice(&[0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, 0x88]);
+	payload.extend_from_slice(format!("#{index:06}#").as_bytes());
+	let timestamp = moq_net::Timestamp::from_millis(index * 2000 / GOP).unwrap();
+	moq_mux::container::Frame::new(timestamp, payload).with_keyframe(keyframe)
+}
+
+/// The frames named in `bytes`, in order.
+fn named(bytes: &[u8]) -> Vec<u64> {
+	(bytes.windows(8))
+		.filter(|w| w[0] == b'#' && w[7] == b'#' && w[1..7].iter().all(u8::is_ascii_digit))
+		.map(|w| std::str::from_utf8(&w[1..7]).unwrap().parse().unwrap())
+		.collect()
+}
+
+type Media = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, VideoConfig>;
+
+/// A broadcast of one H.264 track, whose groups are kept for `max_age`.
+fn numbered_track(
+	broadcast: &moq_net::broadcast::Producer,
+	max_age: Option<Duration>,
+) -> (catalog::Producer<()>, Media) {
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0xc0,
+		level: 0x1f,
+		in_band: true,
+	});
+	config.coded_width = Some(320);
+	config.coded_height = Some(240);
+	config.framerate = Some(2.0);
+	let catalog = catalog::Producer::<()>::new(&mut broadcast.clone(), Default::default()).unwrap();
+	let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_max_age(max_age);
+	let track = broadcast.create_track("video", info).unwrap();
+	let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+	let media = catalog.video(track, wire, config).unwrap();
+	(catalog, media)
+}
+
+/// The frames `moq export <args>` writes of the broadcast at `path`.
+async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str]) -> Vec<u64> {
+	use crate::args::{Command, Invocation};
+
+	let dir = tempfile::tempdir().unwrap();
+	let output = dir.path().join("out.mp4");
+	let mut argv = vec!["moq", "export", "--broadcast", path];
+	argv.extend_from_slice(args);
+	if args[0] == "mp4" {
+		argv.extend(["--output", output.to_str().unwrap()]);
+	}
+	let invocation = Invocation::try_parse_from(argv).unwrap();
+	let Command::Export(export) = &invocation.stages[0] else {
+		panic!("expected export")
+	};
+	let sink = export.sink.container().unwrap();
+	let args = sink.subscribe(export.catalog_format, export.select.clone());
+	let consumer = origin.consume();
+	let resolved = (consumer.follow(path, None).unwrap().available().await)
+		.unwrap()
+		.unwrap();
+	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
+	let mut written = Vec::new();
+	match subscribe.args.format {
+		SubscribeFormat::Fmp4 => subscribe.write_fmp4(&mut written).await.unwrap(),
+		SubscribeFormat::H264 => subscribe.write_h264(&mut written).await.unwrap(),
+		_ => {
+			subscribe.run().await.unwrap();
+			written = std::fs::read(output).unwrap();
+		}
+	}
+	named(&written)
+}
+
+/// An export reads a whole recording however long its server has been up, although every group but
+/// the newest was superseded as the server opened the track. `--max-delay` still joins live.
+#[tokio::test(start_paused = true)]
+async fn an_export_reads_a_recording_from_the_start() {
+	// Longer than the 30 s a media track is kept by default.
+	const FRAMES: u64 = 40 * GOP;
+
+	let dir = tempfile::tempdir().unwrap();
+	let store = url::Url::from_directory_path(dir.path()).unwrap();
+	let source = moq_net::broadcast::Info::new().produce();
+	let (mut catalog, mut media) = numbered_track(&source, None);
+	for index in 0..FRAMES {
+		media.write(numbered(index)).unwrap();
+	}
+	let _media = media.finish().unwrap();
+	catalog.finish().unwrap();
+	let (object_store, root) = object_store::parse_url(&store).unwrap();
+	let object_store: std::sync::Arc<dyn object_store::ObjectStore> = object_store.into();
+	let object_store = moq_archive::Store::new(object_store, root);
+	let recording = moq_archive::Producer::new(object_store, source.consume(), Default::default()).run();
+	let end = async {
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		source.close();
+	};
+	let (recorded, ()) = tokio::join!(recording, end);
+	recorded.unwrap();
+
+	let origin = moq_tokio::origin::spawn();
+	let args = crate::archive::ImportArgs { store, refresh: None };
+	let import = crate::archive::import(origin.clone(), "vod".into(), args, moq_net::Identity::random());
+	let import = tokio::spawn(import);
+	let whole: Vec<u64> = (0..FRAMES).collect();
+	for uptime in [0, 1, 35, 3600] {
+		kio::clock::sleep(Duration::from_secs(uptime)).await;
+		for format in ["fmp4", "mp4", "h264"] {
+			let read = exported(&origin, "vod", &[format]).await;
+			assert_eq!(read, whole, "{format}, {uptime} s later");
+			let live = exported(&origin, "vod", &[format, "--max-delay", "500ms"]).await;
+			assert_eq!(
+				live,
+				whole[whole.len() - GOP as usize..],
+				"{format} live, {uptime} s later"
+			);
+		}
+	}
+	import.abort();
+}
+
+/// An export of a live broadcast starts at the oldest group held and catches up to the live edge.
+/// `--max-delay` still joins at the live edge.
+#[tokio::test(start_paused = true)]
+async fn an_export_records_a_live_broadcast_from_the_oldest_group() {
+	const JOINED: u64 = 10 * GOP;
+	const FRAMES: u64 = 15 * GOP;
+
+	for (args, start) in [(&["fmp4"][..], 0), (&["fmp4", "--max-delay", "500ms"], JOINED - GOP)] {
+		let origin = moq_tokio::origin::spawn();
+		let route = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let (mut catalog, mut media) = numbered_track(route.broadcast(), Some(hang::container::MAX_AGE));
+		route.announce().unwrap();
+		let interval = Duration::from_millis(2000 / GOP);
+		for index in 0..JOINED {
+			media.write(numbered(index)).unwrap();
+			kio::clock::sleep(interval).await;
+		}
+		let rest = async {
+			for index in JOINED..FRAMES {
+				kio::clock::sleep(interval).await;
+				media.write(numbered(index)).unwrap();
+			}
+			catalog.finish().unwrap();
+			// Held so the finished track stays servable.
+			media.finish().unwrap()
+		};
+		let (read, _media) = tokio::join!(exported(&origin, "live", args), rest);
+		assert_eq!(read, (start..FRAMES).collect::<Vec<_>>(), "{args:?}");
 	}
 }

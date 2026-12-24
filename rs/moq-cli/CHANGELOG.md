@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start by default: a whole recording, however long its server has been up, or a live broadcast from the oldest group still held. Pass `--max-delay 500ms` for the previous default, a live join that skips stale groups.
 - The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.
 
 ### Fixed

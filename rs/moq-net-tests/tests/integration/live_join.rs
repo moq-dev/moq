@@ -124,7 +124,7 @@ async fn watch(
 	source: Source,
 	broadcast: broadcast::Consumer,
 	format: Format,
-	max: Duration,
+	max: Option<Duration>,
 	seconds: u64,
 ) -> Vec<u64> {
 	let catalog: catalog::Consumer = source.catalog(CatalogFormat::Hang).await.unwrap();
@@ -146,7 +146,7 @@ async fn watch(
 		Format::Flv => read!(flv::Export::new(source, catalog).with_delay(delay)),
 		Format::Player | Format::Patient => {
 			let min = match format {
-				Format::Patient => Duration::from_millis(200),
+				Format::Patient => Some(Duration::from_millis(200)),
 				_ => max,
 			};
 			#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
@@ -169,7 +169,7 @@ async fn watch(
 async fn sweep(
 	version: &'static str,
 	format: Format,
-	max: Duration,
+	max: Option<Duration>,
 	bottleneck: (u64, Duration),
 	seconds: u64,
 ) -> Vec<(u64, Vec<u64>)> {
@@ -216,7 +216,7 @@ fn jumps(read: &[u64]) -> Vec<[u64; 2]> {
 /// link quick enough to carry the group it joined on before that expires.
 async fn plays_whole_groups(version: &'static str, format: Format, max: Duration) {
 	let link = (6 * BITRATE, Duration::from_millis(100));
-	for (joined, read) in sweep(version, format, max, link, 3).await {
+	for (joined, read) in sweep(version, format, Some(max), link, 3).await {
 		assert!(
 			read.first().is_some_and(|first| first.is_multiple_of(GOP)) && jumps(&read).is_empty(),
 			"joined {joined} ms into a group: {:?}, jumps {:?}",
@@ -232,7 +232,7 @@ async fn plays_whole_groups(version: &'static str, format: Format, max: Duration
 async fn catches_up_once(format: Format, max: Duration) {
 	const SECONDS: u64 = 5;
 	let link = (BITRATE * 6 / 5, Duration::from_secs(1));
-	for (joined, read) in sweep("moq-lite-07", format, max, link, SECONDS).await {
+	for (joined, read) in sweep("moq-lite-07", format, Some(max), link, SECONDS).await {
 		let (jumps, last) = (jumps(&read), read.last().copied().unwrap_or_default());
 		assert!(
 			read.first().is_some_and(|first| first.is_multiple_of(GOP))
@@ -240,6 +240,28 @@ async fn catches_up_once(format: Format, max: Duration) {
 				&& jumps.iter().all(|[_, next]| next.is_multiple_of(GOP)),
 			"joined {joined} ms into a group: {:?}, jumps {jumps:?}",
 			read.first()
+		);
+		// An fmp4 fragment is a whole group.
+		let live = (8 + SECONDS) * RATE + joined * RATE / 1000;
+		assert!(
+			last + GOP + RATE >= live,
+			"joined {joined} ms into a group: {last} at {live}"
+		);
+	}
+}
+
+/// Without a max delay, every viewer is handed the broadcast from its first frame with nothing
+/// missing, and catches up with the live edge.
+async fn reads_from_the_start(version: &'static str, format: Format) {
+	const SECONDS: u64 = 5;
+	let link = (6 * BITRATE, Duration::from_millis(100));
+	for (joined, read) in sweep(version, format, None, link, SECONDS).await {
+		let last = read.last().copied().unwrap_or_default();
+		assert!(
+			read.first() == Some(&0) && jumps(&read).is_empty(),
+			"joined {joined} ms into a group: {:?}, jumps {:?}",
+			read.first(),
+			jumps(&read)
 		);
 		// An fmp4 fragment is a whole group.
 		let live = (8 + SECONDS) * RATE + joined * RATE / 1000;
@@ -273,6 +295,9 @@ joins! {
 	patient_player_reaching_back: plays_whole_groups("moq-lite-07", Format::Patient, LONG);
 	player: plays_whole_groups("moq-lite-07", Format::Player, SHORT);
 	older_wire: plays_whole_groups("moq-lite-06", Format::Fmp4, SHORT);
+	fmp4_from_the_start: reads_from_the_start("moq-lite-07", Format::Fmp4);
+	h264_from_the_start: reads_from_the_start("moq-lite-07", Format::H264);
+	older_wire_from_the_start: reads_from_the_start("moq-lite-06", Format::Fmp4);
 	congested_fmp4: catches_up_once(Format::Fmp4, SHORT);
 	congested_player: catches_up_once(Format::Player, SHORT);
 }

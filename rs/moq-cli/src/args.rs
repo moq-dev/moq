@@ -1318,7 +1318,7 @@ impl ExportSink {
 	pub fn container(&self) -> Option<ContainerSink> {
 		let container = |format, container: &Container| ContainerSink {
 			format,
-			max_delay: container.max_delay.into(),
+			max_delay: container.max_delay.map(Into::into),
 			delay: None,
 			follow: Duration::ZERO,
 			stitch: false,
@@ -1331,7 +1331,7 @@ impl ExportSink {
 		};
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
-			max_delay: Duration::ZERO,
+			max_delay: None,
 			delay: args.delay.map(Into::into),
 			follow: Duration::ZERO,
 			stitch: false,
@@ -1358,7 +1358,7 @@ impl ExportSink {
 			},
 			Self::Ts(args) => ContainerSink {
 				format: SubscribeFormat::Ts,
-				max_delay: Duration::ZERO,
+				max_delay: None,
 				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
 				stitch: args.stitch,
@@ -1384,8 +1384,9 @@ impl ExportSink {
 /// A container sink's format and the options that apply to it.
 pub struct ContainerSink {
 	pub format: SubscribeFormat,
-	/// The staleness budget (`--max-delay`) of a format without a release delay.
-	pub max_delay: Duration,
+	/// The staleness budget (`--max-delay`) of a format without a release delay, or `None` to read
+	/// from the start.
+	pub max_delay: Option<Duration>,
 	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`), or `None` to size it from
 	/// the source.
 	pub delay: Option<Duration>,
@@ -1404,13 +1405,40 @@ pub struct ContainerSink {
 	pub rtp: Option<crate::subscribe::RtpArgs>,
 }
 
-/// Staleness options for stdout sinks without a fixed release delay.
+impl ContainerSink {
+	/// The export settings of this sink, reading `catalog` narrowed by `select`.
+	pub fn subscribe(
+		self,
+		catalog: Option<CatalogFormatArg>,
+		select: crate::subscribe::SelectArgs,
+	) -> crate::subscribe::SubscribeArgs {
+		crate::subscribe::SubscribeArgs {
+			format: self.format,
+			max_delay: self.max_delay,
+			delay: self.delay,
+			follow: self.follow,
+			stitch: self.stitch,
+			fragment_duration: self.fragment_duration,
+			mux_rate: self.mux_rate,
+			tracks: self.tracks,
+			passthrough: self.passthrough,
+			rtp: self.rtp,
+			output: self.output,
+			catalog,
+			select,
+		}
+	}
+}
+
+/// Staleness options for the sinks without a fixed release delay.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Container {
-	/// How far a group may fall behind the live edge before it is skipped (e.g. `500ms`, `1s`).
-	#[usage(long, default = "500ms")]
-	pub max_delay: moq_tokio::cli::Duration,
+	/// Join live instead, skipping a group once it falls this far behind the live edge (e.g. `500ms`,
+	/// `1s`). Omit it to read from the start: a whole recording, or a live broadcast from the oldest
+	/// group still held. Either way it reads the tracks the latest catalog lists.
+	#[usage(long)]
+	pub max_delay: Option<moq_tokio::cli::Duration>,
 
 	/// The released spelling of [`Self::max_delay`].
 	#[usage(long = "max-age", hide = true)]
@@ -3207,10 +3235,10 @@ mod tests {
 		};
 
 		for format in ["fmp4", "h264", "h265"] {
-			assert_eq!(stdout(&[format]), (Duration::from_millis(500), None), "{format}");
+			assert_eq!(stdout(&[format]), (None, None), "{format} reads from the start");
 			assert_eq!(
 				stdout(&[format, "--max-delay", "2s"]),
-				(Duration::from_secs(2), None),
+				(Some(Duration::from_secs(2)), None),
 				"{format}"
 			);
 			let Err(err) = export(&[format, "--max-age", "2s"]) else {

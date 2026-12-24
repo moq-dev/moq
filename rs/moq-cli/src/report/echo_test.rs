@@ -42,7 +42,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 
 	let args = SubscribeArgs {
 		format: SubscribeFormat::Ts,
-		max_delay: Duration::ZERO,
+		max_delay: None,
 		delay: Some(Duration::from_secs(4)),
 		follow: Duration::ZERO,
 		stitch: false,

@@ -2,6 +2,17 @@
 
 How to update your invocation and config for each breaking change, newest first.
 
+## 0.22.8 -> 0.22.9
+
+### `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start ([#13631](https://github.com/moq-dev/moq/pull/13631))
+
+Without `--max-delay`, they now write a whole recording, or a live broadcast from the oldest group still held, instead of joining live and skipping what fell 500 ms behind.
+For a live view, such as piping into a player, pass the old default:
+
+```bash
+moq export fmp4 --max-delay 500ms ...
+```
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

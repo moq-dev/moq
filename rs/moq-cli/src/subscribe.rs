@@ -205,8 +205,8 @@ pub struct SubscribeArgs {
 	pub format: SubscribeFormat,
 
 	/// How far playback may drift from the live edge before skipping groups, for a format without a
-	/// release delay.
-	pub max_delay: Duration,
+	/// release delay, or `None` to read from the start, bounded only by the track's own max age.
+	pub max_delay: Option<Duration>,
 
 	/// How far behind the source TS, FLV and MKV run (`--delay`), or `None` to size it from the
 	/// source.
@@ -639,19 +639,17 @@ impl Subscribe {
 	/// Write the broadcast until it ends.
 	pub async fn run(self) -> anyhow::Result<()> {
 		match self.args.format {
-			SubscribeFormat::Fmp4 => self.run_fmp4().await,
+			SubscribeFormat::Fmp4 => self.write_fmp4(tokio::io::stdout()).await,
 			SubscribeFormat::Mp4 => self.run_mp4().await,
 			SubscribeFormat::Mkv => self.run_mkv().await,
-			SubscribeFormat::H264 => self.run_h264().await,
-			SubscribeFormat::H265 => self.run_h265().await,
+			SubscribeFormat::H264 => self.write_h264(tokio::io::stdout()).await,
+			SubscribeFormat::H265 => self.write_h265(tokio::io::stdout()).await,
 			SubscribeFormat::Ts => self.run_ts().await,
 			SubscribeFormat::Flv => self.run_flv().await,
 		}
 	}
 
-	async fn run_fmp4(self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
-
+	async fn write_fmp4(self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		// Fmp4 builds the merged init segment from the first catalog snapshot, then
 		// yields moof+mdat fragments in timestamp order across tracks.
 		let stream = self.stream().await?;
@@ -756,9 +754,7 @@ impl Subscribe {
 		Ok(())
 	}
 
-	async fn run_h264(self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
-
+	async fn write_h264(self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		let stream = self.stream().await?;
 		let mut h264 = moq_mux::codec::h264::Export::new(self.source, stream)
 			.with_delay(Delay::default().with_max(self.args.max_delay));
@@ -771,9 +767,7 @@ impl Subscribe {
 		Ok(())
 	}
 
-	async fn run_h265(self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
-
+	async fn write_h265(self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		let stream = self.stream().await?;
 		let mut h265 = moq_mux::codec::h265::Export::new(self.source, stream)
 			.with_delay(Delay::default().with_max(self.args.max_delay));

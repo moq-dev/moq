@@ -1265,24 +1265,10 @@ fn spawn_export(
 			Some(_) => (&mut finishing.tasks, finishing.finish.clone()),
 			None => (tasks, CancellationToken::new()),
 		};
-		let args = SubscribeArgs {
-			format: container.format,
-			max_delay: container.max_delay,
-			delay: container.delay,
-			follow: container.follow,
-			stitch: container.stitch,
-			fragment_duration: container.fragment_duration,
-			mux_rate: container.mux_rate,
-			tracks: container.tracks,
-			passthrough: container.passthrough,
-			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
-				ssrc: Some(rtp.ssrc.unwrap_or_else(|| default_ssrc(target.url.as_ref(), &name))),
-				..rtp
-			}),
-			output: container.output,
-			catalog: export.catalog_format,
-			select: export.select,
-		};
+		let mut args = container.subscribe(export.catalog_format, export.select);
+		if let Some(rtp) = &mut args.rtp {
+			rtp.ssrc.get_or_insert_with(|| default_ssrc(target.url.as_ref(), &name));
+		}
 		let consumer = origin.consume();
 		let echo = export.echo.map(|name| report::EchoTarget {
 			origin: origin.clone(),
