@@ -31,5 +31,5 @@ Public API: none. Wire: existing `av01` codec signaling.
 
 ## Related
 
-- [GPU CI](/quest/m3/gpu-ci.md) - current NVIDIA runner is an RTX 3070 Ti without AV1 NVENC
+- [GPU CI](/quest/0.24/gpu-ci.md) - current NVIDIA runner is an RTX 3070 Ti without AV1 NVENC
 - [#12147](https://github.com/moq-dev/moq/issues/12147) - epic closes once NVENC AV1 lands too

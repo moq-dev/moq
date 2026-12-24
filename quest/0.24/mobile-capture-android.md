@@ -15,6 +15,10 @@ This is the Android SDK's media path, not a Rust-only extra. Frames cross `moq-f
 copies. Rust-native consumers benefit too (the same gap that made `iroh-live`
 reimplement the native layer).
 
+Closed draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) has a
+Camera2 and MediaCodec surface path to start from. It was closed on 2026-12-23,
+untested on a phone and with an unresolved deadlock flushing four pictures.
+
 The current MediaCodec encoder converts every input to I420 and queues an
 NV12 byte buffer. Its native surface input is part of this quest. The
 decoder's `HardwareBuffer` output does not provide that input path. Extend the

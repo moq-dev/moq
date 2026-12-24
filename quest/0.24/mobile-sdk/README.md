@@ -21,4 +21,4 @@ Public API: additive (`rs/moq-watch`, `rs/moq-publish`, `moq-ffi` watch/publish/
 
 ## Related
 
-- [Mobile completion](/quest/m3/mobile-completion.md) - verifies the underlying Rust capture and codec path on iOS and Android
+- [Mobile completion](/quest/0.24/mobile-completion.md) - verifies the underlying Rust capture and codec path on iOS and Android

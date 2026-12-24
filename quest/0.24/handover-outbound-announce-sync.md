@@ -23,4 +23,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Connection credential switch](/quest/m3/connection-credential-switch.md) - relies on zero publish-only presence flaps across handovers
+- [Connection credential switch](/quest/0.24/connection-credential-switch.md) - relies on zero publish-only presence flaps across handovers

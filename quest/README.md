@@ -68,14 +68,9 @@ order, digits before letters), so finished version directories retire with
   cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
   before retiring the finished cut).
 
-Empty `m0`, `m1`, and `m2` are retired; legacy `m3` (parked and blocked on
-`resplit-milestones` so `quest-run` never starts unclassified legacy quests),
-`m4`, and `m5` are being drained and retired by
-[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) (decoupled
-from the post-publication `0.22.0` cut PR
-[moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), which skips the
-legacy re-split). Place every new quest directly in the versioned milestones
-above. Every quest is clamped by both release compatibility (per
+Legacy `m3` is parked with two leftovers until
+[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) retires it.
+Place every new quest directly in the versioned milestones above. Every quest is clamped by both release compatibility (per
 [Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
 require a quest in a later milestone). The
 [cycle cut](/quest/0.24/cycle-cut.md) holds the standing breaking-cut procedure

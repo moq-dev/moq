@@ -16,4 +16,4 @@ Public API: none. Wire: none.
 - [Android screen capture](/quest/0.24/android-screen-capture.md) - future on-device `MediaProjection` tests riding on this harness
 - [Android capture rotation](/quest/0.24/android-capture-rotation.md) - future on-device orientation checks riding on this harness
 - [Turnkey mobile SDK](/quest/0.24/mobile-sdk/README.md) - future Android watch/publish end-to-end tests riding on this harness
-- [Mobile completion](/quest/m3/mobile-completion.md) - end-to-end iOS and Android verification
+- [Mobile completion](/quest/0.24/mobile-completion.md) - end-to-end iOS and Android verification

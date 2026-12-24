@@ -20,4 +20,4 @@ Public API: possibly a CUDA-array frame variant in moq-video's GPU frame types. 
 
 ## Related
 
-- [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA host this would validate on once its driver is new enough
+- [GPU CI](/quest/0.24/gpu-ci.md) - the NVIDIA host this would validate on once its driver is new enough

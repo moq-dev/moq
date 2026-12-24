@@ -1194,7 +1194,7 @@ export class Reload {
 	 * End `draining` once it carries nothing and `successor`, which serves now, has delivered its
 	 * initial announcements: every reader has moved, and nothing unsubscribed reads as ended. Its
 	 * handover window still bounds the wait, and is all that ends one which announced a broadcast
-	 * (quest/0.22.x/handover-outbound-announce-sync.md).
+	 * (quest/0.24/handover-outbound-announce-sync.md).
 	 */
 	#retireSynced(draining: Draining, successor: Opened): void {
 		draining.unsettle?.();
@@ -1398,7 +1398,7 @@ export class Reload {
 	 *
 	 * @internal
 	 */
-	// quest/m3/connection-credential-switch.md calls it.
+	// quest/0.24/connection-credential-switch.md calls it.
 	// fallow-ignore-next-line unused-class-member
 	handover(): void {
 		if (this.#closed.peek() !== undefined) return;

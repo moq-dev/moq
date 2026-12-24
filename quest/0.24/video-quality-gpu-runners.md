@@ -6,7 +6,7 @@
 Lake, AMD RX 9070) each host a self-hosted moq-dev/moq runner. Each runner is
 labeled by its GPUs and has the device nodes and driver libraries the
 encoders need. `nixos` (RTX 3070 Ti) gets its GPU for the merge queue through
-[GPU CI](/quest/m3/gpu-ci.md)'s `public-nvidia` class, which admits only
+[GPU CI](/quest/0.24/gpu-ci.md)'s `public-nvidia` class, which admits only
 allowlisted `@refs/heads/main` workflows; its nightly row runs there by
 allowlisting the video-quality workflow beside the queue's (dotfiles'
 `nixos/modules/ci-nvidia-workflows.nix`), since GPU CI rejected a second,
@@ -16,7 +16,7 @@ This is host setup outside this repository. Check it with
 `gh api orgs/moq-dev/actions/runner-groups/<id>/runners` for the restricted
 group, which should list both runners online with their labels, and with
 dotfiles' `ci-nvidia-workflows.nix` allowlisting the video-quality workflow.
-Delete this quest once both hold; [the hardware rows](/quest/m3/video-quality/hardware.md)
+Delete this quest once both hold; [the hardware rows](/quest/0.24/video-quality-hardware.md)
 verify the first nightly run on all three hosts.
 
 ## Plan

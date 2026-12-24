@@ -412,7 +412,7 @@ test("an idle predecessor lasts its window where the version marks no initial se
 });
 
 // Nothing says yet when the successor has announced what the predecessor did
-// (quest/0.22.x/handover-outbound-announce-sync.md), so the predecessor lasts its window.
+// (quest/0.24/handover-outbound-announce-sync.md), so the predecessor lasts its window.
 for (const [version, protocol] of [
 	[Lite.ALPN_07, Lite.ALPN_07],
 	[Lite.ALPN_05, Lite.ALPN_05],

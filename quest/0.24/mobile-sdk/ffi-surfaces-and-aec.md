@@ -12,10 +12,6 @@
 
 Public API: additive types and methods in `moq-ffi` and all language bindings. Wire: none.
 
-## Waiting
+## Required
 
-- moq-dev/moq: [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) merges Android MediaCodec Surface input in `moq-video`. Check: PR #10868 is merged.
-
-## Related
-
-- [Android capture](/quest/m3/mobile-capture-android.md) - introduces the underlying Android `Surface` encoder path
+- [Android capture](/quest/0.24/mobile-capture-android.md) - introduces the underlying Android `Surface` encoder path

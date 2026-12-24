@@ -63,7 +63,7 @@ before shipping.
 - Decided 2026-11-15 (maintainer, /quest-complete): ✅ (a) a sandboxed runner
   container on the CI host, like `nixos`'s existing runner containers, with
   the NVIDIA device nodes and the host driver's libraries bound in, as
-  [GPU runners](/quest/m3/video-quality/gpu-runners.md) plans for the quality
+  [GPU runners](/quest/0.24/video-quality-gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
   conflicts with the CI epic's choice of kernel
   sandboxing over a VM). The container-over-VM choice still holds; the
@@ -139,4 +139,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Video hardware validation](/quest/parked/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow
+- [Video quality hardware rows](/quest/0.24/video-quality-hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/0.24/video-quality-gpu-runners.md) allowlists the video-quality workflow

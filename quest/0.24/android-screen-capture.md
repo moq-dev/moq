@@ -6,7 +6,7 @@ Android apps using `moq-ffi` and the Kotlin SDK can capture the device screen vi
 
 ## Plan
 
-Split out of the Android capture work after draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) scoped itself to `rs/moq-video`'s Rust Camera2 and MediaCodec surface input (deleting `quest/m3/mobile-capture-android.md` when it merges).
+Split out of the Android capture work after draft [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) scoped itself to `rs/moq-video`'s Rust Camera2 and MediaCodec surface input.
 
 Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10900](https://github.com/moq-dev/moq/issues/10900)): ✅ Rust creates the `AImageReader` and hands Kotlin its window as an `android.view.Surface` (rejected: Kotlin passing each `HardwareBuffer` into Rust over JNI, one JNI call per frame).
 
@@ -17,9 +17,9 @@ Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10900](https://g
 
 Public API: additive capture handle and surface plumbing in `moq-video`, `moq-ffi`, and language wrappers. Wire: none.
 
-## Waiting
+## Required
 
-- moq-dev/moq: [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) merges the Rust MediaCodec surface input and Android Camera2 foundation. Check: PR #10868 is merged.
+- [Android capture](/quest/0.24/mobile-capture-android.md) - the MediaCodec surface input and Camera2 foundation this builds on
 
 ## Closes
 

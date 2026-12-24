@@ -819,7 +819,7 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 	/// [`Backoff::healthy`] waits out the backoff's next delay, so repeated calls cannot spin-dial.
 	#[cfg_attr(
 		not(test),
-		expect(dead_code, reason = "quest/m3/connection-credential-switch.md calls it")
+		expect(dead_code, reason = "quest/0.24/connection-credential-switch.md calls it")
 	)]
 	pub(crate) fn handover(&mut self) {
 		self.core.handover();
@@ -1168,7 +1168,7 @@ where
 	/// Hand the live session over to a successor; see [`Reconnect::handover`].
 	#[cfg_attr(
 		not(any(test, feature = "test-support")),
-		expect(dead_code, reason = "quest/m3/connection-credential-switch.md calls it")
+		expect(dead_code, reason = "quest/0.24/connection-credential-switch.md calls it")
 	)]
 	fn handover(&mut self) {
 		// Connecting once, there is no successor to dial.

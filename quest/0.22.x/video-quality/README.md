@@ -6,9 +6,12 @@ A nightly harness runs a golden corpus through moq-video and moq-transcode
 on every encoder backend we have hardware for. It scores each output frame
 with VMAF against the source and turns the nightly red when a row's quality
 drops or a GoP boundary visibly pops. Its rows include on-demand starts and
-fetch-encoded groups. (`moq-cade`'s encoding fix is tracked separately as a
-follow-up in [video-quality-moq-cade](/quest/0.24/video-quality-moq-cade.md) so
-this epic does not wait on `0.24/cade/libretro.md`.)
+fetch-encoded groups.
+
+Follow-ups in `0.24`, so this epic does not wait on their prerequisites:
+[hardware rows](/quest/0.24/video-quality-hardware.md) with their
+[GPU runners](/quest/0.24/video-quality-gpu-runners.md), and
+[moq-cade's encoding fix](/quest/0.24/video-quality-moq-cade.md).
 
 Today nothing measures encoded quality: the only check is a manual PSNR/SSIM
 recipe in `rs/moq-video/examples/encode-presets.rs`. moq-cade's (formerly moq-boy) encoding looks

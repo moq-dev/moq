@@ -191,7 +191,7 @@ and every other run reads, including a dispatch on any branch and every
 store and needs no key.
 
 Nothing here reads the old `mbx-moq-dev` bucket or the `MBX_B2_*` secrets;
-[retire-infra-nix](../quest/0.22.0/ci/retire-infra-nix.md) deletes them.
+[retire-infra-nix](../quest/0.24/retire-infra-nix.md) deletes them.
 
 ## Rotating the signing key
 

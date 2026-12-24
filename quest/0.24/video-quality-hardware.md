@@ -11,9 +11,16 @@ prints the same table locally on any GPU host.
 
 ## Plan
 
-Decisions are recorded in the [epic](/quest/m3/video-quality/README.md):
-every row gets floors, and an offline host fails its job. Local runs write
-their table to `.tmp/` and upload nothing.
+Decided 2026-10-28 (maintainer): every row gets floors, and an offline host
+fails its job (rejected: report only; tolerating an offline host). Local runs
+write their table to `.tmp/` and upload nothing. The
+[harness](/test/video-quality/README.md) defines the scores and the pop metric.
+
+| Host | GPUs | Backends |
+| --- | --- | --- |
+| `nixos` | RTX 3070 Ti | NVENC (Ampere) |
+| `nixos2` | RTX 2070, Intel UHD 630 | NVENC (Turing), VA-API (Coffee Lake) |
+| maintainer desktop | Intel Arrow Lake iGPU, AMD RX 9070 | VA-API (Arrow Lake, RADV) |
 
 - Key a row by host, GPU lane, backend, clip, and rung, and record the device
   and driver version in the report rather than in the key. The GPU lane is a
@@ -39,5 +46,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA driver setup on `nixos`; its `public-nvidia` runner runs this nightly's `nixos` row once GPU runners (below) allowlists the video-quality workflow
-- [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners, and the `public-nvidia` allowlist for `nixos`; this quest verifies the first hardware nightly on all three
+- [GPU CI](/quest/0.24/gpu-ci.md) - the NVIDIA driver setup on `nixos`; its `public-nvidia` runner runs this nightly's `nixos` row once GPU runners (below) allowlists the video-quality workflow
+- [GPU runners](/quest/0.24/video-quality-gpu-runners.md) - `nixos2` and the desktop host runners, and the `public-nvidia` allowlist for `nixos`; this quest verifies the first hardware nightly on all three

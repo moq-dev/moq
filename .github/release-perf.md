@@ -60,7 +60,7 @@ The `0.22.0` cut `925010b252` against the release it replaced, `d9b8f66b6c`.
   grows with workers. On 32 cores it read +8.7% and +18.8%. Here, with 64
   shared-runtime workers, it is far larger. `main` and `release` still carry
   it (they are at parity above). The
-  [track-lock quest](/quest/0.22.x/relay-track-lock.md) owns it.
+  [track-lock quest](/quest/0.24/relay-track-lock.md) owns it.
 - Nightly [45242597151](https://github.com/moq-dev/moq/actions/runs/45242597151)
   (`628ff8199` to `b29b90be2`): the 11 Rust export regressions (+12 to 28.5%)
   come from [moq-dev/moq#9089](https://github.com/moq-dev/moq/pull/9089). It
@@ -107,7 +107,7 @@ redesigning it.
 - **Accidental cost, deferred.** The shared setup and lock-pass wins found
   while measuring (coalescing `TrackRun::poll_track`'s passes, registering drop
   and miss state lazily, and counting admission once at setup) belong to
-  [the track-lock quest](/quest/0.22.x/relay-track-lock.md), since every
+  [the track-lock quest](/quest/0.24/relay-track-lock.md), since every
   subscription pays them.
 
 Swole sim instructions per group read (round total over viewers times burst),
@@ -341,7 +341,7 @@ At two workers futex work rose in three of five pairs in each workload.
 At 16 it fell by 22% and 31% respectively by median. Single-thread
 `just bench-fanout` used about 5.8% fewer model instructions per group and
 1% fewer through the session at 64 and 512 subscribers. The
-[track-lock quest](/quest/0.22.x/relay-track-lock.md) keeps the two-worker
+[track-lock quest](/quest/0.24/relay-track-lock.md) keeps the two-worker
 target and the remaining setup and lock work.
 
 ## Relay CPU (2026-11-16)

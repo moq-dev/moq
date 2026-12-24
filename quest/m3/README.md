@@ -93,12 +93,12 @@ Decided 2026-11-12 (maintainer, /quest-audit before the cut), from a read of
 every quest against the code and the downstream quest trees:
 
 - ✅ Quests with no named consumer and no bug in shipped code moved to
-  [m4](/quest/m4/README.md) (rejected: keeping them here with a reason
+  m4 (rejected: keeping them here with a reason
   each): the intra-refresh epic, the vendored WebRTC cleanups, JS byte
   streams, the watch worker, the moq-transport refactors, and smaller
   cleanups.
 - ✅ Quests gated on an outside party or shelved moved to
-  [m5](/quest/m5/README.md): the ALSA runtime-loading pair, the OBS upstream
+  m5: the ALSA runtime-loading pair, the OBS upstream
   epic, padding and the JS rung disable, the two GPU vendor proofs, and
   others.
 - ✅ Promoted here from m4, each with a downstream deployment or application

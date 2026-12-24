@@ -60,3 +60,7 @@ but not your own broadcast as others see it.
 the Rust side of replacing a credential on redial.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Handover holds the old session until the new one announces](/quest/0.24/handover-outbound-announce-sync.md) - without it, a publish-only Rust client's broadcast still goes offline during the handover

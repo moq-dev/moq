@@ -93,4 +93,4 @@ probe opens the camera's own backend with a CPU picture.
 
 ## Related
 
-- [GPU CI](/quest/m3/gpu-ci.md) - gates NVIDIA correctness on hardware in the merge queue
+- [GPU CI](/quest/0.24/gpu-ci.md) - gates NVIDIA correctness on hardware in the merge queue

@@ -16,12 +16,11 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ extract a reusable `rs/moq-p
 
 Public API: new `moq-publish` crate (additive). Wire: none.
 
-## Waiting
+## Required
 
-- moq-dev/moq: [moq-dev/moq#10868](https://github.com/moq-dev/moq/pull/10868) and [moq-dev/moq#10978](https://github.com/moq-dev/moq/pull/10978) merge Android and iOS capture into `moq-video`. Check: both PRs are merged.
+- [Android capture](/quest/0.24/mobile-capture-android.md) - Camera2 and MediaCodec surface input in `moq-video`
 
 ## Related
 
 - [Android capture rotation](/quest/0.24/android-capture-rotation.md) - display-rotation setter wired through `moq-publish`
 - [Android screen capture](/quest/0.24/android-screen-capture.md) - MediaProjection screen source wired through `moq-publish`
-- [Android capture](/quest/m3/mobile-capture-android.md) - Camera2 and MediaCodec surface input in `moq-video`
