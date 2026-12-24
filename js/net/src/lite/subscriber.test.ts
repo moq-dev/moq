@@ -6222,13 +6222,14 @@ test.each([
 		const first = await track.recvGroup();
 		// The marker, an empty legacy frame, then the End at its own time.
 		const close = async () => {
-			lower.write(await delta(1n + past, new Uint8Array([0])));
-			lower.write(
-				await Writer.collect(version, async (w) => {
-					await w.u53(0);
-					await w.u62(0n);
-				}),
-			);
+			const marker = await delta(1n + past, new Uint8Array([0]));
+			const end = await Writer.collect(version, async (w) => {
+				await w.u53(0);
+				await w.u62(0n);
+			});
+			// All in one turn: a frame past the start fails the group, which closes the stream.
+			lower.write(marker);
+			lower.write(end);
 			lower.finish();
 			await running;
 		};

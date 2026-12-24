@@ -4,6 +4,7 @@ import { isFirefox } from "./connection/browser.ts";
 import type { Probe, TransportStats } from "./connection/stats.ts";
 import { transportStats } from "./connection/stats.ts";
 import { transportOf } from "./connection/transport.ts";
+import { type Egress, egressOf } from "./egress.ts";
 import { StreamCredit } from "./error.ts";
 
 /**
@@ -427,12 +428,14 @@ export class OpenStreams {
 }
 
 /** The lines of one session's opens, and the group streams it has open. */
-interface Lines {
+export interface Lines {
 	/** The dial's shared sample, only while negotiating SETUP. @internal */
 	initial?: Promise<TransportStats | undefined>;
 	uni: Line<SendStream>;
 	bi: Line<WebTransportBidirectionalStream>;
 	streams: OpenStreams;
+	/** What the send streams still owe, including those finished but not yet delivered. */
+	egress: Egress;
 	/** The peer's PROBE estimates, whose RTT stands in for a transport that reports none. */
 	probe?: Getter<Probe>;
 }
@@ -483,6 +486,7 @@ export function lines(quic: WebTransport): Lines {
 			rtt,
 		}),
 		streams,
+		egress: egressOf(quic),
 	};
 	sessions.set(quic, session);
 	return session;

@@ -1,4 +1,5 @@
 import { Duration, type Instant } from "@moq/clock";
+import { type Egressed, egressOf } from "../egress.ts";
 import type { Session } from "./session.ts";
 import { transportOf } from "./transport.ts";
 /**
@@ -207,4 +208,14 @@ export function detect(session: Session, quic: WebTransport): void {
 export function estimates(session: Session): boolean {
 	const quic = estimating.get(session);
 	return quic !== undefined && canEstimate(quic);
+}
+
+/**
+ * What `session`'s send streams delivered and still owe, or undefined when its transport cannot tell.
+ *
+ * @internal
+ */
+export async function egress(session: Session): Promise<Egressed | undefined> {
+	const quic = estimating.get(session);
+	return quic && egressOf(quic).read();
 }

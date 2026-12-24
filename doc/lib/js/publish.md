@@ -45,7 +45,7 @@ Add `stats` to publish a live `stats.json` track (frames, bytes, keyframes, enco
 
 ## Encoding
 
-- **Video**: encodes continuously while enabled so late joiners have recent history (`onDemand: "all"` on `Publish.Broadcast` gates video on subscriber demand instead). Adapts bitrate automatically to the connection's send estimate.
+- **Video**: encodes continuously while enabled so late joiners have recent history (`onDemand: "all"` on `Publish.Broadcast` gates video on subscriber demand instead). Adapts bitrate automatically to the connection's send estimate, and backs off while the uplink holds a queue, dropping frames when the encoder can't compress a scene that far.
 - **Audio**: buffers raw PCM while unwatched, up to the broadcast's `maxAge` (30s by default), and encodes on demand when a subscriber joins (`onDemand: "off"` encodes continuously). Voice sources automatically silence-gate during pauses so listeners play comfort noise; use Opus for instant mute/unmute transitions. When a config change replaces an audio track, the old one keeps playing until its subscribers move over, for at most 10 seconds.
 - **Groups & sync**: video groups on keyframes (with automatic refresh for late joiners); audio packs ~100 ms per group (`config.join`). All tracks share `Publish.MediaClock.now()`, mapped to UTC via `sync.clock`.
 

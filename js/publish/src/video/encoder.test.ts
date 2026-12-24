@@ -56,6 +56,12 @@ class FakeVideoEncoder {
 	// H.264 does; accepts the mode and ignores the value, as Firefox does; or honors it.
 	static quantizer: "refused" | "ignored" | "honored" = "refused";
 
+	// Whether a new bitrate costs a keyframe, as in Firefox but not Chrome.
+	static rekeys = true;
+
+	// How many bytes the live encoder outputs per frame, as soon as it takes one. Undefined outputs none.
+	static size: number | undefined;
+
 	// How many probe pictures a configured codec's encoder holds before emitting the oldest, each
 	// taken a microtask after encode() as a hardware encoder takes it. Infinite holds every picture
 	// until flush, as Firefox's software H.264 does under realtime latency.
@@ -77,6 +83,9 @@ class FakeVideoEncoder {
 	#output: VideoEncoderInit["output"];
 	#codec?: string;
 	#error: VideoEncoderInit["error"];
+	// Whether the last configure only changed the bitrate, so the next picture shows its cost.
+	#retuned = false;
+	#showsRetune?: number;
 	// Probe pictures taken but not yet emitted, and whether any came out.
 	#held: number[] = [];
 	#emitted = false;
@@ -109,6 +118,7 @@ class FakeVideoEncoder {
 	configure(config: VideoEncoderConfig): void {
 		// As browsers do: a bitrate must be positive.
 		if (config.bitrate === 0) throw new TypeError("invalid bitrate");
+		this.#retuned = this.state === "configured";
 		this.state = "configured";
 		this.#codec = config.codec;
 		this.configs.push(config);
@@ -116,8 +126,17 @@ class FakeVideoEncoder {
 
 	encode(frame: unknown, options: VideoEncoderEncodeOptions): void {
 		this.options.push(options);
+		if (!(frame instanceof FakeVideoFrame)) {
+			const { timestamp } = frame as VideoFrame;
+			const byteLength = FakeVideoEncoder.size;
+			if (byteLength === undefined) return;
+			const chunk = { type: options.keyFrame ? "key" : "delta", timestamp, byteLength, copyTo: () => {} };
+			this.#output(chunk as never, {} as never);
+			return;
+		}
+		if (this.#retuned) this.#showsRetune = frame.timestamp;
 		const delay = FakeVideoEncoder.delay(this.#codec ?? "");
-		if (!(frame instanceof FakeVideoFrame) || !Number.isFinite(delay)) return;
+		if (!Number.isFinite(delay)) return;
 		this.encodeQueueSize++;
 		queueMicrotask(() => {
 			if (this.state !== "configured") return;
@@ -134,7 +153,11 @@ class FakeVideoEncoder {
 		// Take every queued picture first, then emit what the encoder still holds.
 		await null;
 		for (const timestamp of this.#held.splice(0)) this.#emit(timestamp);
-		if (!this.#emitted) this.#emit(0);
+		if (!this.#emitted) {
+			this.#emit(0);
+			const retuned = this.#showsRetune;
+			if (retuned !== undefined) this.#emit(retuned, FakeVideoEncoder.rekeys ? "key" : "delta");
+		}
 		if (this.#codec && FakeVideoEncoder.reorders(this.#codec)) {
 			for (const timestamp of [66_666, 33_333]) this.#emit(timestamp, "delta");
 		}
@@ -198,6 +221,8 @@ function installFakeVideoEncoder() {
 			FakeVideoEncoder.reorders = () => false;
 			FakeVideoEncoder.lengthPrefixed = () => undefined;
 			FakeVideoEncoder.quantizer = "refused";
+			FakeVideoEncoder.rekeys = true;
+			FakeVideoEncoder.size = undefined;
 			FakeVideoEncoder.delay = () => Number.POSITIVE_INFINITY;
 			if (original) {
 				Object.defineProperty(globalThis, "VideoEncoder", original);
@@ -568,6 +593,201 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 	});
 }
 
+/** An encoder serving one subscriber through a constant-bitrate fake, with a frame to feed it. */
+async function constantMode() {
+	let controller!: ReadableStreamDefaultController<VideoFrame>;
+	const source = new ReadableStream<VideoFrame>({
+		start: (c) => {
+			controller = c;
+		},
+	});
+	const fanout = new Distributor(source, { clone: (frame) => frame, release: () => {} });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI, priority: 60 });
+	const sub = track.subscribe();
+	const rendition = {
+		slot: new Signal(undefined),
+		config: new Signal(undefined),
+		stats: new Signal(undefined),
+		track: new Signal<Moq.Track.Producer | undefined>(track),
+		join: new Signal(undefined),
+		close: () => track.close(),
+	};
+	const estimate = new Signal<number | undefined>(100_000_000);
+	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+	const display = new Signal<{ width: number; height: number } | undefined>({ width: 640, height: 480 });
+	const encoder = new Encoder("video", {
+		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		capture: {
+			in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+			out: { display, frames: new Signal(fanout) },
+		} as never,
+		bandwidth,
+	});
+	await settle();
+	const live = FakeVideoEncoder.instances.find((instance) => instance.state === "configured");
+	if (!live) throw new Error("expected a live video encoder");
+	let index = 0;
+	return {
+		display,
+		encoder,
+		estimate,
+		live,
+		/** Capture `count` frames at 30 fps. */
+		async capture(count: number) {
+			for (let i = 0; i < count; i++) {
+				const timestamp = Math.round((index++ * 1_000_000) / 30);
+				controller.enqueue({ timestamp, close: () => {} } as unknown as VideoFrame);
+				await settle();
+			}
+		},
+		[Symbol.dispose]() {
+			encoder.close();
+			fanout.close();
+			bandwidth.close();
+			sub.close();
+		},
+	};
+}
+
+for (const rekeys of [true, false]) {
+	const when = rekeys ? "waits for the keyframe" : "is followed at once";
+	test(`a grant ${when} where a new bitrate ${rekeys ? "costs" : "costs no"} keyframe`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		FakeVideoEncoder.rekeys = rekeys;
+		using session = await constantMode();
+		const { live, estimate, encoder } = session;
+		await session.capture(2);
+		const cap = live.configs[0].bitrate;
+		for (const grant of [500_000, 300_000, 400_000]) {
+			estimate.set(grant);
+			await settle();
+			await session.capture(1);
+		}
+		expect(live.options.filter(({ keyFrame }) => keyFrame)).toHaveLength(1);
+		const rates = live.configs.map(({ bitrate }) => bitrate);
+		expect(rates).toEqual(rekeys ? [cap] : [cap, 500_000, 300_000, 400_000]);
+		expect(encoder.out.stats.peek().bitrate).toBe(rekeys ? cap : 400_000);
+	});
+}
+
+test("an encoder that can't get down to its grant drops frames to stay on it", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	// 480 kbps at 30 fps, whatever the encoder is told.
+	FakeVideoEncoder.size = 2_000;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+
+	// Overrunning its own cap costs nothing while no grant limits it.
+	encoder.config.set({ maxBitrate: 100_000 });
+	await session.capture(150);
+	expect(encoder.out.stats.peek().skipped).toBe(0);
+	encoder.config.set(undefined);
+
+	// Nor does it count against the first grant.
+	estimate.set(120_000);
+	await settle();
+	const before = encoder.out.stats.peek().frames;
+	await session.capture(30);
+	expect(encoder.out.stats.peek().frames - before).toBeGreaterThan(5);
+	const { bytes } = encoder.out.stats.peek();
+	await session.capture(300);
+	const rate = ((encoder.out.stats.peek().bytes - bytes) * 8) / 10;
+	expect(rate).toBeGreaterThan(100_000);
+	expect(rate).toBeLessThan(140_000);
+
+	// A grant it can meet takes every frame again.
+	estimate.set(700_000);
+	await session.capture(30);
+	const { skipped } = encoder.out.stats.peek();
+	await session.capture(150);
+	expect(encoder.out.stats.peek().skipped).toBe(skipped);
+});
+
+test("a grant that waits for the keyframe holds no frames until then", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = true;
+	using session = await constantMode();
+	const { estimate, encoder, live } = session;
+	estimate.set(500_000);
+	await settle();
+	// 480 kbps, then a grant for half that.
+	FakeVideoEncoder.size = 2_000;
+	await session.capture(10);
+	estimate.set(240_000);
+	await settle();
+	await session.capture(50);
+	expect(encoder.out.stats.peek()).toMatchObject({ frames: 60, skipped: 0 });
+
+	// The next group takes it, and the overrun with it.
+	await session.capture(60);
+	expect(live.configs.at(-1)?.bitrate).toBe(240_000);
+	expect(encoder.out.stats.peek().skipped).toBeGreaterThan(10);
+});
+
+test("a frame encoded before a grant doesn't count against it", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+	// Far over what any grant allows in its window.
+	FakeVideoEncoder.size = 200_000;
+	await session.capture(2);
+	FakeVideoEncoder.size = 500;
+	estimate.set(300_000);
+	await settle();
+	await session.capture(5);
+	expect(encoder.out.stats.peek().frames).toBe(7);
+	expect(encoder.out.stats.peek().skipped).toBe(0);
+});
+
+test("a zero grant holds every frame while the capture has no size", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	FakeVideoEncoder.size = 500;
+	using session = await constantMode();
+	const { estimate, encoder, display } = session;
+	await session.capture(1);
+	estimate.set(0);
+	await settle();
+	display.set(undefined);
+	await settle();
+	await session.capture(90);
+	expect(encoder.out.error.peek()).toBeUndefined();
+	expect(encoder.out.stats.peek().frames).toBe(1);
+
+	display.set({ width: 640, height: 480 });
+	estimate.set(500_000);
+	await settle();
+	await session.capture(5);
+	expect(encoder.out.stats.peek().frames).toBe(6);
+});
+
+test("a grant that rises pays off an overrun sooner", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	FakeVideoEncoder.rekeys = false;
+	using session = await constantMode();
+	const { estimate, encoder } = session;
+	const encoded = async (frames: number) => {
+		const before = encoder.out.stats.peek().frames;
+		await session.capture(frames);
+		return encoder.out.stats.peek().frames - before;
+	};
+
+	// A 240 kb keyframe is 4 s of a 60 kbps grant.
+	estimate.set(60_000);
+	await settle();
+	FakeVideoEncoder.size = 30_000;
+	expect(await encoded(1)).toBe(1);
+	FakeVideoEncoder.size = 1_000;
+	expect(await encoded(30)).toBe(0);
+
+	// But what is left of it is under a quarter second of a 1.2 Mbps one.
+	estimate.set(1_200_000);
+	await settle();
+	expect(await encoded(30)).toBe(30);
+});
+
 test("a browser that throws on quantizer mode runs a constant bitrate", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	// Safari 26 rejects the enum value instead of reporting it unsupported.
@@ -841,6 +1061,10 @@ test("Firefox software H.264 that emits nothing before flush is skipped for VP8"
 			await settle();
 			expect(encoder.out.resolved.peek()?.codec).toBe("vp8");
 			expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("avc1.42E01E"));
+			// Trying a new bitrate first could flush what they held back, and hide it.
+			const refused = FakeVideoEncoder.instances.filter(({ configs }) => configs[0]?.codec.startsWith("avc1"));
+			expect(refused.length).toBeGreaterThan(0);
+			expect(refused.filter(({ configs }) => configs.length > 1)).toEqual([]);
 		} finally {
 			encoder.close();
 		}

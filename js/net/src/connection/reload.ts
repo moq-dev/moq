@@ -11,6 +11,7 @@ import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
+import { Budget } from "./budget.ts";
 import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
@@ -27,7 +28,7 @@ import {
 } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Opened } from "./session.ts";
-import { estimates, type Probe, type Sample } from "./stats.ts";
+import { egress, estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
 
@@ -327,7 +328,8 @@ export class Reload {
 	#probeSource = new Signal<Getter<Probe> | undefined>(undefined);
 
 	/**
-	 * Divides this connection's send-rate estimate among the tracks sharing it.
+	 * Divides this connection's send budget among the tracks sharing it: the transport's send-rate
+	 * estimate, less whatever a queue on the uplink needs to drain.
 	 *
 	 * The same identity across reconnects, so reservations survive a drop. The
 	 * estimate is `undefined` while disconnected, which tells a sender to hold
@@ -601,16 +603,22 @@ export class Reload {
 			const connection = effect.get(this.established);
 			if (!connection || !estimates(connection)) return;
 
+			// The queue belongs to one session's path, so each session starts its own.
+			const budget = new Budget();
 			let pending = false;
 			const sample = async () => {
 				if (pending) return;
 				pending = true;
 				try {
 					const at = now();
-					const stats = await effect.race([connection.stats()]);
-					if (stats) {
+					const read = await effect.race([Promise.all([connection.stats(), egress(connection)])]);
+					if (read) {
+						const [stats, owed] = read;
+						const { estimatedSendRate: estimate, rtt } = stats;
 						this.#sample.set({ ...stats, at });
-						this.#estimate.set(stats.estimatedSendRate);
+						this.#estimate.set(
+							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed }),
+						);
 					}
 				} finally {
 					pending = false;

@@ -19,7 +19,7 @@ import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
 import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
-import { type EncodeOptions, Quantizer, type Scale } from "./quantizer.ts";
+import { Bucket, type EncodeOptions, Quantizer, type Scale, WINDOW } from "./quantizer.ts";
 import { normalizeSource, type Source } from "./types.ts";
 
 // The keyframe interval when the config sets none.
@@ -40,7 +40,8 @@ type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
 /**
  * Cumulative encoder output totals, measured from the chunks the encoder produces: the counters
  * it keeps, always present, plus the bitrate it targets, absent while none is resolved. In constant
- * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
+ * mode that is the applied bitrate, which can lag a grant drop by up to one GOP in a browser that
+ * starts one for every new bitrate, as Firefox does.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
 	/** The bitrate the encoder targets, in bits per second, absent while none is resolved. */
@@ -146,9 +147,10 @@ export type EncoderOutput = {
 	/**
 	 * The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
 	 * Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
-	 * can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
-	 * frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next frame, or at the
+	 * next keyframe in a browser that starts one for every new bitrate, as Firefox does. In
+	 * `bitrateMode: "quantizer"` the encoder picks each frame's QP to keep its output under `bitrate`,
+	 * which follows the grant immediately.
 	 */
 	resolved: Getter<VideoEncoderConfig | undefined>;
 	/**
@@ -231,7 +233,7 @@ export class Encoder {
 	#codec = new Signal<Detected | undefined>(undefined);
 
 	// The config at the current size, its bandwidth budget, and the probe it runs under.
-	#live = new Signal<{ config: VideoEncoderConfig; rate: number; detected: Detected } | undefined>(undefined);
+	#live = new Signal<{ config: Probe["config"]; rate: number; detected: Detected } | undefined>(undefined);
 
 	// The configured bitrate once a constant-bitrate encoder starts its first GOP.
 	#applied = new Signal<number | undefined>(undefined);
@@ -490,13 +492,18 @@ export class Encoder {
 
 		// Keep the budget through a disable, which clears the live config before the black keyframe.
 		let quantizer: { scale: Scale; control: Quantizer } | undefined;
+		// What constant mode encoded beyond the granted bitrate it runs at, in seconds of that, `paying`. Its
+		// rate control overshoots a busier scene for a second or more, and can't compress some to the grant at
+		// all, so past the window frames are held rather than queued on the uplink.
+		const overrun = new Bucket();
+		let paying: number | undefined;
 		let budget = 0;
 		effect.watch(this.#live, (live) => {
 			if (live) budget = live.rate;
 		});
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
-		// its budget per frame. Neither mode reconfigures for each bandwidth grant.
+		// its budget per frame, and constant mode applies a bandwidth grant in the encode loop.
 		const settings = effect.computed((effect) => {
 			const live = effect.get(this.#live);
 			if (!live) return;
@@ -527,7 +534,8 @@ export class Encoder {
 						keyframes: key ? stats.keyframes + 1 : stats.keyframes,
 					}));
 
-					quantizer?.control.output(frame.timestamp, frame.byteLength, key);
+					if (quantizer) quantizer.control.output(frame.timestamp, frame.byteLength, key);
+					else if (paying) overrun.fill((frame.byteLength * 8) / paying);
 					producer.encode(frame, Duration.micros(frame.timestamp), key);
 					// Including a keyframe the encoder placed on its own, which opened a group too.
 					if (key) answer();
@@ -608,14 +616,25 @@ export class Encoder {
 						// Ours now: every path below has to close it.
 						try {
 							if (effect.abort.aborted) break;
-							const bitrate = this.#live.peek()?.rate ?? budget;
-							const held = !quantizer && bitrate === 0;
+							const live = this.#live.peek();
+							const bitrate = live?.rate ?? budget;
+							const granted = live !== undefined && bitrate < live.config.bitrate;
+							overrun.drain(frame.timestamp, 1);
+							// Nothing encoded without a grant counts against the next one.
+							if (!granted || !paying) overrun.level = 0;
+							// A larger grant pays the same bits off sooner, while a smaller one isn't charged for
+							// what the last allowed.
+							else if (bitrate > paying) {
+								overrun.level *= paying / bitrate;
+								paying = bitrate;
+							}
+							const held = !quantizer && (bitrate === 0 || overrun.level >= WINDOW);
 							if (!held && encoder.state !== "configured") continue;
 							// A pending input means the codec is saturated. Keep capture live instead of
 							// growing a stale encode queue whose lateness every viewer has to buffer.
 							// Drop before answering a keyframe request or advancing the frame-rate cursor.
 							// Likewise while quantizer mode's bucket is full: the scene outgrew the largest QP,
-							// and while a zero grant holds a constant bitrate back.
+							// and while constant mode overran its grant or has none to spend.
 							if (
 								held ||
 								encoder.encodeQueueSize > 0 ||
@@ -657,12 +676,13 @@ export class Encoder {
 								since >= interval ||
 								this.#cut ||
 								(wanted !== undefined && wanted > covered());
+							// Follow each bandwidth grant at once, or a drop keeps queueing on the uplink until the
+							// group ends. Wait for the keyframe where every new bitrate would cost one.
+							const retune = keyFrame || live?.detected.retunes;
+							if (retune && !quantizer && configured && configured.bitrate !== bitrate) {
+								configure({ ...configured, bitrate });
+							}
 							if (keyFrame) {
-								// Firefox emits a keyframe when the bitrate changes. Retune here to avoid
-								// creating one for every bandwidth grant.
-								if (!quantizer && configured && configured.bitrate !== bitrate) {
-									configure({ ...configured, bitrate });
-								}
 								lastKeyframe = frame.timestamp;
 								resized = false;
 								// Any keyframe serves an outstanding request and every join before it.
@@ -670,6 +690,8 @@ export class Encoder {
 								answer();
 							}
 
+							// A grant that waits for the keyframe doesn't hold the frames before it.
+							paying = granted ? configured?.bitrate : undefined;
 							encode(frame, keyFrame, bitrate);
 							if (since === undefined) this.#applied.set(configured?.bitrate);
 						} catch (error) {
@@ -842,11 +864,11 @@ export class Encoder {
 	}
 
 	// Size the probed config to the current dimensions and derive the grant-capped target rate. The
-	// config keeps the ceiling as its bitrate; the encoder applies the target rate at its next keyframe
-	// in constant mode, so `resolved` reports the applied rate rather than the grant. Synchronous, so a
-	// new bandwidth estimate updates the target within the same microtask. The codec comes from the
-	// probe as-is, and the size never exceeds the probe's, so the config is always one the hardware
-	// accepted or smaller.
+	// config keeps the ceiling as its bitrate; in constant mode the encoder applies the target rate at
+	// its next frame, or its next keyframe where every new bitrate costs one, so `resolved` reports the
+	// applied rate rather than the grant. Synchronous, so a new bandwidth estimate updates the target
+	// within the same microtask. The codec comes from the probe as-is, and the size never exceeds the
+	// probe's, so the config is always one the hardware accepted or smaller.
 	#runResolved(effect: Effect): void {
 		if (!effect.get(this.in.enabled)) return;
 

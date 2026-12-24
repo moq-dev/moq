@@ -1,9 +1,10 @@
 import { type Instant, now } from "@moq/clock";
+import { type Egress, egressOf, type Sending } from "./egress.ts";
 import { fromTransport, StreamCode, streamCode, TooFarBehind, toStreamCode, toTransport } from "./error.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import { Version as Lite, type Version as LiteVersion } from "./lite/version.ts";
-import { lines, type OpenStream, type OpenStreams, type Rank } from "./open.ts";
+import { type Lines, lines, type OpenStream, type OpenStreams, type Rank } from "./open.ts";
 import { decodeError } from "./util/decode_error.ts";
 import { POW32, toBigInt, toNumber, U64 } from "./util/u64.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
@@ -211,7 +212,9 @@ export class Stream {
 
 			if (next.done) return;
 			const { readable, writable } = next.value;
-			return new Stream({ readable, writable, version });
+			// A fetch is answered on the peer's stream, with as much media as any group.
+			const writer = new Writer(writable, version, egressOf(quic));
+			return new Stream({ writer, reader: new Reader(readable, undefined, version) });
 		}
 	}
 
@@ -736,7 +739,7 @@ const U62 = (c: Cursor) => c.u62();
 const VARINT = (c: Cursor) => c.varint();
 
 // Writer wraps a stream and writes chunks of data
-export class Writer implements OpenStream {
+export class Writer implements OpenStream, Sending {
 	#writer: WritableStreamDefaultWriter<Uint8Array>;
 	#stream: WritableStream<Uint8Array>;
 	#closed?: Promise<void>;
@@ -762,16 +765,22 @@ export class Writer implements OpenStream {
 
 	version: StreamVersion;
 
-	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion) {
+	/** Wrap a send stream, counting what it delivers in its session's `egress`. */
+	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion, egress?: Egress) {
 		this.#stream = stream;
 		this.#scratch = new ArrayBuffer(9);
 		this.#writer = this.#stream.getWriter();
 		this.version = version;
+		egress?.add(this);
 		// The stream ends once it is finished, or with a failure: a reset, a stop, or the session closing.
 		this.#writer.closed.then(
-			() => this.#unlist(),
+			() => {
+				egress?.finish(this);
+				this.#unlist();
+			},
 			(err: unknown) => {
 				this.#aborted = true;
+				egress?.drop(this);
 				// A reset of this side's ends the stream with its own reason, so any other code is the peer's stop.
 				if (err !== this.#reason) this.#stop = streamCode(err);
 				this.#unlist();
@@ -797,6 +806,17 @@ export class Writer implements OpenStream {
 	setPriority(sendOrder: number) {
 		this.#sendOrder = sendOrder;
 		(this.#stream as SendStream).sendOrder = sendOrder;
+	}
+
+	/** The bytes handed to the stream so far. */
+	get written(): number {
+		return this.#written;
+	}
+
+	/** The bytes the peer has acknowledged so far, or undefined when the transport cannot tell. */
+	async delivered(): Promise<number | undefined> {
+		const stream = this.#stream as Partial<Stats>;
+		return (await stream.getStats?.())?.bytesAcknowledged;
 	}
 
 	/**
@@ -983,7 +1003,7 @@ export class Writer implements OpenStream {
 	static async open(quic: WebTransport, options: OpenOptions): Promise<Writer> {
 		const session = lines(quic);
 		const writable = await session.uni.open(options.sendOrder ?? 0);
-		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session.streams);
+		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session);
 	}
 
 	/**
@@ -999,7 +1019,7 @@ export class Writer implements OpenStream {
 		const read = typeof rank === "number" ? rank : () => (sendOrder = rank());
 		const writable = await session.uni.open(read, options.cancel);
 		if (!writable) return undefined;
-		const writer = Writer.#opened(writable, options.version, sendOrder, session.streams);
+		const writer = Writer.#opened(writable, options.version, sendOrder, session);
 		if (options.group) {
 			writer.#listed = session.streams;
 			session.streams.add(writer);
@@ -1007,10 +1027,10 @@ export class Writer implements OpenStream {
 		return writer;
 	}
 
-	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, streams: OpenStreams): Writer {
-		const writer = new Writer(writable, version);
+	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, session: Lines): Writer {
+		const writer = new Writer(writable, version, session.egress);
 		writer.#sendOrder = sendOrder;
-		writer.#acknowledges = streams.acknowledges;
+		writer.#acknowledges = session.streams.acknowledges;
 		return writer;
 	}
 }
