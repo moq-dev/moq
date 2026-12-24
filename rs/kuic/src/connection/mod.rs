@@ -2537,9 +2537,10 @@ impl<R: Route> Conn<R> {
 
 		// Whether the largest acknowledged packet is new, and whether we still know when it was
 		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
-		// no RTT sample.
+		// no RTT sample, nor does one sent to an address the peer left (RFC 9000 section 9.4).
 		let largest_before = self.paths[path].spaces[space].largest_acked_packet;
-		let (new_largest, largest_tracked) = {
+		let generation = self.paths[path].data.generation();
+		let (new_largest, largest_tracked, largest_on_path) = {
 			let space = &mut self.paths[path].spaces[space];
 			if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
 				space.largest_acked_packet = Some(ack.largest);
@@ -2547,9 +2548,10 @@ impl<R: Route> Conn<R> {
 				if let Some(info) = info {
 					space.largest_acked_packet_sent = info.time_sent;
 				}
-				(true, info.is_some())
+				let on_path = info.is_some_and(|info| info.path_generation == generation);
+				(true, info.is_some(), on_path)
 			} else {
-				(false, false)
+				(false, false, false)
 			}
 		};
 
@@ -2660,7 +2662,7 @@ impl<R: Route> Conn<R> {
 		}
 		self.streams.end_ack_batch();
 
-		if largest_tracked && ack_eliciting_acked {
+		if largest_on_path && ack_eliciting_acked {
 			let ack_delay = match space {
 				SpaceId::Data => Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
 				_ => Duration::ZERO,

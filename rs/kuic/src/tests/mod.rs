@@ -8377,6 +8377,35 @@ fn untracked_largest_acked_skips_rtt_sample() {
 	assert_eq!(pair.client_conn_mut(client_ch).rtt(), rtt);
 }
 
+/// Packets sent to the address a peer left yield no RTT sample for its new one, whose first comes
+/// from a packet sent there (RFC 9000 section 9.4).
+#[test]
+fn old_address_ack_skips_rtt_sample() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.latency = Duration::from_millis(200);
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	let old_rtt = pair.server_conn_mut(server_ch).rtt();
+	assert!(old_rtt >= 2 * pair.latency, "{old_rtt:?}");
+
+	// In flight to the old address
+	pair.server_conn_mut(server_ch).ping();
+	pair.drive_server();
+
+	// The client moves to another IP on a faster network before it arrives. The server hears of
+	// the move first, and the client's delayed ACK leaves before the server's first packet to the
+	// new address reaches it.
+	pair.time = pair.time.saturating_add(Duration::from_millis(100));
+	pair.latency = Duration::from_millis(90);
+	pair.client.addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), pair.next_port());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive();
+
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+	assert_eq!(pair.server_conn_mut(server_ch).rtt(), 2 * pair.latency);
+}
+
 /// Sends with `send`, lets it deliver, then sends again after an idle gap. With nothing in
 /// flight no ACK arrives during the gap, so the empty poll that follows the last ACK must tell
 /// the controller of starvation before the resumed send.
