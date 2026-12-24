@@ -256,9 +256,9 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| AV1 | none | none | none | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, when the device provides it) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, API 26+) |
+| AV1 | none | none | none | NVDEC (feature `nvidia`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
 
 On macOS and iOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the parameter

@@ -34,6 +34,21 @@ fn only_a_decoder_that_gives_the_picture_back_answers() {
 	assert!(answers(&mut Mute).is_err());
 }
 
+/// A host that is no Jetson refuses H.265 and AV1 as streams it cannot decode, so automatic
+/// selection does not report a fault where NVDEC refused the stream too.
+#[test]
+fn a_host_without_a_node_refuses_the_stream() {
+	if v4l2::jetson() {
+		return;
+	}
+	for codec in [Codec::H265, Codec::Av1] {
+		match V4l2::open(&codec.into(), &Config::new()) {
+			Ok(_) => eprintln!("skipping {codec:?}: this host decodes it"),
+			Err(err) => assert!(matches!(err, Error::UnsupportedCodec(_)), "{codec:?}: {err:?}"),
+		}
+	}
+}
+
 /// A 4K keyframe past the megabyte a kernel driver's buffers hold decodes on a Jetson. Skips on a
 /// host without a Jetson's codecs.
 #[test]

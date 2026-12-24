@@ -258,6 +258,11 @@ fn jetson_lib() -> Result<&'static nv::Lib, &'static str> {
 	Ok(lib)
 }
 
+/// Whether this host has any of a Jetson's codec nodes, reachable or not.
+pub(crate) fn jetson() -> bool {
+	nv::NODES.iter().any(|node| Path::new(node).exists())
+}
+
 /// Whether this host has a Jetson's codecs: both nodes, and the libraries that reach them. The
 /// hardware tests skip without them; `a_jetson_opens_its_decoder` alone holds a host that has
 /// the decoder's node to opening it, so a library that stops loading still fails somewhere.

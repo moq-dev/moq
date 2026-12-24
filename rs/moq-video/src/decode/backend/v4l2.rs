@@ -89,7 +89,13 @@ const JETSON_CODED_SIZE: u32 = 4 * 1024 * 1024;
 ///     -x264-params "keyint=1:bframes=0:no-info=1:slices=1" -bsf:v "filter_units=remove_types=6" \
 ///     -pix_fmt yuv420p -f h264 keyframe.h264
 /// ```
-const KEYFRAME: &[u8] = include_bytes!("v4l2/keyframe.h264");
+const KEYFRAME: &[u8] = b"\
+	\0\0\0\x01\x67\x42\xc0\x0b\xdc\x28\x4e\xc0\x44\0\0\x03\0\x04\0\0\x03\0\xf0\x3c\x50\xae\
+	\0\0\0\x01\x68\xce\x0f\x2c\x80\0\0\x01\x65\x88\x84\x04\xbc\x98\xa0\0\x20\x2f\x27\x27\x27\x27\
+	\x27\x27\x27\x27\x27\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\
+	\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\
+	\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x5d\x75\xd7\x80\
+	";
 
 /// Whether this process's Jetson can decode, from the first open that has to know.
 static ENGINE: Engine = Engine::new();
@@ -218,7 +224,14 @@ impl V4l2 {
 			)));
 		};
 
-		let device = v4l2::open(&role, config.device.video())?;
+		let device = v4l2::open(&role, config.device.video()).map_err(|err| {
+			// Only a Jetson is known to take these statefully, so any other host cannot decode the
+			// stream, which is no fault in the decoder it lacks.
+			match codec != Codec::H264 && config.device.video().is_none() && !v4l2::jetson() {
+				true => Error::UnsupportedCodec(err.to_string()),
+				false => err,
+			}
+		})?;
 		// A caller that named this backend gets it, and any fault at the first picture.
 		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
 			ENGINE.check(try_engine)?;
@@ -290,13 +303,16 @@ impl V4l2 {
 	fn submit(&mut self, access_unit: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
 		let key = Duration::from_micros(self.submitted.key(timestamp)?);
-		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
+		let mut deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		let index = loop {
 			// A source change stops the decoder at the old format, and the access units queued
 			// behind it stay on OUTPUT until CAPTURE is renegotiated, so the change is followed
-			// here rather than waited out. Before the first negotiation `decode` takes it.
-			if let Phase::Decoding(_) = self.phase {
-				self.follow_source_change()?;
+			// here rather than waited out, and the decoder timed from its restart. Before the
+			// first negotiation `decode` takes it.
+			if let Phase::Decoding(_) = self.phase
+				&& self.follow_source_change()?
+			{
+				deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 			}
 			self.reclaim_coded()?;
 			// A decoder whose CAPTURE queue is full stops taking input, so the pictures go
@@ -687,9 +703,11 @@ impl V4l2 {
 	/// and the decoder answers with an empty picture once every picture before it is out. It then
 	/// takes nothing more until both queues restart.
 	fn drain_jetson(&mut self) -> Result<(), Error> {
-		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
+		let mut deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		let index = loop {
-			self.follow_source_change()?;
+			if self.follow_source_change()? {
+				deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
+			}
 			self.reclaim_coded()?;
 			self.drain()?;
 			if let Some(index) = self.coded.take_free() {
