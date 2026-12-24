@@ -1,7 +1,8 @@
-// Cache publishes the Smoke pins on every push; Cache warm publishes the dev shells only when their inputs change.
+// Cache publishes the Smoke pins and Cache warm the dev shells, each only when its inputs change.
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 type Job = { needs?: unknown; strategy?: { matrix: { runner: string[] } } };
 
@@ -9,9 +10,8 @@ const read = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/work
 const cache = await read("cache");
 const warm = await read("cache-warm");
 
-test("every push to main builds the runtime closures Smoke pins", () => {
+test("a push to main builds the runtime closures Smoke pins", () => {
 	expect(Object.keys(cache.jobs)).toEqual(["runtime"]);
-	expect(cache.on.push.paths).toBeUndefined();
 	expect(cache.on.workflow_dispatch).toBeDefined();
 	const job = cache.jobs.runtime as Job & { concurrency: unknown; "runs-on": string };
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression.
@@ -25,6 +25,44 @@ test("every push to main builds the runtime closures Smoke pins", () => {
 		group: "cache-runtime-${{ matrix.runner }}-${{ github.ref }}",
 		"cancel-in-progress": false,
 	});
+});
+
+// Every repository path a Nix file names, following the files it imports. An interpolated
+// path counts as its directory.
+async function nixInputs(file: string, seen = new Set<string>()): Promise<Set<string>> {
+	if (seen.has(file)) return seen;
+	seen.add(file);
+	const source = (await Bun.file(file).text()).replace(/^\s*#.*$/gm, "");
+	for (const [literal] of source.matchAll(/(?<![\w./}"-])\.\.?\/[\w./-]+/g)) {
+		const path = join(dirname(file), literal).replace(/\/$/, "");
+		if (path.endsWith(".nix") && existsSync(path)) await nixInputs(path, seen);
+		else seen.add(path);
+	}
+	return seen;
+}
+
+test("Cache runs for every input of the runtime packages", async () => {
+	expect(await Bun.file("flake.nix").text()).toContain("overlays.default = import ./nix/overlay.nix;");
+	const inputs = await nixInputs("nix/overlay.nix");
+	// The walk reached each file that names inputs, and the crates themselves.
+	for (const path of ["nix/crates.nix", "nix/target-features.nix", "rs/Cargo.nix", "Cargo.toml", "rs/moq-relay"]) {
+		expect([...inputs]).toContain(path);
+	}
+	const steps = cache.jobs.runtime.steps as { uses?: string }[];
+	const actions = steps.flatMap(({ uses }) => (uses?.startsWith("./") ? [uses.slice(2)] : []));
+	const machinery = [
+		".github/workflows/cache.yml",
+		".github/justfile",
+		"sh/gh/cache-runtime.sh",
+		"infra/nix/justfile",
+	];
+
+	const paths = cache.on.push.paths as string[];
+	const covered = (input: string) =>
+		paths.some((path) => (path.endsWith("/**") ? `${input}/`.startsWith(path.slice(0, -2)) : input === path));
+	const missing = ["flake.nix", "flake.lock", ...inputs, ...actions, ...machinery].filter((input) => !covered(input));
+	expect(missing).toEqual([]);
+	for (const path of paths) expect(existsSync(path.replace(/\/\*\*$/, "")), path).toBe(true);
 });
 
 test("the dev shells warm only for their inputs, one pending run per runner", () => {

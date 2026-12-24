@@ -501,6 +501,8 @@ paths = [
     ".github/justfile",
     "js/libav/",
     "infra/nix/",
+    "nix/",
+    "rs/Cargo.nix",
     "flake.nix",
     "flake.lock",
 ]

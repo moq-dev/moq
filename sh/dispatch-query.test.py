@@ -969,6 +969,7 @@ esac
             ("js/net/bench/fills.ts", True),
             ("js/justfile", True),
             ("flake.lock", True),
+            ("nix/overlay.nix", True),
             ("rs/moq-net/src/lib.rs", False),
         ):
             with self.subTest(path=path):

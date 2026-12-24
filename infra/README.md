@@ -233,8 +233,8 @@ build closure from `nix develop --profile`, uploading only missing paths, plus
 builds outside the dev shell. Both Linux runners also publish the pinned
 `.#swole` benchmark runner for Instructions and Weekly.
 
-On every push to `main`, `cache.yml` publishes `moq-relay`, `moq`, `moq-boy`
-and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active
+On every push to `main` that changes their inputs, `cache.yml` publishes
+`moq-relay`, `moq`, `moq-boy` and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active
 upload while newer pushes replace only its pending job. Smoke's Nix lane uses
 `just gh cache-rev` to pin the newest push whose x86_64 job succeeded, even if
 the ARM job failed or is still running. Each package builds one derivation per
@@ -253,7 +253,8 @@ paths before their dependents expire, so `flake.nix` sets `fallback = true`.
 
 `cache-warm.yml` keeps one active and one pending run per runner. A push that
 skips the dev-shell matrix leaves its objects to expire 7 to 14 days after the
-last refresh. The next input change or manual dispatch republishes them.
+last refresh. The next input change or manual dispatch republishes them. The same
+holds for `cache.yml` and the closure Smoke pins.
 
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody

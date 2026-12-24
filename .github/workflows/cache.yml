@@ -1,14 +1,30 @@
 name: Cache
 
 # Publish the packages Smoke and deploys pin independently of the landing worker's local caches.
-# Every push builds the crates they contain, so it runs on each; the dev shells that Cache warm
-# publishes change rarely, so they have their own workflow.
+# A push outside these paths leaves every runtime derivation unchanged, so the newest published
+# commit still serves it. sh/gh/cache.test.ts fails when the packages read a path missing here.
+# The dev shells that Cache warm publishes have their own workflow.
 permissions:
   contents: read
 
 on:
   push:
     branches: [main]
+    paths:
+      - rs/**
+      - Cargo.toml
+      - nix/**
+      - flake.nix
+      - flake.lock
+      - LICENSE-OPUS
+      - LICENSE-IJG
+      - LICENSE-OPENH264
+      - infra/nix/**
+      - sh/gh/cache-runtime.sh
+      - .github/workflows/cache.yml
+      - .github/actions/nix/**
+      - .github/actions/just/**
+      - .github/justfile
   workflow_dispatch:
 
 jobs:

@@ -32,7 +32,7 @@ Agent: m3, in the ci epic, since batches are signal and block no release.
 - Every member of [moq's release checks](/quest/0.24/release-checks.md), which lists them.
 - Signal only: Interop (68), quic-interop (53 to 65), and ietf-conformance (30), never a release gate.
 - Signal only: Smoke's nix and local lanes (27). Its registry and upstream-Docker lanes test what is published, so they also run after every release publish and weekly, not only when `main` changes. Its Cloudflare interoperability job builds Cloudflare's client from Git HEAD, which changes without `main` moving, so it runs weekly too.
-- Signal only: the Android emulator (3), and runner-vm (4), scoped to `nix/runner/`. (`cache.yml` stays on `push: [main]` with path-filtered `warm` debouncing per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296), decided 2026-12-07, so Smoke's `cache-rev` keeps fresh pins.)
+- Signal only: the Android emulator (3), and runner-vm (4), scoped to `nix/runner/`. (`cache.yml` stays on `push: [main]` with path-filtered `warm` debouncing per [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296), decided 2026-12-07, and [moq-dev/moq#13451](https://github.com/moq-dev/moq/pull/13451) filters it to the runtime packages' inputs, so Smoke's `cache-rev` keeps fresh pins.)
 - Signal only: Shipping sizes (14), a day-over-day report. Its collector reads every artifact family from the same run and refuses a missing one, so a batch that selects it also selects every release dry run it measures.
 - Signal only: the OSS scanner build (10), in a batch when its inputs change and weekly too, since a rule change upstream or a new native dependency breaks it without a local diff (`oss-scanner.yml`'s header).
 
