@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.32](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.31...moq-archive-v0.0.32) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(net): accept the one-tick group overlap moq-cli 0.22.0-0.22.4 publishes (backport #13492)
+
 ## [0.0.31](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.30...moq-archive-v0.0.31) - 2026-12-24
 
 ### Fixed

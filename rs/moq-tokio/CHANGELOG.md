@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(kuic): evict only paused streams over unread data, and drain paced streams (backport #13479)
+- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.4...moq-tokio-v0.22.5) - 2026-12-24
 
 ### Fixed

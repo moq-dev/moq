@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-net-v0.22.5...moq-net-v0.22.6) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(kuic): evict only paused streams over unread data, and drain paced streams (backport #13479)
+- fixup! fix(net): judge a resumed track's live floor by the budget a reader asked for (backport #13485)
+- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
+- fixup! fix(net): accept the one-tick group overlap moq-cli 0.22.0-0.22.4 publishes (backport #13492)
+- *(net)* fill a group whose copy expired under the read that asked for it (backport #13489)
+- *(net)* accept the one-tick group overlap moq-cli 0.22.0-0.22.4 publishes (backport #13492)
+- *(net)* judge a resumed track's live floor by the budget a reader asked for (backport #13485)
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-net-v0.22.4...moq-net-v0.22.5) - 2026-12-24
 
 ### Fixed

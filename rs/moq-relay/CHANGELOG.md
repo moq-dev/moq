@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.5...moq-relay-v0.22.6) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, kuic, moq-tokio, moq-uring, qmux, moq-auth, moq-stats
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.4...moq-relay-v0.22.5) - 2026-12-24
 
 ### Fixed

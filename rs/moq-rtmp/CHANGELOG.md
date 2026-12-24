@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.8...moq-rtmp-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
 ## [0.22.8](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.7...moq-rtmp-v0.22.8) - 2026-12-24
 
 ### Other
