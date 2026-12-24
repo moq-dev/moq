@@ -141,3 +141,5 @@ async fn a_drained_claims_front_ends_once_unread_lite07() {
 		.await
 		.expect("timed out");
 }
+
+over_a_link!(a_drained_claims_front_ends_once_unread_lite07,);

@@ -211,3 +211,10 @@ async fn a_cold_relay_syncs_then_forwards_upstream_routes_as_live() {
 	);
 	assert!(announced.poll_synced(&kio::Waiter::noop()).is_ready());
 }
+
+over_a_link!(
+	a_cold_relay_syncs_then_forwards_upstream_routes_as_live,
+	a_redial_syncs_once_its_claims_are_in,
+	a_second_session_catches_up,
+	an_exact_boundary_catches_up_with_the_initial_set,
+);

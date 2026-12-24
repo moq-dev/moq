@@ -29,18 +29,19 @@ pub(crate) struct Setup {
 	/// The services the sender runs.
 	pub services: BTreeSet<Service>,
 	/// Whether the sender answers PROBE by padding up to its target.
-	pub probe: Level,
+	pub probe: ProbeLevel,
 }
 
-/// How a link's sender answers PROBE.
+/// How one end of a link answers a PROBE. Each level does what the last one does too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Level {
-	/// It refuses the stream.
+#[non_exhaustive]
+pub enum ProbeLevel {
+	/// It refuses.
 	#[default]
 	None,
 	/// It reports what it measures.
 	Report,
-	/// It also pads up to the target.
+	/// It also pads what it sends up to the target.
 	Increase,
 }
 
@@ -53,7 +54,7 @@ impl Default for Setup {
 			priority: 0,
 			credential: None,
 			services: BTreeSet::new(),
-			probe: Level::None,
+			probe: ProbeLevel::None,
 		}
 	}
 }
@@ -145,9 +146,9 @@ impl Message for Setup {
 				}
 				PROBE => {
 					setup.probe = match value.varint()? {
-						0 => Level::None,
-						1 => Level::Report,
-						_ => Level::Increase,
+						0 => ProbeLevel::None,
+						1 => ProbeLevel::Report,
+						_ => ProbeLevel::Increase,
 					}
 				}
 				_ => continue,
@@ -185,7 +186,7 @@ impl Message for Setup {
 				self.services.iter().for_each(|service| value.varint(service.id()));
 			});
 		}
-		if self.probe != Level::None {
+		if self.probe != ProbeLevel::None {
 			param(PROBE, &|value| value.varint(self.probe as u64));
 		}
 		body.varint(params.len() as u64);

@@ -207,6 +207,9 @@ pub struct MockConnectOptions {
 	pub client_implementation: Option<String>,
 	/// What the server advertises as its implementation, when not the default.
 	pub server_implementation: Option<String>,
+	/// Run a moq-lite-07 session as the MoQ service of a Kixel link, whose data plane is the same.
+	/// [`over_links`] sets it for a whole test.
+	pub link: bool,
 }
 
 impl MockConnectOptions {
@@ -234,8 +237,21 @@ impl MockConnectOptions {
 			server_gate: None,
 			client_implementation: None,
 			server_implementation: None,
+			link: LINKS.get().is_some(),
 		}
 	}
+}
+
+thread_local! {
+	/// How many links [`over_links`] opened, while it runs a test.
+	static LINKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `test`, whose moq-lite-07 sessions run over Kixel links. Panics if it opened none.
+pub fn over_links(test: fn()) {
+	LINKS.set(Some(0));
+	test();
+	assert_ne!(LINKS.take(), Some(0), "the test opened no link");
 }
 
 /// The SETUP extensions a side offers, which moq-net sets only through hidden doors.
@@ -279,6 +295,9 @@ pub struct MockPair {
 ///
 /// Panics if the handshake fails on either side (test-only code).
 pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
+	if opts.link && opts.version.to_string() == "moq-lite-07" {
+		return connect_link(opts).await;
+	}
 	let protocol = opts.version.alpn();
 	let mut transport = opts.transport;
 	transport.protocol = Some(protocol.to_string());
@@ -370,6 +389,93 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 		client_transport: transports.0,
 		server_transport: transports.1,
 		client_discovery,
+	}
+}
+
+/// [`connect_mock`] with the session as the MoQ service of a link.
+async fn connect_link(opts: MockConnectOptions) -> MockPair {
+	use kixel_net::link;
+
+	LINKS.set(LINKS.get().map(|links| links + 1));
+	let mut transport = opts.transport;
+	transport.protocol = Some(kixel_net::ALPN.to_string());
+	let (client_transport, server_transport) = create_mock_session_pair(transport);
+	client_transport.set_latency(opts.latency);
+	for transport in [&client_transport, &server_transport] {
+		transport.set_stats(opts.stats);
+		transport.set_probe(opts.probe);
+	}
+
+	let config = |moq: &moq_net::link::Service, cost: Option<u64>| {
+		(moq.config().expect("a link expresses the handles")).with_cost(cost.unwrap_or(1))
+	};
+	let service = |publish: Option<origin::Consumer>, subscribe: Option<origin::Producer>, stats| {
+		let mut moq = moq_net::link::Service::new().with_stats(stats);
+		if let Some(publish) = publish {
+			moq = moq.with_publisher(publish);
+		}
+		if let Some(subscribe) = subscribe {
+			moq = moq.with_subscriber(subscribe);
+		}
+		moq
+	};
+	let client_discovery = (opts.client_subscribe.as_ref())
+		.filter(|_| opts.client_discovers_all)
+		.map(|subscribe| subscribe.consume().routes());
+	let near = service(opts.client_publish, opts.client_subscribe, opts.client_stats);
+	let mut far = service(opts.server_publish, opts.server_subscribe, opts.server_stats);
+	if let Some(limits) = opts.server_limits {
+		far = far.with_limits(limits);
+	}
+
+	// Each end declares what the other adds, where a session takes what each adds itself: the
+	// dialer's price goes for both, unless the server has its own.
+	let near_config = config(&near, opts.server_cost.or(opts.cost));
+	let (near_link, driver) = link::connect(client_transport.clone(), near_config, now()).expect("link");
+	spawn(LinkDriver(driver));
+	let (client, driver) = near.start(&near_link, now()).expect("start");
+	spawn(driver);
+
+	let mut accept = link::Accept::new(server_transport.clone());
+	let request = accept.request().await.expect("link request");
+	let far_config = config(&far, opts.cost.or(opts.server_cost));
+	let (far_link, driver) = request.ok(far_config, now()).expect("link");
+	// A paused process pauses both.
+	spawn(Controlled {
+		driver: LinkDriver(driver),
+		work: None,
+		gate: opts.server_gate.clone(),
+	});
+	let (server, driver) = far.start(&far_link, now()).expect("start");
+	let controlled = Controlled {
+		driver,
+		work: (opts.server_work.clone()).map(|work| (work, server_transport.clone())),
+		gate: opts.server_gate,
+	};
+	match opts.server_work {
+		Some(work) => spawn_measured(controlled, work),
+		None => spawn(controlled),
+	}
+
+	MockPair {
+		client,
+		server,
+		client_transport,
+		server_transport,
+		client_discovery,
+	}
+}
+
+/// A link's driver, run as a session's is.
+struct LinkDriver(kixel_net::link::Driver<MockSession>);
+
+impl moq_net::clock::Driver for LinkDriver {
+	fn poll(
+		&mut self,
+		now: moq_net::clock::Instant,
+		waiter: &kio::Waiter,
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
+		self.0.poll(now, waiter).map_err(|_| moq_net::Error::Closed)
 	}
 }
 

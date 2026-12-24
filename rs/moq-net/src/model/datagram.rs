@@ -193,6 +193,9 @@ struct State {
 	activity: BTreeMap<u64, stats::DatagramActivity>,
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
+	// The relays the track comes through, on one a session feeds.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	via: super::via::Slot,
 }
 
 /// The datagrams some consumer has yet to read.
@@ -384,6 +387,7 @@ impl Producer {
 			priorities: Default::default(),
 			activity: Default::default(),
 			listed: None,
+			via: Default::default(),
 		};
 		Self {
 			name,
@@ -627,6 +631,12 @@ impl Request {
 		self.producer.priority()
 	}
 
+	/// What the track's upstream says of the relays it comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn told(&self) -> super::via::Told {
+		self.producer.state.read().via.told()
+	}
+
 	/// [`Producer::poll_unused`] for a request.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unused(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -730,6 +740,12 @@ impl Consumer {
 	pub(crate) fn delegate(&mut self) -> stats::Scope {
 		self.delegated = true;
 		self.stats.clone()
+	}
+
+	/// Follows the relays the track comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn via(&self) -> super::via::Via {
+		super::via::Via::copy(self.state.read().via.told())
 	}
 
 	/// The track's name within its broadcast.

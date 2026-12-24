@@ -590,3 +590,19 @@ async fn a_claim_through_exact_paths_is_read_on_every_version() {
 	};
 	kio::clock::timeout(TEST_TIMEOUT, run).await.expect("timed out");
 }
+
+/// A Kixel link's grants cannot say an exact path, so a handle limited to one runs on no link.
+#[kio::test]
+async fn a_link_refuses_an_exact_handle() {
+	let origin = produce_origin(1);
+	let exact = origin.scope_exact("", &[moq_net::Path::from_static("a")]).unwrap();
+	let service = moq_net::link::Service::new();
+	assert!(service.clone().with_subscriber(origin).config().is_ok());
+	let handles = [
+		service.clone().with_publisher(&exact),
+		service.with_subscriber(exact.clone()),
+	];
+	for service in handles {
+		assert!(matches!(service.config(), Err(moq_net::link::Error::Exact)));
+	}
+}

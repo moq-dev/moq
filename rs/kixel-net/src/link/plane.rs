@@ -104,6 +104,8 @@ struct Running {
 	heard: Heard,
 	/// Until the peer sent what it held at first; see [`Lane::synced`].
 	syncing: Option<kio::Shared<bool>>,
+	/// See [`Lane::asks`].
+	asks: kio::Shared<u64>,
 	/// How many claims broader than one of its prefixes the peer is told, as charged to it.
 	presented: usize,
 	/// Messages for the peer the writer has yet to take.
@@ -185,9 +187,7 @@ impl<S: Session> Plane<S> {
 					let Some(peer) = link.peer.filter(|_| link.rights.decided && link.rights.answered) else {
 						return Ok(());
 					};
-					let attach = &self.lane.attach;
-					// A client carries for nobody else, whatever it says of itself or may claim.
-					peer.node.is_some() && !attach.local && attach.root.is_empty() && link.rights.whole(service)
+					peer.node.is_some() && self.lane.attach.exchanges() && link.rights.whole(service)
 				}
 			};
 			self.phase = match routing {
@@ -282,13 +282,16 @@ impl<S: Session> Plane<S> {
 			view_local: attach.view_local,
 			role,
 		};
-		let stream = attach.node.connect(self.tag, port)?.with_clock(link.clock.clone());
+		let mut stream = attach.node.connect(self.tag, port)?.with_clock(link.clock.clone());
+		if let Some(stats) = &attach.stats {
+			stream = stream.with_stats(stats.clone());
+		}
 		let stream = Arc::new(stream);
 		*self.lane.plane.lock() = Shown::Running(stream.clone());
 		let routing = peer.is_some();
 		let allowed = service.claims(&link.rights.issued).clone();
 		Ok(Phase::Running(Box::new(Running {
-			rooted: Rooted::new(stream.clone(), attach.root.clone()),
+			rooted: Rooted::new(stream.clone(), attach)?,
 			stream,
 			routing,
 			priced: link.peer.is_some(),
@@ -299,6 +302,7 @@ impl<S: Session> Plane<S> {
 			answer: Answer::new(routing, link.rights.regions(service)),
 			heard: Heard::new(routing, allowed, priority, attach.hidden),
 			syncing: Some(self.lane.synced.clone()),
+			asks: self.lane.asks.clone(),
 			presented: 0,
 			out: Vec::new(),
 			stall: None,
@@ -369,10 +373,10 @@ impl Running {
 			self.heard
 				.permit(&self.rooted, service.claims(&self.rights.issued).clone())?;
 			let regions = self.rights.regions(service);
-			self.answer.permit(&self.rooted, regions, &mut self.out)?;
+			self.answer.permit(&mut self.rooted, regions, &mut self.out)?;
 		}
 		loop {
-			while let Poll::Ready(now) = self.stream.poll_broader(self.presented, waiter) {
+			while let Poll::Ready(now) = self.rooted.poll_broader(waiter) {
 				let was = std::mem::replace(&mut self.presented, now);
 				usage.present(link.limits, was, now)?;
 			}
@@ -381,7 +385,8 @@ impl Running {
 				Sent::Yielded => true,
 				Sent::Waiting => false,
 			};
-			let Some((reader, _)) = reader.as_deref_mut().filter(|_| self.priced) else {
+			// Answered before its grant is decided, the peer would take there to be no claims.
+			let Some((reader, _)) = reader.as_deref_mut().filter(|_| self.priced && self.rights.decided) else {
 				return Ok(None);
 			};
 			let read = self.poll_recv(link, reader, usage, waiter);
@@ -437,7 +442,7 @@ impl Running {
 			}
 			match self.rooted.poll_wire(waiter) {
 				Poll::Ready(node::Msg::Ask(edit)) => self.heard.ask(edit, &mut self.out),
-				Poll::Ready(msg) => self.answer.output(&self.rooted, msg, &mut self.out)?,
+				Poll::Ready(msg) => self.answer.output(&mut self.rooted, msg, &mut self.out)?,
 				Poll::Pending => {
 					return Ok(match writer.poll_stopped(waiter) {
 						Poll::Ready(ended) => Sent::Stopped(ended),
@@ -475,9 +480,15 @@ impl Running {
 			read = true;
 			match msg {
 				Route::Request { remove, add } if !self.heard.batching() => {
-					self.answer.request(&self.rooted, remove, add)?;
+					self.answer.request(&mut self.rooted, remove, add)?;
 				}
-				msg => self.heard.recv(&self.rooted, msg, link.limits, usage, &mut self.out)?,
+				msg => {
+					let answers = matches!(msg, Route::Ok | Route::Synced { .. });
+					self.heard.recv(&self.rooted, msg, link.limits, usage, &mut self.out)?;
+					if answers {
+						*self.asks.lock() += 1;
+					}
+				}
 			}
 		}
 		Ok(Poll::Ready(None))

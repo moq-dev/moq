@@ -238,9 +238,12 @@ const QMUX_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux01, qmux::Version::
 ///
 /// No moq-transport version pairs with qmux-00: every draft this build speaks is
 /// 18 or newer, and those require qmux-01. A link, which `links` takes, does too, and goes
-/// after every MoQ version.
+/// before every MoQ version: it carries the client's session, and its tunnels too.
 fn supported_subprotocols(versions: &moq_net::Versions, links: bool) -> Vec<String> {
 	let mut out = Vec::new();
+	if links {
+		out.push(format!("{}{}", qmux::Version::QMux01.prefix(), kixel_net::ALPN));
+	}
 	for version in versions.iter() {
 		for &qmux in QMUX_VERSIONS {
 			if qmux == qmux::Version::QMux00 && !version.is_lite() {
@@ -252,9 +255,6 @@ fn supported_subprotocols(versions: &moq_net::Versions, links: bool) -> Vec<Stri
 				out.push(entry);
 			}
 		}
-	}
-	if links {
-		out.push(format!("{}{}", qmux::Version::QMux01.prefix(), kixel_net::ALPN));
 	}
 	for version in qmux::Version::ALL {
 		out.push(version.alpn().to_string());
@@ -353,9 +353,9 @@ mod tests {
 		assert!(list.iter().all(|entry| !entry.contains("moqt-22")));
 	}
 
-	/// A link goes over QMux 1 alone, and only to a client that offers no MoQ version.
+	/// A link goes over QMux 1 alone, ahead of any MoQ version its client offers too.
 	#[test]
-	fn supported_subprotocols_lists_links_after_every_moq_version() {
+	fn supported_subprotocols_lists_links_before_every_moq_version() {
 		let versions = moq_net::Versions::default();
 		let link = format!("qmux-01.{}", kixel_net::ALPN);
 		let is_link = |entry: &&String| entry.ends_with(kixel_net::ALPN);
@@ -368,8 +368,9 @@ mod tests {
 		assert_eq!(list.iter().filter(is_link).collect::<Vec<_>>(), [&link]);
 		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &list).cloned();
 		let moq = format!("qmux-01.{}", newest_moq_alpn());
-		assert_eq!(select(&[link.as_bytes(), moq.as_bytes()]), Some(moq));
-		assert_eq!(select(&[link.as_bytes(), b"qmux-01"]), Some(link.clone()));
+		assert_eq!(select(&[moq.as_bytes(), link.as_bytes()]), Some(link.clone()));
+		assert_eq!(select(&[moq.as_bytes()]), Some(moq));
+		assert_eq!(select(&[b"qmux-01", link.as_bytes()]), Some(link.clone()));
 	}
 
 	#[test]

@@ -406,3 +406,8 @@ async fn a_subscription_past_the_range_cap_is_refused_alone() {
 	settle().await;
 	subscribe(5, 2).await.unwrap();
 }
+
+over_a_link!(
+	a_lite07_claim_past_the_cap_closes_the_session,
+	a_subscription_past_the_range_cap_is_refused_alone,
+);

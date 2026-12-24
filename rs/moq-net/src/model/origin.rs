@@ -23,7 +23,7 @@ use super::{
 	RequestQueue, WeakCache, WeakEntry,
 	announced::AnnounceConsumer,
 	follow::{Follow, Following},
-	front::{Action, Candidate, Event, Front, Refusal},
+	front::{Action, Candidate, Event, Front, Refusal, Upstream},
 };
 use crate::{
 	Error, Identity, Path, Prefixes,
@@ -2611,6 +2611,14 @@ struct OriginScope {
 	exact: Exact,
 }
 
+impl OriginScope {
+	/// Whether `allowed` alone confines the handle.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	fn plain(&self) -> bool {
+		self.excluded.is_empty() && self.hidden.is_empty() && self.mounts.is_empty() && self.exact.is_whole()
+	}
+}
+
 /// The exact paths a handle is limited to, absolute: each reaches itself but nothing beneath
 /// it, unless that is one of them too.
 ///
@@ -2906,7 +2914,6 @@ impl Mount {
 
 impl OriginScope {
 	/// A view that reaches nothing.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn empty() -> Self {
 		Self {
 			allowed: Prefixes::new(),
@@ -3410,6 +3417,29 @@ impl Producer {
 		self.link
 	}
 
+	/// Whether the prefixes it may reach alone confine this handle.
+	#[cfg(feature = "async")]
+	pub(crate) fn plain(&self) -> bool {
+		self.scope.plain()
+	}
+
+	/// `attach`, taking from the peer what this handle could publish, but for the prefixes a grant
+	/// says. `None` for a handle limited to exact paths, as for [`Consumer::attach`].
+	#[cfg(feature = "async")]
+	pub(crate) fn attach(&self, attach: kixel_net::link::Attach) -> Option<kixel_net::link::Attach> {
+		if !self.scope.exact.is_whole() {
+			return None;
+		}
+		let scope = self.scope.clone();
+		Some(attach.with_takes(move |path| publish_path(path).is_ok() && scope.publishes(path)))
+	}
+
+	/// Whether `consumer` reads the origin this handle writes to.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn feeds(&self, consumer: &Consumer) -> bool {
+		self.shared.is_clone(&consumer.shared)
+	}
+
 	/// The route layer node every lite-07 session on this origin shares; see
 	/// [`Consumer::route_node`].
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
@@ -3464,12 +3494,24 @@ impl Producer {
 		self.max_hops
 	}
 
-	/// A producer with *no* allowed prefixes: it can't publish anything and
-	/// advertises no subscribe interest (its `allowed()` is empty, so the
-	/// subscriber issues no ANNOUNCE_PLEASE). Used to fill an unset session half
-	/// so both the publisher and subscriber loops still run.
+	/// A handle on this origin that reaches nothing: it may publish nowhere, and its
+	/// [`allowed`](Self::allowed) is empty.
+	///
+	/// A `link::Service` with no other handle still says which node this end is and how its
+	/// [priority](Self::with_priority) ranks the link, which whatever else the link carries is
+	/// routed by.
+	pub fn empty(&self) -> Self {
+		Self {
+			scope: OriginScope::empty(),
+			..self.clone()
+		}
+	}
+
+	/// A producer on an origin of its own that may publish nowhere and advertises no subscribe
+	/// interest (its `allowed()` is empty, so the subscriber issues no ANNOUNCE_PLEASE). Used to
+	/// fill an unset session half so both the publisher and subscriber loops still run.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn empty() -> Self {
+	pub(crate) fn detached() -> Self {
 		// No allowed prefixes means no broadcast is ever created, so nothing will
 		// ever be queued on the detached submission handle.
 		let (tasks, _) = TaskSet::new();
@@ -6357,6 +6399,23 @@ impl Logical {
 }
 
 impl TrackIo {
+	/// Name the copy the track comes from: that of its `upstream`, unless it was asked for
+	/// none yet. Only a track no route is left for comes from the copy its readers drain: another
+	/// relay may read that one's route through this relay already, and would give up a copy that
+	/// comes from here now.
+	fn trace(&self, upstream: Upstream) {
+		let read = (self.copy.as_ref()).map(|(source, copy, _)| (*source, copy));
+		let copy = match upstream {
+			Upstream::Asked => None,
+			Upstream::Source(source) => (self.query.iter().chain(&self.staged))
+				.map(|asked| (asked.source, &asked.copy))
+				.chain(read)
+				.find_map(|(from, copy)| (from == source).then_some(copy)),
+			Upstream::None => read.map(|(_, copy)| copy),
+		};
+		self.routes.comes_from(copy);
+	}
+
 	/// Whether anyone reads the track: a reader of the open track, or anything still holding
 	/// a finished one whose reads move with the front, such as a fetch of a group below its
 	/// end. A track that failed or concluded owes its holders nothing.
@@ -7422,8 +7481,14 @@ impl kio::Task for FrontServe {
 				let selected = matches!(event, Event::Selected { .. });
 				let news = self.front.news();
 				let previous = self.front.serving();
+				let asked = self.front.asking();
+				let mut moved: Vec<track::Key> = event.track().cloned().into_iter().collect();
 				let actions = self.front.step(event);
 				let serving = self.front.serving();
+				let switched = serving != previous
+					|| self.front.asking() != asked
+					|| actions.iter().any(|action| matches!(action, Action::Detach { .. }));
+				moved.extend(actions.iter().filter_map(Action::moves).cloned());
 				if serving != previous {
 					// Route datagrams before Resolve exposes the broadcast. On later switches,
 					// admit nobody between sources, even while the old claim still wins.
@@ -7749,7 +7814,7 @@ impl kio::Task for FrontServe {
 								{
 									io.splice(asked);
 								}
-								let (_, _, query) = match io.copy.take() {
+								let (_, copy, query) = match io.copy.take() {
 									Some(copy) if wanted => copy,
 									// Nothing in flight: unread, or nothing serving it.
 									copy => {
@@ -7767,6 +7832,7 @@ impl kio::Task for FrontServe {
 									}
 								};
 								io.routes.conclude();
+								io.routes.comes_from(Some(&copy));
 								let TrackIo {
 									weak,
 									routes,
@@ -7784,6 +7850,17 @@ impl kio::Task for FrontServe {
 								});
 							}
 							return Poll::Ready(in_flight);
+						}
+					}
+				}
+				if switched {
+					for (name, io) in &self.tracks {
+						io.trace(self.front.upstream(name));
+					}
+				} else {
+					for name in &moved {
+						if let Some(io) = self.tracks.get(name) {
+							io.trace(self.front.upstream(name));
 						}
 					}
 				}
@@ -11823,14 +11900,7 @@ impl Consumer {
 	/// every other session, which exchanges claims and no routes.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeName> {
-		let whole = |root: &Path, scope: &OriginScope| {
-			root.is_empty()
-				&& scope.allowed.matches("")
-				&& scope.excluded.is_empty()
-				&& scope.hidden.is_empty()
-				&& scope.mounts.is_empty()
-				&& scope.exact.is_whole()
-		};
+		let whole = |root: &Path, scope: &OriginScope| root.is_empty() && scope.allowed.matches("") && scope.plain();
 		let routing = self.proxy
 			&& !self.horizon.local
 			&& subscribe.link() != Link::Local
@@ -11838,6 +11908,20 @@ impl Consumer {
 			&& whole(&self.root, &self.scope)
 			&& whole(subscribe.root(), &subscribe.scope);
 		routing.then(|| self.route_node().me())
+	}
+
+	/// `attach`, showing the peer what this handle does of its root, but for the prefixes a grant
+	/// says. `None` for a handle limited to exact paths, which a link cannot tell apart.
+	#[cfg(feature = "async")]
+	pub(crate) fn attach(&self, mut attach: kixel_net::link::Attach) -> Option<kixel_net::link::Attach> {
+		if !self.scope.exact.is_whole() {
+			return None;
+		}
+		attach = attach.with_excluded(self.scope.excluded.iter().cloned());
+		for Mount { at, target, exact } in self.scope.mounts.iter().cloned() {
+			attach = attach.with_mount(kixel_net::link::Mount::new(at, target).with_exact(exact));
+		}
+		Some(attach)
 	}
 
 	/// The route layer node every lite-07 session on this origin shares, created on

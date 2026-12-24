@@ -1559,6 +1559,7 @@ impl<'a> Message<'a> for SubscribeOld {
 ///   (SUBSCRIBE_OK was removed; acceptance is implicit).
 /// - Lite07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP, `0x3` SUBSCRIBE_SKIP, `0x4`
 ///   SUBSCRIBE_START (one per range), and `0x5` SUBSCRIBE_OLD.
+/// - Over a Kixel link: also `0x6` SUBSCRIBE_PATH.
 #[derive(Clone, Debug)]
 pub enum SubscribeResponse {
 	Ok(SubscribeOk),
@@ -1567,6 +1568,7 @@ pub enum SubscribeResponse {
 	Drop(SubscribeDrop),
 	Skip(SubscribeSkip),
 	Old(SubscribeOld),
+	Path(super::RelayPath),
 }
 
 /// Write a `type` varint followed by the size-prefixed message body.
@@ -1601,7 +1603,8 @@ impl Encode<Version> for SubscribeResponse {
 				Self::Drop(drop) => encode_typed(w, 2, drop, version)?,
 				Self::Skip(skip) if version.has_skip() => encode_typed(w, 3, skip, version)?,
 				Self::Old(old) if version.has_skip() => encode_typed(w, 5, old, version)?,
-				Self::Ok(_) | Self::Skip(_) | Self::Old(_) => return Err(EncodeError::Version),
+				Self::Path(path) if version.is_link() => encode_typed(w, 6, path, version)?,
+				Self::Ok(_) | Self::Skip(_) | Self::Old(_) | Self::Path(_) => return Err(EncodeError::Version),
 			},
 		}
 
@@ -1630,6 +1633,7 @@ impl<'a> Decode<'a, Version> for SubscribeResponse {
 					3 if version.has_skip() => Ok(Self::Skip(SubscribeSkip::decode(buf, version)?)),
 					4 if version.has_ranges() => Ok(Self::Start(SubscribeStart::decode(buf, version)?)),
 					5 if version.has_skip() => Ok(Self::Old(SubscribeOld::decode(buf, version)?)),
+					6 if version.is_link() => Ok(Self::Path(super::RelayPath::decode(buf, version)?)),
 					_ => Err(DecodeError::InvalidMessage(typ)),
 				}
 			}

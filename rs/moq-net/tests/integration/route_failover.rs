@@ -29,7 +29,7 @@ use support::Kind;
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer_with_latency};
 
 /// How often a publisher writes a frame.
-const STEP: Duration = Duration::from_millis(20);
+pub(super) const STEP: Duration = Duration::from_millis(20);
 
 /// How often a publisher writes a frame to the mesh's 33 readers: often enough that a
 /// reader's gap shows, rarely enough that the mesh fixtures stay cheap.
@@ -137,7 +137,7 @@ impl Churn {
 
 /// A broadcast's `video` track, written one frame every step, each payload naming the
 /// frame's index.
-struct Feed {
+pub(super) struct Feed {
 	track: track::Producer,
 	/// How often it writes a frame.
 	step: Duration,
@@ -148,7 +148,7 @@ struct Feed {
 }
 
 impl Feed {
-	fn new(track: track::Producer, start: kio::clock::Instant, step: Duration) -> Self {
+	pub(super) fn new(track: track::Producer, start: kio::clock::Instant, step: Duration) -> Self {
 		Self {
 			track,
 			step,
@@ -159,7 +159,7 @@ impl Feed {
 	}
 
 	/// Write `count` frames, one every step.
-	async fn run(&mut self, count: u64) {
+	pub(super) async fn run(&mut self, count: u64) {
 		for _ in 0..count {
 			let index = self.written.len() as u64;
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
@@ -184,10 +184,14 @@ impl Feed {
 }
 
 /// A frame a reader got, by index, and when; or the error that ended its subscription.
-type Got = moq_net::Result<(u64, Duration)>;
+pub(super) type Got = moq_net::Result<(u64, Duration)>;
 
 /// Read every frame of `video` at `path` through `node`, following it from the start.
-async fn reader(node: &origin::Producer, path: &str, start: kio::clock::Instant) -> mpsc::UnboundedReceiver<Got> {
+pub(super) async fn reader(
+	node: &origin::Producer,
+	path: &str,
+	start: kio::clock::Instant,
+) -> mpsc::UnboundedReceiver<Got> {
 	reader_of(node, path, "video", start).await
 }
 
@@ -242,7 +246,7 @@ async fn reader_of(
 /// What a reader got of a feed: frames it missed, frames out of order or twice, the error
 /// that ended it, and the longest any frame took to reach it.
 #[derive(Debug, Default)]
-struct Liveness {
+pub(super) struct Liveness {
 	lost: u64,
 	misordered: u64,
 	ended: Option<Error>,
@@ -250,7 +254,7 @@ struct Liveness {
 }
 
 impl Liveness {
-	fn of(rx: &mut mpsc::UnboundedReceiver<Got>, feed: &Feed) -> Self {
+	pub(super) fn of(rx: &mut mpsc::UnboundedReceiver<Got>, feed: &Feed) -> Self {
 		let mut live = Self::default();
 		let mut next = 0;
 		while let Ok(got) = rx.try_recv() {
@@ -273,8 +277,13 @@ impl Liveness {
 		live
 	}
 
+	/// Every frame arrived, once, and the subscription stands.
+	pub(super) fn whole(&self) -> bool {
+		self.lost == self.misordered && self.ended.is_none()
+	}
+
 	/// Every frame arrived, once and in order, and the subscription stands.
-	fn seamless(&self) -> bool {
+	pub(super) fn seamless(&self) -> bool {
 		self.lost == 0 && self.misordered == 0 && self.ended.is_none()
 	}
 }
@@ -375,7 +384,7 @@ fn delta(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> BTree
 }
 
 /// Close a session at both ends, as a dropped connection does.
-fn cut(pair: &MockPair) {
+pub(super) fn cut(pair: &MockPair) {
 	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
@@ -1374,3 +1383,10 @@ async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
 	drop(broadcast);
 	!gone
 }
+
+over_a_link!(
+	a_move_overlaps_the_routes_until_the_new_one_delivers,
+	a_route_back_within_its_debounce_strands_no_reader,
+	a_two_relay_loop_ends_with_its_routes,
+	sibling_sessions_share_a_split_horizon,
+);

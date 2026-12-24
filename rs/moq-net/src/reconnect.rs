@@ -1773,7 +1773,7 @@ impl<A, E> Sessions<Watched> for Runtime<A, E> {
 	}
 	fn timeout(&mut self, peer: &Watched) {
 		// Release auth before the next address's session can attach to the same handle.
-		peer.session.link().close(Error::Timeout);
+		peer.session.tokens().close(Error::Timeout);
 		peer.session.abort(Error::Timeout);
 	}
 }

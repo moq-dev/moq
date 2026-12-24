@@ -51,6 +51,13 @@ impl<T> Recv<T> {
 	}
 }
 
+/// What a read does with the bytes it found.
+enum Take {
+	Read,
+	/// Leave them for the next read.
+	Leave,
+}
+
 /// A receive stream read one value at a time.
 pub(crate) struct Reader<R> {
 	stream: R,
@@ -77,11 +84,13 @@ impl<R: poll::RecvStream> Reader<R> {
 	}
 
 	/// Read what `measure` says the front of the stream holds. It answers with the bytes the
-	/// value takes, which may name more than arrived, from the first `peek` bytes.
+	/// value takes, which may name more than arrived, from the first `peek` bytes. Only a value
+	/// that fits those may be left.
 	fn poll_value<T>(
 		&mut self,
 		waiter: &kio::Waiter,
 		peek: usize,
+		take: Take,
 		measure: impl Fn(&[u8]) -> Result<usize, DecodeError>,
 		decode: impl FnOnce(&[u8]) -> Result<T, DecodeError>,
 	) -> Poll<Recv<T>> {
@@ -119,8 +128,14 @@ impl<R: poll::RecvStream> Reader<R> {
 				continue;
 			}
 			self.want = 1;
-			let value = decode(&lease.copy_to_bytes(want));
-			lease.release();
+			let value = match take {
+				Take::Read => {
+					let value = decode(&lease.copy_to_bytes(want));
+					lease.release();
+					value
+				}
+				Take::Leave => decode(&head[..want]),
+			};
 			return Poll::Ready(match value {
 				Ok(value) => Recv::Message(value),
 				// The whole value arrived, so it claims more than its own length.
@@ -133,8 +148,20 @@ impl<R: poll::RecvStream> Reader<R> {
 	}
 
 	pub fn poll_varint(&mut self, waiter: &kio::Waiter) -> Poll<Recv<u64>> {
-		let measure = |head: &[u8]| Ok(head.first().map_or(1, |first| first.leading_ones() as usize + 1));
-		self.poll_value(waiter, 1, measure, |bytes| Decoder::new(bytes).varint())
+		self.poll_value(waiter, 1, Take::Read, varint_len, |bytes| Decoder::new(bytes).varint())
+	}
+
+	/// The varint the stream begins with, left there for the next read.
+	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Recv<u64>> {
+		self.poll_value(waiter, MAX_VARINT, Take::Leave, varint_len, |bytes| {
+			Decoder::new(bytes).varint()
+		})
+	}
+
+	/// Pass the varint [`Self::poll_peek`] read.
+	pub fn skip(&mut self) {
+		// It arrived whole, so only a stream that failed since has less, which its next read says.
+		let _ = self.poll_varint(&kio::Waiter::noop());
 	}
 
 	pub fn poll_message<M: Message>(&mut self, waiter: &kio::Waiter) -> Poll<Recv<M>> {
@@ -144,7 +171,7 @@ impl<R: poll::RecvStream> Reader<R> {
 			let (_, len) = frame::<M>(&mut buf)?;
 			Ok(head.len() - buf.remaining() + len)
 		};
-		self.poll_value(waiter, peek, measure, |bytes| {
+		self.poll_value(waiter, peek, Take::Read, measure, |bytes| {
 			let mut buf = Decoder::new(bytes);
 			let (typ, _) = frame::<M>(&mut buf)?;
 			M::decode(typ, buf)
@@ -158,8 +185,13 @@ impl<R: poll::RecvStream> Reader<R> {
 		decode: impl FnOnce(&mut Decoder<'_>) -> Result<T, DecodeError>,
 	) -> Poll<Recv<T>> {
 		let measure = |head: &[u8]| Ok(head.first().map_or(1, |first| first.leading_ones() as usize + 2));
-		self.poll_value(waiter, 1, measure, |bytes| decode(&mut Decoder::new(bytes)))
+		self.poll_value(waiter, 1, Take::Read, measure, |bytes| decode(&mut Decoder::new(bytes)))
 	}
+}
+
+/// How many bytes the varint starting `head` takes.
+fn varint_len(head: &[u8]) -> Result<usize, DecodeError> {
+	Ok(head.first().map_or(1, |first| first.leading_ones() as usize + 1))
 }
 
 /// A send stream written one message at a time.

@@ -19,10 +19,14 @@
 //! Then every client leaves, each relay's tables return to what they were before the first
 //! joined, and once the relays stop too no timer stays armed.
 //!
+//! Every case runs twice, by what the relays' links to each other run ([`Mesh`]): plain moq-lite-07,
+//! and kixel links, whose loops of three relays end too. Clients speak moq-lite-07 either way.
+//!
 //! Each case runs through [`Replay`](kio::clock::sim::Replay), so its seed replays it exactly,
 //! and a failure shrinks to its shortest schedule. The merge gate runs [`GATE`] fixed cases;
 //! `just test fault-schedules` sweeps fresh ones, as Nightly does. `MOQ_FAULT_SEED`,
-//! `MOQ_FAULT_CASE` and `MOQ_FAULT_CASES` pick them. Rerun the command a failure prints with
+//! `MOQ_FAULT_CASE` and `MOQ_FAULT_CASES` pick them, and the recipe takes one mesh by its protocol in
+//! `MOQ_FAULT_MESH`. Rerun the command a failure prints with
 //! `RUST_LOG=faults,moq_relay=debug` for its story.
 
 use std::{
@@ -42,7 +46,7 @@ mod world;
 
 use client::Stop;
 use schedule::{Case, Role};
-use world::{Tables, World};
+use world::{Mesh, Tables, World};
 
 /// How long a silent peer, or a dial, is waited for, short of the defaults so a schedule fits
 /// more.
@@ -93,21 +97,41 @@ const COVERED: u64 = 2048;
 /// this common needs no more.
 const ENOUGH: u64 = 8;
 
-/// Text of the failures the product is known to have, each with the issue to fix it. A sweep
-/// counts and prints them, and fails only past [`TOLERATED`] of one. A known failure still ends
-/// its own schedule, whose later checks never run. Delete each with its issue.
+/// The failures the product is known to have. A sweep counts and prints them, and fails only past
+/// [`TOLERATED`] of one. A known failure still ends its own schedule, whose later checks never run.
+/// Delete each with its issue.
 ///
 /// A livelock names only the session's end that spun, so either end's may be the other's bug.
-const KNOWN: [(&str, &str); 2] = [
-	(
-		"a routing loop across three relays ends with its routes",
-		"https://github.com/moq-dev/moq/issues/13406",
-	),
-	(
-		"livelock: the task spawned at rs/moq-tokio/src/server.rs",
-		"https://github.com/moq-dev/moq/issues/13131",
-	),
+const KNOWN: [Known; 2] = [
+	Known {
+		text: "a routing loop across three relays ends with its routes",
+		issue: "https://github.com/moq-dev/moq/issues/13406",
+		// Only a link tells a relay the path its tracks come through.
+		meshes: &[Mesh::Lite07],
+	},
+	Known {
+		text: "livelock: the task spawned at rs/moq-tokio/src/server.rs",
+		issue: "https://github.com/moq-dev/moq/issues/13131",
+		meshes: &[Mesh::Lite07, Mesh::Kixel],
+	},
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Known {
+	/// What a failure of its says.
+	text: &'static str,
+	/// The issue to fix it.
+	issue: &'static str,
+	/// Which have it. Any other's failure is new.
+	meshes: &'static [Mesh],
+}
+
+impl Known {
+	/// The one a schedule over `mesh` that broke as `failure` says ran into.
+	fn find(mesh: Mesh, failure: &str) -> Option<Self> {
+		(KNOWN.into_iter()).find(|known| known.meshes.contains(&mesh) && failure.contains(known.text))
+	}
+}
 
 /// One schedule in this many may hit a [`KNOWN`] failure, over three times as many as hit the
 /// most common one. A run of fewer, as the merge gate's or one case's, tolerates none.
@@ -129,12 +153,18 @@ const SITES: [&str; 12] = [
 	"a schedule left a flow undisturbed",
 ];
 
-/// Run one schedule to its end, returning how many groups reached an undisturbed reader.
-async fn run(case: Case) -> u64 {
+/// Run one schedule over `mesh` to its end, returning how many groups reached an undisturbed reader.
+async fn run(mesh: Mesh, case: Case) -> u64 {
 	let _log = log();
-	let world = World::start(case).await;
+	let world = World::start(mesh, case).await;
 	kio::clock::sleep(RECOVERY / 2).await;
 	let before = world.tables();
+	let protocols = world.protocols();
+	kio::sim_always!(
+		!protocols.is_empty() && protocols.iter().all(|protocol| protocol == mesh.protocol()),
+		"every link between relays runs what the mesh does",
+		"{protocols:?} over {mesh:?}"
+	);
 
 	for client in world.case.clients() {
 		world.join(client);
@@ -214,27 +244,47 @@ fn setting(name: &str, fallback: u64) -> u64 {
 	std::env::var(name).map_or(fallback, |value| value.parse().expect(name))
 }
 
-/// The cases `MOQ_FAULT_SEED`, `MOQ_FAULT_CASE` and `MOQ_FAULT_CASES` pick.
 #[test]
 fn schedules_hold_the_invariants() {
-	let replay = Replay::new(run);
+	sweep(Mesh::Lite07, Replay::new(|case| run(Mesh::Lite07, case)));
+}
+
+#[test]
+fn schedules_hold_the_invariants_over_kixel() {
+	sweep(Mesh::Kixel, Replay::new(|case| run(Mesh::Kixel, case)));
+}
+
+/// The case that found the loop of three relays moq-lite-07 never ends, and links do.
+#[test]
+fn a_loop_of_three_relays_ends_over_kixel() {
+	let replay = Replay::new(|case| run(Mesh::Kixel, case));
+	if let Some(Broke::New(failure)) = check(&replay, Mesh::Kixel, false, 1, 1365) {
+		panic!("{failure}");
+	}
+}
+
+/// Run the cases `MOQ_FAULT_SEED`, `MOQ_FAULT_CASE` and `MOQ_FAULT_CASES` pick over `mesh`.
+fn sweep(mesh: Mesh, replay: Replay<Case, u64>) {
 	let seed = setting("MOQ_FAULT_SEED", 0x6d6f71);
 	let first = setting("MOQ_FAULT_CASE", 0);
 	let cases = setting("MOQ_FAULT_CASES", GATE);
-	eprintln!("MOQ_FAULT_SEED={seed} MOQ_FAULT_CASE={first} MOQ_FAULT_CASES={cases}");
+	eprintln!(
+		"MOQ_FAULT_SEED={seed} MOQ_FAULT_CASE={first} MOQ_FAULT_CASES={cases} over {}",
+		mesh.protocol()
+	);
 
 	// Each case is two processes, so half the host's cores keep it full.
 	let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
 	let (next, failures) = (AtomicU64::new(first), AtomicU64::new(0));
 	let excused = cases >= TOLERATED;
-	let sweep = || {
+	let work = || {
 		let (mut sites, mut broken) = (Assertions::new(SITES), Vec::new());
 		loop {
 			let index = next.fetch_add(1, Ordering::Relaxed);
 			if index >= first + cases || failures.load(Ordering::Relaxed) >= ENOUGH {
 				return (SITES.map(|site| sites.hits(site)), broken);
 			}
-			if let Some(broke) = sites.observe(|| check(&replay, excused, seed, index)) {
+			if let Some(broke) = sites.observe(|| check(&replay, mesh, excused, seed, index)) {
 				if matches!(broke, Broke::New(_)) {
 					failures.fetch_add(1, Ordering::Relaxed);
 				}
@@ -244,7 +294,7 @@ fn schedules_hold_the_invariants() {
 	};
 	let (mut reached, mut broken) = (SITES.map(|site| (site, 0)), Vec::new());
 	std::thread::scope(|scope| {
-		let workers: Vec<_> = (0..workers.min(cases as usize)).map(|_| scope.spawn(sweep)).collect();
+		let workers: Vec<_> = (0..workers.min(cases as usize)).map(|_| scope.spawn(work)).collect();
 		for worker in workers {
 			let (hits, breaks) = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 			reached
@@ -257,18 +307,22 @@ fn schedules_hold_the_invariants() {
 	broken.sort_by_key(|(index, _)| *index);
 
 	let (mut failed, mut known) = (Vec::new(), BTreeMap::<_, Vec<_>>::new());
-	let regenerate =
-		|index| format!("regenerate it with MOQ_FAULT_SEED={seed} MOQ_FAULT_CASE={index} MOQ_FAULT_CASES=1");
+	let regenerate = |index| {
+		format!(
+			"regenerate it with MOQ_FAULT_MESH={} MOQ_FAULT_SEED={seed} MOQ_FAULT_CASE={index} MOQ_FAULT_CASES=1",
+			mesh.protocol()
+		)
+	};
 	for (index, broke) in broken {
 		match broke {
-			Broke::Known(entry) => known.entry(entry).or_default().push(index),
+			Broke::Known(known_as) => known.entry(known_as).or_default().push(index),
 			Broke::New(failure) => {
 				eprintln!("{failure}\n{}\n", regenerate(index));
 				failed.push(index);
 			}
 		}
 	}
-	for ((text, issue), indexes) in known {
+	for (Known { text, issue, .. }, indexes) in known {
 		eprintln!("{} known failures of {issue} ({text}): {indexes:?}", indexes.len());
 		if indexes.len() as u64 > cases / TOLERATED {
 			eprintln!("more than known; {}", regenerate(indexes[0]));
@@ -289,14 +343,14 @@ fn schedules_hold_the_invariants() {
 /// How a schedule broke an invariant.
 enum Broke {
 	/// One of [`KNOWN`].
-	Known((&'static str, &'static str)),
+	Known(Known),
 	/// The shortest schedule found that does, and how.
 	New(String),
 }
 
-/// Run case `index` of `seed`, shrinking a failure to its shortest schedule unless it is
+/// Run case `index` of `seed` over `mesh`, shrinking a failure to its shortest schedule unless it is
 /// [`KNOWN`] and `excused`, or a livelock: each attempt at one takes up to minutes of polls.
-fn check(replay: &Replay<Case, u64>, excused: bool, seed: u64, index: u64) -> Option<Broke> {
+fn check(replay: &Replay<Case, u64>, mesh: Mesh, excused: bool, seed: u64, index: u64) -> Option<Broke> {
 	let mut bytes = [0; 32];
 	bytes[..8].copy_from_slice(&seed.to_le_bytes());
 	bytes[8..16].copy_from_slice(&index.to_le_bytes());
@@ -316,7 +370,7 @@ fn check(replay: &Replay<Case, u64>, excused: bool, seed: u64, index: u64) -> Op
 		let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay.run(seed ^ index, &case)));
 		let Err(panic) = ran else { return Ok(()) };
 		let failure = *panic.downcast::<String>().expect("Replay panics with a message");
-		let known = KNOWN.into_iter().find(|(text, _)| failure.contains(text));
+		let known = Known::find(mesh, &failure);
 		let kind = (known, failure.contains("panicked: livelock: "));
 		// One failure never shrinks into another.
 		if *broke.get_or_init(|| kind) != kind || (excused && known.is_some()) {

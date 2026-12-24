@@ -119,3 +119,5 @@ async fn upstream_priority_follows_the_subscribers() {
 	}
 	assert!(failures.is_empty(), "{failures:#?}");
 }
+
+over_a_link!(upstream_priority_follows_the_subscribers,);

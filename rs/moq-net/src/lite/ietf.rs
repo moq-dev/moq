@@ -366,13 +366,15 @@ impl<'a> Message<'a> for TrackProperties {
 #[cfg(test)]
 mod tests;
 
-/// Peer a relay behind `upstream` over moq-lite 07, the way a cluster does. The client
-/// (downstream) and server (upstream) each offer the `ietf` extension per `offer`.
-/// Returns the downstream origin once it learned of `broadcast`, and the sessions to hold.
+/// Peer a relay behind `upstream` over moq-lite 07, the way a cluster does, or over a Kixel
+/// `link`. The client (downstream) and server (upstream) each offer the `ietf` extension per
+/// `offer`, as naming a node does over a link. Returns the downstream origin once it learned of
+/// `broadcast`, and the sessions to hold.
 #[cfg(all(test, feature = "async"))]
 pub(crate) async fn test_hop(
 	upstream: &crate::origin::Producer,
 	broadcast: &str,
+	link: bool,
 	offer: [bool; 2],
 ) -> (crate::origin::Producer, [crate::Session; 2]) {
 	use crate::model::ProduceTest;
@@ -380,29 +382,57 @@ pub(crate) async fn test_hop(
 	let downstream = crate::origin::Config::new(std::num::NonZeroU64::new(3).unwrap()).produce();
 	let (client, server) = crate::transport::memory::pair({
 		let mut config = crate::transport::memory::Config::default();
-		config.protocol = Some(version.alpn().to_string());
+		let protocol = if link { kixel_net::ALPN } else { version.alpn() };
+		config.protocol = Some(protocol.to_string());
 		config
 	});
-	let dial = crate::Client::new()
-		.with_versions(version.into())
-		.with_ietf(offer[0])
-		.with_subscriber(downstream.clone());
-	let serve = crate::Server::new()
-		.with_versions(version.into())
-		.with_ietf(offer[1])
-		.with_publisher(upstream.consume());
-	let (client, server) = futures::join!(
-		async {
-			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-			session
-		},
-		async {
-			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-			session
-		},
-	);
+	let sessions = match link {
+		true => {
+			let dial = crate::link::Service::new().with_subscriber(downstream.clone());
+			let serve = crate::link::Service::new().with_publisher(upstream.consume());
+			let config = |service: &crate::link::Service, node: crate::NodeId, offer: bool| {
+				let mut config = service.config().unwrap();
+				config.node = offer.then_some(node);
+				config
+			};
+			let now = kio::clock::now();
+			let near = config(&dial, downstream.consume().node(), offer[0]);
+			let (near, driver) = kixel_net::link::connect(client, near, now).unwrap();
+			drop(kio::clock::sim::spawn(driver.run()));
+			let request = kixel_net::link::Accept::new(server).request().await.unwrap();
+			let far = config(&serve, upstream.consume().node(), offer[1]);
+			let (far, driver) = request.ok(far, now).unwrap();
+			drop(kio::clock::sim::spawn(driver.run()));
+			[(dial, near), (serve, far)].map(|(service, link)| {
+				let (session, driver) = service.start(&link, now).unwrap();
+				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				session
+			})
+		}
+		false => {
+			let dial = crate::Client::new()
+				.with_versions(version.into())
+				.with_ietf(offer[0])
+				.with_subscriber(downstream.clone());
+			let serve = crate::Server::new()
+				.with_versions(version.into())
+				.with_ietf(offer[1])
+				.with_publisher(upstream.consume());
+			futures::join!(
+				async {
+					let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+					drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+					session
+				},
+				async {
+					let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+					drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+					session
+				},
+			)
+			.into()
+		}
+	};
 	downstream
 		.consume()
 		.path_routes(broadcast)
@@ -410,7 +440,7 @@ pub(crate) async fn test_hop(
 		.next()
 		.await
 		.expect("the hop announced the broadcast");
-	(downstream, [client, server])
+	(downstream, sessions)
 }
 
 #[cfg(all(test, feature = "async"))]

@@ -38,6 +38,7 @@ async fn serving_origin_falls_back_to_the_assigned_identity() {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
@@ -252,6 +253,7 @@ async fn a_flood_of_control_streams_yields() {
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let mut publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local.clone()),
@@ -291,6 +293,7 @@ fn probe_server(
 	let origin = Hop::random().produce();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session,
@@ -652,6 +655,7 @@ async fn leave_request<R: Request>(version: Version, request: &impl Encode<Versi
 	peer_setup.set(crate::lite::Setup::default()).unwrap();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
@@ -802,6 +806,7 @@ async fn a_broadcast_too_long_under_the_root_is_refused_per_request() {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
+			link: None,
 			probe: lite::ProbeLevel::None,
 			estimate: kio::Producer::default().passive(),
 			runtime: crate::clock::sim(),
@@ -871,6 +876,7 @@ async fn track_info_outranks_the_track_groups() {
 	peer_setup.set(crate::lite::Setup::default()).unwrap();
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -922,6 +928,7 @@ fn legacy_publisher(version: Version, origin: &crate::origin::Producer) -> (Publ
 	let sink = SinkSession::new(crate::lite::test_transport::Log::default()).with_datagrams(1200);
 	let log = sink.log.datagrams.clone();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -1212,6 +1219,7 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 				peer_setup.set(crate::lite::Setup::default()).unwrap();
 				let (_, goaway) = crate::goaway::Handle::new(true);
 				let publisher = Publisher::new(PublisherConfig {
+					link: None,
 					probe: lite::ProbeLevel::None,
 					estimate: kio::Producer::default().passive(),
 					runtime: crate::clock::sim(),
@@ -1362,6 +1370,7 @@ async fn a_pending_subscribe_joins_the_newest_group_once_resolved() {
 				let (_, goaway) = crate::goaway::Handle::new(true);
 				let log = Log::default();
 				let publisher = Publisher::new(PublisherConfig {
+					link: None,
 					probe: lite::ProbeLevel::None,
 					runtime: crate::clock::sim(),
 					session: crate::driver::Transport::new(SinkSession::new(log.clone())),
@@ -1494,6 +1503,7 @@ async fn a_subscribe_update_is_not_a_close() {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let version = Version::Lite07;
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
@@ -1660,6 +1670,7 @@ async fn running() -> Running {
 	let (_, goaway) = crate::goaway::Handle::new(true);
 	let version = Version::Lite07;
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -1929,6 +1940,7 @@ async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 	let version = Version::Lite07;
 	let groups = ScriptedSession::new(Vec::new()).with_groups();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		estimate: kio::Producer::default().passive(),
 		runtime: crate::clock::sim(),
@@ -2480,6 +2492,7 @@ fn grouped_publisher(origin: origin::Consumer) -> (Publisher, crate::lite::test_
 	let session = ScriptedSession::new(Vec::new()).with_groups();
 	let log = session.log.clone();
 	let publisher = Publisher::new(PublisherConfig {
+		link: None,
 		probe: lite::ProbeLevel::None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
@@ -3045,6 +3058,7 @@ impl FetchWire {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
+			link: None,
 			probe: lite::ProbeLevel::None,
 			runtime: crate::clock::sim(),
 			session: transport,

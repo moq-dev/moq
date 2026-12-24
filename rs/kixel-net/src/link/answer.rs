@@ -95,7 +95,7 @@ impl Answer {
 	}
 
 	/// CLAIM_REQUEST: the peer edits what it asks for.
-	pub fn request(&mut self, stream: &Rooted, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Error> {
+	pub fn request(&mut self, stream: &mut Rooted, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Error> {
 		let unanswered = (self.editing.as_ref()).is_some_and(|editing| editing.removed.is_some());
 		if unanswered || self.request.is_some() {
 			return Err(violation("a CLAIM_REQUEST before the last was answered"));
@@ -138,7 +138,7 @@ impl Answer {
 	}
 
 	/// What the peer may be told of changed.
-	pub fn permit(&mut self, stream: &Rooted, regions: BTreeSet<Path>, out: &mut Vec<Route>) -> Result<(), Error> {
+	pub fn permit(&mut self, stream: &mut Rooted, regions: BTreeSet<Path>, out: &mut Vec<Route>) -> Result<(), Error> {
 		if self.routing || self.regions == regions {
 			return Ok(());
 		}
@@ -157,7 +157,7 @@ impl Answer {
 	}
 
 	/// Take in what the node says next.
-	pub fn output(&mut self, stream: &Rooted, msg: Msg, out: &mut Vec<Route>) -> Result<(), Error> {
+	pub fn output(&mut self, stream: &mut Rooted, msg: Msg, out: &mut Vec<Route>) -> Result<(), Error> {
 		match msg {
 			Msg::Route { origin, offer } => self.route(origin, offer, out),
 			Msg::Claims { origin, changes, floor } => self.claims(origin, changes, floor, out),
@@ -181,12 +181,13 @@ impl Answer {
 		Ok(())
 	}
 
-	/// What the node is asked for in place of `prefix`: itself, or each region within it.
-	fn narrow(&self, prefix: &Path) -> BTreeSet<Path> {
-		match self.routing || route::within_any(prefix, &self.regions) {
+	/// What the node is asked for in place of `prefix`: itself, or each region within it, as
+	/// `stream` reads them.
+	fn narrow(&self, stream: &Rooted, prefix: &Path) -> BTreeSet<Path> {
+		stream.reads(match self.routing || route::within_any(prefix, &self.regions) {
 			true => BTreeSet::from([prefix.clone()]),
 			false => route::within_set(&self.regions, prefix).cloned().collect(),
-		}
+		})
 	}
 
 	/// Whether the peer is told of a claim at `path`.
@@ -201,7 +202,7 @@ impl Answer {
 
 	/// Ask the node for the next edit, unless it is still putting one into effect. A grant
 	/// change goes before a request, so the CLAIM_OK of the request follows what it shows.
-	fn pump(&mut self, stream: &Rooted) -> Result<(), Error> {
+	fn pump(&mut self, stream: &mut Rooted) -> Result<(), Error> {
 		if self.editing.is_some() {
 			return Ok(());
 		}
@@ -211,7 +212,7 @@ impl Answer {
 				let mut waits = BTreeMap::new();
 				let moved: Vec<(u64, BTreeSet<Path>)> = (self.prefixes.iter())
 					.filter(|(_, prefix)| prefix.reads.is_some())
-					.map(|(id, prefix)| (*id, self.narrow(&prefix.path)))
+					.map(|(id, prefix)| (*id, self.narrow(stream, &prefix.path)))
 					.collect();
 				for (id, reads) in moved {
 					let prefix = self.prefixes.get_mut(&id).expect("listed above");
@@ -241,13 +242,13 @@ impl Answer {
 				let mut waits = BTreeMap::new();
 				let mut unsynced = BTreeMap::new();
 				for id in request.add {
-					let reads = self.narrow(&self.prefixes[&id].path);
+					let reads = self.narrow(stream, &self.prefixes[&id].path);
 					edit.add.extend(reads.iter().cloned());
 					waits.extend(reads.iter().map(|read| (read.clone(), id)));
 					unsynced.insert(id, reads.len());
 					self.prefixes.get_mut(&id).expect("added by the request").reads = Some(reads);
 				}
-				stream.recv(Msg::Ask(edit))?;
+				stream.ask(edit)?;
 				self.editing = Some(Editing {
 					removed: Some(removed),
 					waits,

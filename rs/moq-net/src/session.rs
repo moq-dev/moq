@@ -269,8 +269,10 @@ pub struct Session {
 	auth: auth::Handle,
 	/// This session's side of `auth`, kept so a close the driver records before the
 	/// reconnect loop reads it still answers the connection credential.
-	link: auth::Link,
+	tokens: auth::Link,
 	credential: Option<auth::Credential>,
+	/// The Kixel link it runs on; see [`Self::link`].
+	link: Option<kixel_net::link::Control>,
 	/// The subscriptions and fetches the protocol tasks carry.
 	work: Work,
 	/// How many announce snapshots the subscriber has yet to land; see [`Self::poll_synced`].
@@ -423,7 +425,7 @@ impl Session {
 		if let Some(observation) = &self.observation {
 			let _ = observation.id.set(id);
 		}
-		self.link.observe(changes);
+		self.tokens.observe(changes);
 	}
 
 	/// Distinct paths and serving incarnations of accepted egress subscriptions.
@@ -438,7 +440,7 @@ impl Session {
 	/// Current session-wide grant, or `None` when only the origins enforce the admission.
 	#[cfg(feature = "_relay")]
 	pub fn scope(&self) -> Option<auth::Grant> {
-		self.link.scope()
+		self.tokens.scope()
 	}
 
 	/// Ask the driver for one new sample without retaining a session handle.
@@ -513,7 +515,7 @@ impl Session {
 	/// finish each live track or drop all its producer handles.
 	///
 	/// Both protocols withdraw this session's announcements and wait for their
-	/// delivery.
+	/// delivery. Over a [link](crate::link), the peer lets go of them as the link closes instead.
 	pub async fn close(self) -> Result<(), Error> {
 		self.start_close();
 		// The drain outlives this handle, so dropping it cannot cut the drain short.
@@ -553,7 +555,7 @@ impl Session {
 	}
 
 	/// Poll form of [`closed`](Self::closed).
-	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
+	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		Poll::Ready(
 			match ready!(poll_ended(&self.closed, waiter, |ended| ended.err.clone())) {
 				Ok(err) => err,
@@ -658,8 +660,10 @@ impl Session {
 	/// end to the initial set (moq-lite-03/04, and moq-transport without MoQ Active Count) never is
 	/// once it asked, nor is a session that failed or whose peer finished announcing first, so a
 	/// session it replaces lasts its whole handover. A session replacing another serves the same
-	/// routes once this is ready, so the old one can close.
-	pub(crate) fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+	/// routes once this is ready, so the old one can close. One over a [link](Self::link) is ready
+	/// only once the peer sent every claim it held at first of the link's other services too.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.synced.poll(waiter, |count| match **count {
 			0 => Poll::Ready(()),
 			_ => Poll::Pending,
@@ -769,6 +773,15 @@ impl Session {
 		self.auth.clone()
 	}
 
+	/// The Kixel link it is a [service](crate::link) of, or `None` for a session with a connection
+	/// of its own.
+	///
+	/// The link's grants say what the peer may do, in place of [`auth`](Self::auth)'s. Closing
+	/// either closes both.
+	pub fn link(&self) -> Option<&kixel_net::link::Control> {
+		self.link.as_ref()
+	}
+
 	/// The connection credential this side presents on AUTH, or `None` when this session offers no AUTH.
 	pub(crate) fn credential(&self) -> Option<&auth::Credential> {
 		self.credential.as_ref()
@@ -778,18 +791,23 @@ impl Session {
 	/// moq-lite-07 the AUTH_OK to the connection's own credential. Ready at once when the
 	/// handshake already carried that answer, and never on moq-lite 03/04, which have none.
 	pub(crate) fn poll_accepted(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.link.poll_accepted(waiter)
+		self.tokens.poll_accepted(waiter)
 	}
 
 	/// Whether the peer never answers the connection credential, as on moq-lite 03/04, so
 	/// only uptime suggests it took the credential.
 	pub(crate) fn is_silent(&self) -> bool {
-		self.link.is_silent()
+		self.tokens.is_silent()
 	}
 
 	/// This session's side of its [`auth`](Self::auth) handle.
-	pub(crate) fn link(&self) -> &auth::Link {
-		&self.link
+	pub(crate) fn tokens(&self) -> &auth::Link {
+		&self.tokens
+	}
+
+	/// Say which link it runs on.
+	pub(crate) fn on(&mut self, link: kixel_net::link::Control) {
+		self.link = Some(link);
 	}
 }
 
@@ -927,8 +945,9 @@ impl Session {
 			viewers,
 			goaway,
 			auth: auth.handle().clone(),
-			link: auth.clone(),
+			tokens: auth.clone(),
 			credential,
+			link: None,
 			work,
 			synced,
 			datagrams_unrouted,
@@ -1536,43 +1555,9 @@ impl Drop for Withdrawing {
 	}
 }
 
-/// The subscriptions and fetches a session carries in either direction, which
-/// [`Session::idle`] waits to reach zero.
-#[derive(Clone, Default)]
-pub(crate) struct Work(kio::Shared<usize>);
-
-impl Work {
-	/// Count one subscription or fetch until the returned guard drops.
-	pub(crate) fn start(&self) -> Working {
-		*self.0.lock() += 1;
-		Working(self.clone())
-	}
-
-	fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.poll_idle_changed(waiter, false).map(|_| ())
-	}
-
-	fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
-		self.0
-			.poll(waiter, |count| {
-				if (**count == 0) != idle {
-					Poll::Ready(())
-				} else {
-					Poll::Pending
-				}
-			})
-			.map(|count| *count == 0)
-	}
-}
-
-/// One subscription or fetch counted in [`Work`], released on drop.
-pub(crate) struct Working(Work);
-
-impl Drop for Working {
-	fn drop(&mut self) {
-		*self.0.0.lock() -= 1;
-	}
-}
+/// The subscriptions and fetches a session carries in either direction, which [`Session::idle`]
+/// waits to reach zero, beside what a link's other services carry.
+pub(crate) use kixel_net::link::{Work, Working};
 
 /// Bounds on what one peer can make a session hold, where its transport does not already.
 ///

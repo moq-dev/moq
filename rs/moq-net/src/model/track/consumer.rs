@@ -1,3 +1,4 @@
+use super::super::via::Via;
 use super::*;
 
 /// A lazy handle to a single track within a broadcast.
@@ -38,6 +39,13 @@ pub(super) enum Source {
 }
 
 impl Passive {
+	fn via(&self) -> Via {
+		match self {
+			Backend::Cached(copy) => Via::copy(copy.read().cache.via.told()),
+			Backend::Routed(front) => Via::front(front.read().data.clone()),
+		}
+	}
+
 	pub(super) fn request(&self) -> Refreshing {
 		match self {
 			Backend::Cached(copy) => TrackState::request(copy),
@@ -184,6 +192,11 @@ impl Consumer {
 		let state = account.track()?;
 		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
 		Some(cache::Pin::new(account, id))
+	}
+
+	/// Follows the relays the track this handle reads now comes through, if it reads one.
+	pub(in super::super) fn via(&self) -> Option<Via> {
+		self.with_backend(|state| Some(state?.via()))
 	}
 
 	/// Whether these handles resolve to the same cached track, without subscribing.
@@ -1422,6 +1435,12 @@ impl Subscribing {
 			Some((state, subscription)) => (state, subscription),
 			None => (&self.state, &self.subscription),
 		}
+	}
+
+	/// Follows the relays the track comes through, for as long as the subscription lasts.
+	#[cfg(feature = "async")]
+	pub(crate) fn via(&self) -> Via {
+		self.joined().0.passive().via()
 	}
 
 	/// Move what this counts on the track it waits on to the one that took it over, if one did.

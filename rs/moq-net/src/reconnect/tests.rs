@@ -2190,7 +2190,7 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 				session
 			},
 		);
-		let carried = |session: &Session| session.link().carried(&mut 0).map(|token| token.value);
+		let carried = |session: &Session| session.tokens().carried(&mut 0).map(|token| token.value);
 		match signed {
 			true => assert_eq!(carried(&session), None, "{peer}: a signed dial carries a token"),
 			false => assert_eq!(carried(&session), Some(b"held".to_vec())),

@@ -4672,6 +4672,7 @@ dependencies = [
  "bytes",
  "futures",
  "kio",
+ "kixel-net",
  "moq-json",
  "moq-net",
  "serde_json",

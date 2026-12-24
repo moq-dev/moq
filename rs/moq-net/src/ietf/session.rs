@@ -224,7 +224,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle, kio::Cons
 	// the origin's driver.
 	let collect = subscribe.is_none();
 	let subscribe = subscribe
-		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
+		.unwrap_or_else(|| origin::Producer::detached().with_stats(stats.clone()))
 		.with_live_edges(limits.live_edges);
 
 	let withdrawal = crate::session::Withdrawal::default();
@@ -366,7 +366,7 @@ impl Launch {
 		// moq-transport threads concrete origins through the publisher/subscriber.
 		// An unset half gets an empty origin: an empty publish origin announces
 		// nothing, and an empty subscribe origin issues no SUBSCRIBE_NAMESPACE.
-		let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+		let publish = publish.unwrap_or_else(|| origin::Producer::detached().consume().with_stats(stats.clone()));
 		// Counted for the peak only: stream credit bounds them.
 		let subscriptions =
 			crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);

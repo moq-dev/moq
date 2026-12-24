@@ -56,24 +56,7 @@ enum Phase {
 		/// Absent when nothing took [`Relay::activity`](crate::Relay::activity) first.
 		observed: Option<Arc<activity::Live>>,
 	},
-	/// A link that carries tunnels, whose transport may count what crosses it.
-	Linked(Option<kixel_net::transport::Wire>),
 	Closed(Wall),
-}
-
-/// Where a live session's [`Stats`] are read.
-enum Sample {
-	Session(Weak<moq_net::Session>),
-	Link(kixel_net::transport::Wire),
-}
-
-impl Sample {
-	fn take(self) -> Option<Stats> {
-		match self {
-			Self::Session(session) => Some(Stats::new(session.upgrade()?.stats())),
-			Self::Link(wire) => Some(Stats::crossed(&wire)),
-		}
-	}
 }
 
 /// A cloneable wake: a push increments `generation` and every waiter parked on
@@ -129,13 +112,6 @@ impl Sessions {
 }
 
 impl Registration {
-	/// The session is a link that carries tunnels, over a transport that counts on `wire`.
-	pub(crate) fn linked(&self, wire: Option<kixel_net::transport::Wire>) {
-		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
-		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
-		entry.phase = Phase::Linked(wire);
-	}
-
 	/// The decider admitted the session, which starts now.
 	pub(crate) fn admitted(&self) {
 		let started = kio::clock::wall();
@@ -233,20 +209,19 @@ impl Registry {
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
 			.filter_map(|entry| {
-				let (sample, closed): (Option<Sample>, _) = match &entry.phase {
+				let (session, closed) = match &entry.phase {
 					Phase::Admitting => return None,
 					Phase::Admitted => (None, None),
-					Phase::Established { session, .. } => (Some(Sample::Session(session.clone())), None),
-					Phase::Linked(wire) => (wire.clone().map(Sample::Link), None),
+					Phase::Established { session, .. } => (Some(session.clone()), None),
 					Phase::Closed(at) => (None, Some(*at)),
 				};
-				Some((View::from_session(&entry.request, entry.started, closed), sample))
+				Some((View::from_session(&entry.request, entry.started, closed), session))
 			})
 			.collect();
 		matched
 			.into_iter()
-			.map(|(mut view, sample)| {
-				view.stats = sample.and_then(Sample::take);
+			.map(|(mut view, session)| {
+				view.stats = session.and_then(|session| Some(Stats::new(session.upgrade()?.stats())));
 				view
 			})
 			.collect()
@@ -680,26 +655,6 @@ pub struct Stats {
 }
 
 impl Stats {
-	/// A link's, which counts bytes alone.
-	fn crossed(wire: &kixel_net::transport::Wire) -> Self {
-		let bytes = wire.counts_bytes().then(|| crate::connection::crossed(wire));
-		Self {
-			age: Duration::ZERO,
-			rtt: None,
-			estimated_send_rate: None,
-			bytes_sent: bytes.map(|(sent, _)| sent),
-			bytes_received: bytes.map(|(_, received)| received),
-			bytes_lost: None,
-			packets_sent: None,
-			packets_received: None,
-			packets_lost: None,
-			streams_evicted: None,
-			credit_stalls: None,
-			credit_stalled: None,
-			datagrams_unrouted: None,
-		}
-	}
-
 	fn new(stats: moq_net::session::Stats) -> Self {
 		Self {
 			age: kio::clock::now().saturating_duration_since(stats.at),

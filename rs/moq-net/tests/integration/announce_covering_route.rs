@@ -185,3 +185,8 @@ async fn relays_route_a_covering_claim_that_listings_omit() {
 		assert_eq!(request.path().as_str(), "room/lobby.chat", "{version}");
 	}
 }
+
+over_a_link!(
+	relays_route_a_covering_claim_that_listings_omit,
+	remote_lite_peer_hears_the_covering_route,
+);

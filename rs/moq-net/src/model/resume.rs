@@ -144,6 +144,9 @@ struct Route {
 	/// The `news` when `copy`'s route was asked for it, before its info arrived. A group lost
 	/// after the table moved may already have the news it waits for.
 	served_at: u64,
+	/// The copy the track comes from: the selected route's, unless that has yet to ask for one.
+	/// Not always `copy`, which may drain from the route before.
+	via: Option<track::Consumer>,
 }
 
 impl Route {
@@ -451,6 +454,22 @@ impl Producer {
 		}
 	}
 
+	/// Name the copy the track comes from; see [`Route::via`].
+	pub(super) fn comes_from(&self, copy: Option<&track::Consumer>) {
+		let same = match (&self.state.read().via, copy) {
+			(Some(held), Some(copy)) => held.same_channel(copy),
+			(held, copy) => held.is_none() && copy.is_none(),
+		};
+		if same {
+			return;
+		}
+		// Dropped once the lock is released.
+		let _old = match self.state.write() {
+			Ok(mut route) => std::mem::replace(&mut route.via, copy.cloned()),
+			Err(_) => return,
+		};
+	}
+
 	/// The table moved while the serving route still wins; see [`Route::news`].
 	pub(super) fn news(&self) {
 		if let Ok(mut route) = self.state.write() {
@@ -533,6 +552,7 @@ impl Producer {
 		let mut released = None;
 		if let Ok(mut route) = self.state.write() {
 			released = route.copy.take().or(route.parked.take());
+			route.via = None;
 			route.spliced = None;
 			if let Phase::Finished { last: (_, copy), .. } = &mut route.phase {
 				*copy = None;
@@ -614,6 +634,16 @@ impl Consumer {
 			Some((generation, copy)) => (generation, Some(copy.clone()), terminal),
 			None => (route.generation, None, terminal),
 		}
+	}
+
+	/// The copy the track comes from, waking `waiter` once another does; see [`Route::via`].
+	pub(super) fn via(&self, waiter: &kio::Waiter) -> Option<track::Consumer> {
+		let mut via = None;
+		let _ = self.state.poll(waiter, |route| {
+			via = route.via.clone();
+			Poll::<()>::Pending
+		});
+		via
 	}
 
 	/// Whether the front serves `copy` now, and so keeps its skips once it lets go of it.

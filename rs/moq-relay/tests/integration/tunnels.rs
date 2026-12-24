@@ -1,6 +1,6 @@
 //! 1:1 tunnels through a whole relay, on every listener that takes MoQ sessions.
 //!
-//! What a relay does with them is `cluster::tunnels::tests`'s to check, on simulated hosts. This
+//! What a relay does with them is `cluster::links_test`'s to check, on simulated hosts. This
 //! is that each real transport, io_uring workers included, takes a link beside its MoQ sessions,
 //! under the same admission, revocation, and drain.
 
@@ -262,8 +262,9 @@ async fn tunnels_cross_io_uring_workers() {
 	every_transport(io_uring).await;
 }
 
-/// A WebTransport client that offers both protocols gets MoQ, even one that lists links first.
-async fn moq_outranks_links(set: impl FnOnce(&mut Config)) {
+/// A WebTransport client that offers both protocols gets a link, which carries its MoQ session, even
+/// one that lists links last.
+async fn links_outrank_moq(set: impl FnOnce(&mut Config)) {
 	use moq_tokio::quic::{driver, web};
 	let relay = spawn(set).await;
 	let url = &relay
@@ -280,8 +281,8 @@ async fn moq_outranks_links(set: impl FnOnce(&mut Config)) {
 	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).unwrap();
 	let to = ([127, 0, 0, 1], url.port().unwrap()).into();
 	for (offer, picked) in [
-		(&["kixel-00-wip", "moq-lite-06"][..], "moq-lite-06"),
-		(&["unknown", "kixel-00-wip"], "kixel-00-wip"),
+		(&["moq-lite-07", "kixel-00-wip"][..], "kixel-00-wip"),
+		(&["unknown", "moq-lite-07"], "moq-lite-07"),
 	] {
 		let config = driver::client::Config::new(Arc::new(tls.clone()));
 		let conn = within(endpoint.connect(&config, to, "localhost").unwrap())
@@ -298,19 +299,19 @@ async fn moq_outranks_links(set: impl FnOnce(&mut Config)) {
 }
 
 #[tokio::test]
-async fn moq_outranks_links_over_webtransport() {
+async fn links_outrank_moq_over_webtransport() {
 	kio::clock::host_time(); // real sockets
-	moq_outranks_links(|_| {}).await;
+	links_outrank_moq(|_| {}).await;
 }
 
 #[cfg(uring)]
 #[tokio::test]
-async fn moq_outranks_links_on_io_uring_workers() {
+async fn links_outrank_moq_on_io_uring_workers() {
 	kio::clock::host_time(); // real sockets
 	if !crate::runtime_uring::supported() {
 		return;
 	}
-	moq_outranks_links(io_uring).await;
+	links_outrank_moq(io_uring).await;
 }
 
 /// A relay takes no link unless it is told to.

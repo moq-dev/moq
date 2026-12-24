@@ -602,7 +602,7 @@ impl Observer {
 					biased;
 					res = session.close() => {
 						if let Err(err) = res {
-							tracing::debug!(err = err.reason(), "drained dialed link closed with an error");
+							tracing::debug!(%err, "drained dialed link closed with an error");
 						}
 						return;
 					}

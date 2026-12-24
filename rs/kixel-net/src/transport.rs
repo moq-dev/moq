@@ -243,7 +243,13 @@ impl Wire {
 ///
 /// Clones share one value, which starts at zero: nothing to probe for.
 #[derive(Clone, Debug, Default)]
-pub struct Probe(std::sync::Arc<std::sync::atomic::AtomicU64>);
+pub struct Probe(
+	/// The link's own target and the one of the service that runs over it as a session, which
+	/// each sets apart from the other: the sender probes up to the higher.
+	std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>,
+	/// Whether this handle sets the service's.
+	bool,
+);
 
 impl Probe {
 	/// Create a target of zero.
@@ -253,12 +259,22 @@ impl Probe {
 
 	/// The rate to probe up to; zero means don't probe.
 	pub fn target(&self) -> crate::Rate {
-		crate::Rate::from_bps(self.0.load(std::sync::atomic::Ordering::Relaxed))
+		let [link, service] = &*self.0;
+		let load = |target: &std::sync::atomic::AtomicU64| target.load(std::sync::atomic::Ordering::Relaxed);
+		crate::Rate::from_bps(load(link).max(load(service)))
 	}
 
 	/// Set the rate to probe up to.
 	pub fn set_target(&self, rate: crate::Rate) {
-		self.0.store(rate.as_bps(), std::sync::atomic::Ordering::Relaxed);
+		let [link, service] = &*self.0;
+		let target = if self.1 { service } else { link };
+		target.store(rate.as_bps(), std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// The same sender, for the service that runs over the link as a session.
+	pub(crate) fn service(mut self) -> Self {
+		self.1 = true;
+		self
 	}
 }
 

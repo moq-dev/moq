@@ -1,13 +1,15 @@
-//! [`kixel_net::link`]s over every transport here, for the services that run beside MoQ.
+//! [`kixel_net::link`]s over every transport here, which carry MoQ, tunnels, or both.
 //!
-//! [`Client::link`](crate::Client::link) reaches a peer, and a server whose
-//! [`Config::link`](crate::server::Config::link) is set takes links on the ports it takes MoQ
-//! sessions on, handing both out of [`Listener::accept_peer`](crate::Listener::accept_peer).
-//! Either side then has what a credential can be tied to (who was dialed, where, and with which
-//! certificate) before it starts the link.
+//! A [`Client`](crate::Client) built [`with_link`](crate::Client::with_link) runs its MoQ sessions
+//! over a link to every peer that takes them, and [`Client::link`](crate::Client::link) reaches one
+//! for a link alone. A server whose [`Config::link`](crate::server::Config::link) is set takes links
+//! on the ports it takes MoQ sessions on, handing both out of
+//! [`Listener::accept_peer`](crate::Listener::accept_peer). Either side of a link alone then has
+//! what a credential can be tied to (who was dialed, where, and with which certificate) before it
+//! starts the link.
 //!
-//! A link and a MoQ session are separate connections: the application protocol the transport
-//! negotiates, [`kixel_net::ALPN`], tells them apart.
+//! The application protocol the transport negotiates, [`kixel_net::ALPN`], tells a link from a
+//! session that has the connection to itself.
 
 mod session;
 
@@ -18,7 +20,12 @@ use crate::{
 	server::{Incoming, Under},
 	tls::PeerIdentity,
 };
-use kixel_net::transport::{Address, poll};
+use kixel_net::{
+	Prefixes,
+	link::{Attach, CloseCode, Control, Service},
+	stream::{self, Switch},
+	transport::{Address, poll},
+};
 use rustls::pki_types::CertificateDer;
 use std::{num::NonZeroU64, task::Poll};
 use tracing::Instrument;
@@ -52,6 +59,138 @@ impl Config {
 		let share = |connection| kixel_net::stream::Limits::default().initial_window(connection);
 		self.initial_window.or_else(|| connection.map(share))
 	}
+}
+
+/// What the links of a [`Client`](crate::Client) carry beside its MoQ sessions; see
+/// [`Client::with_link`](crate::Client::with_link).
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Services {
+	/// 1:1 byte-stream tunnels, or `None` for MoQ alone.
+	pub tunnels: Option<Tunnels>,
+}
+
+impl Services {
+	/// Carry `tunnels` too.
+	pub fn with_tunnels(mut self, tunnels: Tunnels) -> Self {
+		self.tunnels = Some(tunnels);
+		self
+	}
+
+	/// What a peer that may send `connection` bytes in all may send on each bidirectional stream
+	/// before anything reads it.
+	pub(crate) fn window(&self, connection: Option<NonZeroU64>) -> Option<NonZeroU64> {
+		let tunnels = self.tunnels.as_ref()?;
+		Some(tunnels.config.limits.initial_window(connection?))
+	}
+
+	/// Run what `moq` would over a connection, and these beside it, on a link over `session`, to the
+	/// server at the URL `moq` names.
+	pub(crate) fn start(&self, moq: &moq_net::Client, session: Session) -> crate::Result<moq_net::Session> {
+		let service = moq_net::link::Service::from(moq.clone());
+		let mut config = service.config()?;
+		if let Some(url) = moq.url()
+			&& poll::Session::address(&session) == Address::Setup
+		{
+			config.path = moq_net::setup::target(url);
+		}
+		if let Some(tunnels) = &self.tunnels {
+			config = tunnels.attach(config);
+			let grant = config.grant.get_or_insert_default();
+			grant.dial = tunnels.dial.clone();
+			grant.accept = tunnels.accept.clone();
+		}
+
+		let _runtime = crate::runtime::enter();
+		let now = kio::clock::now();
+		let (link, driver) = kixel_net::link::connect(session, config, now)?;
+		// All of it is there before the peer is heard, whose claims are dialed through at once.
+		let tunnels = self.tunnels.as_ref().map(|tunnels| tunnels.start(&link, now));
+		let tunnels = tunnels.transpose()?;
+		let (moq, moq_driver) = service.start(&link, now)?;
+		run(driver, None);
+		crate::client::drive(moq_driver);
+		if let Some(tunnels) = tunnels {
+			carry(tunnels, link.control());
+		}
+		Ok(moq)
+	}
+}
+
+/// The 1:1 tunnels a link carries, by the [`kixel_net::stream`] service.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Tunnels {
+	/// Connects them to every other this end carries, dials, or accepts.
+	pub switch: Switch,
+	/// How the link shares what it knows, over the [`switch`](Self::switch)'s own node.
+	pub attach: Attach,
+	/// What the two ends are to each other, and how much one tunnel may hold.
+	pub config: stream::Config,
+	/// Where the peer of a link this end dials may dial, below its [root](Attach::with_root).
+	pub dial: Prefixes,
+	/// Where the peer of a link this end dials may accept, as for [`dial`](Self::dial).
+	pub accept: Prefixes,
+}
+
+impl Tunnels {
+	/// Carry them through `switch` as `config` says, letting the peer dial and accept nowhere.
+	pub fn new(switch: Switch, config: stream::Config) -> Self {
+		Self {
+			attach: Attach::new(switch.node().clone()),
+			switch,
+			config,
+			dial: Prefixes::default(),
+			accept: Prefixes::default(),
+		}
+	}
+
+	/// Replace how the link shares what it knows, which must be over the switch's own node.
+	pub fn with_attach(mut self, attach: Attach) -> Self {
+		self.attach = attach;
+		self
+	}
+
+	/// Let the peer of a link this end dials dial tunnels at or below `prefixes`.
+	pub fn with_dial(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.dial = prefixes.into();
+		self
+	}
+
+	/// Let the peer of a link this end dials accept tunnels at or below `prefixes`.
+	pub fn with_accept(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.accept = prefixes.into();
+		self
+	}
+
+	/// Have a link that runs as `config` says carry them too, once [started](Self::start).
+	pub fn attach(&self, config: kixel_net::link::Config) -> kixel_net::link::Config {
+		config.with_service(Service::Stream, self.attach.clone())
+	}
+
+	/// Carry them over `link`, whose config they were [attached](Self::attach) to, while the driver
+	/// runs.
+	pub fn start<S: poll::Session>(
+		&self,
+		link: &kixel_net::link::Link<S>,
+		now: kio::clock::Instant,
+	) -> crate::Result<stream::Driver<S>> {
+		let service = (link.service(Service::Stream)).ok_or(kixel_net::link::Error::NotSupported)?;
+		let (_, driver) = self.switch.attach(&service, self.config.clone(), now)?;
+		Ok(driver)
+	}
+}
+
+/// Run a link's tunnels in the background until it closes, which a panic does.
+fn carry(tunnels: stream::Driver<Session>, link: Control) {
+	crate::runtime::Spawner::current().spawn(
+		async move {
+			if crate::panic::isolate(tunnels.run()).await.is_none() {
+				link.close(CloseCode::INTERNAL_ERROR, "panicked");
+			}
+		}
+		.instrument(tracing::Span::current()),
+	);
 }
 
 /// The only application protocol a link's transport offers.

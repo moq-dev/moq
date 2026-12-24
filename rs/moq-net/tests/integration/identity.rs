@@ -211,3 +211,9 @@ async fn next_hop_lost_restarts_older_lite() {
 async fn next_hop_lost_restarts_moq_transport() {
 	next_hop_lost("moq-transport-22").await;
 }
+
+over_a_link!(
+	lite07_carries_the_identity,
+	lite07_forwards_a_minted_identity,
+	next_hop_lost_lite07,
+);

@@ -88,7 +88,7 @@ fn setup_layout() {
 		priority: -128,
 		credential: Some(Bytes::from_static(b"xyz")),
 		services: [Service::Moq, Service::Stream].into(),
-		probe: Level::Increase,
+		probe: ProbeLevel::Increase,
 	};
 	let bytes = [
 		&[28, 7][..],

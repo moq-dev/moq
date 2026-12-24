@@ -520,6 +520,11 @@ impl PeerSetupState {
 
 impl PeerSetup {
 	pub fn new(client: bool, address: crate::transport::Address) -> Self {
+		Self::tagged(client, address, crate::route::session_tag())
+	}
+
+	/// As [`Self::new`], for a session the route layer already knows as `tag`.
+	pub fn tagged(client: bool, address: crate::transport::Address, tag: u64) -> Self {
 		Self(kio::Shared::new(PeerSetupState {
 			client,
 			address,
@@ -529,7 +534,7 @@ impl PeerSetup {
 			implementation: Default::default(),
 			accept: None,
 			relay: Arc::new(AtomicBool::new(true)),
-			tag: crate::route::session_tag(),
+			tag,
 		}))
 	}
 

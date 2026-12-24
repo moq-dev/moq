@@ -20,30 +20,57 @@ fn varint(buf: &mut &[u8]) -> Option<u64> {
 	Some(value)
 }
 
-/// How many messages of `kind` `transport`'s side has sent on its lite-07 Announce Stream.
+/// How many messages of `kind` `transport`'s side has sent on its lite-07 Announce Stream, or on
+/// the Route Stream a link has in its place, whose messages take the same numbers.
 pub fn sent(transport: &super::mock::MockSession, kind: u64) -> usize {
-	let mut count = 0;
-	for stream in transport.uni_writes(ANNOUNCE_STREAM) {
-		let mut buf = stream.as_slice();
-		while let (Some(typ), Some(size)) = (varint(&mut buf), varint(&mut buf)) {
-			let Some(rest) = buf.get(size as usize..) else {
-				break;
-			};
-			buf = rest;
-			count += usize::from(typ == kind);
-		}
-	}
-	count
+	// A Route Stream says first which service it is for, and whether its sender would route.
+	let header = if transport.is_link() { 2 } else { 0 };
+	(transport.uni_writes(ANNOUNCE_STREAM).iter())
+		.filter_map(|stream| stream.get(header..))
+		.map(|stream| messages(stream).filter(|(typ, _)| *typ == kind).count())
+		.sum()
 }
 
+/// The type and body of each whole message in `buf`.
+fn messages(mut buf: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+	std::iter::from_fn(move || {
+		let (typ, size) = (varint(&mut buf)?, varint(&mut buf)?);
+		let body = buf.get(..size as usize)?;
+		buf = &buf[body.len()..];
+		Some((typ, body))
+	})
+}
+
+/// The relays each SUBSCRIBE_PATH, or DATAGRAMS_PATH on a [`DATAGRAMS_STREAM`], names that the
+/// peer of `transport` sent on each bidi stream of `kind`, over a link, since
+/// [`record_bidi_writes`](super::mock::MockSession::record_bidi_writes).
+pub fn paths(transport: &super::mock::MockSession, kind: u8) -> Vec<Vec<Vec<u64>>> {
+	let path = if kind == DATAGRAMS_STREAM { 1 } else { 6 };
+	(transport.bidi_replies(kind).iter())
+		.map(|reply| {
+			(messages(reply).filter(|(typ, _)| *typ == path))
+				.map(|(_, mut body)| {
+					let count = varint(&mut body).unwrap();
+					(0..count).map(|_| varint(&mut body).unwrap()).collect()
+				})
+				.collect()
+		})
+		.collect()
+}
+
+/// The first byte of a lite-07 Datagrams Stream.
+pub const DATAGRAMS_STREAM: u8 = 9;
+
+/// The first byte of a lite-07 Subscribe Stream.
+pub const SUBSCRIBE_STREAM: u8 = 2;
+
+/// The first byte of a lite-07 Group Stream.
+pub const GROUP_STREAM: u8 = 0;
+
 /// The start of the group whose lite-07 Group Stream `buf` opens, and how many bytes its type
-/// and GROUP header take; `None` for another stream.
+/// and GROUP header take.
 pub fn group_header(buf: &[u8]) -> Option<(u64, usize)> {
-	const GROUP_STREAM: u64 = 0;
-	let mut rest = buf;
-	if varint(&mut rest)? != GROUP_STREAM {
-		return None;
-	}
+	let mut rest = buf.get(1..)?;
 	let size = varint(&mut rest)? as usize;
 	let header = buf.len() - rest.len() + size;
 	let _subscribe = varint(&mut rest)?;

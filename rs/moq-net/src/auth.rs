@@ -1847,7 +1847,7 @@ pub struct Credential {
 	presented: std::sync::Arc<Presented>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "async"))]
 impl Credential {
 	/// The id the session presents this credential under.
 	pub(crate) fn id(&self) -> u64 {

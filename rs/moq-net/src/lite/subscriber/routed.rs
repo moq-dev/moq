@@ -26,7 +26,7 @@ use crate::{
 	util::shrink,
 };
 
-use super::{AnnouncedRoute, Subscriber};
+use super::{Subscriber, served::Served};
 
 #[cfg(feature = "_fuzz")]
 mod bench;
@@ -165,36 +165,6 @@ impl Batch {
 	}
 }
 
-/// A claim the node serves through this session.
-struct ServedClaim {
-	/// The node every request names, or `None` when the peer selects.
-	named: Option<NodeName>,
-	route: AnnouncedRoute<ServedKey>,
-}
-
-/// A served claim's claimant, its path, and the identity it serves.
-type ServedKey = (NodeName, Path, Identity);
-
-/// What a closed session leaves in the origin of a claim it served.
-struct Left(crate::origin::Claim);
-
-impl node::Orphan for Left {
-	fn release(self: Box<Self>, gone: node::Gone) {
-		release(self.0, gone);
-	}
-}
-
-/// Let go of a copy of a claim the origin holds, for the reason `gone` gives.
-fn release(claim: crate::origin::Claim, gone: node::Gone) {
-	match gone {
-		// Dropped, it goes offline, while another copy serves.
-		node::Gone::Moved => drop(claim),
-		node::Gone::Lost => claim.retire(false),
-		node::Gone::Ended => claim.retire(true),
-		node::Gone::Withdrawn => claim.withdrawn(),
-	}
-}
-
 /// The route layer a lite-07 session's peer feeds.
 pub(in crate::lite) struct Routed {
 	stream: Arc<node::Stream>,
@@ -273,9 +243,7 @@ pub(in crate::lite) struct Routed {
 	slots: crate::session::Slots,
 	/// The session's budget for the bytes of its claims' paths.
 	bytes: crate::session::Slots,
-	served: HashMap<ServedKey, ServedClaim>,
-	/// Served claims whose request queue woke since the last pass.
-	ready: kio::Queue<ServedKey>,
+	served: Served,
 	/// Why the last error closes the session, when the route layer said.
 	cause: Option<RouteClose>,
 }
@@ -305,7 +273,7 @@ fn asks(regions: &BTreeSet<Path>, wants: &Wants) -> BTreeSet<Path> {
 }
 
 /// The prefixes of `set` that lie inside no other.
-fn widest(set: &BTreeSet<Path>) -> BTreeSet<Path> {
+pub(super) fn widest(set: &BTreeSet<Path>) -> BTreeSet<Path> {
 	set.iter()
 		.filter(|prefix| !route::ancestors(prefix).any(|above| above != **prefix && set.contains(&above)))
 		.cloned()
@@ -320,7 +288,7 @@ fn widest(set: &BTreeSet<Path>) -> BTreeSet<Path> {
 /// for more than it wants and never for more than it is granted. Regions too many on
 /// their own give way to the longest prefix any of them share, up to the root: the peer
 /// answers a prefix wider than the grant region by region, so none goes unasked.
-fn coarsen(mut set: BTreeSet<Path>, regions: &BTreeSet<Path>) -> BTreeSet<Path> {
+pub(super) fn coarsen(mut set: BTreeSet<Path>, regions: &BTreeSet<Path>) -> BTreeSet<Path> {
 	while !lite::request_fits(set.iter(), lite::Version::Lite07) {
 		// Each prefix files under the widest region holding it.
 		let mut groups: BTreeMap<Option<&Path>, Vec<&Path>> = BTreeMap::new();
@@ -448,8 +416,7 @@ impl Routed {
 			decoder: Default::default(),
 			slots: subscriber.announces.clone(),
 			bytes: subscriber.announce_bytes.clone(),
-			served: HashMap::new(),
-			ready: Default::default(),
+			served: Served::new(subscriber),
 			cause: None,
 		})
 	}
@@ -644,19 +611,8 @@ impl Routed {
 	/// Leave what the session served in the origin, serving nothing, until another
 	/// session serves it or the node's reader lets it go.
 	fn orphan(&mut self) {
-		// Taken rather than drained, so the table's room goes with it.
-		for ((origin, path, identity), mut served) in std::mem::take(&mut self.served) {
-			// No longer any showing's closest way, so it never holds back a live one.
-			let lane = crate::origin::Lane {
-				primary: false,
-				..served.route.route.lane.clone()
-			};
-			let unavailable = served.route.route.clone().with_available(false).with_lane(lane);
-			served.route.update(unavailable);
-			served.route.dynamic.disown();
-			let left = Left(served.route.dynamic.clone());
-			self.stream.orphan(origin, &(path, identity), Box::new(left));
-		}
+		let stream = &self.stream;
+		(self.served).orphan(|origin, broadcast, left| stream.orphan(origin, broadcast, left));
 	}
 
 	/// Give back what a burst of routes and claims grew the session's tables to, which
@@ -667,7 +623,7 @@ impl Routed {
 		shrink(&mut self.claims);
 		shrink(&mut self.shown);
 		shrink(&mut self.pending.live);
-		shrink(&mut self.served);
+		self.served.trim();
 		// An emptied set keeps a leaf with room for 11 paths, and both rest empty once synced.
 		for set in [&mut self.unsynced, &mut self.missing] {
 			if set.is_empty() {
@@ -1313,145 +1269,17 @@ impl Routed {
 	}
 
 	/// Act on a change to what the node serves through this session.
-	pub(in crate::lite) fn output(&mut self, subscriber: &Subscriber, output: node::Output) {
-		match output {
-			node::Output::Serve {
-				origin,
-				path,
-				identity,
-				served,
-				..
-			} => {
-				let key = (origin, path, identity);
-				let served = self.serve(subscriber, &key, served);
-				// Dropped, a claim this session may no longer carry goes offline rather
-				// than ending: its publisher never withdrew it.
-				if served.is_err() {
-					self.served.remove(&key);
-				}
-				let (origin, path, identity) = key;
-				let refused = self.stream.serving(origin, &(path, identity), served.is_ok());
-				// Counted as the claim's slot turns refused, not on each update behind it.
-				if refused && let Err(Some(kind)) = served {
-					self.subscriber.origin.stats().refuse_route(kind);
-				}
-			}
-			node::Output::Unserve {
-				origin,
-				path,
-				identity,
-				gone,
-				..
-			} => {
-				if let Some(served) = self.served.remove(&(origin, path, identity)) {
-					release(served.route.dynamic, gone);
-				}
-			}
-		}
+	pub(in crate::lite) fn output(&mut self, output: node::Output) {
+		let stream = &self.stream;
+		(self.served).output(output, &self.permit.limit, |origin, broadcast, ok| {
+			stream.serving(origin, broadcast, ok)
+		});
 		self.trim();
 	}
 
-	/// Serve a claim through this session, or update how it is served. Fails when the
-	/// session may not carry it, with the reason its stats count the refusal under.
-	///
-	/// The root and limit checks count nothing: a claim the peer sent outside them was
-	/// refused as it arrived, and the node may hand this session another session's claim.
-	fn serve(
-		&mut self,
-		subscriber: &Subscriber,
-		key: &ServedKey,
-		served: node::Served,
-	) -> Result<(), Option<RouteRefusal>> {
-		let (origin, claim, identity) = key;
-		let Some(path) = claim.strip_prefix(&self.root) else {
-			// Outside the session's root, so nothing a request could name here.
-			return Err(None);
-		};
-		// The node may hand over a claim another session of the same peer carries, which
-		// is served here only if this session may carry it too.
-		if !self.permit.limit.matches(path.as_str()) {
-			return Err(None);
-		}
-		// The chain a claim travels to a lite-06 peer: the relays it entered or left a
-		// routing domain by, then the node claiming it, last wherever the chain names it, so
-		// a relay it reaches back through recognizes it. A chain already naming this node
-		// looped back across lite-06, and the hop limit bounds the whole path across both
-		// versions.
-		let claimant = std::iter::once(origin.relay);
-		let relays = (served.chain.iter().copied().filter(|relay| *relay != origin.relay))
-			.chain(claimant)
-			.filter(|relay| *relay != self.me.relay);
-		let mut hops = crate::Hops::new();
-		for relay in relays {
-			if hops.push(relay.into()).is_err() {
-				return Err(Some(RouteRefusal::Looped));
-			}
-		}
-		if subscriber.names_self(&hops) || hops.len() > self.subscriber.origin.max_hops().get() {
-			tracing::debug!(route = %subscriber.log_path(&path), node = ?origin, "dropping looped claim");
-			return Err(Some(RouteRefusal::Looped));
-		}
-		let lane = crate::origin::Lane {
-			primary: served.primary,
-			exported: served.exported,
-			priority: Some(served.priority),
-			// A receiver refuses a claim above its path by more than the path's segments.
-			above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
-			lifecycle: served.lifecycle,
-		};
-		// The publisher excludes the same identity when it serves this peer, on this session or
-		// a sibling. Routes are exchanged only after SETUP. A scoped peer's claim may beat its
-		// SETUP, but a peer with an identity to declare already ends that claim's chain.
-		let declared = match subscriber.peer_setup.poll_hop(&kio::Waiter::noop()) {
-			Poll::Ready(declared) => declared,
-			Poll::Pending => None,
-		};
-		// A claim no route reaches is unavailable: it stays shown, and serves nothing.
-		let route = crate::origin::RouteInfo::new()
-			.with_identity(identity.clone(), served.attr.epoch)
-			.with_hops(hops)
-			.with_cost(served.cost)
-			.with_via(subscriber.via(declared))
-			.with_peer_node(subscriber.peer_node)
-			.with_node(Some(*origin))
-			.with_lane(lane)
-			.with_draining(served.draining)
-			.with_available(served.available)
-			.with_marked(served.marked);
-		if let Some(entry) = self.served.get_mut(key)
-			&& entry.route.route.epoch == route.epoch
-		{
-			entry.named = served.named;
-			entry.route.update(route);
-			return Ok(());
-		}
-		// A new epoch replaces the old route, attached before it goes.
-		tracing::debug!(route = %subscriber.log_path(&path), node = ?origin, "announce");
-		match subscriber.origin.forward(&path, route.clone()) {
-			Ok(dynamic) => {
-				let wake = crate::util::QueueWake::new(key.clone(), self.ready.clone());
-				let entry = AnnouncedRoute::new(route, dynamic, wake);
-				entry.waker.wake_by_ref();
-				let served = ServedClaim {
-					named: served.named,
-					route: entry,
-				};
-				self.served.insert(key.clone(), served);
-				Ok(())
-			}
-			// Outside our origin's scope.
-			Err(_) => Err(Some(RouteRefusal::Scope)),
-		}
-	}
-
 	/// Serve requests on every claim whose queue woke.
-	pub(in crate::lite) fn poll(&mut self, subscriber: &Subscriber, waiter: &kio::Waiter) {
-		while let Poll::Ready(Ok(key)) = self.ready.poll_pop(waiter) {
-			let Some(entry) = self.served.get_mut(&key) else {
-				continue;
-			};
-			super::mint_sources(subscriber, &mut entry.route, entry.named);
-		}
+	pub(in crate::lite) fn poll(&mut self, waiter: &kio::Waiter) {
+		self.served.poll(waiter);
 	}
 }
 

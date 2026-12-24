@@ -192,6 +192,7 @@ impl ClaimBench {
 			false => origin.scope_exact("", exact).expect("the exact paths are in scope"),
 		};
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::Deadlines::new(kio::clock::Instant::now()),
 			session: crate::driver::Transport::new(local),
 			origin,
@@ -331,7 +332,7 @@ impl ClaimBench {
 		}
 		stream.flush();
 		while let Some(output) = stream.try_serve() {
-			self.routed.output(&self.subscriber, output);
+			self.routed.output(output);
 		}
 		while self.cursor.try_next().is_some() {}
 		if let Some(rooted) = &mut self.rooted {

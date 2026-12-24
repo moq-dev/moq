@@ -1,4 +1,5 @@
-//! Tunnels across relays, over QUIC between simulated hosts.
+//! What the links between relays carry: tunnels, beside MoQ sessions. Over QUIC between simulated
+//! hosts.
 
 use std::{
 	collections::{BTreeMap, HashMap},
@@ -7,11 +8,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::FutureExt as _;
 use kio::clock::sim;
 use kixel_net::{
 	Path, Prefix, Prefixes,
-	link::{Attach, CloseCode, Presented, ResetCode, Service},
+	auth::Grant,
+	link::{self, Attach, CloseCode, Presented, ResetCode, Service, Verdict},
 	stream::{
 		self, Acceptor, Claim, Dial, Dialed, Error, Incoming, Metadata, Port, RecvStream, RefuseCode, Role, SendStream,
 		Switch,
@@ -24,7 +25,6 @@ use moq_tokio::quic::driver::sim::Network;
 use super::*;
 use crate::{
 	Connection,
-	cluster::{Config, LanConfig, Options, Peer as ClusterPeer, PeerKey},
 	session::{Filter, Registry},
 	shutdown,
 };
@@ -168,12 +168,12 @@ impl Net {
 	}
 
 	/// A relay that dials `peers` and takes any certificate for theirs.
-	async fn relay(&mut self, peers: Vec<ClusterPeer>) -> Relay {
+	async fn relay(&mut self, peers: Vec<Peer>) -> Relay {
 		self.relay_with(peers, |_| {}).await
 	}
 
 	/// [`Self::relay`], with the rest of its options.
-	async fn relay_with(&mut self, peers: Vec<ClusterPeer>, options: impl FnOnce(&mut Options)) -> Relay {
+	async fn relay_with(&mut self, peers: Vec<Peer>, options: impl FnOnce(&mut Options)) -> Relay {
 		moq_tokio::crypto::install_default();
 		let addr = SocketAddr::new(self.host(), 443);
 		// No timer keeps the simulation from settling.
@@ -250,6 +250,43 @@ impl Net {
 		end
 	}
 
+	/// A client of `relay` that reads broadcasts over a MoQ session of its own.
+	async fn viewer(&mut self, relay: &Relay, token: &str) -> Viewer {
+		self.session(relay, token, false).await
+	}
+
+	/// One that publishes what is on its origin too, over a link if `link`.
+	async fn session(&mut self, relay: &Relay, token: &str, link: bool) -> Viewer {
+		let mut config = moq_tokio::client::Config::default();
+		config.connect.tls.insecure = Some(true);
+		let host = self.host();
+		config.sim = Some(moq_tokio::client::Sim::Host(self.network.host(host)));
+		let origin = moq_tokio::origin::spawn();
+		let mut client = (config.init().unwrap())
+			.with_publisher(&origin)
+			.with_subscriber(origin.clone())
+			.with_credentials(vec![token.parse::<moq_net::auth::Token>().unwrap()]);
+		if link {
+			client = client.with_link(Default::default());
+		}
+		let url = format!("moqt://{}/", relay.addr);
+		Viewer {
+			_connection: client.connect(url.parse::<url::Url>().unwrap()).await.unwrap(),
+			origin,
+		}
+	}
+
+	/// Impair `from`'s dials to `to`, both ways. Each leaves from a port of its own, from the first
+	/// ephemeral one up.
+	fn impair(&self, from: &Relay, to: &Relay, set: impl Fn(&mut moq_tokio::quic::driver::sim::Path)) {
+		for port in 49152..49160 {
+			let from = SocketAddr::new(from.addr.ip(), port);
+			for (from, to) in [(from, to.addr), (to.addr, from)] {
+				self.network.path(from, to, &set);
+			}
+		}
+	}
+
 	/// Start a link before the relay answers it.
 	async fn reach(&mut self, url: &str, token: &str, role: Role) -> End {
 		let mut config = moq_tokio::client::Config::default();
@@ -294,9 +331,114 @@ struct Relay {
 }
 
 impl Relay {
+	/// Dial a peer for as long as the simulation runs, as `target` says.
+	fn dial(&self, target: &tokio::sync::watch::Sender<DialTarget>) {
+		let cluster = self.cluster.clone();
+		let dial = cluster.shared.nodes.dial(&target.borrow().key);
+		let credential = Credential {
+			peer: target.subscribe(),
+			cluster: None,
+		};
+		sim::spawn(cluster.supervise_remote(credential, dial));
+	}
+
+	/// Offer a route at `at` until it drops.
+	fn live(&self, at: &str) -> moq_net::origin::Route {
+		(self.cluster.origin)
+			.route(at, moq_net::origin::RouteOptions::default())
+			.unwrap()
+	}
+
+	/// What the route at `at` costs from here, or `None` without one.
+	fn cost(&self, at: &str) -> Option<u64> {
+		let mut routes = self.cluster.origin.consume().with_hidden(true).routes();
+		std::iter::from_fn(|| routes.try_next())
+			.filter(|route| route.announce.prefix.as_str() == at)
+			.map(|route| route.announce.route.cost().value())
+			.last()
+	}
+
+	/// Publish a track at `at` that keeps every group.
+	fn publish(&self, at: &str) -> Publisher {
+		let route = self.live(at);
+		let info = (moq_net::track::Info::default())
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(None);
+		let track = route.broadcast().create_track("video", info).unwrap();
+		route.announce().unwrap();
+		Publisher { track, _route: route }
+	}
+
+	/// The protocol of each session it accepted, one per relay or client.
+	fn protocols(&self) -> Vec<String> {
+		let sessions = self.sessions.list(&Filter::default()).into_iter();
+		sessions.map(|session| session.alpn.unwrap()).collect()
+	}
+
 	/// How another relay names this one, presenting `token`.
-	fn peer(&self, token: &str) -> ClusterPeer {
+	fn peer(&self, token: &str) -> Peer {
 		format!("moqt://{}/?jwt={token}", self.addr).parse().unwrap()
+	}
+}
+
+/// A track, and the broadcast that carries it.
+struct Publisher {
+	track: moq_net::track::Producer,
+	_route: moq_net::origin::Route,
+}
+
+impl Publisher {
+	/// Write a group every [`INTERVAL`], of [`GROUP`] bytes, at each of `keys`.
+	async fn write(&mut self, keys: std::ops::Range<u64>) {
+		for key in keys {
+			let at = moq_net::Timestamp::from_millis(key).unwrap();
+			let frame = moq_net::frame::Frame::new(at, vec![key as u8; GROUP]);
+			self.track.append_group(frame).unwrap().finish().unwrap();
+			kio::clock::sleep(INTERVAL).await;
+		}
+	}
+}
+
+/// How often a [`Publisher`] writes a group.
+const INTERVAL: Duration = Duration::from_millis(100);
+/// How large each is: 2 Mbit/s.
+const GROUP: usize = 25_000;
+
+/// A client that reads broadcasts.
+struct Viewer {
+	origin: moq_net::origin::Producer,
+	_connection: moq_tokio::Connection,
+}
+
+impl Viewer {
+	async fn track(&self, at: &str) -> moq_net::track::Consumer {
+		let live = self.origin.consume().follow(at, None).unwrap().available().await;
+		live.unwrap().expect("no such broadcast").track("video").unwrap()
+	}
+
+	/// Read `keys` of the broadcast at `at` in order, whole and with none missing, returning the
+	/// longest any took after the one before it.
+	async fn read(&self, at: &str, keys: std::ops::Range<u64>) -> Duration {
+		use moq_net::track::{Item, Order, Range, Subscription};
+		let every = Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]);
+		let mut groups = self.track(at).await.subscribe(every).await.unwrap().ordered();
+		let (mut waited, mut last) = (Duration::ZERO, None);
+		for key in keys {
+			let mut group = loop {
+				match groups.next_item().await.unwrap() {
+					Some(Item::Group(group)) => break group,
+					// Keys nothing was written at.
+					Some(Item::Gap { range, .. }) => assert!(!range.contains(&key), "group {key} is missing"),
+					_ => panic!("the track ended before group {key}"),
+				}
+			};
+			assert_eq!(group.start, key);
+			let frame = group.read_frame().await.unwrap().unwrap();
+			assert!(frame.payload.len() == GROUP && frame.payload.iter().all(|&byte| byte == key as u8));
+			let now = kio::clock::now();
+			waited = waited.max(last.replace(now).map_or(Duration::ZERO, |last| now - last));
+		}
+		waited
 	}
 }
 
@@ -413,7 +555,7 @@ impl Tunnel {
 }
 
 /// Two relays, the second dialing the first as `peer`, once they are linked.
-async fn pair(net: &mut Net, peer: impl FnOnce(ClusterPeer) -> ClusterPeer) -> (Relay, Relay) {
+async fn pair(net: &mut Net, peer: impl FnOnce(Peer) -> Peer) -> (Relay, Relay) {
 	let b = net.relay(vec![]).await;
 	b.authority.grant("relay", linked(grant(&[""], &[""])));
 	let a = net.relay(vec![peer(b.peer("relay"))]).await;
@@ -527,20 +669,25 @@ fn each_verb_is_granted_alone() {
 		relay.authority.grant("accepts", grant(&[], &["svc"]));
 
 		let url = format!("moqt://{}/", relay.addr);
-		for token in ["media", "unknown", ""] {
+		for token in ["unknown", ""] {
 			let refused = net.reach(&url, token, Role::Client).await;
 			let closed = refused.link.closed().await;
 			assert_eq!(closed.code(), CloseCode::UNAUTHORIZED, "{token:?}: {closed}");
 		}
 
+		let media = net.client(&relay, "media").await;
 		let dials = net.client(&relay, "dials").await;
 		let accepts = net.client(&relay, "accepts").await;
+		let _unheard = media.accept("svc/media");
 		let _outside = accepts.accept("other");
 		let _ungranted = dials.accept("svc/dials");
 		let serving = accepts.accept("svc/accepts");
 		settle().await;
 		Tunnel::open(&dials, "svc/accepts", &serving).await;
-		assert_eq!(dials.refused("svc/dials").await, RefuseCode::UNROUTABLE);
+		assert_eq!(media.refused("svc/accepts").await, RefuseCode::UNAUTHORIZED);
+		for ungranted in ["svc/dials", "svc/media"] {
+			assert_eq!(dials.refused(ungranted).await, RefuseCode::UNROUTABLE);
+		}
 		assert_eq!(dials.refused("other").await, RefuseCode::UNAUTHORIZED);
 		assert_eq!(accepts.refused("svc/accepts").await, RefuseCode::UNAUTHORIZED);
 	});
@@ -738,22 +885,19 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 			assert_eq!(!granted.dial.is_empty(), secret.is_some());
 
 			// A neighbour that dialed in.
-			let url = format!("moqt://{}{}/proof", relay.addr, super::super::CLUSTER_PATH);
+			let url = format!("moqt://{}{}/proof", relay.addr, CLUSTER_PATH);
 			let neighbour = net.reach(&url, "", Role::Mesh).await;
+			neighbour.link.peer().await.unwrap();
+			let accepts = relay
+				.cluster
+				.tunnels()
+				.unwrap()
+				.accept(Claim::new(path("svc")))
+				.unwrap();
+			settle().await;
 			match secret {
-				None => {
-					let closed = neighbour.link.closed().await;
-					assert_eq!(closed.code(), CloseCode::UNAUTHORIZED, "{closed}");
-				}
+				None => assert_eq!(neighbour.refused("svc").await, RefuseCode::UNAUTHORIZED),
 				Some(_) => {
-					neighbour.link.peer().await.unwrap();
-					let accepts = relay
-						.cluster
-						.tunnels()
-						.unwrap()
-						.accept(Claim::new(path("svc")))
-						.unwrap();
-					settle().await;
 					let dialed = neighbour.port.dial(dial("svc").with_metadata(who("alice"))).unwrap();
 					assert_eq!(Tunnel::over(dialed, &accepts).await.said, who("alice"));
 				}
@@ -774,23 +918,24 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 				scope: lan.scope(),
 				token: None,
 			};
-			let credential = Credential::new(
-				tokio::sync::watch::channel(target).1,
-				&tokio::sync::watch::channel(None).1,
-			);
-			let mut dialing = std::pin::pin!(super::run(&dialer.cluster, credential));
-			let ended = kio::clock::timeout(SETTLE, dialing.as_mut()).await.is_ok();
-			assert_eq!(ended, secret.is_none(), "dialed one that is not believed");
-			if !ended {
-				let accepts = dialer
-					.cluster
-					.tunnels()
-					.unwrap()
-					.accept(Claim::new(path("lan")))
-					.unwrap();
-				settle().await;
-				let dialed = relay.cluster.tunnels().unwrap().dial(dial("lan")).await.unwrap();
-				Tunnel::over(dialed, &accepts).await;
+			let target = tokio::sync::watch::Sender::new(target);
+			let _live = dialer.live("live");
+			dialer.dial(&target);
+			let accepts = (dialer.cluster.tunnels().unwrap())
+				.accept(Claim::new(path("lan")))
+				.unwrap();
+			settle().await;
+			assert!(relay.cost("live").is_some(), "no MoQ from who dials");
+			let tunnels = relay.cluster.tunnels().unwrap();
+			match secret {
+				None => {
+					let refused = tunnels.dial(dial("lan")).await.map(drop);
+					assert_eq!(refused, Err(Error::Refused(RefuseCode::UNROUTABLE)));
+				}
+				Some(_) => {
+					let dialed = tunnels.dial(dial("lan")).await.unwrap();
+					Tunnel::over(dialed, &accepts).await;
+				}
 			}
 		}
 	});
@@ -824,11 +969,10 @@ fn a_relay_dials_and_accepts_for_itself() {
 	});
 }
 
-/// Dial tunnels from `a` to `b`, presenting `token` until the sender says another.
+/// Have `a` dial `b`, presenting `token` until the sender says another.
 fn follow(a: &Relay, b: &Relay, token: &str) -> impl Fn(&str) + use<> {
-	let (rotate, peer) = tokio::sync::watch::channel(DialTarget::from_peer(&b.peer(token)).unwrap());
-	let cluster = a.cluster.clone();
-	sim::spawn(async move { super::run(&cluster, Credential { peer, cluster: None }).await });
+	let rotate = tokio::sync::watch::Sender::new(DialTarget::from_peer(&b.peer(token)).unwrap());
+	a.dial(&rotate);
 	move |token| rotate.send_modify(|target| target.token = Some(token.to_owned()))
 }
 
@@ -941,14 +1085,8 @@ fn a_replaced_link_never_loses_its_claims() {
 		})
 		.await;
 		const LATENCY: Duration = Duration::from_millis(20);
-		// Long enough that a link is up well before it has heard the claims behind it. Every link
-		// leaves from a port of its own, from the first ephemeral one up.
-		for port in 49152..49160 {
-			let from = SocketAddr::new(a.addr.ip(), port);
-			for (from, to) in [(from, b.addr), (b.addr, from)] {
-				(net.network).path(from, to, |path| path.latency = LATENCY);
-			}
-		}
+		// Long enough that a link is up well before it has heard the claims behind it.
+		net.impair(&a, &b, |path| path.latency = LATENCY);
 		b.authority.grant("server", grant(&[], &[""]));
 		let server = net.client(&b, "server").await;
 		let accepts = server.accept("svc");
@@ -1031,8 +1169,8 @@ fn a_repriced_peer_keeps_its_tunnels_until_removed_or_narrowed() {
 			for relay in [&a, &b] {
 				relay.authority.grant("client", grant(&[""], &[""]));
 			}
-			let alone = |peer: ClusterPeer| peer.with_import(Prefixes::new()).with_export(Prefixes::new());
-			let all = |peer: ClusterPeer| alone(peer).with_dial(Prefixes::all()).with_accept(Prefixes::all());
+			let alone = |peer: Peer| peer.with_import(Prefixes::new()).with_export(Prefixes::new());
+			let all = |peer: Peer| alone(peer).with_dial(Prefixes::all()).with_accept(Prefixes::all());
 			let dialed = a.cluster.connect(all(b.peer("relay")).with_cost(1)).unwrap();
 			let near = net.client(&a, "client").await;
 			let far = net.client(&b, "client").await;
@@ -1083,7 +1221,7 @@ fn a_repriced_peer_keeps_its_tunnels_until_removed_or_narrowed() {
 	});
 }
 
-/// A peer's MoQ session is dialed anew at another price, beside the link that is replaced.
+/// A peer dialed at another price offers its routes at that price, over one session.
 #[test]
 fn a_repriced_peer_offers_its_routes_anew() {
 	run(|| async {
@@ -1092,21 +1230,12 @@ fn a_repriced_peer_offers_its_routes_anew() {
 		b.authority
 			.grant("relay", linked(moq_auth::Grant::new(Prefixes::all(), Prefixes::all())));
 		let a = net.relay(vec![]).await;
-		let _live = (b.cluster.origin)
-			.route("live", moq_net::origin::RouteOptions::default())
-			.unwrap();
-		let cost = || {
-			let mut routes = a.cluster.origin.consume().routes();
-			std::iter::from_fn(|| routes.try_next())
-				.filter(|route| route.announce.prefix.as_str() == "live")
-				.map(|route| route.announce.route.cost().value())
-				.last()
-		};
+		let _live = b.live("live");
 		let mut held = Vec::new();
 		for price in [3, 9] {
 			held.push(a.cluster.connect(b.peer("relay").with_cost(price)).unwrap());
 			settle().await;
-			assert_eq!(cost(), Some(price));
+			assert_eq!(a.cost("live"), Some(price));
 			assert_eq!(b.sessions.list(&Filter::default()).len(), 1);
 			assert_eq!(a.cluster.peers().snapshot().peers[0].connections.len(), 1);
 		}
@@ -1233,5 +1362,228 @@ fn a_client_that_claims_too_much_ends_alone() {
 		};
 		assert_eq!(*code, CloseCode::TOO_MANY_REQUESTS);
 		tunnel.crosses().await.unwrap();
+	});
+}
+
+/// One link carries a broadcast once for every reader behind it, whatever the tunnels beside it
+/// carry: neither one that fills the link nor one whose reader is slow delays a group or takes one
+/// from the cache.
+#[test]
+fn a_fan_out_shares_its_link_with_bulk_tunnels() {
+	use moq_tokio::quic::driver::sim::Bottleneck;
+	run(|| async {
+		const GROUPS: u64 = 40;
+		const VIEWERS: usize = 8;
+		const MEDIA: usize = GROUPS as usize * GROUP;
+		/// Bytes per second across the link: five times the media.
+		const RATE: usize = 1_250_000;
+		const QUEUE: Duration = Duration::from_millis(200);
+		/// What each tunnel carries, and how fast the slow one is read: either outlasts the media.
+		const BULK: [usize; 2] = [5 * MEDIA, 3 * MEDIA / 2];
+		const SLOW: usize = RATE / 4;
+
+		let mut net = Net::new();
+		let counted = |options: &mut Options| options.stats.mode = Some(crate::stats::Mode::Aggregate);
+		let b = net.relay_with(vec![], counted).await;
+		// Each verb reaches its own part of what is there.
+		let mut peer = linked(grant(&["svc"], &[]));
+		peer.subscribe = prefixes(&["live"]).into();
+		b.authority.grant("relay", peer);
+		b.authority.grant("server", grant(&[], &[""]));
+		let holding = |options: &mut Options| {
+			// Room for the media, and not for the tunnels beside it.
+			options.cache.as_ref().unwrap().pool.resize(2 * MEDIA as u64);
+		};
+		let a = net.relay_with(vec![b.peer("relay")], holding).await;
+		a.authority.grant("dialer", grant(&[""], &[]));
+		let reads = moq_auth::Grant::new(Prefixes::new(), Prefixes::all());
+		a.authority.grant("viewer", reads);
+		net.impair(&a, &b, |path| {
+			path.latency = Duration::from_millis(20);
+			path.link.bottleneck = Some(Bottleneck::timed(RATE as u64, QUEUE));
+		});
+		let server = net.client(&b, "server").await;
+		let accepts = server.accept("svc");
+		let _other_verb = (server.accept("live"), b.live("svc"));
+		let mut live = b.publish("live");
+		let dialer = net.client(&a, "dialer").await;
+		let mut viewers = Vec::new();
+		for _ in 0..VIEWERS {
+			viewers.push(net.viewer(&a, "viewer").await);
+		}
+		settle().await;
+		assert_eq!(b.protocols(), [kixel_net::ALPN; 2], "the relay's link and the server's");
+
+		let bulk = async |bytes: usize, rate: Option<usize>| {
+			let Tunnel { near, far, .. } = Tunnel::open(&dialer, "svc", &accepts).await;
+			let (mut send, mut recv) = (far.0, near.1);
+			let sends = async {
+				write(&mut send, vec![b'x'; bytes].into()).await.unwrap();
+				send.finish().unwrap();
+			};
+			let reads = async {
+				let mut read = 0;
+				while let Some(chunk) = recv.read_chunk(usize::MAX).await.unwrap() {
+					read += chunk.len();
+					if let Some(rate) = rate {
+						kio::clock::sleep(Duration::from_secs(1) * chunk.len() as u32 / rate as u32).await;
+					}
+				}
+				assert_eq!(read, bytes);
+			};
+			tokio::join!(sends, reads);
+			kio::clock::now()
+		};
+		let media = async {
+			// Every reader waits by then, so none has a backlog.
+			kio::clock::sleep(INTERVAL).await;
+			live.write(0..GROUPS).await;
+			kio::clock::now()
+		};
+		let viewing = futures::future::join_all(viewers.iter().map(|viewer| viewer.read("live", 0..GROUPS)));
+		let (waits, written, full, slow) = tokio::join!(viewing, media, bulk(BULK[0], None), bulk(BULK[1], Some(SLOW)));
+		assert!(full > written && slow > written, "a tunnel ended before the media");
+		let waited = waits.into_iter().max().unwrap();
+		// What is in the link's queue is all a group waits for.
+		assert!(
+			waited <= INTERVAL + QUEUE,
+			"a group came {waited:?} after the one before it"
+		);
+
+		// Every group is still there, without a word from the other relay.
+		net.impair(&a, &b, |path| path.link.loss = 1.0);
+		let late = net.viewer(&a, "viewer").await;
+		let track = late.track("live").await;
+		for key in 0..GROUPS {
+			let mut group = track.fetch_group(key, None).await.unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), GROUP);
+		}
+		let served: Vec<_> = (b.cluster.stats.snapshot().traffic().into_iter())
+			.filter(|(_, role, _)| *role == moq_net::stats::Role::Publisher)
+			.map(|(_, _, row)| (row.subscriptions_started, row.fetches, row.groups))
+			.collect();
+		assert_eq!(served, [(1, 0, GROUPS)], "one copy crossed for every reader");
+
+		assert_eq!(a.cost("svc"), None, "subscribed to what it may only dial");
+		assert_eq!(dialer.refused("live").await, RefuseCode::UNROUTABLE);
+	});
+}
+
+/// A client offers nothing where only relays publish stats, whatever its grant, and no other relay
+/// hears of it.
+#[test]
+fn a_client_offers_no_stats_to_the_cluster() {
+	run(|| async {
+		for link in [false, true] {
+			let mut net = Net::new();
+			let stats = |node: &'static str| {
+				move |options: &mut Options| {
+					options.stats.mode = Some(crate::stats::Mode::Full);
+					options.stats.node = Some(node.to_owned());
+				}
+			};
+			let all = moq_auth::Grant::new(Prefixes::all(), Prefixes::all());
+			let b = net.relay_with(vec![], stats("b")).await;
+			b.authority.grant("relay", linked(all.clone()));
+			let a = net.relay_with(vec![b.peer("relay")], stats("a")).await;
+			a.authority.grant("client", all);
+			let client = net.session(&a, "client", link).await;
+			let _routes = ["live", ".hidden", ".stats/node/forged"].map(|at| {
+				let route = client.origin.route(at, Default::default()).unwrap();
+				route.announce().unwrap();
+				route
+			});
+			settle().await;
+			let protocol = match link {
+				true => kixel_net::ALPN,
+				false => "moq-lite-07",
+			};
+			assert_eq!(a.protocols(), [protocol]);
+			for relay in [&a, &b] {
+				assert!(relay.cost("live").is_some() && relay.cost(".hidden").is_some());
+				assert!(relay.cost(".stats/node/a").is_some() && relay.cost(".stats/node/b").is_some());
+				assert_eq!(relay.cost(".stats/node/forged"), None, "link={link}");
+			}
+		}
+	});
+}
+
+/// Relays link only where both are told to, and speak moq-lite-07 otherwise, with broadcasts crossing
+/// either way.
+#[test]
+fn relays_speak_moq_lite_unless_both_take_links() {
+	run(|| async {
+		for (dials, accepts) in [(false, false), (true, false), (false, true), (true, true)] {
+			let mut net = Net::new();
+			// Off is the default.
+			let set = |links: bool| {
+				move |options: &mut Options| {
+					options.kixel = Default::default();
+					options.kixel.enabled |= links;
+				}
+			};
+			let b = net.relay_with(vec![], set(accepts)).await;
+			let all = moq_auth::Grant::new(Prefixes::all(), Prefixes::all());
+			b.authority.grant("relay", linked(all));
+			let a = net.relay_with(vec![b.peer("relay")], set(dials)).await;
+			let _live = (a.live("a"), b.live("b"));
+			settle().await;
+			let protocol = match dials && accepts {
+				true => kixel_net::ALPN,
+				false => "moq-lite-07",
+			};
+			assert_eq!(b.protocols(), [protocol], "{dials} to {accepts}");
+			assert!(a.cost("b").is_some() && b.cost("a").is_some(), "{dials} to {accepts}");
+		}
+	});
+}
+
+/// A reader two relays from the publisher moves between a path over links and one over moq-lite-07,
+/// whichever it starts on, and misses nothing.
+#[test]
+fn a_reader_fails_over_between_links_and_moq_lite() {
+	// Past the time a dead connection takes to be noticed.
+	const GROUPS: u64 = 200;
+	run(|| async {
+		for links_first in [true, false] {
+			let mut net = Net::new();
+			let all = || linked(moq_auth::Grant::new(Prefixes::all(), Prefixes::all()));
+			let source = net.relay(vec![]).await;
+			source.authority.grant("relay", all());
+			let linking = net.relay(vec![source.peer("relay")]).await;
+			let older = |options: &mut Options| options.kixel.enabled = false;
+			let plain = net.relay_with(vec![source.peer("relay")], older).await;
+			let (first, second) = match links_first {
+				true => (&linking, &plain),
+				false => (&plain, &linking),
+			};
+			for relay in [first, second] {
+				relay.authority.grant("relay", all());
+			}
+			let edge = net
+				.relay(vec![
+					first.peer("relay").with_cost(1),
+					second.peer("relay").with_cost(10),
+				])
+				.await;
+			edge.authority
+				.grant("viewer", moq_auth::Grant::new(Prefixes::new(), Prefixes::all()));
+			let mut live = source.publish("live");
+			let viewer = net.viewer(&edge, "viewer").await;
+			settle().await;
+			assert_eq!(linking.protocols(), [kixel_net::ALPN]);
+			assert_eq!(plain.protocols(), ["moq-lite-07"]);
+			let mut hops = source.protocols();
+			hops.sort();
+			assert_eq!(hops, [kixel_net::ALPN, "moq-lite-07"]);
+
+			let cost = edge.cost("live").unwrap();
+			let cut = async {
+				kio::clock::sleep(10 * INTERVAL).await;
+				net.impair(&edge, first, |path| path.link.loss = 1.0);
+			};
+			tokio::join!(viewer.read("live", 0..GROUPS), live.write(0..GROUPS), cut);
+			assert!(edge.cost("live").unwrap() > cost, "still over the path that was cut");
+		}
 	});
 }

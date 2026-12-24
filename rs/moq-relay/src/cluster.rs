@@ -30,7 +30,6 @@ pub mod api;
 pub(crate) mod beside;
 mod key;
 pub mod listen;
-mod tunnels;
 
 pub use crate::nodes::{PeerConnection, PeerSnapshot, PeerState, Peers};
 pub(crate) use key::PeerKey;
@@ -1667,6 +1666,13 @@ impl Credential {
 			.collect()
 	}
 
+	/// Resolve once the peer is to be dialed as `dialed` was not, its token aside.
+	async fn moved(&mut self, dialed: &DialTarget) {
+		if self.peer.wait_for(|next| !next.same_dial(dialed)).await.is_err() {
+			std::future::pending::<()>().await;
+		}
+	}
+
 	/// Resolve once a source changes, though its token may not have. A source whose sender is gone
 	/// never changes again.
 	async fn changed(&mut self) {
@@ -1805,6 +1811,34 @@ impl Drop for Mesh {
 	}
 }
 
+/// Dials a peer's sessions as one target says.
+#[derive(Clone)]
+struct Dialer {
+	target: DialTarget,
+	addrs: moq_tokio::Addrs,
+	client: moq_tokio::Client,
+	/// Keeps a client of the target's own until the last session it dialed closes.
+	_held: Option<Arc<Held>>,
+}
+
+impl Dialer {
+	/// Dial a session, listed as `conn` `id`, presenting `tokens`.
+	fn connect(self, id: u64, tokens: Vec<moq_net::auth::Token>) -> Leg {
+		let client = self.client.clone().with_credentials(tokens.clone());
+		let connecting = client.connect(self.addrs.clone());
+		let monitor = connecting.monitor();
+		let observation = monitor.state();
+		Leg {
+			id,
+			connecting,
+			monitor,
+			observation,
+			granted: tokens,
+			dialer: self,
+		}
+	}
+}
+
 /// One session a peer dial runs, with its latest observation.
 struct Leg {
 	/// The `conn` id `/nodes` lists it under.
@@ -1812,20 +1846,16 @@ struct Leg {
 	connecting: moq_tokio::Connecting,
 	monitor: moq_tokio::connection::Monitor,
 	observation: moq_tokio::connection::Observation,
+	/// The tokens it was dialed with, or the newest it was granted since.
+	granted: Vec<moq_net::auth::Token>,
+	/// What dialed it, which outlives the session.
+	dialer: Dialer,
 }
 
-impl Leg {
-	fn new(id: u64, connecting: moq_tokio::Connecting) -> Self {
-		let monitor = connecting.monitor();
-		let observation = monitor.state();
-		Self {
-			id,
-			connecting,
-			monitor,
-			observation,
-		}
-	}
+/// The peer's answer to tokens presented in band.
+type Answer = futures::future::BoxFuture<'static, moq_net::Result<()>>;
 
+impl Leg {
 	/// Resolve once the observation changes, with an error once the connection ends.
 	async fn changed(&mut self) -> moq_tokio::Result<()> {
 		self.observation = self.monitor.state_changed(self.observation.revision).await?;
@@ -1841,26 +1871,86 @@ impl Leg {
 		)
 	}
 
+	/// Present `tokens` on the live session and every redial of it, returning the peer's answer.
+	/// `None` when only a new session can tell.
+	///
+	/// One that carries `tunnels` keeps what it was granted until the peer grants these. Tunnels
+	/// last only as long as a token that covers them, and a refusal would leave them just the one
+	/// the session was dialed with.
+	fn present(&self, tokens: &[moq_net::auth::Token], tunnels: bool) -> Option<Answer> {
+		let set = self.connecting.tokens();
+		if tunnels {
+			// A token the peer refused is presented anew only once the set let go of it.
+			set.set(self.granted.clone());
+			set.set([tokens, &self.granted].concat());
+		} else {
+			set.set(tokens.to_vec());
+		}
+		let token = tokens.first()?;
+		// Only a session with an in-band grant can confirm a replacement.
+		// Requests may succeed under the old grant indefinitely.
+		set.handle().grant().peek()?;
+		if !tunnels {
+			return Some(async move { set.answered().await }.boxed());
+		}
+		// Of the new token alone: the ones kept may end at any time.
+		let mut watch = set.watch(token);
+		let answer = async move {
+			loop {
+				match watch.read().verdict {
+					Some(verdict) => return verdict,
+					None => watch.changed().await?,
+				};
+			}
+		};
+		Some(answer.boxed())
+	}
+
+	/// The peer granted `tokens`, so the ones before them may go.
+	fn granted(&mut self, tokens: &[moq_net::auth::Token]) {
+		self.granted = tokens.to_vec();
+		self.connecting.tokens().set(self.granted.clone());
+	}
+
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
-	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
-		let (id, monitor) = (self.id, self.monitor.clone());
+	///
+	/// It serves on until `successor`, if any, has heard all the peer claims, so nothing carried
+	/// here loses its way in between.
+	async fn retire(
+		mut self,
+		successor: Option<moq_tokio::connection::Monitor>,
+		dial: &crate::nodes::Dial,
+		timeout: Duration,
+	) {
+		let deadline = kio::clock::now().saturating_add(timeout);
+		if let Some(successor) = successor {
+			tokio::select! {
+				biased;
+				// Its successor may end first, which leaves nothing to wait for.
+				_ = successor.synced() => {}
+				() = async { while self.serving() && self.changed().await.is_ok() {} } => {}
+				() = kio::clock::sleep_until(deadline) => {}
+			}
+		}
+		let timeout = deadline.saturating_duration_since(kio::clock::now());
 		if let Err(err) = self.connecting.drain(timeout).await {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
-		dial.observe(id, &monitor.state());
-		dial.retired(id);
+		dial.observe(self.id, &self.monitor.state());
+		dial.retired(self.id);
 	}
 }
 
-/// Where a peer dial stands in presenting its newest tokens on the live session.
+/// Where a peer dial stands in having its session present the newest tokens, dialed as the newest
+/// target says.
 enum Renewal {
-	/// The live session presents them, or nothing has changed.
+	/// The live session is and does, or nothing has changed.
 	Settled,
-	/// Set on the live session, awaiting its first answer.
-	Answering(futures::future::BoxFuture<'static, moq_net::Result<()>>),
-	/// A session dialed with them, which replaces the live one once it serves.
+	/// The tokens are set on the live session, awaiting its first answer.
+	Answering(Answer),
+	/// A session dialed anew, which replaces the live one once it serves.
 	Replacing(Box<Leg>),
-	/// The peer refused the last replacement; the next is dialed when this sleep ends.
+	/// The last replacement failed; the next is tried when this sleep ends.
 	Waiting(std::pin::Pin<Box<kio::clock::Sleep>>),
 }
 
@@ -1870,7 +1960,7 @@ enum Renewed {
 	Replacement(moq_tokio::Result<()>),
 	/// The live session's answer to the tokens set on it.
 	Answered(moq_net::Result<()>),
-	/// A refused replacement may be dialed again.
+	/// A failed replacement may be tried again.
 	Retry,
 }
 
@@ -2032,13 +2122,6 @@ pub struct Admitted {
 	own_node: moq_net::NodeId,
 }
 
-/// What a session carries, which one protocol or the other does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Carries {
-	Broadcasts,
-	Tunnels,
-}
-
 pub(crate) struct Scoped {
 	transport: moq_auth::Transport,
 	/// The live authorization that must be held for the session's lifetime.
@@ -2052,8 +2135,8 @@ pub(crate) struct Scoped {
 	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
 	/// link, [`Options::client`]'s otherwise.
 	pub(crate) limits: moq_net::session::Limits,
-	/// How it carries tunnels, when that is what it does.
-	pub(crate) tunnels: Option<crate::kixel::Terms>,
+	/// What carries its tunnels, where it shares a link with them.
+	pub(crate) tunnels: Option<crate::kixel::Tunnels>,
 }
 
 impl Admitted {
@@ -2319,12 +2402,8 @@ impl PeerLink {
 	}
 }
 
-/// What a dialed link runs with; see [`Cluster::dialed`].
+/// What every session of a dialed link runs with; see [`Cluster::dialed`].
 struct Dialed {
-	/// Where the peer's routes land, unless the link imports nothing.
-	import: Option<origin::Producer>,
-	/// What the link offers the peer, unless it exports nothing.
-	export: Option<origin::Consumer>,
 	limits: moq_net::session::Limits,
 	stats: moq_net::stats::Session,
 	serving: crate::shutdown::Serving,
@@ -2567,14 +2646,10 @@ impl Cluster {
 		auth: &auth::Auth,
 		request: moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-		carries: Carries,
 	) -> Result<Scoped, auth::Error> {
 		let result = async {
 			let lease = auth.admit_paced(request.clone(), pacer).await?;
-			match carries {
-				Carries::Broadcasts => self.scope_session(lease, &request),
-				Carries::Tunnels => self.scope_tunnels(lease, &request),
-			}
+			self.scope_session(lease, &request)
 		}
 		.await;
 		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
@@ -2626,41 +2701,6 @@ impl Cluster {
 			});
 		}
 		Ok(admitted)
-	}
-
-	/// Scope a session that carries only tunnels, which reads and publishes nothing whatever its
-	/// grant.
-	fn scope_tunnels(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
-		let token = lease.granted();
-		let Some(tunnels) = self.shared.tunnels.as_ref().filter(|_| token.tunnels()) else {
-			return Err(auth::Error::Forbidden(format!(
-				"grant does not allow tunnels under {}",
-				token.root
-			)));
-		};
-		let stats = self.session_stats(token, request);
-		tracing::info!(transport = %request.transport, tier = %token.tier, root = ?token.root,
-			dial = ?token.dial, accept = ?token.accept, link = ?token.link,
-			"session accepted for tunnels");
-		let limits = self.limits(&lease);
-		Ok(Scoped {
-			transport: request.transport,
-			limits,
-			tunnels: Some(tunnels.admitted(&lease, limits)),
-			lease: lease.with_stats(stats.clone()),
-			publisher: None,
-			subscriber: None,
-			stats,
-		})
-	}
-
-	/// The counters of a session accepted as `token`.
-	fn session_stats(&self, token: &auth::Granted, request: &moq_auth::Request) -> moq_net::stats::Session {
-		self.stats.tier(token.tier.clone()).session(
-			moq_net::stats::SessionInfo::new(&token.label)
-				.with_root(token.root.clone())
-				.with_endpoint(crate::refusals::endpoint(request)),
-		)
 	}
 
 	/// Returns the origin handles, stats, and limits for a session accepted under
@@ -2752,7 +2792,11 @@ impl Cluster {
 			)));
 		}
 
-		let stats = self.session_stats(token, request);
+		let stats = self.stats.tier(token.tier.clone()).session(
+			moq_net::stats::SessionInfo::new(&token.label)
+				.with_root(token.root.clone())
+				.with_endpoint(crate::refusals::endpoint(request)),
+		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
@@ -2784,7 +2828,7 @@ impl Cluster {
 			publisher,
 			subscriber,
 			stats,
-			tunnels: None,
+			tunnels: self.shared.tunnels.clone(),
 		})
 	}
 
@@ -2946,15 +2990,16 @@ impl Cluster {
 		let granted = PeerScope::default()
 			.granted(link)
 			.expect("an unscoped link is a valid grant");
-		let dialed = self
-			.dialed(&granted, origin::Priority::default())
+		let (import, export) = self
+			.handles(&granted, origin::Priority::default())
 			.expect("an unscoped link exchanges both ways");
+		let Dialed { limits, stats, serving } = self.dialed(&granted);
 		PeerLink {
-			publisher: dialed.export.expect("an unscoped link exports"),
-			subscriber: dialed.import.expect("an unscoped link imports"),
-			limits: dialed.limits,
-			stats: dialed.stats,
-			serving: dialed.serving,
+			publisher: export.expect("an unscoped link exports"),
+			subscriber: import.expect("an unscoped link imports"),
+			limits,
+			stats,
+			serving,
 		}
 	}
 
@@ -3054,17 +3099,10 @@ impl Cluster {
 		grant
 	}
 
-	/// What a dialed link scoped as `granted` runs with: the handles it lands the
-	/// peer's routes in, ranked at `priority`, and offers ours from, scoped as the grant
-	/// would scope the peer dialing in, either `None` when the link imports or exports
-	/// nothing; and its limits, stats, and count in the drain. The relay's own dials
-	/// and [`Self::peer_link`] both take theirs from here.
-	///
-	/// The peer's routes entered the cluster elsewhere, and an upstream peer is never
-	/// offered another upstream's. A peer that predates the hidden opt-in still
-	/// discovers our hidden routes; see [`Self::scope`].
-	fn dialed(&self, granted: &auth::Granted, priority: origin::Priority) -> anyhow::Result<Dialed> {
-		let (import, export) = self.handles(granted, priority)?;
+	/// What a dialed link scoped as `granted` runs with beside its [`handles`](Self::handles): its
+	/// limits, stats, and count in the drain. The relay's own dials and [`Self::peer_link`] both
+	/// take theirs from here.
+	fn dialed(&self, granted: &auth::Granted) -> Dialed {
 		// Cluster dials use their configured stats tier and record under the link's
 		// root, as an accepted peer with the same grant does, with an empty label.
 		// The link is one presence across reconnects: each session it dials records how it
@@ -3073,15 +3111,13 @@ impl Cluster {
 			.stats
 			.tier(self.cluster_tier())
 			.session(moq_net::stats::SessionInfo::new(Path::empty()).with_root(granted.root.clone()));
-		Ok(Dialed {
-			import,
-			export,
+		Dialed {
 			limits: self.shared.peer_limits,
 			stats,
 			// Counted before the first dial, so a drain that starts while the session
 			// connects still waits for it.
 			serving: self.shared.shutdown.serve_link(),
-		})
+		}
 	}
 
 	/// Check that the origin accepts `target`'s scope, such as mounts that do not
@@ -3100,40 +3136,44 @@ impl Cluster {
 		self.scoped(target)
 	}
 
-	/// The origin handles of a dialed link scoped as `granted`; see [`Self::dialed`].
+	/// The origin handles of a dialed link: where the peer's routes land, ranked at `priority`, and
+	/// what ours are offered from, scoped as `granted` would scope the peer dialing in. A direction
+	/// the link exchanges nothing in has none.
+	///
+	/// The peer's routes entered the cluster elsewhere, and an upstream peer is never
+	/// offered another upstream's. A peer that predates the hidden opt-in still
+	/// discovers our hidden routes; see [`Self::scope`].
 	fn handles(
 		&self,
 		granted: &auth::Granted,
 		priority: origin::Priority,
 	) -> anyhow::Result<(Option<origin::Producer>, Option<origin::Consumer>)> {
-		let import = match granted.publish.path.is_empty() {
-			true => None,
-			false => {
-				let origin = self.publisher(granted).context("cluster peer import scope refused")?;
-				Some(origin.with_priority(priority))
+		// Tunnels are routed by the node and the priority the link takes from its handles, so with
+		// them on, one that exchanges nothing has handles that reach nothing.
+		let nothing = || match &self.shared.tunnels {
+			Some(_) => {
+				let origin = self.mounted(granted).context("cluster peer mounts refused")?;
+				Ok(Some(origin.scope(&granted.root, &moq_net::Prefixes::all())?.empty()))
 			}
+			None => anyhow::Ok(None),
+		};
+		let import = match granted.publish.path.is_empty() {
+			true => nothing()?,
+			false => Some(self.publisher(granted).context("cluster peer import scope refused")?),
 		};
 		let export = match granted.subscribe.path.is_empty() {
-			true => None,
-			false => {
-				let origin = self.subscriber(granted).context("cluster peer export scope refused")?;
-				Some(origin.consume().with_hidden(true))
-			}
+			true => nothing()?,
+			false => Some(self.subscriber(granted).context("cluster peer export scope refused")?),
 		};
-		Ok((import, export))
+		Ok((
+			import.map(|origin| origin.with_priority(priority)),
+			export.map(|origin| origin.consume().with_hidden(true)),
+		))
 	}
 
 	/// Scope an accepted LAN peer, its routes ranked at `--cluster-lan-priority` as a dialed
 	/// one's are.
-	pub(crate) fn scope_lan(
-		&self,
-		lease: auth::Lease,
-		request: &moq_auth::Request,
-		carries: Carries,
-	) -> Result<Scoped, auth::Error> {
-		if carries == Carries::Tunnels {
-			return self.scope_tunnels(lease, request);
-		}
+	pub(crate) fn scope_lan(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
 		let mut admitted = self.scope_fixed(lease, request)?;
 		let priority = self.shared.config.lan.priority();
 		admitted.publisher = admitted.publisher.map(|origin| origin.with_priority(priority));
@@ -3571,9 +3611,9 @@ impl Cluster {
 		let _ = commands.try_push(DialCommand::Api(desired));
 	}
 
-	/// Dials a peer's MoQ session and, beside it, the link its tunnels go over. A change to how the
-	/// peer is dialed drops the session for another, whose readers resubscribe. A tunnel cannot, so
-	/// its link is replaced as [`tunnels::run`] says.
+	/// Keeps a session with a peer. A change to how the peer is dialed drops the session for another,
+	/// whose readers resubscribe. A tunnel cannot, so with them on [`Self::run_remote_session`]
+	/// replaces the session itself, once another serves.
 	///
 	/// Boxed as `dyn Send`, as is each session in [`Self::run_remote_once`]: proving
 	/// the nested dial futures `Send` in one piece exceeds rustc's recursion limit.
@@ -3586,26 +3626,18 @@ impl Cluster {
 			let dialers = self.shared.dialers.clone();
 			dialers
 				.supervise(async move {
-					let mut peer = credential.peer.clone();
-					// Done for good once it is, whatever the session does after.
-					let tunnels = futures::future::maybe_done(tunnels::run(&self, credential.clone()));
-					let mut tunnels = std::pin::pin!(tunnels);
+					let mut peer = credential.clone();
 					loop {
-						let target = peer.borrow_and_update().clone();
+						let target = peer.target();
 						let session = async {
-							if let Err(err) = self.clone().run_remote(&target, credential.clone(), &dial).await {
+							if let Err(err) = self.clone().run_remote(target.clone(), credential.clone(), &dial).await {
 								tracing::warn!(%err, peer = %target.key, "cluster peer connection ended");
-							}
-						};
-						let redial = async {
-							if peer.wait_for(|next| !next.same_dial(&target)).await.is_err() {
-								std::future::pending::<()>().await;
 							}
 						};
 						tokio::select! {
 							biased;
-							() = redial => {}
-							_ = async { tokio::join!(session, tunnels.as_mut()) } => return,
+							() = peer.moved(&target), if self.shared.tunnels.is_none() => {}
+							() = session => return,
 						}
 						tracing::info!(peer = %target.key, "dialing cluster peer anew");
 						dial = self.shared.nodes.dial(&target.key);
@@ -3618,15 +3650,14 @@ impl Cluster {
 	#[tracing::instrument("remote", skip_all, err, fields(remote = %target.key))]
 	async fn run_remote(
 		self,
-		target: &DialTarget,
+		mut target: DialTarget,
 		mut credential: Credential,
 		dial: &crate::nodes::Dial,
 	) -> anyhow::Result<()> {
+		let tunnels = self.shared.tunnels.is_some();
 		let granted = target.granted()?;
-		if granted.publish.path.is_empty() && granted.subscribe.path.is_empty() {
-			if self.shared.tunnels.is_none() {
-				tracing::warn!(peer = %target.key, "cluster peer carries only tunnels, which need --kixel; skipping it");
-			}
+		if !tunnels && granted.publish.path.is_empty() && granted.subscribe.path.is_empty() {
+			tracing::warn!(peer = %target.key, "cluster peer carries only tunnels, which need --kixel; skipping it");
 			return Ok(());
 		}
 		let mut redial = Redial::default();
@@ -3638,14 +3669,9 @@ impl Cluster {
 				return Ok(());
 			}
 			let mut connected = false;
-			let result = match moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")
-			{
-				Ok(addrs) => {
-					self.run_remote_once(&addrs, target, &mut credential, dial, &mut connected)
-						.await
-				}
-				Err(err) => Err(err),
-			};
+			let result = self
+				.run_remote_once(&target, &mut credential, dial, &mut connected)
+				.await;
 			dial.disconnected();
 
 			// An attempt ends in an error, its own reconnects having given up, or drained or undialable.
@@ -3659,17 +3685,21 @@ impl Cluster {
 			tokio::select! {
 				biased;
 				() = shutdown.started() => return Ok(()),
+				// Without tunnels, this dial is dropped for another.
+				() = credential.moved(&target), if tunnels => {
+					target = credential.target();
+					redial = Redial::default();
+				}
 				() = kio::clock::sleep(wait) => {}
 			}
 		}
 	}
 
-	/// One session to `target` over `addrs`, presenting `credential` as it changes. It
-	/// runs until the session gives up, or until the relay's drain has drained it, and
+	/// One session to the peer, dialed as `target` says and presenting `credential` as it changes.
+	/// It runs until the session gives up, or until the relay's drain has drained it, and
 	/// sets `connected` once the peer has accepted it.
 	async fn run_remote_once(
 		&self,
-		addrs: &moq_tokio::Addrs,
 		target: &DialTarget,
 		credential: &mut Credential,
 		dial: &crate::nodes::Dial,
@@ -3680,34 +3710,188 @@ impl Cluster {
 		let id = self.next_connection_id();
 		// A panic fails this attempt like any other error, so the peer is redialed.
 		let session: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> =
-			Box::pin(self.run_remote_session(id, addrs, target, credential, dial, connected));
+			Box::pin(self.run_remote_session(id, target, credential, dial, connected));
 		moq_tokio::panic::isolate(session)
 			.instrument(tracing::info_span!("conn", id))
 			.await
 			.context("cluster peer session panicked")?
 	}
 
+	/// With tunnels on, a change to how the peer is dialed is followed here, by a session that
+	/// replaces the live one as it does for a token the live one cannot take.
 	async fn run_remote_session(
 		&self,
 		id: u64,
-		addrs: &moq_tokio::Addrs,
 		target: &DialTarget,
 		credential: &mut Credential,
 		dial: &crate::nodes::Dial,
 		connected: &mut bool,
 	) -> anyhow::Result<()> {
-		let Some((client, _held)) = self.peer_client(addrs, target)? else {
+		let tunnels = self.shared.tunnels.is_some();
+		let mut target = target.clone();
+		let link = self.dialed(&target.granted()?);
+		// One node for every session this attempt dials, so a replacement is the same peer
+		// reconnecting: routes learned on either stay off both.
+		let node = moq_net::NodeId::random();
+		let Some(dialer) = self.dialer(&target, &link, node)? else {
 			return Ok(());
 		};
 
-		let Dialed {
-			import,
-			export,
-			limits,
-			stats,
-			serving,
-		} = self.dialed(&target.granted()?, target.priority)?;
-		let mut client = client.with_stats(stats).with_limits(limits);
+		let mut presented = credential.current();
+		let mut live = dialer.connect(id, presented.clone());
+		let mut renewal = Renewal::Settled;
+		// Spaces out replacements that keep failing, while the live session serves.
+		let mut retry = Redial::default();
+		let mut retiring = futures::stream::FuturesUnordered::new();
+		let mut shutdown = self.shared.shutdown.clone();
+		loop {
+			dial.serving(live.id, &live.observation);
+			*connected |= live.observation.connects > 0;
+			// Whether the live session needs a replacement, dialed at the end of this turn.
+			let replace = tokio::select! {
+				biased;
+				() = shutdown.started() => break,
+				changed = live.changed() => {
+					if let Err(err) = changed {
+						// The live session gave up: a replacement already dialed carries on.
+						let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
+							return Err(err.into());
+						};
+						live = *next;
+					}
+					false
+				}
+				renewed = renewal.next() => match renewed {
+					Renewed::Replacement(changed) => {
+						let Renewal::Replacing(next) = &renewal else { unreachable!("only a replacement changes") };
+						match changed {
+							Ok(()) if next.serving() => {
+								let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
+									unreachable!("checked above");
+								};
+								let old = std::mem::replace(&mut live, *next);
+								tracing::info!("a session replacing the live one connected; draining the old one");
+								let successor = tunnels.then(|| live.monitor.clone());
+								retiring.push(old.retire(successor, dial, shutdown.clients().drain_timeout));
+								retry = Redial::default();
+							}
+							Ok(()) => dial.observe(next.id, &next.observation),
+							Err(err) => {
+								let wait = retry.next(false, &mut kio::clock::rng());
+								tracing::warn!(%err, ?wait, "the peer refused a session replacing the live one, which serves until a retry");
+								renewal = Renewal::Waiting(Box::pin(kio::clock::sleep(wait)));
+							}
+						}
+						false
+					}
+					Renewed::Answered(Ok(())) => {
+						tracing::info!("the peer accepted the new token on the live session");
+						live.granted(&presented);
+						renewal = Renewal::Settled;
+						false
+					}
+					// Refused, or a session that carries no token in band (before lite-07):
+					// either way, a new session presenting it is the only way to renew it.
+					Renewed::Answered(Err(err)) => {
+						tracing::info!(%err, "the live session did not take the new token; dialing a replacement");
+						true
+					}
+					// The peer may take by now what it refused, and tunnels would rather stay.
+					Renewed::Retry => match tunnels && live.dialer.target.same_dial(&target) {
+						true => match live.present(&presented, tunnels) {
+							Some(answer) => {
+								renewal = Renewal::Answering(answer);
+								false
+							}
+							None => true,
+						},
+						false => true,
+					},
+				},
+				() = credential.changed() => {
+					let tokens = credential.current();
+					let rotated = tokens != presented;
+					presented = tokens;
+					// Without tunnels, this session is dropped for another.
+					let next = tunnels.then(|| credential.target()).filter(|next| !next.same_dial(&target));
+					if !rotated && next.is_none() {
+						continue;
+					}
+					target = next.unwrap_or(target);
+					retry = Redial::default();
+					// Every later dial presents them, and the live session tries them in band.
+					let answer = rotated.then(|| live.present(&presented, tunnels)).flatten();
+					let stays = live.dialer.target.same_dial(&target);
+					match (answer, &renewal) {
+						// Back to what the live session is and has.
+						_ if tunnels && stays && live.granted == presented => {
+							renewal = Renewal::Settled;
+							false
+						}
+						// In band only adds a token: a session's connection credential lasts as long
+						// as it does, so dropping every token takes a session dialed without one. So
+						// does a replacement under way, which presents what it was dialed with.
+						(Some(answer), Renewal::Settled | Renewal::Answering(_)) if stays => {
+							renewal = Renewal::Answering(answer);
+							false
+						}
+						_ => true,
+					}
+				}
+				() = async { retiring.next().await; }, if !retiring.is_empty() => false,
+			};
+			if replace {
+				let dialer = match live.dialer.target.same_dial(&target) {
+					true => Ok(Some(live.dialer.clone())),
+					false => self.dialer(&target, &link, node),
+				};
+				renewal = match dialer {
+					Ok(Some(dialer)) => {
+						Renewal::Replacing(Box::new(dialer.connect(self.next_connection_id(), presented.clone())))
+					}
+					Ok(None) => return Ok(()),
+					Err(err) => {
+						let wait = retry.next(false, &mut kio::clock::rng());
+						tracing::warn!(%err, ?wait, "no way to dial a session replacing the live one, which serves until a retry");
+						Renewal::Waiting(Box::pin(kio::clock::sleep(wait)))
+					}
+				};
+			}
+		}
+		// A replacement that published its session before the drain decides gets a GOAWAY
+		// too; one still connecting just stops.
+		if let Renewal::Replacing(leg) = renewal {
+			retiring.push(leg.retire(None, dial, shutdown.clients().drain_timeout));
+		}
+		// Drained like an accepted session, so the peer hears GOAWAY and moves its
+		// routes before this relay goes, rather than seeing the link drop as a crash.
+		tokio::join!(
+			// A first dial still running just stops, and a session published before the
+			// drain's stop decision gets the GOAWAY too.
+			async {
+				link.serving.drain_link(live.connecting).await;
+				// The monitor may still be live until the aborted reconnect task exits.
+				dial.serving_drained(live.id);
+			},
+			// Rotation uses the normal grace, bounded by the final shutdown deadline.
+			shutdown.until_deadline(async { while retiring.next().await.is_some() {} })
+		);
+		Ok(())
+	}
+
+	/// How to dial `target` for sessions of `link`, whose peer is `node`. `None` once the cluster
+	/// closes, or when its client can never reach it.
+	fn dialer(&self, target: &DialTarget, link: &Dialed, node: moq_net::NodeId) -> anyhow::Result<Option<Dialer>> {
+		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
+		let Some((client, held)) = self.peer_client(&addrs, target)? else {
+			return Ok(None);
+		};
+		let granted = target.granted()?;
+		let (import, export) = self.handles(&granted, target.priority)?;
+		let mut client = client
+			.with_stats(link.stats.clone())
+			.with_limits(link.limits)
+			.with_peer_node(node);
 		if let Some(export) = export {
 			client = client.with_publisher(export);
 		}
@@ -3717,10 +3901,9 @@ impl Cluster {
 		if let Some(cost) = target.cost {
 			client = client.with_cost(cost);
 		}
-		// One node for every session this attempt dials, so a replacement that takes over
-		// from a session that could not renew its token in band is the same peer
-		// reconnecting: routes learned on either stay off both.
-		let client = client.with_peer_node(moq_net::NodeId::random());
+		if let Some(tunnels) = &self.shared.tunnels {
+			client = client.with_link(tunnels.dialed(&granted));
+		}
 		// The GOAWAY lifecycle lives in the reconnect loop: on an upstream GOAWAY it
 		// dials the replacement while the old session keeps serving, so the old
 		// routes stay attached and the origin hands live tracks over at a group
@@ -3743,116 +3926,12 @@ impl Cluster {
 		// already rank as draining, below the replacement's once those are eligible in the
 		// same claim, and the redial after that close finds the replacement.
 		let client = client.with_reconnect(true).with_restart(moq_tokio::Restart::Handoff);
-		let connect = |id: u64, tokens: Vec<moq_net::auth::Token>| {
-			Leg::new(id, client.clone().with_credentials(tokens).connect(addrs.clone()))
-		};
-
-		let mut presented = credential.current();
-		let mut live = connect(id, presented.clone());
-		let mut renewal = Renewal::Settled;
-		// Spaces out replacements the peer keeps refusing, while the live session serves.
-		let mut retry = Redial::default();
-		let mut retiring = futures::stream::FuturesUnordered::new();
-		let mut shutdown = self.shared.shutdown.clone();
-		loop {
-			dial.serving(live.id, &live.observation);
-			*connected |= live.observation.connects > 0;
-			tokio::select! {
-				biased;
-				() = shutdown.started() => break,
-				changed = live.changed() => {
-					if let Err(err) = changed {
-						// The live session gave up: a replacement already dialed carries on.
-						let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
-							return Err(err.into());
-						};
-						live = *next;
-					}
-				}
-				renewed = renewal.next() => match renewed {
-				Renewed::Replacement(changed) => {
-					let Renewal::Replacing(next) = &renewal else { unreachable!("only a replacement changes") };
-					match changed {
-						Ok(()) if next.serving() => {
-							let Renewal::Replacing(next) = std::mem::replace(&mut renewal, Renewal::Settled) else {
-								unreachable!("checked above");
-							};
-							let old = std::mem::replace(&mut live, *next);
-							tracing::info!("a session presenting the new token connected; draining the old one");
-							retiring.push(old.retire(dial, shutdown.clients().drain_timeout));
-							retry = Redial::default();
-						}
-						Ok(()) => dial.observe(next.id, &next.observation),
-						Err(err) => {
-							let wait = retry.next(false, &mut kio::clock::rng());
-							tracing::warn!(%err, ?wait, "the peer refused a session presenting the new token; the current one serves until a retry");
-							renewal = Renewal::Waiting(Box::pin(kio::clock::sleep(wait)));
-						}
-					}
-				}
-				Renewed::Answered(answered) => match answered {
-					Ok(()) => {
-						tracing::info!("the peer accepted the new token on the live session");
-						renewal = Renewal::Settled;
-					}
-					// Refused, or a session that carries no token in band (before lite-07):
-					// either way, a new session presenting it is the only way to renew it.
-					Err(err) => {
-						tracing::info!(%err, "the live session did not take the new token; dialing a replacement");
-						renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
-					}
-				},
-				Renewed::Retry => {
-					renewal = Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())));
-				}
-				},
-				() = credential.changed() => {
-					let tokens = credential.current();
-					if tokens == presented {
-						continue;
-					}
-					presented = tokens;
-					// Every later dial presents them, and the live session tries them in band.
-					let set = live.connecting.tokens();
-					set.set(presented.clone());
-					retry = Redial::default();
-					// Only a session with an in-band grant can confirm a replacement.
-					// Requests may succeed under the old grant indefinitely.
-					let replace = presented.is_empty() || set.handle().grant().peek().is_none();
-					renewal = match (&renewal, replace) {
-						// In band only adds a token: a session's connection credential lasts as long
-						// as it does, so dropping every token takes a session dialed without one. So
-						// does a replacement under way, which presents what it was dialed with.
-						(_, true) | (Renewal::Replacing(_) | Renewal::Waiting(_), false) => {
-							Renewal::Replacing(Box::new(connect(self.next_connection_id(), presented.clone())))
-						}
-						(Renewal::Settled | Renewal::Answering(_), false) => {
-							Renewal::Answering(Box::pin(async move { set.answered().await }))
-						}
-					};
-				}
-				() = async { retiring.next().await; }, if !retiring.is_empty() => {}
-			}
-		}
-		// A replacement that published its session before the drain decides gets a GOAWAY
-		// too; one still connecting just stops.
-		if let Renewal::Replacing(leg) = renewal {
-			retiring.push(leg.retire(dial, shutdown.clients().drain_timeout));
-		}
-		// Drained like an accepted session, so the peer hears GOAWAY and moves its
-		// routes before this relay goes, rather than seeing the link drop as a crash.
-		tokio::join!(
-			// A first dial still running just stops, and a session published before the
-			// drain's stop decision gets the GOAWAY too.
-			async {
-				serving.drain_link(live.connecting).await;
-				// The monitor may still be live until the aborted reconnect task exits.
-				dial.serving_drained(live.id);
-			},
-			// Rotation uses the normal grace, bounded by the final shutdown deadline.
-			shutdown.until_deadline(async { while retiring.next().await.is_some() {} })
-		);
-		Ok(())
+		Ok(Some(Dialer {
+			target: target.clone(),
+			addrs,
+			client,
+			_held: held.map(Arc::new),
+		}))
 	}
 
 	/// The client to dial `target` with, and its hold on a client of its own. `None` once the
@@ -4192,6 +4271,9 @@ mod model;
 
 #[cfg(test)]
 mod peer_test;
+
+#[cfg(all(test, feature = "test-support"))]
+mod links_test;
 
 #[cfg(test)]
 mod tests {
@@ -6629,7 +6711,7 @@ mod tests {
 		let dial = cluster.shared.nodes.dial(&target.key);
 		kio::clock::timeout(
 			Duration::from_secs(3600),
-			cluster.clone().run_remote(&target, credential, &dial),
+			cluster.clone().run_remote(target, credential, &dial),
 		)
 		.await
 		.expect("an undialable peer is still being redialed")

@@ -313,3 +313,13 @@ async fn a_presented_copy_ends_with_the_claim_above() {
 	assert_eq!(listed(&relay), Vec::<String>::new(), "one hop");
 	assert_eq!(listed(&viewer), Vec::<String>::new(), "the presented copy");
 }
+
+over_a_link!(
+	a_claim_above_a_rooted_export_keeps_the_session,
+	a_nested_broadcast_wins_over_the_claim_above_it,
+	a_nested_filing_survives_a_broadcast_above,
+	a_nested_filing_survives_another_claim_above,
+	a_nested_filing_survives_the_end_of_the_one_above,
+	a_presented_copy_ends_with_the_claim_above,
+	an_unserved_path_beneath_a_broadcast_is_not_found,
+);

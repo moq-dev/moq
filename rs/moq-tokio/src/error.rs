@@ -88,6 +88,14 @@ pub enum Error {
 	#[error(transparent)]
 	Link(#[from] kixel_net::link::Error),
 
+	/// The client's origins cannot be served over a [`link`](crate::link).
+	#[error(transparent)]
+	Service(moq_net::link::Error),
+
+	/// The tunnels of a [`link`](crate::link) could not start.
+	#[error(transparent)]
+	Tunnels(#[from] kixel_net::stream::Error),
+
 	/// The peer connected for a [`link`](crate::link), where only a MoQ session is taken.
 	#[error("the peer asked for a link rather than a MoQ session")]
 	UnexpectedLink,
@@ -317,6 +325,16 @@ pub enum Error {
 	/// such as a rate cap, which qmux cannot pace.
 	#[error("qmux refused the session limits: {0}")]
 	QmuxLimits(String),
+}
+
+impl From<moq_net::link::Error> for Error {
+	fn from(err: moq_net::link::Error) -> Self {
+		match err {
+			moq_net::link::Error::Link(err) => Self::Link(err),
+			moq_net::link::Error::Session(err) => Self::MoqNet(err),
+			err => Self::Service(err),
+		}
+	}
 }
 
 impl Error {

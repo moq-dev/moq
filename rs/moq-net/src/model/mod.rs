@@ -62,6 +62,9 @@ mod slots;
 mod spans_model;
 mod subscription;
 mod time;
+// The relays a track comes through, told from relay to relay.
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+pub(crate) mod via;
 mod weak_cache;
 
 use request_queue::RequestQueue;

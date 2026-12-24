@@ -91,10 +91,13 @@ A service owns a range of stream types and datagram contexts, and is numbered by
 | `0x10`          | Stream: byte streams dialed by path ({{tunnels}}) | `0x10` |
 | `0x11`          | Datagram: datagram flows dialed by path | `0x11` |
 | `0x12`–`0x1F`   | Reserved for unicast services |  |
-| `0x20`–`0x2F`   | MoQ data plane         | `0x20` |
+| `0x20`–`0x2F`   | MoQ: Tracks, hop by hop ({{moq}}) | `0x20` |
 
 What follows the type of a service's stream, and the context of its datagram, is up to the service.
 An endpoint MUST NOT open a stream or send a datagram for a service absent from the peer's `SETUP` once it has received it; one already open is reset with `NOT_SUPPORTED`.
+
+Services share what the link can carry.
+An endpoint SHOULD schedule all of a link's tunnels together as one subscription of `Subscriber Priority` and `Publisher Priority` 128 beside those of the MoQ service ({{moql}} "Prioritization"), so that a bulk tunnel never starves a broadcast.
 
 ## Error Codes {#error-codes}
 Session and stream codes are those of {{moql}}, with a credential in place of an auth token.
@@ -287,6 +290,45 @@ An endpoint refuses a `DIAL` whose `Metadata` breaks a rule or does not parse wi
 The receiver of a `DIAL` refuses it with `UNAUTHORIZED` unless the sender's `Dial` grant covers `Path`, and its sender refuses one to a peer whose `Accept` grant does not with `UNROUTABLE`.
 When a grant changes so that nothing covers the path of an open tunnel, the granting endpoint resets both directions with `UNAUTHORIZED`.
 A change to what a node says in `Metadata` affects later tunnels only.
+
+
+# MoQ {#moq}
+The MoQ service carries the Tracks of {{moql}} from node to node, each of which can cache them and fan them out.
+
+| Type   | Stream    | Direction      | Opened by  |
+|:-------|:----------|:---------------|:-----------|
+| `0x20` | Group     | unidirectional | publisher  |
+| `0x22` | Subscribe | bidirectional  | subscriber |
+| `0x26` | Track     | bidirectional  | subscriber |
+| `0x28` | Tracks    | bidirectional  | subscriber |
+| `0x29` | Datagrams | bidirectional  | subscriber |
+
+Each is the {{moql}} stream whose type is `0x20` lower, with its messages and rules except as below, and context `0x20` is a Track Datagram.
+Any other type in the range is reset with `NOT_SUPPORTED`: the link itself does what the other streams of {{moql}} would.
+Both endpoints support Track Resync.
+
+## Relay Paths {#relay-paths}
+Relays that fail over at once can each pick the next, and then feed each other a Track none of them has a source for.
+To end such a loop, whatever its length, each relay tells the next which relays a Track comes through.
+
+Between two endpoints that each sent a `Node ID`, whether or not they exchange routes, the publisher sends `SUBSCRIBE_PATH` on every Subscribe Stream and `DATAGRAMS_PATH` on every Datagrams Stream ({{moq-messages}}):
+
+- It sends one as soon as it accepts the request, before any other answer and without waiting for content, and another whenever the path changes.
+- The path lists the relays in the order content crosses them, the sender last.
+  It is the sender alone for a Track of its own, one from a peer that sends no path, and one whose path it has yet to hear.
+- It is the path of the route the sender selected, even while an older copy still drains, and that of the draining copy only when no route is left.
+
+A receiver that finds its own `Relay` in a path, or a path of 32 relays, MUST reset the stream with `CANCELLED` and proceed as if the peer had refused it with `UNROUTABLE`.
+A path that does not end with its sender's `Relay`, or on a link where either endpoint sent no `Node ID`, is a `PROTOCOL_VIOLATION`.
+
+## MoQ Transport Tracks {#moqt-tracks}
+Between two endpoints that each sent a `Node ID`, a Track published over {{moqt}} keeps what {{moql}} has no field for ({{moqt-messages}}).
+
+- The publisher sends `TRACK_PROPERTIES` right after `TRACK_INFO` on every Track Stream.
+  Its `Version` is the {{moqt}} version the Track was published over, or 0 for any other Track.
+- On a Track with a `Version`, each Group Stream carries a `Group State` after `GROUP`, an `Object Record` before each `FRAME`, and no `GROUP_END`.
+  A subscriber therefore reads the Track Stream before any Group Stream.
+- A relay forwards the properties unread, to a peer whose version gives them the same meaning.
 
 
 # Control Streams {#streams}
@@ -537,6 +579,59 @@ REFUSE Message {
 `Protocol` names what the two ends speak inside the tunnel, such as `http/1.1`, and is empty when the dialer does not say.
 A node forwards it unchanged, known or not.
 
+## MoQ Messages {#moq-messages}
+~~~
+SUBSCRIBE_PATH Message {
+  Type (i) = 0x6,
+  Message Length (i),
+  Relay Count (i),        ; 1 to 32
+  Relay (i) ...,          ; each non-zero and listed once
+}
+
+DATAGRAMS_INFO Message {
+  Type (i) = 0x0,
+  Message Length (i),
+  Publisher Priority (8),
+  Timescale (i),
+}
+
+DATAGRAMS_PATH Message {
+  Type (i) = 0x1,
+  Message Length (i),
+  Relay Count (i),        ; 1 to 32
+  Relay (i) ...,          ; each non-zero and listed once
+}
+~~~
+`SUBSCRIBE_PATH` joins the answers of a Subscribe Stream, whose types are those of {{moql}}.
+A Datagrams Stream answers with exactly one `DATAGRAMS_INFO`, with any number of `DATAGRAMS_PATH` before and after it.
+
+### MoQ Transport State {#moqt-messages}
+~~~
+TRACK_PROPERTIES Message {
+  Message Length (i),
+  Version (i),
+  Track Properties (..),  ; as Version encodes them, empty if 0
+}
+
+Object Record {
+  Object (i),             ; Skip << 1 | End
+  Properties Length (i),  ; at most 65,536
+  Properties (..),        ; as the Track's Version encodes them
+}
+~~~
+`Track Properties` holds at most 64 and none that `TRACK_INFO` carries: `MAX_CACHE_DURATION`, `DEFAULT_PUBLISHER_PRIORITY`, `DEFAULT_PUBLISHER_GROUP_ORDER`, `DYNAMIC_GROUPS`, `COMPRESSION`, and `ID_TIMESCALE`.
+
+`Group State (i)` is a set of bits, or 0 for a Group whose Object IDs are its frame indices:
+
+- `0x1`: the Group has object state, without which no other bit is set.
+- `0x2`: the first record is the Group's first object.
+- `0x4`: records may carry `Properties`.
+- `0x8`: the end of the stream ends the Group.
+
+`Skip` is the Object ID of the first record on a stream, and then how many Object IDs were skipped since the last.
+`End` marks the `END_OF_GROUP` object, which has no `Properties` and no `FRAME`, and ends the stream.
+A Group Stream that breaks a rule of this section is a malformed Track.
+
 
 # Security Considerations
 The considerations of {{moql}} apply, and the transport provides confidentiality and integrity.
@@ -563,6 +658,7 @@ This document has no IANA actions.
 
 - Initial version.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
+- Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
 
 
 # Acknowledgments

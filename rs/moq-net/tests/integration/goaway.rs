@@ -620,3 +620,8 @@ async fn goaway_drains_routes_moq_lite_04() {
 async fn goaway_drains_routes_moq_transport_18() {
 	goaway_drains_routes("moq-transport-18".parse().unwrap()).await;
 }
+
+over_a_link!(
+	a_stalled_lite_goaway_is_still_closed_at_the_deadline,
+	our_goaway_drains_routes_moq_lite_07,
+);

@@ -1663,6 +1663,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			.unwrap_or_default()
 	}
 
+	/// Whether this node exchanges routes with `peer`, which is asked for the whole tree.
+	pub fn exchanges(&self, peer: N) -> bool {
+		self.peers.get(&peer).is_some_and(|state| state.routing().is_some())
+	}
+
 	/// Whether `peer` has answered every edit of what this node asks it for.
 	pub fn answered(&self, peer: N) -> bool {
 		self.peers.get(&peer).is_some_and(|state| state.asking.is_empty())
@@ -2147,6 +2152,18 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			due.pop_last();
 		}
 		due
+	}
+
+	/// The prefixes this node asks `peer` for whose initial set it has yet to send.
+	pub fn unsynced(&self, peer: N) -> BTreeSet<Path> {
+		let Some(state) = self.peers.get(&peer) else {
+			return BTreeSet::new();
+		};
+		let synced = |prefix: &&Path| state.asked.get(*prefix) == Some(&true);
+		(state.projected.iter())
+			.filter(|prefix| !synced(prefix))
+			.cloned()
+			.collect()
 	}
 
 	/// Whether `peer` sent the initial set of `prefix`, which this node asks it for, or

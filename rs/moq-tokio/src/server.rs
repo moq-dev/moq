@@ -235,7 +235,7 @@ pub struct Config {
 	pub quic: crate::quic::Config,
 
 	/// Takes [`link`](crate::link)s beside MoQ sessions, on every listener. A client that offers
-	/// both protocols on one connection gets a MoQ session.
+	/// both protocols on one connection gets a link, which can carry its session.
 	pub link: Option<crate::link::Config>,
 
 	/// A standalone WebSocket listener on a separate TCP port.
@@ -961,11 +961,8 @@ struct Protocols {
 impl Protocols {
 	/// In preference order, which the listener's decides where a transport lets it.
 	fn alpns(&self) -> Vec<&'static str> {
-		let mut alpns = self.moq.alpns();
-		if self.link {
-			alpns.extend(crate::link::ALPNS);
-		}
-		alpns
+		let links = self.link.then_some(crate::link::ALPNS).into_iter().flatten().copied();
+		links.chain(self.moq.alpns()).collect()
 	}
 
 	/// What stream (`tcp://`/`unix://`) listeners offer.

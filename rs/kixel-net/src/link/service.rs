@@ -3,19 +3,19 @@
 use std::{
 	collections::BTreeSet,
 	ops::RangeInclusive,
-	sync::Arc,
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	task::{Poll, ready},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::{Alive, Error, dispatch::Incoming, rooted};
+use super::{Alive, Error, dispatch::Incoming, rooted, stream::Reader};
 use crate::{
 	Path, Prefixes,
 	auth::Grant,
 	route::{
-		Node,
-		node::{self, Broadcast, Output},
+		self, Node,
+		node::{self, Broadcast, Orphan, Output},
 		relay::{Edit, NodeName},
 	},
 	transport::poll::{self, RecvStream as _, SendStream as _, Session},
@@ -86,7 +86,7 @@ impl Service {
 }
 
 /// How a link runs one [`Service`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Attach {
 	/// The service's router, which every link running it shares.
@@ -95,11 +95,13 @@ pub struct Attach {
 	/// ([`Node::poll_deadline`], [`Node::timeout`]).
 	pub node: Node,
 	/// Where in the router's tree the peer's paths start: it names every path from there down,
-	/// and its grants do too. Two ends exchange routes only where both start at the top, and
-	/// neither is `local`.
+	/// and its grants do too. Two ends exchange routes only where both start at the top, neither is
+	/// `local`, and neither hides anything from the other.
 	pub root: Path,
 	/// The link's mark: what is learned here is never told to another marked link.
 	pub upstream: bool,
+	/// Exchange routes with a peer that would, rather than claims alone.
+	pub routes: bool,
 	/// The peer enters the network here, a client rather than a cluster peer, so it is offered no
 	/// routes and none of its own are taken.
 	pub local: bool,
@@ -110,6 +112,69 @@ pub struct Attach {
 	pub watch: BTreeSet<Path>,
 	/// Ask for claims below a segment starting with `.` too.
 	pub hidden: bool,
+	/// Where the peer is told of nothing, in the router's own paths. What it claims there is taken
+	/// as anywhere, unless [`takes`](Self::takes) says otherwise.
+	pub excluded: BTreeSet<Path>,
+	/// What the peer is told of elsewhere than the router holds it, none inside another.
+	pub mounts: Vec<Mount>,
+	/// Whether to take a claim the peer makes at a path, by the router's own name for it, always
+	/// answering the same. One it refuses serves nobody and is told to nobody. A peer that exchanges
+	/// routes is not asked about: its claims come whole.
+	pub takes: Option<Arc<Takes>>,
+	/// Counts the route changes the peer causes.
+	pub stats: Option<Arc<dyn route::Stats>>,
+}
+
+/// Says whether to take a claim at a path. See [`Attach::takes`].
+pub type Takes = dyn Fn(&Path) -> bool + Send + Sync;
+
+/// A subtree whose claims a peer is told of somewhere else. See [`Attach::mounts`].
+///
+/// Both paths are the router's own. Whatever else the router holds at the mount is hidden from the
+/// peer, and what serves the peer resolves the names it is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Mount {
+	/// Where the peer is told of them.
+	pub at: Path,
+	/// Where the router holds them.
+	pub target: Path,
+	/// Tell only of claims at the target itself, not beneath it.
+	pub exact: bool,
+}
+
+impl Mount {
+	/// Tell of what the router holds at or beneath `target` as if it were at `at`.
+	pub fn new(at: Path, target: Path) -> Self {
+		Self {
+			at,
+			target,
+			exact: false,
+		}
+	}
+
+	/// Whether to tell only of claims at the target itself.
+	pub fn with_exact(mut self, exact: bool) -> Self {
+		self.exact = exact;
+		self
+	}
+}
+
+impl std::fmt::Debug for Attach {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Attach")
+			.field("node", &self.node)
+			.field("root", &self.root)
+			.field("upstream", &self.upstream)
+			.field("routes", &self.routes)
+			.field("local", &self.local)
+			.field("view_local", &self.view_local)
+			.field("watch", &self.watch)
+			.field("hidden", &self.hidden)
+			.field("excluded", &self.excluded)
+			.field("mounts", &self.mounts)
+			.finish_non_exhaustive()
+	}
 }
 
 impl Attach {
@@ -119,10 +184,15 @@ impl Attach {
 			node,
 			root: Path::empty(),
 			upstream: false,
+			routes: true,
 			local: false,
 			view_local: false,
 			watch: BTreeSet::from([Path::empty()]),
 			hidden: false,
+			excluded: BTreeSet::new(),
+			mounts: Vec::new(),
+			takes: None,
+			stats: None,
 		}
 	}
 
@@ -135,6 +205,12 @@ impl Attach {
 	/// Mark the link: what is learned here is never told to another marked link.
 	pub fn with_upstream(mut self, upstream: bool) -> Self {
 		self.upstream = upstream;
+		self
+	}
+
+	/// Whether to exchange routes with a peer that would.
+	pub fn with_routes(mut self, routes: bool) -> Self {
+		self.routes = routes;
 		self
 	}
 
@@ -161,6 +237,37 @@ impl Attach {
 		self.hidden = hidden;
 		self
 	}
+
+	/// Tell the peer of nothing at or beneath each of `excluded`.
+	pub fn with_excluded(mut self, excluded: impl IntoIterator<Item = Path>) -> Self {
+		self.excluded = excluded.into_iter().collect();
+		self
+	}
+
+	/// Tell the peer of what one more `mount` shows.
+	pub fn with_mount(mut self, mount: Mount) -> Self {
+		self.mounts.push(mount);
+		self
+	}
+
+	/// Take only the claims at paths `takes` says to.
+	pub fn with_takes(mut self, takes: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+		self.takes = Some(Arc::new(takes));
+		self
+	}
+
+	/// Whether to exchange routes with a peer that would and may.
+	pub(super) fn exchanges(&self) -> bool {
+		let whole = self.root.is_empty() && !self.view_local && self.excluded.is_empty() && self.mounts.is_empty();
+		// A client carries for nobody else, whatever it says of itself or may claim.
+		self.routes && !self.local && whole
+	}
+
+	/// Count the route changes the peer causes on `stats`.
+	pub fn with_stats(mut self, stats: Arc<dyn route::Stats>) -> Self {
+		self.stats = Some(stats);
+		self
+	}
 }
 
 /// Where a service's routing plane stands on a link.
@@ -172,13 +279,26 @@ pub(super) enum Plane {
 	Off,
 }
 
+/// Whether a [`Keeper`] holds what the service serves past the link's end.
+enum Kept {
+	No,
+	Yes,
+	/// The link ended, and the router holds what it served until the keeper drops.
+	Ended(Arc<node::Stream>),
+}
+
 /// A service on a link, shared by its handles and the link's driver.
+///
+/// Every stream and datagram it holds still begins with its type.
 pub(super) struct Lane<S: Session> {
 	pub service: Service,
 	pub attach: Attach,
 	pub plane: kio::Shared<Plane>,
 	/// The peer sent every claim it held when first asked.
 	pub synced: kio::Shared<bool>,
+	/// Counts the changes to [`node::Stream::unsynced`].
+	pub asks: kio::Shared<u64>,
+	kept: Mutex<Kept>,
 	pub uni: kio::Queue<(u64, S::RecvStream)>,
 	pub bi: kio::Queue<(u64, poll::BiStreams<S>)>,
 	pub datagrams: kio::Queue<(u64, Bytes)>,
@@ -191,19 +311,31 @@ impl<S: Session> Lane<S> {
 			attach,
 			plane: kio::Shared::new(Plane::Starting),
 			synced: kio::Shared::new(false),
+			asks: kio::Shared::new(0),
+			kept: Mutex::new(Kept::No),
 			uni: kio::Queue::new(),
 			bi: kio::Queue::new(),
 			datagrams: kio::Queue::bounded(DATAGRAMS),
 		}
 	}
 
-	/// The link is gone, or the peer no longer runs the service: its claims go, and so does
-	/// whatever nobody accepted.
+	fn kept(&self) -> MutexGuard<'_, Kept> {
+		self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// The link is gone, or the peer no longer runs the service: its claims go, unless a
+	/// [`Keeper`] leaves them behind first, and so does whatever nobody accepted.
 	pub fn end(&self) {
+		// Held across both, so a keeper finds the stream in one or the other.
+		let mut kept = self.kept();
 		let plane = std::mem::replace(&mut *self.plane.lock(), Plane::Off);
 		if let Plane::Running(stream) = plane {
-			stream.finished();
+			match *kept {
+				Kept::Yes => *kept = Kept::Ended(stream),
+				Kept::No | Kept::Ended(_) => stream.finished(),
+			}
 		}
+		drop(kept);
 		// Closed first, so nothing joins what is refused.
 		self.uni.close();
 		self.bi.close();
@@ -265,8 +397,28 @@ impl<S: Session> Attached<S> {
 		&self.lane.attach.root
 	}
 
-	/// Whether the peer sent every claim it held when first asked.
-	pub(crate) fn synced(&self) -> kio::Shared<bool> {
+	/// Ready once the peer sent every claim it held of the service when first asked, so a link this
+	/// one replaces is no longer the only way to any, or once it sends no more: it does not run the
+	/// service, or the link closed.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let synced = self.lane.synced.poll(waiter, |synced| match **synced {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		});
+		match synced {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => self.poll_off(waiter),
+		}
+	}
+
+	/// What the link's services have under way. See [`Link::work`](super::Link::work).
+	pub(crate) fn work(&self) -> super::Work {
+		self.alive.work.clone()
+	}
+
+	/// What [`Self::poll_synced`] waits for, without the link.
+	pub(crate) fn syncing(&self) -> kio::Shared<bool> {
 		self.lane.synced.clone()
 	}
 
@@ -296,6 +448,7 @@ impl<S: Session> Attached<S> {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, poll::BiStreams<S>), Error>> {
 		self.poll_queue(&self.lane.bi, waiter)
+			.map_ok(|(typ, (send, recv))| (typ, (send, past_type(recv))))
 	}
 
 	/// The next unidirectional stream the peer opened for the service, and its type.
@@ -304,12 +457,17 @@ impl<S: Session> Attached<S> {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, S::RecvStream), Error>> {
 		self.poll_queue(&self.lane.uni, waiter)
+			.map_ok(|(typ, recv)| (typ, past_type(recv)))
 	}
 
 	/// The next datagram the peer sent the service, and its context.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, Bytes), Error>> {
 		self.poll_queue(&self.lane.datagrams, waiter)
+			.map_ok(|(context, mut payload)| {
+				payload.advance(leading(&payload));
+				(context, payload)
+			})
 	}
 
 	fn owns(&self, typ: u64) -> Result<(), Error> {
@@ -342,7 +500,7 @@ impl<S: Session> Attached<S> {
 	/// [`Self::max_datagram_size`] is dropped.
 	pub fn send_datagram(&self, context: u64, payload: &[u8]) -> Result<(), Error> {
 		self.owns(context)?;
-		if matches!(*self.lane.plane.read(), Plane::Off) {
+		if self.off() {
 			return Err(self.ended());
 		}
 		let size = varint_size(context).saturating_add(payload.len());
@@ -395,14 +553,7 @@ impl<S: Session> Attached<S> {
 			return Poll::Ready(Ok(output));
 		}
 		// The plane may end with nothing left to serve.
-		let off = self.lane.plane.poll(waiter, |plane| match **plane {
-			Plane::Off => Poll::Ready(()),
-			Plane::Starting | Plane::Running(_) => Poll::Pending,
-		});
-		off.map(|plane| {
-			drop(plane);
-			Err(self.ended())
-		})
+		self.poll_off(waiter).map(|()| Err(self.ended()))
 	}
 
 	/// Whether this side serves `origin`'s claim of `broadcast` through the link as it was last
@@ -411,12 +562,15 @@ impl<S: Session> Attached<S> {
 		self.plane().is_some_and(|stream| stream.serving(origin, broadcast, ok))
 	}
 
-	/// Edit what this side asks the peer for claims within.
+	/// Edit what this side asks the peer for claims within. A peer that exchanges routes is asked
+	/// for the whole tree whatever this says.
 	///
-	/// Fails on a peer that exchanges routes, which is asked for the whole tree, and before the
-	/// plane starts, which the first [`Self::poll_serve`] waits for.
+	/// Fails before the plane starts, which the first [`Self::poll_serve`] waits for.
 	pub fn watch(&self, edit: Edit) -> Result<(), Error> {
 		let stream = self.plane().ok_or(Error::Invalid("the service has yet to start"))?;
+		if stream.exchanges() {
+			return Ok(());
+		}
 		let root = &self.lane.attach.root;
 		let edit = Edit {
 			remove: rooted::join(root, &edit.remove)?,
@@ -425,8 +579,121 @@ impl<S: Session> Attached<S> {
 		// The peer is sent them from the root down.
 		stream.ask_if(edit, |watch| {
 			check_watch(&watch.iter().filter_map(|path| path.strip_prefix(root)).collect())
+		})?;
+		*self.lane.asks.lock() += 1;
+		Ok(())
+	}
+
+	/// The prefixes this side asks for that the peer has yet to send every claim it holds
+	/// within, in the router's own paths, once they differ from `last`.
+	///
+	/// Every such claim was handed to [`Self::poll_serve`] before its prefix left the set.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_unsynced(
+		&self,
+		waiter: &kio::Waiter,
+		last: Option<&BTreeSet<Path>>,
+	) -> Poll<Result<BTreeSet<Path>, Error>> {
+		let stream = ready!(self.poll_plane(waiter))?;
+		// Watched before it is read, so no change between the two is lost.
+		let _ = self.lane.asks.poll(waiter, |_| Poll::<()>::Pending);
+		let unsynced = stream.unsynced();
+		if last != Some(&unsynced) {
+			return Poll::Ready(Ok(unsynced));
+		}
+		self.poll_off(waiter).map(|()| Err(self.ended()))
+	}
+
+	/// Keep what this side serves through the link in the router until the handle drops, however
+	/// the link ends, so that its holder can leave each claim behind. The service has one at a
+	/// time.
+	pub fn keep(&self) -> Result<Keeper<S>, Error> {
+		let mut kept = self.lane.kept();
+		if !matches!(*kept, Kept::No) {
+			return Err(Error::Invalid("another keeper holds the service"));
+		}
+		*kept = Kept::Yes;
+		drop(kept);
+		Ok(Keeper {
+			lane: self.lane.clone(),
 		})
 	}
+
+	/// The service as a session of its own, for a protocol that expects a whole connection.
+	pub fn transport(&self) -> super::Transport<S> {
+		super::Transport::new(self.clone())
+	}
+
+	/// Whether the service is over: the peer said it does not run it, or the link closed.
+	pub(super) fn off(&self) -> bool {
+		matches!(*self.lane.plane.read(), Plane::Off)
+	}
+
+	/// Ready once the peer said it does not run the service, or stopped, or the link closed.
+	pub(super) fn poll_off(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let off = self.lane.plane.poll(waiter, |plane| match **plane {
+			Plane::Off => Poll::Ready(()),
+			Plane::Starting | Plane::Running(_) => Poll::Pending,
+		});
+		off.map(drop)
+	}
+}
+
+/// Holds what a service serves through a link in its router past the link's end.
+///
+/// From [`Attached::keep`]. Whatever is not [left behind](Self::orphan) goes once it drops, or
+/// with the link if that ends later.
+#[must_use = "what the link serves goes with it once this drops"]
+pub struct Keeper<S: Session> {
+	lane: Arc<Lane<S>>,
+}
+
+impl<S: Session> std::fmt::Debug for Keeper<S> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Keeper").finish_non_exhaustive()
+	}
+}
+
+impl<S: Session> Keeper<S> {
+	/// Leave what this side serves of `origin`'s claim of `broadcast` through the link behind,
+	/// for the router to [release](Orphan::release) once another link serves the claim or nothing
+	/// shows it.
+	pub fn orphan(&self, origin: NodeName, broadcast: &Broadcast, orphan: Box<dyn Orphan>) {
+		let kept = self.lane.kept();
+		let stream = match &*kept {
+			Kept::Ended(stream) => Some(stream.clone()),
+			Kept::No | Kept::Yes => match &*self.lane.plane.read() {
+				Plane::Running(stream) => Some(stream.clone()),
+				Plane::Starting | Plane::Off => None,
+			},
+		};
+		drop(kept);
+		match stream {
+			Some(stream) => stream.orphan(origin, broadcast, orphan),
+			None => orphan.release(node::Gone::Moved),
+		}
+	}
+}
+
+impl<S: Session> Drop for Keeper<S> {
+	fn drop(&mut self) {
+		let kept = std::mem::replace(&mut *self.lane.kept(), Kept::No);
+		if let Kept::Ended(stream) = kept {
+			stream.finished();
+		}
+	}
+}
+
+/// How many bytes the varint starting `payload` takes, once it is known to hold one.
+fn leading(payload: &[u8]) -> usize {
+	payload.first().map_or(0, |first| first.leading_ones() as usize + 1)
+}
+
+/// A stream past the type it begins with, which arrived whole.
+fn past_type<R: poll::RecvStream>(recv: R) -> R {
+	let mut reader = Reader::new(recv);
+	reader.skip();
+	reader.into_inner()
 }
 
 /// A service on a link, for whoever runs it without keeping the link open.
@@ -449,7 +716,7 @@ impl<S: Session> Weak<S> {
 
 	/// The next stream the peer opened, or `None` once the service is over.
 	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Option<poll::BiStreams<S>>> {
-		(self.lane.bi.poll_pop(waiter)).map(|stream| stream.ok().map(|(_, stream)| stream))
+		(self.lane.bi.poll_pop(waiter)).map(|stream| stream.ok().map(|(_, (send, recv))| (send, past_type(recv))))
 	}
 
 	/// Take every claim the router serves through the link, for a service that routes by the
@@ -552,12 +819,7 @@ macro_rules! opening {
 			/// Ready once: a later poll opens another.
 			#[cfg_attr(feature = "async", kio::wrapper)]
 			pub fn poll_open(&mut self, waiter: &kio::Waiter) -> Poll<Result<$out, Error>> {
-				let off = self.service.lane.plane.poll(waiter, |plane| match **plane {
-					Plane::Off => Poll::Ready(()),
-					Plane::Starting | Plane::Running(_) => Poll::Pending,
-				});
-				if let Poll::Ready(plane) = off {
-					drop(plane);
+				if self.service.poll_off(waiter).is_ready() {
 					// One waiting to write its type gives its credit back.
 					self.opening.stream = None;
 					return Poll::Ready(Err(self.service.ended()));
@@ -599,14 +861,30 @@ fn first<A, B>((send, _): &mut (A, B)) -> &mut A {
 opening!(OpenBi, poll_open_bi, poll::BiStreams<S>, first);
 opening!(OpenUni, poll_open_uni, S::SendStream, std::convert::identity);
 
+/// Hand each datagram that arrived to its service.
+pub(super) fn datagrams<S: Session>(
+	session: &S,
+	lanes: &super::Lanes<S>,
+	waiter: &kio::Waiter,
+) -> Result<(), S::Error> {
+	let mut budget = kio::coop::Budget::new(64);
+	while budget.poll_yield(waiter).is_ready() {
+		let Poll::Ready(payload) = session.poll_recv_datagram(waiter) else {
+			break;
+		};
+		datagram(lanes, payload?);
+	}
+	Ok(())
+}
+
 /// Hand a datagram to the service its context names. One for no service here is lost, as any
 /// datagram may be.
-pub(super) fn datagram<S: Session>(lanes: &super::Lanes<S>, payload: Bytes) {
-	let mut buf = Decoder::new(&payload);
-	let Ok(context) = buf.varint() else { return };
-	let rest = payload.slice(payload.len() - buf.remaining()..);
+fn datagram<S: Session>(lanes: &super::Lanes<S>, payload: Bytes) {
+	let Ok(context) = Decoder::new(&payload).varint() else {
+		return;
+	};
 	if let Some(lane) = Service::of(context).and_then(|service| lanes.get(&service)) {
-		let _ = lane.datagrams.try_push((context, rest));
+		let _ = lane.datagrams.try_push((context, payload));
 	}
 }
 

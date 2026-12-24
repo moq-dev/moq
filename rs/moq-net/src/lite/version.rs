@@ -24,11 +24,39 @@ pub enum Version {
 	/// announcement on the same stream, and name a Route ID in place of the hop chain.
 	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges.
 	Lite07,
+	/// The data plane of a Kixel link's MoQ service: lite-07's, its stream types moved into the
+	/// range the link gives the service, with SUBSCRIBE_PATH and DATAGRAMS_PATH. The link itself
+	/// runs everything else a session needs, so no SETUP, AUTH, GOAWAY, PROBE, or Announce Stream
+	/// exists here.
+	Kixel,
 }
 
 // Feature predicates list the old versions explicitly, so a future version falls
 // forward to the newest behavior.
 impl Version {
+	/// Whether a Kixel link carries the session, and runs its control plane.
+	pub(crate) fn is_link(self) -> bool {
+		matches!(self, Self::Kixel)
+	}
+
+	/// What the version adds to every stream type, which on a Kixel link other services share.
+	fn first_type(self) -> u64 {
+		match self.is_link() {
+			true => *kixel_net::link::Service::Moq.types().start(),
+			false => 0,
+		}
+	}
+
+	/// The stream type this version writes `typ` as.
+	pub(crate) fn stream_type(self, typ: u64) -> u64 {
+		self.first_type() + typ
+	}
+
+	/// What the stream type `wire` means in this version, if the session may open it.
+	pub(crate) fn read_stream_type(self, wire: u64) -> Option<u64> {
+		wire.checked_sub(self.first_type())
+	}
+
 	/// Whether SETUP recognizes the Implementation parameter.
 	pub(crate) fn has_implementation(self) -> bool {
 		!matches!(
@@ -191,7 +219,7 @@ impl Version {
 	pub(crate) fn has_group_order(self) -> bool {
 		match self {
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 => true,
-			Self::Lite06 | Self::Lite07 => false,
+			Self::Lite06 | Self::Lite07 | Self::Kixel => false,
 		}
 	}
 
@@ -398,6 +426,7 @@ impl fmt::Display for Version {
 			Self::Lite05 => write!(f, "moq-lite-05"),
 			Self::Lite06 => write!(f, "moq-lite-06"),
 			Self::Lite07 => write!(f, "moq-lite-07"),
+			Self::Kixel => write!(f, "moq-lite-07 over kixel"),
 		}
 	}
 }
@@ -411,7 +440,8 @@ impl From<Version> for crate::Version {
 			Version::Lite04 => crate::Version::lite(Version::Lite04),
 			Version::Lite05 => crate::Version::lite(Version::Lite05),
 			Version::Lite06 => crate::Version::lite(Version::Lite06),
-			Version::Lite07 => crate::Version::lite(Version::Lite07),
+			// The link's own version is its to report: this names the data plane.
+			Version::Lite07 | Version::Kixel => crate::Version::lite(Version::Lite07),
 		}
 	}
 }

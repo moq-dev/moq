@@ -7,6 +7,7 @@ use crate::transport::poll::Session as _;
 use crate::SessionError;
 use crate::model::record::Report;
 use crate::model::track::{Hole, SourceStart};
+use crate::model::via::Via;
 use crate::{datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
@@ -41,6 +42,8 @@ pub(super) mod routed;
 pub use routed::{GrantBench, RequestBench};
 
 pub(super) struct PublisherConfig {
+	/// The link the session runs over, when it does.
+	pub link: Option<Arc<super::link::Rights>>,
 	/// The runtime that arms the publisher's timers.
 	pub runtime: crate::clock::Deadlines,
 	pub session: Transport,
@@ -76,6 +79,7 @@ pub(super) struct PublisherConfig {
 
 /// Context shared by every control-stream child.
 struct Shared {
+	link: Option<Arc<super::link::Rights>>,
 	probe: lite::ProbeLevel,
 	// IDs live exactly as long as their requests, bounded by the peer's stream credit.
 	subscribe_ids: Mutex<BTreeSet<u64>>,
@@ -243,6 +247,17 @@ impl Shared {
 		}))
 	}
 
+	/// Tells the peer the relays what `request` sends comes through, between two relays of a link.
+	fn tell<R: Request>(&self, request: &R) -> Option<Box<(super::Tell, WritePath)>> {
+		let link = self.link.as_ref()?;
+		// The request waited for the SETUP to resolve.
+		let Poll::Ready(peer) = self.peer_setup.poll_node(&kio::Waiter::noop()) else {
+			return None;
+		};
+		let (via, write) = request.via()?;
+		Some(Box::new((super::Tell::new(link, peer, via)?, write)))
+	}
+
 	/// The origin to resolve a peer-requested broadcast from: excludes routes
 	/// through the peer, so a subscription is never served data that flowed
 	/// through the subscriber. The identity is the one the peer declared in its
@@ -295,6 +310,7 @@ impl Publisher {
 		Self {
 			enforce,
 			shared: Arc::new(Shared {
+				link: config.link,
 				probe: config.probe,
 				subscribe_ids: Default::default(),
 				client: config.client,
@@ -473,13 +489,23 @@ impl Control {
 					// An unknown extension type is still a well-formed varint.
 					let kind =
 						ready!(stream.reader.poll_recv_with(waiter, |r| r.varint())).required(&self.shared.session)?;
-					let kind = lite::ControlType::try_from(kind).ok();
 					let version = self.shared.version;
+					let kind = lite::ControlType::read(kind, version);
+					// The link admitted it under a grant the session may have yet to read.
+					if let Some(link) = &self.shared.link {
+						link.poll(waiter);
+					}
 					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, FETCH lite-05/06
 					// only, and the Auth and Tracks Streams lite-07+.
 					let kind = kind.filter(|kind| match kind {
 						// Lite-07 says everything about routing on a unidirectional stream.
 						lite::ControlType::Announce => !version.has_routes(),
+						// The link runs these itself.
+						lite::ControlType::Probe | lite::ControlType::Goaway | lite::ControlType::Auth
+							if version.is_link() =>
+						{
+							false
+						}
 						lite::ControlType::Session => !crate::Version::lite(version).hands_off(),
 						lite::ControlType::Probe => {
 							crate::Version::lite(version).hands_off()
@@ -1661,6 +1687,12 @@ trait Request: Sized {
 	/// Note that the requester cleanly FINed its send direction (no further updates will come).
 	fn peer_fin(&mut self) {}
 
+	/// Follows the relays what it sends comes through, with how to write them, as it starts.
+	/// `None` for a reply that never says.
+	fn via(&self) -> Option<(Via, WritePath)> {
+		None
+	}
+
 	/// Whether updates wait to apply, the request still asking for what it did before them.
 	fn deferring(&self) -> bool {
 		false
@@ -1675,6 +1707,9 @@ trait Request: Sized {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>>;
 }
+
+/// Writes a path as its stream's own message.
+type WritePath = fn(&mut Writer<crate::transport::boxed::SendStream, Version>, lite::RelayPath) -> Result<(), Error>;
 
 /// The update of a request that takes none: any byte after the request is a violation.
 #[derive(Debug)]
@@ -1810,6 +1845,8 @@ struct RequestServe<R: Request> {
 	// The requester cleanly FINed its send direction (accepted on lite-07 SUBSCRIBE: no further
 	// updates, deliver the requested ranges and FIN once accounted for).
 	peer_fin: bool,
+	// Over a link between two relays: what the peer is told of the relays before this one.
+	tell: Option<Box<(super::Tell, WritePath)>>,
 }
 
 /// What a subscription holds of its session, released on drop.
@@ -1862,6 +1899,7 @@ impl<R: Request> RequestServe<R> {
 			track: Default::default(),
 			budget: kio::coop::Budget::new(32),
 			peer_fin: false,
+			tell: None,
 		}
 	}
 
@@ -2039,9 +2077,19 @@ impl<R: Request> RequestServe<R> {
 					if self.peer_fin {
 						request.peer_fin();
 					}
+					self.tell = self.shared.tell(&request);
 					self.state = RequestState::Serve(request);
 				}
 				RequestState::Serve(request) => {
+					// Before the reply, which nothing may ever feed. One at a time, so a peer that
+					// stalled hears where the track comes from now.
+					if let Some((tell, write)) = self.tell.as_deref_mut() {
+						while stream.writer.poll_flush(waiter)?.is_ready()
+							&& let Poll::Ready(path) = tell.poll(waiter)
+						{
+							write(&mut stream.writer, path)?;
+						}
+					}
 					let step = request.poll(&self.shared, &mut stream.writer, waiter);
 					// Parked, perhaps right after writing a frame: an acknowledgement then wakes
 					// this to bill it.
@@ -2560,6 +2608,15 @@ impl Request for SubscribeServe {
 			// The track is over: nothing left to steer.
 			Self::Drain { .. } => {}
 		}
+	}
+
+	fn via(&self) -> Option<(Via, WritePath)> {
+		let Self::Confirm { subscribing, .. } = self else {
+			return None;
+		};
+		Some((subscribing.via(), |writer, path| {
+			writer.buffer(&lite::SubscribeResponse::Path(path))
+		}))
 	}
 
 	fn accepts_fin(version: Version) -> bool {
@@ -3226,6 +3283,12 @@ impl Request for DatagramServe {
 		})
 	}
 
+	fn via(&self) -> Option<(Via, WritePath)> {
+		Some((self.consumer.via(), |writer, path| {
+			writer.buffer(&lite::DatagramsResponse::Path(path))
+		}))
+	}
+
 	fn update(&mut self, update: lite::DatagramsUpdate) {
 		self.priority = update.priority;
 		self.consumer.set_priority(update.priority);
@@ -3244,7 +3307,7 @@ impl Request for DatagramServe {
 			let info = ready!(self.consumer.poll_info(waiter))?;
 			// Ahead of the datagrams, which a subscriber drops until it lands.
 			writer.set_priority(crate::coding::TRACK_INFO_SEND_ORDER);
-			writer.buffer(&lite::DatagramsInfo::from(info))?;
+			writer.buffer(&lite::DatagramsResponse::Info(info.into()))?;
 			let stats = self.consumer.delegate();
 			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
 		}

@@ -11,7 +11,9 @@ use crate::{
 use std::task::{Poll, ready};
 
 use super::{
-	DataType, PeerSetup, Publisher, PublisherConfig, Setup, Subscriber, SubscriberConfig, SubscriberDriver, Version,
+	DataType, PeerSetup, Publisher, PublisherConfig, Routes, Setup, Subscriber, SubscriberConfig, SubscriberDriver,
+	Version,
+	link::{Bridge, Linking, Rights},
 };
 
 pub(crate) struct SessionStart {
@@ -200,6 +202,10 @@ pub struct Config {
 	/// [`start`], so the connection closes when the last of them drops.
 	pub session: Transport,
 
+	/// The link whose MoQ service `session` is, which runs in the session's place everything
+	/// that says who the two ends are, may do, and claim.
+	pub link: Option<Linking>,
+
 	/// The stream used to set up the session, after exchanging setup messages.
 	/// NOTE: No longer used in draft-03.
 	pub setup_stream: Option<Stream<Transport, Version>>,
@@ -249,6 +255,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		stats,
 		client,
 		session,
+		link,
 		setup_stream,
 		publish,
 		subscribe,
@@ -290,8 +297,10 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// both halves share one forwarding origin and neither they nor the grant the
 	// application admitted the peer under confine it. A server may widen its handles so
 	// in-band AUTH can regrant, which leaves the grant as the only record of a scoped peer.
-	our_setup.node = match (version.has_routes(), &publish, &subscribe) {
-		(true, Some(publish), Some(subscribe)) => publish.node_id(subscribe).filter(|_| auth.admits_whole()),
+	// A link's own SETUP said so already.
+	our_setup.node = match (&link, version.has_routes(), &publish, &subscribe) {
+		(Some(link), ..) => link.link.node().map(crate::route::NodeName::new),
+		(None, true, Some(publish), Some(subscribe)) => publish.node_id(subscribe).filter(|_| auth.admits_whole()),
 		_ => None,
 	};
 	let routing = our_setup.node.is_some();
@@ -309,9 +318,9 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// An unset half gets an empty origin: an empty publish origin announces nothing
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
-	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+	let publish = publish.unwrap_or_else(|| origin::Producer::detached().consume().with_stats(stats.clone()));
 	let collect = subscribe.is_none();
-	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
+	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::detached().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_live_edges(limits.live_edges);
 	let direct_params = subscribe.direct_params();
@@ -335,7 +344,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// When the caller already read it (a gated server accept), seed the slot so the
 	// Setup stream isn't expected on the wire again.
 	let peer_implementation = crate::setup::PeerImplementation::default();
-	let mut peer_setup_slot = PeerSetup::new(client, session.address())
+	let peer_setup_slot = match &link {
+		Some(link) => PeerSetup::tagged(client, session.address(), link.link.tag()),
+		None => PeerSetup::new(client, session.address()),
+	};
+	let mut peer_setup_slot = peer_setup_slot
 		.offer_ietf(our_setup.ietf)
 		.offer_track_resync(our_setup.track_resync)
 		.with_implementation(peer_implementation.clone());
@@ -381,8 +394,20 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		false => None,
 	};
 
+	let (rights, keeper) = match link {
+		Some(Linking { link, keeper }) => {
+			let setup = setup_token.clone().ok_or(Error::Version)?;
+			(
+				Some(std::sync::Arc::new(Rights::new(link, auth.clone(), setup))),
+				Some(keeper),
+			)
+		}
+		None => (None, None),
+	};
+
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
+		link: rights.clone(),
 		probe: our_setup.probe,
 		estimate: estimate.passive(),
 		runtime: runtime.clone(),
@@ -400,12 +425,13 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	});
 	let peer_target = publisher.peer_target();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: rights.clone(),
 		runtime: runtime.clone(),
 		session: session.clone(),
 		origin: subscribe,
 		recv_bandwidth: recv_bw_for_sub,
 		version,
-		peer_setup,
+		peer_setup: peer_setup.clone(),
 		peer_node,
 		// Local policy for what pulling from this peer costs. Set only when we
 		// configured a price; otherwise the subscriber charges what the peer declared
@@ -430,7 +456,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	// SendSetup only logs a failure, so refuse a SETUP that cannot encode (one past the
 	// size bound, such as a long implementation or path) here rather than leave the peer waiting.
-	if version.has_setup_stream() {
+	if version.has_setup_stream() && rights.is_none() {
 		crate::coding::Encode::encode(
 			&our_setup,
 			&mut crate::coding::Encoder::new(&mut Vec::new(), version.into()),
@@ -438,33 +464,43 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		)?;
 	}
 
-	let route_publish = publisher.route_publish({
-		use super::subscriber::route_stream::Start;
-		match (routing, &our_setup.token) {
-			(true, _) => Start::Routing,
-			(false, Some(_)) => Start::Granted,
-			(false, None) => Start::Now,
-		}
-	});
-	let driver = Driver {
-		auth: Present {
-			stats: stats.clone(),
-			runtime: runtime.clone(),
-			version,
-			handle: auth.clone(),
-			tokens: kio::Tasks::new(),
-			violation: Default::default(),
-			started: false,
-			_setup: setup_token.clone(),
+	let routes = match (&rights, keeper) {
+		(Some(rights), Some(keeper)) => Routes::Link(rights.clone(), keeper),
+		_ => Routes::Streams(publisher.route_publish({
+			use super::subscriber::route_stream::Start;
+			match (routing, &our_setup.token) {
+				(true, _) => Start::Routing,
+				(false, Some(_)) => Start::Granted,
+				(false, None) => Start::Now,
+			}
+		})),
+	};
+	let beside = match rights {
+		Some(rights) => Beside::Link(Box::new(Bridge::new(rights, peer_setup, goaway))),
+		None => Beside::Streams {
+			auth: Box::new(Present {
+				stats: stats.clone(),
+				runtime: runtime.clone(),
+				version,
+				handle: auth.clone(),
+				tokens: kio::Tasks::new(),
+				violation: Default::default(),
+				started: false,
+				_setup: setup_token.clone(),
+			}),
+			setup: version
+				.has_setup_stream()
+				.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
+			goaway: Drain::Idle(goaway),
+			session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
 		},
-		setup: version
-			.has_setup_stream()
-			.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
-		goaway: Drain::Idle(goaway),
-		session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
+	};
+	let driver = Driver {
+		auth: auth.clone(),
+		beside,
 		ended: None,
 		publisher,
-		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
+		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, routes),
 		control: None,
 		receiving: None,
 	};
@@ -487,17 +523,8 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 /// The lite session driver: one poll function racing every protocol arm, in
 /// place of a task set of boxed futures.
 pub(crate) struct Driver {
-	/// Presenting our tokens, one AUTH stream each.
-	auth: Present,
-	/// Advertising our capabilities, or `None` once sent (or on a version with no
-	/// Setup Stream). Boxed, so the session keeps no room for it once sent.
-	setup: Option<Box<SendSetup>>,
-	/// Sending our single GOAWAY if the drain trigger fires.
-	goaway: Drain,
-	/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
-	/// the publisher and subscriber keep running while it sits idle. Boxed, so a
-	/// current version keeps no room for it.
-	session_stream: Option<Box<Stream<Transport, Version>>>,
+	auth: crate::auth::Link,
+	beside: Beside,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
@@ -507,6 +534,62 @@ pub(crate) struct Driver {
 	pub(crate) control: Option<Box<Idle>>,
 	/// Skips the subscriber likewise.
 	pub(crate) receiving: Option<Box<Idle>>,
+}
+
+/// Who runs what a session says beside its broadcasts.
+enum Beside {
+	/// The session, on streams of its own.
+	Streams {
+		/// Presenting our tokens, one AUTH stream each. Boxed, so a session over a link keeps
+		/// no room for it.
+		auth: Box<Present>,
+		/// Advertising our capabilities, or `None` once sent (or on a version with no
+		/// Setup Stream). Boxed, so the session keeps no room for it once sent.
+		setup: Option<Box<SendSetup>>,
+		/// Sending our single GOAWAY if the drain trigger fires.
+		goaway: Drain,
+		/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
+		/// the publisher and subscriber keep running while it sits idle. Boxed, so a
+		/// current version keeps no room for it.
+		session_stream: Option<Box<Stream<Transport, Version>>>,
+	},
+	/// The link beneath it. Boxed, so a session with none keeps no room for it.
+	Link(Box<Bridge>),
+}
+
+impl Beside {
+	/// Ready only with the error that ends the session.
+	fn poll(&mut self, session: &Transport, waiter: &kio::Waiter) -> Poll<Error> {
+		let Self::Streams {
+			auth,
+			setup,
+			goaway,
+			session_stream,
+		} = self
+		else {
+			if let Self::Link(link) = self {
+				link.poll(waiter);
+			}
+			return Poll::Pending;
+		};
+		// Presenting tokens ends the session only when the peer breaks the protocol.
+		if let Poll::Ready(err) = auth.poll(session, waiter) {
+			return Poll::Ready(err);
+		}
+
+		// The send-side machines never end the session; completion just retires them.
+		if let Some(sending) = setup
+			&& sending.poll(waiter).is_ready()
+		{
+			*setup = None;
+		}
+		goaway.poll(session, auth, waiter);
+
+		match session_stream {
+			Some(stream) => poll_session_stream(stream, waiter),
+			None => Poll::Pending,
+		}
+	}
 }
 
 impl Driver {
@@ -537,7 +620,7 @@ impl Driver {
 		// The machine's last act reports the outcome to the peer through the transport.
 		let session = self.publisher.session();
 		self.subscriber.close_direct();
-		self.auth.handle.close(match &res {
+		self.auth.close(match &res {
 			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
 		});
@@ -585,24 +668,7 @@ impl Driver {
 		// Everything the gated halves wait on wakes them, so neither gate is ever disarmed. Work
 		// one half's own arms hand each other settles within its read or wakes it again.
 		let control = Idle::poll(&mut self.control, waiter, |waiter| {
-			let session = self.publisher.session();
-			// Presenting tokens ends the session only when the peer breaks the protocol.
-			if let Poll::Ready(err) = self.auth.poll(session, waiter) {
-				return Poll::Ready(err);
-			}
-
-			// The send-side machines never end the session; completion just retires them.
-			if let Some(setup) = &mut self.setup
-				&& setup.poll(waiter).is_ready()
-			{
-				self.setup = None;
-			}
-			self.goaway.poll(session, &self.auth, waiter);
-
-			match &mut self.session_stream {
-				Some(stream) => poll_session_stream(stream, waiter),
-				None => Poll::Pending,
-			}
+			self.beside.poll(self.publisher.session(), waiter)
 		});
 		if let Poll::Ready(err) = control {
 			return Poll::Ready(Err(err));
@@ -617,7 +683,7 @@ impl Driver {
 impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped without finishing: release anything still waiting on a token.
-		self.auth.handle.close(Error::Stream(crate::StreamError::Cancel));
+		self.auth.close(Error::Stream(crate::StreamError::Cancel));
 	}
 }
 

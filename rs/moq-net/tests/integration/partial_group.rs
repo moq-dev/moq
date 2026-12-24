@@ -150,3 +150,5 @@ async fn a_stalled_group_is_never_cached_downstream_as_finished() {
 	}
 	assert!(failures.is_empty(), "{failures:#?}");
 }
+
+over_a_link!(a_stalled_group_is_never_cached_downstream_as_finished,);

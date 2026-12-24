@@ -12,6 +12,7 @@ publish = false
 bytes = { workspace = true }
 futures = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
+kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 moq-json = { path = "../moq-json", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
 serde_json = { workspace = true }

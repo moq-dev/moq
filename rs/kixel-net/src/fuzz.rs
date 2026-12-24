@@ -181,7 +181,7 @@ pub fn seeds() -> Vec<Seed> {
 				priority: 3,
 				credential: Some("x".into()),
 				services: Service::ALL.into(),
-				probe: wire::Level::Increase,
+				probe: wire::ProbeLevel::Increase,
 			},
 		),
 		wire(

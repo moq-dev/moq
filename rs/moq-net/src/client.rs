@@ -332,7 +332,8 @@ impl Client {
 
 	/// Start a lite session on an already-negotiated version: build our SETUP,
 	/// wire the origins, and return the session and its driver. `setup_stream` is the
-	/// negotiation stream a lite-01/02 session continues on.
+	/// negotiation stream a lite-01/02 session continues on, and `link` the one whose service
+	/// `session` is.
 	fn start_lite(
 		&self,
 		runtime: Deadlines,
@@ -340,6 +341,7 @@ impl Client {
 		version: lite::Version,
 		peer_node: crate::NodeId,
 		setup_stream: Option<Stream<Transport, Version>>,
+		link: Option<lite::link::Linking>,
 	) -> Result<(Session, crate::Driver), Error> {
 		let allocator = self.allocator();
 		let (publish, subscribe) = self.origins(peer_node.into(), &allocator, &session);
@@ -350,7 +352,14 @@ impl Client {
 		// can reject a token that lacks the matching scope during the handshake
 		// instead of silently carrying no media. Versions without a Setup Stream
 		// have nothing to advertise.
-		let our_setup = if version.has_setup_stream() {
+		let our_setup = if let Some(link) = &link {
+			// The link's own SETUP says the rest.
+			lite::Setup {
+				track_resync: true,
+				ietf: link.link.node().is_some(),
+				..Default::default()
+			}
+		} else if version.has_setup_stream() {
 			lite::Setup {
 				probe: lite::ProbeLevel::detect(&session),
 				path: self.setup_path(session.address()),
@@ -374,10 +383,11 @@ impl Client {
 		let start = lite::start(lite::Config {
 			runtime: runtime.clone(),
 			stats: self.stats.clone(),
-			client: true,
+			client: link.as_ref().is_none_or(|link| link.link.dialed()),
 			limits: self.limits,
 			viewers: viewers.clone(),
 			session: session.clone(),
+			link,
 			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
 			subscribe,
@@ -410,6 +420,43 @@ impl Client {
 				synced: start.synced,
 			},
 		))
+	}
+
+	/// The origins the session reads from and writes to.
+	pub(crate) fn handles(&self) -> (Option<&origin::Consumer>, Option<&origin::Producer>) {
+		(self.publish.as_ref(), self.subscribe.as_ref())
+	}
+
+	/// What the client says the connection costs.
+	pub(crate) fn cost(&self) -> Option<u64> {
+		self.cost
+	}
+
+	/// The connection credential.
+	pub(crate) fn token(&self) -> Option<&setup::Token> {
+		self.setup_token.as_ref()
+	}
+
+	/// Where the session's traffic is counted.
+	pub(crate) fn stats(&self) -> &stats::Session {
+		&self.stats
+	}
+
+	/// What the peer can make the session hold.
+	pub(crate) fn limits(&self) -> crate::session::Limits {
+		self.limits
+	}
+
+	/// Start the session that is a link's MoQ service.
+	pub(crate) fn start_link(
+		&self,
+		now: Instant,
+		session: Transport,
+		link: lite::link::Linking,
+	) -> Result<(Session, crate::Driver), Error> {
+		let runtime = Deadlines::new(now);
+		let peer_node = self.assigned_node();
+		self.start_lite(runtime, session, lite::Version::Kixel, peer_node, None, Some(link))
 	}
 
 	/// Perform the MoQ handshake, returning the [`Session`] and its [`Driver`](crate::Driver).
@@ -462,7 +509,7 @@ impl Client {
 
 		match version.0 {
 			crate::Draft::Lite(version) => self
-				.start_lite(runtime, session, version, peer_node, None)
+				.start_lite(runtime, session, version, peer_node, None, None)
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
 				let allocator = self.allocator();
@@ -651,7 +698,14 @@ impl Connect {
 							peer_node,
 							..
 						} = negotiation;
-						return Poll::Ready(client.start_lite(runtime, session, version, peer_node, Some(stream)));
+						return Poll::Ready(client.start_lite(
+							runtime,
+							session,
+							version,
+							peer_node,
+							Some(stream),
+							None,
+						));
 					}
 					*self = Self::HandOff {
 						negotiation,
@@ -677,7 +731,7 @@ impl Connect {
 						peer_node,
 						..
 					} = negotiation;
-					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None));
+					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None, None));
 				}
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("handshake polled after it resolved"),

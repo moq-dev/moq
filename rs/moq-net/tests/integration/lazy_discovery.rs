@@ -604,3 +604,22 @@ async fn ietf_a_relay_link_asks_for_everything() {
 		}
 	}
 }
+
+over_a_link!(
+	a_broader_request_holds_a_lingering_narrower_open,
+	a_broader_request_holds_the_narrower_open,
+	a_narrower_watch_rides_the_broader_request,
+	a_new_session_asks_about_existing_watches,
+	a_relay_link_asks_for_everything,
+	a_resolved_broadcast_keeps_its_route,
+	a_server_asks_for_everything,
+	a_swap_edit_retracts_nothing_both_sets_cover,
+	an_unwatched_missing_path_is_unroutable_after_sync,
+	asks_nothing_until_watched,
+	asks_only_about_the_watched_prefix,
+	lingers_after_the_last_watcher,
+	lite07_batches_ready_watches,
+	requesting_an_unwatched_path_discovers_its_identity,
+	serving_the_peer_asks_nothing,
+	waiting_on_a_path_asks_about_it,
+);
