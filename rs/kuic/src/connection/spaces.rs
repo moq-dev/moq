@@ -7,6 +7,7 @@ use std::{
 
 use rand::{Rng, RngExt};
 use rustc_hash::{FxBuildHasher, FxHashSet};
+use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
@@ -197,7 +198,9 @@ impl NumberSpace {
 	/// Add the packets `ack` newly acknowledges in this space, `space`, to `newly_acked`, refusing
 	/// one `filter` skipped
 	///
-	/// Filled in place rather than returned, which would copy the whole set out per ACK.
+	/// Filled in place rather than returned, which would copy the whole set out per ACK. An ACK
+	/// lists its ranges from the highest down, so they are walked in reverse: every packet then
+	/// goes at the end of the set, and the ACK costs its ranges plus the packets they cover.
 	#[inline(never)]
 	pub(super) fn newly_acked(
 		&self,
@@ -207,9 +210,14 @@ impl NumberSpace {
 		newly_acked: &mut ArrayRangeSet,
 	) -> Result<(), TransportError> {
 		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+		let mut ranges = TinyVec::<[(u64, u64); 4]>::new();
 		for range in ack.iter() {
 			filter.check_ack(space, range.clone())?;
-			for (pn, _) in self.sent_packets.range(range) {
+			ranges.push(range.into_inner());
+		}
+		for &(start, end) in ranges.iter().rev() {
+			for (pn, _) in self.sent_packets.range(start..=end) {
+				debug_assert!(newly_acked.max().is_none_or(|max| max < pn), "packets must ascend");
 				newly_acked.insert_one(pn);
 			}
 		}
@@ -1346,6 +1354,48 @@ const MAX_ACK_BLOCKS: usize = 64;
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// An ACK of many ranges newly acknowledges the tracked packets they cover, each once
+	#[test]
+	fn newly_acked_covers_every_range() {
+		let now = Instant::ZERO;
+		let mut space = NumberSpace::new(now);
+		for pn in 0..100 {
+			space.sent_packets.insert(
+				pn,
+				SentPacket {
+					path_generation: 0,
+					time_sent: now,
+					size: 1200,
+					ack_eliciting: true,
+					congestion: None,
+					largest_acked: None,
+					retransmits: Default::default(),
+					stream_frames: Default::default(),
+					bandwidth_probe: false,
+					ecn: false,
+				},
+			);
+		}
+		// Already acknowledged
+		space.sent_packets.remove(40);
+		let mut ranges = ArrayRangeSet::new();
+		for start in (0..100).step_by(5) {
+			ranges.insert(start..start + 3);
+		}
+		let mut buf = Vec::new();
+		frame::Ack::encode(0, &ranges, None, false, &mut buf);
+		let Some(Ok(frame::Frame::Ack(ack))) = frame::Iter::new(buf.into(), false).unwrap().next() else {
+			panic!("expected an ACK");
+		};
+		let filter = PacketNumberFilter::disabled();
+		let mut newly_acked = ArrayRangeSet::new();
+		space
+			.newly_acked(&filter, SpaceId::Data, &ack, &mut newly_acked)
+			.unwrap();
+		let expected: Vec<_> = (0..100).filter(|pn| pn % 5 < 3 && *pn != 40).collect();
+		assert_eq!(newly_acked.elts().collect::<Vec<_>>(), expected);
+	}
 
 	#[test]
 	fn sanity() {

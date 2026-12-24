@@ -10,7 +10,7 @@ use crate::{
 	},
 };
 
-use super::{Routed, Subscriber};
+use super::{Routed, Subscriber, WireClaim, refile};
 
 /// The forwarding node the peer declares.
 const PEER: NodeName = NodeName {
@@ -131,6 +131,22 @@ async fn a_claim_is_served_as_it_arrives() {
 	pump(&mut routed, &subscriber);
 	assert!(served(&routed).is_empty());
 	cursor.expect_next_ended("room").await;
+}
+
+/// The node hears a claim again only where it moved or when it differs from what the node holds.
+#[kio::test]
+async fn an_unchanged_claim_is_not_told_again() {
+	let (subscriber, _consumer) = subscriber();
+	let mut routed = asking(&subscriber, &Permit::default());
+	routed.receive(start("room")).unwrap();
+	pump(&mut routed, &subscriber);
+
+	let wire = routed.claims.get_mut(&0).unwrap();
+	let identity = wire.identity.clone();
+	let filed = wire.filed.clone();
+	let told = |wire: &mut WireClaim, was| refile(wire, &identity, filed.clone(), Some(&was)).len();
+	assert_eq!(told(wire, claim(0)), 0, "nothing changed");
+	assert_eq!(told(wire, Claim { cost: 1, ..claim(0) }), 1, "the cost changed");
 }
 
 /// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes

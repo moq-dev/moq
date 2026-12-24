@@ -37,6 +37,10 @@ _archive = []
 # private to moq-relay's own links. Off by default and left out of docs.rs.
 _relay = []
 
+# `transport::web`, which sorts a WebTransport peer's streams by their HTTP/3 headers: private
+# to moq-tokio and moq-uring. Off by default and left out of docs.rs.
+_web = ["async"]
+
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit, and `track::Producer::evict`, which evicts an open or finished
 # group as the cache pool does. With async, also expose the reconnect model and hashable

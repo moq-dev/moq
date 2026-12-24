@@ -409,16 +409,17 @@ fn a_stall_does_not_move_the_stamps() {
 	}
 }
 
-/// Publish `hours` of one-second frames from a media clock 25 ppm slow of the wall clock
+/// Publish `length` of one-second frames from a media clock 25 ppm slow of the wall clock
 /// (the most the export's release clock follows is 30) through the real semantic export,
 /// on a paused clock. Returns how far a fixed zero-lead anchor and the egress each stamped
 /// a run behind its send.
 ///
 /// The release clock steers onto the source's arrivals, the wall clock, while the runs
-/// carry the source's media clock, so once it settles (a couple of hours) a fixed anchor
-/// loses about 30 ms every quarter hour. Twelve hours carry it past [`SENDER_DROP_WINDOW`]
-/// (asserted once by hand: minutes in a debug build, too slow for every run).
-async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
+/// carry the source's media clock, so a fixed anchor falls behind ever faster until the clock
+/// settles: 8 ms at 40 minutes, 18 ms at an hour, 66 ms at two, then about 30 ms every quarter
+/// hour. Twelve hours carry it past [`SENDER_DROP_WINDOW`] (asserted once by hand: minutes in
+/// a debug build, too slow for every run).
+async fn slow_export_lag(length: Duration) -> (Duration, Duration) {
 	const PPM: u64 = 25;
 	const FRAME: u64 = 1_000;
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
@@ -432,7 +433,7 @@ async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
 
 	let start = kio::clock::now();
 	let publish = tokio::spawn(async move {
-		for i in 0..hours * 3_600 * 1_000 / FRAME {
+		for i in 0..length.as_millis() as u64 / FRAME {
 			kio::clock::sleep_until(start.saturating_add(Duration::from_millis(i * FRAME))).await;
 			let micros = i * FRAME * 1_000 - i * FRAME * PPM / 1_000;
 			source
@@ -469,13 +470,14 @@ async fn slow_export_lag(hours: u64) -> (Duration, Duration) {
 	(fixed_lag, followed_lag)
 }
 
-/// Two hours of a slow publisher through the semantic export: a fixed anchor is already
-/// tens of milliseconds behind and growing, while the egress keeps within a step.
+/// Forty minutes of a slow publisher through the semantic export: a fixed anchor is already
+/// several times the egress's bound behind and growing, while the egress keeps within a step.
+/// The paused clock replays the same lag every run, so a longer one only costs CPU.
 #[tokio::test(start_paused = true)]
 async fn semantic_export_follows_a_slow_publisher_clock() {
-	let (fixed, followed) = slow_export_lag(2).await;
+	let (fixed, followed) = slow_export_lag(Duration::from_secs(40 * 60)).await;
 	assert!(
-		fixed > Duration::from_millis(50),
+		fixed > Duration::from_millis(6),
 		"a fixed anchor fell only {fixed:?} behind"
 	);
 	assert!(

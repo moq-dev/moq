@@ -28,6 +28,7 @@ kio_tests=(
     task::tests::a_wake_during_thread_teardown_reaches_the_owner
     task::tests::concurrent_wakes_are_never_lost
     tests::consumer_creation_with_existing_demand_does_not_relock
+    waiter::test::threads_share_a_waiter_past_its_records
     weak::test::upgrade_never_wins_a_closing_channel
 )
 

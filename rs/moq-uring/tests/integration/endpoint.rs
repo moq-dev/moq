@@ -663,6 +663,143 @@ fn the_backlog_bounds_queued_connections() {
 	drop((first, accepted));
 }
 
+/// What a [`Middlebox`] lets a server tell its client.
+#[derive(Clone, Copy, PartialEq)]
+enum Replies {
+	All,
+	/// Only a Retry, so the client can prove its address but never finish a handshake.
+	Retry,
+}
+
+/// A client's path to the server, which counts the Retries it carries.
+struct Middlebox {
+	addr: std::net::SocketAddr,
+	retries: Arc<std::sync::atomic::AtomicUsize>,
+	/// Resolves once the server answers with anything but a Retry, having admitted the handshake.
+	admitted: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Middlebox {
+	/// Forward to `server` from threads that block on their sockets until the process ends.
+	fn new(server: std::net::SocketAddr, replies: Replies) -> Self {
+		let front = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
+		let back = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
+		back.connect(server).expect("connect");
+		let addr = front.local_addr().expect("addr");
+		let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let (admit, admitted) = tokio::sync::oneshot::channel();
+		let client = Arc::new(Mutex::new(None));
+
+		std::thread::spawn({
+			let (front, back, client) = (front.clone(), back.clone(), client.clone());
+			move || {
+				let mut buf = vec![0; 65536];
+				while let Ok((len, from)) = front.recv_from(&mut buf) {
+					*client.lock().unwrap() = Some(from);
+					let _ = back.send(&buf[..len]);
+				}
+			}
+		});
+		std::thread::spawn({
+			let retries = retries.clone();
+			move || {
+				let mut admit = Some(admit);
+				let mut buf = vec![0; 65536];
+				while let Ok(len) = back.recv(&mut buf) {
+					// A QUIC v1 long header of type 3.
+					let retry = buf[0] & 0xb0 == 0xb0;
+					if retry {
+						retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+					} else if let Some(admit) = admit.take() {
+						let _ = admit.send(());
+					}
+					if retry || replies == Replies::All {
+						let to = client.lock().unwrap().expect("a reply before any request");
+						let _ = front.send_to(&buf[..len], to);
+					}
+				}
+			}
+		});
+		Self {
+			addr,
+			retries,
+			admitted,
+		}
+	}
+
+	fn retries(&self) -> usize {
+		self.retries.load(std::sync::atomic::Ordering::SeqCst)
+	}
+}
+
+/// Peers that never prove their address fill only their own budget: past it a
+/// client pays a Retry and lands in the validated one, which is bounded too.
+#[test]
+fn a_full_backlog_asks_for_a_retry() {
+	let Some(mut worker) = worker("endpoint") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+
+	let sock = handle
+		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+		.expect("socket");
+	let mut config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	config.backlog = 1;
+	let endpoint = quic::Endpoint::new(config, sock).expect("endpoint");
+	let server = endpoint.local_addr();
+
+	let dial = |path: &Middlebox, config: quic::client::Config| {
+		let sock = handle
+			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
+			.expect("client socket");
+		let addr = path.addr;
+		async move { quic::client::connect(sock, &config, addr, "localhost").await }
+	};
+	// A handshake the server admits and then never hears the end of.
+	let stall = async || {
+		let path = Middlebox::new(server, Replies::Retry);
+		let dialing = dial(&path, dial_config());
+		handle.spawn(async move {
+			let _ = dialing.await;
+		});
+		let retries = path.retries.clone();
+		within(&handle, "a stalled handshake to be admitted", path.admitted)
+			.await
+			.expect("middlebox");
+		retries.load(std::sync::atomic::Ordering::SeqCst)
+	};
+
+	worker
+		.block_on(async {
+			// Under the bound, a client connects without a Retry and leaves the backlog.
+			let path = Middlebox::new(server, Replies::All);
+			let first = dial(&path, dial_config()).await.expect("first connection");
+			let first = (first, endpoint.accept().await.expect("first accepted"));
+			assert_eq!(path.retries(), 0, "a Retry was sent under the bound");
+
+			// With the unvalidated budget full, a client connects through a Retry.
+			assert_eq!(stall().await, 0, "the first stalled handshake is unvalidated");
+			let path = Middlebox::new(server, Replies::All);
+			let second = dial(&path, dial_config()).await.expect("connection after a Retry");
+			let second = (second, endpoint.accept().await.expect("second accepted"));
+			assert!(path.retries() > 0, "admitted without proving its address");
+
+			// With both full, a client that proves its address is still dropped.
+			assert!(stall().await > 0, "the second stalled handshake is validated");
+			let mut path = Middlebox::new(server, Replies::All);
+			let mut config = dial_config();
+			config.transport.handshake_timeout = Duration::from_secs(1);
+			assert!(dial(&path, config).await.is_err(), "both budgets are full");
+			assert!(path.retries() > 0, "an unproven client is still asked for its address");
+			assert!(
+				path.admitted.try_recv().is_err(),
+				"a handshake over both budgets was answered"
+			);
+			drop((first, second));
+		})
+		.expect("worker");
+}
+
 /// One busy connection cannot monopolize a shared transmit pool and starve a
 /// later connection's handshake. One buffer keeps the pool contended.
 #[test]

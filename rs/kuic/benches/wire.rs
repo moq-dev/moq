@@ -276,10 +276,18 @@ impl fmt::Display for Ack {
 }
 
 fn ack_cases() -> Vec<Ack> {
-	[256, 2048]
-		.into_iter()
-		.flat_map(|packets| [1, 16, 128].map(|ranges| Ack { packets, ranges }))
-		.collect()
+	// One packet carries at most about 600 ranges
+	[
+		(256, 1),
+		(256, 16),
+		(256, 128),
+		(2048, 1),
+		(2048, 16),
+		(2048, 128),
+		(2048, 512),
+	]
+	.map(|(packets, ranges)| Ack { packets, ranges })
+	.to_vec()
 }
 
 struct Acking {

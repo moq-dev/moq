@@ -20501,6 +20501,7 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_web" = [ "async" ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20519,6 +20520,7 @@ rec {
           "_archive"
           "_fuzz"
           "_relay"
+          "_web"
           "async"
           "default"
           "test-support"
@@ -21645,7 +21647,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "qmux";
@@ -21754,7 +21759,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
           }
         ];
         devDependencies = [
@@ -22078,11 +22083,6 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
-            name = "futures";
-            packageId = "futures";
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
             name = "http";
             packageId = "http";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22138,7 +22138,10 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "rustc-hash";
@@ -22180,7 +22183,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
             target = { target, features }: ("linux" == target."os" or null);
           }
         ];
@@ -22192,6 +22195,11 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "io-uring";
@@ -56676,11 +56684,11 @@ rec {
         ];
 
       };
-      "web-transport-proto 0.7.0" = rec {
+      "web-transport-proto 0.7.1" = rec {
         crateName = "web-transport-proto";
-        version = "0.7.0";
+        version = "0.7.1";
         edition = "2021";
-        sha256 = "1i8plybxlmbpmkgq50mw48kh06hn5mzhnwchqz7g52mpib0i8gsd";
+        sha256 = "1w4i9i4v7jndsm175bszr1wn8vmmyn5rvj7p5f9q7adwddcv3y18";
         libName = "web_transport_proto";
         authors = [
           "Luke Curley"

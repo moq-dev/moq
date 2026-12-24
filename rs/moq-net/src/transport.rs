@@ -13,6 +13,8 @@ pub use kixel_net::transport::{
 pub(crate) mod boxed;
 #[cfg(feature = "async")]
 pub(crate) mod open;
+#[cfg(feature = "_web")]
+pub mod web;
 
 /// The framing before a message: a type and a size prefix, each a varint of at most 8 bytes.
 const PREFIXES: u64 = 16;
