@@ -32,7 +32,7 @@ authorized workflow.
 
 ## Waiting
 
-- moq-dev/moq: the first release after [moq-dev/moq#13618](https://github.com/moq-dev/moq/pull/13618) publishes. Check: `moq-net` newer than `0.22.5` is on crates.io, and its `release-rs.yml` run finished
+- moq-dev/moq: the first release after [moq-dev/moq#13618](https://github.com/moq-dev/moq/pull/13618) publishes. Check: a `release-plz-*` PR (or a cut) merged into `release` after it, and that push's `release-rs.yml` run finished
 
 ## Related
 
