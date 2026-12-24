@@ -95,7 +95,7 @@ enabled = true
 # priority = 0
 ```
 
-Without `secret`, any host on the LAN can join, so those links carry no [tunnels](#tunnels). Set `secret` on untrusted networks, and give it only to relays: whoever holds it is admitted as one. A device that only publishes or watches, such as one running `moq --cluster-lan`, should not have it.
+Without `secret`, any host on the LAN can join, so those links carry no [tunnels](#tunnels). A mesh without it supports up to 256 peers. Past that some pairs may not connect, so set `secret` for a larger one. Set `secret` on untrusted networks, and give it only to relays: whoever holds it is admitted as one. A device that only publishes or watches, such as one running `moq --cluster-lan`, should not have it.
 
 With LAN discovery on, `cluster.node` must be an `https`, `moqt`, `moql`, `wss`, or `tls` URL. Startup fails on any other scheme, and a peer advertising one is skipped, whatever `connect.tls` sets.
 

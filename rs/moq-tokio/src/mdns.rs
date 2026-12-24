@@ -23,7 +23,8 @@
 //! bound to that one listener and replays nowhere else.
 //!
 //! Without a secret this is discovery only: treat the peer list as a hint and
-//! authenticate the session by other means before trusting it with anything.
+//! authenticate the session by other means before trusting it with anything. At most
+//! 256 peers are reported at once.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -36,8 +37,16 @@ use url::Url;
 
 use crate::secret::Secret;
 
+mod peers;
+
+use peers::Peers;
+
 /// The DNS-SD service MoQ processes advertise under.
 const SERVICE_TYPE: &str = "_moq._udp.local.";
+
+/// The most peers reported at once without a secret. More than the 254 hosts of a /24,
+/// the usual LAN.
+const MAX_UNPROVEN: usize = 256;
 
 /// How long [`Config::advertise`] waits for the daemon to announce on some
 /// interface before giving up.
@@ -452,11 +461,7 @@ pub struct Discovery {
 	secret: Option<Signer>,
 	/// The per-advertisement credential an inbound peer must present.
 	credential: String,
-	/// Service instance -> peer id, so a `Lost` event can name what a `Found` did.
-	peers: HashMap<String, String>,
-	/// Events produced ahead of the caller asking, since one resolve can retire a
-	/// previous identity and report a new one.
-	pending: std::collections::VecDeque<Event>,
+	peers: Peers,
 	_daemon: Daemon,
 	events: mdns_sd::Receiver<ServiceEvent>,
 }
@@ -554,10 +559,9 @@ impl Discovery {
 			app: config.app,
 			instance,
 			id,
+			peers: Peers::new(secret.is_none().then_some(MAX_UNPROVEN)),
 			secret,
 			credential,
-			peers: HashMap::new(),
-			pending: std::collections::VecDeque::new(),
 			_daemon: daemon,
 			events,
 		})
@@ -582,15 +586,17 @@ impl Discovery {
 	/// A peer already reported may be reported again when its advertisement
 	/// changes or is periodically re-resolved, so compare against what you have
 	/// rather than assuming each [`Event::Found`] is new.
+	///
+	/// Without a secret at most 256 peers are reported at once, and others wait for
+	/// one to be lost. Past 1024 advertisements, a new one is ignored until it is
+	/// resolved again.
 	pub async fn recv(&mut self) -> Option<Event> {
-		// Drained before reading the socket, so a retired identity is reported
-		// before the replacement that displaced it.
-		if let Some(event) = self.pending.pop_front() {
-			return Some(event);
-		}
-
-		while let Ok(event) = self.events.recv_async().await {
-			match event {
+		loop {
+			// Drained before reading the socket: one record can cause several events.
+			if let Some(event) = self.peers.next() {
+				return Some(event);
+			}
+			match self.events.recv_async().await.ok()? {
 				ServiceEvent::ServiceResolved(info) => {
 					let Some(instance) = instance_id(&info.fullname) else {
 						continue;
@@ -638,40 +644,23 @@ impl Discovery {
 					addrs.sort_by_key(|addr| (addr.is_ipv6(), *addr));
 
 					let peer = Peer {
-						id: id.clone(),
+						id,
 						addrs,
 						fingerprint: fingerprint.map(str::to_string),
 						node,
 						credential,
 					};
 
-					// Retire a displaced identity before reporting the replacement, so the
-					// caller drops that dial rather than stranding it.
-					if let Some(old) = retire_previous(&mut self.peers, instance, &id) {
-						self.pending.push_back(Event::Found(peer));
-						return Some(Event::Lost(old));
-					}
-
-					return Some(Event::Found(peer));
+					self.peers.resolved(instance, peer);
 				}
 				ServiceEvent::ServiceRemoved(_ty, fullname) => {
-					let Some(instance) = instance_id(&fullname) else {
-						continue;
-					};
-					let Some(id) = self.peers.remove(instance) else {
-						continue;
-					};
-					// A peer that restarted advertises a fresh instance under the same
-					// node URL, so it is only lost once the last instance goes away.
-					if self.peers.values().any(|other| other == &id) {
-						continue;
+					if let Some(instance) = instance_id(&fullname) {
+						self.peers.removed(instance);
 					}
-					return Some(Event::Lost(id));
 				}
 				_ => continue,
 			}
 		}
-		None
 	}
 
 	/// Whether this process dials `remote`, or waits for `remote` to dial it.
@@ -761,26 +750,6 @@ async fn announced(monitor: &mdns_sd::Receiver<mdns_sd::DaemonEvent>) -> Result<
 			_ => continue,
 		}
 	}
-}
-
-/// Point `instance` at `id`, returning a previous identity that nothing else
-/// still refers to and which therefore has to be retired.
-///
-/// A service instance is not its identity: the identity is the advertised node
-/// URL when there is one, so an instance that restarts with a different node URL
-/// comes back under a new id. Callers key their dials by id, and the removal
-/// that eventually arrives names only the new one, so overwriting silently would
-/// leave the old dial running forever against an address nobody advertises.
-///
-/// `None` when the identity is unchanged, or when another instance still
-/// advertises the old one, which is the ordinary case of a peer restarting under
-/// a fresh instance while keeping its node URL.
-fn retire_previous(peers: &mut HashMap<String, String>, instance: &str, id: &str) -> Option<String> {
-	let previous = peers.insert(instance.to_string(), id.to_string())?;
-	if previous == id || peers.values().any(|other| other == &previous) {
-		return None;
-	}
-	Some(previous)
 }
 
 /// The instance portion of a DNS-SD fullname like `<instance>._moq._udp.local.`.
@@ -1176,39 +1145,6 @@ mod tests {
 				"a proof must not verify under another app ({fingerprint:?}, {node:?})"
 			);
 		}
-	}
-
-	/// An instance that changes identity retires the old one.
-	///
-	/// Without this the caller strands a dial: it keys by peer id, and the removal
-	/// that eventually arrives names only the new id, so the dial opened against
-	/// the old node URL runs forever against an address nobody advertises.
-	#[test]
-	fn a_changed_identity_retires_the_old_one() {
-		let mut peers = HashMap::new();
-
-		// First sighting: nothing to retire.
-		assert_eq!(retire_previous(&mut peers, "aaa", "https://relay.example/"), None);
-		// A periodic re-resolve of the same thing is not a change.
-		assert_eq!(retire_previous(&mut peers, "aaa", "https://relay.example/"), None);
-
-		// The node URL changed across a restart, so the old identity is stranded
-		// unless it comes back out here.
-		assert_eq!(
-			retire_previous(&mut peers, "aaa", "https://relay.example/?cost=5"),
-			Some("https://relay.example/".to_string())
-		);
-
-		// A peer restarting under a fresh instance keeps its node URL, and the old
-		// instance is still advertising it, so nothing is retired yet.
-		peers.clear();
-		retire_previous(&mut peers, "aaa", "https://relay.example/");
-		retire_previous(&mut peers, "bbb", "https://relay.example/");
-		assert_eq!(
-			retire_previous(&mut peers, "bbb", "https://other.example/"),
-			None,
-			"instance aaa still advertises the old identity"
-		);
 	}
 
 	/// Advertise on a port nothing listens on, purely to exercise the record.
