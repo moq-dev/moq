@@ -145,7 +145,8 @@ function createDatagrams(
 }
 
 function datagrams(state: BroadcastState, name: string): datagram.Consumer {
-	if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
+	if (state.closed.peek() !== undefined)
+		throw new StreamError(StreamCode.Unroutable, { message: "broadcast is closed" });
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
 	const producer = hooks.pendingDatagrams(name);
@@ -318,7 +319,7 @@ function logical(
 	read?: KeptRead,
 ): { producer: track.Producer; requested: boolean } {
 	if (state.closed.peek() !== undefined) {
-		throw new Error("broadcast is closed");
+		throw new StreamError(StreamCode.Unroutable, { message: "broadcast is closed" });
 	}
 
 	const copy = meta && state.meta;

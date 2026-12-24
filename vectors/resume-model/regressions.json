@@ -3385,5 +3385,54 @@
 			],
 			"finish": false
 		}
+	},
+	{
+		"name": "Group outlives the second route closing",
+		"note": "A route that comes up ends the track and closes its broadcast while the first route still serves a group: the closed broadcast is a lost route, not a verdict on the group, so the group reads on.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 11,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "end",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 1,
+					"group": 0,
+					"down": true
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
 	}
 ]

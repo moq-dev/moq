@@ -5352,7 +5352,8 @@ export class Front {
 
 	/** Subscribe the logical track `name`, or its metadata copy when `meta`. */
 	subscribe(name: string, options?: track.Subscription, meta = false, audience?: Audience): track.Subscriber {
-		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
+		if (this.consumer.closed.peek() !== undefined)
+			throw new StreamError(StreamCode.Unroutable, { message: "broadcast is closed" });
 		const route = this.#route(name, meta);
 		const subscriber = hooks.resumeSubscriber(
 			name,

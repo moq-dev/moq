@@ -9,6 +9,7 @@ import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
 import type { Subscriber as MetaSubscriber } from "./meta.ts";
 import { frameText, textFrame } from "./mock.ts";
+import { Front } from "./resume.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer, type Request as TrackRequest } from "./track.ts";
@@ -731,6 +732,21 @@ test("a closed track is gone, so a subscribe with no handler answers NotFound", 
 	await expect(subscriber.info()).rejects.toBeInstanceOf(NotFound);
 	await expect(subscriber.recvGroup()).rejects.toBeInstanceOf(NotFound);
 	await expect(broadcast.track("track1").info()).rejects.toBeInstanceOf(NotFound);
+});
+
+// The route went away rather than judging the track, so a reader asks the next one.
+test("a closed broadcast answers every lookup Unroutable", async () => {
+	const unroutable = expect.objectContaining({ code: StreamCode.Unroutable });
+	const broadcast = new BroadcastProducer();
+	const wire = wireOf(broadcast.consume());
+	broadcast.close();
+	expect(() => wire.subscribe("track1")).toThrow(unroutable);
+	expect(() => wire.datagrams("track1")).toThrow(unroutable);
+	await expect(wire.resolveTrackInfo("track1")).rejects.toEqual(unroutable);
+
+	const front = new Front();
+	front.consumer.close();
+	expect(() => wireOf(front.consumer).subscribe("track1")).toThrow(unroutable);
 });
 
 test("a closed track falls through to a request when a handler is serving", async () => {
