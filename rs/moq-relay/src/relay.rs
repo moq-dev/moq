@@ -118,9 +118,8 @@ pub struct Relay {
 	/// The cluster's own QUIC listener, requiring a client certificate. `None`
 	/// unless `cluster.listen.bind` is set.
 	peers: Option<moq_tokio::Listener>,
-	/// The tokio QUIC listener's demux, which every worker shares, until its WebRTC
-	/// feed is taken. `None` when nothing on tokio serves QUIC: a stream-only relay, or
-	/// the io_uring workers.
+	/// The QUIC listener's demux, which every worker shares, until its WebRTC
+	/// feed is taken. `None` for a stream-only relay.
 	demux: Option<moq_tokio::quic::demux::Demux>,
 	/// The same demux, which hands out one SRT feed at a time.
 	srt: Option<moq_tokio::quic::demux::Demux>,
@@ -209,8 +208,8 @@ impl Relay {
 			config.limits.peer.quic.receive_window,
 		)?;
 
-		// Shared by whichever tokio listener serves QUIC, so one feed and one set of
-		// counters covers every worker.
+		// Shared by whichever listener serves QUIC, so one feed and one set of counters
+		// covers every worker.
 		let demux = moq_tokio::quic::demux::Demux::default();
 
 		let workers = match config.runtime.workers() {
@@ -249,6 +248,7 @@ impl Relay {
 				server.listen = listen.clone();
 				server.quic = config.quic.clone();
 				server.tls = served.clone();
+				server.demux = demux.clone();
 				server.link = link;
 				Some(
 					crate::uring::Workers::bind(server, worker, &mut sockets)
@@ -305,11 +305,7 @@ impl Relay {
 		let uring_addr: Option<std::net::SocketAddr> = None;
 		let addr = workers_addr.or(uring_addr).or_else(|| server.local_addr());
 
-		// The io_uring workers serve QUIC without the demux, and a stream-only relay
-		// has no UDP port at all.
-		#[cfg(uring)]
-		let demux = (addr.is_some() && uring.is_none()).then_some(demux);
-		#[cfg(not(uring))]
+		// A stream-only relay has no UDP port to share.
 		let demux = addr.is_some().then_some(demux);
 
 		let cache = config.cache.init()?;
@@ -531,9 +527,8 @@ impl Relay {
 	/// for an embedder's WebRTC stack to serve and answer through the same port.
 	///
 	/// Until it is taken, and once it is dropped, that traffic is
-	/// dropped and counted. `None` once taken, or when no tokio listener serves
-	/// QUIC: a stream-only relay, or one on the io_uring workers, which do not
-	/// split the port yet.
+	/// dropped and counted. `None` once taken, or for a stream-only relay, which has
+	/// no such port.
 	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
 		self.demux.take().map(|demux| demux.webrtc())
 	}
@@ -543,8 +538,8 @@ impl Relay {
 	/// session once the listener pins it.
 	///
 	/// Until it is taken, and once it is dropped, that traffic is dropped and counted.
-	/// `None` while a feed taken earlier on the same listening sockets is alive, or when no
-	/// tokio listener serves QUIC, as for [`Self::webrtc`].
+	/// `None` while a feed taken earlier on the same listening sockets is alive, or for a
+	/// stream-only relay.
 	pub fn srt(&self) -> Option<moq_tokio::quic::demux::Srt> {
 		self.srt.as_ref().and_then(moq_tokio::quic::demux::Demux::srt)
 	}

@@ -19,6 +19,7 @@ _fuzz = []
 
 [dependencies]
 arc-swap = "1.9"
+bytes = { workspace = true }
 core_affinity = "0.8"
 foldhash = "0.2"
 kio = { workspace = true, features = ["async"] }

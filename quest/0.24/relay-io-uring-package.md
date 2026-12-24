@@ -52,7 +52,3 @@ moq-tokio's that 25 commits in the window edited twice. Decided 2026-11-14
 new io_uring features until a quiet-host benchmark shows a gain).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [One port on the io_uring workers](/quest/0.22.x/uring-demux.md) - a one-port config is served on the ring too

@@ -71,6 +71,11 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
+# A relay on io_uring workers, whose port the shared-port tests also run on.
+moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support"] }
+moq-uring = { path = "../moq-uring", default-features = false }
+
 [[bench]]
 name = "webrtc_gateway"
 harness = false

@@ -110,6 +110,11 @@ harness = false
 required-features = ["quic"]
 
 [[bench]]
+name = "shared_port"
+harness = false
+required-features = ["quic"]
+
+[[bench]]
 name = "session_lite"
 harness = false
 

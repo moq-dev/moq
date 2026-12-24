@@ -72,7 +72,7 @@ address to SRT once the handshake completes, so the rest of its session reaches
 SRT whatever its first byte, while QUIC from any other address stays QUIC.
 
 ```rust
-let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), moq_srt::Config::default())?;
+let mut server = moq_srt::Server::feed(relay.srt().expect("the relay serves QUIC"), moq_srt::Config::default())?;
 ```
 
 ### Rate caps

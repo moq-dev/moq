@@ -6,6 +6,18 @@ use kio::clock::sim;
 use kodecs_srt::{Dial, KeySize, Reason};
 use std::time::Duration;
 
+#[cfg(all(
+	target_os = "linux",
+	any(
+		target_arch = "x86_64",
+		target_arch = "aarch64",
+		target_arch = "riscv64",
+		target_arch = "loongarch64",
+		target_arch = "powerpc64"
+	)
+))]
+mod uring;
+
 /// Dial `addr` with `stream_id` as the gateway's own client does.
 async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
 	try_call(dial(addr, Some(stream_id), None), latency).await.unwrap()
@@ -2129,6 +2141,12 @@ async fn quic_port() -> (moq_tokio::quic::demux::Srt, SocketAddr) {
 /// An SRT listener on a QUIC listener's port.
 async fn shared_port() -> (Server, SocketAddr) {
 	let (srt, quic) = quic_port().await;
+	(fed(srt), quic)
+}
+
+/// An SRT listener on `srt`'s port.
+fn fed(srt: moq_tokio::quic::demux::Srt) -> Server {
+	let addr = srt.local_addr();
 	let server = Server::feed(
 		srt,
 		Config {
@@ -2137,16 +2155,20 @@ async fn shared_port() -> (Server, SocketAddr) {
 		},
 	)
 	.unwrap();
-	assert_eq!(server.local_addr(), quic);
-	(server, quic)
+	assert_eq!(server.local_addr(), addr);
+	server
 }
 
-/// A QUIC session with the listener at `quic`.
-async fn dial_quic(quic: SocketAddr) -> moq_tokio::Connection {
+/// A client that dials over QUIC alone.
+fn quic_client() -> moq_tokio::Client {
 	let mut client = moq_tokio::connect::Config::default();
 	client.tls.insecure = Some(true);
 	client.websocket.enabled = Some(false);
-	let client = client.init(Default::default()).unwrap();
+	client.init(Default::default()).unwrap()
+}
+
+/// `client`'s QUIC session with the listener at `quic`.
+async fn dial_quic(client: moq_tokio::Client, quic: SocketAddr) -> moq_tokio::Connection {
 	let url: url::Url = format!("https://localhost:{}", quic.port()).parse().unwrap();
 	kio::clock::timeout(Duration::from_secs(10), client.with_reconnect(false).connect(url))
 		.await
@@ -2166,7 +2188,7 @@ async fn a_backlogged_shared_port_yields() {
 		caller.send_to(&[0x80, 0], quic).unwrap();
 	}
 	// The socket reads in order, so the whole backlog is queued once this session is up.
-	let _session = dial_quic(quic).await;
+	let _session = dial_quic(quic_client(), quic).await;
 
 	let socket = crate::srt::Socket::Fed(srt);
 	let mut buffer = [0; 16];
@@ -2188,7 +2210,11 @@ async fn a_backlogged_shared_port_yields() {
 /// mid-session still reaches QUIC, while the SRT session keeps flowing.
 #[tokio::test]
 async fn srt_shares_the_quic_port() {
-	let (mut server, quic) = shared_port().await;
+	let (server, quic) = shared_port().await;
+	srt_shares(server, quic).await;
+}
+
+async fn srt_shares(mut server: Server, quic: SocketAddr) {
 	let handshakes = async {
 		tokio::join!(
 			async {
@@ -2217,7 +2243,7 @@ async fn srt_shares_the_quic_port() {
 	};
 	deliver(b"before").await;
 
-	let session = dial_quic(quic).await;
+	let session = dial_quic(quic_client(), quic).await;
 	deliver(b"after").await;
 	drop(session);
 }
@@ -2226,37 +2252,45 @@ async fn srt_shares_the_quic_port() {
 /// path QUIC does, where a port of SRT's own sends seven TS packets.
 #[tokio::test]
 async fn a_shared_port_sends_payloads_a_quic_path_carries() {
-	for (mut server, max) in [(loopback().await, SRT_PAYLOAD), (shared_port().await.0, SHARED_PAYLOAD)] {
-		let addr = server.local_addr();
-		let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
-		let Some(Request::Play(play)) = server.accept().await else {
-			panic!("expected a play request");
-		};
-		let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
-		let mut receiver = caller.await.unwrap();
-		let mut egress = Egress::new(true, socket.max_payload());
-		let (sender, _closed) = socket.into_egress();
-		for payload in egress.push(&frame(0, &[0x47; 2 * SRT_PAYLOAD]), 0, Instant::now()) {
-			sender.send(payload).await.unwrap();
-		}
-		let mut received = Vec::new();
-		while received.iter().sum::<usize>() < 2 * SRT_PAYLOAD {
-			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.recv())
-				.await
-				.expect("a payload never arrived")
-				.expect("the connection closed");
-			received.push(payload.len());
-		}
-		assert_eq!(received.iter().max(), Some(&max));
-		assert!(received.iter().all(|len| len.is_multiple_of(188)));
+	for (server, max) in [(loopback().await, SRT_PAYLOAD), (shared_port().await.0, SHARED_PAYLOAD)] {
+		sends_payloads(server, max).await;
 	}
+}
+
+/// A play of two full payloads arrives from `server` in payloads of up to `max`.
+async fn sends_payloads(mut server: Server, max: usize) {
+	let addr = server.local_addr();
+	let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
+	let Some(Request::Play(play)) = server.accept().await else {
+		panic!("expected a play request");
+	};
+	let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
+	let mut receiver = caller.await.unwrap();
+	let mut egress = Egress::new(true, socket.max_payload());
+	let (sender, _closed) = socket.into_egress();
+	for payload in egress.push(&frame(0, &[0x47; 2 * SRT_PAYLOAD]), 0, Instant::now()) {
+		sender.send(payload).await.unwrap();
+	}
+	let mut received = Vec::new();
+	while received.iter().sum::<usize>() < 2 * SRT_PAYLOAD {
+		let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.recv())
+			.await
+			.expect("a payload never arrived")
+			.expect("the connection closed");
+		received.push(payload.len());
+	}
+	assert_eq!(received.iter().max(), Some(&max));
+	assert!(received.iter().all(|len| len.is_multiple_of(188)));
 }
 
 /// A caller's encryption is refused through a demuxed port as through a bound one, and the
 /// refusal reaches the caller.
 #[tokio::test]
 async fn a_shared_port_refuses_a_wrong_passphrase() {
-	let (mut server, _) = shared_port().await;
+	refuses_a_wrong_passphrase(shared_port().await.0).await;
+}
+
+async fn refuses_a_wrong_passphrase(mut server: Server) {
 	let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
 	let (accepted, caller) = handshake(&mut server, "publish", Some(PASSPHRASE), caller).await;
 	assert_eq!(refused(accepted), Refused::Passphrase);

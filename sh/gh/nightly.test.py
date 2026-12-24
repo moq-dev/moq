@@ -271,7 +271,7 @@ class NightlyTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             # Each label pairs with the base and writes its own report.
-            self.assertEqual(len(self.swole), 7)
+            self.assertEqual(len(self.swole), 8)
             for base, path in self.swole:
                 self.assertEqual(base, head)
                 self.assertRegex(path, r"/results/swole/uring-\w+\.json$")

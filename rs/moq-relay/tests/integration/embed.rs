@@ -385,25 +385,28 @@ async fn worker_tokio_custom_route_and_quic() {
 	embed_and_stop(config).await;
 }
 
-/// io_uring workers. Skips below the 6.12 floor unless CI_STRICT.
+/// A relay config served by two io_uring workers, or `None` below the 6.12 floor unless
+/// CI_STRICT.
 #[cfg(uring)]
-#[tokio::test]
-async fn uring_custom_route_and_quic() {
-	match moq_uring::Worker::new(Default::default()) {
-		Ok(_) => {}
-		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring embed test: {reason}");
-			return;
-		}
-		Err(err) => panic!("io_uring worker setup failed: {err}"),
+fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Option<Config> {
+	if !crate::runtime_uring::supported() {
+		return None;
 	}
-
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	let mut config = http_and_quic(cert, key, "127.0.0.1:0".into());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = false;
 	config.runtime.io_uring = true;
+	Some(config)
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn uring_custom_route_and_quic() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let Some(config) = uring_config(&cert, &key) else {
+		return;
+	};
 	embed_and_stop(config).await;
 }
 
@@ -414,7 +417,8 @@ async fn webrtc_feed(mut config: Config) {
 	config.drain_timeout = Some((Duration::ZERO).into());
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let quic = relay.quic_addr().expect("quic listener bound");
-	let feed = relay.webrtc().expect("tokio serves QUIC");
+	let feed = relay.webrtc().expect("the relay serves QUIC");
+	assert_eq!(feed.local_addr(), Some(quic), "the port is known before the relay runs");
 	let trigger = relay.shutdown_trigger().clone();
 	let running = tokio::spawn(relay.run());
 
@@ -487,6 +491,17 @@ async fn worker_tokio_webrtc_feed() {
 	webrtc_feed(config).await;
 }
 
+#[cfg(uring)]
+#[tokio::test]
+async fn uring_webrtc_feed() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let Some(config) = uring_config(&cert, &key) else {
+		return;
+	};
+	webrtc_feed(config).await;
+}
+
 /// The start of an SRT caller's induction: the handshake header, HSv4, a datagram socket,
 /// and handshake type 1, padded to a handshake's length.
 fn srt_induction() -> Vec<u8> {
@@ -498,16 +513,12 @@ fn srt_induction() -> Vec<u8> {
 
 /// An embedder takes both feeds: SRT handshakes on the QUIC port reach the SRT feed and
 /// WebRTC's DTLS its own, and the SRT feed answers from the QUIC port.
-#[tokio::test]
-async fn shared_tokio_srt_feed() {
+async fn srt_feed(mut config: Config) {
 	let _ = rind_rustls::default_provider().install_default();
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
 	config.drain_timeout = Some((Duration::ZERO).into());
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let quic = relay.quic_addr().expect("quic listener bound");
-	let srt = relay.srt().expect("tokio serves QUIC");
+	let srt = relay.srt().expect("the relay serves QUIC");
 	assert!(relay.srt().is_none(), "one SRT feed at a time");
 	let webrtc = relay.webrtc().expect("the WebRTC feed is separate");
 	assert_eq!(srt.local_addr(), quic);
@@ -548,6 +559,26 @@ async fn shared_tokio_srt_feed() {
 	assert_eq!(from.port(), quic.port());
 
 	stop(trigger, running).await;
+	let ended = kio::clock::timeout(TIMEOUT, srt.recv()).await;
+	assert!(ended.expect("the SRT feed ends with the relay").is_none());
+}
+
+#[tokio::test]
+async fn shared_tokio_srt_feed() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	srt_feed(http_and_quic(&cert, &key, "127.0.0.1:0".into())).await;
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn uring_srt_feed() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let Some(config) = uring_config(&cert, &key) else {
+		return;
+	};
+	srt_feed(config).await;
 }
 
 /// An embedder-owned accept loop joins the relay's own /metrics exposition.

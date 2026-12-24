@@ -82,7 +82,7 @@
 //! idle timeout.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::num::NonZeroU16;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
@@ -122,6 +122,25 @@ impl Shard {
 	/// generation is gone, so it is this member's to reset.
 	pub fn generations(self) -> u16 {
 		self.generations
+	}
+
+	/// The member of this one's generation that receives what `remote` sends that is not QUIC,
+	/// while that generation is the newest.
+	///
+	/// The steering filter keeps such a flow on one member by its source address alone, so
+	/// whoever answers it finds that member without a table.
+	pub fn owner(self, remote: SocketAddr) -> Self {
+		let members = self.count / self.generations;
+		// The word and port the filter loads, in network order; it sees a mapped address as IPv4.
+		let address = match remote.ip().to_canonical() {
+			IpAddr::V4(ip) => u32::from(ip),
+			IpAddr::V6(ip) => u128::from(ip) as u32,
+		};
+		let position = (address ^ u32::from(remote.port())) % u32::from(members);
+		Self {
+			index: self.index - self.index % members + position as u16,
+			..self
+		}
 	}
 }
 
@@ -524,6 +543,11 @@ impl Socket {
 	/// This socket's position among the ones its process serves, from zero.
 	pub fn worker(&self) -> u16 {
 		self.worker
+	}
+
+	/// The address every member of the group holds.
+	pub fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.socket.local_addr()
 	}
 
 	/// Release the UDP handle while the [`Bound`] group retains its member.
@@ -1334,8 +1358,6 @@ mod tests {
 	#[test]
 	#[cfg(target_os = "linux")]
 	fn non_quic_flows_stay_on_one_member() {
-		use std::net::IpAddr;
-
 		const COUNT: u16 = 4;
 
 		/// Send each protocol's flow to `addr` and require that every packet of it,
@@ -1361,6 +1383,16 @@ mod tests {
 							serving.contains(&owner),
 							"{name} reached member {owner}, outside {serving:?}"
 						);
+						// Whoever answers the flow computes the same member, whichever one asks.
+						for index in serving.clone() {
+							let shard = Shard {
+								index: index as u16,
+								count: group.len() as u16,
+								generations: 2,
+							};
+							let remote = sender.local_addr().unwrap();
+							assert_eq!(usize::from(shard.owner(remote).index()), owner, "{name} from {remote}");
+						}
 						(owner != serving.start).then_some((sender, owner))
 					})
 					.expect("a flow hashed off the first member");

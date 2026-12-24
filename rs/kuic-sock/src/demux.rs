@@ -6,8 +6,13 @@
 //! caller's handshake request is told apart, by its whole header; the rest of an SRT
 //! session follows the pin its listener takes once the handshake completes.
 //! [`Flows`] pins a remote address to a stack regardless of what it sends, and
-//! [`Queue`] buffers one stack's datagrams with a per-source share. None of it
-//! touches a runtime, so the tokio and io_uring listeners run the same rules.
+//! [`Queue`] buffers one stack's datagrams with a per-source share.
+//!
+//! [`Demux`] puts them together for one listening port. Each of its sockets runs a
+//! [`Listener`] over what it receives, which leaves QUIC to the endpoint and copies the rest
+//! to the [`WebRtc`] or [`Srt`] feed an embedder hands its stack. The feeds answer through
+//! the same sockets, each behind the [`Socket`] its runtime implements. None of it touches a
+//! runtime, so the tokio and io_uring listeners run the same rules.
 
 use std::{
 	collections::{HashMap, VecDeque},
@@ -19,6 +24,10 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+
+mod feed;
+
+pub use feed::{Datagram, Demux, Listener, Socket, Srt, WebRtc};
 
 /// What a datagram carries, judged by its first byte and, for STUN, its attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,11 +467,17 @@ impl<T> Queue<T> {
 		}
 	}
 
-	/// Append `item` from `source`, charged `cost`, or hand it back when the queue
-	/// is full or `source` already holds its share.
-	pub fn push(&mut self, source: SocketAddr, cost: usize, item: T) -> Result<(), T> {
+	/// Whether an item from `source` charged `cost` would be taken now: the queue has room and
+	/// `source` is under its share.
+	pub fn fits(&self, source: SocketAddr, cost: usize) -> bool {
 		let held = self.sources.get(&source).copied().unwrap_or(0);
-		if self.cost + cost > self.capacity || held + cost > self.capacity / Self::SHARE {
+		self.cost + cost <= self.capacity && held + cost <= self.capacity / Self::SHARE
+	}
+
+	/// Append `item` from `source`, charged `cost`, or hand it back when it does not
+	/// [fit](Self::fits).
+	pub fn push(&mut self, source: SocketAddr, cost: usize, item: T) -> Result<(), T> {
+		if !self.fits(source, cost) {
 			return Err(item);
 		}
 		self.cost += cost;
@@ -494,6 +509,11 @@ impl<T> Queue<T> {
 	/// Whether nothing is queued.
 	pub fn is_empty(&self) -> bool {
 		self.items.is_empty()
+	}
+
+	/// What everything queued is charged, in total.
+	pub fn cost(&self) -> usize {
+		self.cost
 	}
 }
 

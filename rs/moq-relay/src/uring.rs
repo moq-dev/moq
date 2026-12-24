@@ -93,6 +93,17 @@ struct Serve {
 	tls: moq_tokio::tls::Serve,
 }
 
+/// One worker's socket, bound and waiting for its thread.
+struct Member {
+	/// The worker's position in this process, not its slot in the group: a
+	/// successor serving the second generation counts from zero too.
+	index: u16,
+	socket: moq_uring::udp::Bound,
+	/// Its place on the shared port, made with the bind so the relay's WebRTC and SRT
+	/// feeds know their port before any worker runs.
+	port: moq_uring::quic::demux::Port,
+}
+
 /// A bound group of io_uring QUIC workers sharing one port.
 ///
 /// [`bind`](Self::bind) opens every socket, so a returned value already owns
@@ -100,7 +111,7 @@ struct Serve {
 /// worker that quietly died. [`spawn`](Self::spawn) starts every thread, and
 /// nothing is served until [`Spawned::serve`].
 pub struct Workers {
-	members: Vec<kuic_sock::shard::Socket>,
+	members: Vec<Member>,
 	addr: SocketAddr,
 	server: moq_uring::quic::server::Config,
 	/// The TLS policy every worker serves, and the live resolver behind the
@@ -218,7 +229,11 @@ impl Workers {
 		let count = group.count();
 		let mut members = Vec::with_capacity(count as usize);
 		while let Some(member) = group.member().context("failed to clone a reuseport member")? {
-			members.push(member);
+			let index = member.worker();
+			let socket = moq_uring::udp::Bound::from(member);
+			let port = moq_uring::quic::demux::Port::new(&server.demux, &socket)
+				.context("failed to share a reuseport member's port")?;
+			members.push(Member { index, socket, port });
 		}
 		// The requested address, with an ephemeral port resolved.
 		let addr = group.addr();
@@ -348,9 +363,7 @@ impl Workers {
 		};
 
 		for member in std::mem::take(&mut self.members) {
-			// The worker's position in this process, not its slot in the group: a
-			// successor serving the second generation counts from zero too.
-			let index = member.worker();
+			let index = member.index;
 			let core = cores.get(index as usize % cores.len().max(1)).copied();
 			let stop = Arc::new(Stop::default());
 			let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -522,7 +535,7 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
-	member: kuic_sock::shard::Socket,
+	member: Member,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
 	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
@@ -549,7 +562,7 @@ struct Spawn {
 /// alone would not notice one, since the parent holds a sender of its own and
 /// the channel therefore never closes.
 fn run_worker(spawn: Spawn) {
-	let index = spawn.member.worker();
+	let index = spawn.member.index;
 	let stop = spawn.stop.clone();
 	let failures = spawn.failures.clone();
 
@@ -585,7 +598,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 		start,
 		failures,
 	} = spawn;
-	let index = member.worker();
+	let Member { index, socket, port } = member;
 	if let Some(core) = core {
 		if kuic_sock::cpu::pin(core) {
 			tracing::debug!(index, core = core.id(), "pinned io_uring QUIC worker");
@@ -606,12 +619,13 @@ fn serve_worker(spawn: Spawn) -> bool {
 		// what makes the endpoint issue connection ids that steer back here.
 		let socket = worker
 			.handle()
-			.udp(member, udp)
+			.udp(socket, udp)
 			.context("failed to adopt the worker socket")?;
 		let mut endpoint_config = moq_uring::quic::endpoint::Config::default().with_server(server);
 		endpoint_config.admission = serve.shutdown.admission.clone();
 		endpoint_config.handshake.timeout = serve.timeout;
 		endpoint_config.reset_secret = serve.reset_secret;
+		endpoint_config.demux = Some(port);
 		let endpoint =
 			moq_uring::quic::Endpoint::new(endpoint_config, socket).context("failed to build the QUIC endpoint")?;
 		Ok((worker, endpoint))

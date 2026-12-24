@@ -3772,6 +3772,7 @@ name = "kuic-sock"
 version = "0.1.1"
 dependencies = [
  "arc-swap",
+ "bytes",
  "cfg_aliases",
  "core_affinity",
  "foldhash",
@@ -4818,8 +4819,10 @@ dependencies = [
  "kuic",
  "moq-mux",
  "moq-net",
+ "moq-relay",
  "moq-srt",
  "moq-tokio",
+ "moq-uring",
  "rand 0.10.5",
  "swole",
  "thiserror 2.0.21",
@@ -5088,7 +5091,9 @@ dependencies = [
  "moq-crypto",
  "moq-mux",
  "moq-net",
+ "moq-relay",
  "moq-tokio",
+ "moq-uring",
  "moq-webrtc",
  "reqwest",
  "rind",

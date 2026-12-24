@@ -70,6 +70,14 @@ local (`!Send`) task set, and the UDP sockets bound through it.
   steering byte and the kernel keeps a connection (and a cluster dial's
   responses) on the worker that owns it. An endpoint on a dropped worker is
   refused.
+- **Shared port**: name a `quic::demux::Port` in an endpoint's config and its
+  socket also carries WebRTC and SRT, which reach stacks on any thread through
+  `kuic-sock`'s feeds. The split runs inline in the receive, so QUIC never
+  leaves its worker, and only what is not QUIC's is copied to a bounded queue,
+  or dropped and counted. An answer waits in a 1 MiB queue on the worker that
+  receives its flow, an eighth of it at most per destination, and takes at most
+  32 send buffers at a time, so a media burst never holds up QUIC's. A full queue
+  drains to half before its senders wake, as a kernel socket does.
 
 Requires **Linux 6.12**; `Worker::new` refuses older kernels with a legible
 error rather than degrading (note that default container seccomp policies
@@ -105,7 +113,9 @@ handshake, half a megabyte each way, and timers driven by kuic's timeout.
 `quic::Endpoint` (including two clients demuxed on one server socket), and
 `tests/integration/endpoint.rs` covers the endpoint mechanics (dial+accept on one socket,
 version negotiation, the dial-only refusal), `tests/integration/workers.rs` runs a
-steered two-worker reuseport group serving one port across threads, and
+steered two-worker reuseport group serving one port across threads,
+`tests/integration/demux.rs` shares that port with WebRTC and SRT, whose own
+stacks run on a relay's workers in `moq-webrtc`'s and `moq-srt`'s tests, and
 `tests/integration/web.rs` is WebTransport interop against moq-tokio's: stream and
 datagram echo through the H3 framing,
 close codes through the capsule, and a full moq-lite session over
@@ -124,10 +134,13 @@ and connections against reply bytes for QUIC request/reply.
 The QUIC client and server run as worker tasks; the root only waits for a
 measurement to finish. The worker's counter deltas per round are swole counters,
 reported beside each time, including in the nightly `rust-shared` group's swole report.
+`shared_port` sweeps WebRTC flows against workers for the round trip through a feed on
+another thread and for a burst that fills the workers' queues, and QUIC sessions against
+workers with the port split and not.
 
 ```bash
 just bench -- -p moq-uring --bench udp_tokio --bench udp_uring
-just bench -- -p moq-uring --bench echo_quic
+just bench -- -p moq-uring --bench echo_quic --bench shared_port
 ```
 
 `benchmark_socket_queues` (ignored integration tests, run nightly) attributes

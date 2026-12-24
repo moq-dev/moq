@@ -24,6 +24,7 @@
 //! waiter, while `Future` and runtime I/O traits bridge their `Context` through `kio::Park`.
 
 pub mod client;
+pub mod demux;
 pub mod endpoint;
 pub mod handshake;
 pub mod qlog;

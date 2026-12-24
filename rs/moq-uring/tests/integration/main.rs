@@ -12,6 +12,7 @@
 
 mod congestion;
 mod credit;
+mod demux;
 mod echo;
 mod ecn;
 mod endpoint;

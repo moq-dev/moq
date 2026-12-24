@@ -1124,9 +1124,12 @@ impl Server {
 		let (forward, peers) = forward
 			.map(|Forwarding { forward, watcher }| (forward, watcher))
 			.unzip();
-		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
-			.map_err(endpoint_error)?;
-		demux.attach(&quic);
+		let listener = kuic_sock::demux::Listener::new(&demux);
+		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| {
+			super::demux::wrap(listener.clone(), socket)
+		})
+		.map_err(endpoint_error)?;
+		super::demux::attach(&listener, &quic);
 		#[cfg(any(feature = "_relay", test))]
 		let per_source = config.pre_handshake.map(|policy| PreHandshakeAdmission {
 			max_per_source: policy.max_per_source.get(),

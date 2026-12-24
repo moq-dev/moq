@@ -16288,6 +16288,10 @@ rec {
             packageId = "arc-swap";
           }
           {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
             name = "core_affinity";
             packageId = "core_affinity";
           }
@@ -21572,6 +21576,24 @@ rec {
             features = [ "_fuzz" ];
           }
           {
+            name = "moq-relay";
+            packageId = "moq-relay";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                && (
+                  ("x86_64" == target."arch" or null)
+                  || ("aarch64" == target."arch" or null)
+                  || ("riscv64" == target."arch" or null)
+                  || ("loongarch64" == target."arch" or null)
+                  || ("powerpc64" == target."arch" or null)
+                )
+              );
+            features = [ "test-support" ];
+          }
+          {
             name = "moq-srt";
             packageId = "moq-srt";
             features = [
@@ -21584,6 +21606,23 @@ rec {
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
             features = [ "test-support" ];
+          }
+          {
+            name = "moq-uring";
+            packageId = "moq-uring";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                && (
+                  ("x86_64" == target."arch" or null)
+                  || ("aarch64" == target."arch" or null)
+                  || ("riscv64" == target."arch" or null)
+                  || ("loongarch64" == target."arch" or null)
+                  || ("powerpc64" == target."arch" or null)
+                )
+              );
           }
           {
             name = "swole";
@@ -23382,6 +23421,41 @@ rec {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "_fuzz" ];
+          }
+          {
+            name = "moq-relay";
+            packageId = "moq-relay";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                && (
+                  ("x86_64" == target."arch" or null)
+                  || ("aarch64" == target."arch" or null)
+                  || ("riscv64" == target."arch" or null)
+                  || ("loongarch64" == target."arch" or null)
+                  || ("powerpc64" == target."arch" or null)
+                )
+              );
+            features = [ "test-support" ];
+          }
+          {
+            name = "moq-uring";
+            packageId = "moq-uring";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                && (
+                  ("x86_64" == target."arch" or null)
+                  || ("aarch64" == target."arch" or null)
+                  || ("riscv64" == target."arch" or null)
+                  || ("loongarch64" == target."arch" or null)
+                  || ("powerpc64" == target."arch" or null)
+                )
+              );
           }
           {
             name = "moq-webrtc";

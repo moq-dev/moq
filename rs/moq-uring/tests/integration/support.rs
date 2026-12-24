@@ -107,3 +107,134 @@ pub async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Futu
 	.await
 	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
 }
+
+/// The ALPN [`EchoGroup`] serves.
+pub const ECHO: &str = "moq-uring-echo";
+
+/// A steered group of workers on one port, each on its own thread, echoing every bidirectional
+/// stream a client opens. Dropping it stops them.
+pub struct EchoGroup {
+	pub addr: std::net::SocketAddr,
+	/// Each worker's counters, in shard order.
+	pub metrics: Vec<moq_uring::metrics::Metrics>,
+	stops: Vec<tokio::sync::oneshot::Sender<()>>,
+	threads: Vec<std::thread::JoinHandle<()>>,
+	/// Holds the port, so it outlives the workers.
+	_group: kuic_sock::shard::Bound,
+}
+
+impl EchoGroup {
+	/// Serve `bind` from `workers` threads, splitting the port through `demux` if given.
+	pub fn new(bind: &str, workers: u16, demux: Option<&moq_uring::quic::demux::Demux>) -> Self {
+		let certs = certs().expect("certificates");
+		let mut group = kuic_sock::shard::bind(
+			bind.parse().expect("addr"),
+			std::num::NonZeroU16::new(workers).expect("a worker"),
+		)
+		.expect("group");
+		let (ready, started) = std::sync::mpsc::channel();
+		let (mut metrics, mut stops, mut threads) = (Vec::new(), Vec::new(), Vec::new());
+		while let Some(member) = group.member().expect("clone retained socket") {
+			let socket = moq_uring::udp::Bound::from(member);
+			// Before the thread, as a server does to hand out its feeds first.
+			let port = demux.map(|demux| moq_uring::quic::demux::Port::new(demux, &socket).expect("port"));
+			let counters = moq_uring::metrics::Metrics::default();
+			metrics.push(counters.clone());
+			let (stop, stopped) = tokio::sync::oneshot::channel();
+			stops.push(stop);
+			let (tls, ready) = (certs.server(&[ECHO]), ready.clone());
+			threads.push(std::thread::spawn(move || {
+				kio::clock::host_time();
+				let mut config = moq_uring::Config::default();
+				config.metrics = counters;
+				let mut worker = moq_uring::Worker::new(config).expect("worker");
+				let handle = worker.handle();
+				let socket = handle.udp(socket, Default::default()).expect("socket");
+				let mut config =
+					moq_uring::quic::endpoint::Config::default().with_server(moq_uring::quic::server::Config::new(tls));
+				config.demux = port;
+				let endpoint = moq_uring::quic::Endpoint::new(config, socket).expect("endpoint");
+				handle.spawn(echo(handle.clone(), endpoint));
+				ready.send(()).expect("test alive");
+				// So that a worker failing to start disconnects the channel rather than hanging `new`.
+				drop(ready);
+				let _ = worker.block_on(stopped).expect("worker loop");
+			}));
+		}
+		drop(ready);
+		for _ in 0..workers {
+			started.recv().expect("a worker thread failed to start");
+		}
+		Self {
+			addr: group.addr(),
+			metrics,
+			stops,
+			threads,
+			_group: group,
+		}
+	}
+}
+
+impl Drop for EchoGroup {
+	fn drop(&mut self) {
+		for stop in self.stops.drain(..) {
+			let _ = stop.send(());
+		}
+		for thread in self.threads.drain(..) {
+			// A worker's panic is the failure to report, unless one is already unwinding.
+			if thread.join().is_err() && !std::thread::panicking() {
+				panic!("an echo worker panicked");
+			}
+		}
+	}
+}
+
+/// Echo every bidirectional stream of every connection `endpoint` accepts.
+pub async fn echo(handle: moq_uring::Handle, endpoint: moq_uring::quic::Endpoint) {
+	while let Ok(conn) = endpoint.accept().await {
+		let streams = handle.clone();
+		handle.spawn(async move {
+			while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+				streams.spawn(async move {
+					let mut buf = Vec::with_capacity(64 * 1024);
+					while let Ok(Some(_)) = recv.read(&mut buf).await {
+						if send.write_all(&buf[..]).await.is_err() {
+							return;
+						}
+						buf.clear();
+					}
+					drop(send.finish());
+				});
+			}
+		});
+	}
+}
+
+/// A tokio QUIC connection to an [`EchoGroup`].
+pub async fn echo_client(addr: std::net::SocketAddr) -> moq_tokio::quic::driver::connection::Connection {
+	use moq_tokio::quic::driver;
+
+	let bind: std::net::SocketAddr = match addr.is_ipv4() {
+		true => ([127, 0, 0, 1], 0).into(),
+		false => (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+	};
+	let socket = std::net::UdpSocket::bind(bind).expect("bind");
+	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).expect("endpoint");
+	let config = driver::client::Config::new(client_tls(&[ECHO]));
+	endpoint
+		.connect(&config, addr, "localhost")
+		.expect("dial")
+		.await
+		.expect("handshake")
+}
+
+/// Send `payload` on a new stream of `conn` and require it back whole.
+pub async fn echoed(conn: &moq_tokio::quic::driver::connection::Connection, payload: &[u8]) {
+	let (mut send, mut recv) = conn.open_bi(Default::default()).await.expect("open stream");
+	let write = async {
+		send.write_all(payload).await.expect("write");
+		drop(send.finish());
+	};
+	let ((), echoed) = tokio::join!(write, recv.read_to_end(payload.len()));
+	assert!(echoed.expect("read") == payload, "the echo differs");
+}

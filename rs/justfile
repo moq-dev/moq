@@ -122,6 +122,8 @@ windows-test:
 [positional-arguments]
 uring *args:
     bash sh/rs/nextest.sh cargo nextest run --locked -p moq-uring -p moq-relay --tests "$@"
+    # The gateways' own stacks on the port the workers share.
+    bash sh/rs/nextest.sh cargo nextest run --locked -p moq-srt -p moq-webrtc --lib -E 'test(/(^|::)uring::/)' "$@"
     # Signal ownership and scoped tracing must also survive sharing one process.
     cargo test --locked -p moq-relay --test integration
     # Needs a second IPv6 address on lo, which the io_uring CI lanes add.

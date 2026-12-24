@@ -4,6 +4,17 @@ mod ffmpeg;
 mod references;
 mod shared_port;
 mod sync;
+#[cfg(all(
+	target_os = "linux",
+	any(
+		target_arch = "x86_64",
+		target_arch = "aarch64",
+		target_arch = "riscv64",
+		target_arch = "loongarch64",
+		target_arch = "powerpc64"
+	)
+))]
+mod uring;
 mod wire;
 use std::time::Duration;
 
