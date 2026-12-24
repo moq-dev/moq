@@ -175,30 +175,33 @@ impl poll::Session for Link {
 	}
 }
 
+/// Whether a driver was woken since its last poll, passing the wake to the task running it, if any.
 #[derive(Default)]
-struct Wake(AtomicBool);
+struct Wake {
+	woken: AtomicBool,
+	task: futures::task::AtomicWaker,
+}
 
 impl std::task::Wake for Wake {
 	fn wake(self: Arc<Self>) {
-		self.0.store(true, Ordering::Relaxed);
+		self.woken.store(true, Ordering::Relaxed);
+		self.task.wake();
 	}
 }
 
-/// Counts every poll of the drivers around the session, which only run once it moved.
-struct Around<D> {
-	driver: D,
-	polls: Arc<AtomicUsize>,
-}
-
-impl<D: crate::clock::Driver> crate::clock::Driver for Around<D> {
-	fn poll(
-		&mut self,
-		now: crate::clock::Instant,
-		waiter: &kio::Waiter,
-	) -> Result<Option<crate::clock::Instant>, crate::Error> {
-		self.polls.fetch_add(1, Ordering::Relaxed);
-		self.driver.poll(now, waiter)
-	}
+/// Run a driver around the session, which only wakes once the session moved, counting its wakes.
+/// `KIO_SIM_PROBE=1` also polls it unwoken, which counts nothing.
+fn spawn_around<D: crate::clock::Driver + Unpin + 'static>(driver: D, wakes: Arc<AtomicUsize>) {
+	let wake = Arc::new(Wake::default());
+	let waker = wake.clone().into();
+	let mut run = Box::pin(crate::clock::run(driver));
+	drop(kio::clock::sim::spawn(std::future::poll_fn(move |cx| {
+		wake.task.register(cx.waker());
+		if wake.woken.swap(false, Ordering::Relaxed) {
+			wakes.fetch_add(1, Ordering::Relaxed);
+		}
+		run.as_mut().poll(&mut std::task::Context::from_waker(&waker))
+	})));
 }
 
 /// Everything a poll of the session can move.
@@ -232,7 +235,7 @@ impl Subject {
 		if self.done {
 			return;
 		}
-		self.wake.0.store(false, Ordering::Relaxed);
+		self.wake.woken.store(false, Ordering::Relaxed);
 		if let Some(supervisor) = &mut self.driver.state().supervisor {
 			supervisor.forgets = match self.mutant {
 				Mutant::None => (false, false),
@@ -255,7 +258,7 @@ impl Subject {
 		for _ in 0..1000 {
 			kio::clock::sleep(Duration::from_nanos(1)).await;
 			let due = self.deadline.is_some_and(|at| at <= kio::clock::now());
-			if self.done || !(due || self.wake.0.load(Ordering::Relaxed)) {
+			if self.done || !(due || self.wake.woken.load(Ordering::Relaxed)) {
 				return;
 			}
 			self.poll();
@@ -315,11 +318,7 @@ impl Gates {
 		let origin = |hop| {
 			let config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 			let (origin, driver) = crate::origin::Producer::new(config);
-			let driver = Around {
-				driver,
-				polls: around.clone(),
-			};
-			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			spawn_around(driver, around.clone());
 			origin
 		};
 		let publish = |origin: &crate::origin::Producer, path| {
@@ -377,11 +376,7 @@ impl Gates {
 		let (client, (session, driver)) = futures::join!(
 			async {
 				let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-				let driver = Around {
-					driver,
-					polls: around.clone(),
-				};
-				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				spawn_around(driver, around.clone());
 				session
 			},
 			async { serve.accept(kio::clock::now(), link.clone()).await.unwrap() },

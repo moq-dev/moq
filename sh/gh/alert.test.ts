@@ -106,8 +106,10 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 // A stub `gh` that answers only the exact open-issue listing, logging every
 // call. Any other read fails the run, so a changed query fails the test
 // instead of silently matching.
-const fileIssue = async (
-	run: { name: string; event: string; ref: string },
+const runAlert = async (
+	command: "issue" | "gate",
+	label: string,
+	env: Record<string, string>,
 	open: { number: number; title: string }[],
 ) => {
 	const root = mkdtempSync(join(tmpdir(), "moq-alert-issue-"));
@@ -116,7 +118,7 @@ const fileIssue = async (
 		const listed = join(root, "open");
 		writeFileSync(listed, open.map(({ number, title }) => `${number}\t${title}\n`).join(""));
 		const issues =
-			"api --paginate repos/moq-dev/moq/issues?state=open&labels=release-failure&per_page=100 " +
+			`api --paginate repos/moq-dev/moq/issues?state=open&labels=${label}&per_page=100 ` +
 			'--jq .[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"';
 		writeFileSync(
 			join(root, "gh"),
@@ -124,24 +126,21 @@ const fileIssue = async (
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 case "$*" in
 	${JSON.stringify(issues)}) cat ${JSON.stringify(listed)} ;;
-	"issue create "* | "issue comment "*) ;;
+	"issue create "* | "issue comment "* | "issue close "*) ;;
 	*) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 `,
 			{ mode: 0o755 },
 		);
 		writeFileSync(log, "");
-		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", "issue"], {
+		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", command], {
 			env: {
 				...process.env,
 				PATH: `${root}:${process.env.PATH}`,
 				GH_TOKEN: "token",
 				GITHUB_REPOSITORY: "moq-dev/moq",
-				RUN_NAME: run.name,
-				RUN_EVENT: run.event,
-				RUN_REF: run.ref,
 				RUN_URL: "https://example.test/run",
-				RUN_CONCLUSION: "failure",
+				...env,
 			},
 		});
 		expect(result.stderr.toString()).toBe("");
@@ -151,6 +150,14 @@ esac
 		rmSync(root, { recursive: true, force: true });
 	}
 };
+
+const fileIssue = (run: { name: string; event: string; ref: string }, open: { number: number; title: string }[]) =>
+	runAlert(
+		"issue",
+		"release-failure",
+		{ RUN_NAME: run.name, RUN_EVENT: run.event, RUN_REF: run.ref, RUN_CONCLUSION: "failure" },
+		open,
+	);
 
 test("only chained shipping size failures alert", () => {
 	expect(condition({ name: "Shipping sizes", event: "workflow_run", conclusion: "failure" })).toBe(true);
@@ -187,4 +194,43 @@ test("a further failure on the same workflow and ref comments on its open issue"
 		"issue comment 42 --repo moq-dev/moq --body - [failure](https://example.test/run)",
 	]);
 	expect(calls.some((call) => call.startsWith("issue create"))).toBe(false);
+});
+
+test("Nightly's Gate keeps one issue open while it fails, and closes it on a pass", async () => {
+	const gate = async (result: string, open: { number: number; title: string }[]) =>
+		(await runAlert("gate", "nightly-failure", { GATE_RESULT: result }, open)).filter(
+			(call) => !call.startsWith("api "),
+		);
+	const other = { number: 6, title: "Nightly's Gate is failing on main again" };
+	const ours = { number: 7, title: "Nightly's Gate is failing on main" };
+
+	// A job that times out reports `cancelled`.
+	for (const result of ["failure", "cancelled"]) {
+		const created = await gate(result, [other]);
+		expect(created[0]).toStartWith(
+			"issue create --repo moq-dev/moq --title Nightly's Gate is failing on main --label nightly-failure",
+		);
+		expect(created.filter((call) => call.startsWith("issue "))).toHaveLength(1);
+		expect(created).toContain(`- [${result}](https://example.test/run)`);
+		expect(await gate(result, [other, ours])).toEqual([
+			`issue comment 7 --repo moq-dev/moq --body - [${result}](https://example.test/run)`,
+		]);
+	}
+	expect(await gate("success", [other])).toEqual([]);
+	expect(await gate("success", [other, ours])).toEqual([
+		"issue close 7 --repo moq-dev/moq --comment - [success](https://example.test/run)",
+	]);
+});
+
+test("Nightly reports Gate's result, passing or not, for scheduled runs alone", async () => {
+	const nightly = Bun.YAML.parse(await Bun.file(".github/workflows/nightly.yml").text());
+	const job = nightly.jobs["gate-issue"];
+	expect(job.needs).toBe("gate");
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	expect(job.if).toBe("${{ !cancelled() && github.event_name == 'schedule' }}");
+	expect(job.permissions).toEqual({ contents: "read", issues: "write" });
+	const step = job.steps.at(-1);
+	expect(step.run).toBe("just gh alert gate");
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	expect(step.env.GATE_RESULT).toBe("${{ needs.gate.result }}");
 });

@@ -78,7 +78,7 @@ test changed="--all":
 release *args:
     sh/gh/release.sh "$@"
 
-# Post a failed run to Discord, file a failed publish as an issue, or check alert coverage.
+# Post a failed run to Discord, file a failed publish or Nightly Gate as an issue, or check alert coverage.
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"

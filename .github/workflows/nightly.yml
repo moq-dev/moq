@@ -297,3 +297,26 @@ jobs:
       - name: Check every package
         # exec, so a cancel reaches the dispatcher (see queue-build.yml).
         run: exec nix develop --command just gate
+
+  # Keeps an issue open while Gate fails, since Alert reports only the whole run.
+  gate-issue:
+    name: Gate issue
+    needs: gate
+    # Also after a failure or a timeout, but not for a branch's dispatch or a superseded run.
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: just gh alert gate

@@ -179,8 +179,14 @@ async fn sweep(
 	drop(kio::clock::sim::spawn(publish(publisher)));
 	sleep(Duration::from_secs(8)).await;
 
+	// The lost-wakeup probe polls every viewer at every stall, over ten times the work, so it gets
+	// a quarter of them.
+	let every = match std::env::var("KIO_SIM_PROBE").as_deref() {
+		Ok("1") => 4,
+		_ => 1,
+	};
 	let mut viewers = Vec::new();
-	for step in 0..20 {
+	for step in (0..20).step_by(every) {
 		let relay = relay.clone();
 		viewers.push(kio::clock::sim::spawn(async move {
 			let viewer = origin(100 + step, false);
@@ -197,7 +203,7 @@ async fn sweep(
 			let read = watch(source, broadcast, format, max, seconds).await;
 			(step * 100, read)
 		}));
-		sleep(Duration::from_millis(100)).await;
+		sleep(Duration::from_millis(100) * every as u32).await;
 	}
 	let mut read = Vec::new();
 	for viewer in viewers {

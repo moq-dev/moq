@@ -100,8 +100,16 @@ struct Pipe {
 	limit: Mutex<Option<(u64, Duration)>>,
 	/// When the last byte accepted leaves.
 	busy: Mutex<Option<Instant>>,
-	/// The send order of each stream waiting for room, by line.
-	waiting: Mutex<BTreeMap<usize, i64>>,
+	/// Each stream waiting for room, by line.
+	waiting: Mutex<BTreeMap<usize, Waiting>>,
+}
+
+/// A stream waiting for room in a [`Pipe`].
+struct Waiting {
+	/// Its send order.
+	order: i64,
+	/// When it next looks for room, if the line does not change first, and who that wakes.
+	retry: Option<(Instant, std::task::Waker)>,
 }
 
 impl Pipe {
@@ -116,24 +124,44 @@ impl Pipe {
 		};
 		let mut waiting = self.waiting.lock().unwrap();
 		let order = line.priority.load(Ordering::Relaxed);
-		waiting.insert(Self::id(line), order);
+		waiting
+			.entry(Self::id(line))
+			.or_insert(Waiting { order, retry: None })
+			.order = order;
 		let now = now();
 		let full = (*self.busy.lock().unwrap()).filter(|busy| *busy > now.saturating_add(queue));
 		let retry = match full {
 			Some(busy) => busy.saturating_sub(queue),
 			// Room goes to the stream first in line, which gets a burst's time to take it.
-			None if waiting.values().any(|other| *other > order) => now.saturating_add(Self::time(BURST, rate)),
+			None if waiting.values().any(|other| other.order > order) => now.saturating_add(Self::time(BURST, rate)),
 			None => {
-				waiting.remove(&Self::id(line));
+				drop(waiting);
+				self.forget(line);
 				return Poll::Ready(BURST);
 			}
 		};
-		let waker = waiter.waker().clone();
-		deliver(async move {
-			kio::clock::sleep_until(retry).await;
-			waker.wake();
-		});
+		let scheduled = &mut waiting.get_mut(&Self::id(line)).expect("inserted above").retry;
+		// A look already due by then does: polling a waiting stream again schedules nothing more.
+		let due =
+			|(at, waker): &(Instant, std::task::Waker)| now < *at && *at <= retry && waker.will_wake(waiter.waker());
+		if !scheduled.as_ref().is_some_and(due) {
+			let waker = waiter.waker().clone();
+			*scheduled = Some((retry, waker.clone()));
+			deliver(async move {
+				kio::clock::sleep_until(retry).await;
+				waker.wake();
+			});
+		}
 		Poll::Pending
+	}
+
+	/// Have every waiting stream look again, now that the line has changed.
+	fn changed(&self) {
+		for waiting in self.waiting.lock().unwrap().values() {
+			if let Some((_, waker)) = &waiting.retry {
+				waker.wake_by_ref();
+			}
+		}
 	}
 
 	fn time(size: usize, rate: u64) -> Duration {
@@ -150,8 +178,23 @@ impl Pipe {
 		*busy.insert(from.saturating_add(Self::time(size, rate)))
 	}
 
+	/// Stop `line` waiting, which may leave another stream first.
 	fn forget(&self, line: &Arc<Line>) {
-		self.waiting.lock().unwrap().remove(&Self::id(line));
+		let waited = self.waiting.lock().unwrap().remove(&Self::id(line));
+		if waited.is_some() {
+			self.changed();
+		}
+	}
+
+	/// Move `line` to `order` if it waits, which may leave another stream first.
+	fn rank(&self, line: &Arc<Line>, order: i64) {
+		let moved = match self.waiting.lock().unwrap().get_mut(&Self::id(line)) {
+			Some(waiting) => std::mem::replace(&mut waiting.order, order) != order,
+			None => false,
+		};
+		if moved {
+			self.changed();
+		}
 	}
 }
 
@@ -403,6 +446,7 @@ impl poll::SendStream for MockSendStream {
 
 	fn set_priority(&mut self, order: i64) {
 		self.line.priority.store(order, Ordering::Relaxed);
+		self.pipe.rank(&self.line, order);
 		self.inner.set_priority(order);
 	}
 

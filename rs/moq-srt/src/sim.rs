@@ -16,7 +16,7 @@ use crate::{Client, Result};
 pub struct Host {
 	/// The network every socket binds on.
 	pub network: kuic::sim::udp::Network,
-	/// The address a [`Client`](crate::Client) calls from, where port 0 picks an ephemeral one.
+	/// The address a [`Client`] calls from, where port 0 picks an ephemeral one.
 	/// A [`Server`](crate::Server) binds the address it is given.
 	pub bind: SocketAddr,
 }

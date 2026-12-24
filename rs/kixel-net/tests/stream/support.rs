@@ -1,4 +1,8 @@
-use std::{sync::Arc, task::Poll, time::Duration};
+use std::{
+	sync::Arc,
+	task::{Context, Poll},
+	time::Duration,
+};
 
 use bytes::Bytes;
 use kio::clock::{now, sim};
@@ -178,21 +182,41 @@ impl Side {
 	}
 }
 
+/// Whether a driver was woken since [`run_late`] last polled it.
+#[derive(Default)]
+struct Wake(kio::Shared<bool>);
+
+impl std::task::Wake for Wake {
+	fn wake(self: Arc<Self>) {
+		*self.0.lock() = true;
+	}
+}
+
 /// Poll `driver` only a moment after whatever wakes it, until the link closes.
 async fn run_late(mut driver: link::Driver<Session>) {
 	loop {
-		let mut woken = false;
-		let ended = kio::wait(|waiter| match std::mem::replace(&mut woken, true) {
-			true => Poll::Ready(false),
-			false => match driver.poll(now(), waiter) {
+		let wake = Arc::new(Wake::default());
+		let waker = wake.clone().into();
+		let mut park = kio::Park::default();
+		let polled = park.poll(&Context::from_waker(&waker), |waiter| {
+			match driver.poll(now(), waiter) {
 				Ok(_) => Poll::Pending,
-				Err(_) => Poll::Ready(true),
-			},
+				Err(_) => Poll::Ready(()),
+			}
 		});
-		// Its timers are all far longer than this.
-		if let Ok(true) = kio::clock::timeout(HOP, ended).await {
+		if polled.is_ready() {
 			return;
 		}
+		// Its timers are all far longer than this. Only a wake ends it early, never the extra poll
+		// `KIO_SIM_PROBE=1` makes.
+		let woken = kio::wait(|waiter| {
+			let woken = wake.0.poll(waiter, |woken| match **woken {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			});
+			woken.map(drop)
+		});
+		let _ = kio::clock::timeout(HOP, woken).await;
 		kio::clock::sleep(HOP / 10).await;
 	}
 }
