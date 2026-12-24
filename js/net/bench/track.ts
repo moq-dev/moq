@@ -1,4 +1,4 @@
-/** Sweep retained groups and subscribers for one group published through a track and received. */
+/** Sweep retained groups, held groups and subscribers for one group published through a track and received. */
 
 import { Duration } from "@moq/clock";
 import { DEFAULT_EXPIRY } from "../src/cache.ts";
@@ -10,13 +10,14 @@ import { GivenUp } from "../src/util/given_up.ts";
 
 const retainedCounts = [25, 100, 400, 1500];
 const subscriberCounts = [1, 4, 16];
-// Held reads and stream opens keep latency guards watching every arrival.
-const holds = [
-	{ count: 0, operation: "read" },
-	{ count: 16, operation: "read" },
-	{ count: 16, operation: "open" },
-] as const;
-type Hold = (typeof holds)[number];
+const heldCounts = [1, 4, 16, 64];
+// What each subscriber does with the oldest groups while newer ones arrive. `evict` holds none, and
+// slides the cache window so each arrival evicts the oldest group. The rest leave them open under
+// one clock step, budget and retention, so they differ only in the operation parked on each:
+// nothing (`none`, the control), its next read, or the stream open a publisher waits on.
+type Operation = "evict" | "none" | "read" | "open";
+type Case = { retained: number; subscribers: number; held: number; operation: Operation };
+const parked = ["none", "read", "open"] as const;
 const groups = 100;
 const reps = 7;
 // Publishing a group must not cost more as the retained window grows, or a guard or cache pass
@@ -48,27 +49,29 @@ function receive(subscribers: Subscriber[]): GroupConsumer[] {
 	return received;
 }
 
-async function measure(
-	retained: number,
-	subscriberCount: number,
-	hold: Hold,
-): Promise<{ publish: number; end: number; idle: number }> {
-	// Held rows stay within the idle window while the media budget keeps their frames usable.
-	const held = hold.count;
-	const window = Duration.millis(held > 0 ? 3_600_000 : retained);
+async function measure({
+	retained,
+	subscribers: subscriberCount,
+	held,
+	operation,
+}: Case): Promise<{ publish: number; end: number; idle: number }> {
+	// Held groups stay within the idle window while the media budget keeps their frames usable.
+	const evict = operation === "evict";
+	const window = Duration.millis(evict ? retained : 3_600_000);
+	const step = evict ? DEFAULT_EXPIRY.asMillis() / retained : 1;
 	const producer = new Producer("bench", { timescale: Timescale.MILLI, maxAge: window });
 	const subscribers = Array.from({ length: subscriberCount }, () => producer.subscribe({ ranges: [{}] }));
 	let sequence = 0;
 	// Inserted by sequence, the way the wire hands a subscribed track its groups.
 	const publish = (close: boolean) => {
-		clock += held > 0 ? 1 : DEFAULT_EXPIRY.asMillis() / retained;
+		clock += step;
 		const group = hooks.createEmpty(producer, BigInt(sequence));
 		group.writeFrame({ payload, timestamp: Timestamp.fromMillis(sequence++) });
 		if (close) group.finish();
 		return group;
 	};
 
-	// Hold each group at its next read or stream open while newer groups arrive.
+	// Hold the oldest groups open while newer ones arrive.
 	const open: GroupProducer[] = [];
 	const reads: Promise<unknown>[] = [];
 	const opened: (() => void)[] = [];
@@ -79,8 +82,8 @@ async function measure(
 		if (isHeld) {
 			open.push(group);
 			for (const consumer of received) {
-				if (hold.operation === "read") reads.push(consumer.readFrame());
-				else {
+				if (operation === "read") reads.push(consumer.readFrame());
+				else if (operation === "open") {
 					// The watch a publisher holds while a group stream waits for credit.
 					const opening = Promise.withResolvers<void>();
 					opened.push(opening.resolve);
@@ -123,24 +126,29 @@ async function measure(
 	return { publish: (elapsed * 1000) / groups, end, idle };
 }
 
+// The fastest run is the one least disturbed by the rest of the machine.
+async function report(row: Case): Promise<number> {
+	const samples: { publish: number; end: number; idle: number }[] = [];
+	for (let rep = 0; rep < reps; rep++) samples.push(await measure(row));
+	const us = Math.min(...samples.map((sample) => sample.publish));
+	const end = Math.min(...samples.map((sample) => sample.end));
+	const idle = Math.min(...samples.map((sample) => sample.idle));
+	const { retained, subscribers, held, operation } = row;
+	console.log(
+		`${retained},${subscribers},${held},${operation},${us.toFixed(1)},${end.toFixed(1)},${idle.toFixed(1)}`,
+	);
+	return us;
+}
+
 // Warm the JIT so the first row isn't the slowest.
-await measure(100, 1, holds[0]);
+await measure({ retained: 100, subscribers: 1, held: 0, operation: "evict" });
 
 console.log("retained,subscribers,held,operation,publish_us,end_us,idle_us");
-for (const hold of holds) {
-	for (const subscriberCount of subscriberCounts) {
+for (const operation of ["evict", ...parked] as const) {
+	for (const subscribers of subscriberCounts) {
 		let baseline: number | undefined;
 		for (const retained of retainedCounts) {
-			const samples: { publish: number; end: number; idle: number }[] = [];
-			for (let rep = 0; rep < reps; rep++) samples.push(await measure(retained, subscriberCount, hold));
-			// The fastest run is the one least disturbed by the rest of the machine.
-			const us = Math.min(...samples.map((sample) => sample.publish));
-			const end = Math.min(...samples.map((sample) => sample.end));
-			const idle = Math.min(...samples.map((sample) => sample.idle));
-			console.log(
-				`${retained},${subscriberCount},${hold.count},${hold.operation},${us.toFixed(1)},${end.toFixed(1)},${idle.toFixed(1)}`,
-			);
-
+			const us = await report({ retained, subscribers, held: operation === "evict" ? 0 : 16, operation });
 			baseline ??= us;
 			if (us > baseline * maxSlope) {
 				throw new Error(
@@ -150,4 +158,8 @@ for (const hold of holds) {
 		}
 	}
 }
+// The retained sweep above already covers 16 held.
+for (const held of heldCounts.filter((held) => held !== 16))
+	for (const subscribers of subscriberCounts)
+		for (const operation of parked) await report({ retained: 100, subscribers, held, operation });
 if (checksum === 0) throw new Error("benchmark did no work");
