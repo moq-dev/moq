@@ -1843,13 +1843,13 @@ async fn a_head_finishing_after_teardown_is_cancelled_not_installed() {
 	let mut group = producer.consume();
 
 	// `remove_subscribe` got there first.
-	let mut fill = Fill::Done;
+	let mut fill = Fill::Cancelled;
 	fill.install(Fill::Ready {
 		key: KEY,
 		next: 1,
 		producer,
 	});
-	assert!(matches!(fill, Fill::Done), "Done is terminal");
+	assert!(matches!(fill, Fill::Cancelled), "Cancelled is terminal");
 
 	assert!(matches!(
 		group.read_frame().await,
@@ -3574,5 +3574,86 @@ impl GroupFetchRun {
 		let (slot, fetch) = self.slot(timescale, end).await;
 		self.subscriber.recv_group_fetch(&mut self.stream, slot).await?;
 		fetch.await
+	}
+}
+
+/// A join cancelled before its head lands leaves streams behind until the publisher's reset
+/// arrives, and a rejoin's own streams can overtake that reset. Whatever the first join left
+/// must not hold the group: the rejoin gets it whole.
+#[kio::test]
+async fn a_rejoin_gets_a_group_its_cancelled_join_left_behind() {
+	const REJOIN: RequestId = RequestId(100);
+	const REJOIN_FETCH: RequestId = RequestId(102);
+	let left = [
+		(
+			"a tail whose object lands late",
+			tail_stream(KEY, 1, &[b"late-1"]),
+			false,
+			false,
+		),
+		("a tail that ends empty", tail_stream(KEY, 1, &[]), false, true),
+		("a head cut partway", fill_stream(KEY, &[b"head-0"]), true, false),
+	];
+	for (left, script, head, ends) in left {
+		for joining in [false, true] {
+			let case = format!("{left}, joining FETCH: {joining}");
+			let script = match (head, joining) {
+				(true, true) => fill_stream_for(FETCH, &[(KEY, &[b"head-0"])]),
+				_ => script.clone(),
+			};
+			let request = match joining {
+				true => REJOIN_FETCH,
+				false => REJOIN,
+			};
+			let scripts = vec![script, fill_stream_for(request, &[(KEY, &[b"head-0"])])];
+			// Streams that never end leave the first join's open past the cancel. The rejoin's
+			// head ends either way.
+			let session = match ends {
+				true => ScriptedSession::per_stream_eof(scripts),
+				false => ScriptedSession::per_stream(scripts),
+			};
+			let mut h = Harness::with_session(Fill::Serving(Some(Timescale::MICRO)), session, Some(Timescale::MICRO))
+				.with_largest(KEY);
+			if joining {
+				h = h.with_joining(FETCH);
+			}
+
+			let mut stale = h.stream().await;
+			let mut stale_sub = h.subscriber.clone();
+			let mut stale: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>>>> = match head {
+				true => Box::pin(async move { stale_sub.recv_fill(&mut stale).await }),
+				false => Box::pin(async move { stale_sub.recv_group(&mut stale).await }),
+			};
+			assert!(futures::poll!(&mut stale).is_pending(), "{case}");
+			h.subscriber.remove_subscribe(REQUEST).expect("subscribed");
+			let _ = futures::poll!(&mut stale);
+
+			let fill = kio::Producer::new(Fill::Serving(Some(Timescale::MICRO)));
+			{
+				let mut state = h.subscriber.state.lock();
+				state.subscribes.insert(
+					REJOIN,
+					TrackState {
+						timing: Some(Timescale::MICRO),
+						fill_largest: Some(KEY),
+						fetch_id: joining.then_some(REJOIN_FETCH),
+						..TrackState::new(h.track.clone(), Path::from_static("broadcast"), fill.clone())
+					},
+				);
+				if joining {
+					state.fetches.insert(REJOIN_FETCH, FillRequest::Joining(REJOIN));
+				}
+			}
+			let mut consumer = h.track.subscribe(None);
+			let mut rejoined = h.stream().await;
+			let mut serving = h.subscriber.clone();
+			let mut recv = Box::pin(serving.recv_fill(&mut rejoined));
+			let polled = futures::poll!(&mut recv);
+			assert!(!matches!(polled, Poll::Ready(Err(_))), "{case}: {polled:?}");
+			let mut group = consumer.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.start, KEY, "{case}");
+			let frame = group.read_frame().await.expect(&case).expect(&case);
+			assert_eq!(frame.payload, b"head-0".as_ref(), "{case}");
+		}
 	}
 }

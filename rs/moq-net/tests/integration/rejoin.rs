@@ -273,6 +273,92 @@ async fn rejoin_mid_group_keeps_the_head_for_later_readers() {
 	}
 }
 
+/// A reader that leaves before the open group's head lands, then rejoins it, gets it whole.
+///
+/// The first join's streams outlive its cancel by a round trip, and the rejoin's overtake
+/// their reset, as when it is lost and sent again. A frame landing on the first join's stream
+/// meanwhile must not take the group from the rejoin.
+#[kio::test]
+async fn rejoin_before_the_head_gets_the_group_whole() {
+	const LATENCY: Duration = Duration::from_millis(20);
+	const MOMENT: Duration = Duration::from_millis(1);
+	for version in [
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-20",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
+		kio::clock::timeout(TEST_TIMEOUT, async {
+			let publisher = produce_origin(1);
+			let relay = produce_origin(2);
+
+			let broadcast = publisher
+				.route("bench", moq_net::origin::RouteOptions::hidden())
+				.unwrap();
+			let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+			broadcast.announce().unwrap();
+			// Left open, as a catalog's group stays open until the catalog changes.
+			let mut open = track.append_next(b"a0".as_ref()).unwrap();
+			let mut write = |ms, payload: &'static [u8]| {
+				open.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), payload))
+					.unwrap();
+			};
+
+			let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+			options.server_publish = Some(publisher.consume());
+			options.client_subscribe = Some(relay.clone());
+			options.latency = LATENCY;
+			let pair = connect_mock(options).await;
+
+			let consumer = relay.consume();
+			let remote = consumer
+				.follow("bench", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+
+			// The answer and the stream headers land, but no frame, and the reader leaves.
+			pair.server_transport.split_unis();
+			let join = async {
+				let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
+				let _group = sub.recv_group().await;
+				std::future::pending::<()>().await
+			};
+			assert!(kio::clock::timeout(LATENCY * 2 + MOMENT, join).await.is_err());
+
+			// The next frame leaves before the cancel reaches the publisher.
+			kio::clock::sleep(MOMENT).await;
+			pair.server_transport.release_split();
+			write(1, b"a1");
+			crate::support::unwanted(track.demand()).await.unwrap();
+			kio::clock::sleep(MOMENT).await;
+
+			// The first join's reset is still crossing the link when the rejoin is answered.
+			pair.server_transport.set_latency(MOMENT);
+			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut group = sub.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.start, 0, "{version}");
+			for want in [b"a0", b"a1", b"a2"] {
+				let frame = group.read_frame().await;
+				assert!(
+					matches!(&frame, Ok(Some(frame)) if frame.payload == want.as_ref()),
+					"{version}: the rejoined reader lost the group: {frame:?}"
+				);
+				// Past the reset, so nothing the first join left can still end the group.
+				if want == b"a1" {
+					kio::clock::sleep(LATENCY * 2).await;
+					write(2, b"a2");
+				}
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{version}: timed out"));
+	}
+}
+
 /// A rejoin whose join head never arrives still goes live once a newer group does.
 ///
 /// The publisher accepts the join, but its stream is lost before its header. The open group

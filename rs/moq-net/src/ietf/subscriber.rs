@@ -340,10 +340,15 @@ enum Fill {
 		producer: group::Producer,
 	},
 
-	/// No head is coming, and none is owed: none was requested, the tail already claimed
-	/// it, or we stopped reading. A subgroup stream starting mid-group then stands alone,
-	/// since only a requested head says where its group begins.
+	/// No head is coming, and none is owed: none was requested, or the tail already claimed
+	/// it. A subgroup stream starting mid-group then stands alone, since only a requested
+	/// head says where its group begins.
 	Done,
+
+	/// We stopped reading the subscription. The copy outlives it for a rejoin, whose own
+	/// streams can overtake the publisher's reset of these, so one still opening a group or
+	/// writing its head stops and lets the group go.
+	Cancelled,
 
 	/// The head of `key` was requested and is never coming: the fill was refused,
 	/// failed, or ended without it. That group's mid-group stream has a hole at the front,
@@ -362,7 +367,7 @@ impl Fill {
 	/// Whether a head might still arrive or is waiting to be claimed, which is what makes a
 	/// subgroup stream worth peeking before its group is created.
 	fn outstanding(&self) -> bool {
-		!matches!(self, Fill::Done | Fill::Failed { .. } | Fill::Ended)
+		!matches!(self, Fill::Done | Fill::Cancelled | Fill::Failed { .. } | Fill::Ended)
 	}
 
 	/// No head is coming for the fill whose Largest Group is `largest`, which is the group
@@ -398,6 +403,7 @@ impl Fill {
 					return Err(Error::Stream(crate::StreamError::NotSupported));
 				}
 			}
+			Fill::Cancelled => return Err(Error::Stream(crate::StreamError::Cancel)),
 			// Nothing of ours: no head at all, or one for another group whose own tail may
 			// still claim it.
 			_ => return Ok(None),
@@ -426,7 +432,7 @@ impl Fill {
 
 	/// Install the head a finished fetch stream produced.
 	///
-	/// [`Fill::Done`] and [`Fill::Ended`] are terminal: the subscription ended while the
+	/// [`Fill::Cancelled`] and [`Fill::Ended`] are terminal: the subscription ended while the
 	/// head was being written, and its teardown could not reach a producer the fetch stream
 	/// still owned. Settle the head as that teardown would have rather than installing it
 	/// for a tail that is never coming, or it outlives the subscription unfinished.
@@ -435,7 +441,7 @@ impl Fill {
 	fn install(&mut self, head: Fill) {
 		let mut head = head;
 		match self {
-			Fill::Done | Fill::Failed { .. } => head.cancel(),
+			Fill::Done | Fill::Cancelled | Fill::Failed { .. } => head.cancel(),
 			Fill::Ended => head.release(),
 			_ => *self = head,
 		}
@@ -489,6 +495,15 @@ impl Fill {
 			Fill::Ended => *self = Fill::Ended,
 			Fill::Failed { key } => *self = Fill::Failed { key },
 			_ => {}
+		}
+	}
+
+	/// [`Self::cancel`] with the subscription itself, so its streams still arriving stop too.
+	/// A clean end stays [`Fill::Ended`], which already settled them.
+	fn stop(&mut self) {
+		self.cancel();
+		if !matches!(self, Fill::Ended) {
+			*self = Fill::Cancelled;
 		}
 	}
 }
@@ -1623,7 +1638,7 @@ impl Subscriber {
 		// coming. A publisher's clean end already published the head, so what is left was
 		// cut short by us or a failure: cancel it rather than drop the producer unfinished.
 		if let Ok(mut fill) = track.fill.write() {
-			fill.cancel();
+			fill.stop();
 		}
 		Some(track)
 	}
@@ -6577,7 +6592,7 @@ impl RecvGroup {
 		let passthrough: bool = !fill.read().outstanding();
 		let mut opening: track::Producer = track.clone();
 		let mut open: OpenGroup = OpenGroup::new(headless, timing.is_some());
-		let opened = wait!(Open => match track.poll_aborted(waiter) {
+		let opened = wait!(Open => match poll_gone(track, fill, waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => open.poll(waiter, stream, opening, fill, group, reading),
 		});
@@ -6959,7 +6974,8 @@ fn poll_claim_fill(
 		Poll::Pending => fill
 			.poll(waiter, |fill| match **fill {
 				Fill::Requested | Fill::Serving(_) | Fill::Active => Poll::Pending,
-				Fill::Ready { .. } | Fill::Done | Fill::Failed { .. } | Fill::Ended => Poll::Ready(()),
+				Fill::Ready { .. } | Fill::Done | Fill::Cancelled | Fill::Failed { .. } | Fill::Ended =>
+					Poll::Ready(()),
 			})
 			.map(|settled| match settled {
 				Ok(_) => Ok(()),
@@ -7201,7 +7217,7 @@ impl RecvFill {
 		// track does not close a group producer, since those lifecycles are independent.
 		let serving: track::Producer = track.clone();
 		let run: RunFill = RunFill::new(this.version, timing, multiple);
-		let res = wait!(Serve => match track.poll_aborted(waiter) {
+		let res = wait!(Serve => match poll_gone(track, fill, waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => run.poll(waiter, stream, serving),
 		});
@@ -7209,7 +7225,9 @@ impl RecvFill {
 		let head = match res.and_then(|head| head.settle(largest)) {
 			Ok(head) => head,
 			Err(err) => {
-				if let Ok(mut state) = fill.write() {
+				if let Ok(mut state) = fill.write()
+					&& !matches!(*state, Fill::Cancelled)
+				{
 					*state = Fill::failed(largest);
 				}
 				// As for a subgroup object: the track is malformed, not just this fill.
@@ -8845,11 +8863,24 @@ fn poll_settled(settle: &mut Settle, waiter: &kio::Waiter, fill: &kio::Producer<
 	settle.poll(waiter, |tail, _| filled && count > 0 && tail.streams() >= count)
 }
 
+/// Ready once a data stream's subscription is gone: its copy aborted, or we stopped reading it
+/// and left the copy to a rejoin.
+fn poll_gone(track: &track::Producer, fill: &kio::Producer<Fill>, waiter: &kio::Waiter) -> Poll<Error> {
+	if let Poll::Ready(err) = track.poll_aborted(waiter) {
+		return Poll::Ready(err);
+	}
+	fill.poll(waiter, |fill| match **fill {
+		Fill::Cancelled => Poll::Ready(()),
+		_ => Poll::Pending,
+	})
+	.map(|_| Error::Stream(crate::StreamError::Cancel))
+}
+
 /// Ready once a join's head is in the copy, or none is coming.
 fn poll_headed(fill: &kio::Producer<Fill>, waiter: &kio::Waiter) -> Poll<()> {
 	let headed = fill.poll(waiter, |fill| match **fill {
 		Fill::Requested | Fill::Serving(_) | Fill::Active => Poll::Pending,
-		Fill::Ready { .. } | Fill::Done | Fill::Failed { .. } | Fill::Ended => Poll::Ready(()),
+		Fill::Ready { .. } | Fill::Done | Fill::Cancelled | Fill::Failed { .. } | Fill::Ended => Poll::Ready(()),
 	});
 	match headed {
 		Poll::Pending => Poll::Pending,
@@ -8910,7 +8941,7 @@ impl Heading {
 		match *held.fill.read() {
 			Fill::Requested => Some(Head::Unnamed),
 			Fill::Serving(_) | Fill::Active => held.fill_largest.map(Head::Group),
-			Fill::Ready { .. } | Fill::Done | Fill::Failed { .. } | Fill::Ended => None,
+			Fill::Ready { .. } | Fill::Done | Fill::Cancelled | Fill::Failed { .. } | Fill::Ended => None,
 		}
 	}
 }
