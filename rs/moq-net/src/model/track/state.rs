@@ -2378,8 +2378,9 @@ impl TrackState {
 	/// A copy whose upstream answers joins reports the answer that placed it, given under a max
 	/// at least as wide: its upstream judged the groups, and those owed from there may not have
 	/// arrived yet. Any other copy starts no lower than where its upstream said its feed starts,
-	/// that wire's answer for the whole subscription, and skips a stale group only once every key
-	/// below it is given up for the reader, since a group still on its way there may be fresh.
+	/// that wire's answer for the whole subscription. It skips a stale group only once every key
+	/// below it is given up for the reader, since a group still on its way there may be fresh, and
+	/// so does a publisher whose handlers serve the history its cache lacks.
 	pub(super) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		if self.joins_answered() {
 			return placed;
@@ -2387,12 +2388,13 @@ impl TrackState {
 		let clamped = clamp_max_delay(budget, self.max_age_bound());
 		let edge = self.drift_edge(&Servable::ALL);
 		let received = self.data.upstream.anchors.received();
+		let owed = received || self.fills_fetches();
 		let mut from = match self.data.upstream.start {
 			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
 			_ => placed,
 		};
 		for (&key, _) in self.walked(from..) {
-			if received && !self.given_up_for(from..key, clamped) {
+			if owed && !self.given_up_for(from..key, clamped) {
 				break;
 			}
 			if !self.is_stale(key, &edge, budget) {

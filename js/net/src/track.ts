@@ -6096,9 +6096,10 @@ export class Subscriber {
 	// least as wide: its upstream judged the groups, and those owed from there may not have arrived
 	// yet. Any other copy starts no lower than where its upstream said its feed starts, that wire's
 	// answer for the whole subscription unless an update placed it afresh since (`vouch` keeps that
-	// answer, for what the copy vouches for), and skips a stale
-	// group only once every key below it is given up for the reader, since a group still on its way
-	// there may be fresh. Mirrors the Rust `TrackState::join_start`.
+	// answer, for what the copy vouches for). It skips a stale group only once every key below it is
+	// given up for the reader, since a group still on its way there may be fresh, and so does a
+	// publisher whose handlers serve the history its cache lacks. Mirrors the Rust
+	// `TrackState::join_start`.
 	#joinStart(placed: bigint, budget: number, vouch = false): bigint {
 		if (this.#resume) return this.#resume.joinStart(placed, budget, vouch);
 		const producer = this.#state.producer;
@@ -6106,6 +6107,7 @@ export class Subscriber {
 		const whole = this.#drift(WHOLE);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		const received = receivedCopy(producer);
+		const fills = ownPublisher(producer) && fillsOf(producer).serving;
 		const feed = received ? (vouch ? vouchedFeed(producer) : sourceStart(producer)) : undefined;
 		let from = typeof feed === "bigint" ? max(placed, feed) : placed;
 		const timeline = this.#state.timeline;
@@ -6113,11 +6115,35 @@ export class Subscriber {
 			const group = timeline[i];
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
-			if (received && !this.#state.drops.givenUp(from, group.start, budget)) break;
+			if ((received || fills) && !this.#state.drops.givenUp(from, group.start, budget)) break;
 			if (!this.#stale(group.start, drift)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
+	}
+
+	// The keys from a live join's `start` up that its publisher's handlers could serve, but that are
+	// past both `max`, the join's own max age, and this reader's budget: no fill is asked for them
+	// (see #pastBudget), so nothing else names them old.
+	#unasked(start: bigint, max: number): (Run & Hole)[] {
+		const producer = this.#state.producer;
+		if (this.#resume || !producer || !ownPublisher(producer) || !fillsOf(producer).serving) return [];
+		const drift = this.#drift();
+		const runs: (Run & Hole)[] = [];
+		const timeline = this.#state.timeline;
+		let from = start;
+		for (let i = lowerBound(timeline, start); i < timeline.length; i++) {
+			const group = timeline[i];
+			if (from < group.start) {
+				for (const run of this.#splitRun(from, group.start, drift)) {
+					const budget = Budget.uniform(Math.max(max, drift.budget.at(run.end - 1n))).clamped(drift.bound);
+					if (!this.#driftedAt(run.end - 1n, { ...drift, budget })) return runs;
+					runs.push({ ...run, ...staleHole(budget.widest()) });
+				}
+			}
+			from = group.end === undefined || group.end <= group.start ? group.start + 1n : group.end;
+		}
+		return runs;
 	}
 
 	// The first group held from `placed` up that `budget` milliseconds leave fresh, past every one
@@ -8411,6 +8437,7 @@ export class Subscriber {
 			return end === undefined ? undefined : min(end, cursor.end ?? end);
 		};
 		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
+		hooks.unasked = (subscriber, start, max) => subscriber.#unasked(start, max);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
 		hooks.nextSettledDrop = (subscriber, start, end) => subscriber.#nextSettledDrop(start, end);
 		hooks.servingStarts = (subscriber, from) => {

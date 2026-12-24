@@ -787,9 +787,10 @@ function retunedRange(current: WireRange, asked: WireRange): WireRange {
 interface Asked {
 	/**
 	 * It starts with a live join not yet placed, which starts at the history this hop vouches for
-	 * from where it is placed, whatever its max: delivery names the groups the max expired as old.
+	 * from where it is placed, whatever its max, in milliseconds: delivery names the groups the max
+	 * expired as old.
 	 */
-	joins: boolean;
+	joins: { max: number } | undefined;
 	/** It follows the live edge, starting with a live join or ending at none, so its answer waits until this hop knows the largest position. */
 	live: boolean;
 	/** It starts at the oldest group, which places it at group 0 on a track with none yet. */
@@ -804,7 +805,9 @@ interface Asked {
 function asked(range: WireRange): Asked {
 	const live = range.start?.live !== undefined || range.end === undefined;
 	const time = range.start?.time ?? (range.start?.joined === undefined ? range.start?.absolute : undefined);
-	return { joins: range.start?.live !== undefined, live, oldest: range.start === undefined, time };
+	const join = range.start?.live;
+	const joins = join && { max: typeof join.max === "number" ? join.max : NO_MAX_DELAY };
+	return { joins, live, oldest: range.start === undefined, time };
 }
 
 /**
@@ -2176,6 +2179,10 @@ export class Publisher {
 			}
 		};
 
+		// Lite-07: the live joins answered since the last fill probe. The history their max already
+		// expired is never asked for, so it is named old here, which a wider max then reaches again.
+		const joined: { start: bigint; max: number }[] = [];
+
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
 		// above it while it was held back. Before lite-07 the one start answers the subscription. On
 		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
@@ -2198,6 +2205,7 @@ export class Publisher {
 				const ask = unstarted.get(id);
 				unstarted.delete(id);
 				if (at !== undefined && ask && !history(ask)) lowerFrom(at);
+				if (at !== undefined && ask?.joins) joined.push({ start: at, max: ask.joins.max });
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2402,6 +2410,7 @@ export class Publisher {
 					}
 				}
 				unstarted.delete(id);
+				if (start !== undefined && ask.joins) joined.push({ start, max: ask.joins.max });
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
 			}
 			if (lowest < from) lowerFrom(lowest);
@@ -2856,6 +2865,22 @@ export class Publisher {
 					continue;
 				}
 				if (spannedOpen.size > 0 && armed) armed.add(spannedOpen);
+				// Last before the read below probes the fills, with no await between, so no key goes past
+				// its max in between unnamed.
+				const old: (Run & Hole)[] = [];
+				for (const { start, max } of joined) {
+					for (const run of hooks.unasked(track, start, max)) {
+						for (const gap of record?.untold(run.start, run.end) ?? []) {
+							record?.tell(gap.start, gap.end);
+							old.push({ ...run, ...gap });
+						}
+					}
+				}
+				if (old.length > 0) {
+					for (const run of old) if (!(await sendHole(run.start, run.end, run))) return false;
+					continue;
+				}
+				joined.length = 0;
 				if (answer.kind === "waiting") answer.first = undefined;
 				const recv = held
 					? ({ kind: "group", group: held.group } as const)

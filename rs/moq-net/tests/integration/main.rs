@@ -58,6 +58,7 @@ mod fetch_only;
 mod fetch_pipeline;
 mod finished_broadcast_mock;
 mod finished_copy_history;
+mod finished_history;
 mod finite_relay;
 mod flights;
 mod forgotten_skip;
