@@ -33,6 +33,8 @@
 			"!!c/moq/build",
 			"!!**/.worktrees",
 			"!!**/.claude/worktrees",
+			// Tests and agents keep scratch checkouts here, whose symlinks can lead out to /nix/store.
+			"!!**/.tmp",
 			"!rs/moq-mux/src/container/ts/test_data",
 			"!rs/moq-audio/src/decode/test_data/*.ts",
 			"!**/*.svg",
