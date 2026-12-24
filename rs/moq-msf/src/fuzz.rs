@@ -7,6 +7,7 @@
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::Catalog;
 
@@ -20,17 +21,21 @@ pub const TARGETS: &[(&str, Target)] = &[("msf", msf)];
 /// A catalog as a subscriber reads it, in either draft.
 ///
 /// A catalog that parses serializes to the newest draft, which parses back to the same catalog and
-/// serializes to the same text: a relay or player that rewrites a catalog never changes what it says.
+/// serializes to the same text: a relay or player that rewrites a catalog never changes what it says,
+/// except that `maxGroupDuration` rounds up to a whole millisecond.
 pub fn msf(data: &[u8]) -> bool {
 	let Ok(text) = std::str::from_utf8(data) else {
 		return false;
 	};
-	let Ok(catalog) = Catalog::<()>::from_str(text) else {
+	let Ok(mut catalog) = Catalog::<()>::from_str(text) else {
 		return false;
 	};
 	// Upgrading draft-00 can grow a catalog past the wire limit, which `to_json` refuses.
 	let json = serde_json::to_string(&catalog).unwrap_or_else(|err| panic!("{catalog:?} does not serialize: {err}"));
 	let again: Catalog<()> = serde_json::from_str(&json).expect("the serialized catalog parses");
+	for duration in catalog.tracks.iter_mut().filter_map(|t| t.max_group_duration.as_mut()) {
+		*duration = Duration::from_millis(duration.as_nanos().div_ceil(1_000_000) as u64);
+	}
 	assert_eq!(again, catalog, "{json}");
 	assert_eq!(serde_json::to_string(&again).expect("it serialized once"), json);
 	true
@@ -59,7 +64,8 @@ pub fn seeds() -> Vec<Seed> {
 		// draft-01: init data shared through the root list, and the non-standard timing members.
 		r#"{"version":"draft-01","initDataList":[{"id":"i0","type":"inline","data":"AAAAGGZ0eXA="}],"tracks":[
 			{"name":"v","namespace":"room/left","packaging":"cmaf","isLive":true,"role":"video",
-			 "initRef":"i0","maxGrpSapStartingType":1,"maxObjSapStartingType":2,"jitter":15.5,"delay":200},
+			 "initRef":"i0","maxGrpSapStartingType":1,"maxObjSapStartingType":2,"jitter":15.5,"delay":200,
+			 "maxGroupDuration":2000.5},
 			{"name":"w","packaging":"cmaf","isLive":true,"role":"video","initRef":"i0"}]}"#,
 		// MPEG-2 TS carriage and the timeline tracks.
 		r#"{"version":"draft-01","tracks":[
