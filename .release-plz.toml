@@ -5,3 +5,10 @@
 # merge gate.
 dependencies_update = false
 git_release_enable = false
+# TEMPORARY (2026-12-24, delete next release): release-plz records each crate's
+# release commit when it opens the release PR, but rebasing that PR mid-flight
+# orphans those commits. The `release` run then tries to tag ghost SHAs, 422s,
+# and aborts the publish partway. Disable git tags to unblock publishing; the
+# missing tags are recreated by hand at the release commit. Re-enable once
+# release-plz tagging tolerates rebased release PRs (follow-up issue).
+git_tag_enable = false
