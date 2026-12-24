@@ -119,7 +119,7 @@ Each label or tier reports session, wire, and routing counters:
 | `subscribers` | Gauge: connected sessions with an active stream or datagram subscription. |
 | `requests` | Admitted HTTP `/fetch` and `/announced` exchanges (never start or end a session). |
 | `sent_bytes` / `received_bytes` / `transmitted_bytes` | Acknowledged payload sent, payload received, and payload first put on the wire (delta of `wire_tx - transmitted_bytes` is transport overhead). |
-| `wire_tx` / `wire_rx` / `wire_lost` | Transport bytes sent, received, and declared lost by QUIC. |
+| `wire_tx` / `wire_rx` / `wire_lost` | Transport bytes sent, received, and declared lost by QUIC (or resent by an SRT export). |
 | `cwnd_blocked_us` / `pacing_blocked_us` | Microseconds writes waited on congestion window or pacer (omitted while zero). |
 | `credit_stalls` / `credit_stalled_us` | Episodes and microseconds writes blocked on peer connection flow-control credit (`MAX_DATA`). |
 | `credit_held_readers_us` / `credit_held_evicted_us` | Microseconds the receive window was held by lagging or evicted readers. |

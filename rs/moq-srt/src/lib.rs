@@ -63,6 +63,7 @@ mod dial;
 mod error;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
+mod health;
 mod passphrase;
 mod rate;
 mod server;

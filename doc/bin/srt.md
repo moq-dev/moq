@@ -30,4 +30,18 @@ moq --connect https://relay.example.com/anon --broadcast event.hang \
 - Each SRT ingest connection publishes under a fresh [identity](/concept/moq-lite#publisher-identities), replacing a stale connection cleanly. Use `--follow` and `--stitch` on `export srt` to follow publisher returns or replacements on the same connection.
 - An encoder that shuts its connection down finishes the broadcast; one that goes silent aborts it after SRT's 5 s idle timeout.
 
+## Link health
+
+Every 5 s, and once more as it ends, each connection logs an `SRT link` line, which tells a fault on the SRT leg from one further up the chain. Counts cover the line's `interval`:
+
+| Field | Meaning |
+| --- | --- |
+| `rtt` | Smoothed round trip, as the receiving end measures it (omitted until measured). |
+| `packets` | Media packets, each counted once however often it was sent. |
+| `lost` | An import counts the gaps it saw. An export counts what the player reported missing, which can name one packet more than once. |
+| `retransmitted` | Packets sent again to repair loss. |
+| `dropped` | Packets given up on as too late, each a hole in the output: raise the latency, or lower the bitrate to what the link carries. An export sees only what it gave up on itself, not what the player skipped. |
+| `buffer` | Media held: on an import, received and waiting for its release; on an export, sent or queued but not yet acknowledged. |
+| `latency` | The negotiated latency. An import's `buffer` well under it leaves little time for repairs, and an export's `buffer` nearing it means the player is falling behind. |
+
 Embed SRT in Rust with [`moq-srt`](https://docs.rs/moq-srt).

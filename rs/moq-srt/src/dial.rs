@@ -73,7 +73,7 @@ impl Client {
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
 		let encryption = export.encryption()?;
 		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
-		serve_subscribe(socket, export).await
+		serve_subscribe(socket, self.addr, export).await
 	}
 
 	/// Pull a remote MPEG-TS stream into the [`Import`]'s broadcast, published as its ingest
@@ -89,7 +89,7 @@ impl Client {
 			() = import.ingest.stop.stopped() => return Ok(()),
 			result = self.call(Mode::Request, encryption.as_ref()) => result?,
 		};
-		serve_publish(socket, import).await
+		serve_publish(socket, self.addr, import).await
 	}
 
 	/// Call the remote, encrypting with `encryption` when there is one.

@@ -38,6 +38,7 @@ use moq_net::origin;
 use moq_net::transport::Wire;
 use tokio::sync::watch;
 
+use crate::health::Health;
 use crate::rate::{self, Credit, Meter};
 use crate::srt::{Connection, Incoming, Listener};
 use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
@@ -236,20 +237,33 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 	}))
 }
 
-/// Run `serve`, which owns the socket and drops it, beside recording the socket's cumulative
-/// wire bytes from its `statistics` on `wire`, and return once both end: the reports end with
-/// the connection, so an embedder that drops its stats guard once this returns has every
-/// report counted. Dropping it early stops recording too.
-async fn settled<T>(statistics: watch::Receiver<SocketStatistics>, wire: Wire, serve: impl Future<Output = T>) -> T {
-	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire)).await;
+/// Run `serve`, which owns the socket and drops it, beside recording the socket's `statistics`
+/// on `wire` and `health`, and return once both end: the reports end with the connection, so an
+/// embedder that drops its stats guard once this returns has every report counted. Dropping it
+/// early stops recording too.
+async fn settled<T>(
+	statistics: watch::Receiver<SocketStatistics>,
+	wire: Wire,
+	health: Health,
+	serve: impl Future<Output = T>,
+) -> T {
+	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire, health)).await;
 	result
 }
 
-async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire: Wire) {
+/// Record each report's cumulative bytes on `wire`, and its link on `health`.
+///
+/// Each retransmission replaces a sent copy declared lost, by the peer's report or a timeout, so
+/// their bytes are the lost bytes. They stay part of the sent bytes whatever the peer reports, and
+/// zero on an import, which sends no media.
+async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire: Wire, mut health: Health) {
 	while let Some(stats) = reports.next().await {
 		wire.set_sent_bytes(srt_bytes(stats.tx_all_bytes, stats.tx_all_packets));
 		wire.set_received_bytes(srt_bytes(stats.rx_all_bytes, stats.rx_all_packets));
+		wire.set_lost_bytes(srt_bytes(stats.tx_retransmit_bytes, stats.tx_retransmit_data));
+		health.update(&stats);
 	}
+	health.finish();
 }
 
 /// An SRT server that yields each incoming connection's pending request as a
@@ -555,7 +569,7 @@ impl Published {
 		} = self;
 		let latency = socket.negotiated().latency();
 		tracing::info!(%peer, path = %import.broadcast, ?latency, encrypted, "SRT publish accepted");
-		serve_publish(socket, import).await
+		serve_publish(socket, peer, import).await
 	}
 }
 
@@ -665,7 +679,7 @@ impl Played {
 		} = self;
 		let send_latency = socket.negotiated().peer_latency();
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
-		serve_subscribe(socket, export).await
+		serve_subscribe(socket, peer, export).await
 	}
 }
 
@@ -771,6 +785,7 @@ pub struct Export<'a> {
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
+	/// Its lost bytes are those sent again to repair loss.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
@@ -839,11 +854,13 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 ///
 /// A failed ingest, past its cap, with media that won't demux, or whose publisher went silent, aborts the connection rather
 /// than draining it, so a publisher that keeps sending can't hold the verdict back.
-pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
+pub(crate) async fn serve_publish(mut socket: Connection, peer: SocketAddr, import: Import<'_>) -> Result<()> {
 	let path = import.broadcast.clone();
 	let linger = import.ingest.linger;
 	let stop = import.ingest.stop.clone();
-	settled(socket.statistics(), import.wire.clone(), async move {
+	let latency = socket.negotiated().latency();
+	let health = Health::new(peer, path.clone(), MediaDirection::Receive, latency);
+	settled(socket.statistics(), import.wire.clone(), health, async move {
 		let publisher = match ingest(&mut socket, import).await {
 			Ok(publisher) => publisher,
 			Err(err) => {
@@ -905,8 +922,9 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 }
 
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
-pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> Result<()> {
+pub(crate) async fn serve_subscribe(socket: Connection, peer: SocketAddr, export: Export<'_>) -> Result<()> {
 	let latency = socket.negotiated().peer_latency();
+	let health = Health::new(peer, export.broadcast.clone(), MediaDirection::Send, latency);
 	let statistics = socket.statistics();
 	let max_payload = socket.max_payload();
 	let credit = socket.credit();
@@ -914,6 +932,7 @@ pub(crate) async fn serve_subscribe(socket: Connection, export: Export<'_>) -> R
 	settled(
 		statistics,
 		export.wire.clone(),
+		health,
 		forward(export, latency, max_payload, credit, sender, closed),
 	)
 	.await
@@ -1040,6 +1059,8 @@ pub(crate) fn parse_stream_id(
 	Some((name, mode))
 }
 
+#[cfg(test)]
+mod link_test;
 #[cfg(test)]
 mod pull_test;
 #[cfg(test)]

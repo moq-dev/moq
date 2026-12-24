@@ -13,7 +13,7 @@ use crate::srt::{Network, SRT_PAYLOAD, Socket};
 const LATENCY: Duration = Duration::from_millis(100);
 /// One video frame every 40 ms, a group of 25 a second.
 const FRAME: Duration = Duration::from_millis(40);
-const GROUP: u64 = 25;
+pub(super) const GROUP: u64 = 25;
 const SPS: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde];
 const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
 
@@ -27,7 +27,7 @@ fn slice(index: u64, size: usize) -> Vec<u8> {
 
 /// Publish `frames` of H.264 as `live` on `origin` in real time, each as large as `size` says, with
 /// an AAC frame of 128 kb/s beside every one, then finish. A `mux_rate` has the export pad to it.
-async fn publish(origin: origin::Producer, frames: u64, size: impl Fn(u64) -> usize, mux_rate: Option<u64>) {
+pub(super) async fn publish(origin: origin::Producer, frames: u64, size: impl Fn(u64) -> usize, mux_rate: Option<u64>) {
 	use hang::catalog::{AAC, AudioConfig, Container, H264, PRIORITY, VideoConfig};
 	use moq_mux::catalog::hang::Wire;
 	use moq_mux::container::{Kind, Producer, ts};
@@ -255,7 +255,7 @@ fn within(cap: Cap, start: Instant, sent: &[(Instant, Bytes)]) -> u64 {
 	total
 }
 
-fn host(network: &kuic::sim::udp::Network, last: u8) -> crate::sim::Host {
+pub(super) fn host(network: &kuic::sim::udp::Network, last: u8) -> crate::sim::Host {
 	crate::sim::Host {
 		network: network.clone(),
 		bind: (std::net::Ipv4Addr::new(10, 0, 0, last), 9000).into(),

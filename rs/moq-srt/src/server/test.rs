@@ -274,6 +274,12 @@ fn report(packets: u64, payload: u64) -> SocketStatistics {
 	stats
 }
 
+/// The link health of a connection no test here reads the log of.
+fn health(media: MediaDirection) -> Health {
+	let peer = "127.0.0.1:9000".parse().unwrap();
+	Health::new(peer, moq_net::Path::from_static("live"), media, DEFAULT_LATENCY)
+}
+
 /// Each report replaces the last, a count short of its own headers never underflows, and the
 /// final report stays after the stream ends.
 #[tokio::test]
@@ -282,13 +288,27 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	let mut short = SocketStatistics::default();
 	short.tx_all_bytes = 10;
 	short.tx_all_packets = 1;
-	record(futures::stream::iter([report(2, 1316), short]), wire.clone()).await;
+	record(
+		futures::stream::iter([report(2, 1316), short]),
+		wire.clone(),
+		health(MediaDirection::Send),
+	)
+	.await;
 	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
 
-	record(futures::stream::iter([report(2, 1316), report(3, 1316)]), wire.clone()).await;
+	let mut last = report(3, 1316);
+	last.tx_retransmit_data = 1;
+	last.tx_retransmit_bytes = 1316 + 44;
+	record(
+		futures::stream::iter([report(2, 1316), last]),
+		wire.clone(),
+		health(MediaDirection::Send),
+	)
+	.await;
 	// 16 bytes of SRT header per packet, and nothing of IP or UDP.
 	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
+	assert_eq!(wire.lost_bytes(), 1316 + 16);
 }
 
 /// A serve that ends before its connection's last report still returns only once that report
@@ -302,7 +322,10 @@ async fn settled_waits_for_the_last_report() {
 		tokio::task::yield_now().await;
 		reporter.send_replace(report(3, 1316));
 	});
-	assert_eq!(settled(statistics, wire.clone(), async { 7 }).await, 7);
+	assert_eq!(
+		settled(statistics, wire.clone(), health(MediaDirection::Send), async { 7 }).await,
+		7
+	);
 	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
 }
 
@@ -333,8 +356,16 @@ async fn wire_covers_the_payload_a_connection_carried() {
 
 	let (sent, received) = (Wire::new(), Wire::new());
 	let tracking = [
-		tokio::spawn(record(reports(sender.statistics()), sent.clone())),
-		tokio::spawn(record(reports(receiver.statistics()), received.clone())),
+		tokio::spawn(record(
+			reports(sender.statistics()),
+			sent.clone(),
+			health(MediaDirection::Send),
+		)),
+		tokio::spawn(record(
+			reports(receiver.statistics()),
+			received.clone(),
+			health(MediaDirection::Receive),
+		)),
 	];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
