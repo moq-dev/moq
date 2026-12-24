@@ -460,9 +460,9 @@ async fn a_whep_viewer_joining_after_the_catalog_ends_plays_the_rest() {
 }
 
 /// A viewer re-offering from the address its abandoned session still holds plays on its
-/// new session: the new session's ICE confirms the path, so the address moves to it. Its
-/// first DTLS flight, which can beat that confirm, reaches the new session, so it plays
-/// without resending its ClientHello.
+/// new session: its answer to the new session's check proves the address, which moves once ICE
+/// connects there. A first DTLS flight between the two reaches the new session, so it plays without
+/// resending its ClientHello.
 #[tokio::test]
 async fn a_reoffer_from_the_same_address_plays() {
 	kio::clock::host_time(); // real sockets

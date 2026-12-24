@@ -207,7 +207,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register()?;
+	let (creds, inbound, registration) = mux.register(password.clone())?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
 		.enable_raw_packets(raw_packets)

@@ -120,11 +120,13 @@ fn transmit(data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> kuic_sock::
 	}
 }
 
-/// A routed datagram. Only authenticated checks can teach the agent a return path.
+/// A routed datagram.
 pub struct Packet {
 	pub data: Vec<u8>,
 	pub src: SocketAddr,
 	pub dst_ip: Option<IpAddr>,
+	/// The mux found the peer's signature on it, a binding request or a successful answer to
+	/// a check. Only such a datagram teaches the agent a return path.
 	pub signed: bool,
 	/// Another session also received this datagram and counted its bytes.
 	pub copy: bool,
@@ -297,8 +299,8 @@ impl Socket {
 pub struct Inbound {
 	/// Ends once every sender is dropped, which ends the agent.
 	pub packets: mpsc::Receiver<Packet>,
-	/// Where a shared socket routes them, which the agent confirms the path its ICE
-	/// connected on with. `None` for a socket the agent owns.
+	/// Where a shared socket routes them, which the agent tells of its checks and its ICE
+	/// connecting. `None` for a socket the agent owns.
 	pub(crate) route: Option<crate::server::Route>,
 	/// Receives the error that ended `packets` early. `None` for a shared socket,
 	/// whose routes end only when the session or the server does.

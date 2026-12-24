@@ -67,7 +67,6 @@ async fn a_handshake_giving_up_before_ice_connects_is_a_timeout() {
 	agent.driver.phase = Phase::Establishing {
 		started: held,
 		closing: false,
-		answered: None,
 	};
 
 	let err = loop {
@@ -235,12 +234,12 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(to_family(v4, false), v4);
 }
 
-/// The mux fans out answers and DTLS during a re-offer, even for the connected holder's
-/// consent checks. Only the agent that sent the check counts the reply, and only the
-/// holder counts DTLS.
+/// An answer reaches and counts on the agent that sent the check. DTLS reaches both the
+/// holder and a session that proved the address during a re-offer, and counts on the holder.
 #[tokio::test]
 async fn a_shared_datagram_counts_once() {
 	use moq_net::stats;
+	use str0m::ice::TransId;
 
 	let server = crate::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
 		.await
@@ -250,7 +249,7 @@ async fn a_shared_datagram_counts_once() {
 	let addr = peer.local_addr().unwrap();
 	let registry = stats::Registry::new(stats::Config::new());
 	let register = |label: &'static str| {
-		let (creds, inbound, registration) = mux.register().unwrap();
+		let (creds, inbound, registration) = mux.register(Some("pass".into())).unwrap();
 		let stats = registry
 			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
 			.session(stats::SessionInfo::new(moq_net::Path::empty()));
@@ -263,7 +262,7 @@ async fn a_shared_datagram_counts_once() {
 		(Agent::new(rtc, socket).unwrap(), creds, registration)
 	};
 	let (mut holder, first, _a) = register("a");
-	let (mut claimant, second, _b) = register("b");
+	let (mut reoffer, second, _b) = register("b");
 	let encode = |message: StunMessage<'_>, password: &str| {
 		let mut buf = vec![0; 1024];
 		let hmac = rind_str0m::default_provider().sha1_hmac_provider;
@@ -275,7 +274,7 @@ async fn a_shared_datagram_counts_once() {
 		buf.truncate(len);
 		buf
 	};
-	for (agent, creds) in [(&mut holder, &first), (&mut claimant, &second)] {
+	for (agent, creds) in [(&mut holder, &first), (&mut reoffer, &second)] {
 		let name = format!("{}:peer", creds.ufrag);
 		let request = StunMessage::binding_request(&name, TransId::new(), true, 0, 1, false);
 		peer.send_to(&encode(request, &creds.pass), mux.local_addr())
@@ -302,38 +301,43 @@ async fn a_shared_datagram_counts_once() {
 	holder.receive(packet);
 	assert_eq!(registry.snapshot().sessions()[0].1.wire_rx, keepalive.len() as u64);
 
-	let id = TransId::new();
-	let check = encode(
-		StunMessage::binding_request("peer:local", id, true, 0, 1, false),
-		"pass",
-	);
+	// Each agent's check is answered on its own.
 	holder.socket.sender.udp().writable().await.unwrap();
-	holder.send(&check, addr, None);
-	let mut buf = [0; 1024];
-	let len = peer.recv(&mut buf).await.unwrap();
-	assert_eq!(len, check.len());
-	let answer = encode(StunMessage::binding_reply(id, mux.local_addr()), "pass");
-	peer.send_to(&answer, mux.local_addr()).await.unwrap();
-	for agent in [&mut holder, &mut claimant] {
+	let (mut check, mut answer) = (Vec::new(), Vec::new());
+	for agent in [&mut holder, &mut reoffer] {
+		let id = TransId::new();
+		let request = StunMessage::binding_request("peer:local", id, true, 0, 1, false);
+		check = encode(request, "pass");
+		agent.send(&check, addr, None);
+		let mut buf = [0; 1024];
+		let len = peer.recv(&mut buf).await.unwrap();
+		assert_eq!(buf[..len], check);
+		answer = encode(StunMessage::binding_reply(id, mux.local_addr()), "pass");
+		peer.send_to(&answer, mux.local_addr()).await.unwrap();
 		let packet = agent.socket.packets.recv().await.unwrap();
 		assert_eq!(packet.data, answer);
+		assert!(packet.signed);
 		agent.receive(packet);
 	}
-	// DTLS reaches the claimant too, but counts once.
+	// DTLS reaches the new session too, but counts once. It is the next datagram for both, so
+	// neither got the other's answer.
 	let dtls = [22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 	peer.send_to(&dtls, mux.local_addr()).await.unwrap();
-	for agent in [&mut holder, &mut claimant] {
+	for agent in [&mut holder, &mut reoffer] {
 		let packet = agent.socket.packets.recv().await.unwrap();
 		assert_eq!(packet.data, dtls);
 		agent.receive(packet);
 	}
-	drop((holder, claimant));
+	drop((holder, reoffer));
 	let rows = registry.snapshot().sessions();
 	assert_eq!(
 		(rows[0].1.wire_tx, rows[0].1.wire_rx),
-		(len as u64, (keepalive.len() + answer.len() + dtls.len()) as u64)
+		(check.len() as u64, (keepalive.len() + answer.len() + dtls.len()) as u64)
 	);
-	assert_eq!((rows[1].1.wire_tx, rows[1].1.wire_rx), (0, 0));
+	assert_eq!(
+		(rows[1].1.wire_tx, rows[1].1.wire_rx),
+		(check.len() as u64, answer.len() as u64)
+	);
 }
 
 impl Agent {
@@ -421,7 +425,6 @@ async fn a_queued_socket_error_wins_over_the_establishment_deadline() {
 	agent.driver.phase = Phase::Establishing {
 		started: Instant::now().checked_sub(ESTABLISH_TIMEOUT).unwrap(),
 		closing: false,
-		answered: None,
 	};
 
 	// A full queue of noise, so the error sits behind every slot.

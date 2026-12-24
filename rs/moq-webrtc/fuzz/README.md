@@ -40,9 +40,13 @@ str0m raises into the gateway's ingest, which is the code moq-webrtc owns there.
   answer wherever it reads the whole offer. A rejected section echoes the offered protocol
   (RFC 8829 section 5.3.1), which str0m need not read.
 - `stun`: steps of datagrams, signed or not, from sources sessions contend for, interleaved
-  with sessions ending and connecting. A verified request was signed by the named session's
-  peer, one a live session's peer signed reaches it, a datagram nobody signed moves no
-  address, and the registry's indexes agree after every step.
+  with sessions sending checks, connecting, and ending, and with time passing. A verified request
+  was signed by the named session's peer, and one a live session's peer signed reaches it. An
+  answer reaches only the session whose check it answers, until its peer signed one. A session
+  holds only an address that nobody held when its peer signed a request from there, or one that
+  answered its check with its peer's signature. No request costs a session an address that it
+  proved, and only a newer session's proof, or one given after the last went stale, does. The
+  registry's indexes agree after every step.
 - `rtp`: steps of lines opening, depacketized frames, sender reports, and gaps, as str0m
   raises them on an ingest session, under a manual clock. Beyond "does not panic", the heap stays within
   `moq_mux::fuzz::run`'s bound.

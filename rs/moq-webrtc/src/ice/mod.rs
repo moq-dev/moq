@@ -32,13 +32,8 @@ pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str
 	}
 }
 
-#[cfg(test)]
-pub(crate) use agent::Driver;
 pub(crate) use agent::{Agent, Error, SocketError, canonical};
+pub(crate) use answer::Answer;
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) use answer::ffmpeg_reply;
 pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};
-
-/// Only answers to connectivity checks can belong to a pending claimant.
-/// A Binding Indication is a keepalive for the current address holder.
-pub(crate) fn binding_response(message: &str0m::ice::StunMessage<'_>) -> bool {
-	message.is_successful_binding_response() || message.is_failed_binding_response()
-}
