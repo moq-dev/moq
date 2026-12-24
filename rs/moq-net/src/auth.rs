@@ -163,6 +163,8 @@ struct Attached {
 	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
 	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
 	issued: Map<u64, Grant>,
+	/// What the link the session runs over grants the peer, in place of the handle's limit.
+	linked: Option<Grant>,
 	/// The limit and every issued grant.
 	scoped: tally::Tally,
 	#[cfg(feature = "_relay")]
@@ -299,6 +301,7 @@ impl Attached {
 			granted: tally::Tally::default(),
 			replied: false,
 			issued: Map::default(),
+			linked: None,
 			scoped: tally::Tally::default(),
 			#[cfg(feature = "_relay")]
 			changes: None,
@@ -450,6 +453,12 @@ impl State {
 			.rev()
 			.find(|(_, link)| link.closed.is_none())
 			.map(|(&id, link)| (id, link))
+	}
+
+	/// What session `id` holds the peer to: its link's grant, or else the handle's limit.
+	fn limit(&self, id: u64) -> Option<&Grant> {
+		let linked = self.links.get(&id).and_then(|link| link.linked.as_ref());
+		linked.or(self.limit.as_ref())
 	}
 
 	/// Record a session's answer to token `id`: an acceptance settles [`Credential::answered`],
@@ -731,7 +740,8 @@ impl Handle {
 	}
 
 	/// Authorize the peer's connection credential for `grant` on every session of this
-	/// handle, in the session's own paths. Calling it again re-authorizes, narrower or
+	/// handle, in the session's own paths. A session over a [link](crate::link) is held to
+	/// what its link grants instead. Calling it again re-authorizes, narrower or
 	/// wider, replacing the last grant. The session's origin handles still bound it, so it
 	/// never grants more than they allow.
 	///
@@ -760,7 +770,7 @@ impl Handle {
 			return;
 		}
 		let before = state.limit.replace(grant.clone());
-		for link in state.links.values_mut() {
+		for link in state.links.values_mut().filter(|link| link.linked.is_none()) {
 			link.epoch += 1;
 			let changed = link.scoped.replace(before.as_ref(), Some(grant));
 			link.rescope(true, changed);
@@ -980,6 +990,22 @@ impl Link {
 
 	fn state(&self) -> &kio::Shared<State> {
 		&self.attached.handle.state
+	}
+
+	/// Hold the peer to what the link this session runs over grants it, whatever the handle
+	/// authorizes. Its other sessions run over links of their own, or none.
+	pub(crate) fn authorize(&self, grant: &Grant) {
+		self.with_state(|state, id| {
+			let link = attached(&mut state.links, id);
+			let linked = link.linked.replace(grant.clone());
+			let before = linked.as_ref().or(state.limit.as_ref());
+			if before == Some(grant) {
+				return;
+			}
+			link.epoch += 1;
+			let changed = link.scoped.replace(before, Some(grant));
+			link.rescope(true, changed);
+		});
 	}
 
 	pub(crate) fn id(&self) -> u64 {
@@ -1684,7 +1710,7 @@ impl Link {
 	pub(crate) fn poll_limit(&self, epoch: &mut u64, waiter: &kio::Waiter) -> Poll<Option<Grant>> {
 		let state = ready_or!(self.poll_epoch(*epoch, waiter));
 		*epoch = state.links[&self.id()].epoch;
-		Poll::Ready(state.limit.clone())
+		Poll::Ready(state.limit(self.id()).cloned())
 	}
 
 	fn poll_epoch(&self, seen: u64, waiter: &kio::Waiter) -> Poll<kio::Mut<'_, State>> {
@@ -2291,7 +2317,7 @@ impl Scoped {
 			}
 			None => forget(link, self.id),
 		};
-		link.rescope(state.limit.is_some(), changed);
+		link.rescope(link.limited, changed);
 	}
 
 	/// Whether a newer request-carried token's grant replaced this one's.
@@ -3329,7 +3355,7 @@ impl DefaultGrant {
 		// The limit is not kept: this lives as long as the session, and a grant is large.
 		let limit = match changed {
 			Some(limit) => limit,
-			None if self.sent.is_none() => self.handle.state().read().limit.clone(),
+			None if self.sent.is_none() => self.handle.state().read().limit(self.handle.id()).cloned(),
 			None => return Poll::Pending,
 		};
 		let grant = match &limit {

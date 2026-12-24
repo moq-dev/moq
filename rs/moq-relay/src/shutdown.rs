@@ -727,9 +727,9 @@ impl Serving {
 	/// would rank the other relay's routes as draining here too, level with those of the
 	/// peers leaving, when this relay's readers are to move onto them.
 	#[cfg(target_os = "linux")]
-	pub(crate) async fn drain_beside(&self, session: &moq_net::Session) {
+	pub(crate) async fn drain_beside(&self, session: &Session) {
 		let (deadline, _draining) = self.start_drain();
-		self.shutdown.close_idle(&session.clone().into(), deadline).await;
+		self.shutdown.close_idle(session, deadline).await;
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.

@@ -109,7 +109,7 @@ With [`[kixel]`](/bin/relay/config#kixel) enabled (experimental, off by default)
 - A Rust client gets one with [`moq_tokio::Client::with_link`](https://docs.rs/moq-tokio), or `Client::link` for tunnels alone, and opens them with [`kixel_net::stream`](https://docs.rs/kixel-net). A relay embedded in an application opens and accepts its own through `Cluster::tunnels`.
 - The first relay tells whoever accepts what its auth server said of the dialer ([connection metadata](/bin/relay/auth#connection-metadata)), and later relays pass it on. Every relay on the way is believed, so treat it as their report, not as proof.
 - A peer's new token is presented on its live connection. A new cost, priority, or address replaces the connection once the new one serves, and tunnels open on the old one get the usual drain grace to end. Removing the peer's entry, or changing what it may exchange, ends them at once. An unscoped `connect` entry may carry them everywhere. A [scoped](#peer-scope) one carries none until `dial` or `accept` names where. Name `dial` only for a peer whose word you take on who is dialing.
-- The link between an old and a new relay across a [handoff](/bin/relay/config#handoff) carries no tunnels. A client that stays on the old relay cannot open new ones through peers that moved to the new one.
+- Across a [handoff](/bin/relay/config#handoff) where the old and the new relay both enable `[kixel]`, tunnels cross the link between them, so a client that stays on the old relay still reaches peers that moved to the new one, and they it. Otherwise that link carries MoQ alone.
 - A connection's bytes in [`/sessions`](/bin/relay/http#get-sessions) include its tunnels, but per-broadcast stats do not count them.
 
 ## Dynamic peer lists

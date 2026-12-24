@@ -192,7 +192,7 @@ impl Rights {
 	pub fn new(link: Arc<dyn Link>, auth: crate::auth::Link, setup: crate::auth::Credential) -> Self {
 		// Before the link decides, the peer may do nothing.
 		let issued = Grant::default();
-		auth.handle().authorize(&issued);
+		auth.authorize(&issued);
 		Self {
 			link,
 			auth,
@@ -205,7 +205,7 @@ impl Rights {
 		// Held across both, so no older grant is applied over a newer.
 		let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
 		while let Poll::Ready(Ok(grant)) = self.link.poll_issued(waiter, &applied.issued) {
-			self.auth.handle().authorize(&grant);
+			self.auth.authorize(&grant);
 			applied.issued = grant;
 		}
 		// The union of every token's, which the link's own credential stands for.

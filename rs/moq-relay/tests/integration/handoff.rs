@@ -8,11 +8,16 @@
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::FutureExt;
+use kixel_net::{
+	stream::{Acceptor, Claim, Dial, Dialed, Error, Metadata, RecvStream, RefuseCode, SendStream},
+	transport::poll::{RecvStream as _, SendStream as _},
+};
 use moq_net::stats::{Presence, Registry, Tier};
 use moq_relay::{Config, Relay};
 
-use crate::certificate;
+use crate::{certificate, tunnels::End};
 
 /// Out of reach of any test: a stall on a loaded host must not end a session or a
 /// drain the test expects to outlast it. Each wait below follows an event instead of
@@ -314,13 +319,16 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	next_running.await.unwrap().unwrap();
 }
 
-/// Admit every session to everything, a dial of the root as a cluster peer's.
+/// Admit every session to everything, a dial of the root as a cluster peer's. A client's
+/// tunnels say the path it asked for.
 fn admit(relay: &mut Relay) {
 	let mut admissions = relay.admissions().expect("embedded auth");
 	tokio::spawn(async move {
 		let mut leases = Vec::new();
 		while let Some(admission) = admissions.next().await {
 			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			(grant.dial, grant.accept) = (moq_auth::Prefix::all().into(), moq_auth::Prefix::all().into());
+			grant.metadata.insert("path".into(), admission.request.path.clone());
 			grant.root = Some(String::new());
 			if admission.request.path == "/" {
 				grant.link = Some(moq_auth::Link::Peer);
@@ -384,6 +392,62 @@ impl Feed {
 	}
 }
 
+fn claim(path: &str) -> Claim {
+	Claim::new(kixel_net::Path::new(path).unwrap())
+}
+
+/// Both ends of an open tunnel.
+struct Tunnel {
+	/// The dialer's end, then the acceptor's.
+	ends: [(SendStream, RecvStream); 2],
+	/// What the acceptor was told of who dialed.
+	metadata: Metadata,
+}
+
+impl Tunnel {
+	/// Open one to `accepts` with `dial`, once the claim there gets here.
+	async fn open(dial: impl AsyncFn(Dial) -> Result<Dialed, Error>, accepts: &Acceptor) -> Self {
+		let mut dialed = loop {
+			match dial(Dial::new(accepts.claim().prefix.clone())).await {
+				Ok(dialed) => break dialed,
+				// Claims have no other notification, so this polls as `serving` does.
+				Err(Error::Refused(RefuseCode::UNROUTABLE)) => kio::clock::sleep(Duration::from_millis(5)).await,
+				Err(err) => panic!("dial failed: {err}"),
+			}
+		};
+		let incoming = accepts.accept().await;
+		let metadata = incoming.metadata().clone();
+		let far = incoming.accept();
+		let recv = dialed.answer.accepted().await.unwrap();
+		let mut tunnel = Self {
+			ends: [(dialed.send, recv), far],
+			metadata,
+		};
+		tunnel.talks().await;
+		tunnel
+	}
+
+	/// Send a word each way.
+	async fn talks(&mut self) {
+		let [near, far] = &mut self.ends;
+		for (send, recv) in [(&mut near.0, &mut far.1), (&mut far.0, &mut near.1)] {
+			send.write_buf(&mut Bytes::from_static(b"word")).await.unwrap();
+			let heard = recv.read_chunk(usize::MAX).await.unwrap();
+			assert_eq!(heard.as_deref(), Some(b"word".as_ref()));
+		}
+	}
+
+	/// End both ways.
+	async fn finishes(mut self) {
+		for (send, _) in &mut self.ends {
+			send.finish().unwrap();
+		}
+		for (_, recv) in &mut self.ends {
+			assert!(recv.read_chunk(usize::MAX).await.unwrap().is_none());
+		}
+	}
+}
+
 /// Read the node's stats on `origin` for as long as any relay publishes them, as a
 /// collector does, reporting each broadcast it reads a frame of.
 fn collect(
@@ -407,14 +471,39 @@ fn collect(
 
 #[tokio::test]
 async fn sessions_that_stay_on_the_old_relay_keep_the_cluster() {
-	keeps_the_cluster(Backend::Tokio).await;
+	keeps_the_cluster(Backend::Tokio, [false, false]).await;
+}
+
+#[tokio::test]
+async fn tunnels_that_stay_on_the_old_relay_keep_the_cluster() {
+	keeps_the_cluster(Backend::Tokio, [true, true]).await;
+}
+
+/// An upgrade that turns tunnels on hands off to a link without them.
+#[tokio::test]
+async fn sessions_keep_the_cluster_as_tunnels_turn_on() {
+	keeps_the_cluster(Backend::Tokio, [false, true]).await;
+}
+
+/// As does one that turns them off.
+#[tokio::test]
+async fn sessions_keep_the_cluster_as_tunnels_turn_off() {
+	keeps_the_cluster(Backend::Tokio, [true, false]).await;
 }
 
 #[cfg(uring)]
 #[tokio::test]
 async fn sessions_that_stay_on_an_io_uring_relay_keep_the_cluster() {
 	if crate::runtime_uring::supported() {
-		keeps_the_cluster(Backend::Uring).await;
+		keeps_the_cluster(Backend::Uring, [false, false]).await;
+	}
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn tunnels_that_stay_on_an_io_uring_relay_keep_the_cluster() {
+	if crate::runtime_uring::supported() {
+		keeps_the_cluster(Backend::Uring, [true, true]).await;
 	}
 }
 
@@ -423,19 +512,26 @@ async fn sessions_that_stay_on_an_io_uring_relay_keep_the_cluster() {
 /// peer them: the broadcasts read before the handoff and those announced after it. Only
 /// they hold the old relay's drain, which ends once they leave, whatever a collector of
 /// the node's stats still reads.
-async fn keeps_the_cluster(backend: Backend) {
+///
+/// `kixel` is whether the old and the new relay take tunnels. Where both do, so does a client
+/// that stays, both ways, and one of the old relay's own then holds the drain by itself.
+async fn keeps_the_cluster(backend: Backend, kixel: [bool; 2]) {
 	kio::clock::host_time(); // real relays on real sockets
 	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
-	let config = || {
+	let config = |kixel| {
 		let mut config = config(dir.path(), &cert, &key, backend);
 		config.auth.public.clear();
+		config.kixel.enabled = kixel;
 		config
 	};
+	let [on_old, on_new] = kixel;
+	let tunnels = on_old && on_new;
 
-	let mut old = Relay::load(config()).await.unwrap().with_signals(false);
+	let mut old = Relay::load(config(on_old)).await.unwrap().with_signals(false);
 	admit(&mut old);
+	let old_tunnels = old.cluster().tunnels().cloned();
 	let addr = old.quic_addr().unwrap();
 	let old_id = old.cluster().id();
 	let old_stats = old.cluster().stats.clone();
@@ -455,8 +551,13 @@ async fn keeps_the_cluster(backend: Backend) {
 	config_peer.connect.backoff.healthy = Some(Duration::from_millis(1).into());
 	config_peer.connect.goaway.handover = Some(Duration::from_millis(200).into());
 	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
+	config_peer.kixel.enabled = on_old || on_new;
+	if config_peer.kixel.enabled {
+		config_peer.kixel.metadata.insert("service".into(), "peer".into());
+	}
 	let mut peer = Relay::load(config_peer).await.unwrap().with_signals(false);
 	admit(&mut peer);
+	let peer_tunnels = peer.cluster().tunnels().cloned();
 	let peer_origin = peer.cluster().origin.clone();
 	let peer_trigger = peer.shutdown_trigger().clone();
 	let peer_running = tokio::spawn(peer.run());
@@ -473,8 +574,13 @@ async fn keeps_the_cluster(backend: Backend) {
 		.recv()
 		.await
 		.expect("the collector reads the old relay's stats");
+	let staying = match tunnels {
+		true => Some(End::link(&dial().init(quic()).unwrap(), url.parse().unwrap()).await),
+		false => None,
+	};
+	let clients = 2 + u64::from(tunnels);
 
-	let mut new = Relay::load(config()).await.unwrap().with_signals(false);
+	let mut new = Relay::load(config(on_new)).await.unwrap().with_signals(false);
 	admit(&mut new);
 	assert_eq!(new.quic_addr(), Some(addr));
 	// A relay never uses a route that names its own ID, so one shared across the handoff
@@ -492,18 +598,41 @@ async fn keeps_the_cluster(backend: Backend) {
 	while presence_in(&old_stats, &Tier::new(moq_net::Path::from_static(PEER))).sessions_ended == 0 {
 		kio::clock::sleep(Duration::from_millis(5)).await;
 	}
-	assert_eq!(active(&old_stats), 2, "a client left the old relay");
+	assert_eq!(active(&old_stats), clients, "a client left the old relay");
 
 	outward.reads().await;
 	inward.reads().await;
 	let later = Feed::start("later/outward", &published, &peer_origin).await;
 	let after = Feed::start("later/inward", &peer_origin, &subscribed).await;
-	assert_eq!(active(&old_stats), 2, "a client left the old relay");
+	// The client's tunnels to the moved peer and back, and one of the old relay's own.
+	let mut held = None;
+	if let (Some(client), Some(old), Some(peer)) = (&staying, &old_tunnels, &peer_tunnels) {
+		let accepts = peer.accept(claim("svc/peer")).unwrap();
+		let outward = Tunnel::open(async |dial| client.switch.dial(&dial).await, &accepts).await;
+		assert_eq!(outward.metadata.get("path"), Some("/client"));
+		let accepts = client.switch.accept(claim("svc/client")).unwrap();
+		let inward = Tunnel::open(async |dial| peer.dial(dial).await, &accepts).await;
+		assert_eq!(inward.metadata.get("service"), Some("peer"));
+		tokio::join!(outward.finishes(), inward.finishes());
+
+		let accepts = old.accept(claim("svc/old")).unwrap();
+		held = Some(Tunnel::open(async |dial| peer.dial(dial).await, &accepts).await);
+	}
+	assert_eq!(active(&old_stats), clients, "a client left the old relay");
 	assert!(!old_running.is_finished(), "the old relay exited under its clients");
 
 	// The feeds first, so nothing they leave behind is what ends the drain.
 	drop((outward, inward, later, after));
-	drop((publisher, subscriber));
+	drop((publisher, subscriber, staying));
+	if let Some(mut held) = held {
+		// The last client leaves, and the tunnel alone keeps the link.
+		serving(&old_stats, 0).await;
+		for _ in 0..100 {
+			held.talks().await;
+		}
+		assert!(!old_running.is_finished(), "the old relay exited under a tunnel");
+		held.finishes().await;
+	}
 	old_running.await.unwrap().unwrap();
 	assert_eq!(old_drain.drained().await.forced, 0, "the drain cut a session off");
 	collected

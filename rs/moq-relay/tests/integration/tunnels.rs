@@ -91,9 +91,9 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 }
 
 /// One end of a link to the relay.
-struct End {
+pub(crate) struct End {
 	link: moq_tokio::link::Link,
-	switch: Switch,
+	pub(crate) switch: Switch,
 	port: Port,
 }
 
@@ -101,7 +101,11 @@ impl End {
 	async fn new(url: &Url, path: &str) -> Self {
 		let mut url = url.clone();
 		url.set_path(path);
-		let dialed = within(crate::client().link(url.clone(), Default::default())).await;
+		Self::link(&crate::client(), url).await
+	}
+
+	pub(crate) async fn link(client: &moq_tokio::Client, url: Url) -> Self {
+		let dialed = within(client.link(url.clone(), Default::default())).await;
 		let dialed = dialed.unwrap_or_else(|err| panic!("{url}: {err}"));
 		let (switch, timers) = Switch::new(None, kio::clock::now());
 		tokio::spawn(timers.run());

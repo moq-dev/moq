@@ -24,7 +24,6 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 
 ## Required
 
-- [Carry kixel tunnels over the handoff link](/quest/0.22.x/kixel-net/handoff-tunnels.md) - avoids exposing `[handoff]` users to the tunnel-drop gap when `[kixel]` defaults to on
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - ensures Rust and JS `@moq/net` / `@kixel/net` interop before promoting defaults
 
 ## Closes

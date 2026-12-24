@@ -566,6 +566,36 @@ fn a_draining_session_takes_no_new_token() {
 	));
 }
 
+/// What a link grants its peer binds the session over it alone, not the one it replaces nor the
+/// next, and no later limit on the handle widens it.
+#[test]
+fn a_links_grant_binds_its_own_session() {
+	let allows = |link: &Link| link.within_limit(Direction::Publish, "room");
+	let drain = |link: &Link| {
+		let (goaway, _protocol) = crate::goaway::Handle::new(false);
+		goaway.send(crate::goaway::Goaway::new()).unwrap();
+		link.drain_with(std::sync::Arc::new(goaway));
+	};
+	let handle = Handle::new();
+	let replaced = Link::attach(&handle, true, false).unwrap();
+	replaced.authorize(&Grant::moq());
+	drain(&replaced);
+
+	// The next link has yet to decide.
+	let linked = Link::attach(&handle, true, false).unwrap();
+	linked.authorize(&Grant::default());
+	assert!(allows(&replaced) && !allows(&linked));
+	handle.authorize(&Grant::moq());
+	assert!(!allows(&linked));
+	linked.authorize(&Grant::moq());
+	assert!(allows(&linked));
+	drain(&linked);
+
+	let plain = Link::attach(&handle, true, false).unwrap();
+	handle.authorize(&Grant::default());
+	assert!(allows(&replaced) && allows(&linked) && !allows(&plain));
+}
+
 /// A draining session's late refusal ends the token there alone while its successor
 /// presents it, so a stale verdict never withdraws a live grant.
 #[test]
