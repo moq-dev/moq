@@ -33,6 +33,11 @@ pub(super) fn code(err: &impl crate::transport::Error) -> ResetCode {
 /// its code. It holds one chunk, and reads no more until `send` takes it.
 pub(super) struct Flow<R, W: SendStream> {
 	recv: R,
+	/// The window `recv` is read under, unless its transport shapes none.
+	window: Option<u64>,
+	/// Whether `recv` has that window. While `send` is blocked it has none, so what it leaves
+	/// unread never keeps the transport from freeing a stuck window.
+	open: bool,
 	send: W,
 	held: Bytes,
 	/// Where the head ends, once it is written. A reset leaves the peer all of it.
@@ -46,10 +51,12 @@ pub(super) struct Flow<R, W: SendStream> {
 }
 
 impl<R: RecvStream, W: SendStream> Flow<R, W> {
-	/// Carry `recv` to `send`, after `head`.
-	pub fn new(recv: R, send: W, head: Bytes) -> Self {
+	/// Carry `recv` to `send`, after `head`, reading it under `window` if its transport shapes one.
+	pub fn new(recv: R, window: Option<u64>, send: W, head: Bytes) -> Self {
 		Self {
 			recv,
+			window,
+			open: false,
 			send,
 			held: head,
 			head: None,
@@ -77,8 +84,22 @@ impl<R: RecvStream, W: SendStream> Flow<R, W> {
 		self.read
 	}
 
-	pub fn recv(&mut self) -> &mut R {
-		&mut self.recv
+	/// Read `recv` under `window` from now on.
+	pub fn set_window(&mut self, window: u64) {
+		self.window = Some(window);
+		if self.open {
+			self.recv.set_window(window);
+		}
+	}
+
+	/// Give `recv` its window to read it, or none while it is left unread.
+	fn open(&mut self, open: bool) {
+		if let Some(window) = self.window
+			&& self.open != open
+		{
+			self.open = open;
+			self.recv.set_window(if open { window } else { 0 });
+		}
 	}
 
 	/// Ready once the direction ended, however it did.
@@ -91,6 +112,7 @@ impl<R: RecvStream, W: SendStream> Flow<R, W> {
 					Poll::Ready(Err(err)) => self.cut(code(&err)),
 					// A reset overtakes what it cut short.
 					Poll::Pending => {
+						self.open(false);
 						let err = ready!(self.recv.poll_reset(waiter));
 						self.cut(code(&err));
 					}
@@ -100,6 +122,7 @@ impl<R: RecvStream, W: SendStream> Flow<R, W> {
 			if self.head.is_none() {
 				self.head = Some(self.send.offset());
 			}
+			self.open(true);
 			match self.recv.poll_read_chunk(waiter, CHUNK) {
 				Poll::Ready(Ok(Some(chunk))) => {
 					self.read += chunk.len() as u64;

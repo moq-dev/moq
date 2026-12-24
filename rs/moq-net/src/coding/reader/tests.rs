@@ -759,8 +759,8 @@ struct Credited {
 	released: usize,
 	/// The pacing window, or the cap when zero.
 	window: u64,
-	/// The credit held at each pause.
-	paused: Vec<usize>,
+	/// Whether the peer finished the stream behind `chunks`.
+	fin: bool,
 	/// The window the peer is granted under, as the transport holds it, `None` for the full
 	/// credit.
 	in_force: Option<u64>,
@@ -768,13 +768,6 @@ struct Credited {
 	windows: Vec<u64>,
 	/// The window in force as each release returned its credit.
 	released_under: Vec<Option<u64>>,
-}
-
-impl Credited {
-	fn set_window(&mut self, window: u64) {
-		self.in_force = Some(window);
-		self.windows.push(window);
-	}
 }
 
 struct CreditedLease<'a> {
@@ -814,11 +807,6 @@ impl Pause for Credited {
 			self.set_window(window);
 		}
 	}
-
-	fn pause(&mut self, _reopened: bool) -> bool {
-		self.paused.push(self.held);
-		true
-	}
 }
 
 impl RecvStream for Credited {
@@ -826,7 +814,7 @@ impl RecvStream for Credited {
 	type Lease<'a> = CreditedLease<'a>;
 
 	fn poll_lease(&mut self, _: &kio::Waiter, want: usize) -> Poll<Result<CreditedLease<'_>, Self::Error>> {
-		match self.chunks.iter().map(Bytes::len).sum::<usize>() >= want {
+		match self.fin || self.chunks.iter().map(Bytes::len).sum::<usize>() >= want {
 			true => Poll::Ready(Ok(CreditedLease {
 				stream: self,
 				window: None,
@@ -838,6 +826,12 @@ impl RecvStream for Credited {
 	fn set_priority(&mut self, _: i64) {}
 
 	fn stop(&mut self, _: u32) {}
+
+	fn set_window(&mut self, window: u64) -> Option<u64> {
+		self.in_force = Some(window);
+		self.windows.push(window);
+		Some(window)
+	}
 }
 
 impl Buf for CreditedLease<'_> {
@@ -865,7 +859,7 @@ impl Lease for CreditedLease<'_> {
 	}
 
 	fn is_fin(&self) -> bool {
-		false
+		self.stream.fin
 	}
 
 	fn release(mut self) {
@@ -919,50 +913,155 @@ fn a_frame_returns_credit_per_segment() {
 	assert_eq!(read, data);
 }
 
-/// A stream paced partway through a segment reads on to its seal before pausing, so a
-/// paused stream never holds the credit of a segment it has yet to seal, and its credit
-/// stays sized to at least the rest of that segment meanwhile.
-#[test]
-fn a_stream_reads_on_to_the_seal_before_pausing() {
-	use crate::frame::SEGMENT;
-	const CHUNK: usize = 100_000;
-
-	// An idle reader behind one committed frame, so the writer is paced past the window.
+/// A frame of `size` whose writer is paced at `window` by the idle reader of the one-byte frame
+/// before it.
+fn paced_frame(
+	size: usize,
+	window: u64,
+) -> (
+	crate::frame::Producer,
+	crate::group::Consumer,
+	Reader<Credited, crate::lite::Version>,
+) {
 	let mut group = crate::group::Info { start: 0 }.produce();
-	let _idle = group.consume();
+	let idle = group.consume();
 	group
 		.write_frame(Frame::new(crate::Timestamp::ZERO, Bytes::from_static(b"x")))
 		.unwrap();
-	let mut frame = group
+	let frame = group
 		.create_frame(crate::frame::Info {
-			size: 2 * SEGMENT as u64,
+			size: size as u64,
 			timestamp: crate::Timestamp::ZERO,
 		})
 		.unwrap();
-
 	let stream = Credited {
-		window: SEGMENT as u64 / 2,
+		window,
 		..Default::default()
 	};
-	let mut reader = Reader::new(stream, crate::lite::Version::Lite05);
-	// One chunk straddles the seal.
-	for _ in 0..SEGMENT / CHUNK + 1 {
+	(frame, idle, Reader::new(stream, crate::lite::Version::Lite05))
+}
+
+/// A stream paced partway through a segment reads on to its seal before pausing, its credit
+/// sized to at least the rest of that segment meanwhile. Paused, it drains what it was already
+/// granted, holding none of it and granting nothing more, until its reader moves.
+#[test]
+fn a_paused_stream_drains_what_it_was_granted() {
+	use crate::frame::SEGMENT;
+	const CHUNK: usize = 100_000;
+
+	let (mut frame, mut idle, mut reader) = paced_frame(2 * SEGMENT, SEGMENT as u64 / 2);
+	// One chunk straddles the seal, past which the writer is paced.
+	const CHUNKS: usize = SEGMENT / CHUNK + 1;
+	for _ in 0..CHUNKS {
 		reader.stream.chunks.push_back(Bytes::from(vec![0u8; CHUNK]));
 	}
-	let noop = &kio::Waiter::noop();
-	assert!(
-		reader.poll_read_frame(noop, &mut frame).is_pending(),
-		"paced at the seal"
+	let wakes = Arc::new(CountWaker::default());
+	let waiter = &kio::Waiter::new(wakes.clone().into());
+	assert!(reader.poll_read_frame(waiter, &mut frame).is_pending());
+
+	let stream = &mut reader.stream;
+	assert_eq!(stream.released, CHUNKS * CHUNK, "drained past the seal");
+	assert_eq!(stream.held, 0, "holding nothing taken");
+	assert_eq!(
+		*stream.released_under,
+		[Some(SEGMENT as u64), Some(0)],
+		"the next segment to seal, then nothing once paused"
 	);
 
-	let stream = &reader.stream;
-	assert_eq!(stream.released, SEGMENT, "read on past the window to the seal");
-	assert_eq!(stream.paused, [0], "paused holding nothing taken");
-	assert_eq!(
-		stream.windows.last(),
-		Some(&(SEGMENT as u64)),
-		"no room left, but the next segment to seal"
-	);
+	// Another chunk already on its way drains too.
+	stream.chunks.push_back(Bytes::from(vec![0u8; CHUNK]));
+	assert!(reader.poll_read_frame(waiter, &mut frame).is_pending());
+	assert_eq!(reader.stream.released, (CHUNKS + 1) * CHUNK);
+	assert_eq!(reader.stream.in_force, Some(0));
+
+	// The reader catches up, so the peer may send the rest of the frame.
+	let woken = wakes.count();
+	assert!(idle.read_frame().now_or_never().unwrap().unwrap().is_some());
+	assert!(wakes.count() > woken, "the reader moving wakes the stream");
+	assert!(reader.poll_read_frame(waiter, &mut frame).is_pending());
+	let rest = (2 * SEGMENT - (CHUNKS + 1) * CHUNK) as u64;
+	assert!(reader.stream.in_force.unwrap() >= rest, "partway through a segment");
+}
+
+/// A stream paused as its frame completes reopens while it waits for the next header, though
+/// no writer is waiting on the gate: with no credit, that header could never arrive.
+#[test]
+fn a_paused_stream_reopens_waiting_for_a_header() {
+	const SIZE: usize = 1000;
+	let (mut frame, mut idle, mut reader) = paced_frame(SIZE, 100);
+	let wakes = Arc::new(CountWaker::default());
+	let waiter = &kio::Waiter::new(wakes.clone().into());
+	reader.stream.chunks.push_back(Bytes::from(vec![0u8; SIZE]));
+	assert!(matches!(
+		reader.poll_read_frame(waiter, &mut frame),
+		Poll::Ready(Ok(()))
+	));
+	let _group = frame.finish().unwrap();
+	assert_eq!(reader.stream.in_force, Some(0));
+
+	assert!(reader.poll_varint(waiter).is_pending());
+	assert_eq!(reader.stream.in_force, Some(0), "still too far ahead");
+	let woken = wakes.count();
+	for _ in 0..2 {
+		assert!(idle.read_frame().now_or_never().unwrap().unwrap().is_some());
+	}
+	assert!(wakes.count() > woken, "the reader moving wakes the stream");
+	assert!(reader.poll_varint(waiter).is_pending());
+	assert!(reader.stream.in_force.unwrap() > 0, "the header has credit");
+}
+
+/// A paused stream still notices its FIN: one cut short fails the frame.
+#[test]
+fn a_paused_stream_notices_its_end() {
+	let (mut frame, _idle, mut reader) = paced_frame(1000, 100);
+	let noop = &kio::Waiter::noop();
+	assert!(reader.poll_read_frame(noop, &mut frame).is_pending());
+	reader.stream.fin = true;
+	assert!(matches!(
+		reader.poll_read_frame(noop, &mut frame),
+		Poll::Ready(Err(Error::WrongSize))
+	));
+}
+
+/// Paced, a writer still admits frames that fit the live tail beside all its fastest reader has
+/// yet to take, draining the stream without shedding any of those. The first that does not fit
+/// leaves the stream unread, granting nothing, until the reader moves.
+#[test]
+fn a_paused_stream_admits_what_the_tail_holds() {
+	const FRAME: usize = 1 << 20;
+	let group = crate::group::Info { start: 0 }.produce();
+	let mut idle = group.consume();
+	let mut group = crate::recv::Group::new(group);
+	let info = crate::frame::Info {
+		size: FRAME as u64,
+		timestamp: crate::Timestamp::ZERO,
+	};
+	let mut reader = Reader::new(Credited::default(), crate::lite::Version::Lite05);
+	let noop = &kio::Waiter::noop();
+	let payload = Bytes::from(vec![0u8; FRAME]);
+	let mut admitted = 0;
+	while let Poll::Ready(res) = reader.poll_admit(noop, &group, &info.into()) {
+		res.unwrap();
+		let mut frame = group.create_object(info.into()).unwrap();
+		reader.stream.chunks.push_back(payload.clone());
+		assert!(matches!(reader.poll_read_frame(noop, &mut frame), Poll::Ready(Ok(()))));
+		group.restore(frame.finish().unwrap());
+		admitted += 1;
+	}
+	let ahead = crate::model::pace::AHEAD as usize / FRAME;
+	assert!(admitted > ahead, "{admitted} frames, paced at {ahead}");
+	assert_eq!(reader.stream.in_force, Some(0), "left unread");
+	assert_eq!(reader.stream.released, admitted * FRAME);
+
+	for _ in 0..admitted {
+		let frame = idle.read_frame().now_or_never().expect("held").expect("never shed");
+		assert_eq!(frame.unwrap().payload.len(), FRAME);
+	}
+	assert!(matches!(
+		reader.poll_admit(noop, &group, &info.into()),
+		Poll::Ready(Ok(()))
+	));
+	assert!(reader.stream.in_force.unwrap() > 0);
 }
 
 /// While a reader holds the group back, ingest sizes the stream's credit to the room the

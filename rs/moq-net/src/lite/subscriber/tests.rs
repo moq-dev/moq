@@ -6648,6 +6648,73 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	assert_eq!(read, [3, 2, 1]);
 }
 
+/// A group stream that waits unread, on its TRACK_INFO, on the copy it duplicates, or on the
+/// peer's SETUP, pauses: whatever it leaves in the window must give way to what it waits for.
+/// Reading it again returns its credit.
+#[kio::test]
+async fn a_group_stream_waiting_unread_is_paused() {
+	use crate::transport::poll::Session as _;
+
+	let version = Version::Lite07;
+	for step in ["Accept", "Hold", "Setup"] {
+		let mut script = Vec::new();
+		let mut w = crate::coding::Encoder::new(&mut script, version.into());
+		lite::Group {
+			subscribe: 0,
+			key: 3,
+			frame_start: 0,
+		}
+		.encode(&mut w, version)
+		.unwrap();
+		w.varint(2).unwrap();
+		w.u8(7);
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![script]);
+		let mut subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		subscriber.peer_setup =
+			lite::PeerSetup::new(false, crate::transport::Address::Setup).offer_ietf(step == "Setup");
+
+		let track = track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::timed(),
+		);
+		let first = (step == "Hold").then(|| match track.create_group_at(group::Info { start: 3 }, 0, 0..0) {
+			Ok(track::Received::Group(first)) => first,
+			_ => panic!("the first copy opens"),
+		});
+		let accepted = Accepted {
+			recovery: None,
+			producer: track.clone(),
+			framing: lite::Framing::new(track.info(), version),
+		};
+		let mut accepted = Some(accepted);
+		let mut entry = TrackEntry::new(None, Default::default());
+		if step != "Accept" {
+			entry.accept(accepted.take().unwrap(), version, subscriber.runtime.now());
+		}
+		subscriber.subscribes.lock().insert(0, entry);
+
+		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+		let (recv, windows) = crate::transport::boxed::test::shaped(recv);
+		let mut group = GroupRecv::new(subscriber.clone(), Reader::new(recv, version));
+		assert!(group.poll_serve(&kio::Waiter::noop()).is_pending());
+		assert_eq!(group.state.name(), step);
+		assert!(windows.paused(), "{step}");
+
+		if let Some(accepted) = accepted {
+			let mut subs = subscriber.subscribes.lock();
+			let entry = subs.get_mut(&0).unwrap();
+			entry.accept(accepted, version, subscriber.runtime.now());
+		}
+		if let Some(first) = first {
+			first.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		}
+		subscriber.peer_setup.set(lite::Setup::default()).unwrap();
+		assert!(group.poll_serve(&kio::Waiter::noop()).is_pending());
+		assert!(!windows.paused(), "{step}: read again");
+	}
+}
+
 /// Lite-07: a group stream the transport evicts once its header is read, ready or parked on
 /// the accept, discards the GROUP_END naming the starts in its span, and the publisher may never
 /// name them again: the subscription's tail stops vouching for the first of them, so a reader

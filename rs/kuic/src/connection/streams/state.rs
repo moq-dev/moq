@@ -178,8 +178,8 @@ pub(crate) struct StreamsState {
 	/// Bytes leased from receive streams, taken or not, whose connection credit the application
 	/// has not released yet
 	pub(super) held: u64,
-	/// Leased receive streams that may hold connection credit, in eviction order: every such
-	/// stream, and possibly some that no longer do, dropped as the stuck pass reaches them
+	/// Leased or paused receive streams that may hold connection credit, in eviction order: every
+	/// such stream, and possibly some that no longer do, dropped as the stuck pass reaches them
 	pub(super) ranks: BTreeSet<Rank>,
 	/// Streams evicted to free a stuck receive window, ever
 	pub(super) evicted: u64,
@@ -446,7 +446,7 @@ impl StreamsState {
 			self.waits.wake_ended();
 		}
 		let (stopped, evicted) = (rs.reader != Reader::Reading, rs.reader.is_evicted());
-		let rank = (!stopped).then(|| rs.lease.arrived(id)).flatten();
+		let rank = (!stopped).then(|| rs.arrived(id)).flatten();
 		self.spend(new_bytes);
 
 		let transmit = if !stopped {
@@ -547,7 +547,7 @@ impl StreamsState {
 		pending.drop_max_stream_data(id);
 		self.waits.wake_ended();
 		let (stopped, evicted) = (rs.reader != Reader::Reading, rs.reader.is_evicted());
-		let rank = (!stopped).then(|| rs.lease.arrived(id)).flatten();
+		let rank = (!stopped).then(|| rs.arrived(id)).flatten();
 		self.spend(new_bytes);
 		let credit = if stopped {
 			// Stopped streams should be disposed immediately on reset, and have already returned
@@ -5201,6 +5201,14 @@ mod tests {
 		result
 	}
 
+	/// Set `id`'s window, zero to pause it, returning the credit it may hold.
+	fn set_window(client: &mut StreamsState, id: StreamId, window: u64) -> u64 {
+		let mut pending = Retransmits::default();
+		let credit = recv(client, &mut pending, id).set_window(window);
+		client.check_leases();
+		credit
+	}
+
 	fn release(client: &mut StreamsState, id: StreamId, n: usize) {
 		let mut pending = Retransmits::default();
 		let mut recv = recv(client, &mut pending, id);
@@ -5416,6 +5424,9 @@ mod tests {
 			assert_eq!(lease(&mut client, id), WINDOW as usize);
 		}
 		assert_eq!(readers.woken(&mut client), ids);
+		for id in &ids[1..] {
+			set_window(&mut client, *id, 0);
+		}
 		let max_data = client.local_max_data;
 		client.set_receive_window(VarInt::from_u64(3 * WINDOW / 2).unwrap());
 
@@ -5975,7 +5986,7 @@ mod tests {
 		assert_eq!(client.local_max_data, 2 * WINDOW, "the evicted credit returns");
 	}
 
-	/// Ties go to the newest stream; a parked holder that never waits is a candidate too.
+	/// Ties go to the newest stream; a paused holder that never waits is a candidate too.
 	#[test]
 	fn stuck_window_evicts_the_newest_tie() {
 		const WINDOW: u64 = 1000;
@@ -5983,6 +5994,7 @@ mod tests {
 		data(&mut client, old, 0, WINDOW as usize, false);
 		// Never leased again after this: its owner parked.
 		assert_eq!(lease(&mut client, old), WINDOW as usize);
+		set_window(&mut client, old, 0);
 		data(&mut client, new, 0, WINDOW as usize, false);
 		assert!(matches!(wait(&mut client, new, 2000), Poll::Pending));
 		assert_eq!(wait(&mut client, new, 1), Poll::Ready(Err(recv::Error::Evicted)));
@@ -6058,11 +6070,12 @@ mod tests {
 		let (mut client, [old, new]) = stuck(WINDOW);
 		data(&mut client, old, 0, WINDOW as usize, false);
 		let mut pending = Retransmits::default();
-		let held = recv(&mut client, &mut pending, old).lease(0).unwrap();
+		let mut held = recv(&mut client, &mut pending, old).lease(0).unwrap();
 		data(&mut client, new, 0, WINDOW as usize, false);
 		assert!(matches!(wait(&mut client, new, 2000), Poll::Pending));
 		assert_eq!(client.credit_stats().evicted, 0);
 
+		held.set_window(0);
 		recv(&mut client, &mut pending, old).restore(held);
 		assert_eq!(wait(&mut client, new, 1), Poll::Ready(Err(recv::Error::Evicted)));
 	}
@@ -6155,6 +6168,156 @@ mod tests {
 		assert_eq!(held(&client), (Duration::from_secs(4), Duration::ZERO));
 	}
 
+	/// A reader that took part of what it leased comes back for the rest, so its stream holds
+	/// eviction off between polls like one with bytes it never leased.
+	#[test]
+	fn untaken_bytes_hold_eviction_off() {
+		const WINDOW: u64 = 1000;
+		let (mut client, [reading, waiting]) = stuck(WINDOW);
+		data(&mut client, reading, 0, WINDOW as usize, false);
+		assert_eq!(lease(&mut client, reading), WINDOW as usize);
+		release(&mut client, reading, 400);
+
+		let room = (client.local_max_data - client.data_recvd) as usize;
+		data(&mut client, waiting, 0, room, false);
+		let want = 2 * WINDOW as usize;
+		assert!(matches!(wait(&mut client, waiting, want), Poll::Pending));
+		assert_eq!(client.credit_stats().evicted, 0);
+		assert_eq!(lease(&mut client, reading), 600);
+	}
+
+	/// A zero window gives up the bytes its reader has yet to take, whether it ever leased them,
+	/// whether they arrived before the pause or after, and whether the window was spent already.
+	/// Any other window protects them again.
+	#[test]
+	fn a_paused_stream_gives_way() {
+		const WINDOW: u64 = 1000;
+		#[derive(Debug, Clone, Copy, PartialEq)]
+		enum Pause {
+			/// Before anything arrived
+			First,
+			/// While the peer still has credit
+			Early,
+			/// Once the window is spent
+			Spent,
+		}
+		let pauses = [Pause::First, Pause::Early, Pause::Spent];
+		for (pause, leased, resume) in pauses
+			.into_iter()
+			.flat_map(|pause| [false, true].map(|leased| (pause, leased)))
+			.flat_map(|(pause, leased)| [false, true].map(|resume| (pause, leased, resume)))
+		{
+			let case = format!("pause: {pause:?}, leased: {leased}, resume: {resume}");
+			let (mut client, [paused, waiting]) = stuck(WINDOW);
+			data(&mut client, paused, 0, 0, false);
+			// First in the eviction order, so a pass takes it unless it is no candidate.
+			let mut pending = Retransmits::default();
+			recv(&mut client, &mut pending, paused).set_priority(-1);
+			if pause == Pause::First {
+				set_window(&mut client, paused, 0);
+			}
+			data(&mut client, paused, 0, WINDOW as usize, false);
+			if leased {
+				assert_eq!(lease(&mut client, paused), WINDOW as usize);
+			}
+			if pause == Pause::Early {
+				assert_eq!(set_window(&mut client, paused, 0), 2 * WINDOW, "{case}");
+			}
+			if resume {
+				set_window(&mut client, paused, 1);
+			}
+
+			data(&mut client, waiting, 0, WINDOW as usize, false);
+			let want = WINDOW as usize + 1;
+			assert!(matches!(wait(&mut client, waiting, want), Poll::Pending));
+			if pause == Pause::Spent && !resume {
+				assert!(!client.is_evicted(paused), "{case}");
+				assert_eq!(set_window(&mut client, paused, 0), 0, "{case}: nothing left to hold");
+			}
+			assert_eq!(client.is_evicted(paused), !resume, "{case}");
+			assert!(!client.is_evicted(waiting), "{case}");
+		}
+	}
+
+	/// A lease handed back with a zero window pauses its stream, along with what arrived while it
+	/// was out.
+	#[test]
+	fn a_lease_pauses_what_arrived_while_it_was_out() {
+		const WINDOW: u64 = 1000;
+		for release in [false, true] {
+			let (mut client, [paused, waiting]) = stuck(WINDOW);
+			data(&mut client, paused, 0, 0, false);
+			let mut pending = Retransmits::default();
+			let mut stream = recv(&mut client, &mut pending, paused);
+			stream.set_priority(-1);
+			let mut lease = stream.lease(0).unwrap();
+			lease.set_window(0);
+			data(&mut client, paused, 0, WINDOW as usize, false);
+			data(&mut client, waiting, 0, WINDOW as usize, false);
+			let want = WINDOW as usize + 1;
+			assert!(matches!(wait(&mut client, waiting, want), Poll::Pending));
+			assert_eq!(client.credit_stats().evicted, 0);
+
+			let mut stream = recv(&mut client, &mut pending, paused);
+			match release {
+				true => stream.release(lease),
+				false => stream.restore(lease),
+			}
+			client.check_leases();
+			assert!(client.is_evicted(paused) && !client.is_evicted(waiting));
+		}
+	}
+
+	/// A paused reader drains what was granted before the pause, returning its connection credit,
+	/// and neither what it takes nor what it waits for earns the stream more.
+	#[test]
+	fn a_paused_stream_drains_without_new_credit() {
+		const WINDOW: u64 = 1000;
+		let (mut client, [id, _]) = stuck(WINDOW);
+		let initial = client.local_max_data;
+		let mut pending = Retransmits::default();
+		let mut drain = |client: &mut StreamsState, want| {
+			let mut stream = recv(client, &mut pending, id);
+			let mut lease = stream.lease(1).unwrap();
+			lease.advance(lease.remaining());
+			stream.release(lease);
+			assert!(stream.try_lease(want).is_pending());
+			client.check_leases();
+			assert!(!pending.max_stream_data.contains(&id));
+		};
+
+		data(&mut client, id, 0, WINDOW as usize, false);
+		assert_eq!(set_window(&mut client, id, 0), 2 * WINDOW, "granted already");
+		drain(&mut client, 2 * WINDOW as usize);
+		assert_eq!(client.local_max_data, initial + WINDOW, "the credit returned");
+		data(&mut client, id, WINDOW, WINDOW as usize, false);
+		drain(&mut client, 1);
+		assert_eq!(set_window(&mut client, id, 0), 0, "drained");
+
+		recv(&mut client, &mut pending, id).set_window(WINDOW);
+		assert!(pending.max_stream_data.contains(&id), "resumed");
+	}
+
+	/// A paused reader that waits for bytes behind a gap still drains them: retransmitting the gap
+	/// spends no credit. Pausing again says it stopped waiting.
+	#[test]
+	fn a_paused_reader_behind_a_gap_holds_eviction_off() {
+		const WINDOW: u64 = 1000;
+		let (mut client, [paused, waiting]) = stuck(WINDOW);
+		data(&mut client, paused, 100, WINDOW as usize - 100, false);
+		set_window(&mut client, paused, 0);
+		let mut pending = Retransmits::default();
+		recv(&mut client, &mut pending, paused).set_priority(-1);
+		assert!(matches!(wait(&mut client, paused, 1), Poll::Pending));
+		data(&mut client, waiting, 0, WINDOW as usize, false);
+		let want = WINDOW as usize + 1;
+		assert!(matches!(wait(&mut client, waiting, want), Poll::Pending));
+		assert_eq!(client.credit_stats().evicted, 0);
+
+		set_window(&mut client, paused, 0);
+		assert!(client.is_evicted(paused) && !client.is_evicted(waiting));
+	}
+
 	/// A close ends a hold on the spent window, which counts up to the close.
 	#[test]
 	fn close_ends_a_hold() {
@@ -6188,6 +6351,7 @@ mod tests {
 		let mut pending = Retransmits::default();
 		recv(&mut client, &mut pending, parked).set_priority(-1);
 		assert_eq!(lease(&mut client, parked), WINDOW / 2);
+		set_window(&mut client, parked, 0);
 		// The rest and the FIN arrive after its reader parked.
 		data(&mut client, parked, WINDOW as u64 / 2, WINDOW / 2, true);
 		data(&mut client, waiting, 0, WINDOW, false);
@@ -6266,6 +6430,7 @@ mod tests {
 		data(&mut client, reset_id, 0, 1, false);
 		assert_eq!(lease(&mut client, reset_id), 1);
 		release(&mut client, reset_id, 1);
+		set_window(&mut client, reset_id, 0);
 		data(&mut client, reset_id, 1, WINDOW as usize - 1, false);
 		reset(&mut client, reset_id, WINDOW as u32);
 
@@ -6629,6 +6794,7 @@ mod tests {
 		recv(&mut client, &mut pending, low).set_priority(-1);
 		recv(&mut client, &mut pending, high).set_priority(1);
 		assert_eq!(lease(&mut client, low), 900);
+		set_window(&mut client, low, 0);
 		assert_eq!(lease(&mut client, high), WINDOW as usize);
 		assert!(matches!(wait(&mut client, high, 2000), Poll::Pending));
 		assert_eq!(wait(&mut client, low, 1), Poll::Ready(Err(recv::Error::Evicted)));

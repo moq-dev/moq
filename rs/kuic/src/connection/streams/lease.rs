@@ -44,8 +44,6 @@ pub(super) struct Leased {
 	want: Option<u64>,
 	/// Data arrived for a waiting reader that has not looked yet.
 	ready: bool,
-	/// Whether a reader has leased the stream yet; see [`StreamsState::evict_if_stuck`].
-	filled: bool,
 	/// Whether the stream is in [`StreamsState::ranks`].
 	ranked: bool,
 	/// The chunks are out in a [`Lease`], whose reader may be about to free the window, which
@@ -57,12 +55,16 @@ pub(super) struct Leased {
 /// has the higher index.
 pub(super) type Rank = (i64, Reverse<StreamId>);
 
-/// Whether a stream's reader may progress without new connection credit: it never leased what
-/// arrived, data arrived while it waited, or it waits behind a gap. A waiting reader's unread
-/// bytes all sit past a gap, since its lease took every byte in order, and retransmitting the
-/// gap spends no credit. Nothing is evicted meanwhile.
-fn unlooked(unread: u64, lease: &Leased) -> bool {
-	(unread > 0 && (!lease.filled || lease.want.is_some())) || lease.ready || lease.out
+/// Whether a stream's reader may progress without new connection credit: it is not
+/// [paused](Recv::is_paused) and has bytes it neither took nor found too few, data arrived while
+/// it waited, or it waits behind a gap. A waiting reader's unread bytes all sit past a gap, since
+/// its lease took every byte in order, and retransmitting the gap spends no credit. Nothing is
+/// evicted meanwhile.
+fn unlooked(recv: &Recv) -> bool {
+	let lease = &recv.lease;
+	let unread = recv.unread_credit() > 0;
+	let waiting = lease.want.is_some();
+	(!recv.is_paused() && (unread || (lease.len > 0 && !waiting))) || (unread && waiting) || lease.ready || lease.out
 }
 
 /// Leased bytes in order, one buffer per chunk, and how much of the first buffer was read.
@@ -224,28 +226,20 @@ impl Leased {
 		(self.priority, Reverse(id))
 	}
 
-	/// Note that data arrived, waking a waiting reader, and return the stream's rank if it was
-	/// leased but is not ranked yet.
-	pub(super) fn arrived(&mut self, id: StreamId) -> Option<Rank> {
-		if self.want.take().is_some() {
-			self.ready = true;
-		}
-		self.rank_once(id)
+	/// Mark the stream ranked, returning its rank if it was not already.
+	fn rank_once(&mut self, id: StreamId) -> Option<Rank> {
+		(!std::mem::replace(&mut self.ranked, true)).then(|| self.rank(id))
 	}
 
-	/// Mark a leased stream ranked, returning its rank if it was not already.
-	///
-	/// A stream never leased is never a candidate: data its reader has not looked at holds
-	/// eviction off, and without any it holds no credit.
-	fn rank_once(&mut self, id: StreamId) -> Option<Rank> {
-		(self.filled && !std::mem::replace(&mut self.ranked, true)).then(|| self.rank(id))
+	/// Forget what the reader waited for: it stopped waiting.
+	pub(super) fn unwait(&mut self) {
+		self.want = None;
+		self.ready = false;
 	}
 
 	/// Move what `assembler` holds in order into the lease, returning how many bytes.
 	fn fill(&mut self, assembler: &mut Assembler) -> u64 {
-		self.ready = false;
-		self.want = None;
-		self.filled = true;
+		self.unwait();
 		// Keep short reads inline while still batching larger reads into one copy.
 		let mut read = tinyvec::TinyVec::<[Bytes; 4]>::new();
 		while let Some(chunk) = assembler.read(usize::MAX) {
@@ -262,8 +256,7 @@ impl Leased {
 		let leased = std::mem::take(&mut self.len);
 		self.held -= leased;
 		self.chunks.clear();
-		self.want = None;
-		self.ready = false;
+		self.unwait();
 		leased
 	}
 
@@ -272,8 +265,7 @@ impl Leased {
 		self.len = 0;
 		self.lent = 0;
 		self.chunks.clear();
-		self.want = None;
-		self.ready = false;
+		self.unwait();
 		std::mem::take(&mut self.held)
 	}
 }
@@ -377,10 +369,12 @@ impl Stream<'_> {
 	/// whose window exceeds the most its incomplete units can hold never sees an eviction;
 	/// [`CreditStats::evicted`](crate::connection::CreditStats::evicted) counts any that happen.
 	///
-	/// Eviction also waits for every stream with data its reader has not leased yet, since that
-	/// reader may be about to free the window, for every reader waiting behind a gap, which a
-	/// retransmission fills without new credit, and for every lease not handed back yet. A
-	/// reader that gives up on a stream must stop it rather than leave it unpolled.
+	/// Eviction also waits for every stream with bytes its reader has not taken, unless it waits
+	/// here for more than those, since that reader may be about to free the window, for every
+	/// reader waiting behind a gap, which a retransmission fills without new credit, and for
+	/// every lease not handed back yet. A reader that leaves a stream unread meanwhile pauses it
+	/// with [`Self::set_window(0)`](Self::set_window), which lets a stuck window evict it, and
+	/// one that gives up on it stops it.
 	///
 	/// Releasing a fully consumed FIN lease frees the stream. Use `&kio::Waiter::noop()` to
 	/// poll without waiting. A pending poll still records the want, queues stream credit
@@ -467,7 +461,8 @@ impl Stream<'_> {
 				// bytes taken and not released. A read wanting more than is left frees nothing, so
 				// a smaller one can still take the rest.
 				if lease.len > 0 {
-					self.state.unlooked.remove(&self.id);
+					// The bytes left may still be read.
+					self.state.unlooked.insert(self.id);
 					return (Some(Err(Error::Truncated(code))), false);
 				}
 				let recv = self.state.recv.remove(&self.id).flatten().expect("filled above");
@@ -494,18 +489,18 @@ impl Stream<'_> {
 	/// Hand a lease back, keeping the connection credit of the bytes read from it
 	///
 	/// They wait for a later [`Self::release()`], as the start of a message read only in part
-	/// does. Restoring assumes the reader will continue reading or releasing this stream; a
-	/// reader that parks elsewhere while holding leased bytes must release them or stop the
-	/// stream so a stuck receive window is not left holding them.
+	/// does. Bytes left unread hold eviction off, so a reader that parks elsewhere meanwhile
+	/// pauses the stream with [`Lease::set_window(0)`](Lease::set_window).
 	///
 	/// # Panics
 	/// - when `lease` came from another stream or connection
 	pub fn restore(&mut self, lease: Lease) {
+		let paused = lease.window == Some(0);
 		let credit = self.put_back(lease);
-		// Only a stuck pass that waited reruns: a reader handing back what it looked at is not
-		// stuck itself (and may be about to consume it), and one that is waits for more with its
-		// next lease.
-		let transmit = self.state.stuck_waiting && self.unstick();
+		// Only a pause or a stuck pass that waited reruns: a reader handing back what it looked
+		// at is not stuck itself (and may be about to consume it), and one that is waits for more
+		// with its next lease.
+		let transmit = (paused || self.state.stuck_waiting) && self.unstick();
 		self.transmit(credit || transmit);
 	}
 
@@ -620,8 +615,13 @@ impl Stream<'_> {
 		if let Some(window) = lease.window {
 			recv.set_window(window);
 		}
+		// Data that arrived while the lease was out may not be ranked yet. A stream resumed here is
+		// listed as unlooked already, since its lease was.
+		let rank = recv.rank_paused(self.id);
 		// What the reader took returns its stream credit.
-		recv.queue_max_stream_data(window, self.pending, self.id)
+		let transmit = recv.queue_max_stream_data(window, self.pending, self.id);
+		self.state.ranks.extend(rank);
+		transmit
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, rather than the
@@ -633,7 +633,13 @@ impl Stream<'_> {
 	/// once the reader takes what was granted before it. A larger window, up to the
 	/// connection's, grants the added credit once it is an eighth of the window, as a read
 	/// would, or at once when a reader waits for it. A reader waiting on a larger unit still
-	/// gets room for it.
+	/// gets room for it, unless the window is zero.
+	///
+	/// A window of zero pauses the stream: its reader is not coming back for what arrived until
+	/// it sets another, so a stuck connection window may evict it, right here included. It grants
+	/// nothing more, though its reader may still lease what was already granted. Any larger
+	/// window, as every stream starts with, holds eviction off while the stream has bytes its
+	/// reader has not taken, however long that reader is between polls.
 	pub fn set_window(&mut self, window: u64) -> u64 {
 		let stream_receive_window = self.state.stream_receive_window;
 		let Some(slot) = self.state.recv.get_mut(&self.id) else {
@@ -642,10 +648,18 @@ impl Stream<'_> {
 		// A stream this side opened has no receive state until something arrives or reads it.
 		let recv = get_or_insert_recv(slot, &self.state.initial_window, self.id);
 		recv.set_window(window);
-		let credit = recv.credit(stream_receive_window);
-		let transmit = recv.queue_max_stream_data(stream_receive_window, self.pending, self.id);
+		let mut transmit = recv.queue_max_stream_data(stream_receive_window, self.pending, self.id);
+		if recv.is_paused() {
+			self.state.ranks.extend(recv.rank_paused(self.id));
+			// It may have been all that held eviction off.
+			transmit |= self.unstick();
+		} else if recv.holds_eviction_off() {
+			self.state.unlooked.insert(self.id);
+		}
 		self.transmit(transmit);
-		credit
+		self.state
+			.recv_mut(self.id)
+			.map_or(0, |recv| recv.credit(stream_receive_window))
 	}
 
 	/// Rank this stream for eviction: when the connection window is stuck, the stream with the
@@ -685,6 +699,28 @@ impl Stream<'_> {
 }
 
 impl Recv {
+	/// Note that data arrived, waking a waiting reader, and return the stream's rank if it is
+	/// paused but not ranked yet. Any other is ranked once its reader leases it: until then what
+	/// arrived holds eviction off.
+	pub(super) fn arrived(&mut self, id: StreamId) -> Option<Rank> {
+		if self.lease.want.take().is_some() {
+			self.lease.ready = true;
+		}
+		self.rank_paused(id)
+	}
+
+	/// The rank of a paused stream holding connection credit, if it was not ranked already.
+	fn rank_paused(&mut self, id: StreamId) -> Option<Rank> {
+		let holds = self.is_paused() && self.reader == Reader::Reading && self.unread_credit() + self.lease.held > 0;
+		holds.then(|| self.lease.rank_once(id)).flatten()
+	}
+
+	/// Whether the reader may progress without new connection credit, so
+	/// [`StreamsState::unlooked`] must list the stream.
+	pub(super) fn holds_eviction_off(&self) -> bool {
+		self.reader == Reader::Reading && unlooked(self)
+	}
+
 	/// Queue a `MAX_STREAM_DATA` if the stream's credit grew enough to send, returning whether.
 	fn queue_max_stream_data(&self, window: u64, pending: &mut Retransmits, id: StreamId) -> bool {
 		// Short streams have mostly ended by the time they are read, and want no more credit.
@@ -725,12 +761,11 @@ impl StreamsState {
 		Ok(recv)
 	}
 
-	/// The lease of a receive stream, if a reader leased it and has not stopped it since.
+	/// The lease of a receive stream, unless its reader stopped it.
 	#[cfg(test)]
 	pub(super) fn leased(&self, id: StreamId) -> Option<&Leased> {
 		let recv = self.recv.get(&id)?.as_deref()?;
-		let lease = &recv.lease;
-		(lease.filled && recv.reader != Reader::Stopped).then_some(lease)
+		(recv.reader != Reader::Stopped).then_some(&recv.lease)
 	}
 
 	/// Whether a stuck window evicted `id`, and its reader has yet to stop it.
@@ -784,12 +819,13 @@ impl StreamsState {
 	}
 
 	/// Evict the lowest-priority streams holding credit while no reader can make progress: the
-	/// peer has no connection credit left, and no reader has data it has not looked at yet or
-	/// waits behind a gap.
+	/// peer has no connection credit left, and no reader has data it has yet to take or waits
+	/// behind a gap.
 	///
-	/// Waiting for a stream to be read cannot free the window then, and neither can the peer. A
-	/// reader that leased and then parked, without waiting, cannot free it either, so it is a
-	/// candidate too. A stream never leased is not: its reader may not have run yet.
+	/// Waiting for a stream to be read cannot free the window then, and neither can the peer.
+	/// Only a reader that paused its stream with a zero window says it is not coming back for
+	/// what arrived, so that stream is a candidate whatever it holds. Any other reader between
+	/// polls may be about to read, however long it takes.
 	///
 	/// Credit freed while a shrunk window is in debt pays that first and may advertise nothing,
 	/// so eviction continues until the peer has credit again or no candidate is left. It pauses
@@ -840,10 +876,7 @@ impl StreamsState {
 			if recv.reader != Reader::Reading || recv.unread_credit() + recv.lease.held == 0 {
 				continue;
 			}
-			debug_assert!(
-				!unlooked(recv.unread_credit(), &recv.lease),
-				"{id} has data its reader has not looked at"
-			);
+			debug_assert!(!unlooked(recv), "{id} has data its reader has yet to take");
 			transmit = Some(self.evict(id, pending));
 		}
 		// A victim's reader took bytes whose credit returns only at its stop.
@@ -853,7 +886,7 @@ impl StreamsState {
 		transmit
 	}
 
-	/// Whether any stream has data its reader has not looked at yet, which holds eviction off,
+	/// Whether any stream has data its reader has yet to take, which holds eviction off,
 	/// dropping the listed streams that no longer do.
 	fn trim_unlooked(&mut self) -> bool {
 		let mut stale = Vec::new();
@@ -867,7 +900,7 @@ impl StreamsState {
 				.recv
 				.get(&id)
 				.and_then(|slot| slot.as_deref())
-				.filter(|recv| recv.reader == Reader::Reading && unlooked(recv.unread_credit(), &recv.lease));
+				.filter(|recv| recv.holds_eviction_off());
 			if let Some(recv) = recv {
 				// Nothing else reruns the pass once the lease comes back.
 				self.stuck_waiting = recv.lease.out;
@@ -908,7 +941,8 @@ impl StreamsState {
 	}
 
 	/// Assert that the lease books balance: [`Self::held`] and [`Self::evicted_held`] sum the
-	/// leases, and every leased stream holding credit is ranked.
+	/// leases, every stream holding credit that a pass could evict is ranked, and every one that
+	/// holds eviction off is listed.
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn check_leases(&self) {
 		let (mut held, mut evicted_held, mut ranked) = (0, 0, 0);
@@ -923,8 +957,14 @@ impl StreamsState {
 			}
 			assert_eq!(lease.ranked, self.ranks.contains(&lease.rank(id)), "{id}");
 			ranked += usize::from(lease.ranked);
-			if lease.filled && recv.reader == Reader::Reading && recv.unread_credit() + lease.held > 0 {
+			if recv.reader == Reader::Reading
+				&& (recv.is_paused() || lease.held > 0)
+				&& recv.unread_credit() + lease.held > 0
+			{
 				assert!(lease.ranked, "{id} holds credit unranked");
+			}
+			if recv.holds_eviction_off() {
+				assert!(self.unlooked.contains(&id), "{id} holds eviction off unlisted");
 			}
 		}
 		assert_eq!(held, self.held);

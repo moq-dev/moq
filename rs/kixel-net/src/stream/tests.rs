@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use super::{
 	Error, Limits, RecvStream, SendStream,
-	flow::{Pool, Window},
+	flow::{Flow, Pool, Window},
 	pipe::pipe,
 };
 use crate::{
@@ -115,6 +115,66 @@ fn a_finish_outlasts_what_follows() {
 	assert_eq!(read(&mut recv), Poll::Ready(Ok(None)));
 	recv.stop(2);
 	assert_eq!(send.poll_closed(&noop()), Poll::Ready(Ok(())));
+}
+
+/// A pipe's end that notes each window it is given.
+struct Shaped {
+	recv: RecvStream,
+	windows: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+}
+
+impl crate::transport::poll::RecvStream for Shaped {
+	type Error = Error;
+	type Lease<'a> = <RecvStream as crate::transport::poll::RecvStream>::Lease<'a>;
+
+	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Error>> {
+		self.recv.poll_lease(waiter, want)
+	}
+	fn set_priority(&mut self, priority: i64) {
+		self.recv.set_priority(priority);
+	}
+	fn stop(&mut self, code: u32) {
+		self.recv.stop(code);
+	}
+	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		self.recv.poll_reset(waiter)
+	}
+	fn set_window(&mut self, window: u64) -> Option<u64> {
+		self.windows.borrow_mut().push(window);
+		Some(window)
+	}
+}
+
+/// A stream left unread while the other side is blocked has no window, so its unread bytes never
+/// keep a stuck connection window stuck, and has the latest one again once it is read.
+#[test]
+fn a_blocked_flow_pauses_its_stream() {
+	let (mut far, recv) = pipe(64);
+	let (send, mut near) = pipe(4);
+	let windows = std::rc::Rc::<std::cell::RefCell<Vec<u64>>>::default();
+	let shaped = Shaped {
+		recv,
+		windows: windows.clone(),
+	};
+	let mut flow = Flow::new(shaped, Some(8), send, Bytes::new());
+	assert!(flow.poll(&noop()).is_pending());
+	assert_eq!(windows.take(), [8], "waiting for more");
+
+	assert_eq!(write(&mut far, b"01234567"), Poll::Ready(Ok(8)));
+	assert!(flow.poll(&noop()).is_pending());
+	assert!(flow.poll(&noop()).is_pending());
+	assert_eq!(
+		windows.take(),
+		[0],
+		"paused once, holding what the pipe has no room for"
+	);
+	flow.set_window(16);
+	assert!(windows.take().is_empty(), "still blocked");
+
+	assert_eq!(read(&mut near), Poll::Ready(Ok(Some(Bytes::from_static(b"0123")))));
+	assert!(flow.poll(&noop()).is_pending());
+	assert_eq!(windows.take(), [16], "read again");
+	assert_eq!(read(&mut near), Poll::Ready(Ok(Some(Bytes::from_static(b"4567")))));
 }
 
 const RTT: Duration = Duration::from_millis(100);

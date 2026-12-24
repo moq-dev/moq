@@ -204,7 +204,8 @@ impl ControlLog {
 pub(super) struct Shared<S: ?Sized> {
 	closing: Arc<crate::session::Closing>,
 	/// The connection credit held by streams this session stopped reading to pace a group's
-	/// writer, at most half the connection window; see [`ReceiveWindow`].
+	/// writer, at most half the connection window; see [`ReceiveWindow`]. Only on a transport that
+	/// cannot shape credit: a shaped stream that pauses drains, or gives way to the rest.
 	paused: AtomicU64,
 	/// The slots of the streams this session shapes the credit of; see [`Pacing::allowance`].
 	slots: Mutex<Slots>,
@@ -286,9 +287,9 @@ impl Pacing {
 	}
 
 	/// The credit a paced stream in `slot` lets the peer send past the room its group has
-	/// left, so a paused one holds about this much.
+	/// left, so a paused one has about this much left to drain.
 	///
-	/// Credit once granted cannot be taken back, so a paused stream holds its allowance until
+	/// Credit once granted cannot be taken back, so a paused stream may hold its allowance until
 	/// it resumes, however many streams pause after it. The cap is therefore split by slot,
 	/// not by how many are paused: slot `i` gets `cap / ((i + 1) * (i + 2))`, which sums to
 	/// under the cap over any number of slots, so every stream fits at its own allowance.
@@ -316,7 +317,7 @@ pub(crate) struct Shaper {
 impl Shaper {
 	/// The window to set for the `room` the group has left, at least the `unsealed` rest of
 	/// the segment being written, or `None` while the current one stands; `None` for the room
-	/// while no reader holds the writer back.
+	/// while no reader holds the writer back. Never zero, which marks the stream paused.
 	///
 	/// Credit granted stays granted, so a window left above its target is credit the stream
 	/// holds once paused, and a smaller one is always set. A larger one only is once it moves
@@ -326,7 +327,11 @@ impl Shaper {
 			return None;
 		}
 		let target = match room {
-			Some(room) => room.max(unsealed).saturating_add(self.allowance).min(self.stream),
+			Some(room) => room
+				.max(unsealed)
+				.saturating_add(self.allowance)
+				.max(1)
+				.min(self.stream),
 			None => self.stream,
 		};
 		(target < self.current || target - self.current >= self.allowance / 2).then_some(target)
@@ -719,10 +724,16 @@ impl RecvStream {
 	}
 
 	/// Reserve the connection credit this stream holds while ingest stops reading it, returning
-	/// whether it may stop. A reopened shaped stream must fit its slot. All paused streams together
+	/// whether it may stop, on a transport that cannot shape credit: all paused streams together
 	/// must fit half the connection window. A transport reporting no window cannot pause.
-	pub(crate) fn pause(&mut self, reopened: bool) -> bool {
-		self.0.pause(reopened)
+	pub(crate) fn pause(&mut self) -> bool {
+		self.0.pause()
+	}
+
+	/// Grant the peer nothing more, and let the transport evict the stream over unread bytes,
+	/// until it is next read. For a stream left unread until something else says how to read it.
+	pub(crate) fn park(&mut self) {
+		self.0.park()
 	}
 
 	/// Return the credit [`Self::pause`] reserved, as ingest reads the stream again.
@@ -753,6 +764,8 @@ enum Shaping {
 	Unsupported,
 	/// The window last set with [`poll::RecvStream::set_window`].
 	Shaped { window: u64, slot: Option<u64> },
+	/// The window is zero until the stream is next read, which restores its full credit.
+	Parked { slot: Option<u64> },
 }
 
 impl<T> Budgeted<T> {
@@ -769,7 +782,8 @@ impl<T> Budgeted<T> {
 	/// The credit this stream lets the peer send past the room its group has left, from its
 	/// slot, taking one on first use; see [`Pacing::allowance`].
 	fn allowance(&mut self, pacing: &Pacing) -> u64 {
-		let (Shaping::Unasked { slot } | Shaping::Shaped { slot, .. }) = &mut self.shaping else {
+		let (Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } | Shaping::Parked { slot }) = &mut self.shaping
+		else {
 			return 0;
 		};
 		let slot = match slot {
@@ -810,7 +824,7 @@ impl<T: poll::RecvStream> Budgeted<T> {
 	fn set_window(&mut self, window: u64) -> Option<u64> {
 		let slot = match self.shaping {
 			Shaping::Unsupported => return None,
-			Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } => slot,
+			Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } | Shaping::Parked { slot } => slot,
 		};
 		let credit = self.stream.set_window(window);
 		self.shaping = match credit {
@@ -822,12 +836,23 @@ impl<T: poll::RecvStream> Budgeted<T> {
 		};
 		credit
 	}
+
+	/// Restore a parked stream's full credit as it is read again, which admission may have
+	/// widened since it parked.
+	fn unpark(&mut self) {
+		if matches!(self.shaping, Shaping::Parked { .. })
+			&& let Some(shared) = self.session.upgrade()
+			&& let Some(receive) = shared.session.receive_window()
+		{
+			Budgeted::set_window(self, receive.stream);
+		}
+	}
 }
 
 impl<T> Drop for Budgeted<T> {
 	fn drop(&mut self) {
 		self.release();
-		if let Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } = self.shaping {
+		if let Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } | Shaping::Parked { slot } = self.shaping {
 			self.free(slot);
 		}
 	}
@@ -948,7 +973,8 @@ trait ErasedRecv: Send + Sync {
 	fn shape(&mut self, room: Option<u64>, unsealed: u64);
 	fn shaper(&mut self) -> Shaper;
 	fn shaped(&mut self, window: u64);
-	fn pause(&mut self, reopened: bool) -> bool;
+	fn pause(&mut self) -> bool;
+	fn park(&mut self);
 	fn resume(&mut self);
 }
 
@@ -1165,12 +1191,14 @@ fn own_offset<T: poll::SendStream<Offset: Send + Sync>>(offset: &Offset) -> &T::
 
 impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Lease<'_>, Error>> {
+		self.unpark();
 		poll::RecvStream::poll_lease(&mut self.stream, waiter, want)
 			.map(|res| res.map(|lease| Lease(Box::new(lease))).map_err(Error::new))
 	}
 
 	// Forwarded rather than left to the provided method, so reading a chunk never boxes a lease.
 	fn poll_read_chunk(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Error>> {
+		self.unpark();
 		poll::RecvStream::poll_read_chunk(&mut self.stream, waiter, max).map_err(Error::new)
 	}
 
@@ -1187,10 +1215,11 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 	}
 
 	fn set_window(&mut self, window: u64) -> Option<u64> {
-		poll::RecvStream::set_window(&mut self.stream, window)
+		Budgeted::set_window(self, window)
 	}
 
 	fn window(&mut self) -> u64 {
+		self.unpark();
 		let pacing = self.pacing();
 		// Whether the transport shapes credit decides the window, so ask before the first one
 		// rather than learn it from the first shaping that moves.
@@ -1220,6 +1249,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		let current = match self.shaping {
 			Shaping::Unasked { .. } if pacing.cap > 0 => pacing.stream,
 			Shaping::Shaped { window, .. } if pacing.cap > 0 => window,
+			Shaping::Parked { .. } if pacing.cap > 0 => 0,
 			_ => return Shaper::default(),
 		};
 		Shaper {
@@ -1236,7 +1266,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		}
 	}
 
-	fn pause(&mut self, reopened: bool) -> bool {
+	fn pause(&mut self) -> bool {
 		if self.held.is_some() {
 			return true;
 		}
@@ -1251,29 +1281,25 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 			self.held = Some(0);
 			return true;
 		};
-		let pacing = self.pacing();
-		// The least it could hold, checked first, so a stream past the cap reads on without
-		// taking the transport's lock.
-		let unshaped = matches!(self.shaping, Shaping::Unsupported);
-		let least = match unshaped {
-			true => receive.stream,
-			false => 0,
-		};
-		if shared.paused.load(Ordering::Acquire).saturating_add(least) > pacing.cap {
-			return false;
-		}
-		// A gate can close again over credit granted while nobody was owed the group.
-		// Shrinking the window cannot revoke that grant. Read on until it fits this slot.
-		let allowance = self.allowance(&pacing);
-		let charge = match Budgeted::set_window(self, allowance) {
-			Some(credit) if reopened && credit > allowance => return false,
-			credit => credit.unwrap_or(receive.stream).min(connection),
-		};
+		let charge = receive.stream.min(connection);
 		if !shared.reserve(charge, connection) {
 			return false;
 		}
 		self.held = Some(charge);
 		true
+	}
+
+	fn park(&mut self) {
+		if matches!(self.shaping, Shaping::Parked { .. })
+			// Only a stream whose full credit is known can be given it back.
+			|| self.session.upgrade().and_then(|shared| shared.session.receive_window()).is_none()
+			|| Budgeted::set_window(self, 0).is_none()
+		{
+			return;
+		}
+		if let Shaping::Shaped { slot, .. } = self.shaping {
+			self.shaping = Shaping::Parked { slot };
+		}
 	}
 
 	fn resume(&mut self) {
@@ -1544,4 +1570,4 @@ impl poll::Lease for Lease<'_> {
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;

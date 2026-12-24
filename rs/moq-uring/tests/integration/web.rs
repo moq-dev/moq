@@ -1648,8 +1648,22 @@ impl Peer {
 		certs: &support::Certs,
 		before: impl AsyncFnOnce(&quic::Connection),
 	) -> (Self, quic::web::Session, usize) {
+		Self::connect_within(handle, certs, None, before).await
+	}
+
+	/// [`Self::connect`] to a server whose connection receive window is `window` bytes, or the
+	/// default.
+	async fn connect_within(
+		handle: &moq_uring::Handle,
+		certs: &support::Certs,
+		window: Option<std::num::NonZeroU64>,
+		before: impl AsyncFnOnce(&quic::Connection),
+	) -> (Self, quic::web::Session, usize) {
 		let mut server = quic::server::Config::new(certs.server(&["h3"]));
 		server.transport.limits.max_streams = std::num::NonZeroU64::new(4 * MANY as u64);
+		if window.is_some() {
+			server.transport.limits.receive_window = window;
+		}
 		let socket = || {
 			handle
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
@@ -1817,6 +1831,55 @@ fn handshake_keeps_only_streams_holding_credit() {
 			let mut recv = within(&handle, "the kept stream", session.accept_uni()).await.unwrap();
 			assert_eq!(recv.read_to_end(8).await.unwrap(), b"x");
 			drop(peer);
+		})
+		.expect("worker");
+}
+
+/// Bytes the peer leaves on the HTTP/3 streams nobody reads neither keep a stuck window from
+/// evicting the least urgent stream nor get those streams stopped, which would end the connection.
+#[test]
+fn unread_critical_streams_let_a_stuck_window_evict() {
+	use bytes::Buf;
+
+	const UNIT: usize = 12 * 1024;
+	let Some(mut worker) = worker("web") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+	worker
+		.block_on(async {
+			let window = std::num::NonZeroU64::new(16 * 1024);
+			let (mut peer, session, _) = Peer::connect_within(&handle, &certs, window, async |_| {}).await;
+			// A reserved frame, as browsers send, and a QPACK encoder's instructions.
+			write_raw(&mut peer.control, &[0x21, 0x02, b'h', b'i']).await;
+			let qpack = open_uni(&peer.conn, &[0x02, 0x20], false).await.unwrap();
+
+			// Two units arrive in part, and neither has room for the rest.
+			let mut unit = vec![0x40, 0x54, 0x00];
+			unit.resize(3 + UNIT, b'x');
+			let _low = open_uni(&peer.conn, &unit[..UNIT / 2], false).await.unwrap();
+			let mut low = within(&handle, "the low stream", session.accept_uni()).await.unwrap();
+			low.set_priority(0);
+			let reading = async {
+				let mut high = session.accept_uni().await.unwrap();
+				high.set_priority(1);
+				let low = kio::wait(|waiter| {
+					let lease = low.poll_lease(waiter, UNIT);
+					lease.map(|lease| lease.map(|lease| lease.remaining()))
+				});
+				let high = kio::wait(|waiter| {
+					let lease = high.poll_lease(waiter, UNIT);
+					lease.map(|lease| lease.map(|lease| lease.remaining()))
+				});
+				futures::join!(low, high)
+			};
+			let both = async { futures::join!(open_uni(&peer.conn, &unit, false), reading) };
+			let (_high, (low, high)) = within(&handle, "an eviction", both).await;
+			assert!(matches!(low, Err(quic::web::recv::Error::Evicted)), "{low:?}");
+			assert_eq!(high.unwrap(), UNIT);
+			for stream in [&peer.control, &qpack] {
+				let closed = stream.poll_closed(&kio::Waiter::noop());
+				assert!(closed.is_pending(), "a critical stream was stopped");
+			}
 		})
 		.expect("worker");
 }

@@ -1976,7 +1976,10 @@ impl GroupRecv {
 				Poll::Ready(_) => Poll::Ready(Ok(())),
 				// Unread meanwhile, so a reset or an eviction would otherwise go unseen, and an
 				// evicted stream holds further eviction off until it is stopped.
-				Poll::Pending => self.reader.poll_reset(waiter).map(Err),
+				Poll::Pending => {
+					self.reader.park();
+					self.reader.poll_reset(waiter).map(Err)
+				}
 			},
 			None => Poll::Ready(Ok(())),
 		});
@@ -2015,6 +2018,7 @@ impl GroupRecv {
 				None => break Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			};
 			duplicate.reading.park();
+			self.reader.park();
 			if let Poll::Ready(err) = self.reader.poll_reset(waiter) {
 				break Poll::Ready(Err(err));
 			}
@@ -2073,6 +2077,7 @@ impl GroupRecv {
 						self.reader.set_priority(crate::priority::RECV_PARKED);
 					}
 					// Unread meanwhile, so a reset or an eviction would otherwise go unseen.
+					self.reader.park();
 					self.reader.poll_reset(waiter).map(Err)
 				}
 			}

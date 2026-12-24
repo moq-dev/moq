@@ -2535,6 +2535,46 @@ async fn receive_drain_preserves_a_buffered_fill_and_tail() {
 	);
 }
 
+/// A stream that waits unread for another one pauses: whatever it leaves in the window must give
+/// way to the message or head it waits for. Reading it again returns its credit.
+#[kio::test]
+async fn a_stream_waiting_unread_is_paused() {
+	let timed = Fill::Serving(Some(Timescale::MICRO));
+	for (what, fill, script) in [
+		("alias", Fill::Done, tail_stream(KEY, 0, &[b"tail"])),
+		("tail", timed, tail_stream(KEY, 1, &[b"tail"])),
+		("fill", Fill::Requested, fill_stream(KEY, &[b"head"])),
+		("group fetch", Fill::Done, fill_stream(KEY, &[b"head"])),
+	] {
+		let h = Harness::new(fill, vec![script]);
+		let slot = kio::Producer::new(GroupFetch::Pending);
+		match what {
+			"alias" => h.subscriber.state.lock().aliases = Default::default(),
+			"group fetch" => {
+				let slot = slot.clone();
+				h.subscriber.state.lock().group_fetches.insert(REQUEST, slot);
+			}
+			_ => {}
+		}
+		let session = h.session.clone();
+		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+		let (recv, windows) = crate::transport::boxed::test::shaped(recv);
+		let mut stream = Reader::new(recv, VERSION);
+		{
+			let mut subscriber = h.subscriber.clone();
+			let mut receiving: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + '_>> = match what {
+				"alias" | "tail" => Box::pin(subscriber.recv_group(&mut stream)),
+				_ => Box::pin(subscriber.recv_fill(&mut stream)),
+			};
+			assert!(!windows.paused(), "{what}: not before its header");
+			assert!(futures::poll!(receiving.as_mut()).is_pending(), "{what}");
+			assert!(windows.paused(), "{what}");
+		}
+		assert!(stream.poll_has_more(&kio::Waiter::noop()).is_ready(), "{what}");
+		assert!(!windows.paused(), "{what}: read again");
+	}
+}
+
 /// A fetch stream can arrive before SUBSCRIBE_OK commits the pending track. It waits
 /// for that response instead of looking up a producer that does not exist yet.
 #[kio::test]

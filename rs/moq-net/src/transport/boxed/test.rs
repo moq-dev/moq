@@ -1,5 +1,5 @@
 use super::*;
-use crate::lite::test_transport::SinkSession;
+use crate::lite::test_transport::{PendingRecv, SinkSession};
 
 fn accept(session: &Session) -> RecvStream {
 	let Poll::Ready(Ok((_, recv))) = poll::Session::poll_accept_bi(session, &kio::Waiter::noop()) else {
@@ -19,45 +19,84 @@ fn paused_streams_hold_at_most_half_the_connection_window() {
 			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
 	);
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
-	assert!(streams[0].pause(false));
-	assert!(streams[0].pause(false), "a paused stream reserves once");
-	assert!(streams[1].pause(false));
-	assert!(!streams[2].pause(false), "a third would hold 60 of 100");
+	assert!(streams[0].pause());
+	assert!(streams[0].pause(), "a paused stream reserves once");
+	assert!(streams[1].pause());
+	assert!(!streams[2].pause(), "a third would hold 60 of 100");
 
 	streams[0].resume();
-	assert!(streams[2].pause(false), "a resumed stream returned its share");
+	assert!(streams[2].pause(), "a resumed stream returned its share");
 	drop(streams.remove(1));
-	assert!(accept(&session).pause(false), "so did a dropped one");
+	assert!(accept(&session).pause(), "so did a dropped one");
 
 	// Without a connection window nothing is shared, so every stream may pause.
 	let session =
 		Session::new(SinkSession::accepted_bi(gate.consume()).with_receive_window(ReceiveWindow::new(None, u64::MAX)));
 	let mut streams: Vec<_> = (0..3).map(|_| accept(&session)).collect();
-	assert!(streams.iter_mut().all(|stream| stream.pause(false)));
+	assert!(streams.iter_mut().all(|stream| stream.pause()));
 }
 
-/// A stream that records each window it is set to, and holds that much credit once set.
-struct Shaping {
-	granted: Arc<AtomicU64>,
+/// A stream that records each window it is set to.
+struct Shaping<T> {
+	stream: T,
 	windows: Arc<Mutex<Vec<u64>>>,
 }
 
-impl poll::RecvStream for Shaping {
-	type Error = crate::lite::test_transport::SinkError;
-	type Lease<'a> = poll::BufferedLease<'a>;
+impl<T: poll::RecvStream> poll::RecvStream for Shaping<T> {
+	type Error = T::Error;
+	type Lease<'a> = T::Lease<'a>;
 
-	fn poll_lease(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
-		Poll::Pending
+	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
+		self.stream.poll_lease(waiter, want)
 	}
 
-	fn set_priority(&mut self, _: i64) {}
+	fn set_priority(&mut self, priority: i64) {
+		self.stream.set_priority(priority)
+	}
 
-	fn stop(&mut self, _: u32) {}
+	fn stop(&mut self, code: u32) {
+		self.stream.stop(code)
+	}
+
+	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
+		self.stream.poll_reset(waiter)
+	}
 
 	fn set_window(&mut self, window: u64) -> Option<u64> {
 		self.windows.lock().unwrap().push(window);
-		Some(window.max(self.granted.load(Ordering::Relaxed)))
+		Some(window)
 	}
+}
+
+/// The windows set on a stream from [`shaped`], whose session lives as long.
+pub(crate) struct Windows {
+	windows: Arc<Mutex<Vec<u64>>>,
+	_session: Session,
+}
+
+impl Windows {
+	/// Whether the stream is paused, granting its peer nothing.
+	pub(crate) fn paused(&self) -> bool {
+		self.windows.lock().unwrap().last() == Some(&0)
+	}
+}
+
+/// Box `stream` as if its transport shaped its credit.
+pub(crate) fn shaped(stream: impl poll::RecvStream + Send + Sync) -> (RecvStream, Windows) {
+	let session = shaping_session();
+	let windows = Arc::new(Mutex::new(Vec::new()));
+	let stream = Shaping {
+		stream,
+		windows: windows.clone(),
+	};
+	let stream = RecvStream::budgeted(stream, session.budget());
+	(
+		stream,
+		Windows {
+			windows,
+			_session: session,
+		},
+	)
 }
 
 const CONNECTION: u64 = 128 * 1024;
@@ -76,16 +115,16 @@ fn shaping_session() -> Session {
 fn shaping(session: &Session) -> (RecvStream, Arc<Mutex<Vec<u64>>>) {
 	let windows = Arc::new(Mutex::new(Vec::new()));
 	let stream = Shaping {
-		granted: Arc::default(),
+		stream: PendingRecv,
 		windows: windows.clone(),
 	};
 	(RecvStream::budgeted(stream, session.budget()), windows)
 }
 
 /// A stream on a transport that shapes credit lets the peer send what its group has room
-/// for plus the allowance of its slot, and pauses holding what the transport says it holds.
+/// for plus the allowance of its slot.
 #[test]
-fn a_shaped_stream_pauses_at_the_credit_it_holds() {
+fn a_shaped_stream_is_granted_its_room() {
 	let session = shaping_session();
 	let (mut first, first_windows) = shaping(&session);
 	let (mut stream, windows) = shaping(&session);
@@ -109,73 +148,70 @@ fn a_shaped_stream_pauses_at_the_credit_it_holds() {
 		"asked once, then a smaller window always applies, a larger only past half an allowance, and never short of the segment's rest"
 	);
 
-	// Each pauses at its allowance: the first a half of the cap, the second a sixth.
-	assert!(first.pause(false));
-	assert!(stream.pause(false));
+	// Out of room, each keeps its allowance: the first a half of the cap, the second a sixth.
+	first.shape(Some(0), 0);
+	stream.shape(Some(0), 0);
 	assert_eq!(*first_windows.lock().unwrap(), [CAP / 2]);
 	assert_eq!(windows.lock().unwrap().last(), Some(&allowance));
-	first.resume();
-	stream.resume();
 }
 
-/// A larger next frame can close an ordinary gate before the initial grant drains.
-/// Once nobody is owed the group, a new reader must not reserve that much again.
+/// A zero window marks a stream paused, so one still being read never shapes to it, however
+/// little its slot allows.
 #[test]
-fn a_reopened_gate_cannot_spend_another_slots_allowance() {
-	let session = shaping_session();
-	let granted = Arc::new(AtomicU64::new(STREAM));
-	let stream = Shaping {
-		granted: granted.clone(),
-		windows: Arc::default(),
+fn a_stream_being_read_never_shapes_to_zero() {
+	let shaper = Shaper {
+		active: true,
+		stream: STREAM,
+		allowance: 0,
+		current: STREAM,
 	};
-	let stream = RecvStream::budgeted(stream, session.budget());
-	let mut reader = crate::coding::Reader::new(stream, crate::lite::Version::Lite05);
-	let mut writer = crate::group::Info { start: 0 }.produce();
-	let idle = writer.consume();
-	writer
-		.write_frame(crate::frame::Frame::new(
-			crate::Timestamp::ZERO,
-			Bytes::from_static(b"x"),
-		))
-		.unwrap();
-	let group = crate::recv::Group::new(writer);
-	let header = crate::frame::Header::from(crate::frame::Info {
-		size: 2 * STREAM,
-		timestamp: crate::Timestamp::ZERO,
-	});
-	let waiter = &kio::Waiter::noop();
-	assert!(
-		reader.poll_admit(waiter, &group, &header).is_pending(),
-		"protect the idle reader"
-	);
-	drop(idle);
-	assert!(matches!(
-		reader.poll_admit(waiter, &group, &header),
-		Poll::Ready(Ok(()))
-	));
-	let _new = group.consume();
-	assert!(matches!(
-		reader.poll_admit(waiter, &group, &header),
-		Poll::Ready(Ok(()))
-	));
-	let (mut later, _) = shaping(&session);
-	assert!(later.pause(false), "the next slot still fits");
-	granted.store(0, Ordering::Relaxed);
-	assert!(
-		reader.poll_admit(waiter, &group, &header).is_pending(),
-		"the grant drained"
-	);
+	assert_eq!(shaper.window(Some(0), 0), Some(1));
 }
 
-/// However many streams pause at once, and however they arrive, every one fits: the
-/// allowances of any number of slots add up to under the cap, and a stream that ends gives
-/// its slot, and so its allowance, to the next.
+/// A parked stream grants nothing until it is next read, which restores its full credit, as
+/// widened since; parking twice, or a transport that cannot shape, changes nothing.
 #[test]
-fn any_number_of_shaped_streams_pause() {
+fn a_parked_stream_reopens_once_read() {
 	let session = shaping_session();
-	let mut streams: Vec<_> = (0..1000).map(|_| shaping(&session)).collect();
+	let (mut stream, windows) = shaping(&session);
+	stream.park();
+	stream.park();
+	assert_eq!(*windows.lock().unwrap(), [0]);
+	let waiter = &kio::Waiter::noop();
+	assert!(poll::RecvStream::poll_reset(&mut stream, waiter).is_pending());
+	assert_eq!(*windows.lock().unwrap(), [0], "watching for a reset reads nothing");
+	assert!(poll::RecvStream::poll_lease(&mut stream, waiter, 1).is_pending());
+	assert!(poll::RecvStream::poll_lease(&mut stream, waiter, 1).is_pending());
+	assert_eq!(*windows.lock().unwrap(), [0, STREAM]);
+
+	// Reading by chunk reopens it too, and it keeps its slot.
+	stream.shape(Some(0), 0);
+	stream.park();
+	assert!(poll::RecvStream::poll_read_chunk(&mut stream, waiter, 1).is_pending());
+	assert_eq!(*windows.lock().unwrap(), [0, STREAM, CAP / 2, 0, STREAM]);
+
+	let gate = kio::Producer::new(true);
+	let unshaped = Session::new(
+		SinkSession::accepted_bi(gate.consume())
+			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(100), 20)),
+	);
+	let mut stream = accept(&unshaped);
+	stream.park();
+	assert_eq!(stream.window(), 20, "still paces at its credit");
+	assert!(stream.pause());
+}
+
+/// However many streams run out of room at once, and however they arrive, what they are still
+/// granted fits: the allowances of any number of slots add up to under the cap, and a stream
+/// that ends gives its slot, and so its allowance, to the next.
+#[test]
+fn any_number_of_shaped_streams_fit_the_cap() {
+	// Streams past this many round their allowance down to the byte that keeps one being read.
+	const STREAMS: usize = 200;
+	let session = shaping_session();
+	let mut streams: Vec<_> = (0..STREAMS).map(|_| shaping(&session)).collect();
 	for (stream, _) in &mut streams {
-		assert!(stream.pause(false), "every stream fits");
+		stream.shape(Some(0), 0);
 	}
 	let held = streams.iter().map(|(_, w)| *w.lock().unwrap().last().unwrap());
 	assert!(held.sum::<u64>() <= CAP, "within the cap");
@@ -184,7 +220,7 @@ fn any_number_of_shaped_streams_pause() {
 	let (_, windows) = streams.remove(2);
 	let allowance = *windows.lock().unwrap().last().unwrap();
 	let (mut stream, windows) = shaping(&session);
-	assert!(stream.pause(false));
+	stream.shape(Some(0), 0);
 	assert_eq!(*windows.lock().unwrap(), [allowance]);
 }
 
@@ -464,7 +500,7 @@ fn a_stream_paces_at_the_window_widened_after_it_arrived() {
 fn an_unbounded_stream_never_pauses() {
 	let gate = kio::Producer::new(true);
 	let session = Session::new(SinkSession::accepted_bi(gate.consume()));
-	assert!(!accept(&session).pause(false));
+	assert!(!accept(&session).pause());
 
 	let session = Session::new(
 		SinkSession::accepted_bi(gate.consume())
@@ -472,7 +508,7 @@ fn an_unbounded_stream_never_pauses() {
 	);
 	let mut stream = accept(&session);
 	drop(session);
-	assert!(!stream.pause(false));
+	assert!(!stream.pause());
 }
 
 #[test]
@@ -507,17 +543,7 @@ fn final_write_leaves_the_preemption_list_only_when_drained() {
 #[test]
 fn lease_model_budget() {
 	use crate::model::pace::budget;
-	let session = shaping_session();
 	for connection in [2u8, 4, 8] {
-		for paused in 0..=connection / 2 {
-			for charge in 0..=connection {
-				session.inner.paused.store(paused.into(), Ordering::Release);
-				let fits = budget::fits(connection, paused, charge);
-				assert_eq!(session.inner.reserve(charge.into(), connection.into()), fits);
-				let expected = if fits { paused + charge } else { paused };
-				assert_eq!(session.inner.paused.load(Ordering::Acquire), u64::from(expected));
-			}
-		}
 		for stream in 1..=3u8 {
 			let pacing = Pacing::new(Some(ReceiveWindow::new(
 				std::num::NonZeroU64::new(connection.into()),

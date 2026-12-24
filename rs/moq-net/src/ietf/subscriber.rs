@@ -6541,7 +6541,10 @@ impl RecvGroup {
 		// stream holds further eviction off until it is stopped.
 		let resolved = wait!(Resolve => match resolving.poll(waiter) {
 			Poll::Ready(resolved) => Poll::Ready(Ok(resolved)),
-			Poll::Pending => stream.poll_reset(waiter).map(Err),
+			Poll::Pending => {
+				stream.park();
+				stream.poll_reset(waiter).map(Err)
+			}
 		})?;
 		let request_id = match resolved {
 			Ok(request_id) => request_id,
@@ -6829,9 +6832,12 @@ impl OpenGroup {
 					};
 				}
 				OpenStep::ClaimEarly => {
-					if let Some((producer, next)) =
-						ready!(poll_claim_fill(fill, track, key, None, self.timed, reading, waiter))?
-					{
+					let claimed = poll_claim_fill(fill, track, key, None, self.timed, reading, waiter);
+					if claimed.is_pending() {
+						// The fill may need the credit of whatever this stream leaves unread.
+						stream.park();
+					}
+					if let Some((producer, next)) = ready!(claimed)? {
 						return Poll::Ready(Ok(Opened::group(producer, next)));
 					}
 					self.step = OpenStep::PeekFirst;
@@ -6926,7 +6932,11 @@ impl OpenGroup {
 					return Poll::Ready(Ok(Opened::EndOfTrack { object, properties }));
 				}
 				OpenStep::ClaimTail(start) => {
-					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
+					let claimed = poll_claim_fill(fill, track, key, start, self.timed, reading, waiter);
+					if claimed.is_pending() {
+						stream.park();
+					}
+					let claimed = ready!(claimed)?;
 					return Poll::Ready(match (start, claimed) {
 						(Some(start), Some((producer, _))) => Ok(Opened::group(producer, start)),
 						(None, Some((producer, next))) => Ok(Opened::group(producer, next)),
@@ -7190,7 +7200,11 @@ impl RecvFill {
 					debug_assert!(false, "fill closed while a receive task owns it");
 					Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 				}
-				Poll::Pending => Poll::Pending,
+				Poll::Pending => {
+					// The SUBSCRIBE_OK may need the credit of whatever this stream leaves unread.
+					stream.park();
+					Poll::Pending
+				}
 			}
 		})?;
 		let filling: Filling = Filling(fill.clone());
@@ -8344,7 +8358,11 @@ impl RecvGroupFetch {
 				}
 			}),
 			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
-			Poll::Pending => Poll::Pending,
+			Poll::Pending => {
+				// The FETCH_OK may need the credit of whatever this stream leaves unread.
+				stream.park();
+				Poll::Pending
+			}
 		});
 		let mut writer: RangeWriter = RangeWriter::new(taken?, self.slot.clone());
 		let objects: GroupFetchObjects = GroupFetchObjects::new(self.version);

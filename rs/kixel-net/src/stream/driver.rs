@@ -627,6 +627,11 @@ impl<S: Session> Leg<S> {
 		Some(out.into_inner().into())
 	}
 
+	/// The window the peer's stream is read under, if its transport shapes one.
+	fn size(&self) -> Option<u64> {
+		self.window.as_ref().map(Window::size)
+	}
+
 	/// Poll what the peer sends toward the pipe, and let its window follow.
 	fn poll_inward(&mut self, inward: &mut Inward<S>, waiter: &kio::Waiter) -> Poll<()> {
 		let over = inward.poll(waiter);
@@ -641,7 +646,7 @@ impl<S: Session> Leg<S> {
 					let rtt = session.metrics().rtt();
 					let size = receive.and_then(|receive| window.grow(&receive, rtt, self.shared.clock.now(), read));
 					if let Some(size) = size {
-						inward.recv().set_window(size);
+						inward.set_window(size);
 					}
 				}
 			}
@@ -665,10 +670,14 @@ impl<S: Session> Leg<S> {
 				Poll::Ready(Recv::Finished) => return Err("a tunnel without a DIAL".to_owned()),
 				Poll::Ready(Recv::Malformed(err)) => return Err(err.to_string()),
 			},
-			Stage::Routing(mut dial, send, recv) => {
+			Stage::Routing(mut dial, send, mut recv) => {
 				let tag = self.shared.link.tag();
 				match self.shared.switch.poll_route(Some(tag), &mut dial, waiter) {
 					Poll::Pending => {
+						// What it sent ahead waits unread, which must not keep a stuck window stuck.
+						if self.window.is_some() {
+							recv.set_window(0);
+						}
 						// A dialer that only reset may still want the answer.
 						let gone = send.poll_closed(waiter).is_ready();
 						let mut stage = Stage::Routing(dial, send, recv);
@@ -683,7 +692,7 @@ impl<S: Session> Leg<S> {
 						self.trace = Some(Trace::new(&dial));
 						let placed = way.dial(dial, false, self.shared.exit.buffer);
 						Next::Go(Stage::Asked {
-							inward: Flow::new(recv, placed.send, Bytes::new()),
+							inward: Flow::new(recv, self.size(), placed.send, Bytes::new()),
 							awaited: placed.awaited,
 							send,
 							recv: placed.recv,
@@ -717,7 +726,7 @@ impl<S: Session> Leg<S> {
 						self.open();
 						Next::Go(Stage::Open {
 							inward,
-							outward: Flow::new(recv, send, message(wire::Verdict::Accept)),
+							outward: Flow::new(recv, None, send, message(wire::Verdict::Accept)),
 						})
 					}
 					Verdict::Refused(code) => {
@@ -767,7 +776,7 @@ impl<S: Session> Leg<S> {
 						self.window = self.shared.window(&mut back);
 						self.trace = call.own.then(|| Trace::new(&call.dial));
 						Next::Go(Stage::Dialing {
-							outward: Flow::new(call.recv, out, header),
+							outward: Flow::new(call.recv, None, out, header),
 							reader: Reader::<S>::new(back),
 							judge: call.judge,
 							send: call.send,
@@ -800,7 +809,7 @@ impl<S: Session> Leg<S> {
 						judge.settle(Verdict::Accepted);
 						self.open();
 						Next::Go(Stage::Open {
-							inward: Flow::new(reader.into_inner(), send, Bytes::new()),
+							inward: Flow::new(reader.into_inner(), self.size(), send, Bytes::new()),
 							outward,
 						})
 					}
