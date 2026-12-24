@@ -22,7 +22,7 @@ type Job = {
 	steps?: Step[];
 };
 
-test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
+test("self-hosted x86-64 Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
 	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
 	expect(setups).toHaveLength(1);
@@ -89,7 +89,9 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 	expect(selfHosted.with["remote-url"]).toBeUndefined();
 	expect(selfHosted.with["server-url"]).toBeUndefined();
 	expect(selfHosted.with.namespace).toBeUndefined();
-	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" })).toBe("remote");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux", arch: "X64" })).toBe("remote");
+	// azure-arm's region has no cache server, and the action fails without one.
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux", arch: "ARM64" })).toBe("local");
 	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" })).toBe("local");
 	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" })).toBe("local");
 	const dropState = action.runs.steps.find((step: Step) => step.name === "Drop another mbx version's private state");

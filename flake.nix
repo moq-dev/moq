@@ -321,12 +321,11 @@
             ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
-          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: the formatter is not provisioned on aarch64-linux,
-          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
-          # would compile the whole Swift toolchain for one formatter; macOS uses
-          # Xcode's instead (sh/swift/format.sh).
-          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
+          # too; the merge queue is what enforces it. cache.nixos.org stopped
+          # carrying a Darwin swift-format, so a Mac would compile the whole
+          # Swift toolchain for one formatter; macOS uses Xcode's instead
+          # (sh/swift/format.sh).
+          ++ lib.optionals stdenv.hostPlatform.isLinux [
             swift-format
           ];
 

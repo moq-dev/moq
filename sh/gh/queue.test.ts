@@ -330,7 +330,7 @@ try {
 // read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(build.jobs), ["build"]);
+assert.deepEqual(Object.keys(build.jobs), ["build", "arm"]);
 assert.equal(build.jobs.build.name, "CI");
 assert.equal(
 	build.jobs.build.if,
@@ -338,6 +338,17 @@ assert.equal(
 );
 assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
+// The arm64 trial runs the same steps on main's candidate alone, and its failure must not fail the run.
+const { steps: armSteps, env: armEnv, ...arm } = build.jobs.arm;
+assert.deepEqual(armSteps, build.jobs.build.steps);
+assert.deepEqual(armEnv, build.jobs.build.env);
+assert.deepEqual(arm, {
+	name: "CI (arm64 trial)",
+	if: `github.repository == 'moq-dev/moq' && ${candidatePush}`,
+	"runs-on": ["self-hosted", "public-linux-arm64"],
+	"continue-on-error": true,
+	"timeout-minutes": 80,
+});
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
 assert.equal(

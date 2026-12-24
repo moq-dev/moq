@@ -16,8 +16,4 @@ keeps `ruff` in the uv dev group (`pyproject.toml:61`) only for editors, so
 two Ruff versions are pinned. Drop it from the dev group and `uv.lock`, and
 point editor setup at the dev shell's Ruff.
 
-Dropped 2026-11-12 (/quest-audit): checking Swift formatting on aarch64-linux
-once nixpkgs builds `swiftc` there. The x86 gates already check it, and only
-the release-PR Check on `ubuntu-24.04-arm` misses it.
-
 Public API: none. Wire: none.

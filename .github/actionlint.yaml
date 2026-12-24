@@ -2,6 +2,7 @@ self-hosted-runner:
   # The generic `public` runner group's label (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix).
   labels:
     - public
+    - public-linux-arm64
     - public-nvidia
     - nixos
 paths:
