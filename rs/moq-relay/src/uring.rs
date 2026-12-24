@@ -29,7 +29,7 @@ use tracing::Instrument;
 
 use crate::{
 	auth,
-	cluster::{self, Carries, Scoped},
+	cluster::{self, Scoped},
 	connection::Session,
 	shutdown,
 };
@@ -226,9 +226,9 @@ impl Workers {
 		// Every configured version's ALPN, as the tokio listener advertises.
 		// `h3` rides along for browsers, which negotiate the moq version as a
 		// WebTransport subprotocol instead.
-		// Links go last, so a client that offers both protocols gets MoQ.
-		let alpns: Vec<String> = (versions.alpns().into_iter())
-			.chain(server.link.map(|_| kixel_net::ALPN))
+		// Links go first: one carries the client's session, and its tunnels too.
+		let alpns: Vec<String> = (server.link.map(|_| kixel_net::ALPN).into_iter())
+			.chain(versions.alpns())
 			.map(str::to_owned)
 			.collect();
 
@@ -680,10 +680,6 @@ async fn serve_request(request: impl crate::incoming::Incoming, serve: Serve) {
 }
 
 /// A connection whose client awaits the relay's reply, in the protocol it negotiated.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "each connection's task holds one, taken apart before the session starts"
-)]
 enum Accepted {
 	Moq(Request),
 	Link(Linking),
@@ -898,8 +894,6 @@ pub(crate) struct Request {
 }
 
 impl crate::incoming::Incoming for Request {
-	const CARRIES: Carries = Carries::Broadcasts;
-
 	/// Spawned on the worker by [`ok`](Self::ok).
 	type Driver = ();
 
@@ -1028,8 +1022,6 @@ struct Linking {
 }
 
 impl crate::incoming::Incoming for Linking {
-	const CARRIES: Carries = Carries::Tunnels;
-
 	/// Spawned on the worker by [`ok`](Self::ok).
 	type Driver = ();
 
@@ -1082,8 +1074,9 @@ impl crate::incoming::Incoming for Linking {
 	}
 
 	async fn prepare(mut self, admitted: Scoped) -> anyhow::Result<(Self, auth::Lease)> {
-		self.terms = admitted.tunnels;
-		Ok((self, admitted.lease))
+		let (terms, lease) = crate::kixel::Terms::new(admitted)?;
+		self.terms = Some(terms);
+		Ok((self, lease))
 	}
 
 	async fn ok(self, lease: auth::Lease) -> anyhow::Result<(Session, auth::Lease, Self::Driver)> {
@@ -1099,20 +1092,18 @@ impl crate::incoming::Incoming for Linking {
 		limits.receive_window = limits.receive_window.or(window);
 		connected.pace(limits);
 
-		let config = crate::incoming::answered(&terms, &lease, request.peer());
+		let config = terms.config(&lease, request.peer())?;
 		let (link, driver) = request.ok(config, kio::clock::now())?;
 		connected.run(Running(driver));
-		let (session, tunnels) = terms.carry(&link)?;
-		let lease = crate::incoming::decided(lease, &session)?;
+		let (session, lease, running) = terms.start(&link, lease)?;
+		connected.run(running.moq);
 		let tunnels = async move {
-			tunnels.run().await;
-			// A peer that runs no tunnels has no use for the link.
-			drop(link);
+			if moq_tokio::panic::isolate(running.tunnels.run()).await.is_none() {
+				link.close(kixel_net::link::CloseCode::INTERNAL_ERROR, "panicked");
+			}
 		};
-		connected
-			.handle
-			.spawn(moq_tokio::panic::isolate(tunnels).in_current_span().map(drop));
-		Ok((Session::Link(session), lease, ()))
+		connected.handle.spawn(tunnels.in_current_span());
+		Ok((session, lease, ()))
 	}
 
 	async fn drive((): Self::Driver) -> anyhow::Result<()> {

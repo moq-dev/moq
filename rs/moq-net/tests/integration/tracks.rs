@@ -455,3 +455,15 @@ async fn a_listing_survives_an_unroutable_primary_then_link_loss() {
 	let _c = second.broadcast().create_track("c", None).unwrap();
 	assert_eq!(next(&mut listing).await, "+c");
 }
+
+over_a_link!(
+	a_listed_track_serves_its_cached_group,
+	a_listing_carries_track_info,
+	a_listing_follows_its_broadcast_onto_another_route,
+	a_listing_is_not_bounded_by_the_announces_cap,
+	a_listing_past_the_tracks_cap_is_reset,
+	a_listing_survives_an_unroutable_primary_then_link_loss,
+	a_relay_shares_its_upstream_listing,
+	a_session_lists_its_peers_datagram_tracks,
+	a_session_lists_its_peers_tracks,
+);

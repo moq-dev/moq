@@ -9,7 +9,7 @@ use support::AppendNext;
 
 use std::{rc::Rc, time::Duration};
 
-use moq_net::{Error, Prefix, Prefixes, Version, origin, track};
+use moq_net::{Error, Prefix, Prefixes, Version, origin, stats, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 fn produce_origin(hop: u64) -> origin::Producer {
@@ -130,3 +130,85 @@ async fn a_claim_is_shown_no_broader_than_its_grant_through_relays() {
 	settle().await;
 	assert_eq!(first(&two, "a/b/c").await.unwrap(), "a/b/c");
 }
+
+/// A relay tells its other peers of no claim that the handle it took them through withholds, over a
+/// connection or a Kixel link, and counts each it refused.
+#[kio::test]
+async fn a_claim_its_handle_withholds_is_told_to_nobody() {
+	for link in [false, true] {
+		let [publisher, relay, viewer] = [10, 1, 2].map(produce_origin);
+		let _routes = ["show", "private/x", "room/show", "room/.stats/x", "shared/forged"].map(|path| {
+			let route = publisher.route(path, origin::RouteOptions::default()).unwrap();
+			route.announce().unwrap();
+			route
+		});
+		let handle = (relay.exclude("private").unwrap())
+			.exclude_hidden("room")
+			.unwrap()
+			.mount("shared", "elsewhere")
+			.unwrap();
+		let registry = stats::Registry::new(stats::Config::new());
+		let session = stats::SessionInfo::new(moq_net::Path::from_static("publisher"));
+
+		let mut options = MockConnectOptions::new(lite07());
+		options.link = link;
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.client_subscribe = Some(handle);
+		options.client_stats = registry.tier(stats::Tier::default()).session(session);
+		let _publishing = connect_mock(options).await;
+		let mut options = MockConnectOptions::new(lite07());
+		options.link = link;
+		options.server_publish = Some(relay.consume().with_hidden(true));
+		options.client_subscribe = Some(viewer.clone());
+		let _viewing = connect_mock(options).await;
+
+		assert_eq!(announced(&viewer, "").await, ["room/show", "show"], "link={link}");
+		let mut report = stats::Report::default();
+		registry.report(&mut report, moq_net::clock::Instant::now());
+		let refused = report.sessions[0].presence.routes.refused;
+		assert_eq!(refused.scope, 3, "link={link}: {refused:?}");
+	}
+}
+
+/// A relay that only publishes to a peer, or only subscribes to it, passes on nothing the other way,
+/// over a connection or a Kixel link.
+#[kio::test]
+async fn a_one_way_session_moves_claims_one_way() {
+	for link in [false, true] {
+		for publishes in [false, true] {
+			let [a, b, a_viewer, b_viewer] = [1, 2, 3, 4].map(produce_origin);
+			let _routes = [(&a, "from-a"), (&b, "from-b")].map(|(origin, path)| {
+				let route = origin.route(path, origin::RouteOptions::default()).unwrap();
+				route.announce().unwrap();
+				route
+			});
+			let peers = |node: &origin::Producer| node.clone().with_link(origin::Link::Peer);
+			let mut options = MockConnectOptions::new(lite07());
+			options.link = link;
+			options.server_publish = Some(b.consume().with_hidden(true));
+			options.server_subscribe = Some(peers(&b));
+			match publishes {
+				true => options.client_publish = Some(a.consume().with_hidden(true)),
+				false => options.client_subscribe = Some(peers(&a)),
+			}
+			let _between = connect_mock(options).await;
+			let mut viewing = Vec::new();
+			for (node, viewer) in [(&a, &a_viewer), (&b, &b_viewer)] {
+				let mut options = MockConnectOptions::new(lite07());
+				options.link = link;
+				options.server_publish = Some(node.consume());
+				options.client_subscribe = Some(viewer.clone());
+				viewing.push(connect_mock(options).await);
+			}
+			let [at_a, at_b]: [&[&str]; 2] = match publishes {
+				true => [&["from-a"], &["from-a", "from-b"]],
+				false => [&["from-a", "from-b"], &["from-b"]],
+			};
+			let case = format!("link={link} publishes={publishes}");
+			assert_eq!(announced(&a_viewer, "").await, at_a, "{case}");
+			assert_eq!(announced(&b_viewer, "").await, at_b, "{case}");
+		}
+	}
+}
+
+over_a_link!(a_claim_is_shown_no_broader_than_its_grant_through_relays,);

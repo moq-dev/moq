@@ -619,3 +619,11 @@ async fn a_session_records_how_it_ended() {
 		assert_eq!(failed.expired, 1, "{version}: {failed:?}");
 	}
 }
+
+over_a_link!(
+	a_session_records_how_it_ended,
+	close_requires_subscriber_fin,
+	close_tail,
+	close_without_announcements_waits_on_no_acknowledgement,
+	track_info_interest_precedes_a_subscription,
+);

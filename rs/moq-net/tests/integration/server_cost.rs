@@ -75,3 +75,8 @@ async fn a_client_charges_the_server_declared_price() {
 		assert_eq!(cost(&receiver).await, 1, "{version}: an unpriced link");
 	}
 }
+
+over_a_link!(
+	a_client_charges_the_server_declared_price,
+	a_server_price_wins_over_the_client_declared_one,
+);

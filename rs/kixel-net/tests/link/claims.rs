@@ -1,8 +1,14 @@
+use std::sync::{
+	Arc,
+	atomic::{AtomicU64, Ordering},
+};
+
 use kixel_net::{
 	Prefixes,
 	auth::Grant,
-	link::{Attach, Config, Service},
+	link::{Attach, Config, Mount, Request, Service},
 	route::{Node, node::Gone, relay::Edit},
+	transport::memory::Session,
 };
 
 use crate::support::*;
@@ -172,4 +178,195 @@ fn a_relay_forwards_between_edges() {
 	assert_eq!(serve(&near), [stuck("show")]);
 	world.pass(LINGER);
 	assert_eq!(serve(&near), [gone("show", Gone::Lost)]);
+}
+
+/// A peer hears nothing of what is kept from it, and hears of what is mounted where it is mounted,
+/// as it asks for all of it or part, and as its grant moves.
+#[test]
+fn a_peer_hears_of_a_view() {
+	let mut world = World::new();
+	let relay = world.node(9, true);
+	for path in [
+		"room/show",
+		"room/private/show",
+		"room/lib/own",
+		"room/.stats/own",
+		"shared/lib/a",
+		"shared/lib/a/b",
+		"shared/lib/private",
+		"stats/room/x",
+		"stats/other",
+	] {
+		claim(&relay, path);
+	}
+	let attach = Attach::new(relay.clone())
+		.with_root(path("room"))
+		.with_excluded(["room/private", "room/lib/private"].map(path))
+		.with_mount(Mount::new(path("room/lib"), path("shared/lib")))
+		.with_mount(Mount::new(path("room/.stats"), path("stats/room")));
+	let serve_view = |_: &Request<Session>| {
+		(Config::new().with_node(node_id(9)))
+			.with_grant(Grant::all())
+			.with_service(Service::Moq, attach.clone())
+	};
+
+	let all = ["lib/a", "lib/a/b", "show"].map(|path| live(path, 1));
+	let node = world.node(1, false);
+	let viewer = world.link(on(Service::Moq, &node), serve_view);
+	assert_eq!(last(serve(&viewer.client.service(Service::Moq).unwrap())), all);
+
+	// Hidden claims are told to one that asks, and a mount's go by the name it is told.
+	let node = world.node(2, false);
+	let asks = Attach::new(node).with_hidden(true);
+	let client = Config::new().with_grant(Grant::all()).with_service(Service::Moq, asks);
+	let pair = world.link(client, serve_view);
+	let near = pair.client.service(Service::Moq).unwrap();
+	assert_eq!(last(serve(&near))[0], live(".stats/x", 1));
+
+	// What the relay learns later comes and goes under the same names.
+	claim(&relay, "shared/lib/late");
+	claim(&relay, "room/lib/late-own");
+	claim(&relay, "room/private/late");
+	world.settle();
+	assert_eq!(serve(&near), [live("lib/late", 1)]);
+	unclaim(&relay, "shared/lib/late");
+	world.settle();
+	assert_eq!(serve(&near), [gone("lib/late", Gone::Ended)]);
+
+	// A narrower grant reads part of a mount, and a wider one the rest.
+	let subscribe = |to: &str| Grant::all().with_subscribe(prefix(to));
+	pair.server.grant(subscribe("lib/a/b"));
+	world.settle();
+	assert_eq!(
+		last(serve(&near)),
+		[stuck(".stats/x"), stuck("lib/a"), stuck("show")],
+		"only what the grant leaves is told"
+	);
+	pair.server.grant(Grant::all());
+	world.settle();
+	assert_eq!(
+		last(serve(&near)),
+		[live(".stats/x", 1), live("lib/a", 1), live("show", 1)]
+	);
+
+	// So does asking for part of one, and for nothing the peer is kept from.
+	for (asked, told) in [
+		("lib", vec![live("lib/a", 1), live("lib/a/b", 1)]),
+		("lib/a/b", vec![live("lib/a/b", 1)]),
+		(".stats/x", vec![live(".stats/x", 1)]),
+		("lib/private", vec![]),
+		("private", vec![]),
+	] {
+		let node = world.node(rand_id(), false);
+		let asks = Attach::new(node).with_hidden(true).with_watch([path(asked)]);
+		let client = Config::new().with_grant(Grant::all()).with_service(Service::Moq, asks);
+		let pair = world.link(client, serve_view);
+		let near = pair.client.service(Service::Moq).unwrap();
+		assert_eq!(last(serve(&near)), told, "{asked}");
+		assert_eq!(
+			ready(near.poll_unsynced(&noop(), None)).unwrap(),
+			Default::default(),
+			"{asked}: the peer sent all there is"
+		);
+	}
+}
+
+/// A mount above where the peer's paths start covers all it sees, and one of a single claim shows
+/// nothing beneath it.
+#[test]
+fn a_mount_covers_its_root_or_one_claim() {
+	let mut world = World::new();
+	let relay = world.node(9, true);
+	for path in ["a/b/own", "target/b/show", "one", "one/below"] {
+		claim(&relay, path);
+	}
+	let told = |world: &mut World, attach: Attach| {
+		let node = world.node(rand_id(), false);
+		let server = |_: &Request<Session>| {
+			(Config::new().with_node(node_id(9)))
+				.with_grant(Grant::all())
+				.with_service(Service::Moq, attach)
+		};
+		let pair = world.link(on(Service::Moq, &node), server);
+		last(serve(&pair.client.service(Service::Moq).unwrap()))
+	};
+	let attach = Attach::new(relay.clone()).with_root(path("a/b"));
+	let above = attach.clone().with_mount(Mount::new(path("a"), path("target")));
+	assert_eq!(told(&mut world, above), [live("show", 1)]);
+	let one = attach
+		.clone()
+		.with_mount(Mount::new(path("a/b/c"), path("one")).with_exact(true));
+	assert_eq!(told(&mut world, one), [live("c", 1), live("own", 1)]);
+	assert_eq!(told(&mut world, attach.with_excluded([path("a")])), []);
+}
+
+/// Two relays that hide anything from each other exchange claims alone.
+#[test]
+fn a_view_exchanges_no_routes() {
+	for (edit, routes) in [
+		((|attach| attach) as fn(Attach) -> Attach, true),
+		(|attach| attach.with_excluded([path("x")]), false),
+		(|attach| attach.with_mount(Mount::new(path("x"), path("y"))), false),
+		(|attach| attach.with_routes(false), false),
+	] {
+		let mut world = World::new();
+		let [a, b] = [1, 2].map(|id| world.node(id, true));
+		claim(&a, "show");
+		let relay = |id, attach| {
+			(Config::new().with_node(node_id(id)))
+				.with_grant(Grant::all())
+				.with_service(Service::Moq, attach)
+		};
+		let pair = world.link(relay(1, edit(Attach::new(a))), |_| relay(2, Attach::new(b)));
+		let seen = serve(&pair.server.service(Service::Moq).unwrap());
+		assert!(
+			matches!(&seen[..], [Seen::Live(_, named, _)] if named.is_some() == routes),
+			"{seen:?}"
+		);
+	}
+}
+
+/// A claim the service would not take reaches nobody, whatever grant covers it.
+#[test]
+fn a_claim_not_taken_reaches_nobody() {
+	#[derive(Default)]
+	struct Refused(AtomicU64);
+	impl kixel_net::route::Stats for Refused {
+		fn refuse_looped(&self, _: u64) {}
+		fn refuse_scoped(&self, count: u64) {
+			self.0.fetch_add(count, Ordering::Relaxed);
+		}
+		fn route_changed(&self, _: u64) {}
+	}
+
+	let mut world = World::new();
+	let relay = world.node(9, true);
+	let refused = Arc::new(Refused::default());
+	let attach = Attach::new(relay.clone())
+		.with_root(path("room"))
+		.with_takes(|at| !at.has_prefix(&path("room/stats")))
+		.with_stats(refused.clone());
+	let server = |attach: Attach| {
+		(Config::new().with_node(node_id(9)))
+			.with_grant(Grant::all())
+			.with_service(Service::Moq, attach)
+	};
+	let [publisher, viewer] = [1, 2].map(|id| world.node(id, false));
+	for path in ["show", "stats", "stats/x"] {
+		claim(&publisher, path);
+	}
+	let publisher = world.link(on(Service::Moq, &publisher), |_| server(attach));
+	let viewer = world.link(on(Service::Moq, &viewer), |_| server(Attach::new(relay)));
+	let [near, far] = [&viewer.client, &publisher.server].map(|link| link.service(Service::Moq).unwrap());
+	assert_eq!(serve(&far), [live("room/show", 1)]);
+	assert_eq!(serve(&near), [live("room/show", 2)]);
+	assert_eq!(refused.0.load(Ordering::Relaxed), 2);
+
+	// Nor does a grant that comes to cover it file it.
+	let publish = |to: &str| Grant::all().with_publish(prefix(to));
+	for grant in [publish("stats"), Grant::all()] {
+		publisher.server.grant(grant);
+		world.settle();
+	}
+	assert_eq!(last(serve(&near)), [live("room/show", 2)]);
 }

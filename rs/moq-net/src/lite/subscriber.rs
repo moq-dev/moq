@@ -5,7 +5,7 @@
 
 use crate::driver::Transport;
 use crate::transport::poll::Session as _;
-use crate::{datagram, frame, group, origin, track};
+use crate::{datagram, frame, group, model::via::Told, origin, track};
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},
 	sync::{Arc, atomic},
@@ -29,12 +29,16 @@ use kio::Lock;
 mod fills;
 use fills::{FillAsk, RangeFills, Recovery, Refusal};
 mod fit;
+mod linked;
 pub(super) mod route_stream;
 mod routed;
+mod served;
 #[cfg(feature = "_fuzz")]
 pub use routed::{ClaimBench, ClaimShape};
 
 pub(super) struct SubscriberConfig {
+	/// The link the session runs over, when it does.
+	pub link: Option<Arc<super::link::Rights>>,
 	pub runtime: crate::clock::Deadlines,
 	pub session: Transport,
 	/// The origin into which remote broadcasts are inserted. Traffic stats are
@@ -117,6 +121,7 @@ impl std::ops::DerefMut for Subscriber {
 }
 
 pub(super) struct Shared {
+	link: Option<Arc<super::link::Rights>>,
 	runtime: crate::clock::Deadlines,
 	session: Transport,
 
@@ -849,6 +854,12 @@ impl TrackEntry {
 }
 
 impl Subscriber {
+	/// Hears on one more stream what the peer says of the relays a copy comes through, over a link.
+	fn hear(&self, told: &Told) -> Option<super::Hear> {
+		let link = self.link.as_ref()?;
+		Some(super::Hear::new(link, self.peer_setup.clone(), told))
+	}
+
 	fn legacy_target(&self, name: &str) -> LegacyTarget {
 		LegacyTarget {
 			tracks: self.legacy_datagrams.clone(),
@@ -881,6 +892,7 @@ impl Subscriber {
 			false => config.origin,
 		};
 		let shared = Arc::new(Shared {
+			link: config.link,
 			session: config.session,
 			runtime: config.runtime,
 			origin,
@@ -1368,12 +1380,56 @@ enum DiscoveryTasks {
 		/// The auth epoch last applied, so a new limit holds back or brings back routes.
 		auth_epoch: u64,
 	},
-	/// Lite-07's one Announce Stream, kept separate from idle group/frame polls so
-	/// they skip its channel polls and flushes.
+	/// Lite-07's one Announce Stream, or the link's claims, kept separate from idle
+	/// group/frame polls so they skip its channel polls and flushes.
 	Routes {
-		tasks: kio::Tasks<route_stream::RouteStream>,
+		tasks: kio::Tasks<RoutesTask>,
 		key: kio::TaskKey,
 	},
+}
+
+/// Where a session that exchanges routes gets the peer's from.
+pub(super) enum Routes {
+	/// Its own Announce Streams, which also answer the peer.
+	Streams(route_stream::Publish),
+	/// The link beneath it.
+	Link(Arc<super::link::Rights>, Box<dyn super::link::Keep>),
+}
+
+enum RoutesTask {
+	Streams(route_stream::RouteStream),
+	Link(linked::Linked),
+}
+
+impl RoutesTask {
+	fn new(subscriber: Subscriber, routes: Routes) -> Self {
+		match routes {
+			Routes::Streams(publish) => Self::Streams(route_stream::RouteStream::new(subscriber, publish)),
+			Routes::Link(link, keeper) => Self::Link(linked::Linked::new(subscriber, link, keeper)),
+		}
+	}
+
+	fn update(&mut self, changes: impl Iterator<Item = crate::discovery::Change>) {
+		match self {
+			Self::Streams(routes) => routes.update(changes),
+			Self::Link(routes) => routes.update(changes),
+		}
+	}
+}
+
+impl kio::Task for RoutesTask {
+	type Output = Error;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		match self {
+			Self::Streams(routes) => routes.poll(waiter),
+			Self::Link(routes) => {
+				routes.poll(waiter);
+				// The link's close ends the session through its transport.
+				Poll::Pending
+			}
+		}
+	}
 }
 
 impl SubscriberDriver {
@@ -1382,7 +1438,7 @@ impl SubscriberDriver {
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
 		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 		client: bool,
-		publish: route_stream::Publish,
+		routes: Routes,
 	) -> Self {
 		// Lite03/04 mark no initial set, so a watch would read as synced before the peer
 		// answers it. Asking for everything at connect keeps their discovery eager instead.
@@ -1391,7 +1447,7 @@ impl SubscriberDriver {
 			discovery: crate::discovery::Discovery::new(&subscriber.origin, lazy, subscriber.runtime.clone()),
 			discovery_tasks: if subscriber.version.has_routes() {
 				let mut tasks = kio::Tasks::new();
-				let key = tasks.insert(route_stream::RouteStream::new(subscriber.clone(), publish));
+				let key = tasks.insert(RoutesTask::new(subscriber.clone(), routes));
 				DiscoveryTasks::Routes { tasks, key }
 			} else {
 				DiscoveryTasks::Announces {
@@ -1748,14 +1804,19 @@ impl UniServe {
 					// version can add one.
 					let version = self.subscriber.version;
 					let typ = ready!(reader.poll_varint(waiter))?;
-					let kind = match lite::DataType::try_from(typ) {
-						Ok(lite::DataType::Setup) if version.has_setup_stream() => {
+					let kind = match lite::DataType::read(typ, version) {
+						// A link says the rest itself.
+						Some(kind) if version.is_link() && kind != lite::DataType::Group => {
+							reader.abort(&Error::Stream(crate::StreamError::NotSupported));
+							return Poll::Ready(Ok(()));
+						}
+						Some(lite::DataType::Setup) if version.has_setup_stream() => {
 							// Two incomplete SETUPs are duplicates too.
 							self.subscriber.peer_setup.claim()?;
 							lite::DataType::Setup
 						}
-						Ok(lite::DataType::Announce) if version.has_routes() => lite::DataType::Announce,
-						Ok(lite::DataType::Group) => lite::DataType::Group,
+						Some(lite::DataType::Announce) if version.has_routes() => lite::DataType::Announce,
+						Some(lite::DataType::Group) => lite::DataType::Group,
 						_ => {
 							reader.abort(&Error::Stream(crate::StreamError::NotSupported));
 							return Poll::Ready(Ok(()));
@@ -2752,8 +2813,8 @@ impl DatagramRecv {
 	}
 }
 
-/// Opens a PROBE stream on demand while a consumer is interested, and sends it the
-/// viewers' target when the peer probes up to one.
+/// Opens a PROBE stream, or has the link run one, on demand while a consumer is interested,
+/// and sends it the viewers' target when the peer probes up to one.
 ///
 /// Loops forever: wait for a consumer, race the probe stream against the
 /// consumer leaving, then loop back. Transport errors stay per-stream; malformed
@@ -2776,6 +2837,8 @@ enum BandwidthState {
 	/// Race the last consumer leaving against the probe stream ending. Boxed, so a session
 	/// nobody reads the estimate of keeps no room for the stream.
 	Probing(Box<ProbeStream>),
+	/// The same, of the link's own, with what it last reported.
+	Linked(Option<kixel_net::link::Report>),
 }
 
 impl RecvBandwidth {
@@ -2811,9 +2874,39 @@ impl RecvBandwidth {
 				BandwidthState::WaitUsed => {
 					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
 					match ready!(bandwidth.poll_wanted_changed(waiter, false)) {
+						Ok(_) if self.subscriber.link.is_some() => self.state = BandwidthState::Linked(None),
 						Ok(_) => self.state = BandwidthState::Probing(Box::new(ProbeStream::new(&self.subscriber))),
 						Err(_) => return Poll::Ready(Ok(())),
 					}
+				}
+				BandwidthState::Linked(last) => {
+					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
+					let rights = self.subscriber.link.as_ref().expect("checked as it started");
+					match bandwidth.poll_wanted_changed(waiter, true) {
+						// As below.
+						Poll::Ready(wanted) => {
+							rights.link.probe(None);
+							if wanted.is_err() {
+								return Poll::Ready(Ok(()));
+							}
+							let _ = bandwidth.set(None);
+							self.state = BandwidthState::WaitUsed;
+							continue;
+						}
+						Poll::Pending => {}
+					}
+					if let Some(target) = &mut self.target {
+						while let Poll::Ready(rate) = target.poll_changed(waiter) {
+							self.wanted = rate;
+						}
+					}
+					rights.link.probe(Some(self.wanted));
+					// The link's close ends the session through its transport.
+					let Ok(report) = ready!(rights.link.poll_report(waiter, *last)) else {
+						return Poll::Ready(Ok(()));
+					};
+					let _ = bandwidth.set(report.bitrate);
+					*last = Some(report);
 				}
 				BandwidthState::Probing(probe) => {
 					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
@@ -3494,6 +3587,7 @@ impl kio::Task for SourceServe {
 							.version
 							.has_skip()
 							.then(|| self.subscriber.budget.open()),
+						told: self.subscriber.link.is_some().then(|| request.told()),
 					};
 					// One machine per track serves its lone subscription and any number
 					// of fetches concurrently.
@@ -3555,6 +3649,8 @@ struct DatagramServe {
 	id: u64,
 	/// Lite-05/06: the source to subscribe to the stream track through, until it is asked.
 	source: Option<crate::broadcast::Consumer>,
+	/// Over a link: hears the relays the track comes through.
+	hear: Option<super::Hear>,
 	state: DatagramState,
 	/// Cancels the track once the session stops allowing its broadcast.
 	gate: crate::auth::Gate,
@@ -3618,6 +3714,8 @@ impl DatagramServe {
 		request: datagram::Request,
 	) -> Self {
 		let id = subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
+		let hear = subscriber.link.is_some().then(|| request.told());
+		let hear = hear.and_then(|told| subscriber.hear(&told));
 		Self {
 			open: Default::default(),
 			gate,
@@ -3630,6 +3728,7 @@ impl DatagramServe {
 			validity,
 			id,
 			source: Some(source),
+			hear,
 			state: DatagramState::Open { request },
 		}
 	}
@@ -3730,8 +3829,8 @@ impl DatagramServe {
 				DatagramState::Info { stream, .. } => {
 					self.validity.check_unanswered(waiter)?;
 					ready!(stream.writer.poll_flush(waiter))?;
-					let info = ready!(stream.reader.poll_recv::<lite::DatagramsInfo>(waiter))
-						.required(&self.subscriber.session)?;
+					let answer = ready!(poll_datagrams(&mut self.hear, &mut stream.reader, waiter))?;
+					let info = answer.required(&self.subscriber.session)?;
 					let DatagramState::Info {
 						request,
 						stream,
@@ -3779,9 +3878,20 @@ impl DatagramServe {
 					stream,
 					priority,
 				} => {
-					// Nothing follows DATAGRAMS_INFO but the publisher's end.
-					if let Poll::Ready(end) = stream.reader.poll_recv::<NoUpdate>(waiter) {
-						let end = end.optional(&self.subscriber.session).map(|_| ());
+					// Nothing follows DATAGRAMS_INFO but the publisher's end, and over a link its paths.
+					let end = match self.hear.is_some() {
+						true => {
+							poll_datagrams(&mut self.hear, &mut stream.reader, waiter).map(|answer| match answer? {
+								Recv::Message(_) => {
+									Err(protocol_violation(&self.subscriber.session, "duplicate DATAGRAMS_INFO"))
+								}
+								end => end.optional(&self.subscriber.session).map(|_| ()),
+							})
+						}
+						false => (stream.reader.poll_recv::<NoUpdate>(waiter))
+							.map(|end| end.optional(&self.subscriber.session).map(|_| ())),
+					};
+					if let Poll::Ready(end) = end {
 						let DatagramState::Live { producer, stream, .. } =
 							std::mem::replace(&mut self.state, DatagramState::Done)
 						else {
@@ -3913,6 +4023,19 @@ impl DatagramServe {
 			DatagramState::Ending { .. } | DatagramState::Finish { .. } | DatagramState::Done => {}
 		}
 	}
+}
+
+/// The next answer on a Datagrams Stream that is no path.
+fn poll_datagrams(
+	hear: &mut Option<super::Hear>,
+	reader: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+	waiter: &kio::Waiter,
+) -> Poll<Result<Recv<lite::DatagramsInfo>, Error>> {
+	let answer = ready!(super::poll_past(hear, reader, waiter, |answer| match answer {
+		lite::DatagramsResponse::Info(info) => Ok(info),
+		lite::DatagramsResponse::Path(path) => Err(path),
+	}));
+	Poll::Ready(answer.map_err(Error::from))
 }
 
 impl kio::Task for DatagramServe {
@@ -4054,6 +4177,7 @@ fn wire_span(mut subscription: Subscription) -> Subscription {
 /// echoed in every SUBSCRIBE_UPDATE.
 struct SubStream {
 	stream: Stream<Transport, Version>,
+	answers: super::Answers,
 	id: u64,
 	/// The `Subscriber Max Age` a wire before lite-07 carries, echoed in every
 	/// SUBSCRIBE_UPDATE; refreshed as the downstream aggregate changes.
@@ -5166,9 +5290,16 @@ struct TrackServe {
 	/// session's budget. A recovery cut alone would leave its readers passing groups the route
 	/// still holds, so the copy ends as one.
 	share: Option<tail::Share>,
+	/// Over a link: what the peer says of the relays the copy comes through.
+	told: Option<Told>,
 }
 
 impl TrackServe {
+	/// Reads the answers of one more Subscribe Stream asking for the copy.
+	fn answers(&self) -> super::Answers {
+		super::Answers::new((self.told.as_ref()).and_then(|told| self.subscriber.hear(told)))
+	}
+
 	/// Close the source before failing a copy or a request with the session's end. The front
 	/// reads whether a source is closing from its broadcast, and takes a failure from a source
 	/// still open as the track's verdict: a session that failed its copies before closing their
@@ -5883,6 +6014,7 @@ impl Establish {
 		SubStream {
 			unanswered: (!answered).then(|| self.validity.clone()),
 			stream,
+			answers: self.serve.answers(),
 			id: self.id,
 			max_delay: self.max_age,
 			drop_budget: self.max_age,
@@ -5929,17 +6061,24 @@ enum PipelinedState {
 
 impl Pipelined {
 	/// Drive the SUBSCRIBE onto the wire; its responses wait for the accept. Only a failure
-	/// to send it is ready.
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
-		let PipelinedState::Opening(establish) = &mut self.state else {
-			return Poll::Pending;
-		};
-		match ready!(establish.poll(waiter)) {
-			Ok(active) => {
-				self.state = PipelinedState::Open(active);
-				Poll::Pending
+	/// to send it is ready, or a looped copy, whose TRACK_INFO may never come.
+	fn poll(pipelined: &mut Option<Self>, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<Error> {
+		loop {
+			let Some(this) = pipelined else {
+				return Poll::Pending;
+			};
+			match &mut this.state {
+				PipelinedState::Opening(establish) => match ready!(establish.poll(waiter)) {
+					Ok(active) => this.state = PipelinedState::Open(active),
+					Err(err) => return Poll::Ready(err),
+				},
+				PipelinedState::Open(active) => {
+					let looped = ready!(active.answers.poll_looped(&mut active.stream.reader, waiter));
+					let this = pipelined.take().expect("matched above");
+					this.abort(serve, &Error::Stream(crate::StreamError::Cancel));
+					return Poll::Ready(looped.into());
+				}
 			}
-			Err(err) => Poll::Ready(err),
 		}
 	}
 
@@ -6499,10 +6638,7 @@ impl TrackServeRun {
 						.as_ref()
 						.is_some_and(|subscribing| matches!(subscribing.state, PipelinedState::Open(_)));
 					let fetched = info.poll_fetch(&self.serve, subscribed, waiter);
-					let failed = match pipelined {
-						Some(subscribing) => subscribing.poll(waiter),
-						None => Poll::Pending,
-					};
+					let failed = Pipelined::poll(pipelined, &self.serve, waiter);
 					let res = match (started, failed, fetched) {
 						(Err(err), _, _) | (_, Poll::Ready(err), _) => Err(err.into()),
 						(_, _, Poll::Ready(res)) => res,
@@ -7676,8 +7812,8 @@ impl ServeLoop {
 				self.range_fills.refuse(groups, Refusal::Stale);
 			}
 			// OK just resolves the range (the producer already orders
-			// groups).
-			lite::SubscribeResponse::Ok(_) => {
+			// groups), and a path never gets here.
+			lite::SubscribeResponse::Ok(_) | lite::SubscribeResponse::Path(_) => {
 				tracing::debug!(track = %serve.name, ?msg, "subscribe response")
 			}
 		}
@@ -8142,8 +8278,12 @@ impl ServeLoop {
 					// (4) The upstream subscribe stream closed, or carried a START/END/DROP.
 					// Partial message bytes persist in the reader's buffer across turns.
 					if let Sub::Active(active) = &mut self.sub
-						&& let Poll::Ready(res) = active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter)
+						&& let Poll::Ready(res) = active.answers.poll(&mut active.stream.reader, waiter)
 					{
+						let res = match res {
+							Ok(res) => res,
+							Err(looped) => return Poll::Ready(ServeEnd::GiveBack(looped.into())),
+						};
 						// The publisher answered the SUBSCRIBE, so its demand stands on the
 						// subscription now. A query still held once that subscription ends
 						// stays local: nothing reopens the TRACK for it.
@@ -8176,15 +8316,18 @@ impl ServeLoop {
 										let Sub::Active(active) = &mut self.sub else {
 											break;
 										};
-										match active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter) {
-											Poll::Ready(Recv::Message(lite::SubscribeResponse::Start(start))) => {
+										match active.answers.poll(&mut active.stream.reader, waiter) {
+											Poll::Ready(Err(looped)) => {
+												return Poll::Ready(ServeEnd::GiveBack(looped.into()));
+											}
+											Poll::Ready(Ok(Recv::Message(lite::SubscribeResponse::Start(start)))) => {
 												match self.record_start(serve, &start) {
 													Ok(changed) => dirty |= changed,
 													Err(err) => return Poll::Ready(ServeEnd::GiveBack(err)),
 												}
 												largest = newer(largest, start.largest);
 											}
-											Poll::Ready(other) => {
+											Poll::Ready(Ok(other)) => {
 												next = Some(other);
 												break;
 											}
@@ -8220,10 +8363,12 @@ impl ServeLoop {
 										&& let Sub::Active(active) = &mut self.sub
 										&& active.finishing.is_none()
 									{
-										if let Poll::Ready(more) =
-											active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter)
-										{
-											next = Some(more);
+										match active.answers.poll(&mut active.stream.reader, waiter) {
+											Poll::Ready(Ok(more)) => next = Some(more),
+											Poll::Ready(Err(looped)) => {
+												return Poll::Ready(ServeEnd::GiveBack(looped.into()));
+											}
+											Poll::Pending => {}
 										}
 									} else {
 										repoll = true;
@@ -8435,6 +8580,7 @@ struct SubFillRun {
 	id: u64,
 	tail: kio::Producer<Tail>,
 	readers: track::FillReaders,
+	answers: super::Answers,
 	state: SubFillState,
 	_working: crate::session::Working,
 }
@@ -8478,6 +8624,7 @@ impl SubFillRun {
 			open: Default::default(),
 			validity: serve.validity.start(),
 			gate: serve.gate(),
+			answers: serve.answers(),
 			serve,
 			_working: session.work().start(),
 			session,
@@ -8776,7 +8923,13 @@ impl kio::Task for SubFillRun {
 							}
 						}
 					}
-					let res = ready!(stream.reader.poll_recv::<lite::SubscribeResponse>(waiter));
+					let res = match ready!(self.answers.poll(&mut stream.reader, waiter)) {
+						Ok(res) => res,
+						Err(looped) => {
+							self.finish_err(looped.into());
+							return Poll::Ready(());
+						}
+					};
 					let version = self.serve.subscriber.version;
 					let key = self.group;
 					let now = self.serve.subscriber.runtime.now();

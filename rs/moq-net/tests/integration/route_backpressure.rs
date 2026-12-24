@@ -122,5 +122,10 @@ async fn a_silent_routing_peer_still_stalls_out() {
 		.client_transport
 		.close_reason()
 		.expect("`A` closed the stalled link");
-	assert_eq!(reason, "announce stream stalled");
+	assert!(reason.to_lowercase().ends_with("stream stalled"), "{reason}");
 }
+
+over_a_link!(
+	a_backpressured_routing_link_stays_open_and_converges,
+	a_silent_routing_peer_still_stalls_out,
+);

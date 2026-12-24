@@ -62,8 +62,9 @@ pub struct Config {
 	#[serde(default)]
 	pub cluster: cluster::Config,
 
-	/// 1:1 byte-stream tunnels between sessions. Off by default.
-	#[usage(flatten, help_heading = "Tunnels")]
+	/// Experimental `kixel-00-wip` connections, preferred to every MoQ version, each carrying a
+	/// peer's MoQ session and its 1:1 byte-stream tunnels. Off by default.
+	#[usage(flatten, help_heading = "Kixel")]
 	#[serde(default)]
 	pub kixel: crate::kixel::Config,
 

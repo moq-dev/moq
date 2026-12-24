@@ -30,6 +30,11 @@ pub trait Stats: Send + Sync {
 	/// Record `count` route offers refused due to loops.
 	fn refuse_looped(&self, count: u64);
 
+	/// Record `count` claims refused where the session may make none.
+	fn refuse_scoped(&self, count: u64) {
+		let _ = count;
+	}
+
 	/// Record `rewritten` broadcasts affected by a route change caused by this session.
 	fn route_changed(&self, rewritten: u64);
 }

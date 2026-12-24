@@ -2959,6 +2959,12 @@ pub(super) enum RequestedStart {
 }
 
 impl Request {
+	/// What the track's upstream says of the relays it comes through.
+	#[cfg(feature = "async")]
+	pub(crate) fn told(&self) -> super::super::via::Told {
+		self.state.read().cache.via.told()
+	}
+
 	pub(in super::super) fn new(broadcast: Arc<broadcast::Info>, key: impl Into<Key>) -> Self {
 		let key = key.into();
 		Self::with_state(key.name, TrackState::spawn(broadcast, key.meta))

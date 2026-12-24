@@ -15,6 +15,7 @@ changes freely until `kixel-00`.
 
 [`stream`](src/stream/mod.rs) carries 1:1 byte streams (tunnels) over those links. A `Switch` holds an end's
 or a relay's links: attach each one, then `dial` a path or `claim` a prefix and accept what is dialed beneath it.
+[`moq_net::link`](../moq-net/src/link.rs) carries MoQ over the same links.
 
 Its decoders and driver are [fuzzed](fuzz/README.md).
 

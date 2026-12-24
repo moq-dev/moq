@@ -4,9 +4,9 @@ use anyhow::Context;
 
 use crate::{
 	auth,
-	cluster::{Carries, Scoped},
+	cluster::Scoped,
 	connection::Session,
-	kixel::Terms,
+	kixel::{Running, Terms},
 };
 
 /// A session accepted on any moq-net transport, its SETUP awaiting the relay's reply.
@@ -42,9 +42,6 @@ impl Accepted {
 /// needs from its request. Native requests, io_uring workers' requests, and bare handshakes
 /// from embedders or tests, of either protocol.
 pub(crate) trait Incoming: Sized {
-	/// What the session carries, which its grant has to allow some of.
-	const CARRIES: Carries;
-
 	/// The running session's protocol driver.
 	type Driver: Send + 'static;
 
@@ -163,8 +160,6 @@ fn pacer(
 }
 
 impl Incoming for moq_tokio::server::Request {
-	const CARRIES: Carries = Carries::Broadcasts;
-
 	/// Spawned by [`Request::ok`](moq_tokio::server::Request::ok) on its own task.
 	type Driver = ();
 
@@ -260,7 +255,7 @@ impl Handshake for moq_tokio::server::Request {
 	}
 }
 
-/// A client or another relay asking for a link that carries tunnels.
+/// A client or another relay asking for a link, which carries its session and its tunnels.
 pub(crate) struct Linking {
 	request: moq_tokio::link::Request,
 	/// How the link runs, once it is admitted.
@@ -273,41 +268,8 @@ impl From<moq_tokio::link::Request> for Linking {
 	}
 }
 
-/// Runs a link's tunnels, which hold it open.
-pub(crate) struct Tunneling {
-	pub link: moq_tokio::link::Link,
-	pub tunnels: kixel_net::stream::Driver<moq_tokio::link::Session>,
-}
-
-/// How a link runs whose peer says `peer` of itself: another relay chose this one, so it knows what
-/// the link costs, and how its routes rank.
-pub(crate) fn answered(terms: &Terms, lease: &auth::Lease, peer: &kixel_net::link::Peer) -> kixel_net::link::Config {
-	let config = terms.link().with_cost(peer.cost);
-	match lease.granted().link {
-		Some(_) => config.with_priority(peer.priority),
-		None => config,
-	}
-}
-
-/// Have `lease` decide on a link that just started, which closes when its grant no longer holds.
-pub(crate) fn decided(lease: auth::Lease, link: &crate::connection::Link) -> anyhow::Result<auth::Lease> {
-	let control = &link.control;
-	lease
-		.preparing(
-			auth::Handle::Link(control.clone()),
-			auth::Requests::Link(control.clone()),
-			None,
-		)
-		.map_err(|err| {
-			control.close(auth::code(&(&err).into()), &err.to_string());
-			err.into()
-		})
-}
-
 impl Incoming for Linking {
-	const CARRIES: Carries = Carries::Tunnels;
-
-	type Driver = Tunneling;
+	type Driver = Running<moq_tokio::link::Session>;
 
 	fn remote(&self) -> Option<std::net::SocketAddr> {
 		self.request.link().remote
@@ -363,32 +325,27 @@ impl Incoming for Linking {
 	}
 
 	async fn prepare(mut self, admitted: Scoped) -> anyhow::Result<(Self, auth::Lease)> {
-		self.terms = admitted.tunnels;
-		Ok((self, admitted.lease))
+		let (terms, lease) = Terms::new(admitted)?;
+		self.terms = Some(terms);
+		Ok((self, lease))
 	}
 
 	async fn ok(self, lease: auth::Lease) -> anyhow::Result<(Session, auth::Lease, Self::Driver)> {
 		let Self { request, terms } = self;
 		let terms = terms.context("a link answered before it was admitted")?;
-		let config = answered(&terms, &lease, request.peer());
+		let config = terms.config(&lease, request.peer())?;
 		let link = request.ok(config)?;
-		let (session, tunnels) = terms.carry(&link)?;
-		let lease = decided(lease, &session)?;
-		Ok((Session::Link(session), lease, Tunneling { link, tunnels }))
+		terms.start(&link, lease)
 	}
 
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
-		let Tunneling { link, tunnels } = driver;
-		tunnels.run().await;
-		// A peer that runs no tunnels has no use for the link.
-		drop(link);
+		let Running { moq, tunnels } = driver;
+		tokio::join!(moq_net::clock::run(moq), tunnels.run());
 		Ok(())
 	}
 }
 
 impl Incoming for Accepted {
-	const CARRIES: Carries = Carries::Broadcasts;
-
 	/// Polled on the connection's own task, so it needs no runtime to spawn on.
 	type Driver = moq_net::Driver;
 

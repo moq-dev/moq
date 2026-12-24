@@ -532,7 +532,7 @@ async fn an_unclaimed_fill_holds_the_end_open() {
 /// Relay `script` through an untimed track.
 ///
 /// Also relays it through a second relay behind a moq-lite hop with the `ietf`
-/// extension, which must not change a byte. Object numbering is relay metadata; plain
+/// extension, over a connection or a Kixel link, which must not change a byte. Object numbering is relay metadata; plain
 /// readers still see consecutive frames.
 async fn relay_passthrough(
 	script: Vec<u8>,
@@ -540,13 +540,26 @@ async fn relay_passthrough(
 	egress: Version,
 	fetch: Option<(u64, u64)>,
 ) -> (Vec<u8>, crate::lite::test_transport::Log) {
-	let direct = relay_passthrough_via(script.clone(), ingress, egress, fetch, None, false).await;
-	let hopped = relay_passthrough_via(script, ingress, egress, fetch, None, true).await;
+	let direct = relay_passthrough_via(script.clone(), ingress, egress, fetch, None, None).await;
+	for link in [false, true] {
+		let hopped = relay_passthrough_via(script.clone(), ingress, egress, fetch, None, Some(link)).await;
+		assert_unchanged(&direct, &hopped, egress, &format!("{ingress} -> {egress}, link={link}"));
+	}
+	direct
+}
+
+/// Assert that the hop `case` names answers a `egress` peer with what `direct` does.
+fn assert_unchanged(
+	direct: &(Vec<u8>, crate::lite::test_transport::Log),
+	hopped: &(Vec<u8>, crate::lite::test_transport::Log),
+	egress: Version,
+	case: &str,
+) {
 	// The bytes alone would pass a hop that wrote them and then reset the stream.
 	assert_eq!(
 		hopped.1.resets(),
 		direct.1.resets(),
-		"{ingress} -> {egress}: the moq-lite hop changed the resets"
+		"{case}: the moq-lite hop changed the resets"
 	);
 	let fetch_ok = |bytes: &[u8]| {
 		let mut decoder = Decoder::new(bytes, egress.into());
@@ -571,9 +584,9 @@ async fn relay_passthrough(
 		assert_eq!(
 			cut(&hopped.0, &end_of_group),
 			cut(&direct.0, &end_of_track),
-			"{ingress} -> {egress}: only End of Track may differ"
+			"{case}: only End of Track may differ"
 		);
-		return direct;
+		return;
 	}
 	match (fetch_ok(&direct.0), fetch_ok(&hopped.0)) {
 		// A moq-lite FETCH says nothing of the track, so only a subscription tells the
@@ -586,7 +599,7 @@ async fn relay_passthrough(
 			assert!(
 				(hopped_ok.end_location.group, hopped_ok.end_location.object)
 					>= (direct_ok.end_location.group, direct_ok.end_location.object),
-				"{ingress} -> {egress}"
+				"{case}"
 			);
 			assert_eq!(
 				hopped_ok,
@@ -595,31 +608,27 @@ async fn relay_passthrough(
 					end_location: hopped_ok.end_location,
 					..direct_ok
 				},
-				"{ingress} -> {egress}: only End of Track and its End Location may differ"
+				"{case}: only End of Track and its End Location may differ"
 			);
-			assert_eq!(
-				hopped_rest, direct_rest,
-				"{ingress} -> {egress}: the hop changed the objects"
-			);
+			assert_eq!(hopped_rest, direct_rest, "{case}: the hop changed the objects");
 		}
 		_ => assert_eq!(
 			hopped.0, direct.0,
-			"{ingress} -> {egress}: the moq-lite hop changed the relayed objects"
+			"{case}: the moq-lite hop changed the relayed objects"
 		),
 	}
-	direct
 }
 
 /// Relay `script` through a track the ingress times in `timescale`, which the cache
 /// retains on the publisher's grid like [`accepted_info`], via one relay or two joined by a
-/// moq-lite `hop`.
+/// moq-lite `hop`, over a Kixel link or not.
 async fn relay_passthrough_via(
 	script: Vec<u8>,
 	ingress: Version,
 	egress: Version,
 	fetch: Option<(u64, u64)>,
 	timescale: Option<Timescale>,
-	hop: bool,
+	hop: Option<bool>,
 ) -> (Vec<u8>, crate::lite::test_transport::Log) {
 	use crate::lite::test_transport::Sent;
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
@@ -644,11 +653,11 @@ async fn relay_passthrough_via(
 	h.subscriber.clone().recv_group(&mut stream).await.unwrap();
 	let _track = track.finish().unwrap();
 	let (served, _sessions) = match hop {
-		true => {
-			let (served, sessions) = crate::lite::ietf::test_hop(&origin, "room", [true, true]).await;
+		Some(link) => {
+			let (served, sessions) = crate::lite::ietf::test_hop(&origin, "room", link, [true, true]).await;
 			(served, Some(sessions))
 		}
-		false => (origin, None),
+		None => (origin, None),
 	};
 
 	let downstream = ScriptedSession::per_stream(vec![vec![]]);
@@ -812,14 +821,14 @@ async fn passthrough_keeps_the_publishers_properties() {
 	// Timestamp 42 (ms), a Prior Group ID Gap of 1, then an unknown property.
 	let properties = [0x10, 42, 0x3c - 0x10, 1, 0x70 - 0x3c, 7];
 	let script = object_stream(version, true, &[(0, &properties, None)]);
-	for hop in [false, true] {
+	for hop in [None, Some(false), Some(true)] {
 		let (bytes, log) =
 			relay_passthrough_via(script.clone(), version, version, None, Some(Timescale::MILLI), hop).await;
-		assert!(log.resets().is_empty(), "hop: {hop}");
+		assert!(log.resets().is_empty(), "hop: {hop:?}");
 		let mut decoder = Decoder::new(&bytes, version.into());
 		ietf::GroupHeader::decode(&mut decoder, version).unwrap();
 		assert_eq!(decoder.varint().unwrap(), 0);
-		assert_eq!(decoder.bytes().unwrap(), properties, "hop: {hop}");
+		assert_eq!(decoder.bytes().unwrap(), properties, "hop: {hop:?}");
 	}
 }
 
@@ -939,11 +948,11 @@ async fn group_fin_survives_opaque_replay_and_cached_fetch() {
 			true,
 			&[(0, &[], None), (1, &[], Some(0)), (40, &props, Some(0))],
 		);
-		for hop in [false, true] {
+		for hop in [None, Some(false), Some(true)] {
 			for fetch in [None, Some((0, 41)), Some((0, 2)), Some((40, 41))] {
 				let (bytes, log) =
 					relay_passthrough_via(script.clone(), version, version, fetch, Some(Timescale::MILLI), hop).await;
-				assert!(log.resets().is_empty(), "{version} {hop} {fetch:?}");
+				assert!(log.resets().is_empty(), "{version} {hop:?} {fetch:?}");
 				let mut r = Decoder::new(&bytes, version.into());
 				if let Some((start, end)) = fetch {
 					assert_eq!(r.varint().unwrap(), ietf::FetchOk::id(version));

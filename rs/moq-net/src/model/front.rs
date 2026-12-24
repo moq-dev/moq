@@ -146,6 +146,17 @@ pub(super) enum Event {
 	Sweep { track: track::Key },
 }
 
+/// The route a track comes from; see [`Front::upstream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Upstream {
+	/// It was asked, and has no source yet.
+	Asked,
+	/// Its source, by id.
+	Source(u64),
+	/// None is left.
+	None,
+}
+
 /// What the driver does in the world.
 #[derive(Clone, Debug)]
 pub(super) enum Action {
@@ -358,6 +369,49 @@ pub(super) struct Front {
 	uses: BTreeMap<u64, usize>,
 }
 
+impl Event {
+	/// The track it is about, if one.
+	pub(super) fn track(&self) -> Option<&track::Key> {
+		match self {
+			Self::TrackAssigned { track, .. }
+			| Self::TrackInfo { track, .. }
+			| Self::TrackEnded { track, .. }
+			| Self::Wanted { track }
+			| Self::Unwanted { track, .. }
+			| Self::Forgotten { track }
+			| Self::Lagged { track }
+			| Self::Quiet { track }
+			| Self::Sweep { track } => Some(track),
+			Self::Selected { .. }
+			| Self::Resolved { .. }
+			| Self::SourceClosed { .. }
+			| Self::Deadline { .. }
+			| Self::Held
+			| Self::Unheld
+			| Self::Retired
+			| Self::Closed
+			| Self::Alternates { .. }
+			| Self::AlternateResolved { .. } => None,
+		}
+	}
+}
+
+impl Action {
+	/// The track whose copy it moves, if one.
+	pub(super) fn moves(&self) -> Option<&track::Key> {
+		match self {
+			Self::Query { track, .. }
+			| Self::Splice { track, .. }
+			| Self::Park { track }
+			| Self::Reroute { track, .. }
+			| Self::Conclude { track }
+			| Self::Finish { track }
+			| Self::Abort { track, .. } => Some(track),
+			_ => None,
+		}
+	}
+}
+
 impl Front {
 	/// A front with no source and no tracks, held by the request that minted it;
 	/// `linger` is how long an unread track stays before it is forgotten.
@@ -437,6 +491,19 @@ impl Front {
 	/// The route an upstream request is in flight through, if any.
 	pub(super) fn asking(&self) -> Option<u64> {
 		self.upstream.map(|upstream| upstream.route)
+	}
+
+	/// The source `name` comes from now that a route is selected: its detour's, or the serving
+	/// one, whose copy may have yet to replace the one its readers read. While another route is
+	/// asked to replace that, it has none.
+	pub(super) fn upstream(&self, name: &track::Key) -> Upstream {
+		let source = self.tracks.get(name).and_then(|track| self.track_source(track));
+		let detoured = self.tracks.get(name).is_some_and(|track| track.detour.is_some());
+		match source {
+			_ if self.upstream.is_some() && !detoured => Upstream::Asked,
+			Some(source) => Upstream::Source(source),
+			None => Upstream::None,
+		}
 	}
 
 	/// How many times the table moved while the serving route still won; see the field.

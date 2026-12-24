@@ -112,7 +112,7 @@ impl Version {
 			Draft::Lite(lite::Version::Lite04) => ("moq-lite-04", 0xff0dad04, ALPN_LITE_04),
 			Draft::Lite(lite::Version::Lite05) => ("moq-lite-05", 0xff0dad05, ALPN_LITE_05),
 			Draft::Lite(lite::Version::Lite06) => ("moq-lite-06", 0xff0dad06, ALPN_LITE_06),
-			Draft::Lite(lite::Version::Lite07) => ("moq-lite-07", 0xff0dad07, ALPN_LITE_07),
+			Draft::Lite(lite::Version::Lite07 | lite::Version::Kixel) => ("moq-lite-07", 0xff0dad07, ALPN_LITE_07),
 			Draft::Ietf(ietf::Version::Draft18) => ("moq-transport-18", 0xff000012, ALPN_18),
 			Draft::Ietf(ietf::Version::Draft20) => ("moq-transport-20", 0xff000014, ALPN_20),
 			Draft::Ietf(ietf::Version::Draft22) => ("moq-transport-22", 0xff000016, ALPN_22),

@@ -1041,7 +1041,13 @@ impl Recovery {
 							None => {}
 						}
 					}
-					let res = ready!(active.stream.reader.poll_recv::<lite::SubscribeResponse>(waiter));
+					let res = match ready!(active.answers.poll(&mut active.stream.reader, waiter)) {
+						Ok(res) => res,
+						Err(_) => {
+							self.end(StreamError::Unroutable);
+							continue;
+						}
+					};
 					let now = self.serve.subscriber.runtime.now();
 					let version = self.serve.subscriber.version;
 					let groups = self.groups.clone();

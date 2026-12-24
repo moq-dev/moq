@@ -282,3 +282,12 @@ mounted_tests! {
 	claimed_beneath_the_mount_lite06: claimed("moq-lite-06", true),
 	claimed_beneath_the_mount_lite07: claimed("moq-lite-07", true),
 }
+
+over_a_link!(
+	a_claim_above_the_target_outranks_a_claim_above_the_mount_point,
+	claimed_beneath_the_mount_lite07,
+	claimed_unmounted_lite07,
+	mounted_lite07,
+	relayed_lite07,
+	rooted_inside_lite07,
+);

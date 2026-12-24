@@ -202,7 +202,7 @@ impl Tokens {
 	#[cfg(feature = "async")]
 	pub(crate) fn connected(&self, session: &crate::Session) {
 		if session.auth().state.is_clone(&self.handle.state) {
-			self.connect(session.link().id(), session.credential());
+			self.connect(session.tokens().id(), session.credential());
 		}
 	}
 

@@ -407,7 +407,7 @@ impl Running {
 		}
 		// Serve the claims whose request queue woke. Each parks on its own waker, so
 		// the rest cost nothing.
-		self.routed.poll(subscriber, waiter);
+		self.routed.poll(waiter);
 		Poll::Pending
 	}
 
@@ -425,7 +425,7 @@ impl Running {
 			// the peer reads this side's stream.
 			for stream in &self.streams {
 				while let Poll::Ready(output) = stream.poll_serve(waiter) {
-					self.routed.output(subscriber, output);
+					self.routed.output(output);
 				}
 			}
 			match self.sending {

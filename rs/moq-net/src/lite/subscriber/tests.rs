@@ -117,6 +117,7 @@ fn feed_fetch(key: u64) -> (track::Producer, kio::Pending<track::Fetching>, trac
 async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 	Sub::Active(SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream: Stream::open(&crate::driver::Transport::new(session.clone()), Version::Lite04)
 			.await
@@ -637,6 +638,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 		// The SUBSCRIBE in force, already answered.
 		let floor = if update { 5 } else { 2 };
 		let mut sub = Sub::Active(SubStream {
+			answers: Default::default(),
 			order: crate::track::Order::Descending,
 			stream: Stream::open(&crate::driver::Transport::new(h.session.clone()), Version::Lite04)
 				.await
@@ -1106,6 +1108,7 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 	};
 	let probe = join_probe(&join);
 	let sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Ascending,
 		stream,
 		id: 0,
@@ -1174,6 +1177,7 @@ async fn a_probe_answered_before_a_restate_is_asked_afresh() {
 	// The demand range, then the probe asked for the reader at 120 ms, each answered.
 	let demand = join_probe(&narrow);
 	let mut sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Ascending,
 		stream,
 		id: 0,
@@ -1246,6 +1250,7 @@ async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
 	// Asked at 120 ms, then retuned to the reader's 300 ms, still unanswered.
 	let demand = join_probe(&join);
 	let sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Ascending,
 		stream,
 		id: 0,
@@ -1318,6 +1323,7 @@ async fn the_owed_floor_follows_the_demand() {
 		.await
 		.unwrap();
 	let mut sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream,
 		id: 0,
@@ -1442,6 +1448,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 	};
 	let demand = groups(4..8);
 	let mut sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream,
 		id: 0,
@@ -1516,6 +1523,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		.unwrap();
 	let first = lite::Range::span(Some(4), 0, None, None);
 	let mut sub = SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream,
 		id: 0,
@@ -1598,6 +1606,7 @@ async fn a_flood_of_uni_streams_yields() {
 
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -1635,6 +1644,7 @@ async fn a_flood_of_datagrams_yields() {
 
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -1675,6 +1685,7 @@ async fn a_datagram_waits_for_the_sources_before_it_is_dropped() {
 
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -1741,6 +1752,7 @@ async fn an_end_waits_for_the_datagrams_queued_with_it() {
 	const QUEUED: u64 = 100;
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(local),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -1761,7 +1773,7 @@ async fn an_end_waits_for_the_datagrams_queued_with_it() {
 		Vec::new(),
 		None,
 		false,
-		route_stream::Publish::idle(),
+		Routes::Streams(route_stream::Publish::idle()),
 	);
 	let producer = datagram::Info::default().produce("datagrams");
 	let mut received = producer.consume();
@@ -1836,6 +1848,7 @@ async fn an_unknown_stream_type_is_stopped() {
 			.unwrap();
 		let log = session.log.clone();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -1914,6 +1927,7 @@ async fn early_group_is_delivered() {
 				(Vec::new(), None)
 			};
 			let subscriber = Subscriber::new(SubscriberConfig {
+				link: None,
 				runtime: crate::clock::sim(),
 				session: crate::driver::Transport::new(session.clone()),
 				origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2024,6 +2038,7 @@ async fn serve_legacy(version: Version, groups: &[(u64, [u64; 2])], track: &trac
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(scripts);
 	session.close(crate::lite::test_transport::Close::Fin);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2086,6 +2101,7 @@ async fn serve_group(version: Version, key: u64, track: &track::Producer) -> Res
 	.unwrap();
 	let session = crate::lite::test_transport::ScriptedSession::eof(script);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2221,6 +2237,7 @@ async fn receive_lite07(
 		})
 		.unwrap();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2528,6 +2545,7 @@ async fn receive_after(version: Version, before: u64, deltas: &[i64]) -> (Result
 	}
 	let session = crate::lite::test_transport::ScriptedSession::eof(script);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2688,6 +2706,7 @@ async fn a_duplicate_group_stream_still_counts_toward_the_end() {
 	let session = crate::lite::test_transport::ScriptedSession::eof(script);
 	let clock = crate::clock::Deadlines::new(crate::clock::Instant::now());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: clock.clone(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2766,6 +2785,7 @@ async fn a_duplicate_of_a_whole_cached_copy_accounts_its_span() {
 		let session = crate::lite::test_transport::ScriptedSession::eof(script);
 		let clock = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: clock.clone(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -2860,6 +2880,7 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 		let session = crate::lite::test_transport::ScriptedSession::eof(script);
 		let clock = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: clock.clone(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3064,6 +3085,7 @@ async fn a_group_reset_to_make_room_ends() {
 		let session = ScriptedSession::new(script);
 		let clock = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: clock.clone(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3141,6 +3163,7 @@ async fn a_subscribe_end_below_a_received_group() {
 			.unwrap();
 		let session = crate::lite::test_transport::ScriptedSession::eof(responses);
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3167,6 +3190,7 @@ async fn a_subscribe_end_below_a_received_group() {
 			name: "video".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let request = broadcast.reserve_track("video").unwrap();
@@ -3282,6 +3306,7 @@ async fn answer_after(
 ) -> Option<Result<Option<u64>, Error>> {
 	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3309,6 +3334,7 @@ async fn answer_after(
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -3408,6 +3434,7 @@ async fn subscribe_start_reports_the_largest() {
 	.unwrap();
 	let session = crate::lite::test_transport::ScriptedSession::eof(responses);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3434,6 +3461,7 @@ async fn subscribe_start_reports_the_largest() {
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -3507,6 +3535,7 @@ async fn serving_at(
 ) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
 	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -3533,12 +3562,14 @@ async fn serving_at(
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
 	let mut serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
 	let tail = kio::Producer::new(Tail::default());
 	serving.sub = Sub::Active(SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream: Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -4006,6 +4037,7 @@ const RECOVERY_PRIORITY: i8 = 3;
 /// A track served over `session` at `version`.
 fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -> TrackServe {
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -4032,6 +4064,7 @@ fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	}
 }
 
@@ -5271,6 +5304,7 @@ async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
 	// No FIN: the subscription stays open, so only the SKIP ends the group.
 	let session = crate::lite::test_transport::ScriptedSession::new(responses);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5297,6 +5331,7 @@ async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -5370,6 +5405,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 	let auth = crate::auth::Link::new(false);
 	auth.handle().authorize(&crate::auth::Grant::all());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5396,6 +5432,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serve_loop = ServeLoop::new(
@@ -5457,6 +5494,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 	let (session, _peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5483,6 +5521,7 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serve_loop = ServeLoop::new(
@@ -5537,6 +5576,7 @@ async fn check_subscription_fin(version: Version, responses: Vec<u8>, clean: boo
 	let session = crate::lite::test_transport::ScriptedSession::eof(responses);
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -5563,6 +5603,7 @@ async fn check_subscription_fin(version: Version, responses: Vec<u8>, clean: boo
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let request = broadcast.reserve_track("video").unwrap();
@@ -5658,6 +5699,7 @@ fn owed_responses(version: Version) -> Vec<u8> {
 async fn check_owed_tail_death(version: Version, responses: Vec<u8>) {
 	let session = crate::lite::test_transport::ScriptedSession::eof(responses);
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5684,6 +5726,7 @@ async fn check_owed_tail_death(version: Version, responses: Vec<u8>) {
 		name: "video".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -5735,6 +5778,7 @@ async fn a_failed_subscription_drains_only_while_wanted() {
 			.unwrap();
 		let session = crate::lite::test_transport::ScriptedSession::new(responses);
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5761,6 +5805,7 @@ async fn a_failed_subscription_drains_only_while_wanted() {
 			name: "video".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let serving = ServeLoop::new(
@@ -5834,6 +5879,7 @@ async fn route_datagram_delivers_to_its_subscription() {
 	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(SinkSession::default()),
 			origin,
@@ -5908,6 +5954,7 @@ async fn route_datagram_delivers_to_its_subscription() {
 #[kio::test]
 async fn session_death_rejects_a_track_waiting_for_info() {
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::default()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -5946,6 +5993,7 @@ async fn session_death_rejects_a_track_waiting_for_info() {
 			name: "video".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		},
 		request,
 	);
@@ -5968,6 +6016,7 @@ async fn announce_interest_waits_for_credit() {
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new()).without_credit();
 		let log = session.log.clone();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin,
@@ -5983,7 +6032,13 @@ async fn announce_interest_waits_for_credit() {
 			tracks: Default::default(),
 			viewers: Default::default(),
 		});
-		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), None, false, route_stream::Publish::idle());
+		let mut driver = SubscriberDriver::new(
+			subscriber,
+			Vec::new(),
+			None,
+			false,
+			Routes::Streams(route_stream::Publish::idle()),
+		);
 		assert!(driver.poll(&kio::Waiter::noop()).is_pending());
 		kio::clock::sleep(std::time::Duration::from_secs(20)).await;
 		assert!(driver.poll(&kio::Waiter::noop()).is_pending());
@@ -6012,6 +6067,7 @@ async fn an_unused_track_stops_waiting_for_info() {
 		("read", SinkSession::gated_bi(open.consume())),
 	] {
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -6050,6 +6106,7 @@ async fn an_unused_track_stops_waiting_for_info() {
 				name: "video".to_string(),
 				meta: false,
 				share: None,
+				told: None,
 			},
 			request,
 		);
@@ -6072,6 +6129,7 @@ fn pipelining(session: crate::driver::Transport, version: Version) -> Subscriber
 	let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
 	peer_setup.set(lite::Setup::default()).unwrap();
 	Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session,
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -6115,6 +6173,7 @@ fn serving(subscriber: &Subscriber, request: crate::track::Request) -> TrackServ
 		name: "video".to_string(),
 		meta: false,
 		share: subscriber.version.has_skip().then(|| subscriber.budget.open()),
+		told: None,
 	};
 	TrackServeRun::new(serve, request)
 }
@@ -6403,8 +6462,10 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		name: "status".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let mut sub = Sub::Active(SubStream {
+		answers: Default::default(),
 		order: crate::track::Order::Descending,
 		stream: Stream::open(&transport, version).await.unwrap(),
 		id: 0,
@@ -6863,6 +6924,7 @@ async fn a_track_failed_with_its_session_closes_its_source_first() {
 				name: "video".to_string(),
 				meta: false,
 				share: None,
+				told: None,
 			},
 			request,
 		);
@@ -6902,7 +6964,13 @@ async fn the_session_end_closes_its_sources_before_its_subscriptions() {
 		source: crate::model::broadcast::SourceGuard::new(source, true),
 		route: Some(route.consume()),
 	});
-	let mut driver = SubscriberDriver::new(subscriber, Vec::new(), None, false, route_stream::Publish::idle());
+	let mut driver = SubscriberDriver::new(
+		subscriber,
+		Vec::new(),
+		None,
+		false,
+		Routes::Streams(route_stream::Publish::idle()),
+	);
 	let _ = driver.poll(&kio::Waiter::noop());
 	assert_eq!(driver.sources.len(), 1, "the driver took the source");
 	assert!(!consumer.is_closed());
@@ -6932,7 +7000,7 @@ async fn dropping_the_driver_ends_an_unsubscribed_copy() {
 			Vec::new(),
 			None,
 			false,
-			route_stream::Publish::idle(),
+			Routes::Streams(route_stream::Publish::idle()),
 		);
 		driver.sources.push(source);
 		let mut waiting = consumer
@@ -6972,6 +7040,7 @@ fn listed_source(
 	validity: crate::model::broadcast::RequestValidity,
 ) -> (SourceServe, crate::broadcast::Consumer, kio::Producer<()>) {
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -7127,6 +7196,7 @@ async fn an_unused_track_stops_waiting_for_auth() {
 	let auth = crate::auth::Link::new(true);
 	let _token = auth.present(bytes::Bytes::from_static(b"new"), false).unwrap();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::default()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -7162,6 +7232,7 @@ async fn an_unused_track_stops_waiting_for_auth() {
 			name: "video".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		},
 		request,
 	);
@@ -7194,6 +7265,7 @@ async fn establish_sends_one_registered_subscribe() {
 
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -7221,6 +7293,7 @@ async fn establish_sends_one_registered_subscribe() {
 		name: "catalog.json".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7271,6 +7344,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -7298,6 +7372,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		name: "audio".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7346,6 +7421,7 @@ async fn an_abandoned_setup_releases_its_track_and_registration() {
 
 		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin,
@@ -7373,6 +7449,7 @@ async fn an_abandoned_setup_releases_its_track_and_registration() {
 			name: "audio".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 
 		let broadcast = crate::broadcast::Info::new().produce();
@@ -7451,6 +7528,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -7478,6 +7556,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 		name: "audio".to_string(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 
 	let broadcast = crate::broadcast::Info::new().produce();
@@ -7523,6 +7602,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 
 		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin,
@@ -7550,6 +7630,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			name: "audio".to_string(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 
 		let broadcast = crate::broadcast::Info::new().produce();
@@ -7647,6 +7728,7 @@ impl Harness {
 		let session = SinkSession::gated_bi(gate.consume());
 		let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin,
@@ -7679,6 +7761,7 @@ impl Harness {
 				name: "catalog.json".to_string(),
 				meta: false,
 				share: None,
+				told: None,
 			},
 			session,
 			producer,
@@ -7738,6 +7821,7 @@ async fn internal_session_end_aborts_an_unsettled_tail() {
 	] {
 		let (session, peer) = crate::transport::memory::pair(Default::default());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -7764,6 +7848,7 @@ async fn internal_session_end_aborts_an_unsettled_tail() {
 			name: "video".into(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -7963,6 +8048,7 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 		let version = Version::Lite06;
 		let (session, peer) = crate::transport::memory::pair(Default::default());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -7989,6 +8075,7 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 			name: "video".into(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8045,6 +8132,7 @@ async fn a_floor_lowered_as_the_publisher_ends_owes_nothing_below_start() {
 	for version in [Version::Lite05, Version::Lite06] {
 		let (session, peer) = crate::transport::memory::pair(Default::default());
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -8071,6 +8159,7 @@ async fn a_floor_lowered_as_the_publisher_ends_owes_nothing_below_start() {
 			name: "video".into(),
 			meta: false,
 			share: None,
+			told: None,
 		};
 		let broadcast = crate::broadcast::Info::new().produce();
 		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8143,6 +8232,7 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 			};
 			let (session, peer) = crate::transport::memory::pair(config);
 			let subscriber = Subscriber::new(SubscriberConfig {
+				link: None,
 				runtime: crate::clock::sim(),
 				session: crate::driver::Transport::new(session.clone()),
 				origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -8169,6 +8259,7 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 				name: "video".into(),
 				meta: false,
 				share: None,
+				told: None,
 			};
 			let waiter = kio::Waiter::noop();
 			let broadcast = crate::broadcast::Info::new().produce();
@@ -8271,6 +8362,7 @@ async fn malformed_subscribe_response_closes_at_once(version: Version) {
 	use crate::transport::poll::{SendStream as _, Session as _};
 	let (session, peer) = crate::transport::memory::pair(Default::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -8297,6 +8389,7 @@ async fn malformed_subscribe_response_closes_at_once(version: Version) {
 		name: "video".into(),
 		meta: false,
 		share: None,
+		told: None,
 	};
 	let broadcast = crate::broadcast::Info::new().produce();
 	let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
@@ -8346,6 +8439,7 @@ async fn an_ended_probe_clears_the_estimate() {
 		let producer = bandwidth::Producer::new();
 		let mut estimate = producer.consume();
 		let subscriber = Subscriber::new(SubscriberConfig {
+			link: None,
 			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session.clone()),
 			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -8416,6 +8510,7 @@ async fn a_stalled_probe_writer_sends_only_the_latest_target() {
 		})
 		.unwrap();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -8928,6 +9023,7 @@ async fn a_double_announce_is_an_error_even_when_reflected() {
 	let assigned = crate::Hop::new(777).unwrap();
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9025,6 +9121,7 @@ fn an_interleaved_replacement_mints_a_fresh_identity() {
 async fn a_request_readies_only_its_route() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin: origin.clone(),
@@ -9083,6 +9180,7 @@ async fn a_request_readies_only_its_route() {
 async fn an_unheld_source_is_retired() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin: origin.clone(),
@@ -9156,6 +9254,7 @@ async fn an_unheld_source_is_retired() {
 async fn a_track_read_before_its_source_is_served_queues() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin: origin.clone(),
@@ -9211,6 +9310,7 @@ async fn a_track_read_before_its_source_is_served_queues() {
 async fn a_datagram_track_read_before_its_source_is_served_queues() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin: origin.clone(),
@@ -9272,6 +9372,7 @@ async fn every_declined_announce_is_recorded() {
 	let assigned = crate::Hop::new(777).unwrap();
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9335,6 +9436,7 @@ async fn a_dropped_announce_still_holds_its_path() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9398,6 +9500,7 @@ async fn an_announce_reflected_by_its_sender_is_dropped() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9476,6 +9579,7 @@ async fn a_reflected_announce_does_not_displace_the_local_front() {
 	);
 
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin: origin.clone(),
@@ -9542,6 +9646,7 @@ async fn assigned_peer_node_attributes_announces() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -9593,6 +9698,7 @@ async fn lite03_placeholders_stay_anonymous() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9682,6 +9788,7 @@ pub(super) fn restart_subscriber(session: SinkSession, proxy: bool) -> (Subscrib
 	let origin = config.produce();
 	let consumer = origin.consume();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -9712,6 +9819,7 @@ async fn a_lost_announce_stream_retracts_the_route() {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 		origin,
@@ -9819,6 +9927,7 @@ async fn an_unknown_announce_type_keeps_the_stream() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(crate::lite::test_transport::ScriptedSession::new(script)),
 		origin,
@@ -9962,6 +10071,7 @@ fn prefix_on(
 ) -> (Announcing, origin::Consumer) {
 	let consumer = origin.consume();
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -10139,6 +10249,7 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 	let auth = crate::auth::Link::new(false);
 	auth.handle().authorize(&crate::auth::Grant::default());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
@@ -10636,6 +10747,7 @@ async fn announces_past_the_cap_close_the_session() {
 	let origin = origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let session = crate::lite::test_transport::ScriptedSession::new(script);
 	let mut subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session.clone()),
 		origin,
@@ -10678,6 +10790,7 @@ async fn live_group_tails_share_content_held_by_earlier_readers() {
 	let version = Version::Lite07;
 	let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new());
 	let subscriber = Subscriber::new(SubscriberConfig {
+		link: None,
 		runtime: crate::clock::sim(),
 		session: crate::driver::Transport::new(session),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),

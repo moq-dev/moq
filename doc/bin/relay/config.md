@@ -166,11 +166,11 @@ See [Clustering](/bin/relay/cluster).
 
 ## \[kixel]
 
-Experimental 1:1 byte-stream tunnels over the draft `kixel-00-wip` protocol, which changes between releases. Off by default:
+Experimental connections over the draft `kixel-00-wip` protocol, each carrying a peer's MoQ session and its 1:1 byte-stream tunnels. The protocol changes between releases, so upgrade both ends together. Off by default:
 
 ```toml
 [kixel]
-enabled = true                       # --kixel. Take tunnel connections on every MoQ listener and dial them to cluster peers.
+enabled = true                       # --kixel. Prefer these connections to every MoQ version, on each MoQ listener and to cluster peers.
 metadata = { service = "ops" }       # What this relay says of itself on tunnels it dials for itself. File only.
 
 [kixel.client]

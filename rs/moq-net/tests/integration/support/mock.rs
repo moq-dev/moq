@@ -52,6 +52,8 @@ struct Line {
 	held: bool,
 	/// Once released, delivers what follows the first write; see [`MockSession::split_unis`].
 	split: Option<Arc<kio::Shared<bool>>>,
+	/// Where its writer logs what it writes; see [`MockSession::bidi_replies`].
+	log: Option<WriteLog>,
 }
 
 /// State shared by both sides of a pair.
@@ -235,7 +237,7 @@ impl MockSendStream {
 			&& size > 0
 		{
 			if let Some(Bidi::New(history)) = &self.bidi {
-				let kind = first.expect("non-empty write");
+				let kind = lite_kind(&self.session, first.expect("non-empty write"));
 				history.opened.lock().push(kind);
 				self.bidi = Some(Bidi::Started(history.clone(), kind));
 			}
@@ -266,7 +268,10 @@ impl poll::SendStream for MockSendStream {
 		if self.cut {
 			return Poll::Ready(Ok(buf.len()));
 		}
-		if let Some(header) = self.cuts.take().and_then(|cuts| cut_header(&cuts, buf)) {
+		let kind = buf.first().map(|first| lite_kind(&self.session, *first));
+		if kind == Some(super::lite07::GROUP_STREAM)
+			&& let Some(header) = self.cuts.take().and_then(|cuts| cut_header(&cuts, buf))
+		{
 			let written = ready!(self.inner.poll_write(waiter, &buf[..header]))?;
 			assert_eq!(written, header, "the stream takes a GROUP header whole");
 			let _ = self.wrote(buf.first().copied(), Poll::Ready(Ok(written)));
@@ -372,6 +377,19 @@ impl Drop for MockSendStream {
 		if self.withheld && poll::SendStream::finish(&mut self.inner).is_ok() {
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
 		}
+	}
+}
+
+/// The moq-lite-07 type of the stream `first` begins, which a Kixel link shifts into its MoQ
+/// service's range. The link's own Route and PROBE Streams count as the Announce and PROBE Streams
+/// they stand in for, and the rest as no moq-lite type.
+fn lite_kind(session: &memory::Session, first: u8) -> u8 {
+	let moq = kixel_net::link::Service::Moq.types();
+	match poll::Session::protocol(session) {
+		Some(kixel_net::ALPN) if moq.contains(&u64::from(first)) => first - *moq.start() as u8,
+		Some(kixel_net::ALPN) if matches!(first, super::lite07::ANNOUNCE_STREAM | 4) => first,
+		Some(kixel_net::ALPN) => first | 0x80,
+		_ => first,
 	}
 }
 
@@ -559,8 +577,9 @@ struct Side {
 	history: Arc<History>,
 	/// What this side wrote on each uni stream it opened.
 	uni_writes: Mutex<Vec<WriteLog>>,
-	/// What this side wrote on each bidi stream it opened since [`MockSession::record_bidi_writes`].
-	bidi_writes: Mutex<Option<Vec<WriteLog>>>,
+	/// What each side wrote on each bidi stream this one opened since
+	/// [`MockSession::record_bidi_writes`], this side first.
+	bidi_writes: Mutex<Option<Vec<[WriteLog; 2]>>>,
 	/// Stream resets sent by this side.
 	resets: Resets,
 	/// See [`MockSession::cut_group`].
@@ -620,6 +639,7 @@ impl MockSession {
 	fn send(&self, inner: memory::SendStream, line: Arc<Line>) -> MockSendStream {
 		MockSendStream {
 			inner,
+			log: line.log.clone(),
 			line,
 			conn: self.side.conn.clone(),
 			session: self.inner.clone(),
@@ -628,7 +648,6 @@ impl MockSession {
 			withheld: false,
 			bidi: None,
 			blocked: false,
-			log: None,
 			cuts: None,
 			cut: false,
 			done: false,
@@ -672,12 +691,22 @@ impl poll::Session for MockSession {
 		let mut lines = link.bi.lock().unwrap();
 		let (send, recv) = ready!(self.inner.poll_open_bi(waiter, Default::default()))?;
 		let held = link.held_bi.lock().unwrap().is_some();
+		let [forward_log, back_log] = match self.side.bidi_writes.lock().unwrap().as_mut() {
+			Some(logs) => {
+				let log: [WriteLog; 2] = Default::default();
+				logs.push(log.clone());
+				log.map(Some)
+			}
+			None => [None, None],
+		};
 		let forward = Arc::new(Line {
 			held,
+			log: forward_log,
 			..Default::default()
 		});
 		let back = Arc::new(Line {
 			split: self.side.inc.split_responses.lock().unwrap().clone(),
+			log: back_log,
 			..Default::default()
 		});
 		lines.push_back([forward.clone(), back.clone()]);
@@ -688,11 +717,6 @@ impl poll::Session for MockSession {
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			send.bidi = Some(Bidi::New(self.side.history.clone()));
-		}
-		if let Some(logs) = self.side.bidi_writes.lock().unwrap().as_mut() {
-			let log = Arc::new(Mutex::new(Vec::new()));
-			logs.push(log.clone());
-			send.log = Some(log);
 		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
@@ -1118,14 +1142,25 @@ impl MockSession {
 		self.side.history.opened.read().clone()
 	}
 
+	/// How many bidi streams of `kind` this side opened and still sends on.
+	pub fn open_bidis(&self, kind: u8) -> usize {
+		let count = |types: &kio::Shared<Vec<u8>>| types.read().iter().filter(|typ| **typ == kind).count();
+		count(&self.side.history.opened) - count(&self.side.history.retired)
+	}
+
+	/// Whether it carries a Kixel link rather than a session of its own.
+	pub fn is_link(&self) -> bool {
+		poll::Session::protocol(&self.inner) == Some(kixel_net::ALPN)
+	}
+
 	/// What this side wrote, after the stream type, on each uni stream it opened whose
 	/// first byte is `kind`.
 	pub fn uni_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		Self::writes(&self.side.uni_writes.lock().unwrap(), kind)
+		self.writes(&self.side.uni_writes.lock().unwrap(), kind)
 	}
 
-	/// Log what this side writes on each bidi stream it opens from now on (see
-	/// [`Self::bidi_writes`]).
+	/// Log what each side writes on each bidi stream this one opens from now on (see
+	/// [`Self::bidi_writes`] and [`Self::bidi_replies`]).
 	pub fn record_bidi_writes(&self) {
 		self.side.bidi_writes.lock().unwrap().get_or_insert_default();
 	}
@@ -1133,17 +1168,29 @@ impl MockSession {
 	/// What this side wrote, after the stream type, on each bidi stream it opened since
 	/// [`Self::record_bidi_writes`] whose first byte is `kind`.
 	pub fn bidi_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		Self::writes(
-			self.side.bidi_writes.lock().unwrap().as_deref().unwrap_or_default(),
-			kind,
-		)
+		let logs = self.side.bidi_writes.lock().unwrap();
+		let sent = logs.iter().flatten().map(|[sent, _]| sent.clone()).collect::<Vec<_>>();
+		self.writes(&sent, kind)
 	}
 
-	fn writes(streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
+	/// What the peer wrote back on each stream [`Self::bidi_writes`] counts.
+	pub fn bidi_replies(&self, kind: u8) -> Vec<Vec<u8>> {
+		let logs = self.side.bidi_writes.lock().unwrap();
+		(logs.iter().flatten())
+			.filter(|[sent, _]| self.is_kind(&sent.lock().unwrap(), kind))
+			.map(|[_, reply]| reply.lock().unwrap().clone())
+			.collect()
+	}
+
+	fn is_kind(&self, bytes: &[u8], kind: u8) -> bool {
+		(bytes.first()).is_some_and(|first| lite_kind(&self.inner, *first) == kind)
+	}
+
+	fn writes(&self, streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {
 		streams
 			.iter()
 			.map(|stream| stream.lock().unwrap().clone())
-			.filter(|bytes| bytes.first() == Some(&kind))
+			.filter(|bytes| self.is_kind(bytes, kind))
 			.map(|bytes| bytes[1..].to_vec())
 			.collect()
 	}

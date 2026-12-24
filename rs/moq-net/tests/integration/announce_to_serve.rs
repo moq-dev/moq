@@ -234,3 +234,5 @@ async fn remote_ietf_consumer_sees_what_a_local_one_does() {
 		assert_eq!(lifecycle(Observer::Remote(version)).await, EXPECTED, "{version}");
 	}
 }
+
+over_a_link!(remote_lite_consumer_sees_what_a_local_one_does,);

@@ -21,7 +21,20 @@ use kixel_net::{
 
 /// A waker that says it was woken.
 #[derive(Default)]
-struct Flag(AtomicBool);
+pub struct Flag(AtomicBool);
+
+impl Flag {
+	/// One that was not, and what wakes it.
+	pub fn waiter() -> (Arc<Self>, kio::Waiter) {
+		let flag = Arc::new(Self::default());
+		(flag.clone(), kio::Waiter::new(flag.into()))
+	}
+
+	/// Whether it was woken since last asked.
+	pub fn take(&self) -> bool {
+		self.0.swap(false, Ordering::SeqCst)
+	}
+}
 
 impl Wake for Flag {
 	fn wake(self: Arc<Self>) {
@@ -91,25 +104,30 @@ impl World {
 
 	/// Poll whatever was woken or is due until nothing is.
 	pub fn settle(&mut self) {
-		let _entered = self.clock.enter();
 		for _ in 0..10_000 {
-			let mut quiet = true;
-			for running in &mut self.running {
-				let due = running.due.is_some_and(|due| due <= self.now);
-				if running.ended.is_some() || !(running.flag.0.swap(false, Ordering::SeqCst) || due) {
-					continue;
-				}
-				quiet = false;
-				match running.driver.poll(self.now, &running.waiter) {
-					Ok(due) => running.due = due,
-					Err(err) => running.ended = Some(err),
-				}
-			}
-			if quiet {
+			if !self.step() {
 				return;
 			}
 		}
 		panic!("the links never settle");
+	}
+
+	/// Poll each driver that was woken or is due once. Returns whether any was.
+	pub fn step(&mut self) -> bool {
+		let _entered = self.clock.enter();
+		let mut busy = false;
+		for running in &mut self.running {
+			let due = running.due.is_some_and(|due| due <= self.now);
+			if running.ended.is_some() || !(running.flag.take() || due) {
+				continue;
+			}
+			busy = true;
+			match running.driver.poll(self.now, &running.waiter) {
+				Ok(due) => running.due = due,
+				Err(err) => running.ended = Some(err),
+			}
+		}
+		busy
 	}
 
 	/// Let `time` pass, stopping wherever a driver is due.

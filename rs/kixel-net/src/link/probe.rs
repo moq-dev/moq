@@ -158,15 +158,22 @@ impl<S: Session> Probe<S> {
 			let Poll::Ready(recv) = watching.reader.poll_message::<wire::Probe>(waiter) else {
 				break;
 			};
-			let Some(probe) = recv.optional()? else {
-				self.refused = true;
-				self.watching = None;
-				break;
-			};
-			state.lock().probe.report = Some(Report {
+			let probe = recv.optional()?;
+			let report = (probe.as_ref()).map_or_else(Report::default, |probe| Report {
 				bitrate: probe.bitrate,
 				rtt: probe.rtt,
 			});
+			let mut state = state.lock();
+			// One that crossed the end of asking says nothing.
+			if state.probe.target.is_some() {
+				state.probe.report = Some(report);
+			}
+			drop(state);
+			if probe.is_none() {
+				self.refused = true;
+				self.watching = None;
+				break;
+			}
 		}
 		Ok(())
 	}

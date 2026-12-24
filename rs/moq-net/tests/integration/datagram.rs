@@ -1162,3 +1162,15 @@ async fn direct_and_announced_sources_each_receive_datagrams() {
 		}
 	}
 }
+
+over_a_link!(
+	a_consumer_priority_reaches_the_publisher,
+	a_datagram_sent_right_before_its_end_arrives,
+	a_datagram_sent_right_behind_its_answer_arrives,
+	a_datagram_track_crosses_a_session,
+	a_dropped_datagram_track_ends_its_remote_consumer,
+	a_relay_carries_a_datagram_track,
+	a_relayed_datagram_track_parks_while_only_passive_readers_remain,
+	an_ietf_subscriber_reaches_a_datagram_track_through_a_lite07_relay,
+	the_last_consumer_leaving_ends_the_subscription,
+);

@@ -1,6 +1,6 @@
 mod session;
 
-pub(crate) use session::{Link, Session, crossed};
+pub(crate) use session::Session;
 
 use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
@@ -209,7 +209,7 @@ impl<R: Incoming> Serving<R> {
 			let pacer = request.pacer();
 			let admission = admission.clone();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(&admission, pacer, R::CARRIES).await }
+			async move { lifecycle.admit(&admission, pacer).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -270,7 +270,7 @@ pub(crate) async fn answer<R: Incoming>(
 	};
 	let (session, lease, driver) = reply?;
 	if let Some(transport) = transport {
-		tracing::info!(version = %session.version(), %transport, "negotiated");
+		tracing::info!(version = %session.protocol(), %transport, "negotiated");
 	}
 	// Joined rather than awaited in turn, for a driver that runs only when polled. A
 	// spawned driver's panic still surfaces here, so it cannot look like cancellation.
@@ -432,7 +432,6 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-		carries: cluster::Carries,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		// Peer-controlled fields are recorded escaped rather than displayed raw.
 		self.span
@@ -442,7 +441,7 @@ impl Lifecycle {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
 		}
-		let admitted = self.shutdown.admit(self.authorize(request, pacer, carries)).await;
+		let admitted = self.shutdown.admit(self.authorize(request, pacer)).await;
 		// Cluster admission records its own refusals; LAN and drain refusals are recorded here.
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
@@ -456,7 +455,6 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-		carries: cluster::Carries,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
@@ -470,7 +468,7 @@ impl Lifecycle {
 				Some(true) => {
 					tracing::info!("accepted LAN peer");
 					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
-					return Ok((self.cluster.scope_lan(lease, request, carries)?, None));
+					return Ok((self.cluster.scope_lan(lease, request)?, None));
 				}
 				Some(false) => {
 					return Err(Rejection {
@@ -496,7 +494,7 @@ impl Lifecycle {
 		let registration = sessions.map(|sessions| sessions.admitting(request.clone()));
 		let admitted = self
 			.cluster
-			.admit_session(&self.auth, request.clone(), pacer, carries)
+			.admit_session(&self.auth, request.clone(), pacer)
 			.await
 			.map_err(|err| {
 				// Cluster admission owns this refusal; only local/drain refusals remain here.
@@ -545,7 +543,7 @@ pub fn supervise(
 	hold(session.into(), lease, serving, registration)
 }
 
-/// [`supervise`], for a session of either protocol.
+/// [`supervise`], for a session already shared.
 fn hold(
 	session: Session,
 	lease: auth::Lease,
@@ -553,10 +551,7 @@ fn hold(
 	registration: Option<crate::session::Registration>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
 	if let Some(registration) = &registration {
-		match &session {
-			Session::Moq(session) => registration.established(session, &lease),
-			Session::Link(link) => registration.linked(link.wire.clone()),
-		}
+		registration.established(&session, &lease);
 	}
 	if lease.granted().link.is_some() {
 		serving.accepted_link();
@@ -580,7 +575,7 @@ fn hold(
 				biased;
 				closed = session.closed() => {
 					let reported = lease.reported();
-					lease.close(closed.reason(), session.bytes());
+					lease.close(session::reason(&closed), session.bytes());
 					break (Err(closed.into()), reported);
 				}
 				ended = lease.outcome() => {

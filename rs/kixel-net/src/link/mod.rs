@@ -46,12 +46,17 @@ mod probe;
 mod rooted;
 mod service;
 mod stream;
+mod transport;
+mod work;
 
+pub use crate::wire::ProbeLevel;
 pub use auth::{Auth, Issued, Presented};
 pub use driver::Driver;
 pub use error::{CloseCode, Error, Refusal, ResetCode, Verdict};
 pub use probe::Report;
-pub use service::{Attach, Attached, OpenBi, OpenUni, Service};
+pub use service::{Attach, Attached, Keeper, Mount, OpenBi, OpenUni, Service, Takes};
+pub use transport::{Transport, TransportError};
+pub use work::{Work, Working};
 
 pub(crate) use service::Weak;
 pub(crate) use stream::{Ended, Recv};
@@ -278,8 +283,8 @@ impl Config {
 			credential: self.credential.as_ref().map(|credential| credential.0.clone()),
 			services: self.services.keys().copied().collect(),
 			probe: match session.probe() {
-				Some(_) => wire::Level::Increase,
-				None => wire::Level::Report,
+				Some(_) => wire::ProbeLevel::Increase,
+				None => wire::ProbeLevel::Report,
 			},
 		}
 	}
@@ -302,6 +307,8 @@ pub struct Peer {
 	pub priority: i8,
 	/// The services it runs.
 	pub services: BTreeSet<Service>,
+	/// How it answers a [`Link::probe`].
+	pub probe: ProbeLevel,
 }
 
 impl Peer {
@@ -312,6 +319,7 @@ impl Peer {
 			cost: setup.cost,
 			priority: setup.priority,
 			services: setup.services.clone(),
+			probe: setup.probe,
 		}
 	}
 }
@@ -342,14 +350,25 @@ impl State {
 struct Alive<S: Session> {
 	session: Arc<S>,
 	tag: u64,
+	/// This end dialed it.
+	dialed: bool,
+	node: Option<NodeId>,
 	control: Control,
 	lanes: Lanes<S>,
+	work: Work,
 }
 
 impl<S: Session> Alive<S> {
 	/// Why the link closed, once it has.
 	fn closed(&self) -> Option<Error> {
 		self.control.state.read().closed.clone()
+	}
+
+	/// Whether what the peer sends reaches the services: it sent its SETUP, and the grant that
+	/// earns it is decided.
+	fn open(&self) -> bool {
+		let state = self.control.state.read();
+		state.peer.is_some() && state.auth.decided()
 	}
 }
 
@@ -484,12 +503,27 @@ impl<S: Session> Link<S> {
 		&self.alive.session
 	}
 
+	/// Whether this end is the client, which dialed the link.
+	pub fn dialed(&self) -> bool {
+		self.alive.dialed
+	}
+
+	/// The node this end forwards as, as its SETUP says.
+	pub fn node(&self) -> Option<NodeId> {
+		self.alive.node
+	}
+
 	/// `service` on this link, if [`Config::services`] attached it.
 	pub fn service(&self, service: Service) -> Option<Attached<S>> {
 		Some(Attached {
 			alive: self.alive.clone(),
 			lane: self.alive.lanes.get(&service)?.clone(),
 		})
+	}
+
+	/// What its services have under way, which closing the link would cut. Each counts its own here.
+	pub fn work(&self) -> &Work {
+		&self.alive.work
 	}
 
 	/// The link without its transport, for whoever decides on it elsewhere.
@@ -579,17 +613,20 @@ impl<S: Session> Link<S> {
 	}
 
 	/// Ask the peer to measure what it can send here, and to probe up to `target` if it can.
-	/// `None` stops it.
+	/// `None` stops it, and forgets what it last measured.
 	pub fn probe(&self, target: Option<Rate>) {
 		let mut state = self.alive.control.state.lock();
 		if state.probe.target != target {
 			state.probe.target = target;
+			if target.is_none() {
+				state.probe.report = None;
+			}
 			state.revision += 1;
 		}
 	}
 
-	/// What the peer measures, once that differs from `last`. Pending until [`Self::probe`]
-	/// asks.
+	/// What the peer measures, once that differs from `last`: nothing, once it refuses.
+	/// Pending until [`Self::probe`] asks.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_report(&self, waiter: &kio::Waiter, last: Option<Report>) -> Poll<Result<Report, Error>> {
 		self.alive.control.poll_state(waiter, |state| {

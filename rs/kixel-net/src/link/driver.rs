@@ -5,7 +5,8 @@ use std::{
 };
 
 use super::{
-	Alive, Auth, CloseCode, Config, Control, Error, Lanes, Limits, Link, Peer, Reader, ResetCode, State, Writer, auth,
+	Alive, Auth, CloseCode, Config, Control, Error, Lanes, Limits, Link, Peer, Reader, ResetCode, State, Work, Writer,
+	auth,
 	dispatch::{Dispatch, Gate, Incoming},
 	heard::Usage,
 	plane::{self, Plane, Rights},
@@ -322,12 +323,15 @@ fn build<S: Session>(
 	let alive = Alive {
 		session,
 		tag,
+		dialed: client,
+		node: config.node,
 		control: Control {
 			state,
 			goaway: Arc::new(handle),
 			requests,
 		},
 		lanes,
+		work: Work::default(),
 	};
 	let driver = Driver {
 		core: Box::new(core),
@@ -529,14 +533,7 @@ impl<S: Session> Core<S> {
 		if self.peer.is_none() || !self.rights.decided {
 			return Ok(());
 		}
-		let mut budget = kio::coop::Budget::new(64);
-		while budget.poll_yield(waiter).is_ready() {
-			let Poll::Ready(payload) = self.session.poll_recv_datagram(waiter) else {
-				break;
-			};
-			service::datagram(&self.lanes, payload.map_err(|err| Error::transport(&err))?);
-		}
-		Ok(())
+		service::datagrams(&*self.session, &self.lanes, waiter).map_err(|err| Error::transport(&err))
 	}
 
 	fn poll_goaway(&mut self, waiter: &kio::Waiter) -> Result<(), Error> {

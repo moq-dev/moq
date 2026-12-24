@@ -631,3 +631,8 @@ async fn a_relay_accounts_for_every_group_in_multi_group_history() {
 		assert_eq!(groups, [frames(1), frames(2)], "{upstream} to {downstream}");
 	}
 }
+
+over_a_link!(
+	a_relay_accounts_for_every_group_in_multi_group_history,
+	a_resumed_bounded_subscription_keeps_its_cached_start,
+);

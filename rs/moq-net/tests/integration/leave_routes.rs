@@ -223,3 +223,8 @@ async fn our_goaway_demotes_only_its_session() {
 async fn leaving_a_fallback_demotes_only_its_session() {
 	leaving_demotes_only_the_session(Leave::Fallback).await;
 }
+
+over_a_link!(
+	leaving_a_fallback_demotes_only_its_session,
+	our_goaway_demotes_only_its_session,
+);

@@ -1,9 +1,9 @@
 //! 1:1 byte-stream tunnels between the relay's clients, over the `kixel-00-wip` protocol.
 //!
-//! Off by default. Once [enabled](Config::enabled), the relay takes kixel connections on every
-//! listener that takes MoQ sessions, and dials one beside its MoQ session to each cluster peer
-//! that may carry tunnels. A grant's `dial` and `accept` say who may open a tunnel where, and
-//! `publish` and `subscribe` grant none.
+//! Off by default. Once [enabled](Config::enabled), the relay offers kixel links ahead of every MoQ
+//! version, on its listeners and to its cluster peers. A link carries its peer's MoQ session and
+//! its tunnels at once, and a peer that takes none still gets the session. A grant's `dial` and
+//! `accept` say who may open a tunnel where, and `publish` and `subscribe` grant none.
 //!
 //! The bytes, the protocol a dial names, and what is said of the dialer pass through as sent:
 //! nothing is framed, cached, or read here. See [`kixel_net::stream`].
@@ -13,23 +13,23 @@ use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, sync::Arc
 use anyhow::Context;
 use kixel_net::{
 	NodeId, Path,
-	link::{self, Attach, Service},
+	link::{self, Attach},
 	stream::{self, Acceptor, Claim, Dial, Dialed, Error, Role, Switch},
-	transport::poll::Session,
+	transport::poll::Boxable,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::{Size, auth, connection};
+use crate::{Size, auth, cluster::Scoped, connection::Session};
 
-/// Tunnel configuration (`[kixel]`).
+/// Kixel connections, and the tunnels they carry (`[kixel]`).
 #[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Carry 1:1 byte-stream tunnels, over kixel connections on every listener and to every
-	/// cluster peer that may carry them. Off by default: the protocol is a draft that changes
+	/// Carry 1:1 byte-stream tunnels, over kixel links on every listener and to every cluster
+	/// peer, which carry MoQ sessions too. Off by default: the protocol is a draft that changes
 	/// between releases. Boolean flag: pass `--kixel` (or `=true` / `=false`).
 	#[usage(
 		name = "kixel",
@@ -185,7 +185,7 @@ impl Resolved {
 #[derive(Clone)]
 pub struct Tunnels {
 	switch: Switch,
-	resolved: Resolved,
+	resolved: Arc<Resolved>,
 	/// Keeps routing up until the last clone drops.
 	_alive: Arc<oneshot::Sender<Infallible>>,
 }
@@ -211,7 +211,7 @@ impl Tunnels {
 		let (alive, gone) = oneshot::channel();
 		let tunnels = Self {
 			switch,
-			resolved: config.resolve()?,
+			resolved: Arc::new(config.resolve()?),
 			_alive: Arc::new(alive),
 		};
 		let routing = async move {
@@ -241,7 +241,7 @@ impl Tunnels {
 
 	/// How the link of an admitted peer carries tunnels: the lease's word is taken for who a
 	/// client is, and another relay's for whom it passes on.
-	pub(crate) fn admitted(&self, lease: &auth::Lease, session: moq_net::session::Limits) -> Terms {
+	fn admitted(&self, lease: &auth::Lease) -> moq_tokio::link::Tunnels {
 		let granted = lease.granted();
 		let (role, limits) = match granted.link {
 			Some(_) => (Role::Mesh, self.resolved.peer),
@@ -251,12 +251,22 @@ impl Tunnels {
 				(role, self.resolved.client)
 			}
 		};
-		self.terms(granted, role, limits, session)
+		self.scoped(granted, role, limits)
 	}
 
-	/// How a link to a cluster peer this relay dialed carries tunnels.
-	pub(crate) fn dialed(&self, granted: &auth::Granted, session: moq_net::session::Limits) -> Terms {
-		self.terms(granted, Role::Mesh, self.resolved.peer, session)
+	/// What a link to a cluster peer this relay dials carries beside its MoQ session: nothing where
+	/// the peer may neither dial nor accept.
+	pub(crate) fn dialed(&self, granted: &auth::Granted) -> moq_tokio::link::Services {
+		let services = moq_tokio::link::Services::default();
+		if !granted.tunnels() {
+			return services;
+		}
+		let tunnels = self.scoped(granted, Role::Mesh, self.resolved.peer);
+		services.with_tunnels(
+			tunnels
+				.with_dial(granted.dial.clone())
+				.with_accept(granted.accept.clone()),
+		)
 	}
 
 	/// How a listener takes links; see [`Resolved::listen`].
@@ -264,34 +274,15 @@ impl Tunnels {
 		self.resolved.listen(client, peer)
 	}
 
-	/// How a transport is set up to dial a cluster peer that may send `window` bytes in all.
-	pub(crate) fn dial_config(&self, window: NonZeroU64) -> moq_tokio::link::Config {
-		moq_tokio::link::Config::default().with_initial_window(self.resolved.peer.initial_window(window))
-	}
-
-	/// What the peer may claim is held to what `session` lets it announce.
-	fn terms(
-		&self,
-		granted: &auth::Granted,
-		role: Role,
-		limits: stream::Limits,
-		session: moq_net::session::Limits,
-	) -> Terms {
-		let mut claims = link::Limits::default();
-		claims.claims = session.announces;
-		claims.claim_bytes = session.announce_bytes;
+	fn scoped(&self, granted: &auth::Granted, role: Role, limits: stream::Limits) -> moq_tokio::link::Tunnels {
 		// A hidden prefix is only kept from readers who list what is there. Whoever dials names it.
 		let attach = Attach::new(self.switch.node().clone())
 			.with_root(granted.root.clone())
 			.with_local(granted.link.is_none())
 			.with_upstream(granted.link == Some(moq_auth::Link::Upstream))
 			.with_hidden(true);
-		Terms {
-			switch: self.switch.clone(),
-			attach,
-			limits: claims,
-			config: stream::Config::new(role).with_limits(limits),
-		}
+		let config = stream::Config::new(role).with_limits(limits);
+		moq_tokio::link::Tunnels::new(self.switch.clone(), config).with_attach(attach)
 	}
 }
 
@@ -304,35 +295,72 @@ fn said(metadata: &auth::Metadata, path: &Path) -> Option<stream::Metadata> {
 		.ok()
 }
 
-/// How one link carries tunnels.
+/// What an admitted peer's link carries: its MoQ session, and its tunnels.
 pub(crate) struct Terms {
-	switch: Switch,
-	attach: Attach,
-	limits: link::Limits,
-	config: stream::Config,
+	moq: moq_net::link::Service,
+	tunnels: moq_tokio::link::Tunnels,
+}
+
+/// Runs what a link carries, beside the link's own driver.
+pub(crate) struct Running<S: Boxable> {
+	pub moq: moq_net::Driver,
+	pub tunnels: stream::Driver<S>,
 }
 
 impl Terms {
-	/// The link itself, which grants its peer nothing yet.
-	pub fn link(&self) -> link::Config {
-		link::Config::new()
-			.with_node(self.switch.node().me().relay)
-			.with_service(Service::Stream, self.attach.clone())
-			.with_limits(self.limits)
+	/// What `admitted` lets its peer run, and the lease that decides where.
+	pub fn new(admitted: Scoped) -> anyhow::Result<(Self, auth::Lease)> {
+		let Scoped {
+			lease,
+			publisher,
+			subscriber,
+			stats,
+			limits,
+			tunnels,
+			..
+		} = admitted;
+		let tunnels = tunnels.context("a link where this relay takes none")?;
+		// A relay publishes what its client reads and subscribes to what it publishes.
+		let mut moq = moq_net::link::Service::new().with_stats(stats).with_limits(limits);
+		if let Some(subscriber) = subscriber {
+			moq = moq.with_publisher(subscriber);
+		}
+		if let Some(publisher) = publisher {
+			moq = moq.with_subscriber(publisher);
+		}
+		let tunnels = tunnels.admitted(&lease);
+		Ok((Self { moq, tunnels }, lease))
 	}
 
-	/// Carry tunnels over `link`, started with [`Self::link`], while the driver runs.
-	pub fn carry<S: Session>(self, link: &link::Link<S>) -> anyhow::Result<(connection::Link, stream::Driver<S>)> {
-		let service = link
-			.service(Service::Stream)
-			.context("a link started without tunnels")?;
-		let (port, driver) = self.switch.attach(&service, self.config, kio::clock::now())?;
-		let link = connection::Link {
-			control: link.control(),
-			port,
-			wire: link.session().wire(),
-		};
-		Ok((link, driver))
+	/// How the link of a peer that says `peer` of itself runs, granting it nothing until `lease`
+	/// does. Another relay chose this one, so it knows what the link costs, and how its routes rank.
+	pub fn config(&self, lease: &auth::Lease, peer: &link::Peer) -> anyhow::Result<link::Config> {
+		let mut config = self.tunnels.attach(self.moq.config()?).with_cost(peer.cost);
+		config.grant = None;
+		if lease.granted().link.is_some() {
+			config.priority = peer.priority;
+		}
+		Ok(config)
+	}
+
+	/// Run both over `link`, started by [`Self::config`], where `lease` says from here. The link
+	/// closes when the lease no longer holds.
+	pub fn start<S: Boxable>(
+		self,
+		link: &link::Link<S>,
+		lease: auth::Lease,
+	) -> anyhow::Result<(Session, auth::Lease, Running<S>)> {
+		let now = kio::clock::now();
+		let tunnels = self.tunnels.start(link, now)?;
+		let (session, moq) = self.moq.start(link, now)?;
+		let control = link.control();
+		let lease = (lease.preparing(
+			auth::Handle::Link(control.clone()),
+			auth::Requests::Link(control.clone()),
+			None,
+		))
+		.inspect_err(|err| control.close(auth::code(&err.into()), &err.to_string()))?;
+		Ok((session.into(), lease, Running { moq, tunnels }))
 	}
 }
 

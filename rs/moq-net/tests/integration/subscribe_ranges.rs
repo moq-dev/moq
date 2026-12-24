@@ -1037,3 +1037,12 @@ async fn a_bounded_span_over_cached_groups_arrives_whole() {
 		}
 	}
 }
+
+over_a_link!(
+	a_bounded_span_over_cached_groups_arrives_whole,
+	a_covered_bounded_subscription_stays_open,
+	a_live_subscriber_merged_with_one_ahead_still_gets_the_newest_group,
+	a_live_viewer_asks_lite07_upstream_for_the_live_edge,
+	a_relay_with_holes_answers_a_wide_past_range_plus_live,
+	sparse_ranges_reach_the_publisher_on_lite07,
+);

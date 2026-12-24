@@ -111,3 +111,8 @@ async fn a_claim_too_deep_beneath_a_mount_point_is_left_out_alone() {
 		assert_eq!(listed(viewer.consume()).await, expected, "{version}");
 	}
 }
+
+over_a_link!(
+	a_claim_too_deep_beneath_a_mount_point_is_left_out_alone,
+	a_claim_too_deep_beneath_the_session_root_is_refused_alone,
+);

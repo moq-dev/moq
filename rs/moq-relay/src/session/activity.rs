@@ -302,14 +302,14 @@ pub(super) struct Live {
 }
 
 impl super::Registration {
-	pub(crate) fn established(&self, session: &Arc<Session>, lease: &crate::auth::Lease) {
+	pub(crate) fn established(&self, session: &crate::connection::Session, lease: &crate::auth::Lease) {
 		let sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
 		let changes = sessions.changes.clone();
 		drop(sessions);
 		let observed = changes.as_ref().map(|changes| {
 			session.observe(self.key, changes.clone());
 			Arc::new(Live {
-				session: Arc::downgrade(session),
+				session: session.downgrade(),
 				admission: Grant {
 					publish: lease.granted().publish.path.clone(),
 					subscribe: lease.granted().subscribe.path.clone(),
@@ -324,7 +324,7 @@ impl super::Registration {
 		}
 		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
 		entry.phase = Phase::Established {
-			session: Arc::downgrade(session),
+			session: session.downgrade(),
 			observed,
 		};
 		drop(sessions);

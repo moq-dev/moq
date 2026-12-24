@@ -3834,7 +3834,7 @@ async fn a_relay_copy_replays_history_only_to_an_absolute_start() {
 					.unwrap();
 				group.finish().unwrap();
 			}
-			let (relay, _sessions) = crate::lite::ietf::test_hop(&upstream, "room", [false, false]).await;
+			let (relay, _sessions) = crate::lite::ietf::test_hop(&upstream, "room", false, [false, false]).await;
 
 			// An earlier reader of the relay asked from group 0, so its copy holds both.
 			let warm = kio::clock::timeout(TIMEOUT, relay.consume().request("room", None))
@@ -6397,13 +6397,13 @@ async fn immutable_track_properties_keep_their_encoding() {
 	assert_eq!(occurrences(&h.log, &block[1..]), 1);
 }
 
-/// The info a relay behind a moq-lite hop with the `ietf` extension learns of a track
-/// published with `info`.
-async fn across_a_hop(info: track::Info) -> track::Info {
+/// The info a relay behind a moq-lite hop with the `ietf` extension, over a Kixel `link` or not,
+/// learns of a track published with `info`.
+async fn across_a_hop(info: track::Info, link: bool) -> track::Info {
 	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let _track = broadcast.broadcast().received_track("video", info).unwrap();
-	let (downstream, _sessions) = crate::lite::ietf::test_hop(&upstream, "room", [true, true]).await;
+	let (downstream, _sessions) = crate::lite::ietf::test_hop(&upstream, "room", link, [true, true]).await;
 	let broadcast = downstream.consume().request("room", None).await.unwrap();
 	broadcast.track("video").unwrap().info().await.unwrap()
 }
@@ -6438,33 +6438,36 @@ async fn track_property_0x06_does_not_cross_to_draft_22() {
 	w.varint(0x3801 - 0x06).unwrap();
 	w.bytes(b"hi").unwrap();
 	let sealed = upstream(&[0x0b, 2, 0x06, 42]);
-	for hop in [false, true] {
+	for hop in [None, Some(false), Some(true)] {
 		let (mutable, sealed) = match hop {
-			false => (upstream(&block), sealed.clone()),
-			true => (across_a_hop(upstream(&block)).await, across_a_hop(sealed.clone()).await),
+			None => (upstream(&block), sealed.clone()),
+			Some(link) => (
+				across_a_hop(upstream(&block), link).await,
+				across_a_hop(sealed.clone(), link).await,
+			),
 		};
-		assert_eq!(mutable.ietf(), Some(Version::Draft18), "hop={hop}");
+		assert_eq!(mutable.ietf(), Some(Version::Draft18), "link={hop:?}");
 		assert_eq!(
 			ids(track_properties(&mutable, true, Version::Draft18, true).unwrap()),
 			[0x06, 0x3801],
-			"hop={hop}"
+			"link={hop:?}"
 		);
 		assert_eq!(
 			ids(track_properties(&mutable, true, Version::Draft22, true).unwrap()),
 			[0x3801],
-			"hop={hop}"
+			"link={hop:?}"
 		);
 
 		assert!(
 			track_properties(&sealed, true, Version::Draft18, true).is_ok(),
-			"hop={hop}"
+			"link={hop:?}"
 		);
 		assert!(
 			matches!(
 				track_properties(&sealed, true, Version::Draft22, true),
 				Err(Error::Stream(StreamError::NotSupported))
 			),
-			"hop={hop}"
+			"link={hop:?}"
 		);
 	}
 }

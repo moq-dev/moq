@@ -1043,6 +1043,27 @@ impl Monitor {
 		kio::wait(|waiter| self.poll_change(waiter, after, |state| state.lifecycle_revision)).await
 	}
 
+	/// Ready once a session serves and its peer sent all it announces at first, so whatever this
+	/// connection replaces may go; see [`moq_net::Session::poll_synced`].
+	///
+	/// Pending while the connection redials, and an error once the loop stopped.
+	#[kio::wrapper]
+	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<crate::Result<()>> {
+		let synced = |state: &State| match &state.lifecycle {
+			Lifecycle::Closed(_) => Poll::Ready(Err(terminal(state))),
+			// One that closed released its announcements undelivered, which reads as synced.
+			Lifecycle::Live(live) => match live.session.poll_synced(waiter) {
+				Poll::Ready(()) if live.session.poll_closed(waiter).is_pending() => Poll::Ready(Ok(())),
+				_ => Poll::Pending,
+			},
+			Lifecycle::Connecting { .. } | Lifecycle::Offline { .. } => Poll::Pending,
+		};
+		match ready!(self.state.poll(waiter, |state| synced(state))) {
+			Ok(res) => Poll::Ready(res),
+			Err(state) => Poll::Ready(Err(terminal(&state))),
+		}
+	}
+
 	/// Cumulative connects and disconnects of this reconnect loop, the same shape as a relay's
 	/// sessions track: `sessions_started - sessions_ended` is 1 while connected, and a rate is a delta over
 	/// any window. The reconnect loop does not measure subscribers.

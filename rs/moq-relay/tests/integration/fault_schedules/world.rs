@@ -11,7 +11,7 @@ use std::{
 use futures::channel::oneshot;
 use kio::clock::Instant;
 use moq_net::cache::PoolWeak;
-use moq_relay::{Connection, auth, cluster};
+use moq_relay::{auth, cluster};
 use moq_tokio::quic::driver::sim::{Bottleneck, Network, Path};
 
 use super::{
@@ -26,8 +26,28 @@ const PORT: u16 = 443;
 /// Where each client binds, on a host of its own.
 const CLIENT_PORT: u16 = 4433;
 
+/// What the relays' links to each other run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mesh {
+	/// moq-lite-07, as a relay's default configuration does.
+	Lite07,
+	/// Kixel links, once every relay enables them.
+	Kixel,
+}
+
+impl Mesh {
+	/// The protocol its links negotiate.
+	pub fn protocol(self) -> &'static str {
+		match self {
+			Self::Lite07 => "moq-lite-07",
+			Self::Kixel => kixel_net::ALPN,
+		}
+	}
+}
+
 /// Everything one case runs on.
 pub struct World {
+	mesh: Mesh,
 	pub case: Case,
 	/// The case's faults as they turned out: a relay frees its address only once its
 	/// connections close, which a stretched round trip takes past the fault's end.
@@ -137,9 +157,10 @@ fn a_ring_is_no_loop_between_two_relays() {
 
 impl World {
 	/// A mesh of the case's relays, each path at its healthy rate, with no clients yet.
-	pub async fn start(case: Case) -> Rc<Self> {
+	pub async fn start(mesh: Mesh, case: Case) -> Rc<Self> {
 		let relays = case.relays;
 		let world = Rc::new(Self {
+			mesh,
 			faults: RefCell::new(case.faults.clone()),
 			case,
 			ledger: Ledger::default(),
@@ -305,6 +326,15 @@ impl World {
 			.collect()
 	}
 
+	/// The protocol of each session every relay serves.
+	pub fn protocols(&self) -> Vec<String> {
+		let relays = self.relays.borrow();
+		(relays.iter().flatten())
+			.flat_map(|relay| relay.sessions.list(&Default::default()))
+			.map(|session| session.alpn.expect("QUIC negotiates one"))
+			.collect()
+	}
+
 	/// Stop every relay, and require each that ever ran to have let go of its cache.
 	pub async fn stop(&self) {
 		let relays: Vec<_> = self.relays.borrow_mut().iter_mut().filter_map(Option::take).collect();
@@ -418,6 +448,7 @@ impl World {
 struct Relay {
 	cluster: cluster::Cluster,
 	pool: moq_net::cache::Pool,
+	sessions: moq_relay::session::Registry,
 	/// The cluster's driver and its peer dials.
 	tasks: [kio::clock::sim::JoinHandle<()>; 2],
 	stop: oneshot::Sender<()>,
@@ -439,7 +470,8 @@ impl Relay {
 		let pool = cache.pool.clone();
 		let mut stats = moq_relay::stats::Config::default();
 		stats.mode = Some(moq_relay::stats::Mode::Aggregate);
-		let options = cluster::Options::new(config).with_cache(cache).with_stats(stats);
+		let mut options = cluster::Options::new(config).with_cache(cache).with_stats(stats);
+		options.kixel.enabled = world.mesh == Mesh::Kixel;
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 		let driver = kio::clock::sim::spawn(async move {
 			let ran = driver.run().await;
@@ -452,6 +484,7 @@ impl Relay {
 		server.quic = quic();
 		server.tls = Some(world.tls.clone());
 		server.sim = Some(world.network.host(addr.ip()));
+		server.link = moq_relay::links(&cluster, server.quic.resolve().receive_window);
 		let mut listener = server.init().expect("init server").listen().await.expect("listen");
 		let dialer = listener.dialer().expect("a QUIC listener");
 		let started = cluster
@@ -469,20 +502,23 @@ impl Relay {
 		let (stop, mut stopping) = oneshot::channel();
 		let (done, stopped) = oneshot::channel();
 		let (serving, auth) = (cluster.clone(), world.auth.clone());
+		let sessions = moq_relay::session::Registry::new();
+		let registry = sessions.clone();
 		drop(kio::clock::sim::spawn(async move {
-			let mut sessions = Vec::new();
+			let mut running = Vec::new();
 			loop {
 				tokio::select! {
 					biased;
 					_ = &mut stopping => break,
-					request = listener.accept() => {
-						let request = request.expect("the listener serves until stopped");
-						let connection = Connection::new(request, serving.clone(), auth.clone());
-						sessions.push(Session(kio::clock::sim::spawn(connection.run())));
+					peer = listener.accept_peer() => {
+						let peer = peer.expect("the listener serves until stopped");
+						let connection = moq_relay::accepted(peer, serving.clone(), auth.clone())
+							.with_sessions(registry.clone());
+						running.push(Session(kio::clock::sim::spawn(connection.run())));
 					}
 				}
 			}
-			drop(sessions);
+			drop(running);
 			drop(serving);
 			listener.close().await;
 			let _ = done.send(());
@@ -490,6 +526,7 @@ impl Relay {
 		Self {
 			cluster,
 			pool,
+			sessions,
 			tasks: [driver, dials],
 			stop,
 			stopped,

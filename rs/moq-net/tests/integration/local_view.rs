@@ -127,3 +127,8 @@ async fn local_view_keeps_an_outranked_ingest_lite07() {
 async fn local_view_keeps_an_outranked_ingest_lite06() {
 	local_view_keeps_an_outranked_ingest("moq-lite-06").await;
 }
+
+over_a_link!(
+	local_view_keeps_an_outranked_ingest_lite07,
+	local_view_skips_peer_routes_mesh_lite07_dial_lite07,
+);

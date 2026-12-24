@@ -7,6 +7,7 @@ use std::{
 
 use super::{
 	Error,
+	service::Service,
 	stream::{Reader, Recv},
 };
 use crate::{
@@ -18,7 +19,8 @@ use crate::{
 /// decided. Those past them wait in the transport, and cost only the credit they hold there.
 pub(super) const EARLY: usize = 32;
 
-/// A stream the peer opened, past its type.
+/// A stream the peer opened, past its type if it is one of the link's own. A service's still
+/// begins with it.
 pub(super) enum Incoming<S: Session> {
 	Uni(S::RecvStream),
 	Bi(poll::BiStreams<S>),
@@ -48,10 +50,13 @@ impl<S: Session> kio::Task for Typing<S> {
 		let Some(reader) = reader else {
 			return Poll::Ready(None);
 		};
-		let typ = match ready!(reader.poll_varint(waiter)) {
+		let typ = match ready!(reader.poll_peek(waiter)) {
 			Recv::Message(typ) => typ,
 			Recv::Finished | Recv::Ended(_) | Recv::Malformed(_) => return Poll::Ready(None),
 		};
+		if Service::of(typ).is_none() {
+			reader.skip();
+		}
 		let stream = match self {
 			Self::Uni(reader) => reader.take().map(|reader| Incoming::Uni(reader.into_inner())),
 			Self::Bi(stream) => stream

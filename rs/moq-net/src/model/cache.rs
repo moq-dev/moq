@@ -1628,6 +1628,9 @@ pub(super) struct Track {
 
 	// What the track's fill handlers bring back once shed, kept by the track's fills.
 	refill: Arc<Refill>,
+
+	// The relays the track comes through, on a copy a session feeds.
+	pub(super) via: super::via::Slot,
 }
 
 /// What a track's fill handlers bring back once the cache sheds it, read without the track lock.
@@ -1886,6 +1889,7 @@ impl Track {
 			admits: track::Admits::default(),
 			spans: Mutex::default(),
 			refill: Arc::default(),
+			via: Default::default(),
 		})
 	}
 

@@ -14,7 +14,7 @@ use super::{
 use crate::{
 	Identity, NodeId, Path,
 	clock::{Deadlines, Instant},
-	link::{Attached, ResetCode, Service},
+	link::{Attached, ResetCode, Service, Work},
 	route::{
 		Node, NodeName,
 		node::{Attr, Change, Filing, Leg, Toward},
@@ -365,8 +365,8 @@ pub(super) struct Exit {
 	pub root: Path,
 	/// Bytes one tunnel holds each way.
 	pub buffer: usize,
-	/// Tunnels over the link now, either way, from the moment one is handed to it.
-	pub open: kio::Shared<usize>,
+	/// Counts the tunnels over the link now, either way, from the moment one is handed to it.
+	pub work: Work,
 	/// The peer sent every claim it held when first asked.
 	pub synced: kio::Shared<bool>,
 }
@@ -435,8 +435,8 @@ impl Switch {
 			calls: kio::Queue::new(),
 			root: link.root().clone(),
 			buffer: config.limits.buffer,
-			open: kio::Shared::new(0),
-			synced: link.synced(),
+			work: link.work(),
+			synced: link.syncing(),
 		};
 		match self.table().links.entry(link.tag()) {
 			hash_map::Entry::Occupied(_) => return Err(Error::Invalid("a link attached twice")),
@@ -555,7 +555,7 @@ impl Way {
 		match self {
 			Self::Link(exit) => {
 				// Counted first, so the link is never idle with one on its way.
-				*exit.open.lock() += 1;
+				*exit.work.0.lock() += 1;
 				let pushed = exit.calls.try_push(Call {
 					dial,
 					own,
@@ -564,7 +564,7 @@ impl Way {
 					send: down,
 				});
 				if pushed.is_err() {
-					*exit.open.lock() -= 1;
+					*exit.work.0.lock() -= 1;
 				}
 			}
 			Self::Here(queue, prefix) => {
@@ -626,16 +626,11 @@ impl Port {
 			.map(drop)
 	}
 
-	/// Ready while no tunnel is over the link, so closing it cuts none.
+	/// Ready while nothing is under way over the link, in this service or another, so closing it
+	/// cuts nothing.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.exit
-			.open
-			.poll(waiter, |open| match **open {
-				0 => Poll::Ready(()),
-				_ => Poll::Pending,
-			})
-			.map(drop)
+		self.exit.work.poll_idle(waiter)
 	}
 }
 

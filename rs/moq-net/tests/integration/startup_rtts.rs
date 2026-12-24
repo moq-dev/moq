@@ -216,3 +216,5 @@ async fn lite07_warm_join_through_a_relay() {
 		}
 	);
 }
+
+over_a_link!(lite07_asks_in_the_first_flight, lite07_warm_join_through_a_relay,);

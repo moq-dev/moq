@@ -30,10 +30,13 @@ mod group;
 mod identity;
 pub(crate) mod ietf;
 mod info;
+#[cfg(feature = "async")]
+pub(crate) mod link;
 pub mod message;
 #[cfg(all(test, feature = "async"))]
 mod meta_tests;
 mod parameters;
+mod path;
 pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
@@ -58,6 +61,8 @@ pub(crate) mod test_transport;
 mod track;
 mod tracks;
 mod version;
+#[cfg(feature = "async")]
+mod via;
 
 pub use announce::*;
 pub use auth::*;
@@ -69,6 +74,7 @@ pub use group::*;
 pub use info::*;
 pub use message::Message;
 pub use parameters::*;
+pub use path::*;
 pub use probe::*;
 #[cfg(feature = "async")]
 use publisher::*;
@@ -85,6 +91,8 @@ pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;
 pub use version::Version;
+#[cfg(feature = "async")]
+use via::{Answers, Hear, Tell, poll_past};
 
 #[cfg(all(test, feature = "async"))]
 pub(crate) use publisher::accounting_model::scheduled;

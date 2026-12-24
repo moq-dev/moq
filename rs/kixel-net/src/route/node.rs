@@ -915,9 +915,19 @@ impl Stream {
 		self.node.lock().router.asking(self.key)
 	}
 
+	/// Whether the two nodes exchange routes, so the peer is asked for the whole tree.
+	pub(crate) fn exchanges(&self) -> bool {
+		self.node.lock().router.exchanges(self.key)
+	}
+
 	/// Whether the peer answered every edit of what this node asks it for.
 	pub fn answered(&self) -> bool {
 		self.node.lock().router.answered(self.key)
+	}
+
+	/// The prefixes this node asks the peer for whose initial set it has yet to send.
+	pub(crate) fn unsynced(&self) -> BTreeSet<Path> {
+		self.node.lock().router.unsynced(self.key)
 	}
 
 	/// The peer sent GOAWAY: what it gave over this session ranks below everything else.

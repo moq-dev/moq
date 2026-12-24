@@ -7,6 +7,18 @@
 //! `group_charge.rs` stays apart because its counting global allocator would
 //! apply to every test in the binary.
 
+/// Run the listed tests of a module again with their moq-lite-07 sessions over Kixel links: those
+/// of what a link does itself, such as claims, routes, grants, and PROBE, and one or more of each
+/// stream and datagram they share.
+#[cfg(feature = "async")]
+macro_rules! over_a_link {
+	($($test:ident),* $(,)?) => {
+		mod over_a_link {
+			$(#[test] fn $test() { crate::support::harness::over_links(super::$test) })*
+		}
+	};
+}
+
 mod announce_covering_route;
 mod announce_to_serve;
 mod answer_behind_cache;
@@ -62,6 +74,7 @@ mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
 mod leave_routes;
+mod link_path;
 mod local_view;
 mod logs;
 mod lost_proof;
@@ -101,6 +114,7 @@ mod route_health;
 mod route_race;
 mod route_stats;
 mod routeless_domain;
+mod same_groups;
 mod segmented_frame;
 mod server_cost;
 mod session_close;

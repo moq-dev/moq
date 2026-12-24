@@ -288,6 +288,7 @@ impl Config {
 			moq,
 			peer_node: None,
 			versions,
+			link: None,
 			credentials: Credentials::default(),
 			policy,
 			client_cert,
@@ -324,6 +325,8 @@ pub struct Client {
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Config::init`] so the ALPN list
 	/// can't diverge between transports.
 	pub(crate) versions: moq_net::Versions,
+	/// What the links that sessions run over carry beside them, from [`Client::with_link`].
+	link: Option<crate::link::Services>,
 	/// What each new connection presents, from [`Client::with_credentials`].
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
@@ -465,6 +468,16 @@ impl Client {
 	/// Choose what a GOAWAY naming no URI does. Defaults to [`Restart::Redial`].
 	pub fn with_restart(mut self, restart: Restart) -> Self {
 		self.policy.restart = restart;
+		self
+	}
+
+	/// Run each session over a [`link`](crate::link) that carries `services` beside it, to every peer
+	/// that takes links.
+	///
+	/// Any other gets the session alone, by the newest version both ends speak. What the origins and
+	/// tokens given here allow holds over either.
+	pub fn with_link(mut self, services: crate::link::Services) -> Self {
+		self.link = Some(services);
 		self
 	}
 
@@ -645,7 +658,11 @@ impl Client {
 		// Each compiled backend adds state to this dispatch future. Keep it off the
 		// caller's stack so all-feature builds remain safe on standard 2 MiB threads.
 		let dialed = Box::pin(self.connect_inner(&moq, addr, record)).await?;
-		tracing::info!(version = %dialed.session.version(), transport = %dialed.info.transport, "connected");
+		let version = match dialed.session.link() {
+			Some(_) => kixel_net::ALPN.to_owned(),
+			None => dialed.session.version().to_string(),
+		};
+		tracing::info!(%version, transport = %dialed.info.transport, "connected");
 		Ok(dialed)
 	}
 
@@ -681,19 +698,25 @@ impl Client {
 		if let Some(prober) = &self.prober {
 			let session = prober(addr).await?;
 			return Ok(Box::pin(async move {
-				Ok(Dialed::new(connect_session(&moq, session).await?, transport, None))
+				Ok(Dialed::new(
+					connect_session(None, &moq, session).await?,
+					transport,
+					None,
+				))
 			}));
 		}
 		// A probe that fails is retried quietly, so nothing reports what it tried.
 		let arm = crate::failover::Arm::default();
-		let alpns = self.versions.alpns();
-		let reached = self.quic()?.connect(&self.tls, addr, &alpns, None, arm).await?;
+		let alpns = self.alpns();
+		let offer = self.offer(&alpns);
+		let reached = (self.quic()?)
+			.connect(&self.tls, addr, offer.alpns, offer.initial_window, arm)
+			.await?;
 		let identity = self.identity(reached.chain);
+		let link = self.link.clone();
 		Ok(Box::pin(async move {
-			Ok(
-				Dialed::new(connect_session(&moq, reached.session).await?, transport, identity)
-					.with_watch(reached.watch),
-			)
+			let session = connect_session(link.as_ref(), &moq, reached.session).await?;
+			Ok(Dialed::new(session, transport, identity).with_watch(reached.watch))
 		}))
 	}
 
@@ -705,9 +728,26 @@ impl Client {
 		addr: crate::connect::Addr,
 		record: &Record,
 	) -> crate::Result<Dialed> {
-		let alpns = self.versions.alpns();
-		let reached = self.reach(Offer::moq(&alpns), addr, record).await?;
+		let alpns = self.alpns();
+		let reached = self.reach(self.offer(&alpns), addr, record).await?;
 		self.handshake(moq, reached).await
+	}
+
+	/// The application protocols a session can run over, a link's first.
+	fn alpns(&self) -> Vec<&'static str> {
+		let links = self.link.iter().flat_map(|_| crate::link::ALPNS.iter().copied());
+		links.chain(self.versions.alpns()).collect()
+	}
+
+	/// What a dial for a session offers, of the `alpns` it can run over.
+	fn offer<'a>(&self, alpns: &'a [&'a str]) -> Offer<'a> {
+		// QUIC and QMux are set up with the same receive window.
+		let window = |link: &crate::link::Services| link.window(self.qmux.limits.receive_window);
+		Offer {
+			alpns,
+			link: false,
+			initial_window: self.link.as_ref().and_then(window),
+		}
 	}
 
 	/// Run `moq` over what [`Self::reach`] brought up.
@@ -719,8 +759,8 @@ impl Client {
 		let identity = self.identity(reached.chain);
 		// Over the transport itself, not the enum, which would branch on every poll.
 		let session = match reached.session {
-			Carrier::Quic(session) => connect_session(moq, session).await?,
-			Carrier::Qmux(session) => connect_session(moq, session).await?,
+			Carrier::Quic(session) => connect_session(self.link.as_ref(), moq, session).await?,
+			Carrier::Qmux(session) => connect_session(self.link.as_ref(), moq, session).await?,
 		};
 		Ok(Dialed::new(session, transport, identity).with_watch(reached.watch))
 	}
@@ -938,22 +978,14 @@ async fn race(
 struct Offer<'a> {
 	/// The application protocols, most preferred first.
 	alpns: &'a [&'a str],
-	/// They are a [`link`](crate::link)'s, which a peer has to pick one of. A MoQ session may
+	/// Only a [`link`](crate::link) will do, so the peer has to pick one of them. A MoQ session may
 	/// settle its version in its SETUP instead.
 	link: bool,
 	/// What each bidirectional stream may receive before anything reads it.
 	initial_window: Option<std::num::NonZeroU64>,
 }
 
-impl<'a> Offer<'a> {
-	fn moq(alpns: &'a [&'a str]) -> Self {
-		Self {
-			alpns,
-			link: false,
-			initial_window: None,
-		}
-	}
-
+impl Offer<'_> {
 	/// `reached`, unless the peer connected without a protocol it had to pick, as a WebTransport
 	/// or QMux server that knows none of them does.
 	fn taken<S: moq_net::transport::poll::Session>(&self, reached: Reached<S>) -> crate::Result<Reached<S>> {
@@ -1107,15 +1139,29 @@ fn race_error(quic: Error, websocket: Error) -> Error {
 	}
 }
 
-async fn connect_session<S: moq_net::transport::poll::Boxable>(
+async fn connect_session<S>(
+	link: Option<&crate::link::Services>,
 	client: &moq_net::Client,
 	transport: S,
-) -> Result<moq_net::Session, moq_net::Error> {
+) -> crate::Result<moq_net::Session>
+where
+	S: moq_net::transport::poll::Boxable + Into<crate::link::Session>,
+{
+	if let Some(link) = link
+		&& moq_net::transport::poll::Session::protocol(&transport) == Some(kixel_net::ALPN)
+	{
+		return link.start(client, transport.into());
+	}
 	let (session, driver) = client.connect(moq_net::clock::Instant::now(), transport).await?;
+	drive(driver);
+	Ok(session)
+}
+
+/// Run a session's protocol in the background until it ends.
+pub(crate) fn drive(driver: moq_net::Driver) {
 	use tracing::Instrument;
 	crate::runtime::Spawner::current()
 		.spawn(crate::panic::isolate(moq_net::clock::run(driver)).instrument(tracing::Span::current()));
-	Ok(session)
 }
 
 #[cfg(test)]
@@ -1704,7 +1750,7 @@ tls.insecure = true
 		let alpns = client.versions.alpns();
 		let dial = client.websocket_dial(&alpns, &client.qmux);
 		let dialed = kio::clock::timeout(std::time::Duration::from_secs(10), async {
-			let reached = race(dial, ws_addr, Offer::moq(&alpns), &Arms::default(), quic).await?;
+			let reached = race(dial, ws_addr, client.offer(&alpns), &Arms::default(), quic).await?;
 			client.handshake(&client.moq, reached).await
 		})
 		.await
@@ -1805,7 +1851,7 @@ tls.insecure = true
 		});
 		let alpns = client.versions.alpns();
 		let dial = client.websocket_dial(&alpns, &client.qmux);
-		let reached = race(dial, ws_addr, Offer::moq(&alpns), &Arms::default(), quic)
+		let reached = race(dial, ws_addr, client.offer(&alpns), &Arms::default(), quic)
 			.await
 			.expect("client connect failed");
 		let cc = client

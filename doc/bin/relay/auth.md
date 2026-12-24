@@ -44,7 +44,7 @@ A grant can also set `dial` and `accept`, prefix lists for opening and accepting
 { "dial": ["svc"], "accept": ["alice/shell"] }
 ```
 
-They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabled, on connections opened for them. MoQ sessions carry none, so there they change nothing.
+They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabled, on `kixel-00-wip` connections. Any other carries none, so there they change nothing.
 
 - `publish`, `subscribe`, `dial`, and `accept` never imply each other. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
 - `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.

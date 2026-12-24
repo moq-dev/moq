@@ -21,7 +21,7 @@ use crate::{
 	link::{Ended, Reader, Recv, ResetCode, Service, Weak},
 	transport::{
 		Metrics as _,
-		poll::{RecvStream as _, SendStream as _, Session},
+		poll::{self, RecvStream as _, SendOptions, SendStream as _, Session},
 	},
 	wire::{self, Message as _},
 };
@@ -125,6 +125,10 @@ struct Shared<S: Session> {
 	config: Config,
 	clock: Deadlines,
 	pool: Arc<Pool>,
+	/// What every tunnel is sent in, so that together they take one neutral group's share beside
+	/// the link's other services, and all of what those leave. A stream outside every group would
+	/// go ahead of them.
+	group: Option<<S::SendStream as poll::SendStream>::Group>,
 }
 
 impl<S: Session> Shared<S> {
@@ -152,7 +156,7 @@ pub struct Driver<S: Session> {
 	tails: kio::Tasks<Tail<S>>,
 	next: u64,
 	held: Held,
-	/// What of [`Exit::open`] is its own: the rest is still on the way here.
+	/// What of [`Exit::work`] is its own: the rest is still on the way here, or another service's.
 	open: usize,
 	over: bool,
 	budget: kio::coop::Budget,
@@ -168,6 +172,7 @@ impl<S: Session> std::fmt::Debug for Driver<S> {
 
 pub(super) fn start<S: Session>(switch: Switch, link: Weak<S>, exit: Exit, config: Config, now: Instant) -> Driver<S> {
 	let shared = Shared {
+		group: link.session().send_group(0),
 		link,
 		switch,
 		exit,
@@ -202,11 +207,11 @@ impl<S: Session> Driver<S> {
 		res
 	}
 
-	/// Tell the link's [`Port`](super::Port) of the tunnels it has now.
+	/// Tell the link of the tunnels it has now.
 	fn count(&mut self, open: usize) {
 		let was = std::mem::replace(&mut self.open, open);
 		if open != was {
-			let mut total = self.shared.exit.open.lock();
+			let mut total = self.shared.exit.work.0.lock();
 			*total = *total + open - was;
 		}
 	}
@@ -290,7 +295,10 @@ impl<S: Session> Driver<S> {
 	}
 
 	/// The peer opened a stream.
-	fn take(&mut self, send: S::SendStream, mut recv: S::RecvStream) {
+	fn take(&mut self, mut send: S::SendStream, mut recv: S::RecvStream) {
+		if let Some(group) = &self.shared.group {
+			send.set_group(group);
+		}
 		let full = self.held.inbound >= self.shared.config.limits.tunnels;
 		let window = self.shared.window(&mut recv);
 		let stage = match full {
@@ -740,7 +748,11 @@ impl<S: Session> Leg<S> {
 					call.judge.settle(Verdict::Refused(RefuseCode::UNROUTABLE));
 					return Ok(Next::Over);
 				};
-				match self.shared.link.session().poll_open_bi(waiter, Default::default()) {
+				let options = SendOptions {
+					group: self.shared.group.as_ref(),
+					..Default::default()
+				};
+				match self.shared.link.session().poll_open_bi(waiter, options) {
 					Poll::Pending => {
 						let mut stage = Stage::Opening(call);
 						if let Some(code) = stage.poll_hangup(waiter) {

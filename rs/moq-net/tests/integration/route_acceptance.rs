@@ -602,3 +602,15 @@ async fn pool_ties_agree_on_every_edge() {
 	assert!(picked.len() > 1, "every path picked one member: {picked:?}");
 	drop(pairs);
 }
+
+over_a_link!(
+	a_claim_let_go_returns_at_once_on_a_worse_route,
+	a_dispute_wheel_settles,
+	a_primary_that_fails_and_returns_takes_every_relay_back,
+	a_ring_moves_at_once_to_a_backup_avoiding_the_far_end,
+	a_ring_moves_at_once_to_a_backup_through_the_far_end,
+	a_stale_neighbour_cannot_revive_an_ended_broadcast,
+	a_vanished_relay_is_noticed_a_keep_alive_apart,
+	pool_ties_agree_on_every_edge,
+	two_relays_routing_through_each_other_both_let_go,
+);

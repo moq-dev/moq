@@ -20647,6 +20647,12 @@ rec {
             features = [ "sim" ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "moq-json";
             packageId = "moq-json";
             features = [ "async" ];

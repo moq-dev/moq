@@ -2,7 +2,7 @@
 //!
 //! Everything goes to the service's route node. A peer exchanging no routes may claim only
 //! what its grant covers whole: the rest is held here, filed once a grant covers it, and
-//! taken back from the node once none does.
+//! taken back from the node once none does. One the service would not take is never filed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -270,7 +270,7 @@ impl Heard {
 		self.allowed = allowed;
 		let mut changes = Vec::new();
 		for held in self.claims.values_mut() {
-			let filed = self.allowed.matches(held.broadcast.0.as_str());
+			let filed = self.allowed.matches(held.broadcast.0.as_str()) && stream.takes(&held.broadcast.0);
 			if std::mem::replace(&mut held.filed, filed) != filed {
 				let change = match filed {
 					true => Change::Live(held.claim.clone()),
@@ -376,10 +376,12 @@ impl Heard {
 			return Err(violation("two live claims of one path and Identity"));
 		}
 		claim.priority = claim.priority.min(self.priority);
-		let filed = self.allowed.matches(path.as_str());
+		let filed = self.allowed.matches(path.as_str()) && stream.takes(path);
 		if filed {
 			let changes = vec![(broadcast.clone(), Change::Live(claim.clone()))];
 			stream.recv(Msg::Announce { changes })?;
+		} else {
+			stream.refuse();
 		}
 		let held = Held {
 			broadcast,

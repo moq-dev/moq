@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `link::Service` runs MoQ over a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`) beside whatever else the link carries, and `Session::link` returns that link. Relays there tell each other the path of each track they serve, so subscription loops of any length end.
+- `Session::synced` resolves once the peer has announced all it had at first, and `Session::poll_closed` is public.
+- `origin::Producer::empty` returns a handle on the same origin that reaches nothing.
 - `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
 - `auth::Watch::read` reads a grant snapshot and establishes the change baseline.
 - `Reconnect::direct` walks non-URL targets and ignores redirect URIs. `Reconnect::with_retry_from_startup` enables retries before the first session is established.

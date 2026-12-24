@@ -20,12 +20,9 @@ Steps:
 
 Public API: new `@kixel/net` package in `js/kixel-net` and `@moq/net` Kixel service registration APIs in `js/net`. Wire: JS implementation of `kixel-00-wip` matching `drafts/draft-lcurley-kixel.md`.
 
-## Required
-
-- [Run hop-by-hop MoQ as a kixel-00-wip service on opt-in 0.22.x relays](/quest/0.22.x/kixel-net/moq-service.md) - provides the Rust `kixel-00-wip` link, unicast `Service::Stream`, and MoQ service to interop against
-
 ## Related
 
+- [moq-dev/moq#13471](https://github.com/moq-dev/moq/pull/13471) - the Rust MoQ service and unified link to interop against
 - [`kixel_net::link`](/rs/kixel-net/src/link/mod.rs) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md) - Rust link driver and wire specification
 - [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - promotes `kixel-00-wip` to default once Rust and JS interop
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - if `rust2-wasm` retires hand-written `js/net` before this quest runs in `0.23`, target whichever JS implementation (hand-written or `rust2-wasm` shared-`.wasm` compiling `rs/kixel-net`) is active when `0.23` opens

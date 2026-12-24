@@ -269,6 +269,7 @@ impl Server {
 			limits: self.limits,
 			viewers: viewers.clone(),
 			session: session.clone(),
+			link: None,
 			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
 			subscribe,
