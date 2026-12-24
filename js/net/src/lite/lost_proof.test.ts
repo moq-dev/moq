@@ -55,9 +55,9 @@ function route(sends: Sends, losses: number) {
 
 	const subscribe = async (stream: Stream) => {
 		const ask = await Subscribe.decode(stream.reader, version);
-		// The rest of a cut group is refused: only the retried subscriptions are answered.
+		// The rest of a cut group has no route: only the retried subscriptions are answered.
 		if (ask.ranges?.some((range) => range.start !== undefined && "absolute" in range.start)) {
-			stream.writer.reset(new StreamError(StreamCode.Cancel));
+			stream.writer.reset(new StreamError(StreamCode.Unroutable));
 			return;
 		}
 		const lost = subscribed++ < losses;
