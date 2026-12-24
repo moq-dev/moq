@@ -2274,6 +2274,9 @@ impl TrackState {
 	/// it: an eviction between selecting it and this verdict must not hand it out.
 	///
 	/// A group past the track's max age is stale too, judged as [`Self::aged_past`] does.
+	///
+	/// `budget` is the reader's own, not clamped to the max age: the clamp happens here, since
+	/// afterwards an unlimited reader, which the floor never binds, looks like a finite one.
 	pub(super) fn is_stale(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
 		self.stale(key, edge, budget).is_some()
 	}
@@ -2289,7 +2292,8 @@ impl TrackState {
 		if self.aged_past(key, edge) {
 			return Some(Stale::MaxAge);
 		}
-		self.drifted(key, edge, budget).then_some(Stale::Budget)
+		self.drifted(key, edge, clamp_max_delay(budget, self.max_age_bound()))
+			.then_some(Stale::Budget)
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
@@ -2321,7 +2325,8 @@ impl TrackState {
 	/// Whether `budget` gave up group `key`, whose head a fill still owes, parking `waiter` on
 	/// what may give it up later: a group landing above it, or the clock alone, which no fill
 	/// answering or track change marks. Judged whether or not the cache still holds the
-	/// headless copy: an evicted one goes stale all the same.
+	/// headless copy: an evicted one goes stale all the same. `budget` is the reader's own, as
+	/// [`Self::is_stale`] takes it.
 	pub(super) fn poll_head_stale(
 		&self,
 		key: u64,
@@ -2334,6 +2339,7 @@ impl TrackState {
 		if key < self.cache_floor(budget) {
 			return Some(Stale::Budget);
 		}
+		let budget = clamp_max_delay(budget, self.max_age_bound());
 		self.poll_stale(key, servable, budget, None, waiter)
 	}
 
@@ -2350,7 +2356,7 @@ impl TrackState {
 		if self.joins_answered() {
 			return placed;
 		}
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
+		let clamped = clamp_max_delay(budget, self.max_age_bound());
 		let edge = self.drift_edge(&Servable::ALL);
 		let received = self.data.upstream.anchors.received();
 		let mut from = match self.data.upstream.start {
@@ -2358,7 +2364,7 @@ impl TrackState {
 			_ => placed,
 		};
 		for (&key, _) in self.walked(from..) {
-			if received && !self.given_up_for(from..key, budget) {
+			if received && !self.given_up_for(from..key, clamped) {
 				break;
 			}
 			if !self.is_stale(key, &edge, budget) {
@@ -2381,7 +2387,6 @@ impl TrackState {
 		if self.joins_answered() {
 			return placed;
 		}
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
 		let edge = self.drift_edge(&Servable::ALL.below(cap));
 		let mut from = placed;
 		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
@@ -2425,8 +2430,11 @@ impl TrackState {
 		})
 	}
 
-	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
-	/// bound. Unlimited history still owes it, and one-shot fetches judge their own budget.
+	/// The lowest key a reader asking `budget` judges. A finite subscription cannot admit a
+	/// cache whose reach its resumed feed cannot bound. Unlimited history still owes it, until
+	/// a group there is past the track's max age, and one-shot fetches judge their own budget.
+	///
+	/// `budget` is what the reader asked for: clamped to the max age, every one is finite.
 	pub(super) fn cache_floor(&self, budget: Duration) -> u64 {
 		self.data
 			.upstream

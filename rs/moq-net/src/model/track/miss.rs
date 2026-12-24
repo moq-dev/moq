@@ -78,7 +78,9 @@ pub(super) struct Misses {
 	at: Option<JudgedAt>,
 	ledger_revision: u64,
 	drops_revision: u64,
-	budget: Option<Budget>,
+	/// The budget the last probe judged by, asked and clamped: the one asked for decides what
+	/// lies below the cache's floor, which a clamp can leave equal.
+	budget: Option<(Budget, Budget)>,
 	grace: Option<Duration>,
 	ended: bool,
 	/// The keys judged already, within what the reader reads up to the newest group.
@@ -191,6 +193,7 @@ pub(super) struct Misses {
 /// Reuse the last fill scan until its track, terms, groups, or earliest deadline change.
 struct Expiry {
 	track: kio::Watch<TrackState>,
+	asked: Budget,
 	budget: Budget,
 	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
@@ -227,11 +230,19 @@ struct Fresh {
 	judged: usize,
 }
 
+/// The parts of `runs` below the cache's floor for `drift`'s reader.
+fn below_floor(state: &TrackState, drift: &Drift, runs: &RangeSet<u64>) -> Vec<ops::Range<u64>> {
+	runs.iter()
+		.take_while(|run| state.data.upstream.live_floor.is_some_and(|floor| run.start < floor))
+		.flat_map(|run| drift.below_floor(state, run.clone()))
+		.collect()
+}
+
 /// What [`Fresh`] last caught up with.
 #[derive(Clone, Copy)]
 struct Seen {
-	/// The lowest key the scan judges by drift: a new one judges everything again.
-	floor: u64,
+	/// The cache's floor: a new one judges everything again.
+	floor: Option<u64>,
 	/// The track's change count.
 	changes: usize,
 	/// The track's cached count, which a group landing above every other one moves.
@@ -1429,7 +1440,7 @@ impl Misses {
 		// that answer costs neither the subscriptions' lock nor a clock read.
 		let unchanged = !reawait
 			&& self.at == Some(at)
-			&& self.budget.as_ref() == Some(&drift.budget)
+			&& self.judged_by(drift)
 			&& self.ended == ended
 			&& self.ledger_revision == ledger.revision()
 			&& self.drops_revision == drops.revision()
@@ -1483,7 +1494,7 @@ impl Misses {
 				|| previous.5 != at.5
 				|| at.0 < previous.0
 		}) || reawait
-			|| self.budget.as_ref() != Some(&drift.budget)
+			|| !self.judged_by(drift)
 			|| self.grace != Some(grace)
 			|| self.ended != ended;
 		let low = id.0;
@@ -1727,7 +1738,7 @@ impl Misses {
 		self.lapse(state, answered, given_up);
 		self.ledger_revision = ledger.revision();
 		self.drops_revision = drops.revision();
-		self.budget = Some(drift.budget.clone());
+		self.budget = Some((drift.asked.clone(), drift.budget.clone()));
 		self.grace = Some(grace);
 		self.ended = ended;
 		self.at = Some(at);
@@ -1820,11 +1831,7 @@ impl Misses {
 
 		// An old cache's floor is a boundary inside a missing run, not a drift verdict
 		// for that whole run. Discard only its prefix before asking for the fresh suffix.
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
-		let old: Vec<_> = asks
-			.overlapping(&(0..floor))
-			.map(|run| run.start..run.end.min(floor))
-			.collect();
+		let old = below_floor(state, drift, &asks);
 		for run in old {
 			asks.remove(run.clone());
 			self.give_up(run, given_up);
@@ -1893,7 +1900,7 @@ impl Misses {
 			|| !self.wanted.is_empty()
 			|| !self.deferred.runs.is_empty()
 			|| !self.refused.is_empty()
-			|| self.budget.as_ref() != Some(&drift.budget)
+			|| !self.judged_by(drift)
 			|| self.grace != Some(grace)
 			|| self.ended != ended
 			|| self.evictions != state.data.eviction.evictions
@@ -2054,6 +2061,7 @@ impl Misses {
 		let mut expiry = self.expiry.take().unwrap_or_else(|| {
 			Box::new(Expiry {
 				track: kio::Watch::new(state.clone()),
+				asked: drift.asked.clone(),
 				budget: drift.budget.clone(),
 				servable: drift.edge.servable.clone(),
 				wall: None,
@@ -2061,7 +2069,9 @@ impl Misses {
 				fresh: Fresh::default(),
 			})
 		});
-		if expiry.budget != drift.budget || expiry.servable != drift.edge.servable {
+		// Both budgets: the one asked for sets the floor, which a clamp can leave equal.
+		if expiry.asked != drift.asked || expiry.budget != drift.budget || expiry.servable != drift.edge.servable {
+			expiry.asked = drift.asked.clone();
 			expiry.budget = drift.budget.clone();
 			expiry.servable = drift.edge.servable.clone();
 			expiry.fresh = Fresh::default();
@@ -2117,13 +2127,19 @@ impl Misses {
 		self.release(&released);
 		// Below an old cache's floor is a boundary, not a drift verdict; above it, a stretch
 		// went stale under this reader's budget.
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
 		for run in stale.iter() {
-			self.give_up(run.start..run.end.min(floor), given_up);
-			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
+			for run in drift.below_floor(state, run.clone()) {
+				self.give_up(run, given_up);
+			}
+			for (run, budget) in drift.judged(state, run.clone()) {
 				self.give_up_stale(run, budget, drift, given_up);
 			}
 		}
+	}
+
+	/// Whether the last probe judged by the budgets of `drift`.
+	fn judged_by(&self, drift: &Drift) -> bool {
+		(self.budget.as_ref()).is_some_and(|(asked, budget)| *asked == drift.asked && *budget == drift.budget)
 	}
 
 	/// What [`Self::expire`] gives up as stale, and what arrived live, judging again only the
@@ -2136,19 +2152,14 @@ impl Misses {
 		waiter: &kio::Waiter,
 		fresh: &mut Fresh,
 	) -> (RangeSet<u64>, RangeSet<u64>) {
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
 		// A floor raised after this fill was asked can cut through its wanted run.
-		let mut stale: RangeSet<u64> = self
-			.wanted
-			.overlapping(&(0..floor))
-			.map(|run| run.start..run.end.min(floor))
-			.collect();
+		let mut stale: RangeSet<u64> = below_floor(state, drift, &self.wanted).into_iter().collect();
 		let mut arrived = RangeSet::new();
 		let servable = &drift.edge.servable;
 		let changes = state.cache.watch_changes(waiter);
 		let mut edge = state.live_edge(servable);
 		let seen = Seen {
-			floor,
+			floor: state.data.upstream.live_floor,
 			changes: changes.count,
 			cached: state.data.cached,
 			edge_key: edge.map(|e| e.key),
@@ -2160,7 +2171,9 @@ impl Misses {
 			fresh.judged = 0;
 		}
 		match fresh.seen {
-			Some(last) if last.floor == floor && changes.count.wrapping_sub(last.changes) <= changes.keys.len() => {
+			Some(last)
+				if last.floor == seen.floor && changes.count.wrapping_sub(last.changes) <= changes.keys.len() =>
+			{
 				let mut dirty = std::mem::take(&mut fresh.wanted);
 				for n in 0..changes.count.wrapping_sub(last.changes) {
 					let key = changes.keys[last.changes.wrapping_add(n) % changes.keys.len()];
@@ -2181,12 +2194,12 @@ impl Misses {
 			// Behind more changes than the track keeps, or judged under another floor.
 			_ => {
 				*fresh = Fresh::default();
-				starts.insert(floor);
+				starts.insert(0);
 			}
 		}
 		fresh.seen = Some(seen);
 		loop {
-			self.rejudge(state, drift, fresh, floor, &starts, &mut stale, &mut arrived);
+			self.rejudge(state, drift, fresh, &starts, &mut stale, &mut arrived);
 			if let Some(&from) = fresh.open.first() {
 				state.cache.wakes().watch_held(from, waiter);
 			}
@@ -2215,16 +2228,11 @@ impl Misses {
 
 	/// Judge the stretches again from each of `starts` on, until one starts where `fresh` holds
 	/// a stretch no start moved, replacing what `fresh` held in between.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "one scan's inputs, borrowed apart from its index and verdicts"
-	)]
 	fn rejudge(
 		&self,
 		state: &TrackState,
 		drift: &Drift,
 		fresh: &mut Fresh,
-		floor: u64,
 		starts: &BTreeSet<u64>,
 		stale: &mut RangeSet<u64>,
 		arrived: &mut RangeSet<u64>,
@@ -2236,7 +2244,7 @@ impl Misses {
 			if start < judged {
 				continue;
 			}
-			let mut at = wanted_from(start.max(floor));
+			let mut at = wanted_from(start);
 			let mut found = Vec::new();
 			let until = loop {
 				let Some(from) = at else {

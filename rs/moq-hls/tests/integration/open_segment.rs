@@ -289,9 +289,8 @@ async fn rides_out(odd: Odd) {
 		odd == Odd::Dropped,
 		"{odd:?}: {playlist}"
 	);
-	// Only what follows the loss is read back: moq-net no longer serves what precedes it.
-	let first = if odd == Odd::Dropped { ODD / SEGMENT + 1 } else { 0 };
-	for number in first..4 {
+	// The segment missing the group is the gap listed, which nothing reads back.
+	for number in (0..4).filter(|number| odd != Odd::Dropped || *number != ODD / SEGMENT) {
 		let response = get(&app, &uri.replace("media.m3u8", &segment(&playlist, number))).await;
 		assert_eq!(response.status(), StatusCode::OK, "{odd:?}: segment {number}");
 		let mut at = 0;

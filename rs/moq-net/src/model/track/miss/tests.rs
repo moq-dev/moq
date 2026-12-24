@@ -100,6 +100,7 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_cap_moves() {
 	let state = track.state.read();
 	let coverage = |cap: u64| Some((Cover::new(std::iter::once(0..=cap - 1)), Some(cap)));
 	let drift = |cap: u64| Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -156,6 +157,7 @@ async fn an_adopted_stale_verdict_is_asked_again_only_where_it_stops_settling() 
 	track.give_up(1..4, Hole::stale(budget).capped(Some(5)));
 	let state = track.state.read();
 	let drift = |groups: ops::RangeInclusive<u64>| Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -212,6 +214,7 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
 	let state = track.state.read();
 	let groups = Cover::new(std::iter::once(0..=4));
 	let drift = |budget: Budget| Drift {
+		asked: budget.clone(),
 		budget,
 		naming: None,
 		bound: None,
@@ -278,6 +281,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 	let waiter = kio::Waiter::noop();
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -463,6 +467,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 	let waiter = kio::Waiter::noop();
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -548,6 +553,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 	let waiter = kio::Waiter::noop();
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -702,6 +708,7 @@ async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 	let waiter = kio::Waiter::noop();
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -815,6 +822,7 @@ async fn a_grace_change_with_nothing_deferred_times_the_next_gap() {
 	let waiter = kio::Waiter::noop();
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
@@ -913,6 +921,7 @@ fn adopting_a_prefix_rejudges_a_parked_fill() {
 	let mut edge = track.create_empty(crate::group::Info { start: 120 }).unwrap();
 	edge.write_frame(frame(120)).unwrap();
 	let drift = Drift {
+		asked: Budget::uniform(Duration::from_millis(50)),
 		budget: Budget::uniform(Duration::from_millis(50)),
 		naming: None,
 		bound: None,
@@ -963,6 +972,7 @@ fn a_departed_stamp_splits_the_wanted_keys() {
 	let servable = Servable::covering(Cover::new([0..=399, 800..=u64::MAX]), None, &Default::default());
 	let state = track.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(Duration::from_millis(1500)),
 		budget: Budget::uniform(Duration::from_millis(1500)),
 		naming: None,
 		bound: None,
@@ -1025,6 +1035,7 @@ fn a_sparse_fill_wakes_on_old_and_new_aborts() {
 		misses.wanted.insert(key - 1..key);
 	}
 	let drift = Drift {
+		asked: Budget::uniform(Duration::MAX),
 		budget: Budget::uniform(Duration::MAX),
 		naming: None,
 		bound: None,
@@ -1071,6 +1082,7 @@ fn a_clipped_gap_expires_across_an_excluded_group() {
 		let servable = Servable::covering(Cover::new([0..=4, 7..=u64::MAX]), None, &Default::default());
 		let state = track.state.consume();
 		let drift = Drift {
+			asked: Budget::uniform(Duration::from_millis(100)),
 			budget: Budget::uniform(Duration::from_millis(100)),
 			naming: None,
 			bound: None,
@@ -1120,6 +1132,7 @@ fn a_first_frame_under_a_fresh_stretch_judges_it_again() {
 	let mut edge = track.create_empty(crate::group::Info { start: 10 }).unwrap();
 	edge.write_frame(frame(250)).unwrap();
 	let drift = Drift {
+		asked: Budget::uniform(Duration::from_millis(150)),
 		budget: Budget::uniform(Duration::from_millis(150)),
 		naming: None,
 		bound: None,
@@ -1167,6 +1180,7 @@ fn a_hand_out_judges_only_the_stretches_it_moved() {
 			misses.wanted.insert(gap * 2 + 1..gap * 2 + 2);
 		}
 		let drift = Drift {
+			asked: Budget::uniform(Duration::from_secs(3600)),
 			budget: Budget::uniform(Duration::from_secs(3600)),
 			naming: None,
 			bound: None,
@@ -1351,6 +1365,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 			}
 			let state = track.state.read();
 			let drift = Drift {
+				asked: budget.clone(),
 				budget: budget.clone(),
 				naming: None,
 				bound: None,
@@ -1481,6 +1496,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 				misses.retain(id, Some(view), || target(0..=u64::MAX - 1));
 				let state = track.state.read();
 				let drift = Drift {
+					asked: Budget::uniform(budget),
 					budget: Budget::uniform(budget),
 					naming: None,
 					bound: None,
