@@ -513,18 +513,23 @@ pub(super) struct Lent {
 }
 
 impl Lent {
-	/// Hold `head` for group `key`, billed to `cache`. Of two loans for one group the longer
-	/// stands.
+	/// Whether a head of `extent` would be held for group `key`: of two loans for one group
+	/// the longer stands, and `cache` must have room to bill it.
+	pub(super) fn wants(&self, key: u64, extent: &group::Extent, cache: &cache::Track) -> bool {
+		let held = |extent: &group::Extent| extent.frames_from_first().unwrap_or_default();
+		let standing = self.loans.get(&key).and_then(|loan| loan.extent());
+		standing.is_none_or(|loan| held(&loan) < held(extent)) && cache.fits(extent.bytes)
+	}
+
+	/// Hold `head` for group `key`, billed to `cache`, if it [`Self::wants`] it.
 	pub(super) fn lend(&mut self, key: u64, head: &Arc<group::Head>, cache: &Arc<cache::Track>) {
-		let held = |head: &group::Head| head.frames_from_first().unwrap_or_default();
-		let standing = self.loans.get(&key).and_then(|loan| loan.head());
-		if standing.is_some_and(|slot| held(&slot) >= held(head)) {
+		if !self.wants(key, &head.extent, cache) {
 			return;
 		}
 		// Forget the loans the pool reclaimed, so the map grows no further than twice the loans
 		// it bills, however many groups readers resume a copy at that never arrive.
 		if self.loans.len() >= self.prune_at {
-			self.loans.retain(|_, loan| loan.head().is_some());
+			self.loans.retain(|_, loan| loan.extent().is_some());
 			self.prune_at = 2 * self.loans.len() + 1;
 		}
 		if let Some(loan) = group::Handoff::lent(head.clone(), cache) {

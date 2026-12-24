@@ -593,49 +593,47 @@ impl Consumer {
 		})
 	}
 
-	/// Lend `head` to group `key` of this copy: to the copies it caches now, or else to the
-	/// first that arrives, which then holds it whole if it arrives partway through. Of two
-	/// loans for one group the longer stands; see [`group::Handle::adopt_head`].
-	pub(in super::super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
-		let copies = self.with_state(|state| state.map_or_else(Vec::new, |state| state.read().lend(key, &head)));
-		if copies.is_empty() {
-			return;
+	/// Lend the head `handoff` holds to group `key` of this copy: to the copies it caches now,
+	/// or else to the first that arrives, which then holds it whole if it arrives partway
+	/// through. Of two loans for one group the longer stands; see [`group::Handle::adopt_head`].
+	pub(in super::super) fn lend_head(&self, key: u64, handoff: &group::Handoff) {
+		if let Some(copy) = self.with_state(|state| state.cloned()) {
+			lend_head(&copy, key, handoff);
 		}
-		for group in copies {
-			group.adopt_head(&head);
-		}
-		self.with_state(|state| {
-			if let Some(state) = state {
-				state.read().settle_loan(key);
-			}
-		});
 	}
 
-	/// Lend `head` to the cached copies of group `key`; see
+	/// Lend the head `handoff` holds to the cached copies of group `key` that can take it; see
 	/// [`group::Handle::adopt_head`].
-	pub(in super::super) fn adopt_head(&self, key: u64, head: &group::Head) {
+	pub(in super::super) fn adopt_head(&self, key: u64, handoff: &group::Handoff) {
+		let Some(extent) = handoff.extent() else {
+			return;
+		};
 		let copies: Vec<group::Handle> = self.with_state(|state| {
 			let Some(state) = state else {
 				return Vec::new();
 			};
 			let state = state.read();
-			state
-				.data
-				.lookup
-				.get(&key)
-				.map_or_else(Vec::new, |slot| slot.copies().cloned().collect())
+			state.data.lookup.get(&key).map_or_else(Vec::new, |slot| {
+				slot.copies().filter(|copy| copy.adopts(&extent)).cloned().collect()
+			})
 		});
+		if copies.is_empty() {
+			return;
+		}
+		let Some(head) = handoff.head() else {
+			return;
+		};
 		// With the track lock released (lock order is track then group): adopting settles
 		// the group's cache debt.
 		for group in copies {
-			group.adopt_head(head);
+			group.adopt_head(&head);
 		}
 	}
 
 	/// How many frames of group `key` wait here for a copy that starts past its first to take.
 	#[cfg(all(test, feature = "async"))]
 	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
-		self.with_state(|state| state?.read().peek_lent(key)?.frames_from_first())
+		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
@@ -1530,17 +1528,12 @@ impl Subscribing {
 		self.audience = audience;
 	}
 
-	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
-	pub(in super::super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
-		let Backend::Cached(copy) = self.joined().0 else { return };
-		let copies = copy.read().lend(key, &head);
-		if copies.is_empty() {
-			return;
+	/// Lend the head `handoff` holds to group `key` of the subscribed copy; see
+	/// [`Consumer::lend_head`].
+	pub(in super::super) fn lend_head(&self, key: u64, handoff: &group::Handoff) {
+		if let Backend::Cached(copy) = self.joined().0 {
+			lend_head(&copy.passive(), key, handoff);
 		}
-		for group in copies {
-			group.adopt_head(&head);
-		}
-		copy.read().settle_loan(key);
 	}
 
 	/// Resolve the same track's info with this subscription already registered.
@@ -2037,4 +2030,29 @@ pub(crate) struct Opening<'a, V> {
 	pub given_up: &'a RangeMap<u64, V>,
 	/// Whether the publisher can serve a held group from the frames asked of it.
 	pub serves: &'a dyn Fn(&group::Consumer) -> bool,
+}
+
+/// [`Consumer::lend_head`], on the cached `copy`. The head is built only once the copy has a
+/// use for it, so every reader resuming the group there after the first costs one check.
+fn lend_head(copy: &kio::ConsumerPassive<TrackState>, key: u64, handoff: &group::Handoff) {
+	let Some(extent) = handoff.extent() else {
+		return;
+	};
+	{
+		let state = copy.read();
+		if !state.borrows(key, &extent) {
+			return state.settle_loan(key);
+		}
+	}
+	let Some(head) = handoff.head() else {
+		return;
+	};
+	let copies = copy.read().lend(key, &head);
+	if copies.is_empty() {
+		return;
+	}
+	for group in copies {
+		group.adopt_head(&head);
+	}
+	copy.read().settle_loan(key);
 }

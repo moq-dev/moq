@@ -444,6 +444,11 @@ pub(super) struct GroupState {
 	// relay state; adopted frames (see [`Handle::adopt_head`]) prove nothing about it.
 	wrote: bool,
 
+	// The start of the latest head this copy could not take for what it holds: too large beside
+	// the live tail, which only grows, or not this group's content. One from there or lower
+	// holds the same frames, so [`Self::adopts`] refuses it unread.
+	unfit: Option<usize>,
+
 	// Whether an adopted head (see [`Handle::adopt_head`]) begins at the group's first
 	// object, for a wire header that arrives after it.
 	adopted: Option<bool>,
@@ -588,15 +593,30 @@ pub(super) struct Adopted {
 /// The frames a copy of a group holds, from where it starts, which a successor copy of
 /// the same group on another route adopts below where it starts.
 pub(super) struct Head {
-	content: Option<Arc<Content>>,
-	start: usize,
-	// Whether `start` is the group's first object.
+	pub(super) extent: Extent,
+	// Whether it starts at the group's first object.
 	first_object: bool,
 	entries: Vec<Entry>,
-	// Whether `entries` are a compressed group's stored slices.
+}
+
+/// What a [`Head`] holds, read without building one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Extent {
+	start: usize,
+	end: usize,
+	// Whether its frames are a compressed group's stored slices.
 	compressed: bool,
-	// Whether `entries` are a metadata copy's headers, which no payload copy adopts.
+	// Whether its frames are a metadata copy's headers, which no payload copy adopts.
 	meta: bool,
+	// At most what holding it costs: payloads, fields, and their slots.
+	pub(super) bytes: u64,
+}
+
+impl Extent {
+	/// How many frames it holds from the group's first, or `None` when it starts later.
+	pub(super) fn frames_from_first(&self) -> Option<u64> {
+		(self.start == 0 && self.end > 0).then_some(self.end as u64)
+	}
 }
 
 /// A copy's [`Head`], shared by every reader that could resume its group elsewhere.
@@ -617,22 +637,36 @@ struct Salvage {
 }
 
 impl Handoff {
-	/// The copy's head, if it holds any frames, or held them when it failed.
+	/// The copy's head, if it holds any frames, or held them when it failed. Clones every
+	/// frame of a live copy: ask [`Self::extent`] whether it is of use first.
 	pub(super) fn head(&self) -> Option<Arc<Head>> {
+		self.read(Arc::clone, |state| state.head().map(Arc::new))
+	}
+
+	/// What [`Self::head`] holds, in constant time.
+	pub(super) fn extent(&self) -> Option<Extent> {
+		self.read(|head| head.extent, GroupState::extent)
+	}
+
+	fn read<R>(
+		&self,
+		salvaged: impl FnOnce(&Arc<Head>) -> R,
+		live: impl FnOnce(&GroupState) -> Option<R>,
+	) -> Option<R> {
 		// The group's lock first, in `release`'s order: under it the frames are either
 		// still in the copy or already moved here, never in neither.
 		let state = self.state.as_ref().map(|state| state.read());
 		let salvaged = (self.salvaged.lock().unwrap_or_else(PoisonError::into_inner))
 			.as_ref()
-			.map(|salvage| salvage.head.clone());
-		salvaged.or_else(|| state?.head().map(Arc::new))
+			.map(|salvage| salvaged(&salvage.head));
+		salvaged.or_else(|| state.and_then(|state| live(&state)))
 	}
 
 	/// Hold `head` for a copy of its group still to arrive, which adopts it then, billed to
 	/// that copy's pool and reclaimed like a failed copy's head: under capacity pressure, or
 	/// once idle. `None` when the pool has no room for it.
 	pub(super) fn lent(head: Arc<Head>, cache: &Arc<cache::Track>) -> Option<Arc<Self>> {
-		let bill = cache.hold(head.bytes())?;
+		let bill = cache.hold(head.extent.bytes)?;
 		let handoff = Arc::new(Self {
 			state: None,
 			salvaged: Mutex::new(Some(Salvage { head, bill })),
@@ -652,25 +686,6 @@ impl Handoff {
 			*salvaged = None;
 		}
 		salvaged.is_none()
-	}
-}
-
-impl Head {
-	/// How many frames it holds from the group's first, or `None` when it starts later.
-	pub(super) fn frames_from_first(&self) -> Option<u64> {
-		(self.start == 0 && !self.entries.is_empty()).then_some(self.entries.len() as u64)
-	}
-
-	/// Roughly what holding it costs: payloads, fields, and their slots.
-	fn bytes(&self) -> u64 {
-		let payload: u64 = self.entries.iter().map(|entry| entry.frame.payload.len() as u64).sum();
-		let fields: u64 = self
-			.entries
-			.iter()
-			.filter_map(|entry| entry.fields.as_ref())
-			.map(|fields| fields.heap())
-			.sum();
-		self.content.as_ref().map_or(payload, |_| 0) + fields + (self.entries.len() * size_of::<Entry>()) as u64
 	}
 }
 
@@ -2418,21 +2433,52 @@ impl GroupState {
 		self.wire().map_or(self.offset == 0, |wire| wire.first_object)
 	}
 
-	/// The committed frames, for a successor copy to adopt. Sparse Object IDs refuse
-	/// ordinal recovery, so they lend nothing.
-	fn head(&self) -> Option<Head> {
+	/// What the committed frames span, for a successor copy to adopt. Sparse Object IDs
+	/// refuse ordinal recovery, so they lend nothing.
+	fn extent(&self) -> Option<Extent> {
 		if self.is_empty() || self.sparse() {
 			return None;
 		}
-		let start = self.held();
-		Some(Head {
-			content: self.content.clone(),
+		let (start, end) = (self.held(), self.committed());
+		let payload = match self.content {
+			Some(_) => 0,
+			None => self.cache - self.partial.as_ref().map_or(0, |partial| partial.charged),
+		};
+		let fields = self.relay.as_ref().map_or(0, |relay| relay.bytes);
+		Some(Extent {
 			start,
-			first_object: start == self.offset && self.first_object(),
-			entries: self.frames().range(start, self.committed()).cloned().collect(),
+			end,
 			compressed: self.flate.is_some(),
 			meta: self.meta,
+			bytes: payload + fields + ((end - start) * size_of::<Entry>()) as u64,
 		})
+	}
+
+	/// The committed frames, for a successor copy to adopt.
+	fn head(&self) -> Option<Head> {
+		let extent = self.extent()?;
+		let entries: Vec<_> = self.frames().range(extent.start, extent.end).cloned().collect();
+		debug_assert_eq!(entries.len(), extent.end - extent.start, "the tail holds every frame");
+		Some(Head {
+			extent,
+			first_object: extent.start == self.offset && self.first_object(),
+			entries,
+		})
+	}
+
+	/// Whether this copy can take a head of `extent` below where it starts: one of its form
+	/// that starts below it and reaches it, while it still holds every frame from there. The
+	/// frames must then also fit; see [`Handle::take_head`].
+	fn adopts(&self, extent: &Extent) -> bool {
+		self.outcome.error().is_none()
+			&& !self.sparse()
+			&& extent.compressed == self.flate.is_some()
+			&& extent.meta == self.meta
+			// A copy that shed its front holds no run from `offset` for the head to precede.
+			&& self.held() == self.offset
+			&& extent.start < self.offset
+			&& self.offset <= extent.end
+			&& self.unfit.is_none_or(|unfit| extent.start > unfit)
 	}
 
 	/// Drop the cached frames (and any in-flight tail) and release their pool charge.
@@ -2475,7 +2521,7 @@ impl GroupState {
 		// Billed once the group's own charge is gone, so the head only takes its place.
 		if let (Some(handoff), Some(head)) = (handoff, head)
 			&& let Some(track) = self.charge.account()
-			&& let Some(bill) = track.hold(head.bytes())
+			&& let Some(bill) = track.hold(head.extent.bytes)
 		{
 			let salvage = Salvage {
 				head: Arc::new(head),
@@ -2786,6 +2832,7 @@ impl Producer {
 			outcome: Outcome::Open,
 			handoff: Mutex::new(Weak::new()),
 			wrote: false,
+			unfit: None,
 			adopted: None,
 			pace: pace.clone(),
 			held: AtomicBool::new(false),
@@ -4344,15 +4391,20 @@ impl Handle {
 	/// Adopt the frames of `head` below where this copy starts, so it holds the group
 	/// from `head`'s start, as if this route had delivered them.
 	///
-	/// A no-op unless `head` starts below this copy and reaches it, the copy shed nothing,
-	/// and the frames fit beside its live tail. Readers keep their positions, since frames keep their indices. A
-	/// compressed group adopts only a compressed head, taking its inflated sizes beside the
-	/// slices, so its plain readers inflate from the adopted frames.
+	/// A no-op unless it [`Self::adopts`] `head` and the frames fit beside its live tail.
+	/// Readers keep their positions, since frames keep their indices. A compressed group
+	/// adopts only a compressed head, taking its inflated sizes beside the slices, so its
+	/// plain readers inflate from the adopted frames.
 	pub(super) fn adopt_head(&self, head: &Head) {
 		if let Some(adopted) = self.take_head(head) {
 			self.settle_head(adopted);
 			self.cache.record_change(self.start);
 		}
+	}
+
+	/// Whether a head of `extent` is worth building for this copy; see [`GroupState::adopts`].
+	pub(super) fn adopts(&self, extent: &Extent) -> bool {
+		self.state.read().adopts(extent)
 	}
 
 	/// The part of [`Self::adopt_head`] that touches only this group, so a track can run it
@@ -4362,15 +4414,11 @@ impl Handle {
 		let Ok(mut state) = self.state.write() else {
 			return None;
 		};
-		let offset = state.offset;
-		let reaches = head.start.saturating_add(head.entries.len()) >= offset;
-		let same_form = head.compressed == state.flate.is_some() && head.meta == state.meta;
-		// A copy that shed its front holds no run from `offset` for the head to precede.
-		let shed = state.held() != offset;
-		if state.outcome.error().is_some() || state.sparse() || !same_form || shed || head.start >= offset || !reaches {
+		if !state.adopts(&head.extent) {
 			return None;
 		}
-		let count = offset - head.start;
+		let (start, offset) = (head.extent.start, state.offset);
+		let count = offset - start;
 		let entries = &head.entries[..count];
 		let payload: u64 = entries.iter().map(|entry| entry.frame.payload.len() as u64).sum();
 		let metadata: u64 = entries
@@ -4382,12 +4430,14 @@ impl Handle {
 		// shed to make room for.
 		let slots = state.slots() + (count * size_of::<Entry>()) as u64;
 		if state.tail().saturating_add(payload + metadata + slots) > MAX_CACHE_BYTES {
+			state.unfit = Some(start);
 			return None;
 		}
 		let mut adopted = Vec::with_capacity(count);
-		for (index, entry) in (head.start..).zip(entries) {
+		for (index, entry) in (start..).zip(entries) {
 			let mut entry = entry.clone();
 			if state.canonicalize(index, &mut entry).is_err() {
+				state.unfit = Some(start);
 				return None;
 			}
 			// Below the log, so off this copy's pace scale: taking it reports nothing.
@@ -4403,7 +4453,7 @@ impl Handle {
 			state.front.push_front(entry);
 		}
 		// Frames from 0 now come first: count them before the log's.
-		if head.start == 0
+		if start == 0
 			&& let Warm::Counting(_) = state.warm
 		{
 			let mut prefix = Prefix::default();
@@ -4420,15 +4470,15 @@ impl Handle {
 		if metadata > 0 {
 			state.relay().bytes += metadata;
 		}
-		state.offset = head.start;
+		state.offset = start;
 		state.cache += payload;
 		state.written += payload;
-		let start = entries.iter().find_map(|entry| entry.frame.timestamp.timed());
+		let head_start = entries.iter().find_map(|entry| entry.frame.timestamp.timed());
 		let head_latest = entries
 			.iter()
 			.filter_map(|entry| entry.frame.timestamp.timed())
 			.reduce(Timestamp::later);
-		state.timeline = match (state.timeline, start) {
+		state.timeline = match (state.timeline, head_start) {
 			(Timeline::Timed { latest, .. }, Some(start)) => Timeline::Timed {
 				start,
 				latest: latest.later(head_latest.unwrap_or(start)),
@@ -4445,7 +4495,7 @@ impl Handle {
 			&& let Some(wire) = &mut relay.wire
 		{
 			wire.first_object = head.first_object;
-			wire.first_id = head.start as u64;
+			wire.first_id = start as u64;
 			wire.last = wire.last.or(Some(offset as u64 - 1));
 			// A terminal object held before any frame leaves the head's last as the newest data.
 			if relay.end_object.is_some() {

@@ -751,10 +751,8 @@ impl std::fmt::Display for Cause {
 /// Lend the head `handoff` holds to `serving`'s copy of group `key`, `group`, when that
 /// starts later: the fetch for the rest asks only from the reader's frame.
 pub(super) fn lend_head(handoff: &group::Handoff, key: u64, serving: &track::Consumer, group: &group::Consumer) {
-	if group.first_frame() > 0
-		&& let Some(head) = handoff.head()
-	{
-		serving.adopt_head(key, &head);
+	if group.first_frame() > 0 {
+		serving.adopt_head(key, handoff);
 	}
 }
 

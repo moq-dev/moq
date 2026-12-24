@@ -4,6 +4,21 @@ use bytes::Bytes;
 #[cfg(feature = "async")]
 use futures::FutureExt;
 
+/// A plain head of `entries` from its group's first object.
+fn whole(entries: Vec<Entry>) -> Head {
+	Head {
+		extent: Extent {
+			start: 0,
+			end: entries.len(),
+			compressed: false,
+			meta: false,
+			bytes: 0,
+		},
+		first_object: true,
+		entries,
+	}
+}
+
 /// A group's timestamps never decrease: a frame below its predecessor is refused where it
 /// is created, by every write path, and a tie is fine.
 #[test]
@@ -55,17 +70,12 @@ fn a_frame_below_its_predecessor_is_refused() {
 
 #[test]
 fn adopted_heads_keep_the_highest_pts_beside_the_tail() {
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: [0, 80, 40]
+	let head = whole(
+		[0, 80, 40]
 			.into_iter()
 			.map(|ms| Entry::plain(Frame::new(Timestamp::from_millis(ms).unwrap(), Bytes::new()).into(), 0))
 			.collect(),
-		compressed: false,
-		meta: false,
-	};
+	);
 	for tail in [None, Some(20), Some(120)] {
 		let mut group = Info { start: 0 }.produce();
 		group.start_at(3).unwrap();
@@ -953,7 +963,7 @@ fn an_abort_hands_the_head_to_its_resumers() {
 		let head = handoff.head();
 		assert_eq!(head.is_some(), kept, "{err}");
 		if let Some(head) = head {
-			assert_eq!((head.start, head.first_object, head.entries.len()), (0, true, 2));
+			assert_eq!((head.extent.start, head.first_object, head.entries.len()), (0, true, 2));
 			let held = Arc::downgrade(&head);
 			drop((head, handoff));
 			assert!(held.upgrade().is_none(), "freed with the last resumer");
@@ -1116,23 +1126,84 @@ fn an_open_frame_reserves_its_remainder_from_adoption() {
 			timestamp: Timestamp::unscaled(0),
 		})
 		.unwrap();
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: vec![Entry::plain(
-			Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"ab")).into(),
-			0,
-		)],
-		compressed: false,
-		meta: false,
-	};
+	let head = whole(vec![Entry::plain(
+		Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"ab")).into(),
+		0,
+	)]);
 	adopter.adopt_head(&head);
 	assert_eq!(
 		adopter.state.read().offset,
 		1,
 		"the head does not fit beside the open frame"
 	);
+}
+
+/// A copy's extent names exactly the head it would lend, live or once it failed, and a
+/// successor adopts that head exactly when it says it takes one of that extent.
+#[test]
+fn an_extent_answers_for_its_head() {
+	const HELD: std::ops::Range<usize> = 2..5;
+	for failed in [false, true] {
+		for offset in 0..8 {
+			let track = || {
+				let pool = cache::Pool::unbounded();
+				cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new())
+			};
+			let mut source = Producer::new(Info::from(0u64), track::Info::default(), track());
+			source.start_at(HELD.start as u64).unwrap();
+			let handoff = source.consume().handoff();
+			assert_eq!(handoff.extent(), None, "it holds nothing yet");
+			for _ in HELD {
+				source
+					.write_frame(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"ab")))
+					.unwrap();
+			}
+			if failed {
+				source.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+			}
+			let extent = handoff.extent().unwrap();
+			let head = handoff.head().unwrap();
+			assert_eq!(extent, head.extent);
+			assert_eq!((extent.start..extent.end, head.entries.len()), (HELD, HELD.len()));
+			assert_eq!(extent.bytes, (HELD.len() * (2 + size_of::<Entry>())) as u64);
+
+			let mut successor = Producer::new(Info::from(0u64), track::Info::default(), track());
+			successor.start_at(offset as u64).unwrap();
+			let adopter = successor.handle();
+			let adopts = adopter.adopts(&extent);
+			assert_eq!(adopts, HELD.start < offset && offset <= HELD.end, "from frame {offset}");
+			adopter.adopt_head(&head);
+			assert_eq!(adopter.state.read().offset < offset, adopts, "from frame {offset}");
+			assert!(!adopter.adopts(&extent), "one adoption is enough");
+		}
+	}
+}
+
+/// A head that does not fit beside the live tail is refused by its extent from then on, so no
+/// later poll builds it again; one starting above it still may.
+#[test]
+fn a_head_too_large_is_refused_unread_after_once() {
+	let pool = cache::Pool::unbounded();
+	let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
+	let mut tail = Producer::new(Info::from(0u64), track::Info::default(), cache);
+	tail.start_at(2).unwrap();
+	let adopter = tail.handle();
+	let _frame = tail
+		.create_frame(frame::Info {
+			size: MAX_CACHE_BYTES - 1,
+			timestamp: Timestamp::unscaled(0),
+		})
+		.unwrap();
+	let entry = Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"ab")).into(), 0);
+	let head = whole(vec![entry; 2]);
+	assert!(adopter.adopts(&head.extent));
+	adopter.adopt_head(&head);
+	assert_eq!(adopter.state.read().offset, 2, "it does not fit");
+	assert!(!adopter.adopts(&head.extent));
+	assert!(adopter.adopts(&Extent {
+		start: 1,
+		..head.extent
+	}));
 }
 
 /// A head's slots count against the live tail, so a head of empty frames that would
@@ -1147,14 +1218,7 @@ fn an_adopted_head_counts_its_slots() {
 	tail.start_at(count as u64).unwrap();
 	let adopter = tail.handle();
 	let entry = Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::new()).into(), 0);
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: vec![entry; count],
-		compressed: false,
-		meta: false,
-	};
+	let head = whole(vec![entry; count]);
 	adopter.adopt_head(&head);
 	assert_eq!(adopter.state.read().offset, count, "the head's slots do not fit");
 }
@@ -1170,23 +1234,16 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 			properties: Default::default(),
 		}))
 	};
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: vec![
-			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
-			Entry {
-				owner: kio::Mutex::new(None),
-				frame: Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(),
-				fields: fields(1),
-				inflated: 0,
-				end: 0,
-			},
-		],
-		compressed: false,
-		meta: false,
-	};
+	let head = whole(vec![
+		Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
+		Entry {
+			owner: kio::Mutex::new(None),
+			frame: Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(),
+			fields: fields(1),
+			inflated: 0,
+			end: 0,
+		},
+	]);
 	let wire = Wire {
 		sparse: false,
 		first_object: false,
@@ -1259,17 +1316,10 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 #[test]
 #[cfg(feature = "async")]
 fn an_adopted_head_below_a_terminal_object_is_the_last_data() {
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: vec![
-			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
-			Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(), 0),
-		],
-		compressed: false,
-		meta: false,
-	};
+	let head = whole(vec![
+		Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
+		Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"b")).into(), 0),
+	]);
 	let pool = cache::Pool::unbounded();
 	let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
 	let mut tail = Producer::new(Info::from(0u64), track::Info::default(), cache);
@@ -3372,14 +3422,7 @@ fn shedding_an_adopted_head_frees_its_slots() {
 	tail.start_at(64).unwrap();
 	let adopter = tail.handle();
 	let entry = Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::new()).into(), 0);
-	let head = Head {
-		content: None,
-		start: 0,
-		first_object: true,
-		entries: vec![entry; 64],
-		compressed: false,
-		meta: false,
-	};
+	let head = whole(vec![entry; 64]);
 	let before = adopter.state.read().charge.size();
 	adopter.adopt_head(&head);
 	assert_eq!(adopter.state.read().offset, 0, "the head was adopted");

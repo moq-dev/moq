@@ -667,23 +667,23 @@ impl Reader {
 	/// lending it those frames, so once the rest arrives it holds the group whole for a
 	/// reader that joins later, after the copies holding them are gone.
 	pub(super) fn resume_at(&self, key: Option<u64>, track: &track::Consumer) -> Option<Position> {
-		let (resume, head) = self.held_at(key)?;
-		track.lend_head(resume.group, head);
+		let (resume, handoff) = self.held_at(key)?;
+		track.lend_head(resume.group, &handoff);
 		Some(resume)
 	}
 
 	/// Where a new copy asked from group `key` resumes it: past the most frames of it a copy
-	/// holds from its first, which the reader already has or reads locally, and those frames.
-	/// A route switch behind the same next hop then sends none of them again, only the rest of
-	/// a group still arriving, and nothing of a finished one. `None` while no copy holds its
-	/// first frame.
-	pub(super) fn held_at(&self, key: Option<u64>) -> Option<(Position, Arc<group::Head>)> {
+	/// holds from its first, which the reader already has or reads locally, and that copy's
+	/// hand-off. A route switch behind the same next hop then sends none of them again, only the
+	/// rest of a group still arriving, and nothing of a finished one. `None` while no copy holds
+	/// its first frame.
+	pub(super) fn held_at(&self, key: Option<u64>) -> Option<(Position, Arc<group::Handoff>)> {
 		let key = key?;
 		(self.copies.iter())
-			.filter_map(|copy| copy.track.peek_group(key)?.handoff().head())
-			.filter_map(|head| Some((head.frames_from_first()?, head)))
+			.filter_map(|copy| Some(copy.track.peek_group(key)?.handoff()))
+			.filter_map(|handoff| Some((handoff.extent()?.frames_from_first()?, handoff)))
 			.max_by_key(|(frames, _)| *frames)
-			.map(|(frames, head)| (Position::new(key, frames), head))
+			.map(|(frames, handoff)| (Position::new(key, frames), handoff))
 	}
 
 	/// One logical track has one end, whichever route first reports it.

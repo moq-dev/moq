@@ -7703,7 +7703,7 @@ fn reclaimed_loans_leave_the_copy() {
 		prefix
 			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new()))
 			.unwrap();
-		prefix.consume().handoff().head().unwrap()
+		prefix.consume().handoff()
 	};
 	let lent = |producer: &Producer| {
 		producer
@@ -7719,15 +7719,15 @@ fn reclaimed_loans_leave_the_copy() {
 			.copied()
 			.collect::<Vec<_>>()
 	};
-	consumer.lend_head(1, head(1));
-	consumer.lend_head(2, head(2));
+	consumer.lend_head(1, &head(1));
+	consumer.lend_head(2, &head(2));
 	assert_eq!(lent(&producer), [1, 2]);
 	pool.step(Duration::from_secs(2));
 	pool.sweep();
 	assert_eq!(pool.used(), 0, "the sweep reclaimed both");
 	// Forgotten once the loans double since the last pass, so a pass costs what was added.
-	consumer.lend_head(3, head(3));
-	consumer.lend_head(4, head(4));
+	consumer.lend_head(3, &head(3));
+	consumer.lend_head(4, &head(4));
 	assert_eq!(lent(&producer), [3, 4]);
 }
 
@@ -7775,7 +7775,7 @@ fn a_displacing_arrival_takes_the_loan() {
 		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new()))
 		.unwrap();
 	// One frame does not reach the cached copy's first, so that copy cannot adopt it.
-	consumer.lend_head(5, prefix.consume().handoff().head().unwrap());
+	consumer.lend_head(5, &prefix.consume().handoff());
 	assert_eq!(consumer.peek_group(5).expect("cached").first_frame(), 2);
 
 	let Received::Group(wider) = producer.create_group_at(group::Info { start: 5 }, 1, 0..0).unwrap() else {
@@ -7799,7 +7799,7 @@ fn an_arrival_that_cannot_adopt_leaves_the_loan() {
 	prefix
 		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new()))
 		.unwrap();
-	consumer.lend_head(5, prefix.consume().handoff().head().unwrap());
+	consumer.lend_head(5, &prefix.consume().handoff());
 	let Received::Group(late) = producer.create_group_at(group::Info { start: 5 }, 2, 0..0).unwrap() else {
 		panic!("nothing else holds group 5");
 	};
@@ -7831,7 +7831,7 @@ fn a_stale_drop_keeps_the_loan() {
 			.write_frame(Frame::new(Timestamp::from_millis(7).unwrap(), bytes::Bytes::new()))
 			.unwrap();
 	}
-	consumer.lend_head(7, prefix.consume().handoff().head().unwrap());
+	consumer.lend_head(7, &prefix.consume().handoff());
 	producer.give_up(7..8, Hole::stale(Duration::from_millis(1)));
 	let Received::Group(late) = producer.create_group_at(group::Info { start: 7 }, 2, 0..0).unwrap() else {
 		panic!("a stale drop does not refuse the group");
@@ -7842,6 +7842,42 @@ fn a_stale_drop_keeps_the_loan() {
 		"whole once visible"
 	);
 	drop(late);
+}
+
+/// Once a copy has a loan for a group, or the group whole, or no room in its pool, another
+/// reader resuming there lends nothing, so the head is not built for it; a longer one is.
+#[test]
+#[cfg(feature = "async")]
+fn a_copy_borrows_only_what_it_would_use() {
+	let head = |frames: u64| {
+		let mut prefix = group::Info { start: 5 }.produce();
+		for _ in 0..frames {
+			prefix
+				.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), bytes::Bytes::new()))
+				.unwrap();
+		}
+		prefix.consume().handoff()
+	};
+	let borrows = |producer: &Producer, frames| producer.state.read().borrows(5, &head(frames).extent().unwrap());
+
+	let pool = cache::Pool::new(cache::Config::default().with_capacity(1 << 20));
+	let producer = track_producer_pooled("test", pool.clone());
+	let consumer = producer.consume();
+	assert!(borrows(&producer, 2));
+	consumer.lend_head(5, &head(2));
+	assert!(!borrows(&producer, 2), "the loan stands");
+	assert!(borrows(&producer, 3), "a longer one replaces it");
+	pool.resize(1);
+	assert!(!borrows(&producer, 3), "no room to hold it");
+	pool.resize(None);
+	consumer.lend_head(5, &head(2));
+
+	let Received::Group(group) = producer.create_group_at(group::Info { start: 5 }, 2, 0..0).unwrap() else {
+		panic!("nothing else holds group 5");
+	};
+	assert_eq!(consumer.peek_group(5).expect("cached").first_frame(), 0, "adopted");
+	assert!(!borrows(&producer, 3), "the group is whole");
+	drop(group);
 }
 
 /// A copy lent the heads of two groups its readers resumed it at holds each whole as it
@@ -7858,14 +7894,14 @@ fn lent_heads_complete_each_group_as_it_arrives() {
 				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), bytes::Bytes::new()))
 				.unwrap();
 		}
-		prefix.consume().handoff().head().unwrap()
+		prefix.consume().handoff()
 	};
-	consumer.lend_head(7, head(7, 2));
-	consumer.lend_head(9, head(9, 1));
+	consumer.lend_head(7, &head(7, 2));
+	consumer.lend_head(9, &head(9, 1));
 	// A shorter loan for the same group leaves the longer one standing.
-	consumer.lend_head(7, head(7, 1));
+	consumer.lend_head(7, &head(7, 1));
 	// A group given up drops its loan.
-	consumer.lend_head(8, head(8, 1));
+	consumer.lend_head(8, &head(8, 1));
 	producer.skip_groups(8..9);
 	assert!(
 		!producer
@@ -7882,7 +7918,7 @@ fn lent_heads_complete_each_group_as_it_arrives() {
 	// So does every one still waiting once the copy tears down.
 	let aborted = track_producer("aborted", Info::timed());
 	let reader = aborted.consume();
-	reader.lend_head(3, head(3, 1));
+	reader.lend_head(3, &head(3, 1));
 	aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
 	assert!(reader.with_state(|state| { state.unwrap().read().data.copies.lent.lock().unwrap().loans.is_empty() }));
 	for (key, at) in [(7, 2), (9, 1)] {

@@ -2287,13 +2287,18 @@ impl Track {
 		*debt -= shifted;
 	}
 
+	/// Whether the pool has room for `bytes` more within its target; see [`Self::hold`].
+	pub(super) fn fits(&self, bytes: u64) -> bool {
+		self.pool.used().saturating_add(bytes) <= self.pool.target()
+	}
+
 	/// Bill `bytes` of a failed group's head while a hand-off holds it for a successor route.
 	///
 	/// Readers that stop polling can hold a hand-off indefinitely, so the head is billed
 	/// like cached content and bounded the same way: `None` when it would take the pool past
 	/// its target, and [`Pool::hold_head`] has the pool reclaim it like idle content.
 	pub(super) fn hold(self: &Arc<Self>, bytes: u64) -> Option<Bill> {
-		if self.pool.used().saturating_add(bytes) > self.pool.target() {
+		if !self.fits(bytes) {
 			return None;
 		}
 		self.pool.add(bytes);

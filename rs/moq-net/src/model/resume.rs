@@ -265,21 +265,21 @@ impl Producer {
 	/// Subscribe `copy` to the readers' demand, with each reader resuming where it got to,
 	/// lending it the frames held of the group the demand resumes past.
 	pub(super) fn subscribe(&self, copy: &track::Consumer, demand: Subscription, subscribers: usize) -> Held {
-		let (demand, head) = self.asked(demand, subscribers);
+		let (demand, handoff) = self.asked(demand, subscribers);
 		let resume = demand.resume;
 		let mut sub = copy.subscribe(demand);
 		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
 		// first is still owed.
 		sub.stand_in(self.front);
 		// Once subscribed, so the copy's state exists to hold the loan.
-		if let (Some(head), Some(resume)) = (head, resume) {
-			sub.lend_head(resume.group, head);
+		if let (Some(handoff), Some(resume)) = (handoff, resume) {
+			sub.lend_head(resume.group, &handoff);
 		}
 		Held::new(sub)
 	}
 
-	/// [`Self::subscribe`]'s demand, and the head it resumes past.
-	fn asked(&self, mut demand: Subscription, subscribers: usize) -> (Subscription, Option<Arc<group::Head>>) {
+	/// [`Self::subscribe`]'s demand, and the hand-off of the head it resumes past.
+	fn asked(&self, mut demand: Subscription, subscribers: usize) -> (Subscription, Option<Arc<group::Handoff>>) {
 		// A subscription not yet polled still needs the original ranges, so never narrow the
 		// aggregate until every contribution is here.
 		let Some(readers) = self.readers(subscribers) else {
@@ -304,7 +304,7 @@ impl Producer {
 		(demand.ranges, demand.placed) = split(ranges);
 		let resume = resume.lowest();
 		demand.resume = resume.as_ref().map(|(resume, _)| *resume);
-		(demand, resume.map(|(_, head)| head))
+		(demand, resume.map(|(_, handoff)| handoff))
 	}
 
 	/// Keep `held` asking for the readers' demand of `weak`, as [`Self::subscription`] folds
@@ -340,8 +340,8 @@ impl Producer {
 				// Asked whole, it resumes where the readers got to, as a new copy is asked. An edit
 				// keeps that resume, as a reader's own copy does.
 				let resume = resume.lowest();
-				if let Some((resume, head)) = &resume {
-					held.sub.lend_head(resume.group, head.clone());
+				if let Some((resume, handoff)) = &resume {
+					held.sub.lend_head(resume.group, handoff);
 				}
 				let resume = resume.map(|(resume, _)| resume);
 				let (ranges, placed) = split(ranges);

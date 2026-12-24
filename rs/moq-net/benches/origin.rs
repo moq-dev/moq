@@ -29,6 +29,9 @@
 //! Readers draining a swapped track are swept over their count, the groups every
 //! route delivered, and the routes each reader still holds a copy of.
 //!
+//! A switch mid-group is swept over its readers and the frames held of the group, as is a poll
+//! of those readers once the new copy starts past those frames.
+//!
 //! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
 //! is filed and dropped, swept over those prefixes and the claims already filed at each.
 //!
@@ -52,7 +55,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures::FutureExt;
-use moq_net::{Identity, Prefix, Prefixes, Timestamp, auth, broadcast, frame::Frame, origin, track};
+use moq_net::{Identity, Prefix, Prefixes, Timestamp, auth, broadcast, frame::Frame, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 use swole::bench;
 
@@ -2596,6 +2599,38 @@ fn failover_skips(rig: moq_net::fuzz::SkipSwitch) {
 
 fn skip_switch(case: Case<(usize, u64)>) -> moq_net::fuzz::SkipSwitch {
 	moq_net::fuzz::SkipSwitch::new(case.of.0, case.of.1)
+}
+
+/// Readers and the frames held of the open group they read when its route switches.
+const HEADS: [(usize, usize); 5] = [(1, 64), (1, 4_096), (64, 64), (64, 1_024), (64, 4_096)];
+
+/// Switch a track mid-group, resuming every reader past the frames held. The incoming copy is
+/// lent those frames once, so a cost per reader and frame shows up as a slope over both.
+#[bench(args = cases(HEADS, |(r, f)| format!("{r}r_{f}f")), setup = head_switch)]
+fn failover_heads(rig: moq_net::fuzz::HeadSwitch) -> moq_net::fuzz::HeadSwitch {
+	rig.switch()
+}
+
+fn head_switch(case: Case<(usize, usize)>) -> moq_net::fuzz::HeadSwitch {
+	moq_net::fuzz::HeadSwitch::new(case.of.0, case.of.1)
+}
+
+/// Readers draining the outgoing copy of a group whose new copy starts past the frames held, so
+/// it adopts none of them: each frame read checks that once, whatever the group's length.
+#[bench(
+	args = cases(HEADS, |(r, f)| format!("{r}r_{f}f")),
+	setup = head_gap,
+	items = |case: Case<(usize, usize)>| case.of.0 * moq_net::fuzz::HeadSwitch::ROUNDS,
+)]
+fn failover_head_polls(
+	(rig, rest): (moq_net::fuzz::HeadSwitch, group::Producer),
+) -> (moq_net::fuzz::HeadSwitch, group::Producer) {
+	(rig.poll(), rest)
+}
+
+fn head_gap(case: Case<(usize, usize)>) -> (moq_net::fuzz::HeadSwitch, group::Producer) {
+	let frames = case.of.1;
+	head_switch(case).gapped(frames)
 }
 
 fn main() {

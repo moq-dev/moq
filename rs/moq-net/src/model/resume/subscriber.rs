@@ -1060,13 +1060,13 @@ impl Candidate {
 }
 
 /// Where every reader resumes the newest group it handed out, past the frames a copy holds
-/// of it: the lowest of those and the frames, folded in one reader at a time so only the
-/// lowest head is kept. `None` unless every reader resumes, as in a track's own demand.
+/// of it: the lowest of those and the hand-off holding them, folded in one reader at a time.
+/// `None` unless every reader resumes, as in a track's own demand.
 #[derive(Default)]
 pub(super) enum Resume {
 	#[default]
 	Empty,
-	Lowest(Position, Arc<group::Head>),
+	Lowest(Position, Arc<group::Handoff>),
 	/// A reader resumes nothing, so neither does the aggregate.
 	Whole,
 }
@@ -1078,14 +1078,14 @@ impl Resume {
 		}
 		*self = match (std::mem::take(self), reader.held_at(reader.boundary())) {
 			(_, None) => Self::Whole,
-			(Self::Lowest(at, head), Some((next, _))) if at <= next => Self::Lowest(at, head),
-			(_, Some((next, head))) => Self::Lowest(next, head),
+			(Self::Lowest(at, handoff), Some((next, _))) if at <= next => Self::Lowest(at, handoff),
+			(_, Some((next, handoff))) => Self::Lowest(next, handoff),
 		};
 	}
 
-	pub(super) fn lowest(self) -> Option<(Position, Arc<group::Head>)> {
+	pub(super) fn lowest(self) -> Option<(Position, Arc<group::Handoff>)> {
 		match self {
-			Self::Lowest(at, head) => Some((at, head)),
+			Self::Lowest(at, handoff) => Some((at, handoff)),
 			_ => None,
 		}
 	}

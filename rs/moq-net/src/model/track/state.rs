@@ -96,6 +96,17 @@ impl TrackState {
 			.peek(key)
 	}
 
+	/// Whether [`Self::lend`] would use a head of `extent` for group `key`: a cached copy adopts
+	/// it, or none holds the group from its first frame and it is worth holding for one that
+	/// arrives later.
+	pub(super) fn borrows(&self, key: u64, extent: &group::Extent) -> bool {
+		let c = &self.data;
+		let adopts = (c.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.adopts(extent)));
+		adopts
+			|| (self.covering_group(key, 0).is_none()
+				&& (c.copies.lent.lock().unwrap_or_else(PoisonError::into_inner)).wants(key, extent, &self.cache))
+	}
+
 	/// Hold `head` for group `key` until it arrives, or return the copies of it already
 	/// cached, to adopt it with this state's lock released; see [`Consumer::lend_head`].
 	pub(super) fn lend(&self, key: u64, head: &Arc<group::Head>) -> Vec<group::Handle> {

@@ -45,7 +45,7 @@ pub(crate) mod object;
 mod request_queue;
 mod resume;
 #[cfg(feature = "_fuzz")]
-pub use resume::bench::SkipSwitch;
+pub use resume::bench::{HeadSwitch, SkipSwitch};
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
 // What a front's rival compares: another identity at the path advancing while its own is silent.
