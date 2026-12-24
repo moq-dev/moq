@@ -574,6 +574,7 @@ ladder.json            the sizes and rates the A/V rows encode
 budgets.json           a ceiling per metric per row
 traces/                recorded arrivals, one replay profile each
 clients/js/
+  matrix.ts src/matrix.ts  which rows run.sh plays, and for how long, unit tested
   index.html src/page.ts   the watch element, driven from the query string
   src/probe.ts             samples its public signals every 250 ms
   src/tap.ts               the listening worklet (tap-worklet.ts, quantum.ts)
