@@ -1,18 +1,22 @@
 //! `play --output-video` / `--output-audio`: plays a broadcast into files rather than devices,
 //! paced on the player's clock as a window and speaker would present it.
 //!
-//! The Y4M file gets every picture presented, and the WAV file every sample frame the player
-//! mixed from its start, silence included, so sample `n` sounded `n / 48000` seconds after
-//! the start the manifest records. `--metrics` writes one NDJSON line per presented picture
-//! and a final manifest line saying what played and over what, for a benchmark to check that
-//! nothing fell back silently and to measure latency and lip sync.
+//! The Y4M file gets every picture presented, scaled to one size, and the WAV file every sample
+//! frame the player mixed from its start, silence included, so sample `n` sounded `n / 48000`
+//! seconds after the start the manifest records. `--metrics` writes one NDJSON line per
+//! presented picture, with the size it was decoded at, and a final manifest line saying what
+//! played and over what, for a benchmark to check that nothing fell back silently and to
+//! measure latency and lip sync.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
+use hang::catalog::{Orientation, VideoConfig};
 use kio::clock::{Instant, Wall};
+use moq_mux::catalog::hang::Catalog;
 use serde::Serialize;
 
 use super::{Feedback, Start};
@@ -44,6 +48,10 @@ enum Record {
 		pts: u64,
 		/// When it was presented, in microseconds since the Unix epoch.
 		wall: u64,
+		/// The width it was decoded at. The file holds it scaled when its header differs.
+		width: u32,
+		/// The height it was decoded at.
+		height: u32,
 	},
 	/// What played, written once playback ends.
 	Manifest(Box<Manifest>),
@@ -70,15 +78,45 @@ struct Manifest {
 	audio: Option<AudioManifest>,
 }
 
+/// How many of the renditions switched to the manifest lists, far more than a ladder holds, so
+/// a publisher that keeps renaming its renditions cannot grow it without end.
+const MAX_RENDITIONS: usize = 64;
+
 #[derive(Serialize, Default)]
 struct VideoManifest {
-	#[serde(skip_serializing_if = "Option::is_none")]
-	rendition: Option<String>,
+	/// The rendition the player last switched to, though it may end before presenting any of it.
+	#[serde(flatten)]
+	last: Option<VideoRendition>,
+	/// Every rendition the player switched to, in the order it first did, up to [`MAX_RENDITIONS`].
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	renditions: Vec<VideoRendition>,
+	frames: u64,
+}
+
+impl VideoManifest {
+	/// Note that the player switched to `rendition`.
+	fn playing(&mut self, mut rendition: VideoRendition) {
+		// The catalog may drop a rendition that still plays.
+		if rendition.codec.is_none()
+			&& let Some(last) = &self.last
+			&& (&last.rendition, &last.decoder) == (&rendition.rendition, &rendition.decoder)
+		{
+			rendition.codec = last.codec.clone();
+		}
+		if !self.renditions.contains(&rendition) && self.renditions.len() < MAX_RENDITIONS {
+			self.renditions.push(rendition.clone());
+		}
+		self.last = Some(rendition);
+	}
+}
+
+/// A video rendition, and what decodes it.
+#[derive(Serialize, Clone, PartialEq, Eq)]
+struct VideoRendition {
+	rendition: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	codec: Option<String>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	decoder: Option<String>,
-	frames: u64,
+	decoder: String,
 }
 
 #[derive(Serialize, Default)]
@@ -111,8 +149,8 @@ enum Queued {
 	Picture {
 		frame: moq_video::Frame,
 		wall: u64,
-		/// The playing rendition's declared rate, for the Y4M header.
-		framerate: Option<moq_video::FrameRate>,
+		/// The file's size and rate, the same for every picture.
+		header: y4m::Header,
 	},
 	Block(moq_audio::bus::Block),
 }
@@ -126,7 +164,7 @@ struct Writers {
 }
 
 enum Video {
-	/// Created on the first picture, once the catalog says the framerate.
+	/// Created on the first picture, once the catalog says the size and framerate.
 	Pending(PathBuf),
 	Writing(y4m::Writer<BufWriter<File>>),
 }
@@ -151,8 +189,10 @@ pub(super) async fn run(
 		metrics: start.args.metrics.clone(),
 	};
 	let format = moq_watch::audio::Format::default();
-	let player = start.player(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(format))?;
-	record(player, outputs, monitor, feedback, network).await
+	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(format));
+	let select = config.select.clone();
+	let player = start.player(config)?;
+	record(player, select, outputs, monitor, feedback, network).await
 }
 
 /// The files to write, each `None` unless asked for.
@@ -163,10 +203,11 @@ struct Outputs {
 	metrics: Option<PathBuf>,
 }
 
-/// Write what `player` plays to `outputs` until it ends, failing once they are finished if it
-/// was cut short.
+/// Write what `player` plays of what `select` keeps to `outputs` until it ends, failing once
+/// they are finished if it was cut short.
 async fn record(
 	player: moq_watch::Player,
+	select: moq_mux::select::Broadcast,
 	outputs: Outputs,
 	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
@@ -206,7 +247,12 @@ async fn record(
 		frames: frames.take(),
 		pcm: pcm.take(),
 		writes,
-		framerate: None,
+		listing: Listing {
+			select,
+			catalog: None,
+			rendition: None,
+		},
+		header: None,
 	};
 	let result = presenting.run(&mut manifest, feedback, &mut network).await;
 
@@ -218,7 +264,7 @@ async fn record(
 	}
 	// Ending the player ends its queues once they are read, so the files get everything it
 	// had decoded, even when it failed.
-	presenting.drain().await;
+	let drained = presenting.drain().await;
 	drop(presenting);
 	network.shutdown().await;
 	let (writers, written) = writing.await.context("the file writer panicked")?;
@@ -227,7 +273,7 @@ async fn record(
 		.await
 		.context("the file writer panicked")?;
 	// The writer's own error says why a write was refused.
-	written.and(result).and(finished)
+	written.and(result).and(drained).and(finished)
 }
 
 /// The player and what it hands the writer thread.
@@ -237,7 +283,83 @@ struct Presenting {
 	frames: Option<moq_watch::video::Frames>,
 	pcm: Option<moq_watch::audio::Pcm>,
 	writes: tokio::sync::mpsc::Sender<Queued>,
-	framerate: Option<moq_video::FrameRate>,
+	listing: Listing,
+	/// The Y4M header, decided by the first picture.
+	header: Option<y4m::Header>,
+}
+
+/// What the publisher last listed, kept once it goes offline with pictures still queued.
+struct Listing {
+	/// Which of its renditions may play.
+	select: moq_mux::select::Broadcast,
+	catalog: Option<Arc<Catalog>>,
+	/// The video rendition that played last.
+	rendition: Option<String>,
+}
+
+impl Listing {
+	fn update(&mut self, player: &moq_watch::Player) {
+		self.catalog = player.catalog().or(self.catalog.take());
+		if let Some(playing) = player.stats().video {
+			self.rendition = Some(playing.rendition);
+		}
+	}
+
+	/// The Y4M header for a file whose first picture is `first`.
+	fn header(&self, first: moq_video::Size) -> anyhow::Result<y4m::Header> {
+		let mut video = Default::default();
+		if let Some(catalog) = &self.catalog {
+			let mut catalog = Catalog::clone(catalog);
+			// A publisher short of bandwidth disables a rendition only until it can afford it
+			// again, so one disabled now may still play into this file.
+			for config in catalog.video.renditions.values_mut() {
+				config.enabled = true;
+			}
+			self.select.retain(&mut catalog);
+			video = catalog.video;
+		}
+		let playing = self.rendition.as_ref().and_then(|name| video.renditions.get(name));
+		let framerate = playing
+			.and_then(|config| config.framerate)
+			.and_then(|rate| moq_video::FrameRate::from_f64(rate).ok());
+		let framerate = match framerate {
+			Some(framerate) => framerate,
+			None => {
+				tracing::warn!("the catalog declares no framerate; the Y4M header says 30");
+				moq_video::FrameRate::new(30, 1)?
+			}
+		};
+		Ok(y4m::Header {
+			size: canvas(first, &video, playing),
+			framerate,
+		})
+	}
+}
+
+/// The size every picture is scaled to: the largest rendition `playing` may switch to, as
+/// playback usually starts below it, or the `first` picture if that is larger.
+fn canvas(first: moq_video::Size, video: &hang::catalog::Video, playing: Option<&VideoConfig>) -> moq_video::Size {
+	// Bandwidth only switches within a preference: one below is a fallback, or turned the other way.
+	let reachable = |config: &&VideoConfig| playing.is_none_or(|playing| playing.preference == config.preference);
+	let side = |side: Option<u32>| {
+		// 4:2:0 needs even sides, and a catalog can claim any.
+		side.map(|side| side & !1)
+			.filter(|side| (2..=y4m::MAX_SIDE).contains(side))
+	};
+	let shape = Orientation::of(first.width, first.height);
+	// Of equal areas, the one turned like the first picture.
+	let rank = |size: moq_video::Size| (size.pixels(), Orientation::of(size.width, size.height) == shape);
+	video
+		.renditions
+		.values()
+		.filter(reachable)
+		.filter_map(|config| {
+			Some(moq_video::Size::new(
+				side(config.coded_width)?,
+				side(config.coded_height)?,
+			))
+		})
+		.fold(first, |best, size| if rank(size) > rank(best) { size } else { best })
 }
 
 impl Presenting {
@@ -260,7 +382,8 @@ impl Presenting {
 			frames,
 			pcm,
 			writes,
-			framerate: rate,
+			listing,
+			header,
 		} = self;
 		let player = player.as_mut().expect("playing");
 		let result = loop {
@@ -269,7 +392,7 @@ impl Presenting {
 					let status = player.status();
 					feedback.follow(&status);
 					describe(manifest, player);
-					*rate = rate.or_else(|| framerate(player));
+					listing.update(player);
 					if status.is_over() {
 						break ended(player);
 					}
@@ -296,8 +419,19 @@ impl Presenting {
 				frame = async { frames.as_mut().expect("guarded").next().await }, if frames.is_some() => match frame {
 					Some(frame) => {
 						let wall = unix_micros(kio::clock::wall());
-						let framerate = *rate;
-						if writes.send(Queued::Picture { frame, wall, framerate }).await.is_err() {
+						let header = match *header {
+							Some(header) => header,
+							None => {
+								// The picture can win the race against the change that names its rendition.
+								describe(manifest, player);
+								listing.update(player);
+								match listing.header(frame.size()) {
+									Ok(first) => *header.insert(first),
+									Err(err) => break Err(err),
+								}
+							}
+						};
+						if writes.send(Queued::Picture { frame, wall, header }).await.is_err() {
 							break Ok(());
 						}
 					}
@@ -327,29 +461,28 @@ impl Presenting {
 	}
 
 	/// End the player, and hand over everything it still had queued.
-	async fn drain(&mut self) {
+	async fn drain(&mut self) -> anyhow::Result<()> {
 		drop(self.player.take());
 		if let Some(frames) = &mut self.frames {
 			while let Some(frame) = frames.next().await {
 				let wall = unix_micros(kio::clock::wall());
-				let framerate = self.framerate;
-				if self
-					.writes
-					.send(Queued::Picture { frame, wall, framerate })
-					.await
-					.is_err()
-				{
-					return;
+				let header = match self.header {
+					Some(header) => header,
+					None => *self.header.insert(self.listing.header(frame.size())?),
+				};
+				if self.writes.send(Queued::Picture { frame, wall, header }).await.is_err() {
+					return Ok(());
 				}
 			}
 		}
 		if let Some(pcm) = &mut self.pcm {
 			while let Some(block) = pcm.read().await {
 				if self.writes.send(Queued::Block(block)).await.is_err() {
-					return;
+					return Ok(());
 				}
 			}
 		}
+		Ok(())
 	}
 }
 
@@ -380,13 +513,6 @@ async fn finishes(online: moq_watch::Online, format: moq_mux::catalog::CatalogFo
 	}
 }
 
-/// The playing video rendition's declared framerate.
-fn framerate(player: &moq_watch::Player) -> Option<moq_video::FrameRate> {
-	let (catalog, video) = player.catalog().zip(player.stats().video)?;
-	let rate = catalog.video.renditions.get(&video.rendition)?.framerate?;
-	moq_video::FrameRate::from_f64(rate).ok()
-}
-
 /// Note what plays now in `manifest`, keeping what played before once nothing does.
 fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
 	let stats = player.stats();
@@ -399,12 +525,12 @@ fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
 		manifest.clock = Some(unix_micros(moq_net::clock::EPOCH).saturating_add(micros as u64));
 	}
 	if let Some(playing) = stats.video {
-		let video = manifest.video.get_or_insert_default();
-		if let Some(config) = catalog.video.renditions.get(&playing.rendition) {
-			video.codec = Some(config.codec.to_string());
-		}
-		video.rendition = Some(playing.rendition);
-		video.decoder = Some(playing.decoder);
+		let config = catalog.video.renditions.get(&playing.rendition);
+		manifest.video.get_or_insert_default().playing(VideoRendition {
+			codec: config.map(|config| config.codec.to_string()),
+			rendition: playing.rendition,
+			decoder: playing.decoder,
+		});
 	}
 	if let Some(playing) = stats.audio {
 		let audio = manifest.audio.get_or_insert_default();
@@ -422,7 +548,7 @@ impl Writers {
 	fn run(mut self, mut queued: tokio::sync::mpsc::Receiver<Queued>) -> (Self, anyhow::Result<()>) {
 		while let Some(write) = queued.blocking_recv() {
 			let written = match write {
-				Queued::Picture { frame, wall, framerate } => self.picture(frame, wall, framerate),
+				Queued::Picture { frame, wall, header } => self.picture(frame, wall, header),
 				Queued::Block(block) => self.block(block),
 			};
 			if written.is_err() {
@@ -432,32 +558,31 @@ impl Writers {
 		(self, Ok(()))
 	}
 
-	/// Write a presented picture, and its metrics line.
-	fn picture(
-		&mut self,
-		frame: moq_video::Frame,
-		wall: u64,
-		framerate: Option<moq_video::FrameRate>,
-	) -> anyhow::Result<()> {
+	/// Write a presented picture, scaled to the file's size, and its metrics line.
+	fn picture(&mut self, mut frame: moq_video::Frame, wall: u64, header: y4m::Header) -> anyhow::Result<()> {
 		let pts = frame.timestamp.as_micros().map_err(anyhow::Error::from)? as u64;
+		let decoded = frame.size();
+		if decoded != header.size {
+			let mut config = moq_video::resize::Config::default();
+			config.output = moq_video::Output::Cpu;
+			frame = frame.resize(header.size, &config)?;
+		}
+		let picture = frame.surface.into_i420()?;
 		let mut writer = match self.video.take().context("no video file")? {
 			Video::Writing(writer) => writer,
-			Video::Pending(path) => {
-				let framerate = match framerate {
-					Some(framerate) => framerate,
-					None => {
-						tracing::warn!("the catalog declares no framerate; the Y4M header says 30");
-						moq_video::FrameRate::new(30, 1)?
-					}
-				};
-				y4m::Writer::new(create(&path)?, framerate)
-			}
+			Video::Pending(path) => y4m::Writer::new(create(&path)?, header.framerate),
 		};
-		let written = writer.write(&frame.surface.into_i420()?);
+		let written = writer.write(&picture);
 		let index = writer.frames().saturating_sub(1);
 		self.video = Some(Video::Writing(writer));
 		written?;
-		self.record(&Record::Frame { index, pts, wall })
+		self.record(&Record::Frame {
+			index,
+			pts,
+			wall,
+			width: decoded.width,
+			height: decoded.height,
+		})
 	}
 
 	/// Write a mixed block, padding any skip before it with silence.

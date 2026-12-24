@@ -12,7 +12,7 @@ const FRAME: &[u8] = b"FRAME";
 /// The longest header or frame line read before giving up on the file as malformed.
 const MAX_LINE: usize = 4096;
 /// The largest side accepted, so a corrupt header cannot ask for a frame buffer it can't fill.
-const MAX_SIDE: u32 = 16_384;
+pub const MAX_SIDE: u32 = 16_384;
 
 /// What a stream's header declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ impl<W: Write> Writer<W> {
 			Some(header) => {
 				anyhow::ensure!(
 					header.size == picture.size(),
-					"the video changed size from {} to {}, which one Y4M file cannot hold; pick one rendition with --video-name",
+					"one Y4M file cannot hold both {} and {} pictures",
 					header.size,
 					picture.size()
 				);

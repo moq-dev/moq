@@ -91,7 +91,9 @@ Every default build can also play headless into files, with no `play` feature or
 moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson
 ```
 
-Files are written at playout pace. A medium without a file is not played, and a Y4M file holds one size, so pick one rendition with `--video-name`. `--metrics` logs each picture's presentation time plus a final manifest of the codecs, decoders, and transport used, enough to measure glass-to-glass latency and lip sync.
+Files are written at playout pace. A medium without a file is not played. `--metrics` logs a `frame` line per picture with its presentation time and decoded size, plus a final `manifest` of the renditions switched to, their codecs and decoders, and the transport used, enough to measure glass-to-glass latency and lip sync.
+
+Playback switches renditions with bandwidth, but a Y4M file holds one size: the largest rendition the catalog lists at the first picture that bandwidth may switch to (the selection flags and catalog `preference` narrow it), including one the publisher has disabled for now. Pictures of any other size are stretched to it, even from another aspect ratio, so compare a `frame` line's `width` and `height` with the Y4M header to tell a native picture from a scaled one. Capture one rendition alone with `--video-name`.
 
 Playback ends once the broadcast's media ends. If a track is cut short, the files keep what was decoded and `moq play` exits with an error. A publisher that drops without finishing may come back, so `moq play` keeps waiting for it.
 

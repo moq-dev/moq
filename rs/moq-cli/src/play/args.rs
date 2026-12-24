@@ -102,15 +102,19 @@ pub struct Args {
 	/// silence. Audio only, so it needs `--video off`.
 	///
 	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
-	/// index, PTS, and presentation wall time) and a final `manifest` line: the transport and
-	/// version, the catalog's clock, and each medium's rendition, codec, decoder, and counts.
+	/// index, PTS, presentation wall time, and the width and height it was decoded at, before
+	/// any scaling) and a final `manifest` line: the transport and version, the catalog's clock,
+	/// each medium's rendition, codec, decoder, and counts, and every video rendition
+	/// the player switched to.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
 	pub metrics: Option<PathBuf>,
 
 	/// Write every picture to this YUV4MPEG2 file as it is presented, instead of showing it.
 	///
-	/// Needs no display. The file holds one size, so pick one rendition with `--video-name` if
-	/// the broadcast has several. Without it, video is not played.
+	/// Needs no display. The file holds one size, the largest rendition playback may switch to,
+	/// and pictures of any other are stretched to it; `--metrics` records the size each was
+	/// decoded at. Pick one rendition with `--video-name` to capture it alone. Without this,
+	/// video is not played.
 	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
 	pub output_video: Option<PathBuf>,
 

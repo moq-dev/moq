@@ -106,9 +106,13 @@ struct Start {
 }
 
 impl Start {
-	/// Start playing audio to `audio`, decoding video as `output` asks.
-	fn player(self, output: moq_video::Output, audio: moq_watch::audio::Output) -> anyhow::Result<moq_watch::Player> {
-		let config = self.args.config(output, audio, self.viewers);
+	/// The player to start, playing audio to `audio` and decoding video as `output` asks.
+	fn config(&self, output: moq_video::Output, audio: moq_watch::audio::Output) -> moq_watch::Config {
+		self.args.config(output, audio, self.viewers.clone())
+	}
+
+	/// Start playing as `config` asks.
+	fn player(self, config: moq_watch::Config) -> anyhow::Result<moq_watch::Player> {
 		let (player, driver) = moq_watch::Player::new(self.origin, self.path, config)?;
 		// Ends on its own once the player is dropped.
 		tokio::spawn(driver.run());
@@ -119,7 +123,8 @@ impl Start {
 	#[cfg(feature = "play")]
 	fn speaker(self, output: moq_video::Output) -> anyhow::Result<(moq_watch::Player, moq_watch::audio::Speaker)> {
 		let speaker = moq_watch::audio::Speaker::new(Default::default());
-		let player = self.player(output, moq_watch::audio::Output::Speaker(speaker.clone()))?;
+		let config = self.config(output, moq_watch::audio::Output::Speaker(speaker.clone()));
+		let player = self.player(config)?;
 		Ok((player, speaker))
 	}
 }

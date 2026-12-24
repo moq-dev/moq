@@ -1,28 +1,42 @@
 use super::*;
 use hang::catalog::VideoConfig;
 
-/// Decoders that picture each frame at once, whatever it carries.
+/// Decoders that picture each frame at once at the rendition's coded size, whatever it carries.
 #[derive(Clone, Copy)]
 pub(crate) struct Fakes;
 
 impl Decoders for Fakes {
 	type Decoder = Passthrough;
 
-	async fn open(&self, _: &VideoConfig, _: &moq_video::decode::Config) -> anyhow::Result<Passthrough> {
-		Ok(Passthrough::default())
+	async fn open(&self, catalog: &VideoConfig, _: &moq_video::decode::Config) -> anyhow::Result<Passthrough> {
+		let mut decoder = Passthrough::default();
+		if let Some((width, height)) = catalog.coded_width.zip(catalog.coded_height) {
+			decoder.size = moq_video::Size::new(width, height);
+		}
+		Ok(decoder)
 	}
 }
 
-/// A codec that pictures each frame at once as a grey square, whatever it carries.
-#[derive(Default)]
-pub(crate) struct Passthrough(Option<moq_video::Frame>);
+/// A codec that pictures each frame at once in grey, whatever it carries.
+pub(crate) struct Passthrough {
+	size: moq_video::Size,
+	picture: Option<moq_video::Frame>,
+}
+
+/// For a rendition of unknown size.
+impl Default for Passthrough {
+	fn default() -> Self {
+		Self {
+			size: moq_video::Size::new(16, 16),
+			picture: None,
+		}
+	}
+}
 
 impl crate::video::Decoder for Passthrough {
 	async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
-		self.0 = Some(moq_video::Frame::new(
-			frame.timestamp,
-			moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
-		));
+		let grey = moq_video::I420::new(self.size, vec![128; moq_video::I420::len(self.size)?])?;
+		self.picture = Some(moq_video::Frame::new(frame.timestamp, moq_video::Surface::I420(grey)));
 		Ok(())
 	}
 
@@ -31,6 +45,6 @@ impl crate::video::Decoder for Passthrough {
 	}
 
 	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>> {
-		Ok(self.0.take())
+		Ok(self.picture.take())
 	}
 }
