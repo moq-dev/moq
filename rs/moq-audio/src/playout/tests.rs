@@ -1441,6 +1441,21 @@ const END: Duration = Duration::from_secs(LIPSYNC_SECS);
 /// When the change under test happens, once playback has settled.
 const CHANGE: Duration = Duration::from_secs(4);
 
+/// Host time passes between making a device and opening its ring while a paused clock stands
+/// still, and the ring's clock starts at zero only when it opens.
+#[tokio::test(start_paused = true)]
+async fn a_device_anchors_its_clock_when_its_ring_opens() {
+	let before = Instant::now();
+	kio::clock::sleep(PERIOD).await;
+	let mut device = Device::new(SPEAKER);
+	let opening = crate::ring::host();
+	let sink = device.sink(Stream::new(SAMPLE_RATE, crate::Layout::Mono)).unwrap();
+	let opened = sink.anchor.host(Instant::now());
+	assert!(opened >= opening, "the device's clock predates its ring");
+	// What was due before the ring opened stays as far in the past.
+	assert_eq!(opened - sink.anchor.host(before), PERIOD);
+}
+
 /// Audio joining live video on a headset, as unmuting does, sounds on the clock from its first
 /// packet. The picture never holds: it slows to 90% speed until it has absorbed the rise.
 #[tokio::test(start_paused = true)]

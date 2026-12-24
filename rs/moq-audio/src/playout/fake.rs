@@ -282,15 +282,38 @@ pub(super) const PERIOD: Duration = Duration::from_millis(10);
 /// moves as a headset connecting does. It records what each instant sounds.
 #[derive(Clone)]
 pub(super) struct Device {
-	/// The ambient and the host clock at one instant, which carries one onto the other.
-	base: (Instant, ring::Instant),
 	state: Arc<Mutex<DeviceState>>,
+}
+
+/// The ambient and the host clock at one instant, which carries one onto the other.
+#[derive(Clone, Copy)]
+pub(super) struct Anchor {
+	ambient: Instant,
+	host: ring::Instant,
+}
+
+impl Anchor {
+	fn now() -> Self {
+		Self {
+			ambient: Instant::now(),
+			host: ring::host(),
+		}
+	}
+
+	/// The host's instant at the ambient `at`, which may precede the anchor.
+	pub fn host(&self, at: Instant) -> ring::Instant {
+		match at.checked_duration_since(self.ambient) {
+			Some(since) => self.host + since,
+			None => self.host - self.ambient.duration_since(at),
+		}
+	}
 }
 
 struct DeviceState {
 	/// How long after a read its first frame sounds.
 	delay: Duration,
-	cons: Option<ring::Consumer>,
+	/// The open ring's reader, on the anchor its [`DeviceSink`] writes by.
+	ring: Option<(Anchor, ring::Consumer)>,
 	/// When each period started sounding, and its first sample.
 	heard: Vec<(Instant, f32)>,
 }
@@ -298,10 +321,9 @@ struct DeviceState {
 impl Device {
 	pub fn new(delay: Duration) -> Self {
 		Self {
-			base: (Instant::now(), ring::host()),
 			state: Arc::new(Mutex::new(DeviceState {
 				delay,
-				cons: None,
+				ring: None,
 				heard: Vec::new(),
 			})),
 		}
@@ -315,19 +337,15 @@ impl Device {
 		self.state.lock().unwrap().heard.clone()
 	}
 
-	fn host(&self, at: Instant) -> ring::Instant {
-		self.base.1 + at.duration_since(self.base.0)
-	}
-
 	/// Take one period, as the device's callback does.
 	pub fn read(&self) {
 		let state = &mut *self.state.lock().unwrap();
-		let Some(cons) = &mut state.cons else { return };
+		let Some((anchor, cons)) = &mut state.ring else { return };
 		let frames = (PERIOD.as_secs_f64() * f64::from(DEVICE_RATE)) as usize;
 		let mut out = vec![0.0; frames];
 		let at = Instant::now().saturating_add(state.delay);
 		cons.heard((state.delay.as_secs_f64() * f64::from(DEVICE_RATE)) as usize);
-		cons.read_at(&mut out, self.host(at), frames, frames);
+		cons.read_at(&mut out, anchor.host(at), frames, frames);
 		// A device whose latency fell sounds this over what it had yet to play.
 		state.heard.retain(|(sounded, _)| *sounded < at);
 		state.heard.push((at, out[0]));
@@ -354,9 +372,13 @@ impl Output for Device {
 			},
 		);
 		cons.start();
-		self.state.lock().unwrap().cons = Some(cons);
+		// Taken once the ring counts time: host time passes while a paused ambient clock stands
+		// still, so an earlier anchor reads as before the ring began, which it takes for zero.
+		let anchor = Anchor::now();
+		self.state.lock().unwrap().ring = Some((anchor, cons));
 		Ok(DeviceSink {
 			device: self.clone(),
+			anchor,
 			prod,
 			stretch: input.stretch,
 			room: input.latency + SINK_ROOM,
@@ -367,6 +389,7 @@ impl Output for Device {
 /// A stream into a [`Device`].
 pub(super) struct DeviceSink {
 	device: Device,
+	pub(super) anchor: Anchor,
 	prod: ring::Producer,
 	stretch: Duration,
 	room: Duration,
@@ -388,12 +411,12 @@ impl Sink for DeviceSink {
 	}
 
 	fn due(&mut self, at: Instant) -> Result<(), Error> {
-		self.prod.due(self.device.host(at), self.stretch);
+		self.prod.due(self.anchor.host(at), self.stretch);
 		Ok(())
 	}
 
 	fn buffered(&self) -> Duration {
-		self.prod.heard_in(self.device.host(Instant::now()))
+		self.prod.heard_in(self.anchor.host(Instant::now()))
 	}
 
 	fn room(&self) -> Duration {
