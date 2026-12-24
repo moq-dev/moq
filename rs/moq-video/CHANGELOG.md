@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A portal capture of a virtual output on KDE, such as a headless KWin's, keeps the output's size. KWin resizes a virtual output to the size its consumer names, and the capture named 1920x1080.
+- A PipeWire capture whose screen or camera is gone fails instead of being linked to another video source, such as a webcam in a screen's place.
 - A VA-API encode that fails is an error instead of sending every later DMA-BUF of its format and modifier through the CPU; only a buffer the driver refuses does that. A failed scale likewise no longer rules out the next buffer like it.
 - A decode that fails still delivers the pictures that came due before it, which `decode::Consumer` and `decode::Sink` hand over right away. VA-API used to drop them, along with the rest of a batch in which one picture did not download.
 - NVDEC pictures still held for reordering when the stream changes size keep their own size and pixels. The new sequence used to replace the decoder before they were copied out, so they came back at the new size with the wrong picture ([#13292](https://github.com/moq-dev/moq/issues/13292)).
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `capture::Source::PortalSession` captures a stream on an XDG portal session the caller already started, such as a RemoteDesktop session, so one consent dialog covers seeing and controlling the screen. The caller describes the stream with `capture::portal::Stream`, implements `capture::portal::Remote` to open a PipeWire remote for each open, and keeps the session and its restore token. `Config::cursor` must match the session's cursor mode, or the open is `Error::Unsupported`. `capture::Stream::portal` reports the portal's description of any portal capture: its `mapping_id`, `position`, and `size` where the portal sent them.
 - `frame::cuda::Frame::copy_to_device` copies a decoded NV12 frame into caller-owned CUDA memory at the caller's pitch, on the caller's stream, and returns once the copy has completed. It refuses a `Destination` too short or too narrow for the frame. `device_ordinal` names the frame's device.
 - `encode::Rendition` builds without the `capture` feature, with `config` and `track` deriving a scaled rendition's encoder config and track name from the source's. `encode::Options::retain` keeps encoding an unwatched rendition, as an always-on capture does for its recent past, though a simulcast rung only while its grant funds it ([#13006](https://github.com/moq-dev/moq/issues/13006)), and `encode::Producer::name` reports the open encoder backend.
 - `decode::Consumer::delay()` reports the target estimated from encoded arrivals. A latest join reaches back by this target, normally 100 ms at startup. Set `decode::Options::estimate` to false to use the requested minimum alone. A minimum beyond the track's maximum age is refused.

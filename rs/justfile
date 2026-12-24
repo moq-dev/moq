@@ -670,7 +670,8 @@ ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
 # Run moq-audio's ignored device tests: output devices against a private PulseAudio
-# null sink, system and per-application capture against a private PipeWire, and
+# null sink, and system and per-application capture against a private PipeWire.
+# moq-video's portal session capture runs against a private PipeWire too.
 # Each runs even when another fails.
 audio-devices:
     #!/usr/bin/env bash
@@ -682,6 +683,8 @@ audio-devices:
         just rs test -p moq-audio --features capture,playback,pulseaudio,filter --run-ignored only -E 'not test(/benchmark_/)'
     run python3 test/lib/pipewire.py --dir "$dir/pw" -- \
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
+    run python3 test/lib/pipewire.py --dir "$dir/video" -- \
+        just rs test -p moq-video --features pipewire --lib --run-ignored only -E 'test(/^capture::pipewire::session_test::/)'
     # Outside the audio wrappers, which clear DISPLAY.
     finish
 

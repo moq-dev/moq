@@ -340,7 +340,7 @@ fn v4l2_path<'a>(prop: &impl Fn(&str) -> Option<&'a str>) -> Option<&'a str> {
 
 /// Run `mainloop` until the daemon has answered every request sent before
 /// this one on `core`.
-fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<(), Error> {
+pub(super) fn roundtrip(mainloop: &pw::main_loop::MainLoopRc, core: &pw::core::CoreRc) -> Result<(), Error> {
 	let outcome: Rc<RefCell<Option<Result<(), Error>>>> = Rc::new(RefCell::new(None));
 	let pending = core.sync(0).map_err(|e| err("pipewire sync", e))?;
 	let _core = core

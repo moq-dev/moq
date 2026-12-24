@@ -39,7 +39,8 @@ Per-platform, picked at compile time:
   behind the `pipewire` feature). `capture::Source::Display` is X11-only and
   refuses a Wayland display rather than opening the picker. A portal selection
   keeps its restore token, so its publication's demand-driven reopens don't
-  re-prompt.
+  re-prompt. `capture::Source::PortalSession` captures a stream on a session the
+  caller already started, such as a RemoteDesktop one, without another prompt.
 - **Windows**: native Media Foundation (camera; `IMFSourceReader`) and
   Windows.Graphics.Capture (display and window; Windows 10 2004/build 19041
   or newer). Screen capture honors `Config::cursor` and converts BGRA to an
@@ -80,6 +81,10 @@ while let Some(frame) = capture.read().await? {
 
 On Wayland, set `Source::Portal(portal::Selection::new(portal::Kind::Screen))`
 instead and keep that selection for the publication's reopens.
+
+To capture the screen a RemoteDesktop session controls, start its screencast
+yourself and pass the stream the portal returned as `Source::PortalSession`. The
+session stays yours to close; `capture::portal::Session` has an example.
 
 The stream retains only the newest unconsumed frame, so a slow encoder adds
 drops rather than latency. `read` ends with `None` when the source stopped for

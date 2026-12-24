@@ -1,7 +1,14 @@
-//! A system-picked source and the grant owned by one logical publication.
+//! Screencasts from the Linux desktop portal: a source the user picks for this
+//! capture ([`Selection`]), or a stream on a session the caller already holds
+//! ([`Session`]).
 
 use std::fmt;
 use std::task::{Poll, ready};
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+mod session;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub use session::{CursorMode, Remote, Session, Stream};
 
 /// The type of source the user may choose in the system picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

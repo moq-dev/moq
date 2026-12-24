@@ -46,10 +46,11 @@ is the current state (shape and position) plus change notifications, not an
 event log, so a viewer that joins or reconnects reads the current shape before
 any position that names it. Whatever carries it should start each shape's group
 with that shape, so a late reader at the newest group needs no replay.
-On a Wayland session the caller opened, the metadata cursor mode must have
-been selected before the session started
-([the portal session](/quest/0.22.x/capture-portal-session.md)); another mode is
-`Unsupported`.
+On a Wayland session the caller opened (`capture::Source::PortalSession`), the
+metadata cursor mode must have been selected before the session started. The
+session carries its mode, and `portal::CursorMode::check` decides which
+`Cursor` each mode serves: the new variant needs `Metadata`, and any other mode
+is `Unsupported`.
 
 Public API: additive. Wire: none.
 

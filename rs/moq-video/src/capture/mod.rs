@@ -51,7 +51,6 @@ mod x11;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
 
-/// System-picked screen or window selection and its restore grant.
 #[cfg(any(all(target_os = "linux", feature = "pipewire"), test))]
 pub mod portal;
 
@@ -111,7 +110,7 @@ pub enum Source {
 	/// The id is the opaque value [`displays`] reports. Linux supports X11
 	/// displays only, including XWayland's `x11:` ids; on Wayland the main
 	/// display and any other id are refused, so ask the system picker with
-	/// [`Source::Portal`] instead.
+	/// `Source::Portal` instead.
 	///
 	/// On iOS the main display is this app's own screen, captured through
 	/// ReplayKit after the user agrees to a system prompt; no other id exists.
@@ -134,6 +133,15 @@ pub enum Source {
 	/// Restoration depends on compositor support.
 	#[cfg(all(target_os = "linux", feature = "pipewire"))]
 	Portal(portal::Selection),
+
+	/// A screen or window on a Linux portal session the caller already started,
+	/// so one consent dialog can cover both seeing and controlling it.
+	///
+	/// [`Config::cursor`] must match the session's
+	/// [cursor mode](portal::CursorMode): [`Cursor::Drawn`] needs `Embedded`, and
+	/// [`Cursor::Hidden`] needs `Hidden` or `Metadata`.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	PortalSession(portal::Session),
 }
 
 /// The default camera, matching the historical `Config::default()`.
@@ -164,6 +172,8 @@ impl Source {
 			Self::App(id) => format!("app:{id}"),
 			#[cfg(all(target_os = "linux", feature = "pipewire"))]
 			Self::Portal(selection) => format!("portal:{:?}", selection.kind()),
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::PortalSession(session) => format!("portal:{}", session.stream().node_id),
 		}
 	}
 }
@@ -374,6 +384,9 @@ pub struct Stream {
 	/// The turn that shows the pictures upright, as the backend follows it, or
 	/// `None` when the backend reports none.
 	rotation: Option<Arc<Rotation>>,
+	/// The stream the portal described, for a portal capture.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	portal: Option<portal::Stream>,
 	/// Keeps the backend alive and releases it on drop. Type-erased because it
 	/// differs per platform (objc session + delegate, or pump-thread guard).
 	_backend: Keepalive,
@@ -427,6 +440,8 @@ impl Stream {
 			output: Output::Native,
 			pending,
 			rotation: None,
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			portal: None,
 			_backend: backend,
 		}
 	}
@@ -495,6 +510,16 @@ impl Stream {
 	/// Human-readable label for the selected capture source.
 	pub fn label(&self) -> &str {
 		&self.label
+	}
+
+	/// The portal's description of the captured stream, whose
+	/// [`mapping_id`](portal::Stream::mapping_id),
+	/// [`position`](portal::Stream::position), and [`size`](portal::Stream::size)
+	/// place the frames in the compositor's coordinate space. `None` unless the
+	/// source is [`Source::Portal`] or [`Source::PortalSession`].
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	pub fn portal(&self) -> Option<&portal::Stream> {
+		self.portal.as_ref()
 	}
 
 	/// Current time in this stream's private capture timeline.
@@ -655,6 +680,8 @@ async fn open_source(config: &Config) -> Result<Stream, Error> {
 		}
 		#[cfg(all(target_os = "linux", feature = "pipewire"))]
 		Source::Portal(selection) => pipewire::open(config, selection).await,
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		Source::PortalSession(session) => pipewire::open_session(config, session).await,
 		Source::App(id) => {
 			let _ = id;
 			#[cfg(target_os = "macos")]
