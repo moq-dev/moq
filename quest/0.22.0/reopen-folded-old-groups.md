@@ -2,7 +2,7 @@
 
 ## Goal
 
-Close [#13129](https://github.com/moq-dev/moq/issues/13129) across `rs/moq-net` and `js/net`: when a reader's budget fold (`Cursor::forget_past_budget` in Rust, `Subscriber.#forgetPastBudget` in JS) folds gaps below a delivered group into `delivered`, preserve any upstream `SUBSCRIBE_OLD` runs inside those closed gaps (`Hole::Old { max_age: Some(budget), .. }` in Rust, `{ reason: "old", maxAge }` in JS) in `Record::skipped` (on both the copy's reader and the front's logical reader) with each run's judged budget so widening a live join's `Max Delay` (legacy `moq-lite-07` wire `Max Age`) reopens and delivers those groups just as a cold relay does.
+Close [#13129](https://github.com/moq-dev/moq/issues/13129) and [#13620](https://github.com/moq-dev/moq/issues/13620) across `rs/moq-net` and `js/net`: when a reader's budget fold (`Cursor::forget_past_budget` in Rust, `Subscriber.#forgetPastBudget` in JS) folds gaps below a delivered group into `delivered`, preserve any upstream `SUBSCRIBE_OLD` runs inside those closed gaps (`Hole::Old { max_age: Some(budget), .. }` in Rust, `{ reason: "old", maxAge }` in JS) in `Record::skipped` (on both the copy's reader and the front's logical reader) with each run's judged budget so widening a live join's `Max Delay` (legacy `moq-lite-07` wire `Max Age`) reopens and delivers those groups just as a cold relay does. A wider second viewer gets every group its max age covers, even when the track finishes just after it joins.
 
 Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` passes) and zero wire changes; ordered reads (`ordered == true`) still never go back or reopen past groups; write standalone deterministic Rust and JS regression tests directly (do not reference or depend on any unmerged cache-oracle branch).
 
@@ -25,6 +25,7 @@ Add failing regression tests before changing production code (no dependency on u
   - Unit tests covering single-copy (`Inner::Plain` and single-copy `resume::Reader::take_unordered` fast path) and multi-copy front (`Inner::Resume` `forget_past_budget` / `forget_past`) readers, plus a non-widening update (confirming `1000` stays closed when the updated budget is still `<=` the `Hole::Old` budget) and an ordered read (confirming ordered readers never reopen past groups).
 - **JS integration and unit tests (`js/net/src/lite/widened_max_age.test.ts`, `js/net/src/track.test.ts`)**:
   - Mirror the deterministic warm-relay and direct/resume `Subscriber` tests in TypeScript, confirming widening `Max Delay` after `#forgetPastBudget` reopens the folded `old` run and delivers group `1000`.
+  - Cover [#13620](https://github.com/moq-dev/moq/issues/13620) (found during [#13611](https://github.com/moq-dev/moq/pull/13611)): a wider second viewer joins and the track finishes just after it joins, confirming it receives every group its max age covers. Retest [#13620](https://github.com/moq-dev/moq/issues/13620) after [#13632](https://github.com/moq-dev/moq/pull/13632) (`drop-lite-07-min-age.md`) lands; if it still fails with a root cause distinct from folded `SUBSCRIBE_OLD` runs, split it out into a separate issue/PR rather than overloading this fix.
 
 ### 2. Preserve folded `Hole::Old` runs in `Record::skipped` (`rs/moq-net`)
 
@@ -57,6 +58,7 @@ Public API: none (behavior-only bug fix). Wire: none.
 ## Closes
 
 - [#13129](https://github.com/moq-dev/moq/issues/13129)
+- [#13620](https://github.com/moq-dev/moq/issues/13620)
 
 ## Related
 
