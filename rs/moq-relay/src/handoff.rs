@@ -211,6 +211,7 @@ mod imp {
 	use std::path::{Path, PathBuf};
 
 	use anyhow::Context;
+	use futures::future::BoxFuture;
 	use kuic_sock::shard;
 	use tokio::io::Interest;
 	use tokio::net::UnixStream;
@@ -516,6 +517,63 @@ mod imp {
 		std::os::unix::net::UnixListener::bind(path).with_context(|| format!("failed to bind {}", path.display()))
 	}
 
+	/// The relay taking over from this one.
+	enum Successor<'a> {
+		/// None has connected, or the last one failed or exited.
+		Absent,
+		/// Being sent every socket. Resolves to its connection and this relay's end of the link.
+		Offered(BoxFuture<'a, anyhow::Result<(UnixStream, Option<UnixStream>)>>),
+		/// Holds every socket and has not said that it serves.
+		Starting(UnixStream),
+		/// Took over.
+		Serving(UnixStream),
+	}
+
+	/// What [`Successor::next`] moved past.
+	enum Step {
+		/// Every socket is sent, and this end of the link is ready to run, if there is one.
+		Sent(Option<UnixStream>),
+		/// It serves.
+		Took,
+		/// It failed before it served.
+		Failed(anyhow::Error),
+		/// It exited after it took over.
+		Exited,
+	}
+
+	impl Successor<'_> {
+		/// Wait for the next step and move to its state; never while [`Absent`](Self::Absent).
+		/// Cancel safe.
+		async fn next(&mut self) -> Step {
+			let step = match self {
+				Self::Absent => std::future::pending().await,
+				Self::Offered(offer) => match offer.await {
+					Ok((stream, link)) => {
+						*self = Self::Starting(stream);
+						return Step::Sent(link);
+					}
+					Err(err) => Step::Failed(err),
+				},
+				Self::Starting(stream) => match answered(stream).await {
+					Ok(()) => {
+						let Self::Starting(stream) = std::mem::replace(self, Self::Absent) else {
+							unreachable!("matched above");
+						};
+						*self = Self::Serving(stream);
+						return Step::Took;
+					}
+					Err(err) => Step::Failed(err),
+				},
+				Self::Serving(stream) => {
+					closed(Some(stream)).await;
+					Step::Exited
+				}
+			};
+			*self = Self::Absent;
+			step
+		}
+	}
+
 	/// A relay's handoff while it serves: the sockets it hands on, how it steers new
 	/// handshakes, and the relay it replaces.
 	pub(crate) struct Handoff {
@@ -596,7 +654,7 @@ mod imp {
 			if predecessor.is_none() {
 				alone.take();
 			}
-			let mut successor: Option<UnixStream> = None;
+			let mut successor = Successor::Absent;
 
 			loop {
 				tokio::select! {
@@ -608,30 +666,48 @@ mod imp {
 							tracing::warn!(%err, "failed to take back the replaced relay's connections");
 						}
 					}
-					Some(()) = signaled(left.as_mut()), if successor.is_none() && takeover.is_none() => {
+					Some(()) = signaled(left.as_mut()), if !matches!(successor, Successor::Serving(_)) && takeover.is_none() => {
 						tracing::info!(?window, "left by the stand-in; draining unless a relay takes over first");
 						takeover = Some(kio::clock::Instant::now().saturating_add(window));
 					}
-					() = until(takeover), if successor.is_none() && takeover.is_some() => {
+					() = until(takeover), if !matches!(successor, Successor::Serving(_)) && takeover.is_some() => {
 						// A failed upgrade: the service no longer tracks this relay, so it must not
 						// serve on indefinitely, holding the port the next start needs.
 						tracing::warn!(?window, "no relay took over after the stand-in left; draining");
 						takeover = None;
 						drain.start();
 					}
-					() = closed(successor.as_ref()), if successor.is_some() => {
-						tracing::warn!("the relay that took over exited before this one; taking new handshakes back");
-						successor = None;
-						if let Err(err) = self.steer(shard::Steer::Alone) {
-							tracing::warn!(%err, "failed to take new handshakes back");
+					// Beside the others, so a successor that hangs holds up neither them nor the drain.
+					step = successor.next(), if !matches!(successor, Successor::Absent) => match step {
+						Step::Sent(Some(link)) => spawn_link(&mut links, &cluster, link, Beside::Successor),
+						Step::Sent(None) => {}
+						Step::Took => {
+							handed.send_replace(true);
 						}
-					}
+						Step::Failed(err) => {
+							tracing::warn!(err = %format!("{err:#}"), "a relay failed to take over");
+							// It may have steered new handshakes to itself before failing. Not when
+							// refused for serving beside a predecessor, which still holds the other
+							// generation's connections.
+							if predecessor.is_none()
+								&& let Err(err) = self.steer(shard::Steer::Alone)
+							{
+								tracing::warn!(%err, "failed to take new handshakes back");
+							}
+						}
+						Step::Exited => {
+							tracing::warn!("the relay that took over exited before this one; taking new handshakes back");
+							if let Err(err) = self.steer(shard::Steer::Alone) {
+								tracing::warn!(%err, "failed to take new handshakes back");
+							}
+						}
+					},
 					Some(ended) = links.join_next() => {
 						if let Err(err) = ended {
 							tracing::error!(%err, "handoff link stopped");
 						}
 					}
-					accepted = control.accept(), if successor.is_none() => {
+					accepted = control.accept(), if matches!(successor, Successor::Absent) => {
 						let stream = match accepted {
 							Ok((stream, _)) => stream,
 							Err(err) => {
@@ -639,38 +715,16 @@ mod imp {
 								continue;
 							}
 						};
-						match self.offer(&stream, predecessor.is_some(), &cluster, &mut links).await {
-							Ok(()) => {
-								successor = Some(stream);
-								handed.send_replace(true);
-							}
-							Err(err) => {
-								tracing::warn!(err = %format!("{err:#}"), "a relay failed to take over");
-								// It may have steered new handshakes to itself before failing. Not when
-								// refused for serving beside a predecessor, which still holds the other
-								// generation's connections.
-								if predecessor.is_none()
-									&& let Err(err) = self.steer(shard::Steer::Alone)
-								{
-									tracing::warn!(%err, "failed to take new handshakes back");
-								}
-							}
-						}
+						successor = Successor::Offered(Box::pin(self.offer(stream, predecessor.is_some())));
 					}
 				}
 			}
 		}
 
-		/// Hand every socket to the relay on `stream`, and wait until it serves, linking
-		/// `cluster` with it meanwhile.
-		async fn offer(
-			&self,
-			stream: &UnixStream,
-			beside: bool,
-			cluster: &Cluster,
-			links: &mut JoinSet<()>,
-		) -> anyhow::Result<()> {
-			same_user(stream)?;
+		/// Hand every socket to the relay on `stream`. Returns the connection and this
+		/// relay's end of the link, when it could be sent.
+		async fn offer(&self, stream: UnixStream, beside: bool) -> anyhow::Result<(UnixStream, Option<UnixStream>)> {
+			same_user(&stream)?;
 			let mut hello = Hello {
 				version: VERSION,
 				..Default::default()
@@ -680,7 +734,7 @@ mod imp {
 					"the relay there still serves beside the one it replaced; retry once that one exits".to_string(),
 				);
 				let body = serde_json::to_vec(&hello)?;
-				send(stream, &frame(&body), &[]).await?;
+				send(&stream, &frame(&body), &[]).await?;
 				anyhow::bail!("refused: still serving beside the relay this one replaced");
 			}
 
@@ -693,37 +747,40 @@ mod imp {
 			hello.link = link.is_some();
 			hello.sockets = self.exports.iter().map(|(entry, _)| entry.clone()).collect();
 			let body = serde_json::to_vec(&hello)?;
-			send(stream, &frame(&body), &[]).await?;
+			send(&stream, &frame(&body), &[]).await?;
 			let fds: Vec<BorrowedFd<'_>> = self
 				.exports
 				.iter()
 				.flat_map(|(_, fds)| fds.iter().map(AsFd::as_fd))
 				.collect();
 			for batch in fds.chunks(kuic_sock::fd::MAX) {
-				send(stream, &[BATCH], batch).await?;
+				send(&stream, &[BATCH], batch).await?;
 			}
 			tracing::info!(sockets = fds.len(), "handed every socket to the relay taking over");
 
-			if let Some((ours, theirs)) = link {
-				match send(stream, &[LINK], &[theirs.as_fd()]).await {
-					Ok(()) => spawn_link(links, cluster, ours, Beside::Successor),
-					// Such as too many descriptors in flight. The successor still waits for the byte.
-					Err(err) => {
-						tracing::warn!(%err, "failed to send the handoff link; sessions that stay here may lose the cluster");
-						send(stream, &[LINK], &[]).await?;
-					}
-				}
+			let Some((ours, theirs)) = link else {
+				return Ok((stream, None));
+			};
+			if let Err(err) = send(&stream, &[LINK], &[theirs.as_fd()]).await {
+				// Such as too many descriptors in flight. The successor still waits for the byte.
+				tracing::warn!(%err, "failed to send the handoff link; sessions that stay here may lose the cluster");
+				send(&stream, &[LINK], &[]).await?;
+				return Ok((stream, None));
 			}
-
-			let mut answer = Vec::new();
-			anyhow::ensure!(
-				recv(stream, &mut answer, &mut Vec::new()).await? > 0,
-				"it exited before serving"
-			);
-			anyhow::ensure!(answer == [TOOK], "it answered {answer:?}");
-			tracing::info!("the relay that took over serves; draining");
-			Ok(())
+			Ok((stream, Some(ours)))
 		}
+	}
+
+	/// Wait until the relay on `stream`, sent every socket, serves. Cancel safe.
+	async fn answered(stream: &UnixStream) -> anyhow::Result<()> {
+		let mut answer = Vec::new();
+		anyhow::ensure!(
+			recv(stream, &mut answer, &mut Vec::new()).await? > 0,
+			"it exited before serving"
+		);
+		anyhow::ensure!(answer == [TOOK], "it answered {answer:?}");
+		tracing::info!("the relay that took over serves; draining");
+		Ok(())
 	}
 
 	/// Run the link with the relay `beside` this one on a task of `links`.
@@ -935,56 +992,4 @@ mod imp {
 pub(crate) use imp::{Handoff, Sockets};
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-	use super::*;
-
-	/// A handed-on socket's address serves the listener configured for it, and an
-	/// ephemeral port takes whatever the old relay resolved.
-	#[test]
-	fn a_held_socket_serves_the_same_address() {
-		let held: SocketAddr = "127.0.0.1:4443".parse().unwrap();
-		assert!(serves(held, "127.0.0.1:4443".parse().unwrap()));
-		assert!(serves(held, "127.0.0.1:0".parse().unwrap()));
-		assert!(!serves(held, "127.0.0.1:443".parse().unwrap()));
-		assert!(!serves(held, "[::]:4443".parse().unwrap()));
-	}
-
-	/// A relay from before the link sends none, so its successor waits for none.
-	#[test]
-	fn a_hello_from_before_the_link_offers_none() {
-		let hello: Hello = serde_json::from_str(r#"{"version":1,"sockets":[]}"#).unwrap();
-		assert_eq!(hello.version, VERSION);
-		assert!(!hello.link);
-	}
-
-	/// A link whose descriptor could not be sent costs only the link: the sockets still arrive.
-	#[tokio::test]
-	async fn a_link_that_could_not_be_sent_leaves_the_sockets() {
-		use std::os::fd::AsFd;
-		for sent in [true, false] {
-			let (old, new) = tokio::net::UnixStream::pair().unwrap();
-			let (socket, link) = std::os::unix::net::UnixStream::pair().unwrap();
-			let hello = Hello {
-				version: VERSION,
-				link: true,
-				sockets: vec![Entry {
-					role: Role::Control,
-					addr: None,
-					path: None,
-					group: None,
-					fds: 1,
-				}],
-				..Default::default()
-			};
-			let body = serde_json::to_vec(&hello).unwrap();
-			imp::send(&old, &imp::frame(&body), &[]).await.unwrap();
-			imp::send(&old, &[BATCH], &[socket.as_fd()]).await.unwrap();
-			let link = [link.as_fd()];
-			imp::send(&old, &[LINK], if sent { &link } else { &[] }).await.unwrap();
-
-			let (_, sockets, link) = imp::receive(&new).await.unwrap();
-			assert_eq!(sockets.len(), 1);
-			assert_eq!(link.is_some(), sent);
-		}
-	}
-}
+mod test;
