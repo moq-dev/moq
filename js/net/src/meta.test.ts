@@ -58,3 +58,27 @@ test("metadata completion leaves headers readable and skips separate from groups
 	track.finish();
 	broadcast.close();
 });
+
+test("an ordered metadata reader reports the largest location before reading up to it", async () => {
+	onTestFinished(new Manual().install().close);
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const write = (at: number) =>
+		track.appendGroup({ payload: new Uint8Array(10), timestamp: Timestamp.fromMillis(at) }).finish();
+	write(10);
+	write(20);
+	const reader = broadcast
+		.consume()
+		.meta("video")
+		.subscribe({ ranges: [{ start: 0n, order: "ascending" }] })
+		.ordered();
+	expect((await reader.largest())?.group).toBe(20n);
+	expect((await reader.nextGroup())?.start).toBe(10n);
+	expect((await reader.nextGroup())?.start).toBe(20n);
+	write(30);
+	expect((await reader.largest())?.group).toBe(30n);
+	track.finish();
+	expect(await reader.largest()).toBeUndefined();
+	reader.close();
+	broadcast.close();
+});

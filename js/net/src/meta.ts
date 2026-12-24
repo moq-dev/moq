@@ -160,6 +160,11 @@ export class Ordered {
 		return group && makeGroup(group);
 	}
 
+	/** The track's largest location, as `Track.Ordered.largest` reports it. */
+	largest(): Promise<track.Position | undefined> {
+		return this.#inner.largest();
+	}
+
 	/** Whether the publisher declared the entire range [start, end) skipped. */
 	isSkipped(start: bigint, end: bigint): boolean {
 		return this.#inner.isSkipped(start, end);

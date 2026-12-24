@@ -6,7 +6,7 @@ use hang::catalog::{Container, VideoCodec};
 use moq_mux::container::Container as _;
 use moq_net::{Timestamp, frame, group, meta, track};
 
-use super::{Config, First, Reach, Rendition, feed_range};
+use super::{Config, First, Reach, Rendition, feed};
 
 /// A timed container whose transport timestamps track the newest sample so far.
 #[derive(Clone, Copy)]
@@ -68,7 +68,8 @@ impl Opening {
 		track: track::Consumer,
 		info: track::Info,
 	) -> moq_net::Result<Self> {
-		let subscription = track::Subscription::default().with_ranges([feed_range()]);
+		let reach = rendition.reach();
+		let subscription = feed(reach, reach);
 		let track = track.unmetered();
 		if info.timescale.is_some()
 			&& let Some(format) = Headers::for_rendition(rendition)
@@ -112,6 +113,22 @@ pub(super) enum Item {
 }
 
 impl Reader {
+	pub(super) fn update(&mut self, subscription: track::Subscription) -> moq_net::Result<()> {
+		match self {
+			Self::Headers(reader, ..) => reader.update(subscription),
+			Self::Payload(reader) => reader.update(subscription),
+		}
+	}
+
+	/// The largest location the publisher reported to this subscription. The payload track of a
+	/// [`Self::Headers`] reader may be idle and never learn it.
+	pub(super) fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<track::Position>> {
+		match self {
+			Self::Headers(reader, ..) => reader.poll_largest(waiter),
+			Self::Payload(reader) => reader.poll_largest(waiter),
+		}
+	}
+
 	pub(super) fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
 		match self {
 			Self::Headers(reader, ..) => reader.is_skipped(range),

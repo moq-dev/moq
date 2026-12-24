@@ -566,6 +566,7 @@ export namespace Meta {
 	export class Ordered {
 		close(abort?: Error): void;
 		isSkipped(start: bigint, end: bigint): boolean;
+		largest(): Promise<Track.Position | undefined>;
 		nextGroup(): Promise<Meta.Group | undefined>;
 		nextItem(): Promise<Meta.Item | undefined>;
 		nextSkip(): Promise<Track.Skip | undefined>;

@@ -2693,6 +2693,26 @@ async fn a_created_track_shares_its_payload_with_metadata_readers() {
 	requests.assert_no_request();
 }
 
+/// A metadata reader in key order learns how far the track reaches before reading up to there.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_ordered_metadata_reader_reports_the_largest_location() {
+	let broadcast = Info::new().produce();
+	let track = broadcast.create_track("video", timed()).unwrap();
+	write_at(&track, 10);
+	write_at(&track, 20);
+	let meta = broadcast.consume().meta("video").unwrap();
+	let mut reader = meta.subscribe(between(0, 100)).await.unwrap().ordered();
+	assert_eq!(reader.largest().await.unwrap().group, 20);
+	for start in [10, 20] {
+		assert_eq!(reader.next_group().await.unwrap().unwrap().start, start);
+	}
+	write_at(&track, 30);
+	assert_eq!(reader.largest().await.unwrap().group, 30);
+	let _ended = track.finish().unwrap();
+	assert_eq!(reader.largest().await, None);
+}
+
 /// Without a handler, a created track still answers metadata readers and any other name is absent.
 #[kio::test]
 #[cfg(feature = "async")]

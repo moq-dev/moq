@@ -211,6 +211,12 @@ impl Ordered {
 		self.inner.poll_finished(waiter)
 	}
 
+	/// The track's largest location, as [`track::Ordered::poll_largest`] reports it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<track::Position>> {
+		self.inner.poll_largest(waiter)
+	}
+
 	/// Replace this subscriber's delivery preferences; see [`track::Ordered::update`].
 	pub fn update(&mut self, subscription: track::Subscription) -> Result<()> {
 		self.inner.update(subscription)

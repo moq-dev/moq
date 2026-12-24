@@ -74,19 +74,21 @@ impl Kind {
 	}
 }
 
-/// How far behind the live edge the media watcher and a cursor's feed still ask for a group. The
-/// watcher starts its window that far back, and a segment is listed only once a later one starts,
-/// so a cursor keeping up fetches it at the live edge; the budget only has to cover a burst (a
-/// publisher catching up) and a cursor that fell behind. The default zero would deliver only the
-/// newest group of a burst.
+/// How far behind the live edge a reader keeping up still asks for a group: a cursor's feed always,
+/// and the media watcher once it caught up. A segment is listed only once a later one starts, so a
+/// cursor keeping up fetches it at the live edge; the budget only has to cover a burst (a publisher
+/// catching up) and a cursor that fell behind, which fetches anything older itself. The default zero
+/// would deliver only the newest group of a burst.
 const FEED_MAX_DELAY: Duration = Duration::from_secs(30);
 
-fn feed_range() -> moq_net::track::Range {
-	moq_net::track::Range::from(moq_net::track::Start::Live {
-		min: Some(FEED_MAX_DELAY),
-		max: Some(FEED_MAX_DELAY),
+/// Join `reach` behind the live edge, giving up on a group `max` behind it.
+fn feed(reach: Duration, max: Duration) -> moq_net::track::Subscription {
+	let range = moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: Some(reach),
+		max: Some(max),
 	})
-	.with_order(moq_net::track::Order::Ascending)
+	.with_order(moq_net::track::Order::Ascending);
+	moq_net::track::Subscription::default().with_ranges([range])
 }
 
 /// A built init segment, with the content hash that versions its URL (`init.{hash}.mp4`).
@@ -1181,6 +1183,16 @@ impl Rendition {
 		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
 	}
 
+	/// How far behind the live edge the media watcher joins, so a track already holding the
+	/// playlist window lists all of it.
+	fn reach(&self) -> Duration {
+		// No playlist lists more, however long its window.
+		let listed = (self.fanout.window).min(self.segment.saturating_mul(segments::MAX_SEGMENTS as u32));
+		// The join can land inside a segment, which is not listed, and the newest is still open.
+		let target = Duration::from_secs(self.target_duration());
+		listed.saturating_add(target.saturating_mul(2)).max(FEED_MAX_DELAY)
+	}
+
 	fn mark_caught_up(&self, resets: u64) {
 		*self.caught_up.lock().expect("caught-up lock poisoned") = Some(resets);
 	}
@@ -2207,8 +2219,8 @@ impl Rendition {
 		waiter: &kio::Waiter,
 	) -> Poll<Option<moq_net::track::Subscribing>> {
 		let track = std::task::ready!(self.media.poll_track(binding, waiter));
-		let subscription = moq_net::track::Subscription::default().with_ranges([feed_range()]);
-		Poll::Ready(track.map(|(_, track)| track.subscribe(subscription).into_inner()))
+		let feed = feed(FEED_MAX_DELAY, FEED_MAX_DELAY);
+		Poll::Ready(track.map(|(_, track)| track.subscribe(feed).into_inner()))
 	}
 
 	/// The CMAF init segment served at `init.{hash}.mp4`, built on first request and cached.
@@ -3542,7 +3554,6 @@ struct WatchMedia {
 	groups: Option<index::Reader>,
 	source: Option<GroupTrack>,
 	largest: Option<u64>,
-	source_done: bool,
 	reset: Option<u64>,
 	caught_up: Option<u64>,
 	step: Step,
@@ -4209,7 +4220,6 @@ impl WatchMedia {
 			groups: None,
 			source: None,
 			largest: None,
-			source_done: false,
 			reset: None,
 			caught_up: None,
 			step: Step::Start,
@@ -4228,6 +4238,12 @@ impl WatchMedia {
 			if self.caught_up != Some(reset) {
 				self.caught_up = Some(reset);
 				rendition.mark_caught_up(reset);
+				// The backlog is read, so a stuck or missing group holds up the live playlist only as
+				// long as a burst may take, not the whole window. A track that already ended refuses the
+				// update and has nothing left to wait for.
+				if let Some(groups) = self.groups.as_mut() {
+					let _ = groups.update(feed(rendition.reach(), FEED_MAX_DELAY));
+				}
 			}
 		}
 	}
@@ -4240,17 +4256,17 @@ impl WatchMedia {
 				if self.reset != Some(reset) {
 					self.reset = Some(reset);
 					self.largest = None;
-					self.source_done = false;
 					self.caught_up = None;
 				}
 			}
-			if !self.source_done
-				&& let Some(source) = self.source.as_mut()
+			if self.caught_up.is_none()
+				&& let Some(groups) = self.groups.as_mut()
+				&& let Poll::Ready(Some(position)) = groups.poll_largest(waiter)
 			{
-				match source.track.poll_largest(waiter) {
-					Poll::Ready(Some(position)) => self.largest = Some(position.group),
-					Poll::Ready(None) => self.source_done = true,
-					Poll::Pending => {}
+				self.largest = Some(position.group);
+				// The publisher can report it after the group already landed.
+				if let Some(last) = self.follow.as_ref().and_then(|follow| follow.last_group) {
+					self.mark_caught_up(last);
 				}
 			}
 			if poll_retired(&self.claim, waiter).is_ready() {
@@ -5477,7 +5493,7 @@ mod tests {
 			.consume()
 			.meta("audio")
 			.unwrap()
-			.subscribe(moq_net::track::Subscription::default().with_ranges([feed_range()]))
+			.subscribe(feed(FEED_MAX_DELAY, FEED_MAX_DELAY))
 			.await
 			.unwrap()
 			.ordered();
@@ -6012,7 +6028,7 @@ mod tests {
 				.consume()
 				.meta("audio")
 				.unwrap()
-				.subscribe(moq_net::track::Subscription::default().with_ranges([feed_range()]))
+				.subscribe(feed(FEED_MAX_DELAY, FEED_MAX_DELAY))
 				.await
 				.unwrap()
 				.ordered();

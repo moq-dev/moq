@@ -290,3 +290,60 @@ async fn the_manifest_advertises_the_shortest_window() {
 	);
 	assert!(manifest.contains(" timeShiftBufferDepth=\"PT12.000S\""), "{manifest}");
 }
+
+// A window longer than the watcher's backlog budget reaches back that far only to join: once live,
+// a group that never ends holds up the playlist no longer than under a short window.
+#[tokio::test(start_paused = true)]
+async fn a_long_window_does_not_wait_longer_on_a_stuck_group() {
+	stuck_group(None).await;
+}
+
+// A relay carries metadata on a copy of its own, so audio is listed while its payload track stays
+// idle, never saying where the live edge is.
+#[tokio::test(start_paused = true)]
+async fn a_long_window_over_a_relay_does_not_wait_longer_on_a_stuck_group() {
+	stuck_group(Some("moq-lite-07")).await;
+}
+
+/// Join 90 s of media under a ten-minute window, over a relay speaking `version` if any, then
+/// leave a group open.
+async fn stuck_group(version: Option<&str>) {
+	let mut test = Groups::with(&["video0"], &["audio0"]);
+	test.renditions = renditions::Producer::spawned(Duration::from_secs(600));
+	let origin = produce_origin();
+	let route = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+	test.broadcast = route.broadcast().clone();
+	let mut tracks = ["video0", "audio0"].map(|name| test.publish(name));
+	for track in &mut tracks {
+		for i in 0..45 {
+			track.gop(i);
+		}
+	}
+	route.announce().unwrap();
+	let edge = produce_origin();
+	let (source, _sessions) = match version {
+		Some(version) => (&edge, Some(relay_publisher(&origin, &edge, version).await)),
+		None => (&origin, None),
+	};
+	test.renditions
+		.sync(&crate::resolved(source, "live").await, &test.catalog);
+	for name in ["video0", "audio0"] {
+		let joined = test.listed(name, 43).await;
+		assert_eq!(
+			numbers(&joined),
+			(0..44).collect::<Vec<_>>(),
+			"{name} joined at the start"
+		);
+	}
+
+	let _stuck = tracks.each_mut().map(|track| track.open(90_000));
+	for i in 46..64 {
+		for track in &mut tracks {
+			track.gop(i);
+		}
+		kio::clock::sleep(INTERVAL).await;
+	}
+	for name in ["video0", "audio0"] {
+		test.listed(name, 62).await;
+	}
+}

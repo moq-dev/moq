@@ -650,6 +650,64 @@ async fn a_durable_recording_lists_the_window() {
 	assert!(!playlist.contains(&format!("seg/{tag}.4.m4s\n")), "{playlist}");
 }
 
+/// A window longer than a live reader's backlog budget still lists in full from a recording made
+/// before the export joined, whether it is still growing or finished, and a cursor reads it all.
+#[tokio::test(start_paused = true)]
+async fn a_recording_lists_a_long_window() {
+	let config = Config {
+		window: Duration::from_secs(60),
+		..Config::default()
+	};
+	let renditions = [(Kind::Video, "1080p"), (Kind::Audio, "audio")];
+
+	let recording = segments(45).await;
+	recording.stored().await;
+	let replay = Replay::serve(&recording.store, 64 * 1024 * 1024, config.clone()).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	// Audio's last segment stays open until a later group or the end of the track.
+	for ((kind, name), last) in renditions.into_iter().zip([44, 43]) {
+		let tag = replay.rendition(kind, name).tag().to_string();
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| {
+				playlist.contains(&format!("seg/{tag}.{last}.m4s\n"))
+			})
+			.await;
+		// Thirty 2s segments cover the window.
+		let first = last - 29;
+		assert!(
+			playlist.contains(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n")),
+			"{name}: {playlist}"
+		);
+		assert!(!playlist.contains("#EXT-X-ENDLIST"), "{name}: {playlist}");
+	}
+
+	let store = recording.finish().await;
+	let replay = Replay::serve(&store, 64 * 1024 * 1024, config).await;
+	kio::clock::timeout(Duration::from_secs(5), replay.broadcaster.ready())
+		.await
+		.expect("a rendition becomes playable");
+	for (kind, name) in renditions {
+		let playlist = replay
+			.playlist_until(kind, name, |playlist| playlist.contains("#EXT-X-ENDLIST"))
+			.await;
+		assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:15\n"), "{name}: {playlist}");
+
+		let mut cursor = replay.rendition(kind, name).segments();
+		let mut read = Vec::new();
+		while let Some(segment) = kio::clock::timeout(Duration::from_secs(5), cursor.next())
+			.await
+			.expect("a listed segment is served")
+			.unwrap()
+		{
+			assert!(segment.media.is_some(), "{name}: segment {} is a gap", segment.segment);
+			read.push(segment.segment);
+		}
+		assert_eq!(read, (15..45).collect::<Vec<_>>(), "{name}");
+	}
+}
+
 /// A finished three-segment recording whose catalog declares `interval`, if any.
 async fn recorded(interval: Option<Duration>) -> Store<Counting> {
 	let mut source = catalog();
