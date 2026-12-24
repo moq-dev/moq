@@ -864,13 +864,14 @@ impl Routed {
 					self.unresolved.insert(id);
 				}
 				self.claims.insert(id, wire);
-				self.changed(id, true)?;
+				self.changed(id, None)?;
 			}
 			Wire::Change { id, claim } => {
 				let wire = self.claims.get(&id).ok_or(Error::ProtocolViolation)?;
 				self.above(wire.relative.as_ref(), &claim)?;
-				self.claims.get_mut(&id).expect("checked above").claim = claim;
-				self.changed(id, false)?;
+				let held = &mut self.claims.get_mut(&id).expect("checked above").claim;
+				let was = std::mem::replace(held, claim);
+				self.changed(id, Some(was))?;
 			}
 			Wire::End { id, lost } => {
 				let wire = self.retire(id)?;
@@ -949,9 +950,9 @@ impl Routed {
 		Ok(wire)
 	}
 
-	/// The claim with Announce ID `id` started, when `fresh`, or changed: a routing
+	/// The claim with Announce ID `id` started, or changed from `was`: a routing
 	/// neighbour's waits for its floor, and any other goes to the node at once.
-	fn changed(&mut self, id: u64, fresh: bool) -> Result<(), Error> {
+	fn changed(&mut self, id: u64, was: Option<Claim>) -> Result<(), Error> {
 		let wire = self.claims.get_mut(&id).expect("a live claim");
 		let broadcast = wire.path.clone().map(|path| (path, wire.identity.clone()));
 		let change = Change::Live(wire.claim.clone());
@@ -967,10 +968,10 @@ impl Routed {
 		};
 		let filing = filing(&self.origin, &self.root, &self.scope, &path);
 		// Counted once per claim: as it starts, or as a change takes it out of scope.
-		if filing.is_empty() && (fresh || !wire.filed.is_empty()) {
+		if filing.is_empty() && (was.is_none() || !wire.filed.is_empty()) {
 			self.origin.stats().refuse_route(RouteRefusal::Scope);
 		}
-		let changes = refile(wire, &identity, filing, true);
+		let changes = refile(wire, &identity, filing, was.as_ref());
 		match changes.is_empty() {
 			true => Ok(()),
 			false => self
@@ -1072,7 +1073,7 @@ impl Routed {
 			let Some(path) = wire.path.clone() else { continue };
 			let filing = filing(&self.origin, &self.root, &self.scope, &path);
 			let identity = wire.identity.clone();
-			changes.extend(refile(wire, &identity, filing, false));
+			changes.extend(refile(wire, &identity, filing, None));
 		}
 		for change in changes {
 			let changes = vec![change];
@@ -1331,15 +1332,16 @@ fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::auth::Me
 
 /// File `wire`, a claim of `identity`, at `filing` instead of where it is: what the node
 /// should hear, each place it holds live, as many segments above it as it lies beneath the
-/// claim's path, then each it leaves lost. With `changed`, the claim itself changed, so
-/// every place it stays is told again.
+/// claim's path, then each it leaves lost. A place it stays is told again only when the claim
+/// itself differs from what it `was`.
 fn refile(
 	wire: &mut WireClaim,
 	identity: &Identity,
 	filing: Vec<Path>,
-	changed: bool,
+	was: Option<&Claim>,
 ) -> Vec<(node::Broadcast, Change)> {
 	let depth = wire.path.as_ref().map_or(0, |path| path.parts().count());
+	let changed = was.is_some_and(|was| *was != wire.claim);
 	let mut changes = Vec::new();
 	for path in &filing {
 		if !changed && wire.filed.contains(path) {
