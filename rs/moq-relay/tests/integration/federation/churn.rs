@@ -26,7 +26,7 @@ use moq_net::origin;
 use moq_relay::cluster;
 use moq_relay::sim::Net;
 
-use super::{Publisher, client, lan, publish, relay, subscriptions, uplink, viewer};
+use super::{Publisher, client, lan, publish, relay, relay_with_dial, subscriptions, uplink, viewer};
 use crate::memory;
 
 /// The large end of the broadcasts axis.
@@ -295,7 +295,12 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 	let net = Net::new();
 	let core = relay(&net, "core", vec![]).await;
 	let edge = relay(&net, "edge", vec![lan(&net, "core")]).await;
-	let local = relay(&net, "local", vec![uplink(&net, "core")]).await;
+	// A short-lived session carries backoff into the next cut. The default cap
+	// exceeds WINDOW, so give the simulated uplink at most one outage's worth
+	// of backoff, leaving the rest of WINDOW for every reader to make progress.
+	let mut dial = moq_tokio::connect::Config::default();
+	dial.backoff.max = Some(OUTAGE.into());
+	let local = relay_with_dial(&net, "local", vec![uplink(&net, "core")], dial).await;
 	let _publishers: Vec<Publisher> = (0..broadcasts)
 		.map(|index| publish(&local.origin, &format!("tenant-a/b{index}")))
 		.collect();
@@ -467,4 +472,10 @@ fn churn_many_readers() {
 #[test]
 fn churn_many_broadcasts_and_readers() {
 	memory::run(bounded::<BROADCASTS, READERS>);
+}
+
+/// With default backoff this seed spends the second viewer window waiting for a redial.
+#[test]
+fn readers_resume_after_extended_backoff() {
+	memory::run_seeded(2044378211076093401, bounded::<1, READERS>);
 }
