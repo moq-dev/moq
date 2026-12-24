@@ -137,7 +137,6 @@ fn a_drain_ends_once_every_session_leaves() {
 
 #[test]
 fn a_trigger_before_run_keeps_the_deadline() {
-	kio::clock::host_time(); // a real relay on real sockets
 	run_test(a_trigger_before_run_keeps_the_deadline_inner);
 }
 
@@ -421,32 +420,55 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 }
 
 async fn a_trigger_before_run_keeps_the_deadline_inner() {
+	let clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 
 	let relay = Relay::load(relay_config())
 		.await
 		.expect("load relay")
 		.with_signals(false);
-	let trigger = relay.shutdown_trigger().clone();
+	let port = relay.tcp_addr().expect("TCP listener bound").port();
+	let mut shutdown = relay.shutdown().clone();
+	// Nothing is accepted before `run`, and a drain with nothing admitted ends at
+	// once: hold it open until the straggler is in.
+	let admitted = shutdown.admission().enter().expect("admission open");
 
-	// Fired while `run` is still starting. The session deadline is this instant;
-	// `drain` must not open a fresh window when it finally observes the watch.
-	trigger.start();
-	let deadline = kio::clock::now().saturating_add(DRAIN_TIMEOUT);
-	kio::clock::sleep(DRAIN_TIMEOUT / 2).await;
-
+	// The deadline is fixed here, so half the window is gone before `run` starts.
+	relay.shutdown_trigger().start();
+	clock.advance(DRAIN_TIMEOUT / 2).expect("advance the drain clock");
 	let run = tokio::spawn(relay.run());
-	kio::clock::timeout(Duration::from_secs(15), run)
+
+	// Never leaves on its own, so only the deadline ends the drain. Wait for relay
+	// admission: this version has no acceptance message, so the client would
+	// otherwise need elapsed time to report it established.
+	let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().expect("parse url");
+	let _straggler = client(vec!["moq-lite-03".parse().expect("parse version")]).connect(url);
+	while shutdown.tally().open < 1 {
+		shutdown.changed().await;
+	}
+	drop(admitted);
+
+	// A moment before the deadline the relay still serves, and tells an arrival
+	// exactly what is left. A fresh window opened by `run` would leave more.
+	// Reconnecting, so the GOAWAY leaves the drained session readable.
+	let left = Duration::from_millis(1);
+	clock
+		.advance(DRAIN_TIMEOUT / 2 - left)
+		.expect("advance to just before the deadline");
+	let arrival = client(vec!["moq-transport-18".parse().expect("parse version")]).with_reconnect(true);
+	let arrival = connect(&arrival, port).await;
+	let draining = arrival.draining().expect("connected");
+	let goaway = kio::wait(|waiter| draining.poll(waiter))
 		.await
-		.expect("relay never exited")
+		.expect("arrival closed without a GOAWAY");
+	assert_eq!(goaway.timeout(), Some(left), "the drain deadline moved");
+	assert!(!run.is_finished(), "the relay exited before the deadline");
+
+	// Only `advance` moves this clock, so a relay waiting on any later deadline hangs here.
+	clock.advance(left).expect("advance to the deadline");
+	run.await
 		.expect("relay task panicked")
 		.expect("relay exited with an error");
-	// A fresh window opened by `run` would end half a window past the deadline.
-	let over = kio::clock::now().saturating_duration_since(deadline);
-	assert!(
-		over < DRAIN_TIMEOUT / 2,
-		"run returned {over:?} past the recorded deadline, as if it opened a fresh window"
-	);
 }
 
 /// A restart on the same address, with a reconnecting publisher whose retry window is a third of
