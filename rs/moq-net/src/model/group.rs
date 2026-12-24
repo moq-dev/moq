@@ -2404,13 +2404,32 @@ fn modify(state: &kio::Producer<ChannelState>) -> Result<kio::Mut<'_, ChannelSta
 #[must_use = "dropping an unfinished group aborts it, as `abort()` does"]
 pub struct Producer {
 	handle: Handle,
-	// Only the writer reads and sets this history. No other state is published with it.
-	unpaced: AtomicBool,
 	stats: stats::Meter,
 	/// The track's timeline at ingest, which a live group's frames sample.
 	timing: stats::Timing,
 	/// Only the live feed contributes to the lag edge shared by the track's viewers.
 	live: bool,
+}
+
+/// Where a group's writer waits for its fastest reader between frames, watched without the writer;
+/// see [`Producer::poll_paced`].
+#[cfg(feature = "async")]
+pub(crate) struct Gate {
+	handle: Handle,
+	window: u64,
+}
+
+#[cfg(feature = "async")]
+impl Gate {
+	/// Poll until the writer may go on to its next frame.
+	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.handle.poll_paced(waiter, 0, self.window)
+	}
+
+	/// How many more bytes the writer may take, as [`Producer::room`].
+	pub(crate) fn room(&self) -> Option<u64> {
+		self.handle.room(0, self.window)
+	}
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2674,7 +2693,6 @@ impl Producer {
 			meta,
 		});
 		Self {
-			unpaced: AtomicBool::new(false),
 			handle: Handle {
 				info,
 				state,
@@ -3530,21 +3548,23 @@ impl Producer {
 	///
 	/// A session's ingest waits on this; a local writer waits on [`Self::poll_ready`].
 	pub(crate) fn poll_paced(&self, waiter: &kio::Waiter, partial: u64, window: u64) -> Poll<()> {
-		let pace = &self.handle.alive.pace;
-		if !pace.ahead(partial, window) {
-			return Poll::Ready(());
-		}
-		// Either wakes the writer: nobody left to read the rest, or the group closing.
-		if self.handle.poll_unowed(waiter).is_ready() {
-			self.unpaced.store(true, Ordering::Relaxed);
-			return Poll::Ready(());
-		}
-		if self.handle.state.poll_closed(waiter).is_ready() {
-			return Poll::Ready(());
-		}
-		match pace.paced(pace.park(waiter), partial, window) {
-			true => Poll::Pending,
-			false => Poll::Ready(()),
+		self.handle.poll_paced(waiter, partial, window)
+	}
+
+	/// Whether a frame costing `size` fits the live tail beside every byte the fastest reader has
+	/// yet to take, so a paced writer may still admit it without shedding any of those.
+	#[cfg(feature = "async")]
+	pub(crate) fn fits(&self, size: u64) -> bool {
+		!self.handle.alive.pace.ahead(size, admit(0))
+	}
+
+	/// The pace gate at the frame boundary after what is written now, which outlives this writer
+	/// moving on to its next frame.
+	#[cfg(feature = "async")]
+	pub(crate) fn gate(&self, window: u64) -> Gate {
+		Gate {
+			handle: self.handle.clone(),
+			window,
 		}
 	}
 
@@ -3553,20 +3573,7 @@ impl Producer {
 	/// see [`super::pace::Pace::room`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, partial: u64, window: u64) -> Option<u64> {
-		if self.handle.state.is_closed() {
-			return None;
-		}
-		let room = self.handle.alive.pace.room(partial, window, || self.handle.owed());
-		if room.is_none() {
-			self.unpaced.store(true, Ordering::Relaxed);
-		}
-		room
-	}
-
-	/// Whether the writer has ever bypassed pacing, even if a new reader now holds it back.
-	#[cfg(feature = "async")]
-	pub(crate) fn was_unpaced(&self) -> bool {
-		self.unpaced.load(Ordering::Relaxed)
+		self.handle.room(partial, window)
 	}
 
 	/// The non-writing observer used by the cache and built-in sessions.
@@ -4901,6 +4908,30 @@ impl Handle {
 			.returned
 			.get_or_init(|| kio::Producer::new(()))
 			.consume()
+	}
+
+	/// [`Producer::poll_paced`].
+	fn poll_paced(&self, waiter: &kio::Waiter, partial: u64, window: u64) -> Poll<()> {
+		let pace = &self.alive.pace;
+		if !pace.ahead(partial, window) {
+			return Poll::Ready(());
+		}
+		// Either wakes the writer: nobody left to read the rest, or the group closing.
+		if self.poll_unowed(waiter).is_ready() || self.state.poll_closed(waiter).is_ready() {
+			return Poll::Ready(());
+		}
+		match pace.paced(pace.park(waiter), partial, window) {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		}
+	}
+
+	/// [`Producer::room`].
+	fn room(&self, partial: u64, window: u64) -> Option<u64> {
+		if self.state.is_closed() {
+			return None;
+		}
+		self.alive.pace.room(partial, window, || self.owed())
 	}
 
 	/// Whether a reader holds the group, gave it back unread, or may still take it first.

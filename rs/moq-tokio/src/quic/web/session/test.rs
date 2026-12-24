@@ -1319,6 +1319,67 @@ async fn handshake_keeps_only_streams_holding_credit() {
 	assert!(accept.poll_accept_uni(&Waiter::noop()).is_pending());
 }
 
+/// Bytes the peer leaves on the HTTP/3 streams nobody reads neither keep a stuck window from
+/// evicting the least urgent stream nor get those streams stopped, which would end the connection.
+#[tokio::test]
+async fn unread_critical_streams_let_a_stuck_window_evict() {
+	use bytes::Buf;
+	use futures::FutureExt;
+
+	const WINDOW: usize = 16 * 1024;
+	const UNIT: usize = 12 * 1024;
+	let mut transport = crate::quic::driver::transport::Config::default();
+	transport.limits.receive_window = std::num::NonZeroU64::new(WINDOW as u64);
+	let (client, server, _endpoints, _gate) = gated_pair_with_transport(transport, Default::default()).await;
+
+	// SETTINGS and then a reserved frame, as browsers send, and a QPACK encoder's instructions.
+	let mut control = Vec::new();
+	let mut settings = web_transport_proto::Settings::default();
+	settings.enable_webtransport(1);
+	settings.encode(&mut control);
+	control.extend_from_slice(&[0x21, 0x02, b'h', b'i']);
+	let critical = [
+		open_uni(&client, &[0x02, 0x20], false).await.unwrap(),
+		open_uni(&client, &control, false).await.unwrap(),
+	];
+	let (_settings, sorter) = Settings::connect(&server).await.unwrap();
+	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), sorter);
+
+	// Two units arrive in part, and neither has room for the rest.
+	let mut unit = vec![0x40, 0x54, 0x00];
+	unit.resize(3 + UNIT, b'x');
+	let _low = open_uni(&client, &unit[..UNIT / 2], false).await.unwrap();
+	let mut low = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
+	low.set_priority(0);
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	let sending = async {
+		send.write_all(&unit[..]).await.unwrap();
+		send
+	};
+	let reading = async {
+		let mut high = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
+		high.set_priority(1);
+		let low = kio::wait(|waiter| {
+			low.poll_lease(waiter, UNIT)
+				.map(|lease| lease.map(|lease| lease.remaining()))
+		});
+		let high = kio::wait(|waiter| {
+			high.poll_lease(waiter, UNIT)
+				.map(|lease| lease.map(|lease| lease.remaining()))
+		});
+		tokio::join!(low, high)
+	};
+	let (_send, (low, high)) = tokio::join!(sending, reading);
+	assert!(matches!(low, Err(crate::quic::web::recv::Error::Evicted)), "{low:?}");
+	assert_eq!(high.unwrap(), UNIT);
+	for stream in &critical {
+		assert!(
+			stream.closed().now_or_never().is_none(),
+			"a critical stream was stopped"
+		);
+	}
+}
+
 /// A close sorts every arrival before it ends any stream, however many polls that takes, so none
 /// of the session's is spared as mid-header.
 #[tokio::test]

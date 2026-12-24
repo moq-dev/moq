@@ -80,6 +80,30 @@ pub trait Recv: Unpin {
 	/// Lease the unread bytes once `want` have arrived, or the stream ended, as
 	/// [`RecvStream::poll_lease`](super::poll::RecvStream::poll_lease).
 	fn poll_lease(&mut self, waiter: &Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>>;
+	/// Rank the stream for eviction, as
+	/// [`RecvStream::set_priority`](super::poll::RecvStream::set_priority).
+	fn set_priority(&mut self, priority: i64);
+	/// Bound what the peer may send unread, as
+	/// [`RecvStream::set_window`](super::poll::RecvStream::set_window).
+	fn set_window(&mut self, window: u64);
+
+	/// Leave the stream open and unread for good, as an HTTP/3 critical stream whose closure ends
+	/// the connection.
+	///
+	/// What the peer sends on it must not keep a stuck connection window stuck, so it is paused,
+	/// and ranked after every other stream, so those are evicted before it.
+	fn hold(&mut self) {
+		self.set_priority(i64::MAX);
+		self.set_window(0);
+	}
+}
+
+/// Keep `recv` in `slot`, held open, unless one is there already.
+fn keep<R: Recv>(slot: &mut Option<Box<R>>, mut recv: R) {
+	if slot.is_none() {
+		recv.hold();
+		*slot = Some(Box::new(recv));
+	}
 }
 
 /// The streams a WebTransport peer opened, sorted by their headers from the HTTP/3 handshake to
@@ -205,12 +229,8 @@ impl<C: Connection> Sorter<C> {
 			match header {
 				Header::WebTransport(session) => return Ok(Uni::WebTransport(session, recv)),
 				Header::Other(CONTROL) => return Ok(Uni::Control(recv)),
-				Header::Other(QPACK_ENCODER) => {
-					self.qpack_encoder.get_or_insert_with(|| Box::new(recv));
-				}
-				Header::Other(QPACK_DECODER) => {
-					self.qpack_decoder.get_or_insert_with(|| Box::new(recv));
-				}
+				Header::Other(QPACK_ENCODER) => keep(&mut self.qpack_encoder, recv),
+				Header::Other(QPACK_DECODER) => keep(&mut self.qpack_decoder, recv),
 				Header::Other(typ) => tracing::debug!(typ, "ignoring an unknown unidirectional stream"),
 			}
 		}
