@@ -699,6 +699,98 @@ mod test {
 		}
 	}
 
+	/// A refused frame costs its group, so no later op in it is misnumbered: the next header
+	/// restates what was missed, at the publisher's indices.
+	#[test]
+	fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
+		let push = |index: u64, value: &str| Event::Push {
+			index,
+			value: json!(value),
+		};
+		let header = r#"{"offset":0,"records":["A"]}"#;
+		for (frames, before) in [
+			// A repeated key, malformed JSON, and an op that cannot apply.
+			(
+				vec![header, r#"{"push":{"a":1,"a":2}}"#, r#"{"push":"B"}"#],
+				vec![push(0, "A")],
+			),
+			(vec![header, r#"{"push":"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
+			(vec![header, r#"{"pop":2}"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
+			// A refused header leaves a later header-shaped frame unread too.
+			(
+				vec![
+					r#"{"offset":0,"offset":0,"records":[]}"#,
+					r#"{"offset":7,"records":["B"]}"#,
+				],
+				vec![],
+			),
+		] {
+			let track = moq_net::broadcast::Info::new()
+				.produce()
+				.create_track("test", timed())
+				.unwrap();
+			let mut consumer = consumer(track.subscribe(None));
+			let mut at = 0..;
+			let mut frame = |payload: &str| {
+				let at = moq_net::Timestamp::from_millis(at.next().unwrap()).unwrap();
+				Frame::new(at, bytes::Bytes::copy_from_slice(payload.as_bytes()))
+			};
+
+			let mut group = track.append_group(frame(frames[0])).unwrap();
+			for payload in &frames[1..] {
+				group.write_frame(frame(payload)).unwrap();
+			}
+			group.finish().unwrap();
+			assert_eq!(drain(&mut consumer), before, "{frames:?}");
+
+			let mut group = track
+				.append_group(frame(r#"{"offset":0,"records":["A","X","B"]}"#))
+				.unwrap();
+			group.write_frame(frame(r#"{"push":"C"}"#)).unwrap();
+			group.finish().unwrap();
+			let _track = track.finish().unwrap();
+
+			let missed = [push(0, "A"), push(1, "X"), push(2, "B"), push(3, "C")];
+			assert_eq!(drain(&mut consumer), missed[before.len()..], "{frames:?}");
+			assert_eq!(consumer.range(), 0..4);
+			// The refusal never ends the reader: only the track does.
+			assert!(matches!(
+				consumer.poll_next(&kio::Waiter::noop()),
+				Poll::Ready(Ok(None))
+			));
+		}
+	}
+
+	/// A record of the wrong type is reported, not read past: every later header restates it, so
+	/// the reader would otherwise stall in silence.
+	#[test]
+	fn a_record_of_the_wrong_type_is_an_error() {
+		for frames in [
+			vec![r#"{"offset":0,"records":["one"]}"#],
+			vec![r#"{"offset":0,"records":[]}"#, r#"{"push":"one"}"#],
+		] {
+			let track = moq_net::broadcast::Info::new()
+				.produce()
+				.create_track("test", timed())
+				.unwrap();
+			let mut consumer = Consumer::<u64>::new(track.subscribe(None), consumer::Config::default());
+			let frame = |payload: &str| {
+				Frame::new(
+					moq_net::Timestamp::ZERO,
+					bytes::Bytes::copy_from_slice(payload.as_bytes()),
+				)
+			};
+			let mut group = track.append_group(frame(frames[0])).unwrap();
+			for payload in &frames[1..] {
+				group.write_frame(frame(payload)).unwrap();
+			}
+			assert!(
+				matches!(consumer.poll_next(&kio::Waiter::noop()), Poll::Ready(Err(_))),
+				"{frames:?}"
+			);
+		}
+	}
+
 	/// A joiner under the ratio reads the open group, and one over it gets the window restated in a
 	/// fresh group, where it reads the same records with none of the ops before it.
 	#[test]

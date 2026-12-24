@@ -4,7 +4,7 @@ use std::task::{Poll, ready};
 
 use serde::de::DeserializeOwned;
 
-use super::decoder::Codec;
+use super::decoder::{Codec, Refused};
 use super::{Decoder, Event};
 use crate::Result;
 
@@ -62,8 +62,9 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 	/// Get the next event and its frame's timestamp, or `None` once the track ends.
 	///
-	/// A group that fails, whatever with, is read past from the next group's checkpoint; only
-	/// the track's own error ends the reader.
+	/// A group that fails, whatever with, or holds a frame that fails to decode (logging a
+	/// warning), is read past from the next group's checkpoint. Only the track's own error, or a
+	/// record that fails to deserialize as `T`, ends the reader.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<Event<T>>>>> {
 		loop {
@@ -97,7 +98,20 @@ impl<T: DeserializeOwned> Consumer<T> {
 				Poll::Ready(Ok(Some(frame))) => {
 					let codec = self.codec.as_mut().expect("an open MoQ group has a window codec");
 					self.at = Some(frame.timestamp);
-					self.decoder.decode(codec, &frame.payload)?;
+					// A refused frame leaves the rest of its group misnumbered: drop the group and
+					// resync from the next one's header, which restates what this reader missed.
+					if let Err(refused) = self.decoder.decode(codec, &frame.payload) {
+						let start = group.start;
+						self.group = None;
+						self.codec = None;
+						match refused {
+							Refused::Frame(err) => {
+								tracing::warn!(track = self.track.name(), group = start, error = ?err,
+								"window frame refused; waiting for a newer group")
+							}
+							Refused::Record(err) => return Poll::Ready(Err(err)),
+						}
+					}
 				}
 				Poll::Ready(Ok(None)) => {
 					// This group is exhausted. Clear it and poll for a later one, which restates the

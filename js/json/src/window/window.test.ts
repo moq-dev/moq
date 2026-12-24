@@ -477,6 +477,61 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 	}
 });
 
+// A refused frame costs its group, so no later op in it is misnumbered: the next header restates
+// what was missed, at the publisher's indices.
+test("consumer resumes at a checkpoint after a refused frame", async () => {
+	const header = '{"offset":0,"records":["A"]}';
+	const warn = spyOn(console, "warn");
+	try {
+		for (const { frames, before } of [
+			// A repeated key, malformed JSON, and an op that cannot apply.
+			{ frames: [header, '{"push":{"a":1,"a":2}}', '{"push":"B"}'], before: 1 },
+			{ frames: [header, '{"push":', '{"push":"B"}'], before: 1 },
+			{ frames: [header, '{"pop":2}', '{"push":"B"}'], before: 1 },
+			// A refused header leaves a later header-shaped frame unread too.
+			{ frames: ['{"offset":0,"offset":0,"records":[]}', '{"offset":7,"records":["B"]}'], before: 0 },
+		]) {
+			warn.mockClear();
+			const refused = new Promise<void>((resolve) => warn.mockImplementation(() => resolve()));
+			const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
+			const consumer = new Consumer<string>({ track: track.subscribe() });
+			let at = 0;
+			const write = (payloads: string[]) => {
+				const [first, ...rest] = payloads.map((payload) => ({
+					payload: new TextEncoder().encode(payload),
+					timestamp: Time.Timestamp.fromMillis(at++),
+				}));
+				if (!first) throw new Error("a group has a header");
+				const group = track.appendGroup(first);
+				for (const frame of rest) group.writeFrame(frame);
+				group.finish();
+			};
+
+			const events: Event<string>[] = [];
+			write(frames);
+			for (let i = 0; i < before; i++) {
+				const event = await consumer.next();
+				if (event) events.push(event.value);
+			}
+			// Reads the refused frame before the next group exists.
+			const next = consumer.next();
+			await Promise.race([refused, next]);
+
+			write(['{"offset":0,"records":["A","X","B"]}', '{"push":"C"}']);
+			track.finish();
+			const event = await next;
+			if (event) events.push(event.value);
+			for await (const event of consumer) events.push(event.value);
+
+			expect(events).toEqual(["A", "X", "B", "C"].map((value, index) => ({ push: { index, value } })));
+			expect(consumer.range).toEqual({ start: 0, end: 4 });
+			expect(warn).toHaveBeenCalledTimes(1);
+		}
+	} finally {
+		warn.mockRestore();
+	}
+});
+
 test("a fresh consumer adopts the current offset", async () => {
 	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track, ops: false });
