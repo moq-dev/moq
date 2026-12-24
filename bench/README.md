@@ -140,9 +140,11 @@ throttled one:
 nix develop --command just rs test -p moq-tokio --release -E 'test(benchmark_datagram_delivery)' --run-ignored only --success-output immediate
 ```
 
-It reports offered and lost datagrams, bottleneck queue drops, QUIC DATAGRAM frames
-that delivered no datagram, reordered arrivals and append-to-receive latency per viewer, and fails if the loopback
-viewer loses any. It runs weekly.
+It reports offered and lost datagrams, those that arrived past the max delay, those the
+publisher never sent, bottleneck queue drops, QUIC DATAGRAM frames that delivered no datagram,
+reordered arrivals and append-to-receive latency per viewer, and fails if the loopback viewer
+loses any. The `_max_delay` cells subscribe with a 500 ms max delay, which the publisher drops
+late datagrams by; the others count what is late by the same bound. It runs weekly.
 
 Native transport allocation cost is measured through moq-net's real poll interface,
 including QUIC opens, writes, receive leases and FINs, on long-lived loopback connections:

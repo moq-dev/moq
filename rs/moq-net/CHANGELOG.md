@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `transport::poll::SendStream::set_deadline` and `transport::poll::Session::send_datagram_by` let a transport give up what can't reach the peer in time, and `transport::Metrics::min_rtt` reports the smallest round trip measured. Over one that does, a superseded group resets, and a datagram whose subscription names a max delay (moq-lite-05 and 06) is dropped, once it would arrive late, rather than being retransmitted or sent late.
 - `link::Service` runs MoQ over a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`) beside whatever else the link carries, and `Session::link` returns that link. Relays there tell each other the path of each track they serve, so subscription loops of any length end.
 - `Session::synced` resolves once the peer has announced all it had at first, and `Session::poll_closed` is public.
 - `origin::Producer::empty` returns a handle on the same origin that reaches nothing.

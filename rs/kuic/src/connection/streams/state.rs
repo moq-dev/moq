@@ -13,14 +13,15 @@ use super::{
 	Asked, Next, Reader, Recv, Retransmits, Schedule, Send, SendState, StreamHalf, ThinRetransmits,
 	admission::{self, Admission},
 	lease::Rank,
-	send::{End, Error, Stop},
+	schedule::Late,
+	send::{self, End, Error, Stop},
 };
 use crate::{
 	Dir, Duration, Instant, MAX_STREAM_COUNT, Rate, Side, StreamId, TransportError, VarInt,
 	coding::{BufMutExt, FrameBuf},
 	connection::ConnectionTag,
 	connection::rate::Bucket,
-	connection::stats::{CreditStats, FrameStats, HeldStats, SendCreditStats},
+	connection::stats::{CreditStats, DeadlineStats, FrameStats, HeldStats, SendCreditStats},
 	connection::waits::{Wait, Waits},
 	frame::{self, FrameStruct, StreamMetaVec},
 	range_set::RangeSet,
@@ -244,6 +245,8 @@ pub(crate) struct StreamsState {
 	pub(super) send_stalls: SendStalls,
 	/// Time the peer had the receive window spent while eviction waited
 	pub(super) holds: Holds,
+	/// What was given up at its deadline
+	expired: DeadlineStats,
 }
 
 /// The receiver's holds: the peer has spent the whole window and the stuck pass evicts nothing,
@@ -360,6 +363,7 @@ impl StreamsState {
 			data_blocked_limit: None,
 			send_stalls: SendStalls::default(),
 			holds: Holds::default(),
+			expired: DeadlineStats::default(),
 		}
 	}
 
@@ -1243,9 +1247,10 @@ impl StreamsState {
 		datagrams
 	}
 
-	/// Whether STREAM `frame`, sent earlier, still has data a duplicate may carry
-	pub(crate) fn can_duplicate(&self, frame: &frame::StreamMeta) -> bool {
-		self.duplicable(frame.id)
+	/// Whether STREAM `frame`, sent earlier, still has data a duplicate reaching the peer at
+	/// `arrival` may carry
+	pub(crate) fn can_duplicate(&self, frame: &frame::StreamMeta, arrival: Instant) -> bool {
+		self.duplicable(frame.id, arrival)
 			.is_some_and(|stream| stream.pending.unacked(frame.offsets.clone()))
 	}
 
@@ -1253,10 +1258,11 @@ impl StreamsState {
 	/// earlier packet, until the packet in `buf` is `max_buf_size` long, appending them to
 	/// `written`
 	///
-	/// The duplicates are not queued for retransmission, and a reset stream's data expired, so
-	/// it is never sent again.
+	/// The duplicates are not queued for retransmission, and neither a reset stream's data nor
+	/// what `arrival` finds past its deadline is sent again.
 	pub(crate) fn write_duplicates(
 		&self,
+		arrival: Instant,
 		buf: &mut Vec<u8>,
 		max_buf_size: usize,
 		frames: &[frame::StreamMeta],
@@ -1266,7 +1272,7 @@ impl StreamsState {
 			if buf.len() + frame::Stream::SIZE_BOUND >= max_buf_size {
 				return;
 			}
-			let Some(stream) = self.duplicable(frame.id) else {
+			let Some(stream) = self.duplicable(frame.id, arrival) else {
 				continue;
 			};
 			let max_len = max_buf_size - buf.len() - 1 - VarInt::size(frame.id.into());
@@ -1288,12 +1294,12 @@ impl StreamsState {
 	}
 
 	/// The send stream `id` if a duplicate of its data may still be sent: open, neither reset
-	/// nor stopped by the peer
-	fn duplicable(&self, id: StreamId) -> Option<&Send> {
+	/// nor stopped by the peer, and there by its deadline
+	fn duplicable(&self, id: StreamId, arrival: Instant) -> Option<&Send> {
 		self.send
 			.get(&id)?
 			.as_deref()
-			.filter(|stream| !stream.is_reset() && !stream.peer_stopped())
+			.filter(|stream| !stream.is_reset() && !stream.peer_stopped() && stream.arrives(arrival))
 	}
 
 	/// Process the acknowledgement of stream data
@@ -1363,6 +1369,91 @@ impl StreamsState {
 		None
 	}
 
+	/// What was given up at its deadline so far
+	pub(crate) fn deadline_stats(&self) -> DeadlineStats {
+		self.expired
+	}
+
+	/// Whether any queued stream or datagram has a deadline
+	#[inline]
+	pub(crate) fn has_deadlines(&self) -> bool {
+		self.pending.has_deadlines()
+	}
+
+	/// The earliest deadline of any queued stream or datagram
+	#[inline]
+	pub(crate) fn next_deadline(&self) -> Option<Instant> {
+		self.pending.next_deadline()
+	}
+
+	/// Whether nothing queued, nor any stream in `written`, has a deadline before `arrival`
+	#[cfg(debug_assertions)]
+	pub(crate) fn on_time(&self, written: &[frame::StreamMeta], arrival: Instant) -> bool {
+		self.pending.next_deadline().is_none_or(|deadline| deadline >= arrival)
+			&& written
+				.iter()
+				.filter(|frame| !frame.offsets.is_empty())
+				.filter_map(|frame| self.send.get(&frame.id)?.as_deref())
+				.all(|stream| stream.arrives(arrival) || matches!(stream.stopped, Some(Stop::Quiesce(_))))
+	}
+
+	/// The earliest deadline of the streams `written` sent data of
+	pub(crate) fn earliest_deadline(&self, written: &[frame::StreamMeta]) -> Option<Instant> {
+		written
+			.iter()
+			.filter(|frame| !frame.offsets.is_empty())
+			.filter_map(|frame| Some(self.send.get(&frame.id)?.as_deref()?.deadline.as_deref()?.at))
+			.min()
+	}
+
+	/// Give up every queued stream and datagram whose deadline falls before `arrival`, when what
+	/// is sent now reaches the peer
+	///
+	/// Called before each packet's frames are chosen, so nothing late is written: neither what was
+	/// lost, nor what waited for the congestion window.
+	#[cold]
+	#[inline(never)]
+	pub(crate) fn expire(&mut self, arrival: Instant, pending: &mut Retransmits) {
+		while let Some(late) = self.pending.pop_late(arrival) {
+			match late {
+				Late::Stream(id) => {
+					let expired = send::Stream {
+						id,
+						state: self,
+						pending,
+						closed: false,
+					}
+					.expire();
+					if expired {
+						trace!(stream = %id, "reset at its deadline");
+						self.expired.streams += 1;
+					}
+				}
+				Late::Datagram(datagram) => {
+					trace!(len = datagram.len(), "dropping datagram past its deadline");
+					self.expired.datagrams += 1;
+				}
+			}
+		}
+	}
+
+	/// Queue the data of `frames` whose stream has a deadline to send again, returning whether any
+	/// was
+	pub(crate) fn retransmit_due(&mut self, frames: &[frame::StreamMeta]) -> bool {
+		let mut resent = false;
+		for frame in frames {
+			if self.earliest_deadline(std::slice::from_ref(frame)).is_some() {
+				resent |= self.retransmit(frame.clone());
+			}
+		}
+		resent
+	}
+
+	/// Count a packet resent ahead of its deadline
+	pub(crate) fn count_probe(&mut self) {
+		self.expired.probes += 1;
+	}
+
 	/// Queue `frame`'s data to send again, returning whether its stream now has data to send
 	pub(crate) fn retransmit(&mut self, frame: frame::StreamMeta) -> bool {
 		let Some(stream) = self.send.get_mut(&frame.id).and_then(|s| s.as_mut()) else {
@@ -1383,6 +1474,11 @@ impl StreamsState {
 		let pending = stream.is_pending();
 		if !was_pending && pending {
 			self.pending.push(frame.id, &mut stream.slot, stream.priority);
+		}
+		if let Some(deadline) = &stream.deadline
+			&& pending
+		{
+			self.pending.expect(deadline.at, frame.id);
 		}
 		if now_buffered < buffered {
 			// A loss that joins two lost ranges holds less, and no ACK may follow to pass that on
@@ -2000,6 +2096,9 @@ impl StreamsState {
 			observations.remove(id);
 		}
 		self.pending.leave(&mut stream.slot);
+		if let Some(deadline) = stream.deadline.take() {
+			self.pending.forget(deadline.at, id);
+		}
 		// Its grant, and room its group's level kept as headroom, pass on at the end of the ACK
 		// batch that freed it
 		self.admission.remove(id, &mut stream.blocked);
@@ -2945,6 +3044,46 @@ mod tests {
 			send::Stream::new(id, &mut server, &mut pending, false).write(&mut &[7; 1][..]),
 			Ok(1)
 		);
+	}
+
+	/// A bandwidth probe resends nothing that would arrive past its stream's deadline
+	#[test]
+	fn late_data_is_not_duplicated() {
+		let mut server = make(Side::Server);
+		server.set_params(&TransportParameters {
+			initial_max_streams_uni: 1u32.into(),
+			initial_max_data: 1000u32.into(),
+			initial_max_stream_data_uni: 1000u32.into(),
+			..TransportParameters::default()
+		});
+		let mut pending = Retransmits::default();
+		let id = Streams {
+			state: &mut server,
+			pending: &mut Retransmits::default(),
+			closed: false,
+		}
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+		let mut stream = send::Stream {
+			id,
+			state: &mut server,
+			pending: &mut pending,
+			closed: false,
+		};
+		stream.write(&mut &[42; 24][..]).unwrap();
+		let deadline = Instant::now();
+		stream
+			.set_deadline(Some(send::Deadline::new(deadline, 0u32.into())))
+			.unwrap();
+		let sent = written(&mut server, &mut Vec::with_capacity(1000), 0..1000, true);
+
+		let late = deadline.saturating_add(Duration::from_nanos(1));
+		for (arrival, resent) in [(deadline, true), (late, false)] {
+			assert_eq!(server.can_duplicate(&sent[0], arrival), resent);
+			let mut again = StreamMetaVec::new();
+			server.write_duplicates(arrival, &mut Vec::with_capacity(1000), 1000, &sent, &mut again);
+			assert_eq!(!again.is_empty(), resent);
+		}
 	}
 
 	/// A bandwidth probe's duplicate can deliver a lost range before its retransmission is sent,

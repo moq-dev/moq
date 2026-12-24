@@ -2590,17 +2590,35 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 		waiter: &kio::Waiter,
 	) -> Option<Stale> {
-		let wall = |at| self.cache.watch_wall(at, waiter);
+		self.poll_judged(key, servable, budget, superseded, waiter).stale()
+	}
+
+	/// [`Self::poll_stale`], with when time alone makes a fresh key stale.
+	pub(super) fn poll_judged(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		superseded: Option<&Superseded>,
+		waiter: &kio::Waiter,
+	) -> group::Verdict<Stale> {
+		let lapses = std::cell::Cell::new(None);
+		let wall = |at: crate::clock::Instant| {
+			lapses.set(Some(lapses.get().map_or(at, |earlier| at.min(earlier))));
+			self.cache.watch_wall(at, waiter);
+		};
 		// Past the track's max age against the whole track, as [`Self::aged_past`] judges it.
 		// Parked on the whole track's successor and edge, which a landing above `key` the
 		// caller parks on reaches too.
 		if let Some(bound) = self.max_age_past(key, servable)
 			&& self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall)
 		{
-			return Some(Stale::MaxAge);
+			return group::Verdict::Stale(Stale::MaxAge);
 		}
-		self.poll_drifted_wall(key, servable, budget, superseded, waiter, wall)
-			.then_some(Stale::Budget)
+		match self.poll_drifted_wall(key, servable, budget, superseded, waiter, wall) {
+			true => group::Verdict::Stale(Stale::Budget),
+			false => group::Verdict::Fresh(lapses.get()),
+		}
 	}
 
 	/// Judge drift with the caller collecting the wall deadline. A scan over fills needs

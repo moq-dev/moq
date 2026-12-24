@@ -125,7 +125,7 @@ impl Sender {
 		let datagram = frame::OutgoingDatagram::new(data.freeze());
 		assert!(
 			self.state
-				.queue_datagram(datagram, send::Options { group, priority }, usize::MAX)
+				.queue_datagram(datagram, send::Options { group, priority }, None, usize::MAX)
 		);
 		tag
 	}

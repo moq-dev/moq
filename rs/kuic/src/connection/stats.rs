@@ -272,6 +272,23 @@ pub struct Stats {
 	pub credit: CreditStats,
 	/// Connection-level send flow control
 	pub send_credit: SendCreditStats,
+	/// What was given up at its deadline, or resent ahead of it
+	pub deadline: DeadlineStats,
+}
+
+/// What deadlines cost: the streams and datagrams given up because they could no longer arrive in
+/// time, and the probes sent to save others
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadlineStats {
+	/// Streams reset by [`send::Stream::set_deadline`](crate::send::Stream::set_deadline)
+	pub streams: u64,
+	/// Datagrams from [`Datagrams::send_by`](crate::connection::Datagrams::send_by) dropped
+	/// before they were sent. Not those the send buffer had no room for.
+	pub datagrams: u64,
+	/// Packets of a stream's data resent before a probe timeout, as the last time to that could
+	/// still make its deadline
+	pub probes: u64,
 }
 
 /// Connection-level receive flow control, from the receiver's side

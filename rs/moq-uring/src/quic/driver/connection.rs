@@ -303,7 +303,37 @@ impl Connection {
 	/// # Panics
 	/// - when `options.group` belongs to another connection
 	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
-		let sent = self.shared.conn.borrow_mut().datagrams().send(data, options.to_quic());
+		self.queue_datagram(data, options, None)
+	}
+
+	/// Queue `data` as [`Self::send_datagram`] does, dropping it unsent once it can't reach the
+	/// peer by `deadline`. See [`kuic::connection::Datagrams::send_by`].
+	///
+	/// # Panics
+	/// - when `options.group` belongs to another connection
+	pub fn send_datagram_by(
+		&self,
+		data: impl Buf,
+		options: send::Options<'_>,
+		deadline: Instant,
+	) -> Result<(), datagram::Error> {
+		self.queue_datagram(data, options, Some(deadline))
+	}
+
+	fn queue_datagram(
+		&self,
+		data: impl Buf,
+		options: send::Options<'_>,
+		deadline: Option<Instant>,
+	) -> Result<(), datagram::Error> {
+		let sent = {
+			let mut conn = self.shared.conn.borrow_mut();
+			let mut datagrams = conn.datagrams();
+			match deadline {
+				Some(deadline) => datagrams.send_by(data, options.to_quic(), deadline),
+				None => datagrams.send(data, options.to_quic()),
+			}
+		};
 		match sent {
 			Ok(()) => Ok(()),
 			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
@@ -644,6 +674,7 @@ impl Connection {
 			packets_received: stats.udp_rx.datagrams,
 			packets_lost: stats.path.lost_packets,
 			rtt: stats.path.rtt,
+			min_rtt: stats.path.min_rtt,
 			bandwidth: stats.path.bandwidth_estimate,
 		}
 	}
@@ -727,6 +758,7 @@ struct Stats {
 	packets_received: u64,
 	packets_lost: u64,
 	rtt: std::time::Duration,
+	min_rtt: std::time::Duration,
 	/// The congestion controller's bandwidth estimate in bytes per second.
 	bandwidth: Option<u64>,
 }
@@ -753,6 +785,10 @@ impl moq_net::transport::Metrics for Stats {
 
 	fn rtt(&self) -> Option<std::time::Duration> {
 		Some(self.rtt)
+	}
+
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		Some(self.min_rtt)
 	}
 
 	/// The congestion controller's bandwidth estimate, in bits per second.

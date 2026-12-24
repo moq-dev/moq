@@ -5,6 +5,7 @@ use std::task::{Poll, ready};
 use bytes::Bytes;
 
 use super::{Attached, CloseCode, Error, service};
+use crate::clock::Instant;
 use crate::transport::{
 	self, Address, CloseKind, Limits, LimitsError, Liveness, Metrics, ReceiveWindow, Wire,
 	poll::{BiStreams, SendOptions, SendStream, Session},
@@ -154,6 +155,18 @@ impl<S: Session> Session for Transport<S> {
 			return Err(self.ended());
 		}
 		(self.session().send_datagram(payload, options)).map_err(TransportError::Session)
+	}
+
+	fn send_datagram_by(
+		&self,
+		payload: Bytes,
+		options: SendOptions<'_, Group<S>>,
+		deadline: Instant,
+	) -> Result<(), Self::Error> {
+		if self.service.off() {
+			return Err(self.ended());
+		}
+		(self.session().send_datagram_by(payload, options, deadline)).map_err(TransportError::Session)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

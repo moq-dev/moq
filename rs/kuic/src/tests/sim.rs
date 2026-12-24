@@ -210,7 +210,7 @@ fn check(cases: impl Strategy<Value = Case>, property: impl Fn(&Outcome) -> Test
 }
 
 /// Runs `test` on the cases `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick
-fn sweep<S: Strategy>(cases: S, test: impl Fn(S::Value) -> TestCaseResult) {
+pub(super) fn sweep<S: Strategy>(cases: S, test: impl Fn(S::Value) -> TestCaseResult) {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let seed = setting("MOQ_QUIC_SEED", 0x6d6f71);
 	let count = setting("MOQ_QUIC_CASES", 64) as u32;

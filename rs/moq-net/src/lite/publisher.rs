@@ -1,7 +1,7 @@
 use crate::driver::Transport;
 use crate::path::Rejoin as _;
 use crate::transport::open::{Admit, Cursor};
-use crate::transport::poll::Session as _;
+use crate::transport::{Metrics as _, poll::Session as _};
 
 #[cfg(test)]
 use crate::SessionError;
@@ -2517,7 +2517,7 @@ enum SubscribeServe {
 	Datagrams {
 		consumer: datagram::Consumer,
 		id: u64,
-		priority: i8,
+		terms: DatagramTerms,
 		/// Set once the track's info is known.
 		send: Option<DatagramSend>,
 	},
@@ -2594,15 +2594,12 @@ impl Request for SubscribeServe {
 			}
 			Self::Run(run) => run.update(update),
 			Self::Datagrams {
-				consumer,
-				priority,
-				send,
-				..
+				consumer, terms, send, ..
 			} => {
-				*priority = update.priority;
-				consumer.set_priority(update.priority);
+				*terms = DatagramTerms::new(update.priority, update.max_delay);
+				consumer.set_priority(terms.priority);
 				if let Some(send) = send {
-					send.steer(update.priority);
+					send.steer(*terms);
 				}
 			}
 			// The track is over: nothing left to steer.
@@ -2714,6 +2711,7 @@ impl Request for SubscribeServe {
 					// messages broadcast new values to the run loop (so future groups inherit
 					// them) and the in-flight group machines (so they update via
 					// PriorityHandle::steer). Lite-07 ranges carry their own, by Range ID.
+					let terms = DatagramTerms::new(msg.priority, msg.max_delay);
 					let steerings = Steerings::new(shared.version, &msg.ranges);
 					let steer = steerings.steer(msg.priority, msg.order);
 					let steer_tx = kio::Producer::new(steer.clone());
@@ -2743,7 +2741,7 @@ impl Request for SubscribeServe {
 						.max(track.peek_largest().map(|largest| largest.group));
 					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, (steer_tx, steerings));
-					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
+					run.datagrams = LegacyDatagrams::join(legacy, msg.id, terms, timescale);
 					if let Some(update) = update {
 						run.update(update);
 					}
@@ -2795,13 +2793,13 @@ impl Request for SubscribeServe {
 				Self::Datagrams {
 					consumer,
 					id,
-					priority,
+					terms,
 					send,
 				} => {
 					if send.is_none() {
 						let info = ready!(consumer.poll_info(waiter))?;
 						let stats = consumer.delegate();
-						*send = Some(DatagramSend::new(shared, *id, info, *priority, stats));
+						*send = Some(DatagramSend::new(shared, *id, info, *terms, stats));
 					}
 					let send = send.as_mut().expect("set above");
 					return match ready!(consumer.poll_recv_wire(waiter))? {
@@ -3010,7 +3008,7 @@ impl Drop for DatagramHold {
 struct LegacyDatagrams {
 	demand: bool,
 	id: u64,
-	priority: i8,
+	terms: DatagramTerms,
 	/// The stream track's timescale, which TRACK_INFO declared for the subscription and so
 	/// stamps its datagrams too.
 	timescale: Option<crate::Timescale>,
@@ -3022,7 +3020,7 @@ enum DatagramPhase {
 	Waiting(datagram::Consumer),
 	Sending {
 		consumer: datagram::Consumer,
-		send: DatagramSend,
+		send: Box<DatagramSend>,
 	},
 	/// None will come, such as a name whose track ended or a key the wire cannot carry. The
 	/// track is released, so its demand goes, while the end of the keys sent stays for the
@@ -3031,22 +3029,27 @@ enum DatagramPhase {
 }
 
 impl LegacyDatagrams {
-	/// The datagram track of the name `legacy` serves, for subscription `id` at `priority`
+	/// The datagram track of the name `legacy` serves, for subscription `id` on `terms`
 	/// of a stream track with `timescale`, or `None` when the version has no fallback or
 	/// no datagram track is live. A relay holds one for each old-version stream track it
 	/// subscribes to, so this asks no handler: a request would subscribe to the name again.
 	/// The request's own ask joins only once answered, the track then being live.
-	fn join(legacy: Option<Box<Legacy>>, id: u64, priority: i8, timescale: Option<crate::Timescale>) -> Option<Self> {
+	fn join(
+		legacy: Option<Box<Legacy>>,
+		id: u64,
+		terms: DatagramTerms,
+		timescale: Option<crate::Timescale>,
+	) -> Option<Self> {
 		let legacy = legacy?;
 		let demand = legacy.broadcast.has_local_datagrams();
 		let mut consumer = legacy.live()?;
 		if demand {
-			consumer.set_priority(priority);
+			consumer.set_priority(terms.priority);
 		}
 		Some(Self {
 			demand,
 			id,
-			priority,
+			terms,
 			timescale,
 			phase: DatagramPhase::Waiting(consumer),
 		})
@@ -3063,16 +3066,16 @@ impl LegacyDatagrams {
 		DatagramEnd(sent).settle(stream_end)
 	}
 
-	/// Move the datagrams to the subscriber's new `priority`.
-	fn steer(&mut self, priority: i8) {
-		self.priority = priority;
+	/// Move the datagrams to the subscriber's new `terms`.
+	fn steer(&mut self, terms: DatagramTerms) {
+		self.terms = terms;
 		match &mut self.phase {
-			DatagramPhase::Waiting(consumer) if self.demand => consumer.set_priority(priority),
+			DatagramPhase::Waiting(consumer) if self.demand => consumer.set_priority(terms.priority),
 			DatagramPhase::Sending { consumer, send } => {
 				if self.demand {
-					consumer.set_priority(priority);
+					consumer.set_priority(terms.priority);
 				}
-				send.steer(priority);
+				send.steer(terms);
 			}
 			_ => {}
 		}
@@ -3095,7 +3098,7 @@ impl LegacyDatagrams {
 			let stats = consumer.delegate();
 			self.phase = DatagramPhase::Sending {
 				consumer,
-				send: DatagramSend::new(shared, self.id, info, self.priority, stats),
+				send: Box::new(DatagramSend::new(shared, self.id, info, self.terms, stats)),
 			};
 		}
 		self.poll_next(waiter)
@@ -3118,6 +3121,27 @@ impl LegacyDatagrams {
 	}
 }
 
+/// What a subscriber asks of the datagrams it is sent, which an update may change.
+#[derive(Clone, Copy)]
+struct DatagramTerms {
+	priority: i8,
+	/// How long a datagram may queue here before it is dropped, or `None` for as long as it
+	/// takes.
+	max_delay: Option<Duration>,
+}
+
+impl DatagramTerms {
+	/// The terms of a subscription whose groups may lag `max_delay` behind the newest. Zero asks
+	/// for the latest group alone, which says nothing of a datagram: a group is never late until
+	/// another follows it.
+	fn new(priority: i8, max_delay: Option<Duration>) -> Self {
+		Self {
+			priority,
+			max_delay: max_delay.filter(|max| !max.is_zero()),
+		}
+	}
+}
+
 /// Sends a datagram track's datagrams to one subscription, best-effort.
 struct DatagramSend {
 	session: Transport,
@@ -3130,6 +3154,11 @@ struct DatagramSend {
 	publisher: i8,
 	/// The subscription's send group, or `None` on a transport without groups.
 	group: Option<GroupOf<Transport>>,
+	/// See [`DatagramTerms::max_delay`].
+	max_delay: Option<Duration>,
+	/// How long the path itself takes, and when to measure it again, since a path may change.
+	/// Not for every datagram: the transport snapshots all it measures.
+	forward: Option<(Duration, crate::clock::Instant)>,
 	/// Counts each datagram the transport takes, under the session's current tier.
 	stats: crate::stats::Scope,
 	/// Lite-05/06: one past the highest sequence the transport took, which SUBSCRIBE_END must
@@ -3159,9 +3188,9 @@ impl DatagramEnd {
 }
 
 impl DatagramSend {
-	fn new(shared: &Shared, id: u64, info: datagram::Info, priority: i8, stats: crate::stats::Scope) -> Self {
+	fn new(shared: &Shared, id: u64, info: datagram::Info, terms: DatagramTerms, stats: crate::stats::Scope) -> Self {
 		let session = shared.session.clone();
-		let group = session.send_group(crate::priority::group(priority, info.priority));
+		let group = session.send_group(crate::priority::group(terms.priority, info.priority));
 		Self {
 			session,
 			id,
@@ -3171,21 +3200,39 @@ impl DatagramSend {
 			},
 			publisher: info.priority,
 			group,
+			max_delay: terms.max_delay,
+			forward: None,
 			stats,
 			end: 0,
 		}
 	}
 
-	/// Move the subscription to the subscriber's new `priority`.
-	fn steer(&mut self, priority: i8) {
+	/// Move the subscription to the subscriber's new `terms`, from its next datagram on.
+	fn steer(&mut self, terms: DatagramTerms) {
+		self.max_delay = terms.max_delay;
 		if let Some(group) = &mut self.group {
-			group.set_priority(crate::priority::group(priority, self.publisher));
+			group.set_priority(crate::priority::group(terms.priority, self.publisher));
 		}
+	}
+
+	/// When a datagram sent now is late at the subscriber: past its queueing allowance, on top
+	/// of the time the path itself takes, which no datagram beats.
+	fn deadline(&mut self) -> Option<crate::clock::Instant> {
+		let max_delay = self.max_delay?;
+		let now = kio::clock::now();
+		let (forward, _) = match self.forward {
+			Some(forward) if now < forward.1 => forward,
+			_ => *self.forward.insert((
+				self.session.metrics().min_rtt().unwrap_or_default() / 2,
+				now.saturating_add(Duration::from_secs(1)),
+			)),
+		};
+		now.checked_add(max_delay.checked_add(forward)?)
 	}
 
 	/// Send one datagram over a QUIC datagram, newest first within the subscription. It is
 	/// dropped, as a datagram may be anywhere, if its body doesn't fit the transport's
-	/// datagram size or the transport has no room for it now.
+	/// datagram size, the transport has no room for it now, or it queues there until late.
 	///
 	/// Fails on a key the version's varints cannot carry (2^62 and up before lite-07):
 	/// every datagram its source produces later is at least as far, so the subscription can
@@ -3210,11 +3257,16 @@ impl DatagramSend {
 			tracing::debug!(sequence, size = body.len(), max, "dropping oversized datagram");
 			return Ok(());
 		}
+		let deadline = self.deadline();
 		let options = SendOptions {
 			group: self.group.as_ref(),
 			priority: crate::priority::in_group(sequence, 0, Order::Descending),
 		};
-		if self.session.send_datagram(body, options).is_ok() {
+		let sent = match deadline {
+			Some(deadline) => self.session.send_datagram_by(body, options, deadline),
+			None => self.session.send_datagram(body, options),
+		};
+		if sent.is_ok() {
 			self.stats.meter().datagram(size as u64);
 			if !self.version.has_datagram_tracks() {
 				self.end = self.end.max(sequence.saturating_add(1));
@@ -3229,7 +3281,8 @@ impl DatagramSend {
 struct DatagramServe {
 	consumer: datagram::Consumer,
 	id: u64,
-	priority: i8,
+	/// Without a max delay, which a DATAGRAMS request has no field for.
+	terms: DatagramTerms,
 	/// Set once DATAGRAMS_INFO is buffered.
 	send: Option<DatagramSend>,
 }
@@ -3278,7 +3331,7 @@ impl Request for DatagramServe {
 		Ok(Self {
 			consumer,
 			id: msg.id,
-			priority: msg.priority,
+			terms: DatagramTerms::new(msg.priority, None),
 			send: None,
 		})
 	}
@@ -3290,10 +3343,10 @@ impl Request for DatagramServe {
 	}
 
 	fn update(&mut self, update: lite::DatagramsUpdate) {
-		self.priority = update.priority;
+		self.terms = DatagramTerms::new(update.priority, None);
 		self.consumer.set_priority(update.priority);
 		if let Some(send) = &mut self.send {
-			send.steer(update.priority);
+			send.steer(self.terms);
 		}
 	}
 
@@ -3309,7 +3362,7 @@ impl Request for DatagramServe {
 			writer.set_priority(crate::coding::TRACK_INFO_SEND_ORDER);
 			writer.buffer(&lite::DatagramsResponse::Info(info.into()))?;
 			let stats = self.consumer.delegate();
-			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
+			self.send = Some(DatagramSend::new(shared, self.id, info, self.terms, stats));
 		}
 		ready!(writer.poll_flush(waiter))?;
 		let send = self.send.as_mut().expect("set above");
@@ -3348,14 +3401,17 @@ impl SubscribeServe {
 		}
 	}
 
-	/// Serve `msg` from the name's datagram track, at the priority of its latest `update`.
+	/// Serve `msg` from the name's datagram track, on the terms of its latest `update`.
 	fn datagrams(mut consumer: datagram::Consumer, msg: &lite::Subscribe<'static>, update: Option<LiveUpdate>) -> Self {
-		let priority = update.map_or(msg.priority, |update| update.priority);
-		consumer.set_priority(priority);
+		let terms = match update {
+			Some(update) => DatagramTerms::new(update.priority, update.max_delay),
+			None => DatagramTerms::new(msg.priority, msg.max_delay),
+		};
+		consumer.set_priority(terms.priority);
 		Self::Datagrams {
 			consumer,
 			id: msg.id,
-			priority,
+			terms,
 			send: None,
 		}
 	}
@@ -4641,7 +4697,7 @@ enum Answer {
 
 /// A lite-05/06 subscription's one SUBSCRIBE_START.
 #[cfg_attr(
-	not(any(target_arch = "wasm32", feature = "unsafe")),
+	not(target_arch = "wasm32"),
 	expect(
 		clippy::large_enum_variant,
 		reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
@@ -5205,7 +5261,7 @@ impl TrackRun {
 	/// tearing it down. Lite-07 keeps every subscription open until the subscriber FINs.
 	fn update(&mut self, upd: LiveUpdate) {
 		if let Some(datagrams) = &mut self.datagrams {
-			datagrams.steer(upd.priority);
+			datagrams.steer(DatagramTerms::new(upd.priority, upd.max_delay));
 		}
 		// The update moves the cursor and the bounds the track side judges against, which
 		// notifies nothing it parked on.
@@ -7830,6 +7886,9 @@ struct GroupServe {
 	budget: kio::coop::Budget,
 	/// Bills the group's payload as each stream delivers it.
 	meter: crate::stats::Meter,
+	/// How long its stream takes to reach the subscriber, by the session's fastest round trip:
+	/// a successor starts the group's age that much later there than here.
+	forward: Duration,
 }
 
 enum GroupState {
@@ -7910,7 +7969,14 @@ impl GroupServe {
 			batch_pos: 0,
 			budget: kio::coop::Budget::new(32),
 			meter,
+			forward: Duration::ZERO,
 		}
+	}
+
+	/// When the subscriber gives the group up, so the transport stops sending what would arrive
+	/// later, as the group's cursor last judged it.
+	fn deadline(&self) -> Option<crate::clock::Instant> {
+		self.group.lapses()?.checked_add(self.forward)
 	}
 
 	/// Follow both the subscription and this stream's own policy frontier.
@@ -8039,6 +8105,7 @@ impl GroupServe {
 			}
 		};
 		self.settle_open(true);
+		self.forward = session.metrics().min_rtt().unwrap_or_default() / 2;
 		let mut writer = Writer::new(stream, self.ctx.version);
 		writer.bill(self.meter.clone());
 
@@ -8077,10 +8144,12 @@ impl GroupServe {
 		let res = self.poll_serving(waiter);
 		// Parked, perhaps right after writing a frame: an acknowledgement then wakes this to
 		// bill it, rather than the next frame or the stream's end.
+		let deadline = self.deadline();
 		if res.is_pending()
 			&& let GroupState::Serve { writer, .. } = &mut self.state
 		{
 			writer.poll_settle(waiter);
+			writer.expire_at(deadline);
 		}
 		res
 	}
@@ -8423,11 +8492,17 @@ impl GroupServe {
 					}
 				}
 				GroupState::Closed { writer, .. } => {
-					let res = match writer.poll_closed(waiter) {
+					let closed = writer.poll_closed(waiter);
+					let expired = closed.is_pending() && self.group.poll_expired(waiter);
+					let deadline = self.group.lapses().and_then(|at| at.checked_add(self.forward));
+					let res = match closed {
 						Poll::Ready(res) => res,
+						// A transport that takes the deadline frees stale bytes itself, and only
+						// what it would have to send again: what is in flight may yet arrive.
+						Poll::Pending if writer.expire_at(deadline) => return Poll::Pending,
 						// Free stale bytes from the send window, including any GROUP_END.
 						// A bare FIN holds no bytes, and resetting it can turn clean EOF into loss.
-						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
+						Poll::Pending if expired && !writer.acknowledged() => {
 							let GroupState::Closed { mut writer, ended } =
 								std::mem::replace(&mut self.state, GroupState::Done)
 							else {
@@ -8471,7 +8546,7 @@ impl kio::Task for Box<GroupServe> {
 }
 
 /// Lite-07: whether a Group Stream on `writer`, failing now, still accounts for its group.
-/// A reset of this side's delivers the header once the transport took it ([held](Writer::held)),
+/// A reset of this side's, its transport's at the group's deadline included, delivers the header once the transport took it ([held](Writer::held)),
 /// which does. Only a [reliable reset](GroupContext::reliable_reset) holds it: a plain one lets
 /// the peer discard a header it has not read. A STOP_SENDING owes a drop only when it evicted
 /// the stream before the peer acknowledged the header, since the subscriber may never have read
@@ -8481,7 +8556,7 @@ fn accounts(version: Version, writer: &mut Writer<crate::transport::boxed::SendS
 		return false;
 	}
 	match writer.poll_closed(&kio::Waiter::noop()) {
-		Poll::Ready(Err(err)) if !writer.preempted() => {
+		Poll::Ready(Err(err)) if !writer.preempted() && !writer.given_up() => {
 			StreamError::from(&err) != StreamError::Evicted || writer.held_acked()
 		}
 		_ => writer.held(),
@@ -8492,6 +8567,10 @@ impl GroupServe {
 	/// Leave the machine failed, `Accounted` when the stream on `writer`, failing now, still
 	/// accounts for its group.
 	fn settle_reset(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>, ended: Option<u64>) {
+		if writer.given_up() {
+			// The transport went first, so judge the group too: a drop names the budget it is under.
+			self.group.poll_expired(&kio::Waiter::noop());
+		}
 		self.state = match accounts(self.ctx.version, writer) {
 			true => GroupState::Accounted,
 			false => GroupState::Done,

@@ -47,6 +47,7 @@ mod address_discovery;
 mod admission;
 pub(crate) mod allocation;
 mod characterize;
+pub(crate) mod deadline;
 mod endpoint_paths;
 mod initial_rtt;
 mod keep_alive;

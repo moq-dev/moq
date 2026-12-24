@@ -192,6 +192,23 @@ impl poll::Session for Session {
 		Ok(())
 	}
 
+	fn send_datagram_by(
+		&self,
+		payload: Bytes,
+		send: poll::SendOptions<'_, SendGroup>,
+		deadline: kio::clock::Instant,
+	) -> Result<(), SessionError> {
+		match &self.0 {
+			Kind::Quic(session) => {
+				poll::Session::send_datagram_by(session, payload, options(send, SendGroup::quic), deadline)?
+			}
+			Kind::Qmux(session) => {
+				poll::Session::send_datagram_by(session, payload, options(send, SendGroup::qmux), deadline)?
+			}
+		}
+		Ok(())
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, SessionError>> {
 		each!(Kind, &self.0, session => poll::Session::poll_recv_datagram(session, waiter).map_err(SessionError::from))
 	}
@@ -283,6 +300,10 @@ impl<A: Metrics, B: Metrics> Metrics for Measured<A, B> {
 		each!(Self, self, metrics => metrics.rtt())
 	}
 
+	fn min_rtt(&self) -> Option<std::time::Duration> {
+		each!(Self, self, metrics => metrics.min_rtt())
+	}
+
 	fn estimated_send_rate(&self) -> Option<kixel_net::Rate> {
 		each!(Self, self, metrics => metrics.estimated_send_rate())
 	}
@@ -319,6 +340,34 @@ pub struct Offset(OffsetKind);
 enum OffsetKind {
 	Quic(<web::send::Stream as poll::SendStream>::Offset),
 	Qmux(<qmux::SendStream as poll::SendStream>::Offset),
+}
+
+impl OffsetKind {
+	fn quic(&self) -> Option<&<web::send::Stream as poll::SendStream>::Offset> {
+		match self {
+			Self::Quic(offset) => Some(offset),
+			Self::Qmux(_) => None,
+		}
+	}
+
+	fn qmux(&self) -> Option<&<qmux::SendStream as poll::SendStream>::Offset> {
+		match self {
+			Self::Quic(_) => None,
+			Self::Qmux(offset) => Some(offset),
+		}
+	}
+}
+
+/// `deadline` for one of the transports, whose offsets `offset` picks.
+fn own<'a, O>(
+	deadline: Option<poll::Deadline<'a, Offset>>,
+	offset: impl FnOnce(&'a OffsetKind) -> Option<&'a O>,
+) -> Option<poll::Deadline<'a, O>> {
+	deadline.map(|erased| {
+		let mut deadline = poll::Deadline::new(erased.at, erased.code);
+		deadline.offset = erased.offset.and_then(|at| offset(&at.0));
+		deadline
+	})
 }
 
 /// Run `$body` with a stream and an offset it minted, or `$other` for another transport's.
@@ -396,6 +445,13 @@ impl poll::SendStream for SendStream {
 
 	fn reset_at(&mut self, offset: &Offset, code: u32) {
 		at!(&mut self.0, &offset.0, (stream, offset) => poll::SendStream::reset_at(stream, offset, code), ())
+	}
+
+	fn set_deadline(&mut self, deadline: Option<poll::Deadline<'_, Offset>>) -> bool {
+		match &mut self.0 {
+			SendKind::Quic(stream) => poll::SendStream::set_deadline(stream, own(deadline, OffsetKind::quic)),
+			SendKind::Qmux(stream) => poll::SendStream::set_deadline(stream, own(deadline, OffsetKind::qmux)),
+		}
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), SessionError>> {

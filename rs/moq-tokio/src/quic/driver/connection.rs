@@ -565,9 +565,39 @@ impl Connection {
 	/// # Panics
 	/// - when `options.group` belongs to another connection
 	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
+		self.queue_datagram(data, options, None)
+	}
+
+	/// Transmit `data` as [`send_datagram()`](Self::send_datagram) does, dropping it unsent once it
+	/// can't reach the peer by `deadline`
+	///
+	/// See [`kuic::connection::Datagrams::send_by`].
+	///
+	/// # Panics
+	/// - when `options.group` belongs to another connection
+	pub fn send_datagram_by(
+		&self,
+		data: impl Buf,
+		options: send::Options<'_>,
+		deadline: Instant,
+	) -> Result<(), datagram::Error> {
+		self.queue_datagram(data, options, Some(deadline))
+	}
+
+	fn queue_datagram(
+		&self,
+		data: impl Buf,
+		options: send::Options<'_>,
+		deadline: Option<Instant>,
+	) -> Result<(), datagram::Error> {
 		let options = options.to_quic(&self.0.0);
 		let conn = &mut *self.0.state.lock();
-		match conn.inner.datagrams().send(data, options) {
+		let mut datagrams = conn.inner.datagrams();
+		let sent = match deadline {
+			Some(deadline) => datagrams.send_by(data, options, deadline),
+			None => datagrams.send(data, options),
+		};
+		match sent {
 			Ok(()) => Ok(()),
 			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
 			Err(kuic::datagram::Error::Unsupported) => Err(datagram::Error::Unsupported),

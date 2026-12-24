@@ -28,6 +28,10 @@ const PAYLOAD: usize = 1000;
 /// How long each cell publishes.
 const RUN: Duration = Duration::from_secs(8);
 
+/// How long a datagram may take before it is late: twice the bottleneck's queue, so only one
+/// that waited in the sender is.
+const MAX_DELAY: Duration = Duration::from_millis(500);
+
 /// A bottleneck below the offered bitrate, behind a deep but finite queue that drops what
 /// overflows it. No random loss: every drop is congestion.
 fn bufferbloat() -> moq_shaper::Profile {
@@ -53,6 +57,8 @@ struct Cell {
 	name: &'static str,
 	/// Time between datagrams.
 	interval: Duration,
+	/// Whether the viewers ask for [`MAX_DELAY`].
+	bounded: bool,
 }
 
 /// A datagram's payload: its index, then a fill derived from it, so a crossed, truncated
@@ -79,12 +85,15 @@ struct Viewer {
 	name: &'static str,
 	datagrams: moq_net::datagram::Consumer,
 	conn: driver::connection::Connection,
+	/// Held for its max delay, which moq-lite-06 carries on the subscription the name's
+	/// datagrams share.
+	_stream: Option<moq_net::track::Subscriber>,
 	_session: moq_net::Session,
 	_endpoint: driver::endpoint::Endpoint,
 }
 
 impl Viewer {
-	async fn connect(name: &'static str, version: moq_net::Version, addr: std::net::SocketAddr) -> Self {
+	async fn connect(name: &'static str, version: moq_net::Version, addr: std::net::SocketAddr, bounded: bool) -> Self {
 		let (endpoint, conn) = dial(version, addr, Default::default()).await;
 
 		let origin = moq_tokio::origin::spawn();
@@ -103,6 +112,23 @@ impl Viewer {
 			.expect("resolve timeout")
 			.expect("broadcast resolves")
 			.unwrap();
+		let stream = match bounded {
+			true => {
+				let range = moq_net::track::Range::from(moq_net::track::Start::Live {
+					min: None,
+					max: Some(MAX_DELAY),
+				});
+				let subscription = moq_net::track::Subscription::default().with_ranges([range]);
+				let track = broadcast.track("audio").expect("stream track");
+				Some(
+					kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
+						.await
+						.expect("subscribe timeout")
+						.expect("subscribe"),
+				)
+			}
+			false => None,
+		};
 		let datagrams = broadcast.datagrams("audio").expect("datagram track");
 		// Answered once the publisher's session reads the track, so what it sends next arrives.
 		kio::clock::timeout(TIMEOUT, datagrams.info())
@@ -113,6 +139,7 @@ impl Viewer {
 			name,
 			datagrams,
 			conn,
+			_stream: stream,
 			_session: session,
 			_endpoint: endpoint,
 		}
@@ -151,6 +178,8 @@ impl Viewer {
 /// What one viewer got of `offered` datagrams sent at `sent`.
 struct Report {
 	received: usize,
+	/// Datagrams offered that did not arrive within [`MAX_DELAY`], lost ones included.
+	late: usize,
 	/// Arrivals with a lower index than one already received.
 	reordered: usize,
 	/// QUIC DATAGRAM frames the viewer's connection received.
@@ -178,6 +207,7 @@ impl Report {
 		latency.sort();
 		Self {
 			received: arrivals.len(),
+			late: sent.len() - latency.partition_point(|latency| *latency <= MAX_DELAY),
 			reordered,
 			frames: viewer.conn.stats().frame_rx.datagram,
 			latency,
@@ -201,6 +231,10 @@ async fn measure(version: &str, cell: Cell) {
 		.route("room", moq_net::origin::RouteOptions::hidden())
 		.expect("broadcast");
 	let mut datagrams = broadcast.broadcast().create_datagrams("audio", timed()).unwrap();
+	let _stream = cell.bounded.then(|| {
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		broadcast.broadcast().create_track("audio", info).unwrap()
+	});
 	broadcast.announce().expect("announce");
 
 	let mut config = moq_tokio::listen::Config::default();
@@ -234,8 +268,8 @@ async fn measure(version: &str, cell: Cell) {
 	});
 
 	let viewers = [
-		Viewer::connect("loopback", version, server_addr).await,
-		Viewer::connect("bufferbloat", version, shaper.addr()).await,
+		Viewer::connect("loopback", version, server_addr, cell.bounded).await,
+		Viewer::connect("bufferbloat", version, shaper.addr(), cell.bounded).await,
 	];
 
 	let done = Arc::new(tokio::sync::Notify::new());
@@ -274,10 +308,12 @@ async fn measure(version: &str, cell: Cell) {
 			0
 		};
 		println!(
-			"{version},{},{},{offered},{},{overflowed},{},{},{:.1},{:.1},{:.1}",
+			"{version},{},{},{offered},{},{},{},{overflowed},{},{},{:.1},{:.1},{:.1}",
 			cell.name,
 			viewer.name,
 			offered as usize - report.received,
+			report.late,
+			offered.saturating_sub(report.frames + overflowed),
 			report.frames as i64 - report.received as i64,
 			report.reordered,
 			report.percentile(50),
@@ -296,15 +332,17 @@ async fn measure(version: &str, cell: Cell) {
 }
 
 /// Datagram delivery to a loopback viewer and a bufferbloated one, below and above the
-/// bottleneck's rate. Reports per viewer the datagrams offered and lost, those the
-/// bottleneck's full queue dropped (UDP packets, so approximate), QUIC DATAGRAM frames
-/// received that delivered no datagram (padding, or ones the session discarded),
+/// bottleneck's rate. Reports per viewer the datagrams offered and lost, those that did not
+/// arrive within [`MAX_DELAY`], those that never left the sender (so approximate as the next),
+/// those the bottleneck's full queue dropped (UDP packets, so approximate), QUIC DATAGRAM
+/// frames received that delivered no datagram (padding, or ones the session discarded),
 /// reordered arrivals, and append-to-receive latency percentiles. Only `offered` is a
 /// workload dimension; the counts are `_packets` columns, all smaller-is-better, so the
-/// nightly benchmark table records them as measurements (see bench/README.md). Nothing on the
-/// path expires a datagram by age: what the sender's QUIC datagram buffer holds waits
-/// there until it is sent or displaced. Fails if a datagram arrives twice or corrupted, or
-/// if the loopback viewer loses any. Run by nightly.
+/// nightly benchmark table records them as measurements (see bench/README.md). What the
+/// sender's QUIC datagram buffer holds waits there until it is sent or displaced, or in a
+/// `_max_delay` cell until it would arrive late. Only moq-lite-05 and 06 let a datagram's
+/// subscription ask for that. Fails if a datagram arrives twice or corrupted, or if the
+/// loopback viewer loses any. Run by nightly.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "release benchmark, run by nightly"]
 async fn benchmark_datagram_delivery() {
@@ -313,19 +351,29 @@ async fn benchmark_datagram_delivery() {
 		Cell {
 			name: "under",
 			interval: Duration::from_millis(8),
+			bounded: false,
 		},
 		// 4 Mbit/s of payload: twice the bottleneck.
 		Cell {
 			name: "over",
 			interval: Duration::from_millis(2),
+			bounded: false,
 		},
 	];
+	let bounded = [("under_max_delay", cells[0]), ("over_max_delay", cells[1])].map(|(name, cell)| Cell {
+		name,
+		bounded: true,
+		..cell
+	});
 	println!(
-		"version,cell,viewer,offered,lost_packets,overflowed_packets,undelivered_frame_packets,reordered_packets,p50_ms,p99_ms,max_ms"
+		"version,cell,viewer,offered,lost_packets,late_packets,unsent_packets,overflowed_packets,undelivered_frame_packets,reordered_packets,p50_ms,p99_ms,max_ms"
 	);
 	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		for cell in cells {
 			measure(version, cell).await;
 		}
+	}
+	for cell in bounded {
+		measure("moq-lite-06", cell).await;
 	}
 }

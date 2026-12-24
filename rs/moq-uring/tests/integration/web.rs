@@ -1093,6 +1093,85 @@ fn a_reset_stream_keeps_its_header() {
 	client.join().expect("client thread");
 }
 
+/// What can't arrive by its deadline isn't sent: a stream is reset with the deadline's code, still
+/// after its WebTransport header, and a datagram is dropped.
+#[test]
+fn a_deadline_gives_up_what_would_be_late() {
+	use moq_net::transport::poll::Deadline;
+	let Some(mut worker) = worker("web") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+	let endpoint = h3_endpoint(&handle, &certs);
+	let addr = endpoint.local_addr();
+
+	let client = tokio_client(format!("https://{addr}/"), |session| {
+		Box::pin(async move {
+			for _ in 0..2 {
+				let mut recv = session.accept_uni().await.expect("accept_uni");
+				let err = recv.read_chunk(usize::MAX).await.expect_err("the server gave it up");
+				assert!(
+					matches!(err, moq_tokio::quic::web::recv::Error::Reset(7)),
+					"got {err:?}"
+				);
+			}
+			let datagram = session.recv_datagram().await.expect("recv_datagram");
+			assert_eq!(datagram, "on time");
+			session.close(CLOSE_CODE, CLOSE_REASON);
+			session.closed().await;
+		})
+	});
+
+	worker
+		.block_on(async move {
+			let conn = endpoint.accept().await.expect("accept");
+			let request = quic::web::Request::accept(conn).await.expect("handshake");
+			let session = request
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(PROTO))
+				.await
+				.expect("respond");
+
+			// Set ahead of the header, then behind it in the same turn, before either is sent.
+			for written in [false, true] {
+				let mut send = kio::wait(|waiter| session.poll_open_uni(waiter, Default::default()))
+					.await
+					.expect("open_uni");
+				let write = |send: &mut quic::web::send::Stream| {
+					let written = send.poll_write(&kio::Waiter::noop(), PAYLOAD);
+					assert!(matches!(written, Poll::Ready(Ok(_))), "{written:?}");
+				};
+				if written {
+					write(&mut send);
+				}
+				// Already here, so nothing arrives by then.
+				assert!(send.set_deadline(Some(Deadline::new(kio::clock::now(), 7))));
+				if !written {
+					write(&mut send);
+				}
+				let closed = within(
+					&handle,
+					"the deadline's stop",
+					kio::wait(|waiter| moq_net::transport::poll::SendStream::poll_closed(&send, waiter)),
+				)
+				.await;
+				assert!(matches!(closed, Err(quic::web::send::Error::Stopped(7))), "{closed:?}");
+			}
+
+			let now = kio::clock::now();
+			let later = now.saturating_add(std::time::Duration::from_secs(60));
+			for (payload, deadline) in [("late", now), ("on time", later)] {
+				session
+					.send_datagram_by(payload.as_bytes(), Default::default(), deadline)
+					.expect("send_datagram_by");
+			}
+			kio::wait(|waiter| session.poll_closed(waiter)).await;
+			assert_eq!(session.stats().deadline.datagrams, 1);
+			assert_eq!(session.stats().deadline.streams, 2);
+		})
+		.expect("worker");
+
+	client.join().expect("client thread");
+}
+
 /// A stream reset before its header fits the connection's credit carried nothing, so it
 /// goes out as a plain reset the peer drops unseen, and the next stream arrives intact.
 #[test]

@@ -1717,7 +1717,7 @@ impl Consumer {
 			Resume::Route(routed) => Some(&routed.recover),
 			_ => None,
 		};
-		if expiry.policy.is_expired(recover, waiter).is_none() {
+		if expiry.policy.judge(recover, waiter).stale().is_none() {
 			return false;
 		}
 

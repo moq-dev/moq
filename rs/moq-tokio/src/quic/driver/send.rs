@@ -13,7 +13,7 @@ use kuic::connection::Error as ConnectionError;
 use thiserror::Error;
 
 use crate::quic::driver::{
-	VarInt,
+	Instant, VarInt,
 	connection::{ConnectionInner, ConnectionRef},
 	stream,
 };
@@ -171,6 +171,16 @@ impl Stream {
 		self.half.reset(Some(offset), error_code);
 	}
 
+	/// Set when the stream is given up, or with `None` never, which is how it starts
+	///
+	/// See [`kuic::send::Stream::set_deadline`]. Does nothing once the stream was reset.
+	///
+	/// # Panics
+	/// - when [`Deadline::offset`] came from another stream
+	pub fn set_deadline(&mut self, deadline: Option<Deadline>) {
+		self.half.set_deadline(deadline);
+	}
+
 	/// The offset just past the data written so far
 	pub fn offset(&self) -> Offset {
 		self.half.offset()
@@ -275,6 +285,14 @@ impl Finished {
 	/// The priority of the send stream
 	pub fn priority(&self) -> i64 {
 		self.half.priority()
+	}
+
+	/// Set when the rest of its data is given up. See [`Stream::set_deadline()`].
+	///
+	/// # Panics
+	/// - when [`Deadline::offset`] came from another stream
+	pub fn set_deadline(&mut self, deadline: Option<Deadline>) {
+		self.half.set_deadline(deadline);
 	}
 
 	/// The offset just past the data written. See [`Stream::offset()`].
@@ -412,6 +430,18 @@ impl Half {
 		if reset.is_ok() {
 			let _ = self.stream.reset.set(stopped);
 		}
+	}
+
+	fn set_deadline(&mut self, deadline: Option<Deadline>) {
+		let deadline = deadline.map(|deadline| {
+			if let Some(offset) = &deadline.offset {
+				self.own(offset);
+			}
+			deadline.to_quic()
+		});
+		let mut conn = self.stream.conn.state.lock();
+		// Fails harmlessly once the stream was reset, with nothing left to give up.
+		let _ = conn.inner.send_stream(self.stream.id).set_deadline(deadline);
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -584,6 +614,32 @@ pub struct Offset {
 impl From<Offset> for u64 {
 	fn from(offset: Offset) -> Self {
 		offset.inner.into()
+	}
+}
+
+/// When an outgoing stream is given up, and the reset that does so; see [`Stream::set_deadline`]
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Deadline {
+	/// When data stops being worth anything to the peer: what would arrive later is not sent
+	pub at: Instant,
+	/// The code of the reset, which the writer also sees the stream stopped with
+	pub code: VarInt,
+	/// The end of the prefix the reset still delivers, as [`Stream::reset_at`] does, or `None` to
+	/// keep nothing
+	pub offset: Option<Offset>,
+}
+
+impl Deadline {
+	/// Give the stream up once its data can't arrive by `at`, resetting it with `code`
+	pub fn new(at: Instant, code: VarInt) -> Self {
+		Self { at, code, offset: None }
+	}
+
+	fn to_quic(self) -> kuic::send::Deadline {
+		let mut deadline = kuic::send::Deadline::new(self.at, self.code);
+		deadline.offset = self.offset.map(|offset| offset.inner);
+		deadline
 	}
 }
 

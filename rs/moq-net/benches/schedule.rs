@@ -478,7 +478,7 @@ fn datagrams(groups: usize, datagrams: usize) -> (Schedule<u64, ()>, Vec<usize>)
 	let budget = groups * datagrams * PACKET;
 	for seq in 0..datagrams {
 		for &group in &ids {
-			assert!(schedule.push_datagram(Some(group), seq as i64, (), PACKET, budget));
+			assert!(schedule.push_datagram(Some(group), seq as i64, (), PACKET, None, budget));
 		}
 	}
 	(schedule, ids)
@@ -509,7 +509,7 @@ fn datagram_evict_groups(evict: &mut Evict) {
 	// Round robin, so every group keeps its share of the budget.
 	evict
 		.schedule
-		.push_datagram(Some(evict.ids[evict.next]), evict.seq, (), PACKET, evict.budget);
+		.push_datagram(Some(evict.ids[evict.next]), evict.seq, (), PACKET, None, evict.budget);
 	evict.next = (evict.next + 1) % evict.ids.len();
 	evict.seq += 1;
 }
@@ -525,7 +525,7 @@ fn datagram_send((schedule, seq): &mut (Schedule<u64, ()>, i64)) {
 		unreachable!("only datagrams are queued");
 	};
 	schedule.sent_datagram(at);
-	schedule.push_datagram(at, *seq, (), PACKET, usize::MAX);
+	schedule.push_datagram(at, *seq, (), PACKET, None, usize::MAX);
 	*seq += 1;
 }
 

@@ -74,6 +74,15 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.send_datagram(payload, unwrap(options))
 	}
 
+	fn send_datagram_by(
+		&self,
+		payload: Bytes,
+		options: poll::SendOptions<'_, Local<<S::SendStream as poll::SendStream>::Group>>,
+		deadline: kio::clock::Instant,
+	) -> Result<(), Self::Error> {
+		self.0.send_datagram_by(payload, unwrap(options), deadline)
+	}
+
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {
 		self.0.poll_recv_datagram(waiter)
 	}
@@ -190,6 +199,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 
 	fn reset_at(&mut self, offset: &Self::Offset, code: u32) {
 		self.0.reset_at(offset, code)
+	}
+
+	fn set_deadline(&mut self, deadline: Option<poll::Deadline<'_, Self::Offset>>) -> bool {
+		self.0.set_deadline(deadline)
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {

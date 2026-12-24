@@ -5030,6 +5030,7 @@ impl Handle {
 			stats: stats::Meter::default(),
 			expiry: None,
 			expired: false,
+			lapses: None,
 			lapse: Lapse::Off,
 			adopted: false,
 			carry: None,
@@ -5386,6 +5387,8 @@ pub struct Consumer {
 	// hands it out, while its reader is waiting for the first or next frame.
 	expiry: Option<Arc<dyn Expiry>>,
 	expired: bool,
+	// When time alone gives the group up, as last judged, or once it is given up, when it was.
+	lapses: Option<crate::clock::Instant>,
 	// Whether the budget giving up on the read under way waits for it to try another copy
 	// first; see [`Lapse`].
 	lapse: Lapse,
@@ -5501,6 +5504,27 @@ pub(super) struct Delivery {
 	stale_under: std::sync::OnceLock<std::time::Duration>,
 }
 
+/// Whether a group is stale: one its successor superseded longer ago, by the wall clock or the
+/// media's, than its reader's budget allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict<T = std::time::Duration> {
+	/// Not yet, and time alone makes it so at the instant, `None` while nothing superseded it.
+	Fresh(Option<crate::clock::Instant>),
+	/// By this reason: for a reader, the budget it is judged under, `Duration::MAX` for the
+	/// publisher's max age.
+	Stale(T),
+}
+
+impl<T> Verdict<T> {
+	/// Why it is stale, or `None` while it is not.
+	pub(super) fn stale(self) -> Option<T> {
+		match self {
+			Self::Fresh(_) => None,
+			Self::Stale(why) => Some(why),
+		}
+	}
+}
+
 /// Subscriber-specific policy for a group after it was handed out: when it expires, and
 /// the track demand its readers hold until they read its end.
 ///
@@ -5510,16 +5534,14 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 	/// A reader read the group's end, so it no longer keeps the track wanted.
 	fn ended(&self) {}
 
-	/// The budget the group was judged stale under, `Duration::MAX` for the publisher's max
-	/// age, or `None` while it is not stale, registering `waiter` for anything that could
-	/// change the answer while the group remains live.
+	/// Whether the group is stale, registering `waiter` for anything that could change the
+	/// answer while the group remains live.
 	/// A logical reader's `recover` supplies its current budget after the original copy is
 	/// gone, asked only once a verdict needs it.
-	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
-	-> Option<std::time::Duration>;
+	fn judge(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter) -> Verdict;
 
 	/// Whether the group has aged past `budget`, held to the publisher's max age, as
-	/// [`Self::is_expired`] judges its own, registering `waiter` for anything that could change
+	/// [`Self::judge`] judges its own, registering `waiter` for anything that could change
 	/// the answer while it has not.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn aged(&self, budget: std::time::Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
@@ -5640,6 +5662,7 @@ impl Clone for Consumer {
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
+			lapses: self.lapses,
 			lapse: Lapse::Off,
 			adopted: self.adopted,
 			carry: self.carry.as_deref().cloned().map(SendBox::new),
@@ -6166,12 +6189,12 @@ impl Consumer {
 						&& self
 							.expiry
 							.as_ref()
-							.is_some_and(|e| e.is_expired(self.recover(), waiter).is_some()) =>
+							.is_some_and(|e| e.judge(self.recover(), waiter).stale().is_some()) =>
 				{
 					if !closed {
 						// Named by the budget that judged it, as `poll_expiry` records it.
 						let budget =
-							(self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter));
+							(self.expiry.as_ref()).and_then(|expiry| expiry.judge(self.recover(), waiter).stale());
 						if let Some(budget) = budget {
 							let _ = self.delivery.stale_under.set(budget);
 						}
@@ -6271,8 +6294,15 @@ impl Consumer {
 	fn poll_expiry(&mut self, waiter: &kio::Waiter, held: bool) -> bool {
 		if !self.expired
 			&& (held || self.expiry_pending())
-			&& let Some(budget) = (self.expiry.as_ref()).and_then(|expiry| expiry.is_expired(self.recover(), waiter))
+			&& let Some(expiry) = &self.expiry
 		{
+			let budget = match expiry.judge(self.recover(), waiter) {
+				Verdict::Fresh(lapses) => {
+					self.lapses = lapses;
+					return false;
+				}
+				Verdict::Stale(budget) => budget,
+			};
 			// A read stalled on an ended track's serving copy tries another copy first, in
 			// the same poll (see `poll_resumed`); it goes stale only if none gives it progress.
 			if self.lapse == Lapse::Armed && self.recover().is_some_and(|recover| recover.stalls_ended()) {
@@ -6280,6 +6310,8 @@ impl Consumer {
 				return false;
 			}
 			self.expired = true;
+			let now = super::clock::now();
+			self.lapses = Some(self.lapses.map_or(now, |at| at.min(now)));
 			let _ = self.delivery.stale_under.set(budget);
 			// Another read, such as `poll_expired`, may judge a frame read parked before it.
 			Idle::disarm(&mut self.idle);
@@ -6327,6 +6359,13 @@ impl Consumer {
 		self.set_ride((skip > 0).then(|| Ride::aboard(false, skip)));
 		self.adopt_copy(replacement.group);
 		self.adopted = true;
+	}
+
+	/// When time alone gives the group up, as a parked read or [`Self::poll_expired`] last judged
+	/// it, or when it was given up; `None` while nothing superseded it.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn lapses(&self) -> Option<crate::clock::Instant> {
+		self.lapses
 	}
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max

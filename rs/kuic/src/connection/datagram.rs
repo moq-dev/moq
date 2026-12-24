@@ -10,7 +10,7 @@ use super::{Error as ConnectionError, StreamsState, paths::PathData, send, space
 #[cfg(any(test, feature = "_fuzz"))]
 use crate::frame::FrameStruct;
 use crate::{
-	MAX_CID_SIZE,
+	Instant, MAX_CID_SIZE,
 	cid_queue::CidQueue,
 	frame::{Datagram, OutgoingDatagram},
 	transport,
@@ -53,6 +53,23 @@ impl Datagrams<'_> {
 	/// # Panics
 	/// - when `options.group` was opened on another connection
 	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), Error> {
+		self.queue(data, options, None)
+	}
+
+	/// Queue an unreliable datagram as [`send`](Self::send) does, dropped unsent once it can't
+	/// reach the peer by `deadline`
+	///
+	/// Arrival is estimated as for a stream's [`Deadline`](crate::send::Deadline), before each
+	/// packet is built, and [`DeadlineStats::datagrams`](crate::connection::DeadlineStats::datagrams)
+	/// counts those dropped.
+	///
+	/// # Panics
+	/// - when `options.group` was opened on another connection
+	pub fn send_by(&mut self, data: impl Buf, options: send::Options<'_>, deadline: Instant) -> Result<(), Error> {
+		self.queue(data, options, Some(deadline))
+	}
+
+	fn queue(&mut self, data: impl Buf, options: send::Options<'_>, deadline: Option<Instant>) -> Result<(), Error> {
 		if self.streams.waits.lost().is_some() {
 			return Err(Error::ConnectionLost);
 		}
@@ -64,7 +81,7 @@ impl Datagrams<'_> {
 			return Err(Error::TooLarge);
 		}
 		let datagram = OutgoingDatagram::new(data);
-		if !self.streams.queue_datagram(datagram, options, budget) {
+		if !self.streams.queue_datagram(datagram, options, deadline, budget) {
 			trace!("dropping outgoing datagram");
 		}
 		Ok(())

@@ -693,6 +693,11 @@ impl Connection {
 			self.ping_request = false;
 		}
 
+		// The record goes to a reliable transport that keeps its own queue, so it is sent as of now
+		if self.streams.has_deadlines() {
+			self.streams.expire(now, &mut self.pending);
+		}
+
 		let mut written = ThinRetransmits::default();
 		self.streams
 			.write_control_frames(buf, &mut self.pending, &mut written, &mut self.stats, budget);
@@ -1066,7 +1071,7 @@ impl Datagrams<'_> {
 			return Err(datagram::Error::TooLarge);
 		}
 		let datagram = OutgoingDatagram::new(data);
-		if !self.conn.streams.queue_datagram(datagram, options, budget) {
+		if !self.conn.streams.queue_datagram(datagram, options, None, budget) {
 			trace!("dropping outgoing datagram");
 		}
 		Ok(())

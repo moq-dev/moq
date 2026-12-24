@@ -409,6 +409,25 @@ impl Session {
 		result.map_err(|err| self.handles.map(err.into()))
 	}
 
+	/// Send a datagram as [`Self::send_datagram`] does, dropping it unsent once it can't reach the
+	/// peer by `deadline`.
+	///
+	/// See [`Connection::send_datagram_by`].
+	pub fn send_datagram_by(
+		&self,
+		payload: impl Buf,
+		options: driver_send::Options<'_>,
+		deadline: kio::clock::Instant,
+	) -> Result<(), Error> {
+		let header = self
+			.web
+			.as_ref()
+			.map_or_else(Bytes::new, |web| web.header_datagram.clone());
+		self.conn
+			.send_datagram_by(header.chain(payload), options, deadline)
+			.map_err(|err| self.handles.map(err.into()))
+	}
+
 	/// Wrap a raw-QUIC connection in a session, with no
 	/// WebTransport layering: streams and datagrams pass through untouched.
 	pub fn raw(conn: Connection) -> Self {
@@ -710,6 +729,22 @@ impl moq_net::transport::poll::Session for Session {
 				group: options.group,
 				priority: options.priority,
 			},
+		)
+	}
+	fn send_datagram_by(
+		&self,
+		payload: Bytes,
+		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
+		deadline: kio::clock::Instant,
+	) -> Result<(), Error> {
+		Self::send_datagram_by(
+			self,
+			payload,
+			driver_send::Options {
+				group: options.group,
+				priority: options.priority,
+			},
+			deadline,
 		)
 	}
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
