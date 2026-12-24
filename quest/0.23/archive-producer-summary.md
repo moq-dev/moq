@@ -23,6 +23,10 @@ Implementation:
 4. **Tests:** Add unit tests in `rs/moq-archive/src/producer/tests.rs` covering natural broadcast end, `Finisher::finish` (group-boundary and mid-group), partial/unfinished track (`None`), resumed untouched track with prior `end`, already-`.end` prefix, and end-to-end successor handoff via `Config` without duplicate groups.
 5. Verify with `quest gate just ci origin/main`.
 
+## Related
+
+- [Accept caller-supplied track listings on moq_archive::Producer](/quest/0.23/archive-caller-tracks.md) - both edit `Producer::run()` in `rs/moq-archive/src/producer/mod.rs`
+
 ## Closes
 
 - [#11412](https://github.com/moq-dev/moq/issues/11412)
