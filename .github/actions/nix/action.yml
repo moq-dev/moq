@@ -9,10 +9,27 @@ runs:
     # uniffi-bindgen-go alone in every job that enters the dev shell. Accepting
     # it keeps flake.nix the only place that names the cache and its key. The
     # flake is this checkout, which these jobs already run as code.
+    # The self-hosted Linux runners bring their own Nix, whose daemon already
+    # names the cache.
     - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      if: runner.environment != 'self-hosted'
       with:
         # Packages build one derivation per crate, which leaves all but one
         # core idle at Nix's default of one job.
         extra_nix_config: |
           accept-flake-config = true
           max-jobs = auto
+
+    # The runners in one self-hosted guest share its network, but each has a private
+    # /tmp, where the test harness would keep its port reservations (test/README.md).
+    # They also share its 64 cores with the merge queue, which runs the same 24 tests
+    # at once (queue-build.yml).
+    - name: Share the host between self-hosted runners
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cache"
+        {
+          echo "HARNESS_PORT_ROOT=$HOME/.cache/moq-test-ports"
+          echo "NEXTEST_TEST_THREADS=24"
+        } >> "$GITHUB_ENV"

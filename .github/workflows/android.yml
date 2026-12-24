@@ -6,11 +6,8 @@ name: Android
 # Linux job compiles them to nothing, and a moq-net change that breaks them
 # (a bitrate turning into a `bandwidth::Rate`, say) lands on main unnoticed.
 #
-# Outside Nix, unlike the merge queue: the default dev shell has no NDK, and the
-# GitHub ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`
-# (the version the opt-in `nix develop .#android` shell pinned for local runs). The
-# recipe is still `just rs android`, so a local run and this one compile the
-# same thing, and rust-toolchain.toml still pins the compiler.
+# The `android` job runs `just rs android` in `nix develop .#android`, which pins
+# the compiler and the NDK, as a local run does.
 #
 # It also builds moq-ffi and asserts the `.so` imports `__android_log_*` and
 # MediaCodec, so a build that stops linking logcat, or drops the bindings to
@@ -23,7 +20,9 @@ name: Android
 # on-device tests (a loopback relay, MediaCodec through the bindings), the APK
 # pair built once before the emulator boots and run as built. The
 # emulator's software Codec2 H.264 pair is enough for them. Hosted Linux runners
-# expose KVM, so the emulator runs accelerated.
+# expose KVM, so the emulator runs accelerated. It stays hosted because it runs
+# outside Nix, on the image's SDK and rustup, which the self-hosted runners lack
+# (https://github.com/moq-dev/moq/issues/13589).
 #
 # Narrow trigger. The filter is moq-video's in-repo dependency
 # graph (`cargo metadata`, normal dependencies), plus moq-ffi and moq-tokio, which
@@ -53,9 +52,11 @@ jobs:
   android:
     if: ${{ !inputs.emulator }}
     name: Android
-    # x86_64 rather than the arm runners Nightly uses: GitHub documents the
-    # Android SDK and NDK as preinstalled on this image.
-    runs-on: ubuntu-24.04
+    # x86_64, as the flake's Android shells are.
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 30
 
     steps:
@@ -63,29 +64,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
+          # predictions from history (see .github/actions/rust-cache).
+          fetch-depth: 0
+          filter: blob:none
 
-      # Run from the checkout, so rustup installs the toolchain rust-toolchain.toml
-      # pins and adds the target to that one rather than to the image's default.
-      - name: Add the Android target
-        run: rustup target add aarch64-linux-android
-
-      # No Rust cache: only this nightly job builds the Android target, so a
-      # cache would save one build a day.
-      - uses: ./.github/actions/just
-
-      - name: Install cargo-ndk
-        run: cargo install --locked "cargo-ndk@$CARGO_NDK_VERSION"
-
-      # The host dev-dependencies in the workspace-hack need the Nix shell's
-      # native libraries, which this cross-build deliberately runs without.
-      - name: Disable the workspace-hack
-        run: |
-          cargo install --locked "cargo-hakari@$CARGO_HAKARI_VERSION"
-          cargo hakari disable
-          cargo update --workspace
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/rust-cache
 
       - name: Lint and build
-        run: just rs android
+        run: nix develop .#android --command just rs android
 
   emulator:
     if: inputs.emulator
@@ -110,7 +98,8 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install --locked "cargo-ndk@$CARGO_NDK_VERSION"
 
-      # As in the `android` job.
+      # The host dev-dependencies in the workspace-hack need the Nix shell's
+      # native libraries, which this cross-build deliberately runs without.
       - name: Disable the workspace-hack
         run: |
           cargo install --locked "cargo-hakari@$CARGO_HAKARI_VERSION"

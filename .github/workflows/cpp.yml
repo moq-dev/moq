@@ -1,12 +1,9 @@
 name: C++
 
-# Builds and tests the moq C++ package (cpp/moq) with clang, outside
-# Nix. platform.yml covers MSVC. `just check` already runs `just cpp check` with the dev shell's gcc; the
-# dev shell has no clang++, and adding one would change which compiler every
-# other recipe gets as `cc`.
-#
-# Outside Nix the generator comes from `cargo install` at the tag flake.nix
-# pins; see the comment there for every other place that names it.
+# Builds and tests the moq C++ package (cpp/moq) with clang. platform.yml covers
+# MSVC. `just check` already runs `just cpp check` with the dev shell's gcc; the dev
+# shell has no clang++, and adding one would change which compiler every other recipe
+# gets as `cc`.
 
 permissions:
   contents: read
@@ -21,7 +18,10 @@ concurrency:
 jobs:
   clang:
     name: C++ (clang)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 60
 
     steps:
@@ -29,17 +29,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
+          # predictions from history (see .github/actions/rust-cache).
+          fetch-depth: 0
+          filter: blob:none
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/rust-cache
 
-      - uses: ./.github/actions/just
-
-      - uses: ./.github/actions/uniffi-bindgen
-        with:
-          generator: cpp
-
+      # Clang comes after the dev shell on PATH, so only the variables select it, and
+      # they are set inside the shell, whose setup hook resets them to GCC.
       - name: Check
-        run: just cpp check
-        env:
-          CXX: clang++
+        run: nix shell --inputs-from . nixpkgs#clang --command nix develop .#ffi --command env CXX=clang++ just cpp check

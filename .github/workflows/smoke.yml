@@ -444,6 +444,9 @@ jobs:
 
   cloudflare:
     name: Cloudflare interoperability
+    # Hosted, without an id-token: it compiles unreviewed code (cloudflare/moq-rs's
+    # branch head and the newest crates), which must not reach the caches the
+    # self-hosted runners share with the merge queue, or a key that writes to them.
     runs-on: ubuntu-latest
     permissions:
       contents: read

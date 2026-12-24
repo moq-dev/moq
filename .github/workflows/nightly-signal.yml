@@ -33,6 +33,9 @@ jobs:
 
   android:
     uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
+      id-token: write
     with:
       emulator: true
 

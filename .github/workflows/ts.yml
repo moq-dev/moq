@@ -19,6 +19,8 @@ permissions:
 jobs:
   ts:
     name: TS validation
+    # Hosted until the `public-async` runner group's allowlist admits this file
+    # (https://github.com/moq-dev/moq/issues/13589).
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -330,6 +332,8 @@ jobs:
   # wrap, and real libsrt on both sides of moq-srt.
   coverage:
     name: TS codecs, captures and SRT
+    # Hosted until the allowlist admits this file, as above
+    # (quest/0.22.0/ci-public-async-runners.md).
     runs-on: ubuntu-latest
     permissions:
       contents: read

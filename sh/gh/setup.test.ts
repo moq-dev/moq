@@ -50,7 +50,7 @@ test("self-hosted x86-64 Linux queue jobs inherit the runner's remote mbx cache 
 		"refs/heads/quest-queue/release/candidate",
 	];
 	for (const name of ["Queue", "NVIDIA", "Land", "Check", "Untrusted"]) {
-		for (const event of ["merge_group", "pull_request", "push"]) {
+		for (const event of ["merge_group", "pull_request", "push", "schedule", "workflow_dispatch"]) {
 			for (const ref of refs) {
 				for (const refProtected of [false, true]) {
 					const github = { workflow: name, event_name: event, ref, ref_protected: refProtected };
@@ -58,7 +58,9 @@ test("self-hosted x86-64 Linux queue jobs inherit the runner's remote mbx cache 
 						(name === "Queue" &&
 							((event === "merge_group" && queues.includes(ref)) ||
 								(event === "push" && ref === candidate))) ||
-						(name === "NVIDIA" && event === "push" && refProtected && ref === "refs/heads/main");
+						(["push", "schedule", "workflow_dispatch"].includes(event) &&
+							refProtected &&
+							ref === "refs/heads/main");
 					expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
 					expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
 				}
@@ -66,18 +68,18 @@ test("self-hosted x86-64 Linux queue jobs inherit the runner's remote mbx cache 
 		}
 	}
 	const exactPush = action.runs.steps[1];
-	expect(exactPush.if).toBe("runner.environment == 'self-hosted' && github.event_name == 'push'");
+	expect(exactPush.if).toBe("runner.environment == 'self-hosted' && github.event_name != 'merge_group'");
 	expect(exactPush.env.WORKFLOW).toBe("${{ github.workflow }}");
 	expect(exactPush.env.REF).toBe("${{ github.ref }}");
 	for (const [workflow, ref, ok] of [
 		["Queue", candidate, true],
 		["Queue", "refs/heads/Quest-Queue/main/candidate", false],
-		["Queue", "refs/heads/main", false],
 		["queue", candidate, false],
 		["NVIDIA", "refs/heads/main", true],
 		["NVIDIA", "refs/heads/MAIN", false],
 		["NVIDIA", candidate, false],
-		["nvidia", "refs/heads/main", false],
+		["Nightly", "refs/heads/main", true],
+		["Nightly", "refs/heads/Main", false],
 	] as const) {
 		const check = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", exactPush.run], {
 			env: { ...process.env, WORKFLOW: workflow, REF: ref },
@@ -164,7 +166,8 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 		const workflow = Bun.YAML.parse(text);
 		const uses = (job: Job) => (job.steps ?? []).some((step) => step.uses === "./.github/actions/rust-cache");
 		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
-			if (!uses(job) || JSON.stringify(job["runs-on"] ?? "").includes("self-hosted")) continue;
+			// An expression picks a hosted runner off `main`; a literal label list never does.
+			if (!uses(job) || (Array.isArray(job["runs-on"]) && job["runs-on"].includes("self-hosted"))) continue;
 			hostedUsers.push(`${name}:${id}`);
 			expect(
 				(job.permissions ?? workflow.permissions)?.["id-token"],

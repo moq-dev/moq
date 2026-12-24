@@ -1,6 +1,6 @@
 // Main and release PRs land through GitHub's merge queue (queue.yml); no workflow checks a pull request.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -677,9 +677,34 @@ assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command ju
 const gateCache = nightly.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
 assert.equal(gateCache.with.write, false);
 assert.equal(nightly.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
-// Public async work runs on GitHub's runners; only the merge queue is self-hosted.
-for (const [id, job] of Object.entries(nightly.jobs)) {
-	const runner = JSON.stringify((job as { "runs-on"?: unknown })["runs-on"] ?? "");
-	assert.ok(!runner.includes("self-hosted"), `nightly ${id} must run on a GitHub-hosted runner`);
+// Trusted async work takes the self-hosted `public-async` runners only on this repository's
+// `main`; branch dispatches and forks stay hosted. They share the merge queue's build cache, so
+// a job there runs only this tree, code its lock files pin, and moq's own releases, and neither
+// publishes nor holds a secret. The runner group's allowlist names these same workflow files, so
+// a new one changes there first (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix).
+const asyncGuard = `github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || `;
+const asyncWorkflows = new Set<string>();
+for (const file of readdirSync(".github/workflows").filter((name) => name.endsWith(".yml"))) {
+	const parsed = await workflow(file.slice(0, -".yml".length));
+	for (const [id, job] of Object.entries<Record<string, unknown>>(parsed.jobs ?? {})) {
+		if (!JSON.stringify(job["runs-on"] ?? "").includes("public-async")) continue;
+		const name = `${file}:${id}`;
+		asyncWorkflows.add(file);
+		const runner = job["runs-on"] as string;
+		const plain = runner.startsWith(`\${{ ${asyncGuard}'ubuntu-`);
+		const matrix = runner.startsWith(`\${{ matrix.runner == 'ubuntu-24.04' && ${asyncGuard}matrix.runner || `);
+		assert.ok(plain || matrix, `${name} must take public-async only on moq-dev/moq main`);
+		assert.equal(job.environment, undefined, `${name} must hold no environment`);
+		assert.ok(!JSON.stringify(job).includes("secrets."), `${name} must read no secret`);
+		const granted = (job.permissions ?? parsed.permissions ?? {}) as Record<string, string>;
+		for (const [scope, access] of Object.entries(granted)) {
+			// The id-token reaches the Rust cache on hosted runs.
+			assert.ok(access !== "write" || scope === "id-token", `${name} must not be granted ${scope}: write`);
+		}
+	}
 }
+assert.deepEqual(
+	[...asyncWorkflows].sort(),
+	["android", "c", "cpp", "ietf-conformance", "runner-vm", "suite-tests", "video"].map((name) => `${name}.yml`),
+);
 console.log("queue event policy passed");

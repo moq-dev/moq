@@ -14,6 +14,9 @@ concurrency:
 
 jobs:
   update:
+    # Hosted: it installs npm packages with no lock file and runs a new nixpkgs'
+    # Chromium, which must not reach the caches the self-hosted runners share with
+    # the merge queue.
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
     # refs can deploy to.

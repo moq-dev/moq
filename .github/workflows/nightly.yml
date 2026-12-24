@@ -28,12 +28,21 @@ jobs:
 
   android:
     uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
+      id-token: write
 
   c:
     uses: ./.github/workflows/c.yml
+    permissions:
+      contents: read
+      id-token: write
 
   cpp:
     uses: ./.github/workflows/cpp.yml
+    permissions:
+      contents: read
+      id-token: write
 
   # Refuses a public API break on main while the cycle is additive, and skips
   # otherwise (see RELEASE.md's Releases).

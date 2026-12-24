@@ -24,6 +24,10 @@ permissions:
 jobs:
   interop:
     name: Interop
+    # Hosted: the wire-compat step builds crates and npm packages that no lock file
+    # pins, which must not reach the caches the self-hosted runners share with the
+    # merge queue. The rest can move once that step has its own job
+    # (https://github.com/moq-dev/moq/issues/13594).
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -1,31 +1,27 @@
-# [M] Run scheduled and push-to-main x86 Linux CI on public-async runners
+# [S] Verify the first public-async runs of the moved x86 Linux CI jobs
 
 ## Goal
 
-Move `moq`'s trusted async x86_64 Linux CI jobs (`nightly`'s six x86_64 reusable workflows: `ietf-conformance`, `quic-interop`, `runner-vm`, `android`, `c`, `cpp`, plus `nightly`'s `rs tsan` matrix rows; the daily `smoke`, `interop`, `ts`, and `video` workflows; and the weekly `smoke-toolchain` workflow) from GitHub's hosted runners to the self-hosted `public-async` runners on upstream `main`, keeping releases, publishing, benchmark/timing and `instructions` measurement jobs, non-x86 legs, and branch/fork dispatches on hosted runners.
+Every job that https://github.com/moq-dev/moq/pull/13478 routed to the self-hosted `public-async` runners completes there on `main`, with its before and after durations reported on [#11420](https://github.com/moq-dev/moq/issues/11420). A job that cannot run there goes back to its hosted runner, with the reason in its workflow. `ts.yml`'s `coverage` job then takes the same runners.
 
 ## Plan
 
-Decided 2026-12-12 (maintainer, [kixel-ai/dotfiles#993](https://github.com/kixel-ai/dotfiles/pull/993)): ✅ move trusted async x86_64 Linux CI jobs onto `azure-ci`'s low-priority `public-async` slots; keep releases, publishing, measurement jobs, and ARM/macOS/Windows legs on hosted runners; keep GitHub `schedule:` triggers while leaving batching to `kixel-ai/quest`'s `nightly-batch`.
+The routed jobs are the ones whose `runs-on` names `public-async`; `sh/gh/queue.test.ts` lists their workflow files. `TS validation` (`ts.yml`) and the Android emulator (`android.yml`) stayed hosted by maintainer decision until their wall-clock deadlines were fixed, which [#13603](https://github.com/moq-dev/moq/pull/13603) and [#13593](https://github.com/moq-dev/moq/pull/13593) did; [#13589](https://github.com/moq-dev/moq/issues/13589) moves them, so they are not part of this quest.
 
-Implementation:
-1. **Allowlist the reusable workflows upstream first:** GitHub runner-group workflow restrictions match the workflow file that defines each job (`job_workflow_ref`, as `public.moq-dev` already does by allowlisting `queue-build.yml` rather than `queue.yml`). Before switching `nightly`'s six reusable workflows (`ietf-conformance.yml`, `quic-interop.yml`, `runner-vm.yml`, `android.yml`, `c.yml`, `cpp.yml`), add those six main-pinned paths to `kixel-ai/dotfiles`'s `nixos/modules/ci-public-workflows.nix` and update the live `public-async` runner group's `selected_workflows` (and remove `instructions.yml` from that list).
-2. **Routing guard:** Guard every switched job so only upstream `main` uses `public-async` and `workflow_dispatch` on branches or forks stays on hosted runners (otherwise those runs sit queued for 24 hours):
-   ```yaml
-   runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
-   ```
-   (Substitute `'ubuntu-24.04'` where the workflow currently uses `ubuntu-24.04`.)
-   - For `suite-tests.yml`'s `rs tsan core`, `rs tsan relay`, and `rs tsan media` matrix rows (`runner: ubuntu-24.04` at `runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}`), switch only when `matrix.runner == 'ubuntu-24.04'` on upstream `main`:
-     ```yaml
-     runs-on: ${{ matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || matrix.runner || 'ubuntu-24.04-arm' }}
-     ```
-   - For the six reusable workflows called by `nightly.yml` (two of which, `quic-interop.yml` and `runner-vm.yml`, also support direct `workflow_dispatch`), pass a runner input from `nightly.yml` (defaulting to `ubuntu-24.04` when invoked directly) or apply the same `github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq'` guard after allowlisting all six.
-3. **Scope boundaries:**
-   - Switch `nightly`'s six x86_64 reusable workflows and `rs tsan` matrix rows (keeping its ARM legs and benchmark/measurement rows hosted), plus the x86_64 Linux jobs in `smoke.yml` (keeping its non-Linux matrix legs hosted), `interop.yml`, `ts.yml`, `video.yml`, and `smoke-toolchain.yml`.
-   - Keep `instructions.yml` on `ubuntu-24.04`: it is a measurement workflow whose Kixel Quest `kixel-bisect/*` branch dispatches cannot run on main-only `public-async` and must match nightly `main` runs' runner class, fingerprint, path length, and host load (`bench/README.md`, `.github/workflows/instructions.yml`), consistent with the measurement-job exclusion from [kixel-ai/dotfiles#993](https://github.com/kixel-ai/dotfiles/pull/993).
-   - Jobs that only read with a secret (such as R2 corpus downloads) may move; jobs that publish, deploy, or push stay hosted.
-4. **Verify privileges and durations:** Check each switched workflow's first run on `main` after landing. Any job requiring a kernel module, `/dev` device, or container privilege unavailable on `public-async` stays on its hosted runner with the reason documented. Report before/after durations and any jobs kept hosted.
-5. Run `quest gate just ci origin/main` (covering `just gh check`, `actionlint`, `zizmor`, and workflow tests).
+Decided 2026-12-24 (maintainer): ✅ only this tree, code its lock files pin, and moq's own releases run on `public-async`, because those runners share the merge queue's build cache. That keeps three jobs hosted: Smoke's `cloudflare`, `smoke-toolchain.yml`, and all of `interop.yml` until [#13594](https://github.com/moq-dev/moq/issues/13594) splits out its `wire-compat` step. The rest of `smoke.yml` stays hosted because it needs root or Docker.
+
+Decided 2026-12-24 (advisor): ✅ `ts.yml`'s `coverage` job moves in this quest, after #13603 stopped its `--srt` steps grading arrival on the wall clock (rejected: routing it first and relying on landing order).
+
+For each routed job, read its first scheduled run on `main` since the PR landed (`gh run view <id> --json jobs`, then the job's `runner_name` through `gh api`).
+
+1. A job still queued means the `public-async` runner group's allowlist lacks its workflow file (kixel-ai/dotfiles `nixos/modules/ci-public-workflows.nix`).
+2. Compare a failure with the last hosted runs first: the IETF conformance JS FETCH cases ([#13578](https://github.com/moq-dev/moq/issues/13578)) were already red.
+3. Hosted durations before the move, in minutes: `rs tsan` core 16, relay 17, media 15; `c sanitize` 5; `cpp sanitize` 5; Android cross-build 4; C 6; C++ 5; IETF conformance 22; runner VM 3; Video 1.
+4. Route `coverage` (12 minutes hosted) with the same `runs-on` guard. First add `ts.yml` to that allowlist and the live runner group, then add it to the lists in `alert.yml`, `sh/gh/alert.test.ts` and `sh/gh/queue.test.ts`. #13589 covers its neighbour, `TS validation`.
+
+## Scheduled
+
+- 2026-12-28 - after the first nightly runs
 
 ## Closes
 

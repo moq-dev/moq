@@ -16,7 +16,8 @@ jobs:
   peer:
     name: kuic and ${{ matrix.peer }}
     # Hosted, so each peer gets its own Docker host: the runner's containers and
-    # networks have fixed names and addresses.
+    # networks have fixed names and addresses. The self-hosted runners have no Docker
+    # and cannot load the kernel module below.
     runs-on: ubuntu-24.04
     permissions:
       contents: read

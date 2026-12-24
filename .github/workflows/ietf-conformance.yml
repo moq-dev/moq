@@ -8,7 +8,7 @@ on:
 
 jobs:
   moxygen:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
       id-token: write

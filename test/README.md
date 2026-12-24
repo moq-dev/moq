@@ -71,7 +71,8 @@ for the original run.
 The reservation root ignores `TMPDIR`: shells may set different temporary
 directories but share the host's ports. The user id avoids ownership conflicts in
 world-writable `/tmp`. An override via `HARNESS_PORT_ROOT` must be the same for every
-run sharing the network. The root must belong to the current user and cannot be
+run sharing the network; `.github/actions/nix` sets one for the self-hosted runners,
+which share a network but not `/tmp`. The root must belong to the current user and cannot be
 a symlink; new roots are private. Runs by different users still need disjoint
 ports.
 

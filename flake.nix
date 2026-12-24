@@ -90,6 +90,7 @@
         # workspace MSRV is 1.96, but macOS release builds need at least 1.98
         # for dyld to load stripped proc macros and cdylibs reliably.
         rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
+        rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
         rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
           # docs to a closure every CI job downloads.
@@ -591,8 +592,8 @@
                 allowUnfree = true;
               };
             };
-            # The NDK android.yml's ubuntu-24.04 runner exported as
-            # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+            # The NDK the ubuntu-24.04 runner of android.yml's emulator job exported
+            # as ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
             ndkVersion = "27.3.13750724";
             # A read-only SDK, so Gradle can't fetch what AGP asks for: the
             # platform kt/'s compileSdk names, AGP's default build tools, and
@@ -712,8 +713,7 @@
           swole = swole.packages.${system}.default;
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
-          # Android backends locally, as android.yml does on its runner's NDK,
-          # fetching only the NDK (plus `adb` for `just rs android-test` against
+          # Android backends, as android.yml does, fetching only the NDK (plus `adb` for `just rs android-test` against
           # a connected device). Here rather than in devShells so cache-warm
           # never publishes the SDK to nix.moq.dev and `nix flake check` never
           # evaluates it, as for android-test.
@@ -793,7 +793,19 @@
           # Pinned so a toolchain release alone never fails that check;
           # bump it on purpose, like the stable toolchain above. Kept out of
           # the dev shell, which every CI job downloads.
-          rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
+          inherit rust-nightly;
+
+          # `nix develop .#tsan -c just rs tsan core`: `.#rs` with that nightly, plus the
+          # source `-Zbuild-std` compiles, ahead of the stable toolchain. Nightly's
+          # ThreadSanitizer lanes run in it, since the self-hosted runners have no rustup.
+          tsan = mkDevShell {
+            rust = true;
+            packages = [
+              (rust-nightly.override { extensions = [ "rust-src" ]; })
+            ]
+            ++ rustDeps
+            ++ gstreamerDeps;
+          };
 
           # The gate's `just rs cross-lint` runs clippy for the macOS, iOS, and
           # Windows targets from Linux with it: the dev shell's compiler plus

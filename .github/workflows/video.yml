@@ -23,7 +23,7 @@ concurrency:
 jobs:
   video:
     name: Video
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
 
     steps:
@@ -36,4 +36,3 @@ jobs:
 
       - name: Video
         run: nix develop .#js --command just test video
-        shell: bash -leo pipefail {0}

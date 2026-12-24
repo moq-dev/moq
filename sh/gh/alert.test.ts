@@ -34,14 +34,17 @@ for (const event of ["pull_request", "pull_request_target", "push", "schedule", 
 	});
 }
 
-test("cron workflows only alert on scheduled failures", async () => {
+test("cron workflows only alert on scheduled failures, or a job left queued on public-async", async () => {
+	const routed = ["Nightly", "Nightly signal", "Video"];
 	for await (const file of new Bun.Glob(".github/workflows/*.yml").scan()) {
 		const config = Bun.YAML.parse(await Bun.file(file).text());
 		if (!config.on?.schedule) continue;
 		for (const event of ["schedule", "workflow_dispatch", "pull_request"]) {
 			for (const conclusion of ["failure", "timed_out", "success", "cancelled", "skipped"]) {
 				expect(condition({ name: config.name, event, conclusion })).toBe(
-					event === "schedule" && ["failure", "timed_out"].includes(conclusion),
+					event === "schedule" &&
+						(["failure", "timed_out"].includes(conclusion) ||
+							(conclusion === "cancelled" && routed.includes(config.name))),
 				);
 			}
 		}

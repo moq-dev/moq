@@ -15,7 +15,8 @@ jobs:
   tests:
     if: ${{ !inputs.weekly }}
     name: Tests (${{ matrix.recipe }})
-    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
+    # Upstream main's x86-64 rows run on the self-hosted async runners.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || matrix.runner || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
       id-token: write
@@ -114,20 +115,14 @@ jobs:
           # Give the core model checks, relay drills and native codecs separate
           # 55-minute budgets. TSan binaries crash at startup on the ARM runner.
           - recipe: rs tsan core
-            shell: .#rs
+            shell: .#tsan
             runner: ubuntu-24.04
-            nightly: true
-            components: rust-src
           - recipe: rs tsan relay
-            shell: .#rs
+            shell: .#tsan
             runner: ubuntu-24.04
-            nightly: true
-            components: rust-src
           - recipe: rs tsan media
-            shell: .#rs
+            shell: .#tsan
             runner: ubuntu-24.04
-            nightly: true
-            components: rust-src
     steps: &test-steps
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,11 +134,11 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
       - name: Install nightly Rust
-        if: matrix.nightly
+        if: startsWith(matrix.recipe, 'rs miri')
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: nightly
-          components: ${{ matrix.components }}
+          components: miri, rust-src
       - name: Add a second IPv6 loopback address
         if: matrix.recipe == 'rs uring'
         # moq-uring's local address test reaches a wildcard socket on it.
@@ -221,12 +216,8 @@ jobs:
           # control-message walks; too slow for the merge gate.
           - recipe: rs miri
             shell: .#rs
-            nightly: true
-            components: miri, rust-src
           # kio's thread-spawning tests across many random Miri schedules, beside the
           # single-schedule lane above. Random, not exhaustive.
           - recipe: rs miri-seeds
             shell: .#rs
-            nightly: true
-            components: miri, rust-src
     steps: *test-steps
