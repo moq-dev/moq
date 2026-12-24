@@ -606,3 +606,52 @@ async fn synced_once_the_initial_announcements_land_lite_07() {
 async fn synced_once_the_initial_announcements_land_moq_transport_23() {
 	synced_once_the_initial_announcements_land("moq-transport-23").await;
 }
+
+/// Whoever hears a session end can build its replacement on the same auth handle at once, even
+/// before the ended session's driver runs again.
+#[kio::test]
+async fn an_ended_session_has_released_its_auth_handle() {
+	use std::sync::{Arc, Mutex};
+
+	/// Attaches a replacement the moment the end is published.
+	struct Replace {
+		handle: crate::auth::Handle,
+		attached: Mutex<Option<crate::Result<crate::auth::Link>>>,
+	}
+
+	impl std::task::Wake for Replace {
+		fn wake(self: Arc<Self>) {
+			let link = crate::auth::Link::attach(&self.handle, true, false);
+			self.attached.lock().unwrap().get_or_insert(link);
+		}
+	}
+
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let handle = crate::auth::Handle::new();
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (transport, _peer) = crate::transport::memory::pair(config);
+	let (session, driver) = crate::Client::new()
+		.with_versions(version.into())
+		.with_auth(handle.clone())
+		.connect(kio::clock::now(), transport)
+		.await
+		.unwrap();
+	let running = kio::clock::sim::spawn(crate::clock::run(driver));
+
+	let replace = Arc::new(Replace {
+		handle,
+		attached: Mutex::new(None),
+	});
+	let waiter = kio::Waiter::new(replace.clone().into());
+	assert!(session.poll_closed(&waiter).is_pending());
+	session.abort(crate::Error::Session(crate::SessionError::Cancel));
+	let _ = running.await;
+
+	let attached = replace.attached.lock().unwrap().take().expect("heard the end");
+	assert!(
+		attached.is_ok(),
+		"the ended session still held the handle: {:?}",
+		attached.err()
+	);
+}

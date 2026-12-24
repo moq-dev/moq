@@ -629,7 +629,7 @@ fn hold(
 /// Run `drain` while the lease stays enforced: a credential that ends mid-drain is
 /// withdrawn at once, in-band AUTH keeps attaching, and a lease that stops covering the
 /// session closes it before the deadline. Returns the verdict the session ended with,
-/// `drained` when the drain ran its course.
+/// `drained` when the drain ran its course or the peer's credentials went without a verdict.
 async fn draining(
 	session: &Session,
 	lease: &mut auth::Lease,
@@ -640,8 +640,6 @@ async fn draining(
 	tokio::pin!(drain);
 	loop {
 		tokio::select! {
-			// The drain ends first once the session closes, so the withdrawals a close
-			// causes are never mistaken for a revocation.
 			biased;
 			() = &mut drain => return drained.into(),
 			ended = lease.outcome() => match ended {
@@ -652,7 +650,12 @@ async fn draining(
 					session.abort(why.error());
 					// The drain counts the session until it has left.
 					(&mut drain).await;
-					return why;
+					// A close withdraws every credential before the session reports it, so
+					// `Dropped` is the close this drain caused, not a verdict of the decider's.
+					return match why.reason {
+						moq_auth::lease::Reason::Dropped => drained.into(),
+						_ => why,
+					};
 				}
 			},
 			() = nudged(registration) => lease.revalidate(),
@@ -671,6 +674,9 @@ async fn nudged(registration: &Option<crate::session::Registration>) {
 #[cfg(test)]
 #[path = "../tests/integration/logs.rs"]
 pub(crate) mod logs;
+
+#[cfg(test)]
+mod drain_tests;
 
 #[cfg(test)]
 mod tests {
