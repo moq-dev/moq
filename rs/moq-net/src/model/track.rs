@@ -1142,14 +1142,12 @@ use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
-#[cfg(any(feature = "async", test))]
-use cursor::Pick;
 pub(crate) use cursor::Rank;
 use cursor::{
 	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
 	since_of,
 };
-pub(super) use cursor::{FoldTerms, Live, Reservation, Scan};
+pub(super) use cursor::{FoldTerms, Live, Pick, Ranking, Reservation, Scan};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};

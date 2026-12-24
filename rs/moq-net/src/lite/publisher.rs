@@ -7218,7 +7218,7 @@ impl TrackRun {
 			.filter(|serve| serve.serving())
 			.map(|serve| serve.rank());
 		self.cursor.admit(
-			self.opening.as_ref().map(|serve| serve.rank()),
+			self.opening.as_ref().map(|serve| (serve.key, serve.rank())),
 			held,
 			self.gave_way || self.ctx.steer_seen.mixed,
 		)
@@ -7958,8 +7958,9 @@ impl GroupServe {
 		);
 	}
 
-	/// Where it ranks against the subscription's other groups: by priority, then by its key
-	/// in that priority's order.
+	/// Where its stream ranks against the subscription's others: by priority, then by its key
+	/// in that priority's order. Which cached group may take its place is the track's to rank:
+	/// see [`track::Subscriber::poll_recv_group_above`].
 	fn rank(&self) -> (i8, i64) {
 		(
 			self.policy.priority,

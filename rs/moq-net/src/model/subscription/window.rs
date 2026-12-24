@@ -521,6 +521,10 @@ pub(in crate::model) struct Window {
 	/// Readable groups by rank and freshness budget. Unlike layers, these include
 	/// provisional joins and exclude time starts waiting on a lookup.
 	ranked: BTreeMap<Policy, Ranked>,
+	/// Moves with [`Self::ranked`]: see [`Self::rankings`].
+	rankings: u64,
+	/// The budget a range ranks by where it is not its own: see [`Self::rank_as`].
+	ranks_as: BTreeMap<u64, Duration>,
 	/// Each non-empty range placed, by key.
 	spans: crate::util::ById<Span>,
 	/// The ranges waiting on a first group, by key: a live join with nothing to reach back
@@ -646,6 +650,8 @@ impl Window {
 			histories: 0,
 			layers: BTreeMap::new(),
 			ranked: BTreeMap::new(),
+			rankings: 0,
+			ranks_as: BTreeMap::new(),
 			spans: Default::default(),
 			pending: BTreeSet::new(),
 			looking: BTreeSet::new(),
@@ -724,6 +730,7 @@ impl Window {
 				self.count_budget(&range);
 				// Its groups take the new budget where it stands.
 				let span = self.unplace(key);
+				self.ranks_as.remove(&key);
 				self.ranges.insert(key, range);
 				if let Some(span) = span {
 					self.count(
@@ -825,27 +832,86 @@ impl Window {
 		self.ranked.iter().rev()
 	}
 
+	/// The policy group `key` goes out at: the first it is not `stale` under, judged by each
+	/// one's budget, or the widest one's once past the rest. `None` when no range reads it.
+	/// Asks `stale` only of a budget a later policy outlasts, since only that one can take over.
+	#[cfg(feature = "async")]
+	pub fn policy_at(&self, key: u64, mut stale: impl FnMut(Policy, Duration) -> bool) -> Option<Policy> {
+		let mut read = (self.ranked()).filter_map(|(&policy, layer)| Some((policy, layer.at(key)?)));
+		let mut top = read.next()?;
+		for next in read {
+			if next.1 <= top.1 {
+				continue;
+			}
+			if !stale(top.0, top.1) {
+				break;
+			}
+			top = next;
+		}
+		Some(top.0)
+	}
+
+	/// Changes whenever [`Self::ranked`] does.
+	#[cfg(feature = "async")]
+	pub fn rankings(&self) -> u64 {
+		self.rankings
+	}
+
+	/// Give the range keyed `key` the policy of `asked`, leaving it placed or waiting as it is,
+	/// and rank what it reads by the budget of `asked`: a front's reader places a live join
+	/// where a copy resolved it, as a time start, which keeps no `max`.
+	pub fn rank_as(&mut self, key: u64, asked: &Range) {
+		let Some(&range) = self.ranges.get(&key) else {
+			return;
+		};
+		if self.ranks(key) == (asked.policy(), asked.budget()) {
+			return;
+		}
+		let run = match self.pending.contains(&key) || self.reaching.contains(&key) {
+			true => Some(0..=range.end.unwrap_or(u64::MAX)),
+			false => self.spans.get(&key).and_then(|span| span.groups.clone()),
+		};
+		if let Some(run) = &run {
+			self.rank(key, run.clone(), -1);
+		}
+		self.ranges.insert(key, range.with_policy(asked.policy()));
+		self.ranks_as.insert(key, asked.budget());
+		if let Some(run) = run {
+			self.rank(key, run, 1);
+		}
+	}
+
+	/// The policy and budget the range keyed `key` ranks by.
+	fn ranks(&self, key: u64) -> (Policy, Duration) {
+		let range = &self.ranges[&key];
+		let budget = self.ranks_as.get(&key).copied();
+		(range.policy(), budget.unwrap_or_else(|| range.budget()))
+	}
+
 	fn provisional(&mut self, key: u64, delta: i64) {
 		self.rank(key, 0..=self.ranges[&key].end.unwrap_or(u64::MAX), delta);
 	}
 
 	fn rank(&mut self, key: u64, run: ops::RangeInclusive<u64>, delta: i64) {
-		let range = self.ranges[&key];
-		let layer = self.ranked.entry(range.policy()).or_default();
-		layer.change(run, range.budget(), delta);
+		self.rankings = self.rankings.wrapping_add(1);
+		let (policy, budget) = self.ranks(key);
+		let layer = self.ranked.entry(policy).or_default();
+		layer.change(run, budget, delta);
 		if layer.history.is_empty() && layer.blocks.is_empty() {
-			self.ranked.remove(&range.policy());
+			self.ranked.remove(&policy);
 		}
 	}
 
-	/// Each range with the groups it reads, as [`Self::coverage`] counts them: a placed span's
-	/// run, or every group up to its end for a range not placed yet.
+	/// Each range, the policy and budget it ranks by, and the groups it reads, as
+	/// [`Self::coverage`] counts them: a placed span's run, or every group up to its end for a
+	/// range not placed yet.
 	#[cfg(all(test, feature = "async"))]
-	pub fn reads(&self) -> impl Iterator<Item = (&Range, ops::RangeInclusive<u64>)> + '_ {
-		let placed = (self.spans.iter()).filter_map(|(id, span)| Some((self.ranges.get(id)?, span.groups.clone()?)));
+	pub fn reads(&self) -> impl Iterator<Item = (&Range, (Policy, Duration), ops::RangeInclusive<u64>)> + '_ {
+		let placed = (self.spans.iter())
+			.filter_map(|(id, span)| Some((self.ranges.get(id)?, self.ranks(*id), span.groups.clone()?)));
 		let unplaced = (self.pending.iter().chain(&self.reaching)).filter_map(|id| {
 			let range = self.ranges.get(id).filter(|range| !range.is_empty())?;
-			Some((range, 0..=range.end.unwrap_or(u64::MAX)))
+			Some((range, self.ranks(*id), 0..=range.end.unwrap_or(u64::MAX)))
 		});
 		placed.chain(unplaced)
 	}
@@ -911,9 +977,10 @@ impl Window {
 	/// Take `next`'s ranges and placements in place of these, moving [`Self::revision`] on
 	/// from this window's rather than restarting it.
 	pub fn replace(&mut self, next: Window) {
-		let revision = self.revision;
+		let (revision, rankings) = (self.revision, self.rankings);
 		*self = next;
 		self.revision = self.revision.wrapping_add(revision).wrapping_add(1);
+		self.rankings = self.rankings.wrapping_add(rankings).wrapping_add(1);
 	}
 
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than
@@ -947,6 +1014,7 @@ impl Window {
 			changed.remove(&key);
 		}
 		self.unplace(key);
+		self.ranks_as.remove(&key);
 		self.ranges.remove(&key);
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
@@ -1460,6 +1528,7 @@ impl Window {
 		self.missable = Cover::default();
 		self.layers.clear();
 		self.ranked.clear();
+		self.rankings = self.rankings.wrapping_add(1);
 		self.named.clear();
 		self.unnamed = 0;
 		self.reached_back.clear();

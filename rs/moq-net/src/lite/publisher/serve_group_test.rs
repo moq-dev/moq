@@ -3785,8 +3785,18 @@ fn lite07_policy_run(
 	track: &track::Producer,
 	ranges: &[lite::Range],
 ) -> (TrackRun, Writer<crate::transport::boxed::SendStream, Version>, Log) {
+	let subscriber = track.subscribe(Bounds::new(ranges, None).groups());
+	let (run, writer) = lite07_policy_run_on(session, subscriber, ranges);
+	(run, writer.0, writer.1)
+}
+
+/// [`lite07_policy_run`] reading `subscriber`, already subscribed to `ranges`.
+fn lite07_policy_run_on(
+	session: SinkSession,
+	subscriber: track::Subscriber,
+	ranges: &[lite::Range],
+) -> (TrackRun, (Writer<crate::transport::boxed::SendStream, Version>, Log)) {
 	let bounds = Bounds::new(ranges, None);
-	let subscriber = track.subscribe(bounds.groups());
 	let whole = lite::Policy::top(ranges.iter().map(lite::Range::policy));
 	let steerings = Steerings::new(Version::Lite07, ranges);
 	let steer = steerings.steer(whole.priority, whole.order);
@@ -3815,8 +3825,7 @@ fn lite07_policy_run(
 	);
 	(
 		TrackRun::new(ctx, subscriber, bounds, 0, (steer_tx, steerings)),
-		writer,
-		log,
+		(writer, log),
 	)
 }
 
@@ -4229,6 +4238,350 @@ async fn lite07_history_below_a_waiting_group_holds_back_no_group_that_outranks_
 		"every group went out"
 	);
 	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
+}
+
+/// Step `run` until it parks, which it must within a few steps per cached group: the clock is
+/// frozen and nothing lands meanwhile, so a longer run is swapping the waiting group forever.
+fn parks(run: &mut TrackRun, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) {
+	for _ in 0..100 {
+		if run.poll_step(writer, &kio::Waiter::noop()).is_pending() {
+			return;
+		}
+	}
+	panic!(
+		"group {:?} keeps giving way",
+		run.opening.as_ref().map(|serve| serve.key)
+	);
+}
+
+/// Let `by` pass, each copy's cache pool then waking the reads parked on a deadline it crossed.
+async fn elapse(by: Duration, copies: &[&track::Producer]) {
+	kio::clock::sim::advance(by).await;
+	for copy in copies {
+		let _ = (copy.broadcast().pool).poll(crate::clock::Instant::now(), &kio::Waiter::noop());
+	}
+}
+
+/// A front that switched routes ranks what the replaced copy still drains as the subscriber's
+/// ranges do, not as that copy placed them: a live join added since reaches back from each
+/// copy's own edge, so the replaced one takes for live what the reader reads as history. Two
+/// such groups would otherwise each outrank the other while it waits for credit, and take its
+/// place forever.
+#[kio::test]
+async fn lite07_a_replaced_copy_ranks_by_the_readers_ranges() {
+	let mut routed = track::Routed::new("test", crate::track::Info::timed());
+	for key in [1000, 7000, 8000, 9000, 10_000] {
+		write_group(&mut routed.copy, key, key);
+	}
+	let gate = kio::Producer::new(false);
+	let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
+	let subscriber = routed
+		.logical
+		.consume()
+		.subscribe(Bounds::new(&[history_at(1, Order::Ascending)], None).groups())
+		.now_or_never()
+		.expect("an accepted logical track answers at once")
+		.unwrap();
+	let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &[history_at(1, Order::Ascending)]);
+	parks(&mut run, &mut writer);
+	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(1000));
+
+	let mut b = track_producer("test");
+	for key in [10_000, 18_000, 20_000] {
+		write_group(&mut b, key, key);
+	}
+	routed.switch(&b);
+	parks(&mut run, &mut writer);
+
+	// Two seconds behind the edge: from 8000 on the replaced copy, from 18000 for the reader.
+	let live = lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::from_secs(2)),
+			max: Some(Duration::from_secs(3600)),
+		}),
+		end: None,
+		priority: 9,
+		order: Order::Ascending,
+	};
+	run.update(lite07_add(&run, &[(0, history_at(1, Order::Ascending))], 1, &[live]));
+	parks(&mut run, &mut writer);
+	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(18_000));
+}
+
+/// A copy a switch replaced gets nothing past its last group, so that group ages by what lands
+/// on the serving copy: aged out of the live join, it ranks as history whether it waits for
+/// credit or in the cache, and holds back no fresh group.
+#[kio::test]
+async fn lite07_a_replaced_copys_last_group_ages_by_the_serving_copy() {
+	let live = lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::ZERO),
+			max: Some(Duration::from_secs(2)),
+		}),
+		end: None,
+		priority: 9,
+		order: Order::Ascending,
+	};
+	let urgent = lite::Range {
+		end: Some(lite::Anchor::Absolute(track::Position::group(3001))),
+		..from_group(3000, 10, Order::Ascending)
+	};
+	for cached in [false, true] {
+		let mut routed = track::Routed::new("test", crate::track::Info::timed());
+		for key in [3000, 5000] {
+			write_group(&mut routed.copy, key, key);
+		}
+		let ranges = match cached {
+			true => vec![history_at(1, Order::Ascending), live, urgent],
+			false => vec![history_at(1, Order::Ascending), live],
+		};
+		let gate = kio::Producer::new(false);
+		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
+		let subscriber = routed
+			.logical
+			.consume()
+			.subscribe(Bounds::new(&ranges, None).groups())
+			.now_or_never()
+			.expect("an accepted logical track answers at once")
+			.unwrap();
+		let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &ranges);
+		parks(&mut run, &mut writer);
+		let waiting = if cached { 3000 } else { 5000 };
+		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(waiting));
+
+		let mut b = track_producer("test");
+		if !cached {
+			write_group(&mut b, 5000, 5000);
+		}
+		routed.switch(&b);
+		parks(&mut run, &mut writer);
+		write_group(&mut b, 6000, 6000);
+		parks(&mut run, &mut writer);
+		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(waiting));
+
+		elapse(Duration::from_secs(3), &[&routed.copy, &b]).await;
+		if cached {
+			run.update(lite::SubscribeUpdate {
+				wanted_group: None,
+				priority: 9,
+				max_delay: None,
+				ranges: lite::Applied::Edit {
+					retired: vec![2],
+					added: Vec::new(),
+					retuned: Vec::new(),
+				},
+				order: Order::Ascending,
+			});
+		}
+		parks(&mut run, &mut writer);
+		assert_eq!(
+			run.opening.as_ref().map(|serve| serve.key),
+			Some(6000),
+			"cached {cached}"
+		);
+	}
+}
+
+/// A time range retuned before its copy places it ranks only the groups it reads once placed.
+#[kio::test]
+async fn lite07_a_range_retuned_before_it_is_placed_ranks_what_it_reads() {
+	let mut routed = track::Routed::new("test", crate::track::Info::timed());
+	let time = lite::Range {
+		start: Some(lite::Anchor::Time(5000)),
+		end: None,
+		priority: 5,
+		order: Order::Ascending,
+	};
+	let ranges = [history_at(1, Order::Ascending), time];
+	let gate = kio::Producer::new(false);
+	let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
+	let subscriber = routed
+		.logical
+		.consume()
+		.subscribe(Bounds::new(&ranges, None).groups())
+		.now_or_never()
+		.expect("an accepted logical track answers at once")
+		.unwrap();
+	let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &ranges);
+	parks(&mut run, &mut writer);
+	run.update(lite::SubscribeUpdate {
+		wanted_group: None,
+		priority: 9,
+		max_delay: None,
+		ranges: lite::Applied::Edit {
+			retired: Vec::new(),
+			added: Vec::new(),
+			retuned: vec![(
+				1,
+				time.with_policy(lite::Policy {
+					priority: 9,
+					order: Order::Ascending,
+				}),
+			)],
+		},
+		order: Order::Ascending,
+	});
+	parks(&mut run, &mut writer);
+	for key in [1000, 5000, 6000] {
+		write_group(&mut routed.copy, key, key);
+	}
+	parks(&mut run, &mut writer);
+	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(5000));
+}
+
+/// Whatever the routes, ranges, and groups do while credit is withheld, the subscription parks
+/// on the group its own ranges rank highest: none keeps taking another's place, and none a
+/// copy ranks by its own placements holds back a better one.
+#[kio::test]
+async fn lite07_the_best_group_waits_across_routes_and_edits() {
+	use rand::{RngExt, SeedableRng};
+	const SEC: u64 = 1000;
+	let hour = Duration::from_secs(3600);
+	for seed in 0..if cfg!(miri) { 2 } else { 100 } {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+		// Half age out of short budgets. The rest never do, so where each group belongs is always
+		// known.
+		let ages = seed % 2 == 0;
+		let policy = |rng: &mut rand::rngs::StdRng| lite::Policy {
+			priority: rng.random_range(1..4),
+			order: [Order::Ascending, Order::Descending][rng.random_range(0..2)],
+		};
+		let range = |rng: &mut rand::rngs::StdRng| {
+			let start = match rng.random_range(0..4) {
+				0 => lite::Anchor::Time(rng.random_range(0..12) * SEC),
+				1 => lite::Anchor::Absolute(track::Position {
+					group: rng.random_range(1..12) * SEC,
+					frame: rng.random_range(0..2),
+				}),
+				_ => lite::Anchor::Live {
+					min: Some(Duration::from_secs(rng.random_range(0..6))),
+					max: Some(if ages {
+						Duration::from_secs(rng.random_range(1..8))
+					} else {
+						hour
+					}),
+				},
+			};
+			let policy = policy(rng);
+			lite::Range {
+				start: Some(start),
+				end: None,
+				priority: policy.priority,
+				order: policy.order,
+			}
+		};
+
+		let mut routed = track::Routed::new("test", crate::track::Info::timed());
+		// Each copy with the last key it is read to, `None` while it serves.
+		let mut copies = vec![(routed.copy.clone(), None)];
+		let mut held = std::collections::BTreeSet::new();
+		for key in 1..6 {
+			if rng.random() {
+				write_group(&mut routed.copy, key * SEC, key * SEC);
+				held.insert(key * SEC);
+			}
+		}
+		let mut live = std::collections::BTreeMap::from([(0, history_at(1, Order::Ascending)), (1, range(&mut rng))]);
+		let ranges: Vec<_> = live.values().copied().collect();
+		let gate = kio::Producer::new(false);
+		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
+		let subscriber = routed
+			.logical
+			.consume()
+			.subscribe(Bounds::new(&ranges, None).groups())
+			.now_or_never()
+			.expect("an accepted logical track answers at once")
+			.unwrap();
+		let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &ranges);
+		parks(&mut run, &mut writer);
+
+		let mut next = 2;
+		for _ in 0..12 {
+			let (mut retired, mut added, mut retuned) = (Vec::new(), Vec::new(), Vec::new());
+			let mut aged = false;
+			match rng.random_range(0..6) {
+				0 => {
+					let boundary = held.last().copied();
+					let mut copy = track_producer("test");
+					if let Some(key) = boundary {
+						write_group(&mut copy, key, key);
+					}
+					routed.switch(&copy);
+					copies.last_mut().unwrap().1 = Some(boundary.unwrap_or(0));
+					copies.push((copy, None));
+				}
+				1 if ages => {
+					// Half outlast every budget, so where each group belongs is known again.
+					aged = rng.random();
+					let secs = if aged { 10 } else { rng.random_range(1..5) };
+					let copies: Vec<_> = copies.iter().map(|(copy, _)| copy).collect();
+					elapse(Duration::from_secs(secs), &copies).await;
+				}
+				1 | 2 => {
+					let at = rng.random_range(0..copies.len());
+					let newest = held.last().copied().unwrap_or(0);
+					let (copy, end) = &mut copies[at];
+					// Late under a replaced copy's cap, or past everything on the serving one.
+					let key = match end {
+						Some(end) => rng.random_range(0..=*end / SEC) * SEC,
+						None => newest + rng.random_range(1..4) * SEC,
+					};
+					if held.insert(key) {
+						write_group(copy, key, key);
+					}
+				}
+				3 => {
+					added.push((next, range(&mut rng)));
+					next += 1;
+				}
+				4 if live.len() > 1 => retired.push(*live.keys().nth(rng.random_range(0..live.len())).unwrap()),
+				_ => {
+					let (&id, &old) = live.iter().nth(rng.random_range(0..live.len())).unwrap();
+					retuned.push((id, old.with_policy(policy(&mut rng))));
+				}
+			}
+			for id in &retired {
+				live.remove(id);
+			}
+			live.extend(added.iter().chain(&retuned).copied());
+			if !(retired.is_empty() && added.is_empty() && retuned.is_empty()) {
+				let top = lite::Policy::top(live.values().map(lite::Range::policy));
+				run.update(lite::SubscribeUpdate {
+					wanted_group: None,
+					priority: top.priority,
+					max_delay: None,
+					ranges: lite::Applied::Edit {
+						retired,
+						added,
+						retuned,
+					},
+					order: top.order,
+				});
+			}
+			parks(&mut run, &mut writer);
+
+			// The best group by the ranges covering it, which the run reads apart from any copy.
+			let waiting = run.opening.as_ref().map(|serve| serve.key);
+			let best = held.iter().filter_map(|&key| {
+				if waiting != Some(key) && !run.track.is_unread(key) {
+					return None;
+				}
+				let frontier = run.covering(key).frontier;
+				// Aged out of all but the widest budget, unless nothing came after it.
+				let policy = match aged && held.last() != Some(&key) {
+					true => frontier.last()?.policy,
+					false => frontier.first()?.policy,
+				};
+				Some((policy.priority, crate::priority::in_group(key, 0, policy.order), key))
+			});
+			if let Some((.., best)) = best.max().filter(|_| !ages || aged) {
+				assert_eq!(waiting, Some(best), "seed {seed}: {live:?} over {held:?}");
+			}
+		}
+		*gate.write().ok().unwrap() = true;
+		parks(&mut run, &mut writer);
+		kio::clock::sim::yield_now().await;
+	}
 }
 
 /// With no stream of its own serving, as when another subscription holds the session's

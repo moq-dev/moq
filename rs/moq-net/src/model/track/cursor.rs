@@ -940,30 +940,57 @@ impl ops::Deref for Reservation {
 /// then its place in that policy's order ([`crate::priority::in_group`]), greater first.
 pub(crate) type Rank = (i8, i64);
 
+/// Where group `key` ranks going out at `policy`. Its first frame is no part of it: a cursor
+/// holds one group at a key, so no two it ranks differ by that alone.
+#[cfg(feature = "async")]
+fn rank(policy: Policy, key: u64) -> Rank {
+	(policy.priority, crate::priority::in_group(key, 0, policy.order))
+}
+
 // How many verdicts ranked reads judged on this thread, for tests bounding what a read costs.
 #[cfg(test)]
 thread_local! { pub(super) static JUDGED: Cell<usize> = const { Cell::new(0) }; }
 
 /// Which of the groups it holds unread an arrival read hands out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-pub(crate) enum Pick {
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum Pick<'a> {
 	/// The first in the subscription's order.
 	Next,
 	/// The one ranked highest by the policy it would go out at now: the top of the ranges still
-	/// wanting it, past the budgets of those it aged out of.
-	Ranked,
+	/// wanting it, past the budgets of those it aged out of. A front's copies rank by what its
+	/// reader does, given here, which its publisher ranks by too.
+	Ranked(Option<&'a Ranking<'a>>),
+}
+
+/// What a front's copies rank their groups by.
+#[derive(Clone, Debug)]
+pub(in super::super) struct Ranking<'a> {
+	/// The outermost reader's: each copy's own places a live join by what that copy holds, so
+	/// two copies would disagree.
+	pub window: &'a Window,
+	/// The groups a switch left without a successor on their copy, each with the policy it aged
+	/// down to by the serving copy's edge: none above that one wants it.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub aged: Vec<(u64, Policy)>,
+}
+
+impl Ranking<'_> {
+	/// Whether group `key` aged out of `policy` on the serving copy.
+	#[cfg(feature = "async")]
+	fn is_aged(&self, key: u64, policy: Policy) -> bool {
+		self.aged.iter().any(|&(aged, left)| aged == key && policy > left)
+	}
 }
 
 /// One read across all route copies. A yield must reach the caller before it can
 /// take a later copy's group, report a gap, or decide the window ran out.
-pub(in super::super) enum Scan {
-	Arrival(Pick),
+pub(in super::super) enum Scan<'a> {
+	Arrival(Pick<'a>),
 	Ordered(kio::coop::Budget),
 	Yielded,
 }
 
-impl Scan {
+impl Scan<'_> {
 	pub(in super::super) fn next(ordered: bool) -> Self {
 		match ordered {
 			// Each skip polls both the track and the drift verdict. Leave room
@@ -2196,9 +2223,14 @@ impl Cursor {
 	///
 	/// Each policy passes over groups it already rejected, including gaps in its coverage (see
 	/// [`Proven`]), so a backlog one range finds stale and another still wants costs each group
-	/// one look as it drains, not one per read.
+	/// one look as it drains, not one per read. Ranked by `ranking`, or else its own window: see
+	/// [`Pick::Ranked`].
 	#[cfg(feature = "async")]
-	pub(super) fn best_unread(&mut self, drift: &Drift) -> Option<(group::Consumer, Taken, Rank)> {
+	pub(super) fn best_unread(
+		&mut self,
+		ranking: Option<&Ranking>,
+		drift: &Drift,
+	) -> Option<(group::Consumer, Taken, Rank)> {
 		if let Some(added) = self.misses.as_mut().and_then(|misses| misses.take_added()) {
 			self.filter.proven.forget(added);
 		}
@@ -2213,46 +2245,42 @@ impl Cursor {
 				bound: drift.bound,
 				servable: drift.edge.servable.clone(),
 				floor: state.data.upstream.live_floor,
+				rankings: ranking.map(|ranking| ranking.window.rankings()),
 				owed,
 				edge: drift.edge.presentation(&state),
 				whole: *drift.edge.whole.0.get_or_init(|| state.live_edge(&Servable::ALL)),
 			},
 			changes,
 		);
-		let best = self.filter.window.ranked().find_map(|(&policy, layer)| {
+		// Judged anew each read: another route's edge can sit further back.
+		for &(key, _) in ranking.iter().flat_map(|ranking| &ranking.aged) {
+			proven.forget(key..=key);
+		}
+		let aged = |key, policy| ranking.is_some_and(|ranking| ranking.is_aged(key, policy));
+		let window = ranking.map_or(&self.filter.window, |ranking| ranking.window);
+		let best = window.ranked().find_map(|(&policy, layer)| {
 			let ascending = policy.order == Order::Ascending;
 			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
 				layer
 					.at(key)
 					.is_some_and(|budget| !state.is_stale(key, &drift.edge, budget))
+					&& !aged(key, policy)
 			})?;
-			Some((
-				key,
-				taken,
-				(policy.priority, crate::priority::in_group(key, 0, policy.order)),
-			))
+			Some((key, taken, rank(policy, key)))
 		});
 		// Every verdict passed over must still stand: judged afresh, the pick is the same. Only on
 		// the unit tests' frozen or simulated clock: on a live one a group can age, or a writer
 		// abort or start one, between the two scans.
 		#[cfg(test)]
 		{
-			let afresh = self
-				.filter
-				.window
+			let afresh = window
 				.reads()
-				.filter_map(|(range, run)| {
-					let policy = range.policy();
-					let budget = range.budget();
+				.filter_map(|(_, (policy, budget), run)| {
 					let (key, taken) =
 						self.first_unread(&state, owed, run, policy.order == Order::Ascending, |key| {
-							!state.is_stale(key, &drift.edge, budget)
+							!state.is_stale(key, &drift.edge, budget) && !aged(key, policy)
 						})?;
-					Some((
-						key,
-						taken,
-						(policy.priority, crate::priority::in_group(key, 0, policy.order)),
-					))
+					Some((key, taken, rank(policy, key)))
 				})
 				.max_by_key(|(_, _, rank)| *rank);
 			debug_assert_eq!(
@@ -2268,6 +2296,35 @@ impl Cursor {
 			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
 		};
 		Some((consumer, taken, rank))
+	}
+
+	/// Where group `key`, read or not, ranks now, as [`Self::best_unread`] ranks one unread, or
+	/// `None` when no range reads it. One aged past every budget keeps the rank of the widest,
+	/// so a publisher holding it lets it expire in place rather than give it back. Parks
+	/// `waiter` on what may lower it.
+	#[cfg(feature = "async")]
+	pub(super) fn rank(&self, key: u64, ranking: Option<&Ranking>, waiter: &kio::Waiter) -> Option<Rank> {
+		let Poll::Ready(Ok(drift)) = self.poll_drift(&self.servable, waiter) else {
+			return None;
+		};
+		let state = self.state.read();
+		let window = ranking.map_or(&self.filter.window, |ranking| ranking.window);
+		let policy = window.policy_at(key, |policy, budget| {
+			if ranking.is_some_and(|ranking| ranking.is_aged(key, policy)) {
+				return true;
+			}
+			// Parked first, so a group landing above while this judges wakes it.
+			let _ = state.cache.wakes().watch_landing(key, waiter);
+			state.is_stale(key, &drift.edge, budget)
+				|| state.poll_drifted(
+					key,
+					&drift.edge.servable,
+					clamp_max_delay(budget, drift.bound),
+					None,
+					waiter,
+				)
+		})?;
+		Some(rank(policy, key))
 	}
 
 	/// Remember rejected groups per policy until the window moves or the
@@ -3608,7 +3665,7 @@ impl Cursor {
 			// which the drift budget gives up below.
 			let ranked = match pick {
 				#[cfg(feature = "async")]
-				Pick::Ranked if held => self.best_unread(drift),
+				Pick::Ranked(ranking) if held => self.best_unread(ranking, drift),
 				_ => None,
 			};
 			if let Some((consumer, taken, rank)) = ranked {

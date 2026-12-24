@@ -38,6 +38,9 @@ pub(super) struct Basis {
 	pub(super) servable: Servable,
 	/// The floor below which a finite budget finds every group stale.
 	pub(super) floor: Option<u64>,
+	/// The [`Window::rankings`](super::Window::rankings) of a front's reader's window the runs were
+	/// judged under, `None` under the cursor's own, whose moves clear the runs themselves.
+	pub(super) rankings: Option<u64>,
 	/// Whether the cache serves the window, so owed groups are unread ones.
 	pub(super) owed: bool,
 	/// The edge the verdicts measured against, which softens them only by moving back.
@@ -52,6 +55,7 @@ impl Basis {
 		same(&self.servable, &now.servable)
 			&& self.bound == now.bound
 			&& self.floor == now.floor
+			&& self.rankings == now.rankings
 			&& self.owed == now.owed
 			&& ahead(self.edge, now.edge)
 			&& ahead(self.whole, now.whole)

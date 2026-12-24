@@ -398,19 +398,46 @@ impl Subscriber {
 	}
 
 	/// [`Self::poll_recv_group`], picking the group ranked highest by the policy it would go out
-	/// at now ([`Pick::Ranked`]) and handing it out only if it ranks above `above`, when given:
-	/// one refused stays unread, and the read is `Pending` without parking on it. Nothing ranked
-	/// lower holds back one ranked higher.
+	/// at now ([`Pick::Ranked`]) and handing it out only if it ranks above group `above`, when
+	/// given: one refused stays unread, and the read is `Pending` until either may rank
+	/// elsewhere. Nothing ranked lower holds back one ranked higher.
+	///
+	/// [`Self::rank`] alone judges both, so with `above` given back and the one handed out in
+	/// its place, `above` is refused in turn until a rank moves: two never trade places forever.
 	#[cfg(feature = "async")]
 	pub(crate) fn poll_recv_group_above(
 		&mut self,
-		above: Option<Rank>,
+		above: Option<u64>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
-		let admit = |_: &mut Self, reserved: &Reserved| {
-			above.is_none_or(|above| reserved.rank().is_some_and(|rank| rank > above))
+		let admit = |this: &mut Self, reserved: &Reserved| {
+			// One refused is worth another look only once `above` falls.
+			above.is_none_or(|above| {
+				this.rank(reserved.key(), None, &kio::Waiter::noop()) > this.rank(above, None, waiter)
+			})
 		};
-		self.poll_group_in(&mut Scan::Arrival(Pick::Ranked), admit, waiter)
+		self.poll_group_in(&mut Scan::Arrival(Pick::Ranked(None)), admit, waiter)
+	}
+
+	/// Whether this reader, or any copy a front reads, holds the group at `key` unread.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn is_unread(&self, key: u64) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.filter.owed.contains(&key),
+			Inner::Resume(resume, _) => resume.is_unread(key),
+		}
+	}
+
+	/// Where group `key`, handed out or not, ranks now by the ranges still wanting it, or else
+	/// the last that did, `None` when none reads it. A front ranks by the best of the copies
+	/// holding it, under `ranking`, its outermost reader's, or else its own. Parks `waiter` on
+	/// what may lower it.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn rank(&self, key: u64, ranking: Option<&Ranking>, waiter: &kio::Waiter) -> Option<Rank> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.rank(key, ranking, waiter),
+			Inner::Resume(resume, _) => resume.rank(key, ranking, waiter),
+		}
 	}
 
 	/// The next group an arrival read picks, or in key order for `ordered`, skipping any
@@ -1908,6 +1935,21 @@ impl Subscriber {
 				first_open(cursor.filter.window.runs(from), |key| state.hole_end(key, true))
 			}
 			Inner::Resume(resume, _) => resume.next_in_range(from),
+		}
+	}
+
+	/// The newest group held under the exclusive `cap` that any later one could age: the one
+	/// [`Self::has_successor`] finds none for. A nested front answers for its serving copy.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn newest_below(&self, cap: Option<u64>) -> Option<u64> {
+		match &self.inner {
+			Inner::Plain(cursor) => {
+				let state = cursor.state.read();
+				state.find_servable(&cursor.servable.below(cap), 0, true, |slot| {
+					slot.succeeds().then_some(slot.group.start)
+				})
+			}
+			Inner::Resume(resume, _) => resume.newest_below(cap),
 		}
 	}
 

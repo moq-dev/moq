@@ -204,17 +204,17 @@ impl<const S: usize, const G: usize> World<S, G> {
 		let groups = &self.subs[s].groups;
 		let held = (0..G).filter(|&j| groups[j] == Group::Serving).map(|j| self.rank(s, j));
 		let admit = self.subs[s].cursor.admit(
-			waiting.map(|k| self.rank(s, k)),
+			waiting.map(|k| (k as u64, self.rank(s, k))),
 			held,
 			self.gave || self.config == Config::Mixed,
 		);
 		let next = match admit {
 			Admit::All | Admit::Best => pick,
 			Admit::None => None,
-			Admit::Above(rank) => (0..G)
+			Admit::Above(above) => (0..G)
 				.filter(|&j| groups[j] == Group::Cached)
 				.max_by_key(|&j| self.rank(s, j))
-				.filter(|&j| self.rank(s, j) > rank),
+				.filter(|&j| self.rank(s, j) > self.rank(s, above as usize)),
 		};
 		let Some(k) = next else {
 			self.subs[s].cursor.take_rerank();

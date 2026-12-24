@@ -252,6 +252,45 @@ impl Subscriber {
 		sub.watch_stale(&candidate.reserved, waiter);
 	}
 
+	/// Whether any copy holds group `key` unread.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn is_unread(&self, key: u64) -> bool {
+		self.reader().copies.iter().any(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.is_unread(key),
+			Sub::Pending(_) => false,
+		})
+	}
+
+	/// Where group `key` ranks now: see [`track::Subscriber::rank`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn rank(
+		&self,
+		key: u64,
+		ranking: Option<&track::Ranking>,
+		waiter: &kio::Waiter,
+	) -> Option<track::Rank> {
+		let mut reader = self.reader();
+		reader.window();
+		let window = ranking.map_or(&reader.window, |ranking| ranking.window);
+		let serving = reader.serving();
+		let holds = |copy: &&Copy| copy.track.peek_group(key).is_some();
+		// A copy never hands out a group past its cap, though its track may hold it.
+		let reaches = |copy: &&Copy| copy.end().is_none_or(|end| key < end);
+		// A copy without it cannot tell how far it aged, so it judges only a group none holds.
+		let evicted = !reader.copies.iter().filter(reaches).any(|copy| holds(&copy));
+		(reader.copies.iter().filter(reaches))
+			.filter(|copy| evicted || holds(copy))
+			.filter_map(|copy| match &copy.sub {
+				Sub::Ready(sub) => {
+					let mut aged = ranking.map_or_else(Vec::new, |ranking| ranking.aged.clone());
+					aged.extend(copy.aged(key, window, &serving, waiter).map(|policy| (key, policy)));
+					sub.rank(key, Some(&track::Ranking { window, aged }), waiter)
+				}
+				Sub::Pending(_) => None,
+			})
+			.max()
+	}
+
 	/// Whether any copy folded `key` into its record's floor, where giving it back cannot untell it.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn copy_folded(&self, key: u64) -> bool {
@@ -654,6 +693,15 @@ impl Subscriber {
 			.copies
 			.last()
 			.is_some_and(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.has_successor(key, cap)))
+	}
+
+	/// See [`track::Subscriber::newest_below`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn newest_below(&self, cap: Option<u64>) -> Option<u64> {
+		match &self.reader().copies.last()?.sub {
+			Sub::Ready(sub) => sub.newest_below(cap),
+			Sub::Pending(_) => None,
+		}
 	}
 
 	/// The freshness bound the serving copy holds its readers to; see

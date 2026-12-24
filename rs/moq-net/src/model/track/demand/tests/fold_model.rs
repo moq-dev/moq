@@ -53,8 +53,8 @@ impl Machine for Fold {
 			let widest = covering.clone().map(|(range, _)| range.budget()).max();
 			let mut actual = window
 				.reads()
-				.filter(|(_, span)| span.contains(&key))
-				.map(|(range, _)| *range)
+				.filter(|(.., span)| span.contains(&key))
+				.map(|(range, ..)| *range)
 				.peekable();
 			if actual.peek().is_some() != widest.is_some() {
 				return Err("FoldRule");

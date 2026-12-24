@@ -23439,12 +23439,11 @@ async fn a_ranked_range_looks_past_its_stale_group_another_range_holds() {
 	assert_eq!(group.start, 4);
 
 	// Group 3 went stale behind group 4 for the live join, while group 2 lands right behind
-	// group 1 now. A history group 5 waits for credit.
+	// group 1 now. Group 3 waits for credit, ranked by the history range.
 	kio::clock::sim::advance(Duration::from_secs(2)).await;
 	write_group(&producer, 1);
 	write_group(&producer, 2);
-	let waiting = (1, crate::priority::in_group(5, 0, Order::Descending));
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group_above(Some(waiting), &waiter) else {
+	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group_above(Some(3), &waiter) else {
 		panic!("group 1 still ranks by the live join");
 	};
 	assert_eq!(group.start, 1);

@@ -100,21 +100,12 @@ const ENOUGH: u64 = 8;
 /// The failures the product is known to have. A sweep counts and prints them, and fails only past
 /// [`TOLERATED`] of one. A known failure still ends its own schedule, whose later checks never run.
 /// Delete each with its issue.
-///
-/// A livelock names only the session's end that spun, so either end's may be the other's bug.
-const KNOWN: [Known; 2] = [
-	Known {
-		text: "a routing loop across three relays ends with its routes",
-		issue: "https://github.com/moq-dev/moq/issues/13406",
-		// Only a link tells a relay the path its tracks come through.
-		meshes: &[Mesh::Lite07],
-	},
-	Known {
-		text: "livelock: the task spawned at rs/moq-tokio/src/server.rs",
-		issue: "https://github.com/moq-dev/moq/issues/13131",
-		meshes: &[Mesh::Lite07, Mesh::Kixel],
-	},
-];
+const KNOWN: [Known; 1] = [Known {
+	text: "a routing loop across three relays ends with its routes",
+	issue: "https://github.com/moq-dev/moq/issues/13406",
+	// Only a link tells a relay the path its tracks come through.
+	meshes: &[Mesh::Lite07],
+}];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Known {

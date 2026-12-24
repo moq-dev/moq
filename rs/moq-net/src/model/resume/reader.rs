@@ -352,6 +352,12 @@ impl Reader {
 		if !reached.is_empty() {
 			self.window.edit([], &reached, None, &ReachedBack);
 		}
+		// Placed as a time start, a live join still ranks its groups by its `max`.
+		for (key, _) in placed.iter().chain(&reached) {
+			if let Some(range) = self.mirrored.ranges().get(key) {
+				self.window.rank_as(*key, range);
+			}
+		}
 	}
 
 	/// Follow the route: subscribe to a new copy, mark the ones it replaced, and mirror
@@ -411,6 +417,7 @@ impl Reader {
 							return true;
 						}
 						self.mirrored.retune(*key, *range);
+						self.window.rank_as(*key, range);
 						retuned.insert(*key);
 						false
 					});
@@ -1326,6 +1333,25 @@ impl Reader {
 		self.copies[index].superseded(key, budget, &self.serving(), &kio::Waiter::noop())
 	}
 
+	/// The groups copy `index` ranks below its own verdict (see [`track::Ranking::aged`]): what
+	/// `outer` says of them, and the copy's last once a switch replaced it. Never parks, as
+	/// [`Self::superseded`].
+	#[cfg(feature = "async")]
+	fn aged(&self, index: usize, outer: Option<&track::Ranking>) -> Vec<(u64, track::Policy)> {
+		let mut aged = outer.map_or_else(Vec::new, |outer| outer.aged.clone());
+		let copy = &self.copies[index];
+		// Before the lookup: a reader following one route pays nothing.
+		if copy.replaced
+			&& let Sub::Ready(sub) = &copy.sub
+			&& let Some(key) = sub.newest_below(copy.end())
+		{
+			let window = outer.map_or(&self.window, |outer| outer.window);
+			let left = copy.aged(key, window, &self.serving(), &kio::Waiter::noop());
+			aged.extend(left.map(|left| (key, left)));
+		}
+		aged
+	}
+
 	pub(super) fn deliverable(copy: &Copy, key: u64, delivered: &Delivered) -> bool {
 		let replaced = copy.until.is_some_and(|until| until.is_none_or(|until| key > until));
 		!replaced && !delivered.contains(key)
@@ -1462,6 +1488,11 @@ impl Reader {
 		waiter: &kio::Waiter,
 	) -> Option<Poll<std::result::Result<Option<Candidate>, Failure>>> {
 		let ordered = scan.ordered();
+		// What a ranked read's copies rank by, if not this reader's window.
+		let ranking = match scan {
+			track::Scan::Arrival(track::Pick::Ranked(ranking)) => Some(*ranking),
+			_ => None,
+		};
 		self.sync(waiter);
 		self.groups_read = true;
 		self.withheld = None;
@@ -1499,6 +1530,14 @@ impl Reader {
 			let mut late = ran_out;
 			let mut arrivals = copy.track.arrived();
 			loop {
+				// Settled first: every copy ranks by it.
+				#[cfg(feature = "async")]
+				let aged = ranking.map(|outer| {
+					self.window();
+					self.aged(index, outer)
+				});
+				#[cfg(not(feature = "async"))]
+				let aged = ranking.map(|_| Vec::new());
 				let copy = &mut self.copies[index];
 				let fills = ordered && copy.fills;
 				let sub = match copy.poll_ready(groups, waiter) {
@@ -1520,7 +1559,14 @@ impl Reader {
 				}
 				// The copy's own record bills to its track as a direct reader's does, including
 				// what a peek skipped before it parked.
-				let res = sub.poll_peek_group(scan, waiter);
+				let res = match (ranking, aged) {
+					(Some(outer), Some(aged)) => {
+						let window = outer.map_or(&self.window, |outer| outer.window);
+						let ranking = track::Ranking { window, aged };
+						sub.poll_peek_group(&mut track::Scan::Arrival(track::Pick::Ranked(Some(&ranking))), waiter)
+					}
+					_ => sub.poll_peek_group(scan, waiter),
+				};
 				sub.record_mut().skipped.forward(&mut record.skipped, delivered);
 				sub.settle_record(None);
 				match res {
@@ -1582,7 +1628,7 @@ impl Reader {
 							}
 							continue;
 						}
-						// A ranked read takes the copies' best by rank, each copy ranking its own.
+						// A ranked read takes the copies' best by rank, all ranked by one window.
 						let rank = reserved.rank();
 						let goes_first = |first: &Candidate| match (rank, first.rank()) {
 							(Some(rank), Some(other)) => rank >= other,

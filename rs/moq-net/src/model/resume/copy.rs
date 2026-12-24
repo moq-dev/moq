@@ -449,6 +449,22 @@ impl Copy {
 			&& serving.stale(key, budget, waiter)
 	}
 
+	/// The policy of `window` that group `key` ages down to by the serving copy's edge, or
+	/// `None` when this copy's own judges it; see [`Self::superseded`].
+	#[cfg(feature = "async")]
+	pub(super) fn aged(
+		&self,
+		key: u64,
+		window: &Window,
+		serving: &Serving<'_>,
+		waiter: &kio::Waiter,
+	) -> Option<track::Policy> {
+		if !self.replaced || self.fills {
+			return None;
+		}
+		window.policy_at(key, |_, budget| self.superseded(key, budget, serving, waiter))
+	}
+
 	/// Whether the serving copy aged out the last possible group under this cap.
 	fn expired(&self, end: u64, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
 		self.replaced
