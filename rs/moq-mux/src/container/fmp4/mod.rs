@@ -981,10 +981,9 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 	Ok(trak)
 }
 
-/// All-ones: the ISO/IEC 14496-12 spelling of "duration not known up front", which is always
-/// the case for the live fragmented streams synthesized here. Zero reads as an empty file to a
-/// strict parser, and VLC refuses to play one.
-const UNKNOWN_DURATION: u64 = u64::MAX;
+/// A duration not known up front, which is always the case for the live fragmented streams
+/// synthesized here. Zero reads as an empty file to a strict parser, and VLC refuses to play one.
+const UNKNOWN_DURATION: Option<u64> = None;
 
 fn build_video_trak(
 	track_id: u32,
@@ -1113,10 +1112,13 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 	mp4_atom::Mdia {
 		mdhd: mp4_atom::Mdhd {
 			timescale,
+			// The samples this init indexes: none, since they all follow in fragments.
+			duration: Some(0),
 			// An empty language packs to 0, the old Macintosh code for English.
 			language: crate::container::lang::UNDETERMINED.into(),
 			..Default::default()
 		},
+		elng: None,
 		hdlr: mp4_atom::Hdlr {
 			handler: mp4_atom::FourCC::new(handler),
 			name: String::new(),
@@ -1471,12 +1473,17 @@ mod tests {
 	#[test]
 	fn synthesized_init_declares_unknown_duration() {
 		let trak = synthesize_audio_trak(1, 44_100, &aac_config(None)).unwrap();
-		assert_eq!(trak.tkhd.duration, u64::MAX);
+		assert_eq!(trak.tkhd.duration, None);
 
 		let init = encode_init(None, vec![trak], Vec::new()).unwrap();
 		let moov = moov(&init);
-		assert_eq!(moov.mvhd.duration, u64::MAX);
-		assert_eq!(moov.trak[0].tkhd.duration, u64::MAX);
+		assert_eq!(moov.mvhd.duration, None);
+		assert_eq!(moov.trak[0].tkhd.duration, None);
+		assert_eq!(
+			moov.trak[0].mdia.mdhd.duration,
+			Some(0),
+			"every sample follows in fragments"
+		);
 	}
 
 	/// Opus media time counts priming; Hang time places the first kept sample at the

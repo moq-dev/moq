@@ -1157,9 +1157,9 @@ dependencies = [
 
 [[package]]
 name = "mp4-atom"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "327faeb7d11fc3735194fdaeaa82af72167801bf39dd3d6b2684c8fc5cd7fc19"
+checksum = "bf59a3b55b78fa7b0eeddb49f028a3d120e7582c613e5763719a25ac00531691"
 dependencies = [
  "bytes",
  "derive_more",

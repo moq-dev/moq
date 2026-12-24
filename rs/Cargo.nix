@@ -2173,7 +2173,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             features = [
               "fs"
@@ -2296,7 +2296,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             target = { target, features }: (target."unix" or false);
             features = [
@@ -2387,7 +2387,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             target = { target, features }: (target."unix" or false);
             features = [
@@ -9012,9 +9012,9 @@ rec {
       };
       "fs-err" = rec {
         crateName = "fs-err";
-        version = "3.3.2";
+        version = "3.3.3";
         edition = "2018";
-        sha256 = "0aazlhygf35w2ys2y7jcwv1086yq89b1rqcs48sp4vwg7dkmpjdm";
+        sha256 = "03qzxqh3r46kqy1y99mahk0rs9wa9da4ghlmc999s8166w0yrb4g";
         libName = "fs_err";
         authors = [
           "Andrew Hickman <andrew.hickman1@sky.com>"
@@ -9581,7 +9581,7 @@ rec {
         dependencies = [
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             target = { target, features }: (!(target."windows" or false));
             features = [ "system" ];
@@ -15677,11 +15677,11 @@ rec {
           "encode"
         ];
       };
-      "kodecs-h264 0.6.0" = rec {
+      "kodecs-h264 0.6.1" = rec {
         crateName = "kodecs-h264";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
-        sha256 = "0453q3lr4q3rq95smxy485rwjzqxb495za2qmpbx8xzny0njn3h5";
+        sha256 = "1xkvf06z2i7xmjns35yph2qv19yp3d81kn00fzfr41k29klykihn";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15707,9 +15707,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.4.2";
+        version = "0.4.3";
         edition = "2024";
-        sha256 = "14d6jw0yzyzr217lfywqbw4xdfcjskkhn35njl3pcgk7rr7hi3r1";
+        sha256 = "0zaixm77kvjb49mmrsbjxpv972ghdnlyr7w1x51fkxp77mkx0q35";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -15719,7 +15719,7 @@ rec {
         dependencies = [
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.0";
+            packageId = "kodecs-h264 0.6.1";
             usesDefaultFeatures = false;
           }
           {
@@ -15731,9 +15731,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2021";
-        sha256 = "029kkj88m6najdgv0px6dnlraanqzajxqh30dwvj9zmcz2hv6sdh";
+        sha256 = "0miwjdikh5vyj82jkmcvhh5bws4apsa4ly3knlhfng6vcry2pbv0";
         libName = "kodecs_nvenc";
         dependencies = [
           {
@@ -15759,9 +15759,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.2.1";
+        version = "0.3.0";
         edition = "2024";
-        sha256 = "04x69p2p6hbvrr8x2kd9ahrwdwlnn1afy160pvs0cn4jf6f2vrlj";
+        sha256 = "0mkvj6a8lvldl2ql0966bqpgp7y4zvnn6825xw4ab4lhnc5panj3";
         libName = "kodecs_opus";
         dependencies = [
           {
@@ -15774,9 +15774,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
-        sha256 = "1mxrkil02jl30s594ak8aj7r8c5d16ycqhgg85ak82pcd951iy92";
+        sha256 = "0n79w5pvpv5lw10vrwjk8ng4x4rxf0qkx9icl8fsmh2mz6dl425w";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15809,9 +15809,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.6.3";
+        version = "0.6.4";
         edition = "2024";
-        sha256 = "0xhn4q90ln9chvhzasjg64sphqdisilbh1wwwlqbp73ik3q47fs1";
+        sha256 = "0k5ddikm04w3dzisvmi9qgra8frdkw4n6qp9a4yib2m66ywq0lr4";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15885,10 +15885,6 @@ rec {
           {
             name = "sha1";
             packageId = "sha1";
-          }
-          {
-            name = "streaming-stats";
-            packageId = "streaming-stats";
           }
           {
             name = "thiserror";
@@ -16423,9 +16419,9 @@ rec {
       };
       "libc" = rec {
         crateName = "libc";
-        version = "0.2.191";
+        version = "0.2.192";
         edition = "2021";
-        sha256 = "02i4j7pjh129y92rijaia4576131fa2xjsii1dc3c1fnlv4qgkb5";
+        sha256 = "0223jax4v8rxd5qkll78qsig4y9892z73h2ccgfrxq3pad8bxk4c";
         features = {
           "default" = [ "std" ];
           "rustc-dep-of-std" = [
@@ -16822,7 +16818,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [
               "std"
               "fs"
@@ -20255,7 +20251,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.0";
+            packageId = "kodecs-h264 0.6.1";
             usesDefaultFeatures = false;
           }
           {
@@ -22677,7 +22673,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.0";
+            packageId = "kodecs-h264 0.6.1";
             usesDefaultFeatures = false;
             features = [ "decode" ];
           }
@@ -23436,9 +23432,9 @@ rec {
       };
       "mp4-atom" = rec {
         crateName = "mp4-atom";
-        version = "0.17.1";
+        version = "0.18.0";
         edition = "2021";
-        sha256 = "06gwsxfgrj444rmkvp9rpw0ph5kjmy1ambpxji8p7hqzs6vswzrj";
+        sha256 = "148nac0aq9csf5imfgk15icff86ilclg0jfvxl77pykqbfss6ndz";
         libName = "mp4_atom";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -41145,7 +41141,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [
               "std"
               "fs"
@@ -41428,7 +41424,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             target =
               { target, features }:
@@ -41780,7 +41776,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [
               "fs"
               "process"
@@ -45911,11 +45907,11 @@ rec {
           "use-libc-auxv"
         ];
       };
-      "rustix 1.1.6" = rec {
+      "rustix 1.1.7" = rec {
         crateName = "rustix";
-        version = "1.1.6";
+        version = "1.1.7";
         edition = "2021";
-        sha256 = "1ajqv2zxmfms30hhvp5bdzpixn5xqnz7s871vpa56h99wm16grz5";
+        sha256 = "0l9g0w0gh6qsycbv2n86vq7bppzb1njjm7ay3fjxb2c9kihjiz3q";
         authors = [
           "Dan Gohman <dev@sunfishcode.online>"
           "Jakub Konka <kubkon@jakubkonka.com>"
@@ -46153,7 +46149,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
+            packageId = "windows-sys 0.101.0";
             target = { target, features }: (target."windows" or false);
             features = [
               "Win32_Foundation"
@@ -49909,23 +49905,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "dtls" ];
       };
-      "streaming-stats" = rec {
-        crateName = "streaming-stats";
-        version = "0.2.3";
-        edition = "2015";
-        sha256 = "0iz5dlq51w5hxjrv6a4hpf8rrj91kgvy0s9mhj0j12il9v771mmh";
-        libName = "stats";
-        authors = [
-          "Andrew Gallant <jamslam@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-        ];
-
-      };
       "strength_reduce" = rec {
         crateName = "strength_reduce";
         version = "0.2.4";
@@ -50809,7 +50788,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: ((target."unix" or false) || ("wasi" == target."os" or null));
             features = [ "fs" ];
           }
@@ -50860,7 +50839,7 @@ rec {
         dependencies = [
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target."unix" or false);
             features = [ "termios" ];
           }
@@ -54236,9 +54215,9 @@ rec {
       };
       "usage-rs" = rec {
         crateName = "usage-rs";
-        version = "7.6.1";
+        version = "7.7.0";
         edition = "2024";
-        sha256 = "1v1y2m381lx3zvk5i681vkyqngm9q9pf4dchbcp8m8g3bi238420";
+        sha256 = "1532wz7kblzmnfm50i76x9szb5yhsx6mxw9kf3y5a3lp392i42yi";
         libName = "usage_rs";
         authors = [
           "Jeff Dickey @jdx"
@@ -54363,9 +54342,9 @@ rec {
       };
       "uuid" = rec {
         crateName = "uuid";
-        version = "1.29.3";
+        version = "1.30.0";
         edition = "2021";
-        sha256 = "0r1v5bh3xrdqgrywfmg9yqplyjm018a5gs0345qvvx52zxfv251w";
+        sha256 = "0jw4pmh807xvmk5f6dxynqv17xx31hknmh04fhcnp80rz8ia3yr2";
         dependencies = [
           {
             name = "getrandom";
@@ -54432,26 +54411,25 @@ rec {
           ];
           "bytemuck" = [ "dep:bytemuck" ];
           "default" = [ "std" ];
-          "fast-rng" = [
-            "rng"
-            "dep:rand"
-          ];
+          "fast-rng" = [ "rng-rand" ];
           "js" = [
             "dep:wasm-bindgen"
             "dep:js-sys"
+            "dep:uuid-rng-internal-lib"
+            "uuid-rng-internal-lib/js"
           ];
           "md5" = [ "dep:md-5" ];
           "rng" = [ "dep:getrandom" ];
           "rng-getrandom" = [
             "rng"
             "dep:getrandom"
-            "uuid-rng-internal-lib"
+            "dep:uuid-rng-internal-lib"
             "uuid-rng-internal-lib/getrandom"
           ];
           "rng-rand" = [
             "rng"
             "dep:rand"
-            "uuid-rng-internal-lib"
+            "dep:uuid-rng-internal-lib"
             "uuid-rng-internal-lib/rand"
           ];
           "serde" = [ "dep:serde_core" ];
@@ -54461,7 +54439,6 @@ rec {
             "wasm-bindgen?/std"
             "js-sys?/std"
           ];
-          "uuid-rng-internal-lib" = [ "dep:uuid-rng-internal-lib" ];
           "v3" = [ "md5" ];
           "v4" = [ "rng" ];
           "v5" = [ "sha1" ];
@@ -54988,7 +54965,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [
               "event"
               "fs"
@@ -55068,7 +55045,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [ "event" ];
           }
           {
@@ -55125,7 +55102,7 @@ rec {
         dependencies = [
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             features = [ "shm" ];
           }
           {
@@ -63219,7 +63196,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.0";
+            packageId = "kodecs-h264 0.6.1";
             usesDefaultFeatures = false;
             features = [ "encode" ];
           }
@@ -63588,7 +63565,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
               "fs"
@@ -63597,7 +63574,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "event"
@@ -63614,7 +63591,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "event"
@@ -64723,7 +64700,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264 0.6.0";
+            packageId = "kodecs-h264 0.6.1";
             usesDefaultFeatures = false;
             features = [ "encode" ];
           }
@@ -65092,7 +65069,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
               "fs"
@@ -65101,7 +65078,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "event"
@@ -65118,7 +65095,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "event"
@@ -65819,7 +65796,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             features = [
               "std"
@@ -65981,7 +65958,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             features = [
               "std"
@@ -66773,7 +66750,7 @@ rec {
           }
           {
             name = "rustix";
-            packageId = "rustix 1.1.6";
+            packageId = "rustix 1.1.7";
             usesDefaultFeatures = false;
             target = { target, features }: (target."unix" or false);
             features = [

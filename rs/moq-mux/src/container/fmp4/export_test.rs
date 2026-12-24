@@ -2689,7 +2689,10 @@ async fn check_cmaf_timing(interior: u64, tail: u64, end_ms: u64) {
 			break movie;
 		}
 	};
-	assert_eq!(movie.mvhd.duration * 1000, end_ms * u64::from(movie.mvhd.timescale));
+	assert_eq!(
+		movie.mvhd.duration.unwrap() * 1000,
+		end_ms * u64::from(movie.mvhd.timescale)
+	);
 }
 
 /// The single track's media timescale, from an init segment.
@@ -3493,7 +3496,10 @@ async fn declared_mp4_ends_one_picture_after_the_last_presentation() {
 	let mut cursor = Cursor::new(file.as_slice());
 	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
 		if let mp4_atom::Any::Moov(moov) = atom {
-			assert_eq!(moov.mvhd.duration * 1000 / u64::from(moov.mvhd.timescale), 1240);
+			assert_eq!(
+				moov.mvhd.duration.unwrap() * 1000 / u64::from(moov.mvhd.timescale),
+				1240
+			);
 			return;
 		}
 	}
@@ -3828,6 +3834,37 @@ async fn mdhd_states_the_catalog_language() {
 		}
 		let init = super::Muxer::video(&config).unwrap().init().unwrap().unwrap();
 		assert_eq!(language(&init), written, "{source:?}");
+	}
+}
+
+/// A passed-through source's `elng` supersedes its `mdhd`, so it stands only until the catalog
+/// names a language.
+#[test]
+fn a_catalog_language_replaces_the_source_elng() {
+	use hang::catalog::{AudioCodec, AudioConfig, Container};
+
+	for (lang, mdhd, elng) in [(None, "por", Some("pt-BR")), (Some("es-419"), "spa", None)] {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		let mut trak = super::synthesize_audio_trak(1, 48_000, &config).unwrap();
+		trak.mdia.mdhd.language = "por".into();
+		trak.mdia.elng = Some(mp4_atom::Elng {
+			extended_language: "pt-BR".into(),
+		});
+		config.container = Container::Cmaf {
+			init: super::encode_init(None, vec![trak], Vec::new()).unwrap(),
+		};
+		config.lang = lang.map(str::to_owned);
+
+		let init = super::Muxer::audio(&config).unwrap().init().unwrap().unwrap();
+		let (mut ftyp, mut traks, mut trexs) = (None, Vec::new(), Vec::new());
+		super::export::extract_init(&init, 1, None, &mut ftyp, &mut traks, &mut trexs).unwrap();
+		let mdia = &traks[0].mdia;
+		assert_eq!(mdia.mdhd.language, mdhd, "{lang:?}");
+		assert_eq!(
+			mdia.elng.as_ref().map(|elng| elng.extended_language.as_str()),
+			elng,
+			"{lang:?}"
+		);
 	}
 }
 

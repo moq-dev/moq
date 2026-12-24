@@ -1613,7 +1613,7 @@ impl<S: Stream> Export<S> {
 /// and rejects it ("no tfhd for track"). It also keeps a merged multi-track moov
 /// from colliding when two single-track source inits both used id `1`.
 ///
-/// The catalog's `lang` replaces the source's `mdhd` language, which stands when the catalog
+/// The catalog's `lang` replaces the source's `mdhd` and `elng` language, which stands when the catalog
 /// names none, unless it is no ISO 639-2 code: a zero one reads as English.
 pub(crate) fn extract_init(
 	init: &Bytes,
@@ -1644,6 +1644,10 @@ pub(crate) fn extract_init(
 					trak.tkhd.duration = super::UNKNOWN_DURATION;
 					if lang.is_some() || super::config::lang(&trak).is_none() {
 						trak.mdia.mdhd.language = crate::container::lang::terminology(lang);
+					}
+					if lang.is_some() {
+						// It supersedes `mdhd`, so the source's would hide the catalog's.
+						trak.mdia.elng = None;
 					}
 					traks.push(trak);
 				}
@@ -2448,7 +2452,7 @@ mod tests {
 			},
 			trak: vec![mp4_atom::Trak {
 				tkhd: mp4_atom::Tkhd {
-					duration: 30_000, // 30s at the source's 1 kHz movie scale
+					duration: Some(30_000), // 30s at the source's 1 kHz movie scale
 					..Default::default()
 				},
 				mdia: mp4_atom::Mdia {
@@ -2472,8 +2476,7 @@ mod tests {
 
 		assert_eq!(traks.len(), 1);
 		assert_eq!(
-			traks[0].tkhd.duration,
-			u64::MAX,
+			traks[0].tkhd.duration, None,
 			"a live fragmented init declares an unknown duration"
 		);
 	}

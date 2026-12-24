@@ -597,6 +597,9 @@ fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8]
 	// The chapters as a finish placed them, in movie ticks, which its 100 ns starts keep
 	// exactly, as a finish places each on the first tick of its 100 ns.
 	let movie = u128::from(moov.mvhd.timescale);
+	let Some(duration) = moov.mvhd.duration else {
+		return Ok(false);
+	};
 	if movie == 0 || chpl.entries.is_empty() || chpl.entries.len() > CHPL_LIMIT {
 		return Ok(false);
 	}
@@ -605,7 +608,7 @@ fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8]
 		let ticks = (u128::from(entry.start) * movie).div_ceil(10_000_000);
 		match u64::try_from(ticks) {
 			Ok(start)
-				if start < moov.mvhd.duration
+				if start < duration
 					&& u128::from(start) * 10_000_000 / movie == u128::from(entry.start)
 					&& placed.last().is_none_or(|&(last, _)| last <= start) =>
 			{
@@ -614,7 +617,7 @@ fn keeps_chapters<F: Read + Seek>(file: &mut F, end: u64, eof: u64, plain: &[u8]
 			_ => return Ok(false),
 		}
 	}
-	let Ok((expected, body)) = chapter_track(id, moov.mvhd.timescale, moov.mvhd.duration, &placed, end) else {
+	let Ok((expected, body)) = chapter_track(id, moov.mvhd.timescale, duration, &placed, end) else {
 		return Ok(false);
 	};
 	let Some(stored) = read_at(file, text.body, text.end - text.body, eof)? else {
@@ -769,6 +772,7 @@ impl Description {
 		let moov = mp4_atom::Moov {
 			mvhd: mp4_atom::Mvhd {
 				timescale,
+				duration: Some(0),
 				..Default::default()
 			},
 			trak: vec![self.trak.clone()],
@@ -962,8 +966,8 @@ impl Index {
 			let delay = to_movie(timeline.start, timescale)? - origin;
 			let presented = to_movie(timeline.duration, timescale)?;
 			let mut trak = trak.clone();
-			trak.mdia.mdhd.duration = timeline.deltas.iter().map(|&delta| u64::from(delta)).sum();
-			trak.tkhd.duration = delay.checked_add(presented).ok_or(Error::PtsOverflow)?;
+			trak.mdia.mdhd.duration = Some(timeline.deltas.iter().map(|&delta| u64::from(delta)).sum());
+			trak.tkhd.duration = Some(delay.checked_add(presented).ok_or(Error::PtsOverflow)?);
 			// FFmpeg shifts the edit origin for negative composition offsets. Move
 			// both the pictures and the edit by the same amount, so ctts is unsigned.
 			let shift = if matches!(movie_end, MovieEnd::Current) {
@@ -988,7 +992,7 @@ impl Index {
 		}
 		traks.sort_by_key(|trak| (trak.mdia.hdlr.handler != b"vide".into(), trak.tkhd.track_id));
 
-		let duration = traks.iter().map(|trak| trak.tkhd.duration).max().unwrap_or(0);
+		let duration = traks.iter().filter_map(|trak| trak.tkhd.duration).max().unwrap_or(0);
 		let last_track_id = traks.iter().map(|trak| trak.tkhd.track_id).max().unwrap_or(0);
 		let mut next_track_id = last_track_id
 			.checked_add(1)
@@ -1047,7 +1051,7 @@ impl Index {
 		let moov = mp4_atom::Moov {
 			mvhd: mp4_atom::Mvhd {
 				timescale: self.timescale,
-				duration,
+				duration: Some(duration),
 				// Normal playback rate and full volume; both default to 0.
 				rate: mp4_atom::FixedPoint::from(1),
 				volume: mp4_atom::FixedPoint::from(1),
@@ -1205,18 +1209,19 @@ fn chapter_track(
 			// Text a player lists rather than shows, so it is not enabled.
 			enabled: false,
 			in_movie: true,
-			duration,
+			duration: Some(duration),
 			..Default::default()
 		},
 		edts: edits(first, 0, duration - first, false),
 		mdia: mp4_atom::Mdia {
 			mdhd: mp4_atom::Mdhd {
 				timescale,
-				duration: length,
+				duration: Some(length),
 				// Undetermined, which a zero decodes as three backticks instead.
 				language: "und".into(),
 				..Default::default()
 			},
+			elng: None,
 			hdlr: mp4_atom::Hdlr {
 				handler: b"text".into(),
 				name: String::new(),
@@ -2132,8 +2137,8 @@ mod tests {
 		let movie = moov(atoms(&file));
 		let video = trak(&movie, b"vide");
 		let duration = u64::from(movie.mvhd.timescale) / 5;
-		assert_eq!(movie.mvhd.duration, duration);
-		assert_eq!(video.tkhd.duration, duration);
+		assert_eq!(movie.mvhd.duration, Some(duration));
+		assert_eq!(video.tkhd.duration, Some(duration));
 		let edits = &video.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
 		assert_eq!(edits.len(), 1);
 		// The first picture presents at the composition shift, 100 ms before the edit.
@@ -2686,7 +2691,10 @@ mod tests {
 		let mut finished = file.clone();
 		apply(current, &mut finished);
 		let movie = moov(atoms(&finished));
-		assert_eq!(movie.mvhd.duration * 1000, 1240 * u64::from(movie.mvhd.timescale));
+		assert_eq!(
+			movie.mvhd.duration.unwrap() * 1000,
+			1240 * u64::from(movie.mvhd.timescale)
+		);
 		let legacy = index.finish_with(end, &chapters(), super::MovieEnd::Legacy).unwrap();
 		assert_ne!(legacy.tail, index.finish(end, &chapters()).unwrap().tail);
 		apply(legacy, &mut file);
@@ -2765,7 +2773,7 @@ mod tests {
 		let hour = 3600 * 90_000;
 		let (trak, _) = super::chapter_track(2, 90_000, 20 * hour, &[(0, "a"), (hour, "b")], 0).unwrap();
 		assert_eq!(trak.mdia.mdhd.timescale, 1000);
-		assert_eq!(trak.mdia.mdhd.duration, 20 * 3600 * 1000);
+		assert_eq!(trak.mdia.mdhd.duration, Some(20 * 3600 * 1000));
 	}
 
 	/// A short movie's text samples are in its own ticks, so a chapter that is not a whole
@@ -2805,7 +2813,7 @@ mod tests {
 		let day = 24 * 3600 * 90_000;
 		let (trak, _) = super::chapter_track(2, 90_000, 50 * day, &[(0, "a")], 0).unwrap();
 		assert_eq!(trak.mdia.mdhd.timescale, 100);
-		assert_eq!(trak.mdia.mdhd.duration, 50 * 24 * 3600 * 100);
+		assert_eq!(trak.mdia.mdhd.duration, Some(50 * 24 * 3600 * 100));
 	}
 
 	/// A repair given no chapters leaves a finished file's alone, and finishes one whose
