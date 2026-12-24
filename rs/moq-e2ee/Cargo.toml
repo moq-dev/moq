@@ -6,6 +6,8 @@ repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
 version = "0.0.32"
+# No trusted publisher, and `main` is deleting it: a release that tried to publish it would stop partway.
+publish = false
 edition = "2024"
 rust-version.workspace = true
 
