@@ -380,6 +380,11 @@ and back. A current JS viewer keeps one moq-lite-07 subscription across each
 GOAWAY and checks for missing, repeated, or corrupt groups. The report names
 the direction, candidate commit, and released relay version.
 
+Until 0.23, [`compat/boundary.sh`](compat/boundary.sh) has the pinned `moq-cli` 0.22.0 publish
+half-second video groups, each ending with an empty frame at the next one's start as 0.22.0 to
+0.22.4 wrote them. The current Rust and JS subscribers read eight over moq-lite-07, from the
+publisher directly and through the current relay, and fail if one is missing or cut short.
+
 The media session lanes take the moq-lite drafts from each CLI's `--connect-version`
 choices. IETF drafts are left out on purpose: our clients and relays always
 prefer moq-lite with each other. `just test interop --versions ietf` covers

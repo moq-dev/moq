@@ -13,7 +13,9 @@
 //! Every reachable history keeps each group's timestamps nondecreasing from its start and its
 //! end at or past them (`FramesOrdered`, `EndCoversFrames`), starts no group inside a finished
 //! group's `[start, end)` (`StartOutsideSpans`), and lands no frame at or past a later group's
-//! start (`FramesBeforeSuccessor`): the moq-lite-07 span rule.
+//! start (`FramesBeforeSuccessor`): the moq-lite-07 span rule. TEMPORARY MIGRATION, delete in 0.23:
+//! where either group was received, a frame may share that start, but never pass it (see
+//! [`track::Rule::Received`]).
 
 use bytes::Bytes;
 use klaw::{Disabled, History};
@@ -74,6 +76,7 @@ fn replay(ops: &[Op], timed: bool) -> Option<Vec<Span>> {
 					Op::Create(_) => track.create_group(frame(time)).ok()?,
 					_ => match track.create_group_at(group::Info { start: time }, 0, 0..0).ok()? {
 						track::Received::Group(mut producer) => {
+							producer.mark_received();
 							producer.write_frame(frame(time)).ok()?;
 							producer
 						}
@@ -133,7 +136,9 @@ impl History for Spans {
 				if a.end.is_some_and(|end| a.start < b.start && b.start < end) {
 					return Err("StartOutsideSpans");
 				}
-				if a.start < b.start && a.frames.iter().any(|&time| time >= b.start) {
+				let shares = a.received || b.received;
+				let overlaps = |&time: &u64| time > b.start || (time == b.start && !shares);
+				if a.start < b.start && a.frames.iter().any(overlaps) {
 					return Err("FramesBeforeSuccessor");
 				}
 			}
@@ -161,6 +166,28 @@ fn spans_never_overlap() {
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
+/// TEMPORARY MIGRATION, delete in 0.23: a received group's frame may share the start above it,
+/// whichever lands first, while a local producer's may not, nor may a local group start there.
+#[test]
+fn only_a_received_group_shares_the_next_start() {
+	let takes = |ops: &[Op], last: Op| takes(true, ops, last);
+	assert!(takes(&[Op::Receive(1), Op::Frame(0, 2)], Op::Receive(2)));
+	assert!(takes(
+		&[Op::Receive(1), Op::Frame(0, 2), Op::Finish(0, 2)],
+		Op::Receive(2)
+	));
+	assert!(takes(&[Op::Receive(1), Op::Receive(2)], Op::Frame(0, 2)));
+	assert!(takes(
+		&[Op::Receive(1), Op::Receive(2), Op::Frame(0, 2)],
+		Op::Finish(0, 2)
+	));
+	for open in [Op::Append, Op::Create] {
+		assert!(!takes(&[open(1), Op::Frame(0, 2)], open(2)));
+		assert!(!takes(&[open(1), open(2)], Op::Frame(0, 2)));
+		assert!(!takes(&[Op::Receive(1), Op::Frame(0, 2)], open(2)));
+	}
+}
+
 /// A scale-less track's frames sit at their group's key, so its spans overlap only through an
 /// end past the next group's key, which every history of four calls refuses as well.
 #[test]
@@ -180,7 +207,7 @@ fn takes(timed: bool, ops: &[Op], last: Op) -> bool {
 /// The shortest overlaps the search found before producers enforced the span rule, each now
 /// refused at the call that would break it: a group starting at 1 finishing at 3 whether a
 /// successor starting at 2 came before or after, and a group taking a frame at a later
-/// group's start. A local producer and a lite session's received group alike.
+/// group's start. A lite session's received group is refused alike past that start.
 #[test]
 fn overlapping_calls_are_refused() {
 	let takes = |ops: &[Op], last: Op| takes(true, ops, last);
@@ -189,7 +216,8 @@ fn overlapping_calls_are_refused() {
 	assert!(!takes(&[Op::Append(1), Op::Append(2)], Op::Finish(0, 3)));
 	assert!(!takes(&[Op::Append(1), Op::Append(2)], Op::Frame(0, 2)));
 	assert!(!takes(&[Op::Receive(1), Op::Receive(2)], Op::Finish(0, 3)));
-	assert!(!takes(&[Op::Receive(1), Op::Receive(2)], Op::Frame(0, 2)));
+	assert!(!takes(&[Op::Receive(1), Op::Receive(2)], Op::Frame(0, 3)));
+	assert!(!takes(&[Op::Receive(1), Op::Frame(0, 3)], Op::Receive(2)));
 
 	// Adjacent spans are fine: an end at the next start, and a start at the previous end.
 	assert!(takes(&[Op::Append(1), Op::Append(2)], Op::Finish(0, 2)));

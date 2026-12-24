@@ -676,8 +676,10 @@ export type Recv =
 export interface GroupSpans {
 	/** Check frame 0 at `start`: past the span below and before the start above. */
 	admit: (start: bigint) => () => void;
-	/** Check that the group reaches `next`, past a frame or at its end, without passing the start above. */
-	reach: (next: bigint) => () => void;
+	/** Check a frame after frame 0 at `at`: before the start above. */
+	reach: (at: bigint) => () => void;
+	/** Check that the group ends at `end`: at or before the start above. */
+	finish: (end: bigint) => () => void;
 }
 
 /** A package-internal frame read as the group stores it. */

@@ -114,6 +114,7 @@ impl Group {
 
 	/// Own a group for the lifetime of its receive handler.
 	pub fn new(producer: group::Producer) -> Self {
+		producer.mark_received();
 		Self {
 			key: producer.start,
 			handle: producer.handle(),

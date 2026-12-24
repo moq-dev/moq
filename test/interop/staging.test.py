@@ -66,7 +66,7 @@ case "$1" in
 esac
 """,
         )
-        for name in ("moq", "moq-relay"):
+        for name in ("moq", "moq-relay", "interop-boundary"):
             executable(self.profile / name, "echo owned-binary\n")
         # require_tools only looks these up; nothing here encodes.
         executable(self.tools / "ffmpeg", "exit 2\n")
@@ -296,6 +296,7 @@ esac
 rm -rf "$TARGET"
 "$CURRENT" --help
 "$HARNESS_RUN/current/moq-relay" --help
+"$HARNESS_RUN/current/interop-boundary"
 for source in current released; do
     "$HARNESS_RUN/hang-$source/compat-container" decode "$HARNESS_RUN/current.catalog" "$HARNESS_RUN/current.frame"
 done

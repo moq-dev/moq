@@ -24,6 +24,15 @@ record_drain() {
 }
 record_drain "not run" released-to-current
 record_drain "not run" current-to-released
+# TEMPORARY MIGRATION, delete in 0.23 with compat/boundary.sh. Pinned rather than resolved: later
+# releases don't write the overlap, and 0.22.0 is the affected one with published binaries.
+BOUNDARY_VERSION=0.22.0
+record_boundary() {
+    record "$1" case="boundary overlap $2" publisher="moq-cli $BOUNDARY_VERSION" subscriber="$3" version=moq-lite-07 "${@:4}"
+}
+for topology in direct relay; do
+    for reader in rust js-native-node; do record_boundary "not run" "$topology" "$reader"; done
+done
 # --remeasure runs the cells planned breaks cover, then rewrites planned-breaks.json
 # from the result: re-pinned to these releases if a cell still fails, else deleted.
 remeasure=
@@ -44,10 +53,12 @@ value() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.ar
 source "$DIR/../lib/release.sh"
 release_binary moq-cli moq "$(value moq-cli)" "$HARNESS_RUN/released"
 release_binary moq-relay moq-relay "$(value moq-relay)" "$HARNESS_RUN/released"
-cargo build --locked -p moq-cli -p moq-relay
+release_binary moq-cli moq "$BOUNDARY_VERSION" "$HARNESS_RUN/boundary"
+cargo build --locked -p moq-cli -p moq-relay -p moq-interop --bin moq --bin moq-relay --bin interop-boundary
 TARGET=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 harness_stage current/moq "$TARGET/debug/moq"
 harness_stage current/moq-relay "$TARGET/debug/moq-relay"
+harness_stage current/interop-boundary "$TARGET/debug/interop-boundary"
 CURRENT="$HARNESS_RUN/current/moq"
 RELEASED="$HARNESS_RUN/released/bin/moq"
 "$CURRENT" --help >"$HARNESS_RUN/current-help"
@@ -223,6 +234,27 @@ current_relay="$HARNESS_RUN/current/moq-relay"
 released_relay="$HARNESS_RUN/released/bin/moq-relay"
 drain released-to-current "$released_relay" "$current_relay"
 drain current-to-released "$current_relay" "$released_relay"
+
+# TEMPORARY MIGRATION, delete in 0.23 with compat/boundary.sh.
+boundary() {
+    local topology="$1" reader="$2" started=$SECONDS result
+    local name="boundary overlap $topology publisher=$BOUNDARY_VERSION subscriber=$reader version=moq-lite-07"
+    echo "=== $name ==="
+    ran=$((ran + 1))
+    if PUB_BIN="$HARNESS_RUN/boundary/bin/moq" SUB_BIN="$HARNESS_RUN/current/interop-boundary" \
+        RELAY_BIN="$current_relay" bash "$DIR/compat/boundary.sh" "$topology" "$reader"; then
+        result=pass
+        echo "PASS $name"
+    else
+        result=fail
+        failed+=("$name")
+        echo "FAIL $name" >&2
+    fi
+    record_boundary "$result" "$topology" "$reader" seconds=$((SECONDS - started))
+}
+for topology in direct relay; do
+    for reader in rust js-native-node; do boundary "$topology" "$reader"; done
+done
 
 # Same-source cells keep exercising the compat reader while version-pairing
 # exceptions skip cross-source media. A control always uses its own binary,

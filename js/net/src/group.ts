@@ -970,7 +970,7 @@ export class Producer {
 			});
 			return commits;
 		}
-		return this.#checked ? spans.map((span) => span.reach(at + 1n)) : undefined;
+		return this.#checked ? spans.map((span) => span.reach(at)) : undefined;
 	}
 
 	// `timestamp` as a raw count in the track's timescale, or a scale-less track's key: undefined
@@ -1086,7 +1086,7 @@ export class Producer {
 		// Checked even on a copy started past frame 0: the end it declares is the whole group's.
 		// A whole empty group has no frame 0 to bind its start. A partial copy starts past zero.
 		const commits = this.#state.total.peek() === 0 ? this.#spans?.map((span) => span.admit(this.start)) : undefined;
-		const ends = this.#spans?.map((span) => span.reach(end));
+		const ends = this.#spans?.map((span) => span.finish(end));
 		this.#state.end = end;
 		this.#end(null);
 		// A frame still being written fails the group instead, which then reaches nothing.
