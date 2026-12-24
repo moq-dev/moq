@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use moq_net::Timestamp;
 use ndk::media::media_codec::{
 	self, BufferInfo, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection, OutputBuffer,
@@ -47,7 +47,7 @@ use ndk::media_error::MediaError;
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
-use crate::mediacodec::{Drained, STUCK, Stall};
+use crate::mediacodec::{Drained, Keyframe, STUCK, Stall, take_timestamp, with_parameter_sets};
 use crate::{Error, Frame, I420};
 
 pub(crate) const NAME: &str = "mediacodec";
@@ -153,38 +153,6 @@ pub(crate) struct MediaCodec {
 	ready: VecDeque<Encoded>,
 	/// The quantizer bounds requested in `format`, for [`Applied`].
 	qp: Qp,
-}
-
-/// Track cuts by codec sample time: two frames may share a source timestamp.
-/// A retry targets a later input, but any IDR from the original cut on counts.
-enum Keyframe {
-	Idle,
-	Waiting { cut: i64, requested: i64 },
-	Retry { cut: i64 },
-}
-
-impl Keyframe {
-	/// A new cut supersedes the last one. While its picture is still in flight,
-	/// repeating the request on each input can force a whole burst of IDRs.
-	fn request(&self, cut: bool, sample_time: i64) -> Option<Self> {
-		let target = match *self {
-			_ if cut => sample_time,
-			Self::Retry { cut } => cut,
-			_ => return None,
-		};
-		Some(Self::Waiting {
-			cut: target,
-			requested: sample_time,
-		})
-	}
-
-	fn observe(&mut self, sample_time: i64, keyframe: bool) {
-		match *self {
-			Self::Waiting { cut, .. } | Self::Retry { cut } if keyframe && sample_time >= cut => *self = Self::Idle,
-			Self::Waiting { cut, requested } if sample_time > requested => *self = Self::Retry { cut },
-			_ => {}
-		}
-	}
 }
 
 /// Where the encoder is between opening and the end of its stream.
@@ -689,75 +657,6 @@ fn access_unit(buffer: &OutputBuffer<'_>, info: &BufferInfo) -> Bytes {
 	Bytes::copy_from_slice(&bytes[start..end])
 }
 
-/// The timestamp of the frame an output belongs to, found by the sample time the
-/// codec echoed back and removed from `pending`.
-///
-/// Falls back to the oldest frame still outstanding when the sample time matches
-/// nothing: the encoder emits access units in the order it was fed (low latency,
-/// no reordering), so oldest-first is the right pairing, and dropping the packet
-/// or stamping it with the wrong frame would both be worse.
-fn take_timestamp(
-	pending: &mut VecDeque<(i64, Timestamp)>,
-	last: &mut Option<Timestamp>,
-	sample_time: i64,
-) -> Timestamp {
-	// `remove` rather than `pop_front`: without reordering these coincide, but a
-	// codec that did reorder would otherwise pair every later packet wrongly.
-	let matched = match pending.iter().position(|(fed, _)| *fed == sample_time) {
-		Some(index) => pending.remove(index),
-		None => {
-			let oldest = pending.pop_front();
-			if oldest.is_some() {
-				tracing::debug!(sample_time, "encoder output did not match a fed sample time");
-			}
-			oldest
-		}
-	};
-
-	match matched {
-		Some((_, timestamp)) => {
-			*last = Some(timestamp);
-			timestamp
-		}
-		// Nothing outstanding: the codec produced more access units than it was fed
-		// frames, which shouldn't happen. Repeat the last frame's time so the
-		// stream keeps flowing in order rather than jumping backwards.
-		None => {
-			tracing::warn!("encoder produced output with no frame outstanding");
-			last.unwrap_or(Timestamp::ZERO)
-		}
-	}
-}
-
-/// A keyframe with the parameter sets in front of it, so a subscriber joining
-/// there can decode without having seen the codec-config buffer.
-///
-/// Left alone when the codec already prepended them itself, which some devices
-/// do whether or not they were asked.
-fn with_parameter_sets(sets: Option<&Bytes>, codec: Codec, unit: Bytes) -> Bytes {
-	let Some(sets) = sets else { return unit };
-	if opens_with_parameter_set(&unit, codec) {
-		return unit;
-	}
-	let mut out = BytesMut::with_capacity(sets.len() + unit.len());
-	out.put_slice(sets);
-	out.put_slice(&unit);
-	out.freeze()
-}
-
-/// Whether an Annex-B access unit opens with a parameter set: an H.264 SPS
-/// (type 7), or an H.265 VPS or SPS (types 32 and 33).
-fn opens_with_parameter_set(unit: &[u8], codec: Codec) -> bool {
-	let header = match unit {
-		[0, 0, 0, 1, header, ..] | [0, 0, 1, header, ..] => *header,
-		_ => return false,
-	};
-	match codec {
-		Codec::H265 => matches!((header >> 1) & 0x3f, 32 | 33),
-		_ => header & 0x1f == 7,
-	}
-}
-
 /// Wrap an NDK media error, naming the call that produced it.
 fn codec_err(what: &str, error: MediaError) -> Error {
 	Error::codec(anyhow::anyhow!("failed to {what} on the MediaCodec encoder: {error}"))
@@ -768,122 +667,4 @@ fn clamp_i32(value: u64) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const SPS: &[u8] = &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
-	const IDR: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84];
-
-	fn timestamp(micros: u64) -> Timestamp {
-		Timestamp::from_micros(micros).unwrap()
-	}
-
-	#[test]
-	fn a_cut_requests_only_one_sync_frame_while_its_picture_is_in_flight() {
-		let mut key = Keyframe::Idle.request(true, 4).unwrap();
-		key.observe(3, true);
-		for sample in 5..9 {
-			assert!(key.request(false, sample).is_none());
-		}
-		key.observe(4, true);
-		assert!(matches!(key, Keyframe::Idle));
-	}
-
-	#[test]
-	fn a_missed_cut_retries_once_and_a_delayed_keyframe_still_counts() {
-		let mut key = Keyframe::Idle.request(true, 4).unwrap();
-		key.observe(4, false);
-		assert!(key.request(false, 8).is_none());
-		key.observe(5, false);
-		key = key.request(false, 8).unwrap();
-		assert!(key.request(false, 9).is_none());
-		key.observe(6, true);
-		assert!(matches!(key, Keyframe::Idle));
-	}
-
-	#[test]
-	fn a_new_cut_supersedes_an_outstanding_request() {
-		let key = Keyframe::Idle.request(true, 4).unwrap();
-		let mut key = key.request(true, 6).unwrap();
-		key.observe(4, true);
-		key.observe(6, false);
-		assert!(key.request(false, 7).is_none());
-		key.observe(7, false);
-		assert!(key.request(false, 8).is_some());
-		key.observe(8, true);
-		assert!(key.request(false, 9).is_none());
-	}
-
-	#[test]
-	fn a_keyframe_without_parameter_sets_gets_them() {
-		let sets = Bytes::from_static(SPS);
-		let unit = Bytes::from_static(IDR);
-		let out = with_parameter_sets(Some(&sets), Codec::H264, unit);
-		assert_eq!(&out[..SPS.len()], SPS);
-		assert_eq!(&out[SPS.len()..], IDR);
-	}
-
-	#[test]
-	fn a_keyframe_that_already_carries_them_is_left_alone() {
-		let sets = Bytes::from_static(SPS);
-		let mut unit = Vec::from(SPS);
-		unit.extend_from_slice(IDR);
-		let unit = Bytes::from(unit);
-
-		let out = with_parameter_sets(Some(&sets), Codec::H264, unit.clone());
-		assert_eq!(out, unit);
-	}
-
-	#[test]
-	fn h265_parameter_sets_are_recognized_by_their_own_header() {
-		// A two-byte H.265 header: VPS is type 32, an IDR_W_RADL slice type 19.
-		let vps = [0, 0, 0, 1, 0x40, 0x01];
-		let idr = [0, 0, 0, 1, 0x26, 0x01];
-		assert!(opens_with_parameter_set(&vps, Codec::H265));
-		assert!(!opens_with_parameter_set(&idr, Codec::H265));
-	}
-
-	#[test]
-	fn output_is_paired_with_the_frame_it_was_encoded_from() {
-		let mut pending = VecDeque::from(vec![(0, timestamp(1_000)), (33_333, timestamp(34_333))]);
-		let mut last = None;
-
-		// The codec is a frame behind, so the first output carries the first
-		// frame's sample time while the second frame is already in.
-		assert_eq!(take_timestamp(&mut pending, &mut last, 0), timestamp(1_000));
-		assert_eq!(take_timestamp(&mut pending, &mut last, 33_333), timestamp(34_333));
-		assert!(pending.is_empty());
-	}
-
-	#[test]
-	fn an_unmatched_sample_time_falls_back_to_the_oldest_frame() {
-		let mut pending = VecDeque::from(vec![(0, timestamp(1_000))]);
-		let mut last = None;
-		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
-
-		// Nothing outstanding: repeat rather than jump back to zero.
-		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
-	}
-
-	/// The format asks for exactly the bounds the config sets, a floor of 0
-	/// under a ceiling alone, and none when it sets none, so the codec keeps
-	/// its own.
-	#[test]
-	fn the_qp_bounds_reach_the_format() {
-		for qp in [
-			Qp::default(),
-			Qp::default().with_min(24),
-			Qp::default().with_max(34),
-			Qp::default().with_min(24).with_max(34),
-		] {
-			let config = Config {
-				qp,
-				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let format = encoder_format(&config, MIME_H264).unwrap();
-			let floor = qp.min.or(qp.max.map(|_| 0));
-			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
-			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
-		}
-	}
-}
+mod test;

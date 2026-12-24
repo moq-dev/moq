@@ -263,10 +263,10 @@ android *args:
     undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-android-test --all-targets "$@" -- -D warnings
 
-# Run rs/moq-android-test's MediaCodec tests on the Android device or emulator
-# adb reaches, as a shell process. Needs an NDK and adb (both in `nix develop
-# .#android` for a connected device, or `.#android-test` for an emulator);
-# `just kt android-test` runs them in an app.
+# Run rs/moq-android-test's MediaCodec tests, and moq-video's unit tests that need
+# the NDK, on the Android device or emulator adb reaches, as a shell process.
+# Needs an NDK and adb (both in `nix develop .#android` for a connected device, or
+# `.#android-test` for an emulator); `just kt android-test` runs the former in an app.
 # android.yml's `emulator` job runs both on an x86_64 emulator.
 [positional-arguments]
 android-test *args:

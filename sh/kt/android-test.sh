@@ -9,7 +9,7 @@ fi
 # device or emulator adb reaches: rs/moq-android-test's Rust tests, each its
 # own JUnit case, beside the Kotlin SDK's on-device tests, all inside one app
 # process. `just rs android-test` runs the same Rust tests as a plain shell
-# process, the quicker loop when only Rust changed.
+# process, plus moq-video's NDK unit test: the quicker loop when only Rust changed.
 #
 # Usage: sh/kt/android-test.sh [--build-only | --run-only]
 #

@@ -13,7 +13,8 @@ name: Android
 # MediaCodec, so a build that stops linking logcat, or drops the bindings to
 # their OpenH264 fallback, fails here.
 #
-# The `emulator` job runs rs/moq-android-test's MediaCodec tests on an x86_64
+# The `emulator` job runs rs/moq-android-test's MediaCodec tests (and, in the
+# shell process only, moq-video's unit tests that need the NDK) on an x86_64
 # emulator twice, through the recipes a local phone or emulator uses too: `just
 # rs android-test` as a shell process, then `just kt android-test` as JUnit
 # cases in kt/android-test's instrumentation APK, beside the Kotlin SDK's
