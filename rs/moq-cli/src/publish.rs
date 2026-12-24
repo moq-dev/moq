@@ -1113,7 +1113,7 @@ async fn publish_audio(
 			let capture = capture?;
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
-			options.encode = encode.clone();
+			options.encode = follow_layout(encode.clone(), options.capture.input());
 			options.on_demand = on_demand;
 			let (publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
@@ -1154,6 +1154,16 @@ async fn publish_audio(
 		}
 	};
 	Ok(result)
+}
+
+/// Code the channels the opened device delivers, so a mono microphone isn't upmixed to stereo.
+#[cfg(any(feature = "capture", test))]
+fn follow_layout(
+	mut encode: moq_audio::encode::Options,
+	input: &moq_audio::encode::Input,
+) -> moq_audio::encode::Options {
+	encode.config.layout = input.layout;
+	encode
 }
 
 /// When to reopen a failed audio capture, and when to give up on it.
@@ -1728,6 +1738,30 @@ pub(crate) mod tests {
 	use moq_net::Timestamp;
 
 	use super::*;
+
+	/// The device's own channel count is what gets coded and advertised, keeping the other settings.
+	#[tokio::test(start_paused = true)]
+	async fn the_capture_layout_reaches_the_catalog() {
+		use moq_audio::encode::{Input, Kind, Options, Producer};
+
+		let mut encode = Options::default();
+		encode.config.kind = Some(Kind::Voice);
+		encode.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(40_000));
+		for channels in [1, 2] {
+			let input = Input::new(48_000, moq_audio::Layout::from_channels(channels).unwrap());
+			let options = follow_layout(encode.clone(), &input);
+			assert_eq!(options.config.kind, encode.config.kind);
+			assert_eq!(options.config.bitrate, encode.config.bitrate);
+
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let _producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
+
+			let renditions = catalog.snapshot().audio.renditions;
+			let coded: Vec<_> = renditions.values().map(|config| config.channel_count).collect();
+			assert_eq!(coded, [channels]);
+		}
+	}
 
 	/// Each wait in a run of reopens that never open, from the first failure until giving up.
 	#[cfg(feature = "capture")]
