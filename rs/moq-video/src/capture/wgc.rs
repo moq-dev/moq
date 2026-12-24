@@ -8,6 +8,7 @@ use kio::clock::Instant;
 
 use crate::Error;
 
+mod icon;
 #[cfg(target_os = "windows")]
 mod native;
 #[cfg(target_os = "windows")]

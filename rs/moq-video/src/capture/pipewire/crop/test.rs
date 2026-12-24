@@ -21,7 +21,8 @@ fn window_excludes_transparent_padding() {
 		size: spa::utils::Rectangle { width: 4, height: 2 },
 	};
 	let format = VideoFormat::RGBA;
-	let (offset, layout) = apply(layout, format, region).unwrap();
+	let (origin, offset, layout) = apply(layout, format, region).unwrap();
+	assert_eq!(origin, (1, 1));
 	let end = offset + frame_data_size(format, layout).unwrap();
 	let frame = convert(format, &pixels[offset..end], layout, None).unwrap();
 	assert_eq!((frame.width(), frame.height()), (4, 2));
@@ -41,7 +42,8 @@ fn nv12_crop_offsets_both_planes() {
 		size: spa::utils::Rectangle { width: 2, height: 2 },
 	};
 	let data: Vec<u8> = (0..24).collect();
-	let (offset, layout) = apply(layout, VideoFormat::NV12, region).unwrap();
+	let (origin, offset, layout) = apply(layout, VideoFormat::NV12, region).unwrap();
+	assert_eq!(origin, (2, 2));
 	let frame = convert(VideoFormat::NV12, &data[offset..], layout, None).unwrap();
 	assert_eq!(frame.y(), &[10, 11, 14, 15]);
 	assert_eq!(frame.u(), &[22]);
@@ -60,6 +62,7 @@ fn odd_nv12_origin_keeps_only_complete_chroma_cells() {
 		position: spa::utils::Point { x: 1, y: 1 },
 		size: spa::utils::Rectangle { width: 3, height: 3 },
 	};
-	let (offset, layout) = apply(layout, VideoFormat::NV12, region).unwrap();
+	let (origin, offset, layout) = apply(layout, VideoFormat::NV12, region).unwrap();
+	assert_eq!(origin, (2, 2));
 	assert_eq!((offset, layout.width, layout.height), (10, 2, 2));
 }

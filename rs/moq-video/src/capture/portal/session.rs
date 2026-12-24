@@ -5,8 +5,9 @@ use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::capture::cursor::Shape;
 use crate::capture::{Config, Cursor, Source};
 use crate::{Error, encode};
 
@@ -29,6 +30,7 @@ impl CursorMode {
 		let delivers = match cursor {
 			Cursor::Drawn => self == Self::Embedded,
 			Cursor::Hidden => self != Self::Embedded,
+			Cursor::Separate => self == Self::Metadata,
 		};
 		if !delivers {
 			return Err(Error::Unsupported(format!(
@@ -98,12 +100,25 @@ impl<R: Remote> ErasedRemote for AssertUnwindSafe<R> {
 	}
 }
 
+/// What one open of a stream finds that a later open needs.
+#[derive(Default)]
+pub(crate) struct Carried {
+	/// The PipeWire serial of the stream's node, set by the first open.
+	pub node: OnceLock<u64>,
+	/// The cursor image the compositor last sent, `None` while it shows nothing.
+	/// GNOME sends one again only once it changes, reopened or not.
+	pub shape: Mutex<Option<Arc<Shape>>>,
+}
+
 /// A stream on a started portal session that the caller holds, such as a
 /// RemoteDesktop session that also controls the screen.
 ///
 /// The caller owns the session: capture never closes it and never sees its
 /// restore token. Once the session ends or the stream's source is gone, so is the
 /// capture, with [`Error::SourceUnavailable`].
+///
+/// Reopen a stream with the same `Session` or a clone, not a new one: it knows the
+/// stream's source and its last cursor image, which GNOME does not send again.
 ///
 /// ```
 /// use moq_video::capture::{Config, Source, portal};
@@ -134,7 +149,7 @@ impl<R: Remote> ErasedRemote for AssertUnwindSafe<R> {
 pub struct Session {
 	stream: Stream,
 	remote: Arc<dyn ErasedRemote>,
-	node: Arc<OnceLock<u64>>,
+	carried: Arc<Carried>,
 }
 
 // These were published unwind safe before a source could hold a caller's remote.
@@ -151,7 +166,7 @@ impl Session {
 		Self {
 			stream,
 			remote: Arc::new(AssertUnwindSafe(remote)),
-			node: Arc::default(),
+			carried: Arc::default(),
 		}
 	}
 
@@ -160,9 +175,8 @@ impl Session {
 		&self.stream
 	}
 
-	/// The PipeWire serial of the stream's node, set by the first open.
-	pub(crate) fn node(&self) -> Arc<OnceLock<u64>> {
-		self.node.clone()
+	pub(crate) fn carried(&self) -> Arc<Carried> {
+		self.carried.clone()
 	}
 
 	pub(crate) async fn open_remote(&self) -> Result<OwnedFd, Error> {

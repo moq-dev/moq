@@ -62,6 +62,19 @@ async fn a_repeated_rendition_name_is_refused() {
 	assert!(publish_capture(broadcast, catalog, options).is_err());
 }
 
+/// Frames without the cursor and no word of it would lose the pointer silently.
+#[tokio::test(start_paused = true)]
+async fn a_separate_cursor_is_refused() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let mut options = Capture::default();
+	options.capture.cursor = capture::Cursor::Separate;
+	let Err(error) = publish_capture(broadcast, catalog, options) else {
+		panic!("published without the cursor");
+	};
+	assert!(matches!(error, Error::UnsupportedConfig(_)), "{error}");
+}
+
 /// The ladder registers in order: each scaled track at `video/<name>`, smallest first and
 /// funded first, then the captured one.
 #[tokio::test(start_paused = true)]

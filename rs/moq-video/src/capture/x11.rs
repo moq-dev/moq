@@ -31,6 +31,8 @@ use super::{Config, Display, Stream, Window};
 use crate::frame::{I420, Surface};
 use crate::{Color, Error, Size};
 
+mod cursor;
+
 const DEFAULT_FRAMERATE: u32 = 30;
 
 /// Whether a display selector belongs to X11. A desktop without Wayland also
@@ -138,9 +140,10 @@ pub(super) async fn open_window(config: &Config, selector: &str) -> Result<Strea
 }
 
 async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
+	let separate = config.cursor == super::Cursor::Separate;
 	let config = config.clone();
 	let chan = FrameChannel::new();
-	let (geometry, guard) = pump::spawn(
+	let ((geometry, region), guard) = pump::spawn(
 		chan.clone(),
 		move || {
 			let capture = Capture::open(&config, target)?;
@@ -150,13 +153,19 @@ async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
 				framerate: Some(capture.framerate),
 				label: capture.name.clone(),
 			};
-			Ok((capture, geometry))
+			let region = cursor::Region {
+				window: capture.drawable,
+				x: capture.x,
+				y: capture.y,
+				size: Size::new(capture.width, capture.height),
+			};
+			Ok((capture, (geometry, region)))
 		},
 		Capture::read,
 	)
 	.await?;
 
-	Ok(Stream::new(
+	let stream = Stream::new(
 		chan,
 		geometry.width,
 		geometry.height,
@@ -164,7 +173,11 @@ async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
 		geometry.label,
 		None,
 		Box::new(guard),
-	))
+	);
+	if !separate {
+		return Ok(stream);
+	}
+	stream.sample_cursor(move || cursor::follow(region)).await
 }
 
 #[derive(Clone, Copy)]

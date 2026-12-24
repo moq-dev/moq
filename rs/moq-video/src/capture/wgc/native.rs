@@ -43,10 +43,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{IInspectable, Interface, PWSTR, factory, h};
 
 use super::super::settle::{Settle, Settled};
-use super::super::{Config, Display, FrameChannel, Source, Stream, Window};
+use super::super::{Config, Cursor, Display, FrameChannel, Source, Stream, Window};
 use super::{Event, Pace, Signal, Startup, display_index, window_handle};
 use crate::frame::{Surface, d3d11};
 use crate::{Error, FrameRate, Size};
+
+mod cursor;
 
 const BUFFERS: i32 = 2;
 
@@ -87,15 +89,14 @@ pub(in crate::capture) async fn open(config: &Config) -> Result<Stream, Error> {
 		.ok_or_else(|| Error::SourceUnavailable(format!("{label} ended before its first frame")))?;
 	let Size { width, height } = first.size();
 	tracing::info!(source = %label, width, height, "opened screen capture (WGC)");
-	Ok(Stream::new(
-		chan,
-		width,
-		height,
-		Some(rate),
-		label,
-		Some(first),
-		Box::new(guard),
-	))
+	let stream = Stream::new(chan, width, height, Some(rate), label, Some(first), Box::new(guard));
+	if config.cursor != Cursor::Separate {
+		return Ok(stream);
+	}
+	let source = config.source.clone();
+	stream
+		.sample_cursor(move || cursor::follow(&source, Size { width, height }))
+		.await
 }
 
 fn framerate(config: &Config) -> FrameRate {
@@ -768,7 +769,7 @@ mod tests {
 
 	/// A top-level window with its own message pump, so it repaints, resizes, and
 	/// closes the way an application window does while a test captures it.
-	struct TestWindow {
+	pub(super) struct TestWindow {
 		hwnd: usize,
 		thread: u32,
 		pump: Option<JoinHandle<()>>,
@@ -780,12 +781,12 @@ mod tests {
 
 	/// Keeps a mouse present, since Windows hides the cursor on a desktop without one.
 	/// MouseKeys counts as a mouse; the user's own setting returns on drop.
-	struct Mouse {
+	pub(super) struct Mouse {
 		restore: Option<MOUSEKEYS>,
 	}
 
 	impl Mouse {
-		fn present() -> Self {
+		pub(super) fn present() -> Self {
 			if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0 {
 				return Self { restore: None };
 			}
@@ -823,7 +824,7 @@ mod tests {
 	}
 
 	impl TestWindow {
-		fn new(style: WINDOW_STYLE, width: i32, height: i32) -> Self {
+		pub(super) fn new(style: WINDOW_STYLE, width: i32, height: i32) -> Self {
 			// Tests on a real desktop wait in real time.
 			kio::clock::host_time();
 			let (tx, rx) = std::sync::mpsc::channel();
@@ -869,22 +870,22 @@ mod tests {
 			}
 		}
 
-		fn hwnd(&self) -> HWND {
+		pub(super) fn hwnd(&self) -> HWND {
 			HWND(self.hwnd as *mut c_void)
 		}
 
-		fn source(&self) -> Source {
+		pub(super) fn source(&self) -> Source {
 			Source::Window(format!("window:{}", self.hwnd))
 		}
 
-		fn resize(&self, width: i32, height: i32) {
+		pub(super) fn resize(&self, width: i32, height: i32) {
 			let _dpi = DpiContext::enter().unwrap();
 			unsafe { SetWindowPos(self.hwnd(), None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER) }
 				.expect("resize test window");
 		}
 
 		/// Rest the visible mouse cursor over the red client area.
-		async fn hover(&self) {
+		pub(super) async fn hover(&self) {
 			{
 				let _dpi = DpiContext::enter().unwrap();
 				unsafe { SetCursorPos(100 + 320, 100 + 260) }.expect("move cursor");
@@ -946,7 +947,7 @@ mod tests {
 
 		/// A visible window whose captured picture has odd width and height, so the
 		/// capture has an edge to crop.
-		fn odd(width: i32, height: i32) -> Self {
+		pub(super) fn odd(width: i32, height: i32) -> Self {
 			let window = Self::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, width, height);
 			// The invisible border depends on the DPI and theme, so adjust by what it took.
 			let visible = window.visible();
@@ -980,7 +981,7 @@ mod tests {
 	}
 
 	/// Read the next frame, failing the test rather than hanging if none comes.
-	async fn next(stream: &mut Stream) -> Result<Option<crate::Frame>, Error> {
+	pub(super) async fn next(stream: &mut Stream) -> Result<Option<crate::Frame>, Error> {
 		kio::clock::timeout(Duration::from_secs(10), stream.read())
 			.await
 			.expect("WGC stream stalled")
@@ -1159,7 +1160,7 @@ mod tests {
 		let _mouse = Mouse::present();
 		window.hover().await;
 		let mut off = Vec::new();
-		for cursor in [crate::capture::Cursor::Drawn, crate::capture::Cursor::Hidden] {
+		for cursor in [Cursor::Drawn, Cursor::Hidden] {
 			let config = Config {
 				source: window.source(),
 				cursor,
@@ -1185,7 +1186,7 @@ mod tests {
 			let config = Config {
 				source: window.source(),
 				// The pointer may rest over the sampled middle of the window.
-				cursor: crate::capture::Cursor::Hidden,
+				cursor: Cursor::Hidden,
 				..Default::default()
 			};
 			let mut stream = open(&config).await.expect("open WGC");
@@ -1280,7 +1281,7 @@ mod tests {
 	}
 
 	async fn capture_and_release(source: Source) {
-		for cursor in [crate::capture::Cursor::Drawn, crate::capture::Cursor::Hidden] {
+		for cursor in [Cursor::Drawn, Cursor::Hidden, Cursor::Separate] {
 			let config = Config {
 				source: source.clone(),
 				cursor,
@@ -1288,6 +1289,7 @@ mod tests {
 			};
 			let mut stream = open(&config).await.expect("open WGC");
 			let frame = stream.read().await.unwrap().expect("first WGC frame");
+			assert_eq!(stream.cursor().is_some(), cursor == Cursor::Separate);
 			assert_eq!(frame.size().width % 2, 0);
 			assert_eq!(frame.size().height % 2, 0);
 			assert!(

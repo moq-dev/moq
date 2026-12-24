@@ -5,7 +5,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use super::cursor::test::{RGBA, bitmap, hidden, moved, shaped};
 use super::*;
+use crate::capture::cursor::{Consumer, Hotspot, Pointer, Position};
 use crate::capture::{self, Cursor, Source};
 
 /// The `media.class` compositors give a screencast.
@@ -41,9 +43,19 @@ struct Compositor {
 impl Compositor {
 	/// Start a node of this `media.class`: `SCREENCAST` or a camera's `Video/Source`.
 	fn start(class: &'static str) -> Self {
+		Self::spawn(class, None)
+	}
+
+	/// Start a screencast whose buffers carry cursor metadata: each that `cursor`
+	/// sends goes out once, and the last repeats.
+	fn with_cursor(cursor: mpsc::Receiver<Vec<u8>>) -> Self {
+		Self::spawn(SCREENCAST, Some(cursor))
+	}
+
+	fn spawn(class: &'static str, cursor: Option<mpsc::Receiver<Vec<u8>>>) -> Self {
 		let (node_tx, node_rx) = mpsc::channel();
 		let (quit, quit_rx) = pw::channel::channel();
-		let thread = std::thread::spawn(move || Self::run(class, node_tx, quit_rx));
+		let thread = std::thread::spawn(move || Self::run(class, cursor, node_tx, quit_rx));
 		let node_id = node_rx.recv_timeout(Duration::from_secs(10)).expect("screencast node");
 		Self {
 			node_id,
@@ -52,7 +64,12 @@ impl Compositor {
 		}
 	}
 
-	fn run(class: &str, node_tx: mpsc::Sender<u32>, quit_rx: pw::channel::Receiver<()>) {
+	fn run(
+		class: &str,
+		cursor: Option<mpsc::Receiver<Vec<u8>>>,
+		node_tx: mpsc::Sender<u32>,
+		quit_rx: pw::channel::Receiver<()>,
+	) {
 		pw::init();
 		let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
 		let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
@@ -72,6 +89,7 @@ impl Compositor {
 			},
 		)
 		.unwrap();
+		let mut pointer = hidden();
 		let _listener = stream
 			.add_local_listener::<()>()
 			.state_changed(move |stream, (), _, new| {
@@ -79,18 +97,31 @@ impl Compositor {
 					let _ = node_tx.send(stream.node_id());
 				}
 			})
-			.param_changed(|stream, (), id, param| {
-				if id == spa::param::ParamType::Format.as_raw() && param.is_some() {
-					let buffers = buffers();
-					stream
-						.update_params(&mut [spa::pod::Pod::from_bytes(&buffers).unwrap()])
-						.unwrap();
+			.param_changed({
+				let offers: Vec<_> = std::iter::once(buffers())
+					.chain(cursor.is_some().then(cursor::offer))
+					.collect();
+				move |stream, (), id, param| {
+					if id == spa::param::ParamType::Format.as_raw() && param.is_some() {
+						let mut params: Vec<_> = offers
+							.iter()
+							.map(|bytes| spa::pod::Pod::from_bytes(bytes).unwrap())
+							.collect();
+						stream.update_params(&mut params).unwrap();
+					}
 				}
 			})
-			.process(|stream, ()| {
-				let Some(mut buffer) = stream.dequeue_buffer() else {
+			.process(move |stream, ()| {
+				// SAFETY: this is the callback's only dequeue.
+				let Some(mut buffer) = (unsafe { Dequeued::new(stream) }) else {
 					return;
 				};
+				if let Some(cursor) = &cursor {
+					if let Ok(next) = cursor.try_recv() {
+						pointer = next;
+					}
+					set_cursor(&buffer, &pointer);
+				}
 				let data = &mut buffer.datas_mut()[0];
 				data.data().expect("mapped buffer").fill(0x80);
 				let chunk = data.chunk_mut();
@@ -140,6 +171,20 @@ impl Compositor {
 impl Drop for Compositor {
 	fn drop(&mut self) {
 		self.stop();
+	}
+}
+
+/// Write a buffer's cursor metadata, if its consumer asked for any.
+fn set_cursor(buffer: &Dequeued<'_>, bytes: &[u8]) {
+	// SAFETY: the producer alone may write a dequeued buffer's metadata, and
+	// PipeWire keeps both arrays until the buffer is queued.
+	unsafe {
+		let buffer = &*(*buffer.raw).buffer;
+		let metas = std::slice::from_raw_parts(buffer.metas, buffer.n_metas as usize);
+		if let Some(meta) = metas.iter().find(|meta| meta.type_ == spa::sys::SPA_META_Cursor) {
+			std::slice::from_raw_parts_mut(meta.data.cast::<u8>(), meta.size as usize)[..bytes.len()]
+				.copy_from_slice(bytes);
+		}
 	}
 }
 
@@ -256,4 +301,68 @@ async fn a_callers_session_reopens_until_it_ends() {
 	}
 	let error = capture::open(&config).await.map(drop).unwrap_err();
 	assert!(matches!(error, Error::SourceUnavailable(_)), "{error}");
+}
+
+/// The next pointer whose position is at `x`, `y`.
+async fn seen(cursor: &mut Consumer, x: u32, y: u32) -> Pointer {
+	loop {
+		let state = cursor.next().await.expect("the capture is live");
+		if let Some(pointer) = state.pointer.filter(|pointer| pointer.position == Position { x, y }) {
+			return pointer;
+		}
+	}
+}
+
+/// A session in the metadata mode reports the cursor from its buffers: the image
+/// once, however often the session is reopened, then each move, and its leaving.
+#[tokio::test]
+#[ignore = "needs a private PipeWire daemon; run by just rs audio-devices"]
+async fn a_callers_session_reports_its_cursor() {
+	kio::clock::host_time();
+	let config = |compositor: &Compositor| Config {
+		source: Source::PortalSession(portal::Session::new(
+			portal::Stream::new(compositor.node_id, portal::CursorMode::Metadata),
+			Remote(Arc::default()),
+		)),
+		cursor: Cursor::Separate,
+		..Default::default()
+	};
+	let (pointer, cursor) = mpsc::channel();
+	let compositor = Compositor::with_cursor(cursor);
+	let red = [255, 0, 0, 255];
+	pointer
+		.send(shaped((10, 20), (1, 0), bitmap(RGBA, 2, 1, 8), &[red, red].concat()))
+		.unwrap();
+	let session = config(&compositor);
+	let mut stream = capture::open(&session).await.unwrap();
+	let mut cursor = stream.cursor().expect("a separate cursor");
+	let first = seen(&mut cursor, 10, 20).await;
+	assert_eq!(first.shape.image().data(), [red, red].concat());
+	assert_eq!(first.shape.hotspot(), Hotspot { x: 1, y: 0 });
+
+	pointer.send(moved((WIDTH as i32 - 1, 40))).unwrap();
+	assert_eq!(seen(&mut cursor, WIDTH - 1, 40).await.shape, first.shape);
+	pointer.send(hidden()).unwrap();
+	while cursor.next().await.expect("the capture is live").pointer.is_some() {}
+	pointer.send(moved((30, 40))).unwrap();
+	assert_eq!(seen(&mut cursor, 30, 40).await.shape, first.shape);
+	assert!(stream.read().await.unwrap().is_some());
+
+	// The compositor sent this node the image already, so a reopen only moves it.
+	drop(stream);
+	let stream = capture::open(&session).await.unwrap();
+	let mut cursor = stream.cursor().expect("a separate cursor");
+	pointer.send(moved((50, 60))).unwrap();
+	let reopened = kio::clock::timeout(Duration::from_secs(10), seen(&mut cursor, 50, 60)).await;
+	assert_eq!(reopened.expect("the pointer after a reopen").shape, first.shape);
+
+	drop(compositor);
+	while cursor.next().await.is_some() {}
+
+	// A session described wrongly, whose buffers carry no cursor.
+	let compositor = Compositor::start(SCREENCAST);
+	match capture::open(&config(&compositor)).await.map(drop) {
+		Err(Error::Unsupported(message)) => assert!(message.contains("metadata"), "{message}"),
+		other => panic!("reported a cursor nobody sent: {other:?}"),
+	}
 }

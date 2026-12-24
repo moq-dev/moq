@@ -155,7 +155,7 @@ macos-test:
     run just rs test -p moq-video --no-default-features --features openh264 \
         -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264) | test(=decode::decoder::tests::videotoolbox_streams_come_out_as_they_decode) | test(/^decode::backend::videotoolbox::/) | test(=decode::conformance::b_frames_come_out_in_presentation_order)'
     # Runner has no camera; these tests need none.
-    run just rs test -p moq-video --no-default-features --features capture -E 'test(/^capture::avfoundation::tests::/)'
+    run just rs test -p moq-video --no-default-features --features capture -E 'test(/^capture::(avfoundation|cursor|screencapture)::/)'
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
     # The runner's paravirtual Metal device proves the IOSurface import, ignored elsewhere.
     run just rs test -p moq-video --no-default-features --features render --lib --run-ignored only \
@@ -214,6 +214,15 @@ x11-bench:
 # Compare RGB conversion allocation separately, without an X server.
 x11-rgb-bench:
     just rs test --release -p moq-video --no-default-features --features capture -E 'test(x11_rgb_workload)' --run-ignored only --no-capture
+
+# Follow the cursor of an isolated virtual X server, whose pointer the tests move.
+x11-cursor:
+    xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp" just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only --test-threads 1 -E 'test(/^capture::x11::cursor::test::x11_cursor_/)'
+
+# Follow the cursor of a Mac whose terminal has the Screen Recording permission,
+# over a test window. It moves the mouse, so leave the desktop alone.
+macos-cursor:
+    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only --test-threads 1 -E 'test(/^capture::screencapture::cursor::test::screen_cursor_/)'
 
 # Use an isolated virtual X server and retain paired measurements for comparison.
 x11-bench-ci:

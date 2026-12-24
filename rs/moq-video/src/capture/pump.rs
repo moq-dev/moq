@@ -65,17 +65,15 @@ impl Drop for PumpGuard {
 
 /// Run `init` then `read` on a dedicated thread, feeding `chan`.
 ///
-/// `init` builds the blocking device and reports its [`Geometry`]; it runs on
-/// the thread, so the device handle never has to be `Send`. `read` pulls at most
-/// one frame per call (blocking, bounded). Returns once the device is open (or
-/// its init fails), so geometry is known before the first `read().await`.
-pub(super) async fn spawn<S, I, R>(
-	chan: Arc<FrameChannel>,
-	init: I,
-	mut read: R,
-) -> Result<(Geometry, PumpGuard), Error>
+/// `init` builds the blocking device and reports what it opened, its
+/// [`Geometry`] at least; it runs on the thread, so the device handle never has
+/// to be `Send`. `read` pulls at most one frame per call (blocking, bounded).
+/// Returns once the device is open (or its init fails), so geometry is known
+/// before the first `read().await`.
+pub(super) async fn spawn<S, G, I, R>(chan: Arc<FrameChannel>, init: I, mut read: R) -> Result<(G, PumpGuard), Error>
 where
-	I: FnOnce() -> Result<(S, Geometry), Error> + Send + 'static,
+	G: Send + 'static,
+	I: FnOnce() -> Result<(S, G), Error> + Send + 'static,
 	R: FnMut(&mut S) -> Result<Read, Error> + Send + 'static,
 {
 	let stop = Arc::new(AtomicBool::new(false));

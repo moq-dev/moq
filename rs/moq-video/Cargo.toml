@@ -284,6 +284,15 @@ zune-jpeg = { version = "0.5", optional = true }
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
+# The system cursor's image and hotspot, for `capture::Cursor::Separate`.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-graphics",
+    "NSCursor",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+] }
 objc2-av-foundation = { workspace = true }
 objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
 objc2-foundation = { workspace = true }

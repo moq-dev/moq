@@ -86,6 +86,32 @@ To capture the screen a RemoteDesktop session controls, start its screencast
 yourself and pass the stream the portal returned as `Source::PortalSession`. The
 session stays yours to close; `capture::portal::Session` has an example.
 
+A viewer can draw the mouse cursor itself, so it moves without waiting for a
+frame. `Cursor::Separate` leaves it out of the frames and reports it beside them:
+
+```rust
+config.cursor = moq_video::capture::Cursor::Separate;
+
+let capture = moq_video::capture::open(&config).await?;
+let mut cursor = capture.cursor().expect("a separate cursor");
+while let Some(state) = cursor.next().await {
+    // `None` while the pointer is hidden or outside the capture.
+    let Some(pointer) = state.pointer else { continue };
+    // Send `pointer.shape` once per `id()`, and `pointer.position` every time.
+}
+```
+
+| System | How the cursor is followed | What it misses |
+|---|---|---|
+| Windows | Sampled every 8 ms. | Pixels that invert the screen, as in the text cursor, turn black with a white outline. A pointer enlarged in the accessibility settings has softer edges. |
+| macOS | Sampled every 8 ms. | Apple plans to remove the API that names other applications' cursors. The capture then fails to open. |
+| X11 | Shapes by event, position every 8 ms. | A cursor that an application hides through XFixes is still reported. |
+| Wayland | Metadata on the portal's stream. | Moves arrive no faster than the capture's frame rate. |
+
+Elsewhere, opening it fails with `Error::Unsupported` and the reason: XWayland,
+an X server without XFixes, and a portal without the metadata cursor mode, such
+as wlroots'.
+
 The stream retains only the newest unconsumed frame, so a slow encoder adds
 drops rather than latency. `read` ends with `None` when the source stopped for
 a benign reason, such as a window resize, so reopen to follow it. Permission
@@ -104,13 +130,17 @@ remains live.
 On a Windows desktop, `just rs wgc` runs the opt-in WGC hardware exercises.
 They capture each monitor and their own test windows: cursor on and off, an
 odd-sized window, SD/HD color through Media Foundation and openh264 to decoded
-pixels, resize, close, minimize (including during startup), and still-window
-pacing. They open windows and move the mouse, so leave the desktop alone while
-they run. They require a GPU video processor and a hardware H.264 encoder;
+pixels, resize, close, minimize (including during startup), still-window
+pacing, and a separate cursor against a drawn one. They open windows and move
+the mouse, so leave the desktop alone while they run. They require a GPU video processor and a hardware H.264 encoder;
 unsupported hardware fails rather than silently skipping the exercise.
 Multi-monitor and hybrid-GPU machines and the Windows 10 border still need a
 manual run. The conversion workload prints submission time and batch completion
 time including one final readback, not end-to-end latency.
+
+`just rs macos-cursor` compares a separate cursor against a drawn one on an
+unlocked Mac whose terminal may record the screen, and `just rs x11-cursor` does
+so on a virtual X server. The first moves the mouse.
 
 ## Encode
 

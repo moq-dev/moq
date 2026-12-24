@@ -237,6 +237,12 @@ impl FrameChannel {
 		self.wake();
 	}
 
+	/// Whether the source ended, by [`close`](Self::close) or [`fail`](Self::fail).
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+	pub(super) fn closed(&self) -> bool {
+		self.state.lock().unwrap().closed
+	}
+
 	/// End the source with an error. Any pending frame is discarded so source
 	/// removal or revoked permission reaches the consumer immediately.
 	pub(super) fn fail(&self, error: Error) {

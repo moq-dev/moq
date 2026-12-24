@@ -8,6 +8,8 @@ use std::task::{Poll, ready};
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod session;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
+pub(crate) use session::Carried;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use session::{CursorMode, Remote, Session, Stream};
 
 /// The type of source the user may choose in the system picker.

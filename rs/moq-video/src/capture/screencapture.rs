@@ -9,11 +9,12 @@
 //! The three sources differ only in the `SCContentFilter` they build; everything
 //! downstream (configuration, delegate, stream, guard) is shared by [`open`].
 //!
-//! Not covered by tests: capture needs the Screen Recording TCC grant and a real
-//! display, so it can't run headless. Exercise it with `moq devices` plus
-//! `moq import capture --display/--window/--app`.
+//! Capture needs the Screen Recording TCC grant and a real display, so it can't
+//! run headless. `just rs macos-cursor` runs the ignored tests on a desktop, of a
+//! display and a window with the cursor drawn and apart. Exercise the rest with
+//! `moq devices` plus `moq import capture --display/--window/--app`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -21,18 +22,23 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFDictionary, CFRetained, CGRect};
+use objc2_core_graphics::CGRectMakeWithDictionaryRepresentation;
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
 	SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
-	SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+	SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoContentRect, SCStreamFrameInfoContentScale,
+	SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use super::surface::surface_frame;
-use super::{App, Config, Display, FrameChannel, Stream, Window};
-use crate::Error;
+use super::{App, Config, Cursor, Display, FrameChannel, Stream, Window};
+use crate::{Error, Size};
+
+mod cursor;
+use cursor::{Layout, Target};
 
 const DEFAULT_FRAMERATE: u32 = 30;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,7 +62,8 @@ pub(super) async fn open_display(config: &Config, device: Option<&str>) -> Resul
 
 		let (width, height) = display_size(&display);
 		let size = capture_size(width, height);
-		build(config, &filter, size)
+		let target = Target::Display(unsafe { display.displayID() });
+		build(config, &filter, size, target)
 	})
 	.await
 }
@@ -70,7 +77,8 @@ pub(super) async fn open_window(config: &Config, id: &str) -> Result<Stream, Err
 
 		let frame = unsafe { window.frame() };
 		let size = capture_size(frame.size.width, frame.size.height);
-		build(config, &filter, size)
+		let target = Target::Window(unsafe { window.windowID() });
+		build(config, &filter, size, target)
 	})
 	.await
 }
@@ -97,7 +105,8 @@ pub(super) async fn open_app(config: &Config, id: &str) -> Result<Stream, Error>
 
 		let (width, height) = display_size(&display);
 		let size = capture_size(width, height);
-		build(config, &filter, size)
+		let target = Target::Display(unsafe { display.displayID() });
+		build(config, &filter, size, target)
 	})
 	.await
 }
@@ -165,23 +174,21 @@ async fn open(
 			)));
 		}
 	};
-	let crate::Size { width, height } = first.size();
+	let size = first.size();
+	let Size { width, height } = size;
 
 	tracing::info!(source = %label, width, height, "opened screen capture (ScreenCaptureKit)");
 
-	Ok(Stream::new(
-		chan,
-		width,
-		height,
-		None,
-		label,
-		Some(first),
-		Box::new(guard),
-	))
+	let (target, layout) = (guard.target, guard.layout.clone());
+	let stream = Stream::new(chan, width, height, None, label, Some(first), Box::new(guard));
+	if config.cursor != Cursor::Separate {
+		return Ok(stream);
+	}
+	stream.sample_cursor(move || cursor::follow(target, layout, size)).await
 }
 
 /// Build synchronously so the listing, filter and configuration never cross a wait.
-fn build(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<StreamGuard, Error> {
+fn build(config: &Config, filter: &SCContentFilter, size: (u32, u32), target: Target) -> Result<StreamGuard, Error> {
 	let rate = config.framerate.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE));
 	let configuration = unsafe { SCStreamConfiguration::new() };
 	// `size` is already even; an override might not be.
@@ -204,7 +211,8 @@ fn build(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<
 	// A still screen delivers only image-less buffers, which carry nothing to
 	// encode, so the channel repeats the last picture instead.
 	let chan = FrameChannel::repeating(rate.interval());
-	let delegate = Delegate::new(chan.clone());
+	let layout = Arc::new(Mutex::new(None));
+	let delegate = Delegate::new(chan.clone(), layout.clone());
 	let dispatch = DispatchQueue::new("dev.moq.video.screen", None);
 
 	// Register as the stream delegate too, so a stream that dies on its own (the
@@ -224,6 +232,8 @@ fn build(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<
 	Ok(StreamGuard {
 		stream,
 		chan,
+		target,
+		layout,
 		_delegate: delegate,
 		_dispatch: dispatch,
 	})
@@ -363,6 +373,9 @@ fn even(value: f64) -> u32 {
 struct StreamGuard {
 	stream: Retained<SCStream>,
 	chan: Arc<FrameChannel>,
+	target: Target,
+	/// Where the last picture shows the target.
+	layout: Arc<Mutex<Option<Layout>>>,
 	_delegate: Retained<Delegate>,
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
@@ -370,7 +383,7 @@ struct StreamGuard {
 // SAFETY: setup through startCapture runs in one poll. After a move, the only
 // native call is the asynchronous stopCapture request, allowed from any thread,
 // including while startup is pending. Callbacks on the dispatch queue share
-// only the synchronized FrameChannel. The delegate has no thread-bound state,
+// only the synchronized FrameChannel and layout. The delegate has no thread-bound state,
 // and Objective-C and dispatch references can be released on any thread.
 unsafe impl Send for StreamGuard {}
 
@@ -447,6 +460,7 @@ unsafe impl Send for Listing {}
 
 struct DelegateIvars {
 	chan: Arc<FrameChannel>,
+	layout: Arc<Mutex<Option<Layout>>>,
 }
 
 define_class!(
@@ -474,10 +488,12 @@ define_class!(
 				// image-less buffer: drop it, and let the channel repeat the last picture.
 				// A blank or suspended source no longer shows that picture, so it stops
 				// repeating until the next one.
-				let status = frame_status(sample_buffer);
+				let info = frame_info(sample_buffer);
+				let status = info.as_deref().and_then(frame_status);
 				if status == Some(SCFrameStatus::Blank) || status == Some(SCFrameStatus::Suspended) {
 					self.ivars().chan.forget();
 				} else if let Some(frame) = surface_frame(sample_buffer) {
+					*self.ivars().layout.lock().unwrap() = info.as_deref().and_then(frame_layout);
 					self.ivars().chan.push(frame);
 				}
 			}
@@ -485,24 +501,46 @@ define_class!(
 	}
 );
 
-/// The frame status ScreenCaptureKit attached to a sample, if any.
-fn frame_status(sample_buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
+/// What ScreenCaptureKit attached to a sample, by `SCStreamFrameInfo` key.
+type FrameInfo = NSDictionary<NSString, AnyObject>;
+
+fn frame_info(sample_buffer: &CMSampleBuffer) -> Option<Retained<FrameInfo>> {
 	let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
 	// SAFETY: CFArray and CFDictionary are toll-free bridged to their Foundation
-	// counterparts, and the retained array outlives these borrows.
-	let attachments: &NSArray<NSDictionary<NSString, AnyObject>> =
-		unsafe { &*(CFRetained::as_ptr(&attachments).as_ptr() as *const NSArray<NSDictionary<NSString, AnyObject>>) };
-	let status = attachments
-		.firstObject()?
-		.objectForKey(unsafe { SCStreamFrameInfoStatus })?
-		.downcast::<NSNumber>()
-		.ok()?;
-	Some(SCFrameStatus(status.integerValue()))
+	// counterparts, and the retained array outlives this borrow.
+	let attachments = unsafe { &*CFRetained::as_ptr(&attachments).as_ptr().cast::<NSArray<FrameInfo>>() };
+	attachments.firstObject()
+}
+
+fn frame_status(info: &FrameInfo) -> Option<SCFrameStatus> {
+	let status = info.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
+	Some(SCFrameStatus(status.downcast::<NSNumber>().ok()?.integerValue()))
+}
+
+fn frame_layout(info: &FrameInfo) -> Option<Layout> {
+	let number = |key| Some(info.objectForKey(key)?.downcast::<NSNumber>().ok()?.doubleValue());
+	let content = info.objectForKey(unsafe { SCStreamFrameInfoContentRect })?;
+	Layout::new(
+		rect(&*content.downcast::<NSDictionary>().ok()?)?,
+		number(unsafe { SCStreamFrameInfoContentScale })?,
+		number(unsafe { SCStreamFrameInfoScaleFactor })?,
+	)
+}
+
+/// Read a rectangle that CoreGraphics wrote as a dictionary.
+fn rect(dictionary: &NSDictionary) -> Option<CGRect> {
+	let mut rect = CGRect::ZERO;
+	// SAFETY: NSDictionary is toll-free bridged to CFDictionary, `rect` is
+	// writable, and entries that do not make a rectangle fail the call.
+	let read = unsafe {
+		CGRectMakeWithDictionaryRepresentation(Some(&*(&raw const *dictionary).cast::<CFDictionary>()), &mut rect)
+	};
+	read.then_some(rect)
 }
 
 impl Delegate {
-	fn new(chan: Arc<FrameChannel>) -> Retained<Self> {
-		let this = Self::alloc().set_ivars(DelegateIvars { chan });
+	fn new(chan: Arc<FrameChannel>, layout: Arc<Mutex<Option<Layout>>>) -> Retained<Self> {
+		let this = Self::alloc().set_ivars(DelegateIvars { chan, layout });
 		unsafe { msg_send![super(this), init] }
 	}
 }

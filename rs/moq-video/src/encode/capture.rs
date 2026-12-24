@@ -58,7 +58,8 @@ const REFRESH: u32 = 2;
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Capture {
-	/// The source to capture.
+	/// The source to capture. [`publish_capture`] refuses
+	/// [`Cursor::Separate`](capture::Cursor::Separate), which it has no track for.
 	pub capture: capture::Config,
 	/// Target bitrate; `None` derives one from the resolution.
 	///
@@ -252,6 +253,13 @@ pub fn publish_capture<E: CatalogExt>(
 			"rendition `{}` is named twice",
 			repeated.name()
 		)));
+	}
+	if options.capture.cursor == capture::Cursor::Separate {
+		return Err(Error::UnsupportedConfig(
+			"a published capture has nowhere to report a separate cursor; encode a `capture::Stream` with \
+			`encode::Producer` and publish its `cursor`"
+				.into(),
+		));
 	}
 	// Ladder order, which every later step follows.
 	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));

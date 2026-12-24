@@ -12,6 +12,8 @@ ignore rs/moq-video/src/capture/pipewire/test.rs::portal_captures_frames /quest/
 ignore rs/moq-video/src/capture/pipewire/camera.rs::pipewire_camera_captures_frames /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/pipewire/camera.rs::pipewire_camera_shares_a_running_stream /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_cursor_is_drawn_only_when_asked /quest/parked/video-hardware.md
+ignore rs/moq-video/src/capture/wgc/native/cursor/test.rs::wgc_cursor_follows_the_pointer_and_leaves_with_it /quest/parked/video-hardware.md
+ignore rs/moq-video/src/capture/wgc/native/cursor/test.rs::wgc_cursor_is_reported_where_it_would_be_drawn /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_displays_reopen_with_cursor_on_and_off /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_minimize_during_startup_finishes_opening /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_minimized_window_is_rejected_before_the_first_frame /quest/parked/video-hardware.md

@@ -59,6 +59,10 @@ whole hardware set is on hand).
   have no poll to fall back on, so confirm the stream fails rather than
   repeating its last frame. On a Windows 10 2004+ machine, confirm the
   yellow capture border appears (no borderless access there).
+- **A separate cursor on a scaled display**: run `just rs wgc` on a Windows
+  monitor above 100% scaling, and `just rs macos-cursor` on an unlocked Retina
+  Mac whose terminal may record the screen. Both compare the pointer that
+  `capture::Cursor::Separate` reports with a drawn one, so far only at 1x.
 - **A GPU export on a Mac**: the [studio](https://github.com/moq-dev/studio),
   the export's main consumer, confirms in its own repository that its Output
   panel reports no readback on an Apple Silicon Mac.

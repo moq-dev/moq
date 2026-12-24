@@ -31,6 +31,8 @@ async fn a_cursor_the_session_cannot_give_is_unsupported() {
 		(CursorMode::Hidden, Cursor::Drawn),
 		(CursorMode::Metadata, Cursor::Drawn),
 		(CursorMode::Embedded, Cursor::Hidden),
+		(CursorMode::Embedded, Cursor::Separate),
+		(CursorMode::Hidden, Cursor::Separate),
 	] {
 		let (config, asked) = config(mode, cursor);
 		match capture::open(&config).await.map(drop) {
@@ -48,6 +50,7 @@ async fn the_remotes_error_reaches_the_caller() {
 		(CursorMode::Embedded, Cursor::Drawn),
 		(CursorMode::Hidden, Cursor::Hidden),
 		(CursorMode::Metadata, Cursor::Hidden),
+		(CursorMode::Metadata, Cursor::Separate),
 	] {
 		let (config, asked) = config(mode, cursor);
 		match capture::open(&config).await.map(drop) {

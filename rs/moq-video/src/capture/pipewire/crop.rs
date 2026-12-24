@@ -45,12 +45,12 @@ impl Dequeued<'_> {
 	}
 }
 
-/// Byte offset and plane layout relative to the first visible pixel.
+/// The first visible pixel, its byte offset, and the plane layout relative to it.
 pub(super) fn apply(
 	layout: FrameLayout,
 	format: VideoFormat,
 	region: spa::utils::Region,
-) -> Option<(usize, FrameLayout)> {
+) -> Option<((u32, u32), usize, FrameLayout)> {
 	// Keep only complete chroma cells inside both the crop and the buffer.
 	// Rounding an odd NV12 origin down would reveal pixels outside the crop.
 	let nv12 = format == VideoFormat::NV12;
@@ -72,6 +72,7 @@ pub(super) fn apply(
 		.checked_add((x * bytes) as usize)?;
 	// Moving down y rows advances NV12 luma by y strides but UV by only y/2.
 	Some((
+		(x, y),
 		offset,
 		FrameLayout {
 			width,
