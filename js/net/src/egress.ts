@@ -37,13 +37,10 @@ export class Egress {
 	/** Either side reset the stream, dropping whatever it held. */
 	drop(stream: Sending) {
 		// It may have delivered more since the last reading, which still used the link.
-		void stream.delivered().then(
-			(bytes) => {
-				if (bytes !== undefined) this.#count(stream, bytes);
-				this.#open.delete(stream);
-			},
-			() => this.#open.delete(stream),
-		);
+		void stream.delivered().then((bytes) => {
+			if (bytes !== undefined) this.#count(stream, bytes);
+			this.#open.delete(stream);
+		});
 	}
 
 	#count(stream: Sending, bytes: number) {
@@ -58,7 +55,7 @@ export class Egress {
 		// A stream with nothing new since it was last counted costs no call into the transport.
 		const owing = [...this.#open].filter(([stream, counted]) => stream.written > counted);
 		const written = owing.map(([stream]) => stream.written);
-		const acknowledged = await Promise.all(owing.map(([stream]) => stream.delivered().catch(() => undefined)));
+		const acknowledged = await Promise.all(owing.map(([stream]) => stream.delivered()));
 		let outstanding = 0;
 		for (const [index, [stream]] of owing.entries()) {
 			// Reset meanwhile, so it owes nothing.

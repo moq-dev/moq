@@ -52,7 +52,7 @@ test("group streams are listed lowest send order first until they close or reset
 	const { client, server } = createMockTransportPair();
 	const first = await openGroup(client, 1);
 	const second = await openGroup(client, 3);
-	const control = await Writer.open(client, { version });
+	await Writer.open(client, { version });
 	const third = await openGroup(client, 2);
 	expect(orders(client)).toEqual([1, 2, 3]);
 
@@ -64,16 +64,12 @@ test("group streams are listed lowest send order first until they close or reset
 	expect(orders(client)).toEqual([2]);
 	third.close();
 	expect(orders(client)).toEqual([]);
-
-	expect(lines(client).streams.acknowledges).toBe(false);
-	expect(await control.acknowledged()).toBeUndefined();
 	client.close();
 	server.close();
 });
 
 test("a qmux group stream reports what the peer has acknowledged", async () => {
 	const { client, server } = qmuxPair();
-	expect(lines(client).streams.acknowledges).toBe(true);
 	const stream = await openGroup(client, 0);
 	const [listed] = lines(client).streams.list();
 	expect(listed).toBe(stream);
@@ -86,6 +82,35 @@ test("a qmux group stream reports what the peer has acknowledged", async () => {
 
 	stream.reset(new Error("cancel"));
 	expect(await stream.acknowledged()).toBe(false);
+	client.close();
+	server.close();
+});
+
+test("a WebTransport stream reports acknowledgements only where getStats() answers", async () => {
+	const { client, server } = createMockTransportPair();
+	const create = client.createUnidirectionalStream.bind(client);
+	const open = async (stats: object) => {
+		client.createUnidirectionalStream = async (options) => Object.assign(await create(options), stats) as never;
+		const stream = await openGroup(client, 0);
+		await stream.write(new Uint8Array(10));
+		return stream;
+	};
+
+	// Chromium answers.
+	let bytesAcknowledged = 9;
+	const chromium = await open({ getStats: async () => ({ bytesAcknowledged }) });
+	expect(await chromium.acknowledged()).toBe(false);
+	bytesAcknowledged = 10;
+	expect(await chromium.acknowledged()).toBe(true);
+
+	// Firefox has the method, but rejects it.
+	const firefox = await open({ getStats: () => Promise.reject(new Error("not supported")) });
+	expect(await firefox.delivered()).toBeUndefined();
+	expect(await firefox.acknowledged()).toBeUndefined();
+
+	// Safari lacks it.
+	const safari = await open({});
+	expect(await safari.acknowledged()).toBeUndefined();
 	client.close();
 	server.close();
 });

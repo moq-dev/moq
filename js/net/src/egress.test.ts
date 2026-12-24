@@ -68,11 +68,6 @@ test("a transport that cannot tell reads as unknown rather than as an empty queu
 	const egress = new Egress();
 	egress.add(new Fake(10, undefined));
 	expect(await egress.read()).toBeUndefined();
-
-	const refuses = new Egress();
-	// Firefox has the method, but rejects it.
-	refuses.add({ written: 10, delivered: () => Promise.reject(new Error("not supported")) });
-	expect(await refuses.read()).toBeUndefined();
 });
 
 test("a session's groups are counted until they are delivered", async () => {

@@ -747,8 +747,6 @@ export class Writer implements OpenStream, Sending {
 	/** The bytes handed to the stream so far. */
 	#written = 0;
 	#sendOrder = 0;
-	/** Whether the transport reports acknowledgements, as the session's open streams say. */
-	#acknowledges = false;
 	/** Reset by this side, or failed or stopped by the peer, so never acknowledged. */
 	#aborted = false;
 	/** The bytes every later reset still delivers, once {@link hold} marks them. */
@@ -813,22 +811,29 @@ export class Writer implements OpenStream, Sending {
 		return this.#written;
 	}
 
-	/** The bytes the peer has acknowledged so far, or undefined when the transport cannot tell. */
+	/**
+	 * The bytes the peer has acknowledged so far, or undefined when the transport cannot tell:
+	 * `@moq/qmux` and Chromium can, while Firefox rejects `getStats()`.
+	 */
 	async delivered(): Promise<number | undefined> {
 		const stream = this.#stream as Partial<Stats>;
-		return (await stream.getStats?.())?.bytesAcknowledged;
+		try {
+			return (await stream.getStats?.())?.bytesAcknowledged;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
 	 * Whether the peer has acknowledged every byte written so far, or undefined when the
-	 * transport cannot tell, as a browser's WebTransport cannot.
+	 * transport cannot tell.
 	 */
 	async acknowledged(): Promise<boolean | undefined> {
-		if (!this.#acknowledges) return undefined;
 		if (this.#aborted) return false;
 		const written = this.#written;
-		const stats = await (this.#stream as Stats).getStats();
-		return !this.#aborted && stats.bytesAcknowledged >= written;
+		const delivered = await this.delivered();
+		if (this.#aborted) return false;
+		return delivered === undefined ? undefined : delivered >= written;
 	}
 
 	/**
@@ -850,9 +855,9 @@ export class Writer implements OpenStream, Sending {
 	 */
 	async heldAcknowledged(): Promise<boolean> {
 		const held = this.#held;
-		if (held === undefined || !this.#acknowledges) return false;
-		const stats = await (this.#stream as Stats).getStats();
-		return stats.bytesAcknowledged >= held;
+		if (held === undefined) return false;
+		const delivered = await this.delivered();
+		return delivered !== undefined && delivered >= held;
 	}
 
 	/**
@@ -1030,7 +1035,6 @@ export class Writer implements OpenStream, Sending {
 	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, session: Lines): Writer {
 		const writer = new Writer(writable, version, session.egress);
 		writer.#sendOrder = sendOrder;
-		writer.#acknowledges = session.streams.acknowledges;
 		return writer;
 	}
 }

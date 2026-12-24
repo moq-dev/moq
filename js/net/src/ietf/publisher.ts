@@ -1670,10 +1670,9 @@ export class Publisher {
 				group.close();
 				// Its bytes still hold the connection until acknowledged, so a group gone stale
 				// meanwhile is reset like one still serving, as the Rust `GroupServe` does, unless
-				// only the FIN remains: a reset then could turn clean EOF into loss. Browser
-				// WebTransport cannot prove delivery. Awaited even without a marker: PUBLISH_DONE
-				// waits on this group, so the track, whose timeline judges the budget, stays open
-				// until the stream settles.
+				// only the FIN remains: a reset then could turn clean EOF into loss. Awaited even
+				// without a marker: PUBLISH_DONE waits on this group, so the track, whose timeline
+				// judges the budget, stays open until the stream settles.
 				const settled = async () => {
 					const stop = await givenUp.write(() => stream.closed);
 					if (stop) {
@@ -3098,8 +3097,8 @@ class FetchWriter {
 /**
  * Wait for `closed`, the finished `stream` settling, until `given` aborts. A stale group gives
  * up only a stream still holding unacknowledged bytes: a bare FIN holds none, and resetting it
- * can turn clean EOF into loss, so it keeps waiting unless `cancelled` aborts. Browser
- * WebTransport cannot prove delivery. Mirrors the Rust `RunFill`.
+ * can turn clean EOF into loss, so it keeps waiting unless `cancelled` aborts. Mirrors the
+ * Rust `RunFill`.
  */
 async function untilFin(stream: Writer, closed: Promise<unknown>, given: AbortSignal, cancelled: AbortSignal) {
 	try {

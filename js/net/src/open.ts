@@ -402,16 +402,7 @@ export interface OpenStream {
 
 /** The group streams a session has open, from when each opens until it is closed or reset. */
 export class OpenStreams {
-	/**
-	 * Whether the transport reports acknowledgements, known when the session starts:
-	 * `@moq/qmux` does, a browser's WebTransport cannot.
-	 */
-	readonly acknowledges: boolean;
 	readonly #open = new Set<OpenStream>();
-
-	constructor(acknowledges: boolean) {
-		this.acknowledges = acknowledges;
-	}
 
 	add(stream: OpenStream) {
 		this.#open.add(stream);
@@ -447,7 +438,7 @@ export function lines(quic: WebTransport): Lines {
 	const lines = sessions.get(quic);
 	if (lines) return lines;
 	const websocket = transportOf(quic) === "websocket";
-	const streams = new OpenStreams(websocket);
+	const streams = new OpenStreams();
 	// Firefox never reads `waitUntilAvailable`, so a create without credit stays pending unsaid,
 	// until a version reads it and refuses as asked.
 	let silent = !websocket && isFirefox();

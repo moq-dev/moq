@@ -3799,7 +3799,7 @@ export class Publisher {
 			stream.close();
 			group.close();
 			// Free stale bytes from the send window unless only the FIN remains. A reset
-			// then could turn clean EOF into loss. Browser WebTransport cannot prove delivery.
+			// then could turn clean EOF into loss.
 			const stop = await givenUp.write(() => stream.closed);
 			if (stop) {
 				if (!(await stream.acknowledged())) throw stop;

@@ -619,11 +619,10 @@ interface Reliable {
 }
 
 /**
- * Make `quic`'s uni streams look like a qmux session's to the publisher: each reports acknowledging
+ * Make `quic`'s uni streams behave like a qmux session's: each reports acknowledging
  * what it wrote as `state.acked` says, and can reset while still delivering a prefix.
  */
 function reliableStreams(quic: MockTransport, state: Reliable) {
-	Object.defineProperty(quic, "transport", { value: "websocket" });
 	const create = quic.createUnidirectionalStream.bind(quic);
 	quic.createUnidirectionalStream = async (options) => {
 		const inner = (await create(options)).getWriter();

@@ -1009,7 +1009,6 @@ test.each([false, true])(
 	async (acked) => {
 		const clock = manual();
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		acknowledging(pair.server);
 
 		let closing!: () => void;
 		const closeStarted = new Promise<void>((resolve) => {
@@ -1095,11 +1094,6 @@ test.each([false, true])(
 		}
 	},
 );
-
-/** Report `quic`'s streams' acknowledgements, as a qmux session does. Call before anything opens on it. */
-function acknowledging(quic: WebTransport) {
-	Object.defineProperty(quic, "transport", { value: "websocket" });
-}
 
 /**
  * `stream`, reporting every byte acknowledged when `acked`, else none. `asked` resolves once the
@@ -5165,7 +5159,6 @@ test.each([
 	"draft-22: a %s fill whose FIN is unacknowledged resets at expiry only with bytes unacknowledged (bytes acked=%p)",
 	async (route, acked) => {
 		const fx = fixture(V22, undefined, undefined, route === "routed");
-		acknowledging(fx.pair.server);
 		const finished = Promise.withResolvers<void>();
 		let reset = false;
 		const resets = Promise.withResolvers<void>();
@@ -6058,7 +6051,6 @@ test.each([false, true])(
 	async (acked) => {
 		using clock = manual();
 		const fx = fixture(Version.DRAFT_23);
-		acknowledging(fx.pair.server);
 		const asked = Promise.withResolvers<void>();
 		const closing = Promise.withResolvers<void>();
 		const ack = Promise.withResolvers<void>();
