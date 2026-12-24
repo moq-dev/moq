@@ -78,7 +78,7 @@ kodecs-h264-encode = ["kodecs-h264/encode"]
 # and VP9 profile 0); anything else is refused rather than converted.
 vpx = ["dep:libvpx-native-sys"]
 # Intel/AMD VAAPI hardware codecs (Linux): the H.264 and H.265 encoders and
-# decoders, and the GPU resize between them. On by default, like `nvidia`:
+# decoders, the AV1 encoder, and the GPU resize. On by default, like `nvidia`:
 # kodecs-vaapi checks its libva bindings in, so the build needs nothing beyond
 # cargo, and libva is dlopen'd at runtime, so the binary carries no NEEDED libva
 # and still starts on a libva-less host, where automatic backend selection falls
@@ -97,7 +97,7 @@ vaapi = ["dep:kodecs-vaapi"]
 # `vaapi` and `nvidia`, and stays a feature as one vendor's hardware path that a
 # consumer can build alone. A host with no M2M codec node fails at open, so
 # automatic backend selection falls through to the next
-# encoder or decoder; `Kind::Named("openh264")` sidesteps it on a board whose
+# encoder or decoder; `Backend::Named("openh264")` sidesteps it on a board whose
 # driver misbehaves.
 v4l2 = ["dep:kodecs-v4l"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
@@ -253,7 +253,7 @@ kodecs-nvenc = { workspace = true, optional = true }
 # streams MMAP buffers; MJPEG cameras are decoded with the pure-Rust `zune-jpeg`
 # (no libjpeg/IJG). Its safe API covers every ioctl either half needs.
 kodecs-v4l = { workspace = true, optional = true }
-# Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
+# Intel/AMD VAAPI hardware H.264, H.265 and AV1 (encode only) codecs, behind the
 # default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
 # NEEDED libva, and the bindings are checked in, so the build needs neither
 # libva-dev nor libclang. A libva-less host still loads: automatic backend

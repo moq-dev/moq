@@ -96,4 +96,3 @@ until `0.23`. Wire: none.
 
 - [Ship capture and playback](/quest/parked/cli-packaging.md) - needs the microphone path to start without system libraries
 - [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md) - the same crate for screen and camera capture
-- [Audit leftover kodecs workarounds](/quest/0.22.x/kodecs-apis/README.md) - tracks adopting the redesigned kodecs APIs from moq-dev/kodecs#449

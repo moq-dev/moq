@@ -314,6 +314,21 @@ struct Candidate {
 /// The [`Candidate::below`] of a backend that cannot read its driver's minimum:
 /// `kodecs-nvenc` names NVENC's only in its refusal, VideoToolbox reports none for a
 /// compression session, and Vulkan Video pads a small picture up to it.
+#[cfg_attr(
+	not(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		all(
+			target_os = "linux",
+			any(feature = "nvidia", feature = "vulkan-video", feature = "v4l2")
+		),
+		feature = "openh264",
+		feature = "kodecs-h264-encode",
+		test
+	)),
+	expect(dead_code, reason = "only the backends that cannot read a minimum use it")
+)]
 fn unknown_minimum(_: &Config) -> Option<Minimum> {
 	None
 }

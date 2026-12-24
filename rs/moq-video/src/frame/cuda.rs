@@ -152,9 +152,9 @@ pub(crate) fn ordinal(device: &crate::Device) -> Result<Option<usize>, Error> {
 }
 
 /// An owned device allocation. Plain `cuMemAlloc` on purpose: NVENC's
-/// resource registration rejects stream-ordered pool memory
-/// (`cuMemAllocAsync`), which is what cudarc's `CudaSlice` uses on any GPU
-/// with memory-pool support.
+/// [`Target`]s read it on streams of their own, so it belongs to none, unlike
+/// the stream-ordered pool memory (`cuMemAllocAsync`) that cudarc's `CudaSlice`
+/// uses on any GPU with memory-pool support.
 struct Raw {
 	ctx: Arc<CudaContext>,
 	ptr: cudarc::driver::sys::CUdeviceptr,
@@ -356,9 +356,8 @@ impl Destination {
 }
 
 /// The row pitch for frames this module allocates: 256-byte aligned for
-/// comfortable coalescing, and a multiple of 4 as NVENC registration requires.
-/// A width whose pitch does not fit `u32` is refused rather than wrapped into
-/// an allocation the kernels would overrun.
+/// comfortable coalescing. A width whose pitch does not fit `u32` is refused
+/// rather than wrapped into an allocation the kernels would overrun.
 fn aligned_pitch(width: u32) -> Result<u32, Error> {
 	width
 		.checked_next_multiple_of(256)

@@ -13,7 +13,3 @@ Include in the commit message and the PR description:
 ```
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-LIZUWDUF.
 ```
-
-## Related
-
-- [Audit leftover kodecs workarounds](/quest/0.22.x/kodecs-apis/README.md) - tracks adopting the redesigned kodecs APIs from moq-dev/kodecs#449

@@ -187,14 +187,14 @@ mod tests {
 		let _b = pool.reserve().unwrap();
 		assert!(pool.reserve().is_none(), "a full pool refuses rather than grows");
 		assert_eq!(
-			pool.alloc.0.load(Ordering::Relaxed),
+			pool.allocator().0.load(Ordering::Relaxed),
 			0,
 			"a reservation alone allocates nothing"
 		);
 
 		drop(a);
 		assert!(pool.reserve().is_some(), "an unfilled reservation frees its place");
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 0);
+		assert_eq!(pool.allocator().0.load(Ordering::Relaxed), 0);
 	}
 
 	#[test]
@@ -204,14 +204,14 @@ mod tests {
 		let _b = take(&pool, 100);
 		assert!(Arc::ptr_eq(a.pool(), &pool));
 		assert!(pool.reserve().is_none());
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 2);
+		assert_eq!(pool.allocator().0.load(Ordering::Relaxed), 2);
 
 		// A filled lease dropped unused, as a failed conversion drops its
 		// destination, frees its place and keeps its buffer for the next frame.
 		drop(a);
 		let _c = take(&pool, 100);
 		assert_eq!(
-			pool.alloc.0.load(Ordering::Relaxed),
+			pool.allocator().0.load(Ordering::Relaxed),
 			2,
 			"a returned buffer is reused, not reallocated"
 		);
@@ -226,7 +226,7 @@ mod tests {
 		let medium = take(&pool, 40);
 		assert_eq!(*medium, 50);
 		assert_eq!(*take(&pool, 40), 100, "the next fit, not a fresh allocation");
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 3);
+		assert_eq!(pool.allocator().0.load(Ordering::Relaxed), 3);
 	}
 
 	#[test]
@@ -253,7 +253,7 @@ mod tests {
 		// serve a bigger frame: it is freed and a fresh one takes its place.
 		let big = take(&pool, 100);
 		assert_eq!(*big, 100);
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 3);
+		assert_eq!(pool.allocator().0.load(Ordering::Relaxed), 3);
 		assert!(pool.reserve().is_none(), "both buffers are live now");
 	}
 
@@ -262,14 +262,18 @@ mod tests {
 		let pool = Arc::new(Pool::new(Counting(AtomicUsize::new(0)), None));
 		let live: Vec<_> = (0..20).map(|_| take(&pool, 100)).collect();
 		drop(live);
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 20);
+		assert_eq!(pool.allocator().0.load(Ordering::Relaxed), 20);
 
 		// A steady stream at that depth allocates nothing more.
 		for _ in 0..100 {
 			let frames: Vec<_> = (0..20).map(|_| take(&pool, 100)).collect();
 			drop(frames);
 		}
-		assert_eq!(pool.alloc.0.load(Ordering::Relaxed), 20, "held buffers are reused");
+		assert_eq!(
+			pool.allocator().0.load(Ordering::Relaxed),
+			20,
+			"held buffers are reused"
+		);
 		assert_eq!(pool.state.lock().unwrap().idle.len(), 20);
 	}
 

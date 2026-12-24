@@ -71,4 +71,3 @@ Public API: additive. `capture` gains PipeWire sources, and `pipewire` becomes a
 ## Related
 
 - [Linux audio off cpal](/quest/parked/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate
-- [Audit leftover kodecs workarounds](/quest/0.22.x/kodecs-apis/README.md) - tracks adopting the redesigned kodecs APIs from moq-dev/kodecs#449
