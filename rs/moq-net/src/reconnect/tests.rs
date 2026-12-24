@@ -1689,10 +1689,13 @@ async fn a_dropped_replacement_goes_offline_after_its_idle_predecessor_closed() 
 	let (replacement, replacement_server) = handshake().await;
 	machine.connected(kio::clock::now(), replacement.clone());
 	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
-	let (_, deadline) = machine.predecessor().expect("the predecessor drains");
+	let (predecessor, deadline) = machine.predecessor().expect("the predecessor drains");
+	let predecessor = predecessor.clone();
 	// A poll while the replacement serves, synced, starts the idle predecessor's close.
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(matches!(action, Action::Wait(_)), "{action:?}");
+	// Dropped any sooner, the replacement could report offline before the predecessor retires.
+	predecessor.closed().await;
 	replacement.abort(Error::Stream(crate::StreamError::Cancel));
 	drop(replacement_server);
 
