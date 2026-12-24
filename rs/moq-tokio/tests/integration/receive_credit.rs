@@ -412,6 +412,69 @@ async fn bufferbloat_is_not_a_stuck_window() {
 	assert!(stats.down.throttled > 0, "the bottleneck held the sender back: {stats}");
 }
 
+/// Tracks whose readers stall pause, draining what they were granted out of the window rather
+/// than filling it: another track still delivers, nothing is evicted, and each stalled reader
+/// gets every frame once it reads again.
+async fn stalled_readers_leave_the_window_free(version: &str) {
+	const TRACKS: usize = 6;
+	const FRAMES: usize = 64;
+	const FRAME: usize = 64 * 1024;
+	// One stream alone may spend the whole window, as the defaults let it.
+	let mut transport = transport(4 * WINDOW as u64);
+	transport.limits.stream_receive_window = transport.limits.receive_window;
+	let setup = setup(version, transport).await;
+
+	let payload = Bytes::from(vec![7u8; FRAME]);
+	let mut stalled = Vec::with_capacity(TRACKS);
+	for index in 0..TRACKS {
+		let (track, mut sub) = setup.subscribe(&index.to_string(), 0).await;
+		let timestamp = |id: usize| Timestamp::from_millis(id as u64).unwrap();
+		let mut group = track.append_group(Frame::new(timestamp(0), payload.clone())).unwrap();
+		for id in 1..FRAMES {
+			group.write_frame(Frame::new(timestamp(id), payload.clone())).unwrap();
+		}
+		group.finish().unwrap();
+		stalled.push((next_group(&mut sub).await, track, sub));
+	}
+
+	let (live, mut sub) = setup.subscribe("live", 1).await;
+	for id in 0..16 {
+		let group = live
+			.append_group(Frame::new(Timestamp::from_millis(id).unwrap(), payload.clone()))
+			.unwrap();
+		group.finish().unwrap();
+		assert_eq!(next_frame(&mut sub).await, payload, "{version}: group {id}");
+	}
+	for (group, ..) in &stalled {
+		assert!(
+			group.frame_count() < FRAMES,
+			"{version}: read ahead of a stalled reader"
+		);
+	}
+
+	for (group, ..) in &mut stalled {
+		for id in 0..FRAMES {
+			let frame = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: frame {id} timed out"))
+				.expect("frame")
+				.expect("group ended");
+			assert_eq!(frame.payload, payload, "{version}: frame {id}");
+		}
+	}
+	assert_eq!(setup.conn.stats().credit.evicted, 0, "{version}");
+}
+
+#[tokio::test]
+async fn lite_stalled_readers_leave_the_window_free() {
+	stalled_readers_leave_the_window_free("moq-lite-07").await;
+}
+
+#[tokio::test]
+async fn ietf_stalled_readers_leave_the_window_free() {
+	stalled_readers_leave_the_window_free("moq-transport-22").await;
+}
+
 /// A frame many windows long still completes, since its credit returns as each storage
 /// segment seals: the window only has to fit one segment, so nothing is evicted.
 #[tokio::test]

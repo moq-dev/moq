@@ -3817,12 +3817,13 @@ fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 		producer.start_at(6).unwrap();
 		producer.set_live(Some(Position::group(6)), Some(false), None).unwrap();
 		framed(&producer, 6, 1).finish().unwrap();
+		// The oldest group held places the join below the floor.
 		if !cached {
-			for key in 0..3 {
+			for key in 1..3 {
 				evict(&producer, key);
 			}
 		}
-		let mut reader = producer.subscribe(Subscription::default().with_max(budget).with_range(0..6));
+		let mut reader = producer.subscribe(within(budget, 5));
 		let waiter = kio::Waiter::noop();
 		assert_eq!(read_now(&mut reader, false), None);
 		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
@@ -3956,6 +3957,213 @@ fn an_evicted_group_below_the_floor_stays_stale() {
 		!state.is_stale(0, &edge, Duration::MAX),
 		"unlimited history still owes it"
 	);
+}
+
+/// A copy holding groups `0..4`, each a second long and keyed by it, whose feed resumed at
+/// group 8, past a gap: its cache floor is 4, and its max age 30 seconds.
+#[cfg(feature = "async")]
+fn resumed_past_a_gap() -> Producer {
+	let info = Info::default()
+		.with_timescale(crate::Timescale::SECOND)
+		.with_max_age(Duration::from_secs(30));
+	let mut producer = track_producer("test", info);
+	producer.received();
+	for key in 0..4 {
+		write_second(&producer, key);
+	}
+	producer.set_idle();
+	producer.start_at(8).unwrap();
+	producer.set_live(Some(Position::group(8)), Some(false), None).unwrap();
+	write_second(&producer, 8);
+	assert_eq!(producer.state.read().data.upstream.live_floor, Some(4));
+	producer
+}
+
+/// Write group `key` whole, presenting at that second.
+#[cfg(feature = "async")]
+fn write_second(producer: &Producer, key: u64) {
+	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+	group.write_frame(second(key)).unwrap();
+	group.finish().unwrap();
+}
+
+/// A frame presenting at second `at`.
+#[cfg(feature = "async")]
+fn second(at: u64) -> Frame {
+	Frame::new(Timestamp::from_secs(at).unwrap(), bytes::Bytes::from_static(b"x"))
+}
+
+/// Every group `reader` hands out before it waits or ends, lowest first.
+#[cfg(feature = "async")]
+fn read_all(reader: &mut Subscriber, ordered: bool) -> Vec<u64> {
+	let mut got: Vec<_> = std::iter::from_fn(|| read_now(reader, ordered).flatten()).collect();
+	if !ordered {
+		got.sort_unstable();
+	}
+	got
+}
+
+/// The track's max age clamps every reader's budget, but only a reader that asked for a
+/// finite one skips the cache below the floor: a bounded read is served the history still
+/// fresh there, whichever order it reads in.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_read_below_the_floor_serves_the_fresh_history_held() {
+	for ordered in [false, true] {
+		let producer = resumed_past_a_gap();
+		let mut reader = producer.subscribe(Subscription::default().with_range(0..3));
+		assert_eq!(read_all(&mut reader, ordered), [0, 1, 2], "ordered: {ordered}");
+		assert_eq!(read_now(&mut reader, ordered), Some(None), "ordered: {ordered}");
+
+		// A finite budget still skips it all, even one as wide as the max age or wider.
+		for max in [20, 30, 60] {
+			let mut reader = producer.subscribe(within(Duration::from_secs(max), 2));
+			assert_eq!(
+				read_now(&mut reader, ordered),
+				Some(None),
+				"ordered: {ordered}, max: {max}"
+			);
+		}
+	}
+}
+
+/// A fresh group missing from the history below the floor is asked upstream, never passed
+/// in silence, and read once its fill answers.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_read_below_the_floor_refills_what_the_cache_let_go() {
+	for ordered in [false, true] {
+		let producer = resumed_past_a_gap();
+		let requests = producer.requests();
+		evict(&producer, 1);
+		let mut reader = producer.subscribe(Subscription::default().with_range(0..3));
+		let mut got = read_all(&mut reader, ordered);
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+			panic!("ordered: {ordered}: the evicted group must be requested");
+		};
+		assert_eq!((fill.start().group, fill.end()), (1, 2), "ordered: {ordered}");
+		assert_eq!(read_now(&mut reader, ordered), None, "ordered: {ordered}: still owed");
+		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+		group.write_frame(second(1)).unwrap();
+		group.finish().unwrap();
+		got.extend(read_all(&mut reader, ordered));
+		if !ordered {
+			got.sort_unstable();
+		}
+		assert_eq!(got, [0, 1, 2], "ordered: {ordered}");
+		assert_eq!(read_now(&mut reader, ordered), Some(None), "ordered: {ordered}");
+	}
+}
+
+/// The max age still expires the history below the floor, whatever the reader asked: once the
+/// live edge moves on, only the groups reaching within it are served.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_read_below_the_floor_keeps_the_max_age() {
+	for ordered in [false, true] {
+		// Group 0 reaches up to second 1, which 31 leaves the whole max age behind.
+		for (edge, fresh) in [(30, vec![0, 1, 2]), (31, vec![1, 2]), (60, vec![])] {
+			let producer = resumed_past_a_gap();
+			write_second(&producer, edge);
+			let mut reader = producer.subscribe(Subscription::default().with_range(0..3));
+			assert_eq!(
+				read_all(&mut reader, ordered),
+				fresh,
+				"ordered: {ordered}, edge: {edge}"
+			);
+			assert_eq!(
+				read_now(&mut reader, ordered),
+				Some(None),
+				"ordered: {ordered}, edge: {edge}"
+			);
+		}
+	}
+}
+
+/// A history range beside a finite live join keeps its own budget, though the max age clamps
+/// both alike: only the groups the join alone covers fall below the floor.
+#[test]
+#[cfg(feature = "async")]
+fn history_beside_a_live_join_reads_below_the_floor() {
+	let producer = resumed_past_a_gap();
+	let ranges = [Range::groups(0..2)]
+		.into_iter()
+		.chain(within(Duration::from_secs(60), None).ranges);
+	let mut reader = producer.subscribe(Subscription::default().with_ranges(ranges));
+	assert_eq!(read_all(&mut reader, false), [0, 1, 8]);
+
+	// A miss the join alone covers is given up there: only the ones above the floor are asked.
+	for ordered in [false, true] {
+		let producer = resumed_past_a_gap();
+		let requests = producer.requests();
+		evict(&producer, 3);
+		let ranges = [Range::groups(0..2)]
+			.into_iter()
+			.chain(within(Duration::from_secs(60), None).ranges);
+		let mut reader = producer.subscribe(Subscription::default().with_ranges(ranges));
+		read_all(&mut reader, ordered);
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+			panic!("ordered: {ordered}: the misses above the floor must be requested");
+		};
+		assert_eq!((fill.start().group, fill.end()), (4, 8), "ordered: {ordered}");
+	}
+}
+
+/// Everything that asks whether a held group is still wanted agrees below the floor: it is to
+/// an unlimited reader, and to no finite one, however the max age clamps both.
+#[test]
+#[cfg(feature = "async")]
+fn the_max_age_makes_no_reader_below_the_floor_finite() {
+	let producer = resumed_past_a_gap();
+	let delivered = Delivered::default();
+	let unread = Unread {
+		after_expiry: None,
+		start: 0,
+		end: Some(3),
+		delivered: &delivered,
+	};
+	for (max, wanted) in [(None, true), (Some(Duration::from_secs(30)), false)] {
+		let reader = producer.subscribe(within(Duration::ZERO, 2).with_max(max));
+		assert_eq!(reader.has_unread_group(&unread), wanted, "max: {max:?}");
+		assert_eq!(reader.taking().may_take(0), wanted, "max: {max:?}");
+		let start = if wanted { 0 } else { 8 };
+		assert_eq!(
+			reader.fresh_start(0, max.unwrap_or(Duration::MAX), None),
+			start,
+			"max: {max:?}"
+		);
+	}
+	// A finite reader may widen, so a group no budget reads as stale stays owed to it.
+	let mut reader = producer.subscribe(within(Duration::from_secs(30), 2));
+	assert_eq!(reader.lowest_owed(0, &delivered), Some(0));
+}
+
+/// Narrowing an unlimited join to a finite budget no narrower than the max age leaves the
+/// clamped budget as it was, but raises the floor over the fill it still waits on.
+#[test]
+#[cfg(feature = "async")]
+fn a_budget_narrowed_to_the_max_age_gives_up_a_fill_below_the_floor() {
+	let max_age = Duration::from_secs(30);
+	let mut producer = track_producer("test", Info::default().with_max_age(max_age));
+	let requests = producer.requests();
+	producer.received();
+	for key in 0..3 {
+		framed(&producer, key, 1).finish().unwrap();
+	}
+	producer.set_idle();
+	producer.start_at(6).unwrap();
+	producer.set_live(Some(Position::group(6)), Some(false), None).unwrap();
+	framed(&producer, 6, 1).finish().unwrap();
+	evict(&producer, 1);
+	let narrow = within(max_age, 2);
+	let mut reader = producer.subscribe(narrow.clone().with_max(None));
+	assert_eq!(read_all(&mut reader, false), [0, 2]);
+	let Poll::Ready(Ok(Some(_fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("the evicted group must be requested");
+	};
+	assert_eq!(read_now(&mut reader, false), None, "the fill is still owed");
+	reader.update(narrow).unwrap();
+	assert_eq!(read_now(&mut reader, false), Some(None));
 }
 
 /// An idle cache's old groups and the holes after them stay owed by unlimited reads.
@@ -8838,6 +9046,7 @@ fn an_evicted_live_edge_convicts_nothing() {
 
 	let state = producer.state.read();
 	let drift = Drift {
+		asked: Budget::uniform(Duration::ZERO),
 		budget: Budget::uniform(Duration::ZERO),
 		naming: None,
 		bound: None,

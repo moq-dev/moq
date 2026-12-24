@@ -11,6 +11,10 @@ rust-version.workspace = true
 keywords = ["quic"]
 categories = ["network-programming", "asynchronous"]
 
+# Only the resolver reads it; see its target table below.
+[package.metadata.cargo-shear]
+ignored = ["moq-net"]
+
 [features]
 default = []
 # The seeded, impaired network path (`sim::Link`) the tests run endpoints across, for a
@@ -68,6 +72,12 @@ slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
+
+# Never built, since no target matches: it only keeps Cargo from resolving this kuic beside an
+# older moq-net. kuic evicts only streams paused with `set_window(0)`, so an older moq-net,
+# which never pauses the streams it leaves unread, could hang a full connection window.
+[target.'cfg(any())'.dependencies]
+moq-net = { workspace = true }
 
 [dev-dependencies]
 arbitrary = { version = "1.5", features = ["derive"] }

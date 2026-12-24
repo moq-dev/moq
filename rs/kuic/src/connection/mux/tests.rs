@@ -168,6 +168,54 @@ fn credit_returns_for_unread_and_stopped_streams() {
 	assert!(pair.server.is_established());
 }
 
+/// A reader between polls is about to read what arrived meanwhile, so a full connection window
+/// never evicts its stream ([#13449](https://github.com/moq-dev/moq/issues/13449)).
+#[test]
+fn a_reader_between_polls_keeps_its_stream() {
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = NonZeroU64::new(1024);
+	let mut pair = Pair::new(cfg);
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	for round in 0..3 {
+		assert_eq!(pair.client.send_stream(id).write(&mut &[7; 1024][..]).unwrap(), 1024);
+		pair.drive();
+		pair.server.streams().accept(Dir::Uni);
+		assert_eq!(read_all(&mut pair.server, id).0.len(), 1024, "round {round}");
+		pair.drive();
+	}
+}
+
+/// One stream may spend the connection window alone, as with moq-tokio's and moq-uring's
+/// defaults, and it still keeps its stream, whether its reader leased it all or left some.
+#[test]
+fn a_stream_window_as_large_as_the_connections_never_evicts() {
+	const WINDOW: usize = 4 << 20;
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = NonZeroU64::new(WINDOW as u64);
+	cfg.limits.stream_receive_window = NonZeroU64::new(WINDOW as u64);
+	let mut pair = Pair::new(cfg);
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	let data = vec![7; WINDOW];
+	let mut read = 0;
+	for round in 0..4 {
+		// Fill whatever credit there is, all of it while the reader is away.
+		while let Poll::Ready(Ok(_)) = pair.client.send_stream(id).try_write(&mut &data[..]) {
+			pair.drive();
+		}
+		pair.server.streams().accept(Dir::Uni);
+		assert_eq!(pair.server.streams.credit_stats().available, 0, "round {round}: spent");
+		let mut recv = pair.server.recv_stream(id);
+		let mut lease = recv.lease(1).expect("the reader was only away");
+		let take = lease.remaining() - round * 1000;
+		read += take;
+		lease.advance(take);
+		recv.release(lease);
+		pair.drive();
+	}
+	assert_eq!(pair.server.streams.credit_stats().evicted, 0);
+	assert!(read > 3 * WINDOW);
+}
+
 #[test]
 fn close_delivers_application_close() {
 	let mut pair = Pair::new(config(Version::QMux02));

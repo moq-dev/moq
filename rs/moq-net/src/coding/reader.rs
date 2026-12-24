@@ -35,11 +35,40 @@ pub struct Reader<S: RecvStream, V> {
 	/// not fit, up to a frame short of its window, so the stream's credit stops that short
 	/// too, judging the next frame by this one.
 	frame: u64,
+	credit: Credit,
 	pub(super) log: crate::transport::boxed::ControlLog,
 	stats: crate::stats::Session,
 	/// Whether the transport evicted the stream here: the error it read is this side's
 	/// decision, not a code the peer reset it with.
 	evicted: bool,
+}
+
+/// Whether reading a shaped stream returns its receive credit to the peer.
+enum Credit {
+	/// Reads return credit, up to the window last set.
+	Open,
+	/// The group's writer is too far ahead of its fastest reader, so what was already granted
+	/// drains and nothing more is granted. Any read first looks at the gate, so a stream waiting
+	/// for its next header reopens without its group's writer.
+	Paused(Box<Paused>),
+}
+
+struct Paused {
+	gate: crate::group::Gate,
+	/// Sizes the window once the gate opens, its `current` tracking the one in effect.
+	shaper: Shaper,
+}
+
+impl Credit {
+	/// Hand `lease` back, returning the connection's credit for what was taken from it. While
+	/// paused, the peer may send nothing more on the stream for it.
+	fn release(&mut self, mut lease: impl Lease) {
+		if let Self::Paused(paused) = self {
+			lease.set_window(0);
+			paused.shaper.current = 0;
+		}
+		lease.release();
+	}
 }
 
 /// A receive stream that a drop stops with [`StreamError::Cancel`], the code a dropped
@@ -180,11 +209,15 @@ pub(crate) trait Pause {
 	/// Note the window a lease set from [`Self::shaper`], as [`Self::shape`] would have.
 	fn shaped(&mut self, _window: u64) {}
 
-	/// Reserve the credit this stream holds while paused, returning whether it may pause. A
-	/// stream outside any session always may.
-	fn pause(&mut self, _reopened: bool) -> bool {
+	/// Reserve the credit this stream holds while paused, returning whether it may pause, when
+	/// [`Self::shaper`] is inactive. A stream outside any session always may.
+	fn pause(&mut self) -> bool {
 		true
 	}
+
+	/// Grant the peer nothing more, and let the transport evict the stream over unread bytes,
+	/// until it is next read.
+	fn park(&mut self) {}
 
 	/// Return what [`Self::pause`] reserved, as the stream is read again.
 	fn resume(&mut self) {}
@@ -207,8 +240,12 @@ impl Pause for crate::transport::boxed::RecvStream {
 		crate::transport::boxed::RecvStream::shaped(self, window)
 	}
 
-	fn pause(&mut self, reopened: bool) -> bool {
-		crate::transport::boxed::RecvStream::pause(self, reopened)
+	fn pause(&mut self) -> bool {
+		crate::transport::boxed::RecvStream::pause(self)
+	}
+
+	fn park(&mut self) {
+		crate::transport::boxed::RecvStream::park(self)
 	}
 
 	fn resume(&mut self) {
@@ -241,6 +278,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			scratch: Vec::new(),
 			unreleased: 0,
 			frame: 0,
+			credit: Credit::Open,
 			log: Default::default(),
 			stats: Default::default(),
 			evicted: false,
@@ -263,11 +301,31 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		&self.stats
 	}
 
-	/// Poll the stream for a lease of at least `want` bytes.
-	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<S::Lease<'_>, Error>> {
+	/// Return a paused stream's credit once its group's writer may go on, waking `waiter` when
+	/// it may otherwise: the peer needs credit to send whatever is read next.
+	fn reopen(&mut self, waiter: &kio::Waiter) {
+		let Credit::Paused(paused) = &self.credit else {
+			return;
+		};
+		if paused.gate.poll(waiter).is_pending() {
+			return;
+		}
+		let room = paused.gate.room().map(|room| room.saturating_sub(self.frame));
+		let window = paused.shaper.window(room, 0);
+		self.credit = Credit::Open;
+		if let Some(window) = window {
+			self.stream.set_window(window);
+		}
+	}
+
+	/// Poll the stream for a lease of at least `want` bytes, which goes back through the
+	/// [`Credit`] beside it once bytes are taken.
+	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<(S::Lease<'_>, &mut Credit), Error>> {
+		self.reopen(waiter);
 		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_lease(waiter, want)
+			.map_ok(|lease| (lease, &mut self.credit))
 			.map_err(|err| read_error(version, evicted, &self.log, err))
 	}
 
@@ -309,6 +367,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	where
 		V: Into<Form> + Copy,
 	{
+		self.reopen(waiter);
 		let form = self.version.into();
 		loop {
 			let want = self.want.max(1);
@@ -365,7 +424,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 								self.stats.control(class, size, true);
 							}
 							lease.advance(used);
-							lease.release();
+							self.credit.release(lease);
 						}
 						return Poll::Ready(Ok((value, used)));
 					}
@@ -524,9 +583,12 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// Poll for the next chunk of up to `max` bytes, or `None` once the stream finished.
-	/// Its credit returns as it is read.
+	/// Its credit returns as it is read, since no group holds it.
 	pub fn poll_read_chunk(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Error>> {
 		self.want = 0;
+		if let Credit::Paused(paused) = std::mem::replace(&mut self.credit, Credit::Open) {
+			self.stream.set_window(paused.shaper.stream);
+		}
 		let (version, evicted) = (&self.version, &mut self.evicted);
 		self.stream
 			.poll_read_chunk(waiter, max)
@@ -552,7 +614,9 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	///
 	/// The payload reaches the frame as it arrives, but keeps its receive credit until the
 	/// segment it lands in seals, so an incomplete frame holds at most one segment of the
-	/// receive window however large it is.
+	/// receive window however large it is. A paused stream whose credit is shaped still drains
+	/// what the peer was already granted, giving back its share of the connection's credit as it
+	/// goes and granting nothing more on the stream.
 	///
 	/// `Ready(Ok(()))` means the frame is full and the caller should commit it; an error
 	/// means the caller should abort it. Either way the frame is untouched otherwise, so
@@ -578,21 +642,19 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		let mut owed = 0;
 
 		let result = loop {
-			// A writer too far ahead of the group's fastest reader leaves the rest in the
-			// stream, so flow control pushes back upstream. One partway into a segment reads
-			// on to its seal first, so a paused stream never holds a segment's credit.
+			// A writer too far ahead of the group's fastest reader stops the peer, so flow
+			// control pushes back upstream. One partway into a segment reads on to its seal
+			// first, so a paused stream never holds a segment's credit.
 			let window = self.stream.window();
 			let paced = match self.unreleased {
-				0 => {
-					let paced = frame.poll_ready(waiter, window);
-					self.poll_pace(
-						waiter,
-						frame.group(),
-						paced,
-						|| frame.room(window, 0),
-						frame.unsealed() as u64,
-					)
-				}
+				0 => match frame.poll_ready(waiter, window) {
+					Poll::Ready(()) => {
+						self.unpause(frame.room(window, 0), frame.unsealed() as u64);
+						Poll::Ready(Ok(()))
+					}
+					// Admission already made room for all of the frame.
+					Poll::Pending => self.poll_paused(waiter, frame.group(), window, true),
+				},
 				_ => Poll::Ready(Ok(())),
 			};
 			// Read here, as a lease borrows the stream.
@@ -641,9 +703,10 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			// The transport grants credit from what was taken when it next sends, so the window
 			// is sized to the room once the chunk is in, and set as the lease goes back: a
 			// shrink after it could lose the race to a grant from the old window.
-			let shaped = match chunk.is_empty() {
-				true => None,
-				false => {
+			let shaped = match (chunk.is_empty(), &self.credit) {
+				(true, _) => None,
+				(false, Credit::Paused(_)) => Some(0),
+				(false, Credit::Open) => {
 					let room = frame
 						.room(window, chunk.len())
 						.map(|room| room.saturating_sub(self.frame));
@@ -653,9 +716,10 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			if let Some(window) = shaped {
 				lease.set_window(window);
 			}
-			if complete || chunk.len() == frame.unsealed() {
-				// Every byte of the segment is in hand, so its credit returns.
-				lease.release();
+			// Every byte of the segment is in hand, so its credit returns, or the stream is
+			// paused, so only the connection's does.
+			if complete || chunk.len() == frame.unsealed() || matches!(self.credit, Credit::Paused(_)) {
+				self.credit.release(lease);
 				self.unreleased = 0;
 			} else {
 				drop(lease);
@@ -692,6 +756,8 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	///
 	/// Pacing before the frame exists matters because admitting it trims the tail to fit
 	/// its declared size, so a large frame would otherwise shed what that reader still wants.
+	/// One the tail has room for anyway is admitted, so what the peer was already granted
+	/// drains into the group rather than holding the connection's credit.
 	/// An error means the stream failed while paused.
 	pub(crate) fn poll_admit(
 		&mut self,
@@ -704,53 +770,76 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	{
 		self.frame = group.payload(header);
 		let window = self.stream.window();
-		let paced = group.poll_admit(waiter, header, window);
-		self.poll_pace(waiter, group, paced, || group.room(window), 0)
+		if group.poll_admit(waiter, header, window).is_pending() {
+			return self.poll_paused(waiter, group.writer(), window, group.fits(header));
+		}
+		self.unpause(group.room(window), 0);
+		Poll::Ready(Ok(()))
 	}
 
-	/// Wait out `paced`, the group's pace gate, if the session has room for the credit this
-	/// stream holds while paused and a reopened gate fits its slot (see [`Pause`]).
-	/// Otherwise read on, and the group sheds.
-	/// Once open, the stream's credit is sized to the `room` the writer has left, at least
-	/// the `unsealed` rest of its segment.
+	/// The group's pace gate is open: size the stream's credit to the `room` its writer has left,
+	/// at least the `unsealed` rest of its segment.
+	fn unpause(&mut self, room: Option<u64>, unsealed: u64)
+	where
+		S: Pause,
+	{
+		if let Credit::Paused(paused) = std::mem::replace(&mut self.credit, Credit::Open) {
+			self.stream.shaped(paused.shaper.current);
+		}
+		self.stream.resume();
+		let room = room.map(|room| room.saturating_sub(self.frame));
+		self.stream.shape(room, unsealed);
+	}
+
+	/// The pace gate `group` closes at `window` is shut and wakes `waiter`: ready to read on
+	/// regardless, or once the stream fails while left unread.
 	///
-	/// A paused stream is not read, so it is watched for a reset instead, which fails the
-	/// wait rather than leaving it to the group's reader to notice.
-	fn poll_pace(
+	/// A stream whose credit is shaped grants nothing more until the gate opens. It is still
+	/// read while what it was granted `fits` the group's tail, and otherwise waits here, for the
+	/// transport to evict if its connection needs the credit. Any other stream waits here if the
+	/// session has room for the credit it holds meanwhile (see [`Pause`]), or else reads on, and
+	/// the group sheds.
+	fn poll_paused(
 		&mut self,
 		waiter: &kio::Waiter,
 		group: &crate::group::Producer,
-		paced: Poll<()>,
-		room: impl FnOnce() -> Option<u64>,
-		unsealed: u64,
+		window: u64,
+		fits: bool,
 	) -> Poll<Result<(), Error>>
 	where
 		S: Pause,
 	{
-		match paced {
-			Poll::Ready(()) => {
-				self.stream.resume();
-				let room = room().map(|room| room.saturating_sub(self.frame));
-				self.stream.shape(room, unsealed);
-				Poll::Ready(Ok(()))
+		let shaper = self.stream.shaper();
+		if shaper.active {
+			if let Credit::Open = self.credit {
+				let gate = group.gate(window);
+				self.credit = Credit::Paused(Box::new(Paused { gate, shaper }));
 			}
-			Poll::Pending if self.stream.pause(group.was_unpaced()) => {
-				let err = ready!(self.stream.poll_reset(waiter));
-				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, &self.log, err)))
+			if fits {
+				return Poll::Ready(Ok(()));
 			}
-			Poll::Pending => Poll::Ready(Ok(())),
+			// Set directly only on a stream left unread: it may be evicted on the spot.
+			if let Credit::Paused(paused) = &mut self.credit
+				&& paused.shaper.current > 0
+			{
+				paused.shaper.current = 0;
+				self.stream.set_window(0);
+			}
+		} else if !self.stream.pause() {
+			return Poll::Ready(Ok(()));
 		}
+		self.poll_reset(waiter).map(Err)
 	}
 
 	/// Poll for exactly `size` bytes.
 	pub fn poll_read_exact(&mut self, waiter: &kio::Waiter, size: usize) -> Poll<Result<Bytes, Error>> {
 		self.want = 0;
-		let mut lease = ready!(self.poll_lease(waiter, size))?;
+		let (mut lease, credit) = ready!(self.poll_lease(waiter, size))?;
 		if lease.remaining() < size {
 			return Poll::Ready(Err(DecodeError::Short.into()));
 		}
 		let bytes = lease.copy_to_bytes(size);
-		lease.release();
+		credit.release(lease);
 		Poll::Ready(Ok(bytes))
 	}
 
@@ -767,14 +856,14 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	pub(crate) fn poll_skip(&mut self, waiter: &kio::Waiter, remaining: &mut u64) -> Poll<Result<(), Error>> {
 		self.want = 0;
 		while *remaining > 0 {
-			let mut lease = ready!(self.poll_lease(waiter, 1))?;
+			let (mut lease, credit) = ready!(self.poll_lease(waiter, 1))?;
 			let available = lease.remaining() as u64;
 			if available == 0 {
 				return Poll::Ready(Err(DecodeError::Short.into()));
 			}
 			let take = (*remaining).min(available) as usize;
 			lease.advance(take);
-			lease.release();
+			credit.release(lease);
 			*remaining -= take as u64;
 		}
 		Poll::Ready(Ok(()))
@@ -782,7 +871,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 
 	/// Poll for whether data is available on the stream: `false` once it finishes.
 	pub(crate) fn poll_has_more(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool, Error>> {
-		let lease = ready!(self.poll_lease(waiter, 1))?;
+		let (lease, _) = ready!(self.poll_lease(waiter, 1))?;
 		if lease.has_remaining() {
 			return Poll::Ready(Ok(true));
 		}
@@ -796,6 +885,15 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	pub(crate) fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let err = ready!(self.stream.poll_reset(waiter));
 		Poll::Ready(read_error(&self.version, &mut self.evicted, &self.log, err))
+	}
+
+	/// Leave the stream unread for now, granting the peer nothing more and letting the transport
+	/// evict it first under pressure. The next read takes it up again.
+	pub(crate) fn park(&mut self)
+	where
+		S: Pause,
+	{
+		self.stream.park();
 	}
 
 	/// Rank the stream for eviction under receive pressure. See [`RecvStream::set_priority`].
@@ -826,6 +924,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			scratch: self.scratch,
 			unreleased: self.unreleased,
 			frame: self.frame,
+			credit: self.credit,
 			log: self.log,
 			stats: self.stats,
 			evicted: self.evicted,

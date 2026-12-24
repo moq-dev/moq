@@ -14,6 +14,11 @@ pub(super) enum Stale {
 /// group that poll considers.
 #[derive(Clone)]
 pub(super) struct Drift {
+	/// The budget the reader asked for, before the track's max age clamps it. Only this tells
+	/// a finite reader from an unlimited one, so what lies below the cache's floor is judged
+	/// by it: see [`TrackState::cache_floor`].
+	pub(super) asked: Budget,
+	/// [`Self::asked`], clamped to [`Self::bound`]: how long a superseded group stays fresh.
 	pub(super) budget: Budget,
 	/// The budget to name when a publisher limit clamps what the reader can deliver.
 	pub(super) naming: Option<Budget>,
@@ -124,6 +129,32 @@ pub(super) fn settling(old: &Coverage, new: &Coverage) -> Option<Option<ops::Ran
 }
 
 impl Drift {
+	/// The runs of `keys` below the cache's floor for this reader, lowest first: past judging
+	/// across the gap a resumed feed left, whatever the cache holds there. Key by key, since a
+	/// history range beside a live join still reads below it; see [`TrackState::cache_floor`].
+	pub(super) fn below_floor(&self, state: &TrackState, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		let Some(floor) = state.data.upstream.live_floor.filter(|floor| keys.start < *floor) else {
+			return Vec::new();
+		};
+		(self.asked.runs(keys.start..keys.end.min(floor)).into_iter())
+			.filter(|(run, budget)| run.start < state.cache_floor(*budget))
+			.map(|(run, _)| run)
+			.collect()
+	}
+
+	/// The rest of `keys`, cut where the budget changes, each stretch with its budget.
+	pub(super) fn judged(&self, state: &TrackState, keys: ops::Range<u64>) -> Vec<(ops::Range<u64>, Duration)> {
+		let below = self.below_floor(state, keys.clone());
+		if below.is_empty() || keys.is_empty() {
+			return self.budget.runs(keys);
+		}
+		let mut judged = RangeSet::from_iter([keys]);
+		for run in below {
+			judged.remove(run);
+		}
+		judged.iter().flat_map(|run| self.budget.runs(run.clone())).collect()
+	}
+
 	pub(super) fn named(&self, key: u64) -> Duration {
 		self.naming.as_ref().unwrap_or(&self.budget).at(key)
 	}

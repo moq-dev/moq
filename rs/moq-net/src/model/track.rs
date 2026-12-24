@@ -1183,7 +1183,7 @@ pub(super) use producer::{DemandState, TrackWeak};
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
-pub(super) use spans::Spans;
+pub(super) use spans::{Rule, Spans};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};

@@ -4589,6 +4589,48 @@ test("an empty group's declared span bounds its neighbors", () => {
 	track.close();
 });
 
+// TEMPORARY MIGRATION, delete in 0.23: only a received copy's group may share the next start with its
+// last frame, whichever lands first. Mirrors the Rust `only_a_received_group_shares_the_next_start`.
+test("only a received group's frame shares the next group's start", () => {
+	const at = (ms: number) => ({ timestamp: Timestamp.fromMillis(ms), payload: enc.encode("x") });
+	for (const received of [true, false]) {
+		const make = () => {
+			const track = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+			if (received) hooks.receiveTrack(track);
+			const open = (ms: number) => {
+				const group = received
+					? hooks.receiveGroup(track, { start: BigInt(ms), offset: 0 })
+					: hooks.createEmpty(track, BigInt(ms));
+				group.writeFrame(at(ms));
+				return group;
+			};
+			return { track, open };
+		};
+		const check = (write: () => unknown) =>
+			received ? expect(write).not.toThrow() : expect(write).toThrow(TimestampMismatch);
+
+		const inOrder = make();
+		inOrder.open(10).writeFrame(at(20));
+		check(() => inOrder.open(20));
+
+		const overtaken = make();
+		const lower = overtaken.open(10);
+		overtaken.open(20);
+		check(() => lower.writeFrame(at(20)));
+		expect(() => lower.writeFrame(at(21))).toThrow(TimestampMismatch);
+		expect(() => lower.finishAt(21n)).toThrow(TimestampMismatch);
+
+		// Never a start inside a span, nor below a frame.
+		const inside = make();
+		inside.open(10).writeFrame(at(30));
+		expect(() => inside.open(20)).toThrow(TimestampMismatch);
+		const declared = make();
+		declared.open(10).finishAt(30n);
+		expect(() => declared.open(20)).toThrow();
+		for (const { track } of [inOrder, overtaken, inside, declared]) track.close();
+	}
+});
+
 test("a refused single-frame write leaves no group", () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const subscriber = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(60_000) } }));
@@ -5796,7 +5838,7 @@ test("an evicted group still bounds, and a late group below it is unverified", a
 });
 
 // The watermark bounds the groups above it by how far the evicted group reached, which a copy of it
-// written again raises as it writes. Mirrors the Rust `Spans::extend`.
+// written again raises as it writes. Mirrors the Rust `Spans::frame`.
 test("a copy of an evicted group raises the watermark as it writes", () => {
 	const clock = manualTime(10_000);
 	const producer = new TrackProducer("test", {

@@ -82,6 +82,26 @@ pub trait Recv: Unpin {
 	fn poll_lease(&mut self, waiter: &Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>>;
 }
 
+/// Pause an HTTP/3 critical stream, which stays open unread because closing it ends the
+/// connection, so a stuck connection window may evict what the peer sends on it.
+///
+/// What already arrived, and what the stream's initial window lets the peer send, can still be
+/// read. Eviction returns all its credit, as nothing it carries is held outside the transport.
+fn pause<R: Recv>(recv: &mut R) {
+	// Asking for no bytes never waits. A failed stream holds nothing.
+	if let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&Waiter::noop(), 0) {
+		lease.set_window(0);
+	}
+}
+
+/// Keep `recv` in `slot`, paused, unless one is there already.
+fn keep<R: Recv>(slot: &mut Option<Box<R>>, mut recv: R) {
+	if slot.is_none() {
+		pause(&mut recv);
+		*slot = Some(Box::new(recv));
+	}
+}
+
 /// The streams a WebTransport peer opened, sorted by their headers from the HTTP/3 handshake to
 /// the session's end.
 ///
@@ -201,16 +221,17 @@ impl<C: Connection> Sorter<C> {
 	fn next_uni(&mut self, conn: &C, waiter: &Waiter) -> Result<Uni<C::Recv>, Stop<C::Error>> {
 		loop {
 			let accept = |waiter: &Waiter| conn.poll_accept_uni(waiter).map_ok(|recv| ((), recv));
-			let (header, (), recv) = self.uni.next(waiter, &self.budget, accept)?;
+			let (header, (), mut recv) = self.uni.next(waiter, &self.budget, accept)?;
 			match header {
 				Header::WebTransport(session) => return Ok(Uni::WebTransport(session, recv)),
-				Header::Other(CONTROL) => return Ok(Uni::Control(recv)),
-				Header::Other(QPACK_ENCODER) => {
-					self.qpack_encoder.get_or_insert_with(|| Box::new(recv));
+				// Its SETTINGS come in the initial window, and nobody reads past them. Paused here,
+				// so a transport that only holds it open afterwards needs no pause of its own.
+				Header::Other(CONTROL) => {
+					pause(&mut recv);
+					return Ok(Uni::Control(recv));
 				}
-				Header::Other(QPACK_DECODER) => {
-					self.qpack_decoder.get_or_insert_with(|| Box::new(recv));
-				}
+				Header::Other(QPACK_ENCODER) => keep(&mut self.qpack_encoder, recv),
+				Header::Other(QPACK_DECODER) => keep(&mut self.qpack_decoder, recv),
 				Header::Other(typ) => tracing::debug!(typ, "ignoring an unknown unidirectional stream"),
 			}
 		}

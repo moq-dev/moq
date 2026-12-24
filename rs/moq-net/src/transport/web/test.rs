@@ -25,6 +25,8 @@ struct Pipe {
 	waiters: kio::WaiterList,
 	/// How many times a lease was asked for.
 	reads: usize,
+	/// The window the reader last set.
+	window: Option<u64>,
 }
 
 struct MockRecv {
@@ -75,7 +77,15 @@ impl Lease for MockLease<'_> {
 	}
 	fn release(self) {
 		self.recv.ended = self.fin && self.chunks.is_empty();
-		self.recv.pipe.borrow_mut().chunks = self.chunks;
+	}
+	fn set_window(&mut self, window: u64) {
+		self.recv.pipe.borrow_mut().window = Some(window);
+	}
+}
+
+impl Drop for MockLease<'_> {
+	fn drop(&mut self) {
+		self.recv.pipe.borrow_mut().chunks = std::mem::take(&mut self.chunks);
 	}
 }
 
@@ -245,7 +255,7 @@ fn accepts_yield_between_skipped_streams() {
 fn control_keeps_only_streams_holding_credit() {
 	let conn = Mock::default();
 	let mut sorter = Sorter::default();
-	let qpack = [conn.uni(&[0x02]).id, conn.uni(&[0x03]).id];
+	let qpack = [conn.uni(&[0x02]), conn.uni(&[0x03])];
 	for header in [&[0x02][..], &[0x03], &[0x21], &OWN_UNI[..3], &[]] {
 		for _ in 0..MANY / 5 {
 			conn.uni(header).finish();
@@ -264,9 +274,15 @@ fn control_keeps_only_streams_holding_credit() {
 	assert!(yields >= least(2 * MANY));
 	assert_eq!(
 		sorter.critical().collect::<Vec<_>>(),
-		[qpack[0], qpack[1], partial.id],
+		[qpack[0].id, qpack[1].id, partial.id],
 		"the first of each, and what may yet be one"
 	);
+	// Nobody reads them to their end, so they give way in a stuck window.
+	assert_eq!(recv.pipe.borrow().window, Some(0));
+	for peer in &qpack {
+		assert_eq!(peer.pipe.borrow().window, Some(0));
+	}
+	assert_eq!(partial.pipe.borrow().window, None, "still being read");
 	assert!(kept.iter().all(|id| !conn.dropped.borrow().contains(id)));
 
 	// The session skips a bounded number of those kept per poll too.

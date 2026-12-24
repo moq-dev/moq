@@ -20,6 +20,9 @@ struct Scenario {
 	window: u8,
 	stream: u8,
 	ahead: u8,
+	/// The live tail: a paced frame that fits within it is admitted, so what was granted drains
+	/// into it, and one that does not parks the stream.
+	tail: u8,
 	late: bool,
 	leave: bool,
 	reopen: bool,
@@ -33,6 +36,7 @@ const BASE: Scenario = Scenario {
 	window: 4,
 	stream: 2,
 	ahead: 2,
+	tail: 4,
 	late: true,
 	leave: true,
 	reopen: false,
@@ -53,8 +57,8 @@ enum Task {
 	New,
 	Read,
 	Waiting,
-	Paused {
-		charge: u8,
+	/// Too far ahead to admit the next frame, and not reading meanwhile.
+	Parked {
 		awake: bool,
 	},
 	Out,
@@ -75,8 +79,8 @@ struct Group {
 	held: u8,
 	limit: u8,
 	window: u8,
-	unpaced: bool,
-	leased: bool,
+	/// The pace gate closed: every hand back grants nothing until it opens.
+	paused: bool,
 	ranked: bool,
 	want: bool,
 	ready: bool,
@@ -88,15 +92,8 @@ impl Group {
 	fn wake(&mut self) {
 		match &mut self.task {
 			Task::Waiting => self.task = Task::Read,
-			Task::Paused { awake, .. } => *awake = true,
+			Task::Parked { awake } => *awake = true,
 			_ => {}
-		}
-	}
-
-	fn charge(self) -> u8 {
-		match self.task {
-			Task::Paused { charge, .. } => charge,
-			_ => 0,
 		}
 	}
 
@@ -111,7 +108,6 @@ impl Group {
 	fn shape(&mut self, c: Scenario, allowance: u8, written: u8, unsealed: u8) -> Option<u64> {
 		let room = budget::room(c.ahead, written, self.read, self.interest != Interest::Gone)
 			.map(|room| room.saturating_sub(c.frame));
-		self.unpaced |= room.is_none();
 		let target = budget::window(c.stream, self.window, allowance, room, unsealed)?;
 		self.window = target;
 		Some(target.into())
@@ -127,7 +123,6 @@ struct Credit<const N: usize> {
 	waiting: bool,
 	// A pass can find either an outstanding lease or another unlooked reader first.
 	choose: bool,
-	refused: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,21 +205,20 @@ impl<const N: usize> Credit<N> {
 				lease.end = (g.filled == c.len).then_some(End::Fin);
 				lease.want = g.want.then_some(1);
 				lease.ready = g.ready;
-				lease.filled = g.leased;
 				lease.ranked = g.ranked;
 				if g.ranked {
 					s.ranks.insert(lease.rank(id));
 				}
-				if g.arrived > 0 {
-					s.unlooked.insert(id);
-				}
+			}
+			if recv.holds_eviction_off() {
+				s.unlooked.insert(id);
 			}
 			if g.due {
 				pending.max_stream_data.insert(id);
 			}
 			s.recv.insert(id, Some(recv));
-			// Restore the registration from a pending lease. Paused readers watch for a reset.
-			if matches!(g.task, Task::Waiting | Task::Paused { awake: false, .. }) {
+			// Restore the registration from a pending lease. Parked readers watch for a reset.
+			if matches!(g.task, Task::Waiting | Task::Parked { awake: false }) {
 				let reader = Counter::new();
 				if g.task == Task::Waiting {
 					s.waits.register(id, Wait::Read, &reader);
@@ -268,7 +262,6 @@ impl<const N: usize> Credit<N> {
 			g.limit = recv.advertised().try_into().unwrap();
 			g.want = lease.want.is_some();
 			g.ready = lease.ready;
-			g.leased = lease.filled;
 			g.ranked = lease.ranked;
 			g.due = pending.max_stream_data.contains(&id(i));
 			g.evicted = recv.reader.is_evicted();
@@ -278,13 +271,9 @@ impl<const N: usize> Credit<N> {
 			if recv.reader == Reader::Reading {
 				assert_eq!(recv.taken(), u64::from(g.taken));
 				assert_eq!(recv.shaped_window(), u64::from(g.window));
-				if unlooked(recv.unread_credit(), lease) {
-					assert!(s.unlooked.contains(&id(i)));
+				if recv.holds_eviction_off() {
 					holders[lease.out as usize] = true;
 				}
-			}
-			if let Task::Paused { charge, .. } = g.task {
-				assert!(recv.credit(s.stream_receive_window) <= charge.into());
 			}
 		}
 		// Resolve the hash iteration order before the next externally visible step.
@@ -300,7 +289,6 @@ impl<const N: usize> Credit<N> {
 				.unwrap()
 		});
 		let allowance = budget::allowance(c.window, c.stream, slot);
-		let paused: u8 = self.groups.iter().map(|g| g.charge()).sum();
 		let g = &mut self.groups[i];
 		let id = id(i);
 		let mut stream = Stream {
@@ -351,24 +339,32 @@ impl<const N: usize> Credit<N> {
 				let committed = g.written - inside;
 				let partial = if inside == 0 { c.frame } else { inside };
 				let paced = budget::paced(c.ahead, committed, partial, g.read);
-				let sealed = g.taken.is_multiple_of(c.segment);
+				// A paused stream returned what it took partway through a segment, so it looks at the
+				// gate again wherever it stopped.
+				let sealed = g.paused || g.taken.is_multiple_of(c.segment);
 				if sealed && paced && g.interest != Interest::Gone {
-					if let Task::Paused { awake, .. } = &mut g.task {
-						*awake = false;
-						return;
-					}
-					g.window = allowance;
-					let charge = stream.set_window(allowance.into()).min(c.window.into()) as u8;
-					if !g.unpaced || charge <= allowance {
-						assert!(budget::fits(c.window, paused, charge), "WithinAllowanceFits");
-						g.task = Task::Paused { charge, awake: false };
+					let fresh = !std::mem::replace(&mut g.paused, true);
+					// Admitting must leave what the fastest reader has yet to take in the tail.
+					if inside == 0 && budget::paced(c.tail, committed, partial, g.read) {
+						if let Task::Parked { awake } = &mut g.task {
+							*awake = false;
+							return;
+						}
+						// A pause already handed its last lease back with a zero window.
+						if fresh {
+							g.window = 0;
+							stream.set_window(0);
+						}
+						assert_eq!(g.window, 0);
+						let evicted = stream.received_reset() == Err(Error::Evicted);
+						g.task = Task::Parked { awake: evicted };
 						self.snapshot(&s, &pending, &readers);
 						return;
 					}
-					assert!(c.reopen, "every pause fits before reopening");
-					self.refused = true;
 				} else if sealed {
-					g.unpaced |= paced;
+					if std::mem::take(&mut g.paused) {
+						g.window = 0;
+					}
 					if inside == 0
 						&& let Some(window) = g.shape(c, allowance, g.written, 0)
 					{
@@ -412,10 +408,13 @@ impl<const N: usize> Credit<N> {
 				} else {
 					c.segment - g.taken % c.segment
 				};
-				if let Some(window) = g.shape(c, allowance, g.taken, unsealed) {
+				if g.paused {
+					g.window = 0;
+					lease.set_window(0);
+				} else if let Some(window) = g.shape(c, allowance, g.taken, unsealed) {
 					lease.set_window(window);
 				}
-				if g.taken.is_multiple_of(c.segment) {
+				if g.paused || g.taken.is_multiple_of(c.segment) {
 					stream.release(lease);
 				} else {
 					stream.restore(lease);
@@ -433,7 +432,6 @@ impl<const N: usize> Machine for Credit<N> {
 	type Output = ();
 
 	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.refused = false;
 		match event {
 			Event::First(out) => {
 				self.choose = false;
@@ -460,8 +458,9 @@ impl<const N: usize> Machine for Credit<N> {
 						} else {
 							g.interest = Interest::Gone;
 						}
-						if let Task::Paused { awake, .. } = &mut g.task {
-							*awake = true;
+						// Both the wait for more and the park register with the gate.
+						if g.paused {
+							g.wake();
 						}
 					}
 					_ => self.transport(i, action),
@@ -481,15 +480,6 @@ impl<const N: usize> Machine for Credit<N> {
 		}
 		if held > c.window || received > self.limit {
 			return Err("WithinWindow");
-		}
-		if self.groups.iter().any(|g| {
-			g.slot
-				.is_some_and(|slot| g.charge() > budget::allowance(c.window, c.stream, slot))
-		}) {
-			return Err("ChargedAllowance");
-		}
-		if self.groups.iter().map(|g| g.charge()).sum::<u8>() > c.window / 2 {
-			return Err("PausedWithinCap");
 		}
 		Ok(())
 	}
@@ -516,7 +506,7 @@ impl<const N: usize> Explore for Credit<N> {
 			}
 			match g.task {
 				Task::New if g.arrived > 0 => offer(Action::Accept),
-				Task::Read | Task::Paused { awake: true, .. } => offer(Action::Poll),
+				Task::Read | Task::Parked { awake: true } => offer(Action::Poll),
 				Task::Out => {
 					let available = g.filled - g.taken;
 					let rest = c.frame - g.taken % c.frame;
@@ -565,8 +555,12 @@ impl<const N: usize> Explore for Credit<N> {
 
 	fn transition(&self, _: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
 		for (i, g) in next.groups.iter().enumerate() {
+			let prior = &self.groups[i];
+			if prior.window == 0 && g.window == 0 && g.limit > prior.limit {
+				return Err("a paused stream was granted credit");
+			}
 			if g.evicted
-				&& !self.groups[i].evicted
+				&& !prior.evicted
 				&& next.groups[i + 1..]
 					.iter()
 					.any(|other| !other.evicted && other.outstanding() > 0)
@@ -599,7 +593,6 @@ fn initial<const N: usize>(c: Scenario) -> Credit<N> {
 		debt: None,
 		waiting: false,
 		choose: false,
-		refused: false,
 		groups: [Group {
 			limit: c.stream,
 			window: c.stream,
@@ -669,9 +662,31 @@ fn mixed_guards() {
 #[ignore = "full graph in just rs quic-sim"]
 fn owed() {
 	check::<2>(BASE);
+	// What was granted drains into the tail until nothing is left in kuic.
 	assert!(
 		kla::checker(initial::<2>(BASE))
-			.find(|s, _| s.groups.iter().any(|g| g.charge() > 0))
+			.find(|s, _| s
+				.groups
+				.iter()
+				.any(|g| g.paused && g.window == 0 && g.arrived > 0 && g.outstanding() == 0))
+			.unwrap()
+			.is_some()
+	);
+}
+
+/// No paced frame fits the tail, so every pause parks before its next frame, holding what
+/// arrived until its reader moves or a stuck window evicts it.
+#[test]
+#[ignore = "full graph in just rs quic-sim"]
+fn parked() {
+	let c = Scenario { tail: 2, ..BASE };
+	check::<2>(c);
+	assert!(
+		kla::checker(initial::<2>(c))
+			.find(|s, _| s
+				.groups
+				.iter()
+				.any(|g| matches!(g.task, Task::Parked { .. }) && g.outstanding() > 0))
 			.unwrap()
 			.is_some()
 	);
@@ -682,8 +697,19 @@ fn owed() {
 fn reopen() {
 	let c = Scenario { reopen: true, ..BASE };
 	check::<2>(c);
-	// A grant made while nobody was owed the group can force a reopened reader to read on.
-	assert!(kla::checker(initial::<2>(c)).find(|s, _| s.refused).unwrap().is_some());
+	// So can a gate that closes again over credit granted while nobody was owed the group.
+	let c = Scenario { tail: 2, ..c };
+	check::<2>(c);
+	// Then parked streams can fill the window between them, and one gives way.
+	assert!(
+		kla::checker(initial::<2>(c))
+			.find(|s, _| s
+				.groups
+				.iter()
+				.any(|g| matches!(g.task, Task::Parked { .. }) && g.evicted))
+			.unwrap()
+			.is_some()
+	);
 }
 
 #[test]
@@ -717,7 +743,7 @@ fn segments() {
 			.find(|s, _| s
 				.groups
 				.iter()
-				.any(|g| matches!(g.task, Task::Paused { .. }) && g.written % c.frame != 0))
+				.any(|g| g.paused && g.task == Task::Waiting && g.written % c.frame != 0))
 			.unwrap()
 			.is_some()
 	);

@@ -5,7 +5,7 @@
 //! successor nor a live feed that would bring one, expires by its arrival
 //! at the relay into a miss, which asks upstream and gets the publisher's current verdict. A
 //! relay fed live judges by the feed instead and asks nothing. Both for `fetch_group` and for
-//! a bounded subscription.
+//! a bounded subscription, and for one overlapping the other.
 
 use std::time::Duration;
 
@@ -319,4 +319,116 @@ async fn a_live_relay_fetches_the_current_group_without_asking() {
 #[kio::test]
 async fn a_live_relay_reads_a_range_of_the_current_group_without_asking() {
 	each(Read::Range, live).await;
+}
+
+/// How long the relays below hold groups fresh for.
+const MAX_AGE: Duration = Duration::from_secs(10);
+
+/// When the publisher moves past group 0, which it then serves for [`MAX_AGE`] more.
+const MOVED_ON: Duration = Duration::from_secs(5);
+
+/// What the relays below learn of the groups after group 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Feed {
+	/// Nothing: their copies of group 0 expire by their arrival, sooner than the publisher's.
+	Idle,
+	/// It resumed past group 1, which they never held, at group 2: a successor to group 0 that
+	/// does not say when it was superseded.
+	Resumed,
+}
+
+/// A viewer behind the warm relay refetches group 0 at `at`, over links `latency` long each way,
+/// by every one of `reads` at once.
+///
+/// Whatever the relays' feed told them, it is no proof the publisher stopped serving group 0:
+/// they serve their copies while fresh and ask upstream after, never answering for the publisher
+/// that the group is gone.
+async fn refetched(version: Version, feed: Feed, reads: &[Read], at: Duration, latency: Duration) {
+	let fixture = Fixture::new(version, MAX_AGE).await;
+	let (_, [_, warm, _], [counted, uncounted]) = &fixture._held;
+	let viewer = origin(4);
+	let mut options = MockConnectOptions::new(version);
+	options.server_publish = Some(warm.consume().with_hidden(true));
+	options.client_subscribe = Some(viewer.clone());
+	options.latency = latency;
+	let _behind = connect_mock(options).await;
+	counted.client_transport.set_latency(latency);
+	uncounted.client_transport.set_latency(latency);
+	let viewer = remote(&viewer).await;
+
+	let began = kio::clock::now();
+	fixture.write_whole(0);
+	assert_eq!(
+		read(Read::Range, &viewer, 0).await,
+		Ok(vec![0]),
+		"{version}: first read"
+	);
+
+	kio::clock::sleep_until(began.saturating_add(MOVED_ON)).await;
+	fixture.write_whole(1);
+	fixture.write_whole(2);
+	if feed == Feed::Resumed {
+		assert_eq!(
+			read(Read::Range, &viewer, 2).await,
+			Ok(vec![2]),
+			"{version}: a later group"
+		);
+	}
+	let asked = fixture.asks().await;
+
+	kio::clock::sleep_until(began.saturating_add(at)).await;
+	let (warm, cold) = futures::join!(
+		futures::future::join_all(reads.iter().map(|&kind| read(kind, &viewer, 0))),
+		read(Read::Fetch, &fixture.cold, 0),
+	);
+	// A range the publisher no longer serves ends empty where a fetch fails.
+	let served = |read: Result<Vec<u64>, String>| read.is_ok_and(|groups| groups == [0]);
+	let cold = served(cold);
+	assert_eq!(
+		cold,
+		at < MOVED_ON + MAX_AGE,
+		"{version}: the publisher serves it until its max age"
+	);
+	for (kind, warm) in reads.iter().zip(warm) {
+		assert_eq!(served(warm), cold, "{version}: {kind:?} at {at:?} over {latency:?}");
+	}
+	// The viewer's own copy, the last to expire, arrived once its ask crossed both links and back.
+	if feed == Feed::Idle && at > MAX_AGE + 4 * latency {
+		assert!(
+			fixture.asks().await > asked,
+			"{version}: an expired copy asks upstream at {at:?} over {latency:?}"
+		);
+	}
+}
+
+/// Run [`refetched`] across the instants the copies of group 0 expire: the relays' own, by
+/// [`MAX_AGE`] since each arrived, and the later one its publisher stops serving it.
+async fn sweep(feed: Feed) {
+	let mut failures = Vec::new();
+	for version in versions() {
+		for reads in [&[Read::Range][..], &[Read::Fetch], &[Read::Range, Read::Fetch]] {
+			for at in [
+				6_000, 9_999, 10_000, 10_001, 10_003, 10_070, 10_100, 12_000, 15_100, 16_000,
+			] {
+				for latency in [0, 1, 20] {
+					let (at, latency) = (Duration::from_millis(at), Duration::from_millis(latency));
+					let run = refetched(version, feed, reads, at, latency);
+					if kio::clock::sim::spawn(run).await.is_err() {
+						failures.push((version, reads, at, latency));
+					}
+				}
+			}
+		}
+	}
+	assert!(failures.is_empty(), "{feed:?} failed on {failures:?}");
+}
+
+#[kio::test]
+async fn a_relay_refetches_an_expired_group_its_publisher_still_serves() {
+	sweep(Feed::Idle).await;
+}
+
+#[kio::test]
+async fn a_resumed_relay_serves_an_older_group_its_publisher_still_serves() {
+	sweep(Feed::Resumed).await;
 }

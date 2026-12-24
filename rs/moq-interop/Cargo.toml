@@ -13,6 +13,10 @@ name = "interop-tail"
 path = "../../test/interop/clients/rust/tail.rs"
 
 [[bin]]
+name = "interop-boundary"
+path = "../../test/interop/clients/rust/boundary.rs"
+
+[[bin]]
 name = "interop-catalog"
 path = "../../test/interop/clients/rust/catalog.rs"
 

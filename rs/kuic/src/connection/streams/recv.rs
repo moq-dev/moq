@@ -136,7 +136,8 @@ pub(super) struct Recv {
 	/// What a reader leased, which lives as long as the stream does.
 	pub(super) lease: Leased,
 	/// The credit its reader lets the peer send past what it took, when smaller than the
-	/// connection's stream receive window; see [`Stream::set_window`](super::lease).
+	/// connection's stream receive window, zero while it is paused; see
+	/// [`Stream::set_window`](super::lease).
 	window: Option<u64>,
 	/// Whether a quiesce asked the peer to stop, which leaves the reader reading
 	pub(super) quiesced: bool,
@@ -275,7 +276,10 @@ impl Recv {
 		let stream_receive_window = self
 			.window
 			.map_or(stream_receive_window, |window| window.min(stream_receive_window));
-		let window = stream_receive_window.max(self.lease.wanted());
+		// A paused stream grants nothing, however much its reader waits for as it drains what was
+		// already granted.
+		let wanted = if self.is_paused() { 0 } else { self.lease.wanted() };
+		let window = stream_receive_window.max(wanted);
 		// A limit past a varint cannot be encoded, and a peer can never send that far anyway.
 		let limit = |credit: u64| credit.min(VarInt::MAX.into_inner());
 		// A window shrunk since the last announcement cannot take back credit already granted.
@@ -291,7 +295,7 @@ impl Recv {
 		// A reader waiting on more than the peer may send gets it however small: nothing it
 		// takes in the meantime would add to it.
 		let diff = max_stream_data - self.sent_max_stream_data;
-		let short = self.sent_max_stream_data < limit(taken + self.lease.wanted());
+		let short = self.sent_max_stream_data < limit(taken + wanted);
 		// At least a byte, so a tiny window never resends an unchanged limit.
 		let threshold = (stream_receive_window / 8).max(1);
 		let transmit = self.can_send_flow_control() && (diff >= threshold || short);
@@ -299,9 +303,19 @@ impl Recv {
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, or the connection's
-	/// stream receive window if that is smaller.
+	/// stream receive window if that is smaller. Zero pauses the stream, whose reader no longer
+	/// waits.
 	pub(super) fn set_window(&mut self, window: u64) {
 		self.window = Some(window);
+		if window == 0 {
+			self.lease.unwait();
+		}
+	}
+
+	/// Whether the reader set a zero window, so a stuck connection window may evict what it has
+	/// yet to take.
+	pub(super) fn is_paused(&self) -> bool {
+		self.window == Some(0)
 	}
 
 	/// The connection credit this stream may hold under `stream_receive_window`: the bytes that

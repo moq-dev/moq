@@ -81,11 +81,25 @@ impl Group {
 	/// within `window` bytes past its fastest reader, so admitting it sheds no byte that
 	/// reader has yet to take; see [`group::Producer::poll_paced`].
 	pub fn poll_admit(&self, waiter: &kio::Waiter, header: &frame::Header, window: u64) -> std::task::Poll<()> {
+		self.writer().poll_paced(waiter, self.cost(header), window)
+	}
+
+	/// Whether the frame `header` opens fits the live tail beside every byte the group's fastest
+	/// reader has yet to take, so admitting it early sheds none of those; see
+	/// [`group::Producer::fits`].
+	pub fn fits(&self, header: &frame::Header) -> bool {
+		self.writer().fits(self.cost(header))
+	}
+
+	/// The payload and metadata bytes the frame `header` opens stores.
+	fn cost(&self, header: &frame::Header) -> u64 {
 		let metadata = header.fields.as_ref().map_or(0, |fields| fields.heap());
-		self.writer
-			.as_ref()
-			.expect("group writer is available between frames")
-			.poll_paced(waiter, self.payload(header).saturating_add(metadata), window)
+		self.payload(header).saturating_add(metadata)
+	}
+
+	/// The group's writer, which only a frame being written takes away.
+	pub fn writer(&self) -> &group::Producer {
+		self.writer.as_ref().expect("group writer is available between frames")
 	}
 
 	/// The payload bytes the frame `header` opens stores: none on a metadata copy, whatever
@@ -100,10 +114,7 @@ impl Group {
 	/// How many more bytes the writer may take, a frame's included, before
 	/// [`Self::poll_admit`] holds it at `window`, or `None` while nothing would.
 	pub fn room(&self, window: u64) -> Option<u64> {
-		self.writer
-			.as_ref()
-			.expect("group writer is available between frames")
-			.room(0, window)
+		self.writer().room(0, window)
 	}
 
 	/// Restore the writer returned by a completed frame.
@@ -114,6 +125,7 @@ impl Group {
 
 	/// Own a group for the lifetime of its receive handler.
 	pub fn new(producer: group::Producer) -> Self {
+		producer.mark_received();
 		Self {
 			key: producer.start,
 			handle: producer.handle(),

@@ -66,7 +66,7 @@ case "$1" in
 esac
 """,
         )
-        for name in ("moq", "moq-relay"):
+        for name in ("moq", "moq-relay", "interop-boundary"):
             executable(self.profile / name, "echo owned-binary\n")
 
     def run_script(self, script, expected=0):
@@ -275,6 +275,7 @@ esac
 rm -rf "$TARGET"
 "$CURRENT" --help
 "$HARNESS_RUN/current/moq-relay" --help
+"$HARNESS_RUN/current/interop-boundary"
 for source in current released; do
     "$HARNESS_RUN/hang-$source/compat-container" decode "$HARNESS_RUN/current.catalog" "$HARNESS_RUN/current.frame"
 done

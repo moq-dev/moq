@@ -310,14 +310,13 @@ impl Metrics for Untracked {}
 /// The receive credit a transport grants its peer, which bounds what a stream the session
 /// stops reading still holds.
 ///
-/// A session's ingest stops reading a group's stream while the group's fastest reader is far
-/// behind, so flow control pushes back to the publisher. Such a paused stream holds the
-/// connection credit it was granted, counted against the shared `connection` window, so the
-/// session pauses only as many streams as fit in half of it; the rest keep reading. A
-/// transport that shapes a stream's credit ([`poll::RecvStream::set_window`]) holds a paused
-/// one to a small allowance, which shrinks with each stream the session shapes yet sums to
-/// under that half however many there are, so every one pauses; any other holds its `stream`
-/// window. See [`poll::Session::receive_window`].
+/// A session's ingest pauses a group's stream while the group's fastest reader is far behind,
+/// so flow control pushes back to the publisher. On a transport that shapes a stream's credit
+/// ([`poll::RecvStream::set_window`]), a paused stream is granted nothing more and drains what
+/// it was granted: a small allowance, which shrinks with each stream the session shapes yet sums
+/// to about half the shared `connection` window however many there are. On any other, a paused
+/// stream is not read and holds its `stream` window, so the session pauses only as many as fit
+/// in half the `connection` window; the rest keep reading. See [`poll::Session::receive_window`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiveWindow {
@@ -1132,7 +1131,10 @@ pub mod poll {
 	/// [`Lease::release`] returns the credit of those read, so an incomplete message holds
 	/// receive credit rather than memory of its own. When incomplete messages leave no credit for
 	/// any of them to finish, a transport that bounds them evicts the lowest
-	/// [priority](Self::set_priority) holder, whose next lease fails. A transport that returns
+	/// [priority](Self::set_priority) holder, whose next lease fails. Bytes the reader has yet to
+	/// take hold eviction off, since taking them may free the window, unless it paused the stream
+	/// with [`set_window(0)`](Self::set_window). So a reader that leaves a stream unread for long
+	/// must pause it, or a full window waits on that stream. A transport that returns
 	/// credit as it reads, adapted with [`Buffered`], is not bounded this way.
 	pub trait RecvStream: 'static {
 		/// The error type for every operation on this stream.
@@ -1174,7 +1176,8 @@ pub mod poll {
 		/// peer finished it.
 		///
 		/// A session that stops reading a stream, to pace it (see [`Session::receive_window`])
-		/// or until a control message says how to read it, watches this instead, so a reset
+		/// or until a control message says how to read it, pauses it with
+		/// [`set_window(0)`](Self::set_window) and watches this instead, so a reset
 		/// still ends the group it carries and an eviction stops the stream. A reliable reset
 		/// is observable immediately and leaves its prefix readable. It takes no bytes and
 		/// grants no credit. The default never completes,
@@ -1192,6 +1195,10 @@ pub mod poll {
 		/// group runs out of room, so the stream holds little once paused, and many fit in the
 		/// connection window. Credit already granted stays granted. `None` when the transport
 		/// cannot, the default, whose paused streams hold their full stream credit.
+		///
+		/// A zero window marks the stream paused, which is what lets a transport evict it over
+		/// bytes its reader has yet to take. Those bytes stay readable meanwhile. Under any other
+		/// window they hold eviction off, however long the reader is between polls.
 		///
 		/// A transport that can also implements [`Lease::set_window`].
 		fn set_window(&mut self, window: u64) -> Option<u64> {
@@ -1249,7 +1256,8 @@ pub mod poll {
 		///
 		/// The reader shrinks the window for the bytes it just read, and the credit they return
 		/// may be granted from the window as the transport builds the grant. A shrink made
-		/// after the hand back can lose that race, and credit granted cannot be taken back.
+		/// after the hand back can lose that race, and credit granted cannot be taken back. A
+		/// zero window pauses the stream as it goes back.
 		/// Ignored by default, for a transport whose streams cannot set a window.
 		fn set_window(&mut self, window: u64) {
 			let _ = window;
