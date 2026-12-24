@@ -144,8 +144,9 @@ export const PeerSchema = z.object({
 	 * Absent from a relay that predates it: read that as the leaf alone. */
 	chain: z.optional(z.array(z.string())),
 	/** When the `chain` ends, as unix seconds: the earliest notAfter on it, except its root's,
-	 * which the relay trusts whatever its dates. The relay admits nothing on the certificate
-	 * from then on. A relay that predates this reports the leaf's notAfter. */
+	 * which the relay trusts whatever its dates. The leaf's own notAfter when the relay's
+	 * listener has no roots. The relay admits nothing on the certificate from then on. A relay
+	 * that predates this reports the leaf's notAfter. */
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),

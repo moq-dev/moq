@@ -1948,6 +1948,42 @@ mod tests {
 		assert_eq!(refusal.reason, moq_auth::refusal::Reason::Expired);
 	}
 
+	/// A listener with no roots trusts the leaf alone, so a client still sending its
+	/// expired issuer is admitted.
+	#[tokio::test]
+	async fn an_expired_issuer_is_admitted_without_roots() {
+		let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let root_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut root_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		root_params.serial_number = Some(1u64.into());
+		root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+		root_params.not_before = rcgen::date_time_ymd(1970, 1, 1);
+		root_params.not_after = rcgen::date_time_ymd(1970, 1, 2);
+		let root = root_params.self_signed(&root_key).unwrap();
+		let issuer = rcgen::Issuer::new(root_params, root_key);
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut leaf = rcgen::CertificateParams::new(vec!["edge0.invalid".to_string()]).unwrap();
+		leaf.serial_number = Some(2u64.into());
+		let leaf = leaf.signed_by(&key, &issuer).unwrap();
+
+		let mut listen = moq_tokio::tls::Listen::default();
+		listen.generate = vec!["localhost".into()];
+		listen.any_client_cert = true;
+		let serve = listen.load().unwrap();
+
+		let auth = config(None, &["anon"])
+			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
+			.unwrap();
+		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
+		request.tls = peer(&serve.peer(vec![leaf.into(), root.into()]));
+		assert_eq!(
+			request.tls.as_ref().unwrap().chain.len(),
+			2,
+			"the issuer is still listed"
+		);
+		auth.admit(request).await.unwrap();
+	}
+
 	/// The relay reports the chain the leaf provably descends from, leaf first, ending
 	/// at the listener root it verified against even when the client sent only its leaf.
 	#[test]

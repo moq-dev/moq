@@ -1142,6 +1142,27 @@ fn a_chain_ends_with_its_earliest_certificate() {
 	}
 }
 
+/// Without a required root only the leaf's end counts, whether an issuer the peer also sent
+/// has already ended or ends before the leaf. The lineage still lists it.
+#[test]
+fn an_unrooted_chain_ends_with_its_leaf() {
+	let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(5000));
+	for issuer_end in [1000, 6000] {
+		let (root, root_issuer) = dated(None, true, 9500);
+		let (issuer, issuer_issuer) = dated(Some(&root_issuer), true, issuer_end);
+		let (leaf, _) = dated(Some(&issuer_issuer), false, 9000);
+		let chain = [leaf.clone(), issuer.clone()];
+		// A dialer has roots without requiring one.
+		for roots in [&[][..], std::slice::from_ref(&root)] {
+			let Verdict::Traced(trace) = trace(&crypto::provider(), &chain, roots, false, now) else {
+				panic!("an unrooted chain traces");
+			};
+			assert!(trace.lineage.starts_with(&hashes(&[&leaf, &issuer])));
+			assert_eq!(trace.expiry, wall(9000));
+		}
+	}
+}
+
 /// A root's dates count where it sits below another root, and not where it ends the path.
 #[test]
 fn a_root_below_another_counts() {

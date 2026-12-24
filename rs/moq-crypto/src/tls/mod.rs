@@ -1163,6 +1163,9 @@ impl Connect {
 	/// server did not send it. A chain the system store verified reaches only the roots
 	/// the server sent. The chain is traced here, once, so call this as the handshake
 	/// completes, and only with a chain that handshake accepted.
+	///
+	/// [`PeerIdentity::expiry`] is the leaf's own `notAfter`, so it can outlast an
+	/// intermediate the handshake relied on.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
 		if self.insecure.unwrap_or_default() {
 			return None;
@@ -1820,7 +1823,7 @@ enum Verdict {
 struct Trace {
 	/// The leaf's fingerprint, then each ancestor's, nearest first.
 	lineage: Vec<String>,
-	/// The earliest `notAfter` among them, aside from a trusted root ending its path.
+	/// When the leaf stops being trusted, as [`PeerIdentity::expiry`] documents.
 	expiry: kio::clock::Wall,
 }
 
@@ -1885,8 +1888,7 @@ impl PeerIdentity {
 	/// sent them in does not matter. A client of a listener with [`Listen::root`] lists
 	/// only paths that end at one of those roots.
 	///
-	/// Traced once, when the identity was built, so it is the same on every call. It holds
-	/// until [`expiry`](Self::expiry).
+	/// Traced once, when the identity was built, so it is the same on every call.
 	///
 	/// Fails when the chain is empty, when no path ends at a root the listener requires, or
 	/// when there are more candidates than tracing allows, which a chain a CA issued never
@@ -1914,12 +1916,17 @@ impl PeerIdentity {
 		Some(cert.issuer().to_string())
 	}
 
-	/// When the chain ends: the earliest `notAfter` among the certificates
-	/// [`lineage`](Self::lineage) lists, saturated to the wall range.
+	/// When the certificate stops vouching for the peer, saturated to the wall range.
 	///
-	/// A configured root's dates count only where it sits below another root, as TLS trusts
-	/// the root a path ends at whatever its dates. `None` when [`lineage`](Self::lineage)
-	/// fails.
+	/// For a client of a listener with [`Listen::root`], the earliest `notAfter` among the
+	/// certificates [`lineage`](Self::lineage) lists. A configured root's dates count only
+	/// where it sits below another root, as TLS trusts the root a path ends at whatever its
+	/// dates.
+	///
+	/// Otherwise the leaf's own `notAfter`: an issuer the peer also sent, even one already
+	/// expired, does not shorten it.
+	///
+	/// `None` when [`lineage`](Self::lineage) fails.
 	pub fn expiry(&self) -> Option<kio::clock::Wall> {
 		match &self.verdict {
 			Verdict::Traced(trace) => Some(trace.expiry),
@@ -1934,7 +1941,8 @@ impl PeerIdentity {
 const MAX_ISSUERS: usize = 16;
 
 /// Trace `chain`, leaf first, as of `now`. When `rooted`, every path must end at one of
-/// `roots`; otherwise a path may also end at any certificate the peer sent.
+/// `roots`; otherwise a path may also end at any certificate the peer sent, and only the
+/// leaf's dates count.
 fn trace(
 	provider: &crypto::Provider,
 	chain: &[CertificateDer<'static>],
@@ -2052,7 +2060,9 @@ fn trace(
 	// Stable, so certificates at one depth keep the order they were found in.
 	certs.sort_by_key(|cert| cert.depth);
 	let mut expiry = wall(u64::MAX);
-	for cert in certs.iter().filter(|cert| cert.dated) {
+	// Unrooted, an issuer the peer also sent may be one nothing relied on, so only the leaf
+	// (depth 0) counts.
+	for cert in certs.iter().filter(|cert| cert.dated && (rooted || cert.depth == 0)) {
 		match x509_parser::parse_x509_certificate(&cert.der) {
 			Ok((_, cert)) => expiry = expiry.min(not_after(&cert)),
 			Err(err) => return Verdict::Untraced(err.to_string()),
