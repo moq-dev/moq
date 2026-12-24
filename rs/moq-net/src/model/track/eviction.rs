@@ -40,6 +40,9 @@ pub(super) struct Eviction {
 	/// The newest live group the cache let go of, by key, and its newest frame: the live edge a
 	/// join measures stays where its publisher reached once the cache lets the newest group go.
 	pub(super) departed_edge: Option<(u64, Timestamp)>,
+	/// The highest group the cache let go of while it held it whole: it ended, so it stays in the
+	/// history reached (see [`TrackState::reached_end`]).
+	pub(super) departed_whole: Option<u64>,
 	/// Every reader's eviction inbox. Its own lock, so a reader registers through the read
 	/// guard it judges under.
 	pub(super) inboxes: Mutex<miss::Inboxes>,
