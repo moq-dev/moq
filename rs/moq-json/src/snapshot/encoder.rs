@@ -349,6 +349,10 @@ impl<T> Encoder<T> {
 		// rebuilding the whole document from bytes. Like a delta's, that baseline is equal to the
 		// emitted snapshot as JSON, not byte for byte: its key order follows the patches applied.
 		self.check_snapshot(&snapshot)?;
+		// A patch came from a diff, which refuses a repeated key itself.
+		if patch.is_none() {
+			self.scratch.get_mut().check()?;
+		}
 		let edit = match patch {
 			Some(patch) => Edit::Patch(patch),
 			None if self.config.deltas => Edit::Snapshot(Baseline::Parsed(serde_json::from_slice(&snapshot)?)),
@@ -392,6 +396,9 @@ impl<T: Serialize> Encoder<T> {
 	/// Returns `None` when the value is unchanged from the last one committed, so nothing needs to be
 	/// written. Otherwise the frame comes back as a [`Pending`] the caller writes and then
 	/// [`commit`](Pending::commit)s; dropping it uncommitted resynchronizes the encoder.
+	///
+	/// Errors with [`Error::DuplicateKey`](crate::Error::DuplicateKey) if the value repeats a key
+	/// within one object, such as a `#[serde(flatten)]` map holding another field's name.
 	pub fn update(&mut self, value: &T) -> Result<Option<Pending<'_, T>>> {
 		Ok(self.encode(value)?.map(|(encoded, edit)| Pending {
 			encoder: self,
@@ -432,8 +439,7 @@ impl<T: Serialize> Encoder<T> {
 
 		// Diff without building a full `Value` for the new value first: the diff reads the bytes just
 		// written entry by entry.
-		let crate::diff::PatchBytes { patch, forced_snapshot } =
-			crate::diff::serialized(last, &self.scratch).map_err(crate::Error::Json)?;
+		let crate::diff::PatchBytes { patch, forced_snapshot } = crate::diff::serialized(last, &self.scratch)?;
 
 		// An empty object patch with no forced null means the value is unchanged: encode nothing.
 		if !forced_snapshot && patch.is_empty() {
@@ -647,7 +653,7 @@ mod test {
 			.unwrap()
 			.commit();
 		let err = encoder.update(&Duplicate { duplicate: true }).err().expect("refused");
-		assert!(err.to_string().contains("duplicate JSON object key"));
+		assert!(matches!(err, crate::Error::DuplicateKey), "{err}");
 	}
 
 	/// Encode a sequence of values, committing each frame, and return `(keyframe, payload_len)` per

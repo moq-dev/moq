@@ -282,17 +282,18 @@ impl<T: Serialize> Stream<T> {
 	///
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
-	/// [`moq_net::StreamError::FrameTooLarge`] or [`moq_net::StreamError::TimestampMismatch`]
-	/// leaves both intact, since nothing was written.
+	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::StreamError::TimestampMismatch`], or
+	/// [`moq_json::Error::DuplicateKey`] leaves both intact, since nothing was written.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		match self.inner.append(value, timestamp) {
 			Ok(_) => Ok(()),
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
-				err @ moq_json::Error::Net(
+				err @ (moq_json::Error::Net(
 					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
 					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
-				),
+				)
+				| moq_json::Error::DuplicateKey),
 			) => Err(err.into()),
 			Err(err) => {
 				// The inner producer has already ended the track. Dropping the listing retires the
@@ -1033,6 +1034,36 @@ mod test {
 		chat.append(&json!({ "n": 1 }), catalog.clock().now()).unwrap();
 		chat.finish().unwrap();
 		assert_eq!(drain(consumer), vec![json!({ "n": 1 })]);
+	}
+
+	/// A record repeating a key is refused the same way.
+	#[test]
+	fn a_record_repeating_a_key_keeps_the_track_and_the_entry() {
+		struct Record(&'static [(&'static str, u32)]);
+		impl Serialize for Record {
+			fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+				serializer.collect_map(self.0.iter().copied())
+			}
+		}
+
+		let _clock = crate::clock::mock();
+		let (mut broadcast, catalog) = catalog();
+		let mut chat = catalog
+			.json_stream::<Record>(track(&mut broadcast, "chat"), Config::default())
+			.unwrap();
+		let entry = entry(&catalog, "chat");
+		let consumer = read(broadcast.consume().track("chat").unwrap(), &entry).unwrap();
+
+		chat.append(&Record(&[("n", 0)]), catalog.clock().now()).unwrap();
+		assert!(matches!(
+			chat.append(&Record(&[("n", 1), ("n", 2)]), catalog.clock().now()),
+			Err(crate::Error::Json(moq_json::Error::DuplicateKey))
+		));
+		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
+
+		chat.append(&Record(&[("n", 3)]), catalog.clock().now()).unwrap();
+		chat.finish().unwrap();
+		assert_eq!(drain(consumer), vec![json!({ "n": 0 }), json!({ "n": 3 })]);
 	}
 
 	/// Every write is stamped, so a track without a timescale, which refuses a timestamp, is refused

@@ -268,3 +268,32 @@ fn an_edit_past_a_limit_is_undone() {
 		assert_eq!(read(&broadcast)[0].video.renditions.len(), 1);
 	}
 }
+
+/// An entry whose `extra` repeats a field is refused as it is declared, rather than failing the
+/// publish that would write the key twice.
+#[test]
+fn an_entry_repeating_a_key_is_refused() {
+	let _clock = crate::clock::mock();
+	for live in [false, true] {
+		let (broadcast, mut catalog) = producer();
+		let reserved = catalog.reserve();
+		let hold = (!live).then(|| reserved.clone());
+		let _video = video(&broadcast, &reserved, "v", vp8()).unwrap();
+		drop(reserved);
+
+		let mut config = JsonConfig::new(Mode::Stream);
+		config.schema = Some("a".into());
+		config.extra.insert("schema".into(), "b".into());
+		let duplicate = |err| matches!(err, crate::Error::Json(moq_json::Error::DuplicateKey));
+
+		let info = catalog.track_info(hang::catalog::PRIORITY.catalog);
+		let data = broadcast.create_track("data", info).unwrap();
+		let refused = catalog.json_stream::<serde_json::Value>(data, config.clone());
+		assert!(duplicate(refused.err().unwrap()), "live: {live}");
+		let refused = catalog.mutate(|catalog| catalog.json.insert("data", config).unwrap(), None);
+		assert!(duplicate(refused.unwrap_err()), "live: {live}");
+
+		drop(hold);
+		assert!(read(&broadcast)[0].json.is_empty());
+	}
+}

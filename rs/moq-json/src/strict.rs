@@ -1,8 +1,9 @@
 //! Strict JSON shared by every codec: decoders read one value with no object repeating a key, and
-//! encoders write nothing nested deeper than a decoder reads.
+//! encoders write nothing a decoder refuses for repeating a key or nesting too deeply.
 //!
 //! `serde_json` keeps the last of a repeated key while other parsers keep the first or refuse, so
-//! a frame with one could mean two things to two readers. Each decoder runs this pass first.
+//! a frame with one could mean two things to two readers. Each decoder runs this pass first, and each
+//! encoder runs it on what it wrote.
 
 use crate::Error;
 

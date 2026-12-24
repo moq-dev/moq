@@ -18,8 +18,8 @@
 //! # Budget
 //!
 //! A log accepts appends for its track's life; only a record larger than one frame may be
-//! (32 MiB) is refused, with
-//! [`moq_net::StreamError::FrameTooLarge`], before it is written. moq-net holds only the group's newest
+//! (32 MiB), or one that repeats a key within an object, is refused before it is written, with
+//! [`moq_net::StreamError::FrameTooLarge`] or [`Error::DuplicateKey`](crate::Error::DuplicateKey). moq-net holds only the group's newest
 //! 32 MiB and sheds older records from its front, so a consumer that falls further behind, or
 //! joins after the front is shed, gets `moq_net::Error::Stream(StreamError::Evicted)`.
 //!

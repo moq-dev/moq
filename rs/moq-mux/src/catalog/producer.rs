@@ -102,12 +102,15 @@ fn json_len(value: &impl serde::Serialize) -> crate::Result<usize> {
 	Ok(count.0)
 }
 
-/// [`json_len`], refusing a value over [`MAX_BYTES`].
+/// [`json_len`], refusing a value over [`MAX_BYTES`] or one that publishing would refuse, such as an
+/// entry whose `extra` repeats a field.
 fn check_len(value: &impl serde::Serialize) -> crate::Result<usize> {
-	match json_len(value)? {
-		len if len > MAX_BYTES => Err(hang::Error::TooLarge(MAX_BYTES).into()),
-		len => Ok(len),
+	let len = json_len(value)?;
+	if len > MAX_BYTES {
+		return Err(hang::Error::TooLarge(MAX_BYTES).into());
 	}
+	moq_json::stream::Encoder::new(Default::default()).encode(value)?;
+	Ok(len)
 }
 
 impl<E: CatalogExt> State<E> {

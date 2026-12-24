@@ -167,6 +167,9 @@ pub struct Encoder<T> {
 	/// window, which a resync must never discard.
 	resync: bool,
 
+	/// Reused key buffers for refusing a repeated key.
+	check: crate::strict::Scratch,
+
 	_marker: PhantomData<fn(T)>,
 }
 
@@ -182,6 +185,7 @@ impl<T> Encoder<T> {
 			group_frames: 0,
 			max_group_bytes: crate::MAX_GROUP_BYTES,
 			resync: true,
+			check: Default::default(),
 			_marker: PhantomData,
 		}
 	}
@@ -369,12 +373,16 @@ impl<T: Serialize> Encoder<T> {
 	///
 	/// Emits a push into the open group, or a header restating the window (the new record included)
 	/// when the group is full or a frame was lost.
+	///
+	/// Errors with [`Error::DuplicateKey`] if the record repeats a key within one object.
 	pub fn push(&mut self, value: &T) -> Result<Pending<'_, T>> {
 		// Serialize before touching the window, so a value that can't be encoded leaves the encoder
 		// exactly as it was. Reading the record back out of its own bytes keeps the stored copy
 		// identical to what a push would have put on the wire.
 		// A header nests each record two containers deep, in its object and its `records` array.
 		let bytes = crate::strict::to_vec(value, 2)?;
+		// The parse would keep the last of a repeated key, silently dropping the rest.
+		crate::strict::check(&bytes, &mut self.check)?;
 		let record: Value = serde_json::from_slice(&bytes)?;
 		if self.range().end >= MAX_INDEX {
 			return Err(crate::Error::Json("window index exceeds the safe integer range".into()));

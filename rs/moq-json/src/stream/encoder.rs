@@ -27,6 +27,9 @@ pub struct Encoder<T> {
 	/// to a size it can reach.
 	pub(super) max_frame_bytes: u64,
 
+	/// Reused key buffers for refusing a repeated key.
+	check: crate::strict::Scratch,
+
 	_marker: PhantomData<fn(T)>,
 }
 
@@ -35,6 +38,7 @@ impl<T> Encoder<T> {
 	pub fn new(_config: Config) -> Self {
 		Self {
 			max_frame_bytes: crate::MAX_GROUP_BYTES,
+			check: Default::default(),
 			_marker: PhantomData,
 		}
 	}
@@ -47,13 +51,15 @@ impl<T: Serialize> Encoder<T> {
 	/// nothing undecodable.
 	///
 	/// Errors with [`moq_net::StreamError::FrameTooLarge`] if the record is larger than one frame may be
-	/// (32 MiB, what moq-net's group cache holds), and with [`crate::Error::Json`] if it nests too
-	/// deeply for a decoder to read. The refused record leaves the encoder untouched.
+	/// (32 MiB, what moq-net's group cache holds), with [`crate::Error::Json`] if it nests too
+	/// deeply for a decoder to read, and with [`crate::Error::DuplicateKey`] if it repeats a key
+	/// within one object. The refused record leaves the encoder untouched.
 	pub fn encode(&mut self, value: &T) -> Result<Bytes> {
 		let payload = Bytes::from(crate::strict::to_vec(value, 0)?);
 		if payload.len() as u64 > self.max_frame_bytes {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
+		crate::strict::check(&payload, &mut self.check)?;
 
 		Ok(payload)
 	}

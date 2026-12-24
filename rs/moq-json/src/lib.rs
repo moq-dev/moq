@@ -128,7 +128,8 @@ pub enum Error {
 	#[error("decoded JSON exceeded {0} bytes")]
 	TooLarge(usize),
 
-	/// A decoded frame repeated a key within one JSON object, which parsers resolve differently.
+	/// A value being encoded or a frame being decoded repeated a key within one JSON object, which
+	/// parsers resolve differently.
 	#[error("duplicate JSON object key")]
 	DuplicateKey,
 }

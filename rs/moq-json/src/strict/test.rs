@@ -94,6 +94,63 @@ fn writers_refuse_what_readers_refuse() {
 	assert!(encoder.encode(&vec![raw(126)]).is_ok());
 }
 
+/// Every writer refuses a repeated key with the error its reader would raise, then keeps writing.
+#[test]
+fn writers_refuse_duplicate_keys() {
+	use serde_json::value::RawValue;
+
+	let vectors = vectors();
+	// `RawValue` writes its text verbatim, so a repeated key reaches the encoder's output.
+	let raw = |text: &str| RawValue::from_string(text.to_string()).unwrap();
+	let refused = |text: &str, result: crate::Result<()>| {
+		assert!(matches!(result, Err(Error::DuplicateKey)), "{text}: {result:?}");
+	};
+
+	for text in &vectors.refused {
+		let mut encoder = crate::stream::Encoder::<Box<RawValue>>::new(Default::default());
+		refused(text, encoder.encode(&raw(text)).map(drop));
+
+		for deltas in [true, false] {
+			let config = crate::snapshot::Config::default().with_deltas(deltas);
+			// As the first value, then against a baseline holding what a lenient parse of it keeps.
+			let mut encoder = crate::snapshot::Encoder::<Box<RawValue>>::new(config);
+			refused(text, encoder.update(&raw(text)).map(drop));
+			assert!(encoder.value().is_none());
+			let last = serde_json::from_str::<serde_json::Value>(text).unwrap().to_string();
+			encoder.update(&raw(&last)).unwrap().unwrap().commit();
+			refused(text, encoder.update(&raw(text)).map(drop));
+			// Nested under a key that changes, and in a group forced to restate.
+			refused(text, encoder.update(&raw(&format!(r#"{{"k":{text}}}"#))).map(drop));
+			// Once a diff commits, the next compares bytes, which may hold a raw value's whitespace.
+			for value in ["0", "1"] {
+				encoder
+					.update(&raw(&format!(r#"{{"k":{value}}}"#)))
+					.unwrap()
+					.unwrap()
+					.commit();
+			}
+			refused(text, encoder.update(&raw(&format!(r#"{{"k": {text}}}"#))).map(drop));
+			encoder.reset();
+			refused(text, encoder.update(&raw(text)).map(drop));
+		}
+
+		let mut encoder = crate::window::Encoder::<Box<RawValue>>::new(Default::default());
+		refused(text, encoder.push(&raw(text)).map(drop));
+		encoder.push(&raw("1")).unwrap().commit();
+		refused(text, encoder.push(&raw(text)).map(drop));
+		assert_eq!(encoder.window(), [1]);
+	}
+
+	for text in &vectors.accepted {
+		let mut encoder = crate::stream::Encoder::<Box<RawValue>>::new(Default::default());
+		encoder.encode(&raw(text)).unwrap();
+		let mut encoder = crate::snapshot::Encoder::<Box<RawValue>>::new(Default::default());
+		encoder.update(&raw(text)).unwrap().unwrap().commit();
+		let mut encoder = crate::window::Encoder::<Box<RawValue>>::new(Default::default());
+		encoder.push(&raw(text)).unwrap().commit();
+	}
+}
+
 /// Nesting past serde_json's limit and numbers outside the double range, shared with the TypeScript suite.
 #[test]
 fn limits() {

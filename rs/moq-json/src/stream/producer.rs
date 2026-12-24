@@ -72,8 +72,9 @@ impl<T: Serialize> Producer<T> {
 	/// Append one record to the log at `at` (see [`Timed::at`](crate::Timed::at)).
 	///
 	/// The log accepts appends for its track's life. A record larger than a frame may be is refused
-	/// with [`moq_net::StreamError::FrameTooLarge`] before anything is written, leaving the log intact. A
-	/// timestamp that doesn't match the track's timescale (unscaled on a timed track, scaled on a
+	/// with [`moq_net::StreamError::FrameTooLarge`] before anything is written, leaving the log intact. One
+	/// that repeats a key within an object is refused with
+	/// [`Error::DuplicateKey`](crate::Error::DuplicateKey) the same way. A timestamp that doesn't match the track's timescale (unscaled on a timed track, scaled on a
 	/// scale-less one, or beyond what its scale can hold) is refused with
 	/// [`moq_net::StreamError::TimestampMismatch`] the same way, so a corrected append carries on.
 	///
@@ -169,10 +170,11 @@ impl<T: Serialize> Inner<T> {
 		});
 		let record = match encoded {
 			Ok(record) => record,
-			// Refused before encoding, so nothing is missing from the log and nothing desynced.
-			Err(err @ crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))) => {
-				return Err(err);
-			}
+			// Refused before writing, so nothing is missing from the log and nothing desynced.
+			Err(
+				err @ (crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))
+				| crate::Error::DuplicateKey),
+			) => return Err(err),
 			Err(err) => {
 				// A record that can't be encoded is as lost as one the group rejects: the log is
 				// missing it either way, and carrying on would present that gap as a complete log.
