@@ -21,7 +21,7 @@ import {
 import type { Source } from "./source.ts";
 
 function store(cues: VTTCue[] = []): CueStore {
-	return { cues, clears: [] };
+	return { cues, clears: [], held: new Map(), documents: [] };
 }
 
 // Build a cue store by inserting one payload per cue in the given delivery order, returning the
@@ -329,11 +329,14 @@ describe("Renderer", () => {
 			container.set({} as HTMLElement);
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
-			// Nor does a rendition it cannot render, for its format or its container.
+			// A ttml rendition renders, so it holds its delay too.
 			const loc = { kind: "loc" } as const;
+			config.set({ format: "ttml", role: "caption", container: loc, delay: u53(500) });
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(500)));
+			// Nor does a rendition it cannot render, for its format or its container.
 			const events = { kind: "unknown", raw: { kind: "eventtimeline" } } as const;
 			for (const [format, container] of [
-				["ttml", loc],
+				["srt", loc],
 				["vtt", events],
 			] as const) {
 				config.set({ format, role: "caption", container, delay: u53(500) });
