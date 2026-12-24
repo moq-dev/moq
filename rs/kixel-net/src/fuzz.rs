@@ -505,7 +505,11 @@ pub fn kixel_link(data: &[u8]) {
 	let at = world.running.len();
 	world.run(link_driver(driver));
 	let service = link.service(Service::Moq).expect("attached above");
-	let tunnels = stream::Config::new(role).with_limits(stream::Limits { tunnels: 3, buffer: 32 });
+	let tunnels = stream::Config::new(role).with_limits(stream::Limits {
+		tunnels: 3,
+		buffer: 32,
+		..Default::default()
+	});
 	let (port, driver) = (switch.attach(
 		&link.service(Service::Stream).expect("attached above"),
 		tunnels,

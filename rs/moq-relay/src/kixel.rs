@@ -8,7 +8,7 @@
 //! The bytes, the protocol a dial names, and what is said of the dialer pass through as sent:
 //! nothing is framed, cached, or read here. See [`kixel_net::stream`].
 
-use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use kixel_net::{
@@ -198,20 +198,25 @@ impl std::fmt::Debug for Tunnels {
 
 impl Tunnels {
 	/// Carry tunnels as `node`, with what keeps their routes current until every clone drops, or
-	/// `None` while `config` has them off.
+	/// `None` while `config` has them off. A link its peer closes cleanly has `drain_timeout` to
+	/// deliver what arrived.
 	pub(crate) fn new(
 		config: &Config,
 		node: NodeId,
+		drain_timeout: Duration,
 	) -> anyhow::Result<Option<(Self, impl Future<Output = ()> + Send + 'static)>> {
 		config.check()?;
 		if !config.enabled {
 			return Ok(None);
 		}
+		let mut resolved = config.resolve()?;
+		resolved.client.drain_timeout = drain_timeout;
+		resolved.peer.drain_timeout = drain_timeout;
 		let (switch, timers) = Switch::new(Some(node), kio::clock::now());
 		let (alive, gone) = oneshot::channel();
 		let tunnels = Self {
 			switch,
-			resolved: Arc::new(config.resolve()?),
+			resolved: Arc::new(resolved),
 			_alive: Arc::new(alive),
 		};
 		let routing = async move {

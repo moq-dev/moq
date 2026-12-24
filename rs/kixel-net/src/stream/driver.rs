@@ -5,6 +5,7 @@ use std::{
 	num::NonZeroU64,
 	sync::Arc,
 	task::{Poll, ready},
+	time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -17,7 +18,7 @@ use super::{
 use crate::{
 	Path,
 	auth::Grant,
-	clock::{Deadlines, Instant},
+	clock::{Deadline, Deadlines, Instant},
 	link::{Ended, Reader, Recv, ResetCode, Service, Weak},
 	transport::{
 		Metrics as _,
@@ -69,6 +70,10 @@ pub struct Limits {
 	/// Bytes held for one tunnel each way while the next hop takes no more. Past it, flow control
 	/// holds the sender back.
 	pub buffer: usize,
+	/// How long tunnels may go on delivering what already arrived once the peer closes the link
+	/// cleanly. Zero cuts them at once, as any other close does. No grant expires meanwhile, but
+	/// one taken back still cuts what it covered.
+	pub drain_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -76,6 +81,7 @@ impl Default for Limits {
 		Self {
 			tunnels: 256,
 			buffer: 64 * 1024,
+			drain_timeout: Duration::from_secs(10),
 		}
 	}
 }
@@ -142,9 +148,18 @@ impl<S: Session> Shared<S> {
 	}
 }
 
+/// How far a [`Driver`] came.
+enum Phase {
+	Running,
+	/// The peer closed the link cleanly. What its tunnels sent goes on until the deadline.
+	Draining(Deadline),
+	Over,
+}
+
 /// Runs a link's tunnels, beside the link's own [`Driver`](crate::link::Driver).
 ///
-/// Poll it when woken. Dropping it resets every tunnel over the link.
+/// Poll it when woken: the switch's [`Timers`](super::Timers) fire its deadline. Dropping it resets
+/// every tunnel over the link.
 #[must_use = "no tunnel makes progress unless its driver is polled"]
 pub struct Driver<S: Session> {
 	shared: Arc<Shared<S>>,
@@ -158,7 +173,7 @@ pub struct Driver<S: Session> {
 	held: Held,
 	/// What of [`Exit::work`] is its own: the rest is still on the way here, or another service's.
 	open: usize,
-	over: bool,
+	phase: Phase,
 	budget: kio::coop::Budget,
 }
 
@@ -189,16 +204,17 @@ pub(super) fn start<S: Session>(switch: Switch, link: Weak<S>, exit: Exit, confi
 		next: 0,
 		held: Held::default(),
 		open: 0,
-		over: false,
+		phase: Phase::Running,
 		budget: kio::coop::Budget::new(64),
 	}
 }
 
 impl<S: Session> Driver<S> {
 	/// Process what is ready at `now`. Ready once the link runs no more tunnels, whether it
-	/// closed or its peer does not run them.
+	/// closed or its peer does not run them. After a clean close by the peer, that is once they
+	/// delivered what arrived, or [`Limits::drain_timeout`] passed.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Poll<()> {
-		if self.over {
+		if matches!(self.phase, Phase::Over) {
 			return Poll::Ready(());
 		}
 		self.shared.clock.advance(now);
@@ -216,7 +232,7 @@ impl<S: Session> Driver<S> {
 		}
 	}
 
-	/// Run them until the link closes, on the runtime's clock.
+	/// Run them until none is left on a closed link, on the runtime's clock.
 	#[cfg(feature = "async")]
 	pub async fn run(self) {
 		// A session's streams need not be `Unpin`.
@@ -232,24 +248,30 @@ impl<S: Session> Driver<S> {
 				self.permit(issued);
 				quiet = false;
 			}
-			self.shared.link.serve(waiter);
-			match self.shared.link.poll_accept_bi(waiter) {
-				Poll::Ready(Some((send, recv))) => {
-					self.take(send, recv);
+			if matches!(self.phase, Phase::Running) {
+				self.shared.link.serve(waiter);
+				match self.shared.link.poll_accept_bi(waiter) {
+					Poll::Ready(Some((send, recv))) => {
+						self.take(send, recv);
+						quiet = false;
+					}
+					Poll::Ready(None) => {
+						let timeout = self.shared.config.limits.drain_timeout;
+						if timeout.is_zero() || !self.shared.link.left() {
+							self.end();
+							return Poll::Ready(());
+						}
+						self.drain(timeout);
+					}
+					Poll::Pending => {}
+				}
+				// What the peer may accept has to be known first.
+				if self.issued.is_some()
+					&& let Poll::Ready(Ok(call)) = self.shared.exit.calls.poll_pop(waiter)
+				{
+					self.place(call);
 					quiet = false;
 				}
-				Poll::Ready(None) => {
-					self.end();
-					return Poll::Ready(());
-				}
-				Poll::Pending => {}
-			}
-			// What the peer may accept has to be known first.
-			if self.issued.is_some()
-				&& let Poll::Ready(Ok(call)) = self.shared.exit.calls.poll_pop(waiter)
-			{
-				self.place(call);
-				quiet = false;
 			}
 			let mut broken = None;
 			let (keys, held, tails) = (&mut self.keys, &mut self.held, &mut self.tails);
@@ -268,6 +290,12 @@ impl<S: Session> Driver<S> {
 			if let Some(reason) = broken {
 				self.shared.link.violation(&reason);
 			}
+			if let Phase::Draining(until) = &mut self.phase
+				&& (self.legs.is_empty() || until.poll(waiter).is_ready())
+			{
+				self.end();
+				return Poll::Ready(());
+			}
 			if quiet {
 				return Poll::Pending;
 			}
@@ -276,22 +304,20 @@ impl<S: Session> Driver<S> {
 
 	/// The peer may do otherwise: tunnels no credential of its covers any more are cut.
 	fn permit(&mut self, issued: Grant) {
-		let cut: Vec<u64> = (self.legs.iter())
-			.filter(|leg| !leg.allowed(&issued))
-			.map(|leg| leg.id)
-			.collect();
+		self.cut_if(ResetCode::UNAUTHORIZED, |leg| !leg.allowed(&issued));
 		self.issued = Some(issued);
-		for id in cut {
-			self.cut(id, ResetCode::UNAUTHORIZED);
-		}
 	}
 
-	fn cut(&mut self, id: u64, code: ResetCode) {
-		let Some(mut leg) = self.keys.remove(&id).and_then(|key| self.legs.remove(key)) else {
-			return;
-		};
-		self.held.leave(leg.from);
-		leg.cut(code);
+	/// Cut every tunnel `which` picks.
+	fn cut_if(&mut self, code: ResetCode, which: impl Fn(&Leg<S>) -> bool) {
+		let ids: Vec<u64> = (self.legs.iter()).filter(|leg| which(leg)).map(|leg| leg.id).collect();
+		for id in ids {
+			let Some(mut leg) = self.keys.remove(&id).and_then(|key| self.legs.remove(key)) else {
+				continue;
+			};
+			self.held.leave(leg.from);
+			leg.cut(code);
+		}
 	}
 
 	/// The peer opened a stream.
@@ -334,23 +360,36 @@ impl<S: Session> Driver<S> {
 		self.keys.insert(id, self.legs.insert(leg));
 	}
 
+	/// The peer closed the link cleanly. It has nothing more to send or to take, so only a tunnel
+	/// that was answered goes on: the answer may be among what arrived.
+	fn drain(&mut self, timeout: Duration) {
+		let until = self.shared.clock.now().checked_add(timeout);
+		self.phase = Phase::Draining(self.shared.switch.deadline(until));
+		self.detach();
+		self.cut_if(ResetCode::SESSION_CLOSED, |leg| {
+			!matches!(leg.stage, Stage::Dialing { .. } | Stage::Open { .. })
+		});
+	}
+
 	/// The link is over, and every tunnel over it.
 	fn end(&mut self) {
-		if std::mem::replace(&mut self.over, true) {
+		if matches!(std::mem::replace(&mut self.phase, Phase::Over), Phase::Over) {
 			return;
 		}
+		self.detach();
+		self.cut_if(ResetCode::SESSION_CLOSED, |_| true);
+		self.count(0);
+	}
+
+	/// Nothing more goes over the link.
+	fn detach(&mut self) {
 		self.shared.switch.detach(self.shared.link.tag());
 		let calls = &self.shared.exit.calls;
 		calls.close();
 		while let Ok(Some(_)) = calls.try_pop() {
 			self.open += 1;
 		}
-		let ids: Vec<u64> = self.keys.keys().copied().collect();
-		for id in ids {
-			self.cut(id, ResetCode::SESSION_CLOSED);
-		}
 		self.tails = kio::Tasks::new();
-		self.count(0);
 	}
 }
 

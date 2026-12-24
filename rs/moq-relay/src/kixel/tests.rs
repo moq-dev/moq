@@ -56,6 +56,20 @@ fn unusable_settings_are_refused() {
 	assert!(toml::from_str::<RelayConfig>("[kixel]\ntunnels = 1\n").is_err());
 }
 
+/// A link its peer closes has the relay's own drain grace, whichever kind of peer it is.
+#[test]
+fn a_link_drains_for_as_long_as_the_relay() {
+	let config = Config {
+		enabled: true,
+		..Default::default()
+	};
+	let grace = Duration::from_secs(3);
+	let (tunnels, _routing) = Tunnels::new(&config, NodeId::new(1).unwrap(), grace).unwrap().unwrap();
+	for limits in [tunnels.resolved.client, tunnels.resolved.peer] {
+		assert_eq!(limits.drain_timeout, grace);
+	}
+}
+
 /// A listener learns whether it took a client or a peer only after it opened the window, so each
 /// tunnel gets what the smaller allows, however many are left unread.
 #[test]

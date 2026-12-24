@@ -1282,6 +1282,81 @@ fn a_renewed_link_keeps_its_token_to_the_end() {
 	});
 }
 
+/// A link closes once the relay that replaced it has nothing left to send, which a slow reader at
+/// the other relay is nowhere near done with. It reads all of it, whichever token still covers the
+/// tunnel, though the relay had paused the stream as the link closed.
+#[test]
+fn a_slow_reader_outlasts_the_link_it_reads_from() {
+	run(|| async {
+		const HEAD: usize = 2_000_000;
+		const TAIL: usize = 400_000;
+		for renewed in [false, true] {
+			let mut net = Net::new();
+			let b = net.relay(vec![]).await;
+			for token in ["first", "second"] {
+				b.authority.grant(token, linked(grant(&[""], &[""])));
+			}
+			let mut elsewhere = linked(grant(&[""], &[""]));
+			elsewhere.root = Some("org".to_owned());
+			b.authority.grant("third", elsewhere);
+			let tunnels = b.cluster.tunnels().unwrap();
+			let accepts = tunnels.accept(Claim::new(path("svc"))).unwrap();
+			let a = net.relay(vec![]).await;
+			a.authority.grant("alice", grant(&[""], &[]));
+			let alice = net.client(&a, "alice").await;
+
+			let rotate = follow(&a, &b, "first");
+			settle().await;
+			let Tunnel { near, far, .. } = Tunnel::open(&alice, "svc", &accepts).await;
+			if renewed {
+				rotate("second");
+				settle().await;
+				b.authority.revoke("first");
+				settle().await;
+			}
+			let links = || b.sessions.list(&Filter::default()).len();
+			rotate("third");
+			settle().await;
+			assert_eq!(links(), 2);
+
+			let ((mut send, _back), (mut reply, mut recv)) = (near, far);
+			reply.finish().unwrap();
+			let sent: Vec<u8> = (0..HEAD + TAIL).map(|at| (at / 1000) as u8).collect();
+			let (head, tail) = sent.split_at(HEAD);
+			let mut read = Vec::new();
+			// Read as fast as it comes, so the relay grants the stream far more than it reads ahead.
+			let writing = async { write(&mut send, head.to_vec().into()).await.unwrap() };
+			let reading = async {
+				while read.len() < HEAD {
+					read.extend(recv.read_chunk(usize::MAX).await.unwrap().unwrap());
+				}
+			};
+			futures::join!(writing, reading);
+			settle().await;
+
+			// The rest crosses at once, and the relay pauses the stream until the reader makes room.
+			let bytes = tail.to_vec();
+			sim::spawn(async move {
+				write(&mut send, bytes.into()).await.unwrap();
+				send.finish().unwrap();
+				let _ = send.closed().await;
+			});
+			let mut left = None;
+			while let Some(chunk) = recv.read_chunk(2000).await.expect("cut short") {
+				read.extend_from_slice(&chunk);
+				if left.is_none() && links() == 1 {
+					left = Some(sent.len() - read.len());
+				}
+				kio::clock::sleep(Duration::from_millis(20)).await;
+			}
+			assert!(read == sent);
+			// More than the relay reads ahead, so some waited in the transport.
+			let left = left.expect("the old link outlived its last tunnel");
+			assert!(left > 128 << 10, "only {left} bytes were left");
+		}
+	});
+}
+
 /// Dials reach a peer again once it is back.
 #[test]
 fn a_lost_link_is_dialed_again() {

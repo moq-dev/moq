@@ -249,6 +249,8 @@ A node MUST NOT send a tunnel back over the link it came from.
 A node forwards bytes both ways as they arrive, without waiting for the answer to forward those behind the `DIAL`, and holds back a sender only by flow control.
 It forwards a FIN, a reset, and a `STOP_SENDING` each on its own, with the code it came with, and the answer as it came.
 Closing a link resets both directions of every tunnel over it with `SESSION_CLOSED`.
+An endpoint whose peer closed the link with `NO_ERROR` MAY first deliver the bytes and FINs that already arrived on answered tunnels, up to a timeout of its choosing, and then resets only the directions whose end did not arrive.
+It cuts every tunnel at once when it closes the link itself or the link closes with any other code.
 
 An accepting endpoint MAY read bytes before it answers, but MUST NOT act on them until it sends `ACCEPT`: a dial that is refused MAY be tried elsewhere, with the same bytes.
 A dialer that sends `STOP_SENDING` before the answer arrives hangs up, which ends both directions.
@@ -288,7 +290,8 @@ An endpoint refuses a `DIAL` whose `Metadata` breaks a rule or does not parse wi
 
 ## Grants for Tunnels {#tunnel-grants}
 The receiver of a `DIAL` refuses it with `UNAUTHORIZED` unless the sender's `Dial` grant covers `Path`, and its sender refuses one to a peer whose `Accept` grant does not with `UNROUTABLE`.
-When a grant changes so that nothing covers the path of an open tunnel, the granting endpoint resets both directions with `UNAUTHORIZED`.
+When a grant changes while the link is open so that nothing covers the path of an open tunnel, the granting endpoint resets both directions with `UNAUTHORIZED`.
+Once the peer closed the link, an endpoint that still delivers what arrived ({{dial-routing}}) MAY do the same for a grant that changes or expires, but need not: the bytes were sent while it held.
 A change to what a node says in `Metadata` affects later tunnels only.
 
 

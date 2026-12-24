@@ -344,6 +344,19 @@ impl State {
 			self.revision += 1;
 		}
 	}
+
+	/// Decide what the peer's credential `id` earns.
+	fn decide(&mut self, id: u64, verdict: Verdict) {
+		if self.auth.decide(id, verdict) {
+			self.revision += 1;
+		}
+	}
+
+	/// Whether the link closed cleanly and no handle had asked for it, so the peer did.
+	fn left(&self) -> bool {
+		let clean = |err: &Error| matches!(err, Error::Closed { code, .. } if *code == CloseCode::NO_ERROR);
+		self.closing.is_none() && self.closed.as_ref().is_some_and(clean)
+	}
 }
 
 /// A link, as its handles share it. The last to drop closes it.
@@ -364,6 +377,24 @@ impl<S: Session> Alive<S> {
 		self.control.state.read().closed.clone()
 	}
 
+	/// Ready once the connection closed, whose reason the link then knows: a service may hear of it
+	/// before the link's driver does, and whatever lets go of the link in answer decides nothing.
+	fn poll_gone(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let err = ready!(self.session.poll_closed(waiter));
+		let mut state = self.control.state.lock();
+		if state.closed.is_none() {
+			state.closed = Some(Error::transport(&err));
+		}
+		Poll::Ready(())
+	}
+
+	/// Close the link for a service of it, or as its last handle drops, unless something already did.
+	fn close(&self, code: CloseCode, reason: &str) {
+		if self.poll_gone(&kio::Waiter::noop()).is_pending() {
+			self.control.close(code, reason);
+		}
+	}
+
 	/// Whether what the peer sends reaches the services: it sent its SETUP, and the grant that
 	/// earns it is decided.
 	fn open(&self) -> bool {
@@ -374,7 +405,7 @@ impl<S: Session> Alive<S> {
 
 impl<S: Session> Drop for Alive<S> {
 	fn drop(&mut self) {
-		self.control.close(CloseCode::NO_ERROR, "");
+		self.close(CloseCode::NO_ERROR, "");
 	}
 }
 
@@ -412,10 +443,7 @@ impl Control {
 	}
 
 	fn decide(&self, verdict: Verdict) {
-		let mut state = self.state.lock();
-		if state.auth.decide(auth::CONNECTION, verdict) {
-			state.revision += 1;
-		}
+		self.state.lock().decide(auth::CONNECTION, verdict);
 	}
 
 	/// See [`Link::grant`].

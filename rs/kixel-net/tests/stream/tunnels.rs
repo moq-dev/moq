@@ -1,11 +1,14 @@
+use std::time::Duration;
+
 use bytes::Bytes;
-use kio::clock::{now, sim};
+use kio::clock::{Instant, now, sim};
 use kixel_net::{
-	link::ResetCode,
-	stream::{Error, Metadata, RefuseCode},
+	auth::Grant,
+	link::{CloseCode, Credential, Issued, Presented, Refusal, ResetCode, Service},
+	stream::{Acceptor, Error, Limits, Metadata, RecvStream, RefuseCode, SendStream, Switch},
 	transport::{
 		memory,
-		poll::{RecvStream as _, SendStream as _},
+		poll::{RecvStream as _, SendStream as _, Session as _},
 	},
 };
 
@@ -301,30 +304,260 @@ fn a_slow_tunnel_holds_back_only_itself() {
 	});
 }
 
-/// Losing any link on the way resets both ends.
+/// Losing any link on the way resets both ends, however cleanly it closed: neither way had ended.
 #[test]
 fn losing_a_link_resets_the_tunnels_over_it() {
 	sim::run(async {
-		let net = chain(Default::default()).await;
-		let acceptor = accept(&net.switch, "svc");
-		settle().await;
+		for code in [CloseCode::NO_ERROR, CloseCode::GOAWAY_TIMEOUT] {
+			let net = chain(Default::default()).await;
+			let acceptor = accept(&net.switch, "svc");
+			settle().await;
 
-		let mut near = net.client.port.dial(dial("svc")).unwrap();
-		let (send, mut recv) = acceptor.accept().await.accept();
-		let mut back = near.answer.accepted().await.unwrap();
-		let mut waiting = net.client.port.dial(dial("svc")).unwrap();
-		let _unanswered = acceptor.accept().await;
-		net.between.link.close(kixel_net::link::CloseCode::NO_ERROR, "");
+			let mut near = net.client.port.dial(dial("svc")).unwrap();
+			let (send, mut recv) = acceptor.accept().await.accept();
+			let mut back = near.answer.accepted().await.unwrap();
+			let mut waiting = net.client.port.dial(dial("svc")).unwrap();
+			let mut unanswered = acceptor.accept().await;
+			let start = now();
+			net.between.link.close(code, "");
 
-		let lost = Error::Reset(ResetCode::SESSION_CLOSED);
-		assert_eq!(back.read_chunk(1).await.unwrap_err(), lost);
-		assert_eq!(recv.read_chunk(1).await.unwrap_err(), lost);
-		assert_eq!(
-			send.closed().await.unwrap_err(),
-			Error::Stopped(ResetCode::SESSION_CLOSED)
-		);
-		assert_eq!(waiting.answer.accepted().await.unwrap_err(), lost);
-		drop(net.acceptor);
+			let lost = Error::Reset(ResetCode::SESSION_CLOSED);
+			assert_eq!(back.read_chunk(1).await.unwrap_err(), lost);
+			assert_eq!(recv.read_chunk(1).await.unwrap_err(), lost);
+			assert_eq!(
+				send.closed().await.unwrap_err(),
+				Error::Stopped(ResetCode::SESSION_CLOSED)
+			);
+			assert_eq!(waiting.answer.accepted().await.unwrap_err(), lost);
+			assert_eq!(unanswered.recv().read_chunk(1).await.unwrap_err(), lost);
+			assert_eq!(
+				now().saturating_duration_since(start),
+				HOP,
+				"nothing was left to wait for"
+			);
+			drop(net.acceptor);
+		}
+	});
+}
+
+/// A tunnel whose dialer has yet to read much of the reply, which the relay holds unread in the
+/// transport under the acceptor's link.
+struct Backlog {
+	relay: Switch,
+	/// The relay's end of the acceptor's link.
+	entry: End,
+	/// The acceptor's.
+	far: End,
+	/// All that lets the acceptor take tunnels.
+	issued: Issued,
+	near: SendStream,
+	back: RecvStream,
+	/// What is left of the reply.
+	reply: Vec<u8>,
+	_held: (End, End, Acceptor, Presented, RecvStream),
+}
+
+/// Have the acceptor send a reply, which ends if it is `finished`.
+async fn backlog(drain_timeout: Duration, finished: bool) -> Backlog {
+	backlog_over(drain_timeout, finished, false).await
+}
+
+/// [`backlog`], where the relay's end of the acceptor's link may run [`late`](Side::late).
+async fn backlog_over(drain_timeout: Duration, finished: bool, late: bool) -> Backlog {
+	let (edge, a, b) = (end(), relay(1), end());
+	let mut limits = Limits::default();
+	limits.drain_timeout = drain_timeout;
+	let (client, served) = connect(Side::client(&edge), Side::serving(&a, who("alice"))).await;
+	let mut serving = Side::serving(&a, who("bob"))
+		.limits(limits)
+		.grant(Grant::default())
+		.moq();
+	if late {
+		serving = serving.late();
+	}
+	let (far, entry) = connect(Side::client(&b).moq(), serving).await;
+	let presented = far.link.present(Credential::new("token").unwrap());
+	let issued = entry.link.auth().await.unwrap().grant(Grant::tunnel());
+	let acceptor = accept(&b, "svc");
+	settle().await;
+
+	let mut near = client.port.dial(dial("svc")).unwrap();
+	let (mut send, recv) = acceptor.accept().await.accept();
+	let reply: Vec<u8> = (0..3_000_000u32).map(|at| (at / 1000) as u8).collect();
+	let bytes = reply.clone();
+	sim::spawn(async move {
+		write_all(&mut send, bytes.into()).await?;
+		match finished {
+			true => send.finish(),
+			// Held open until the link takes it.
+			false => send.closed().await,
+		}
+	});
+	let mut back = near.answer.accepted().await.unwrap();
+	// Until the acceptor has none of it left, and the relay holds what the dialer has no room for.
+	let mut read = Vec::new();
+	while read.len() < 1_500_000 {
+		read.extend(back.read_chunk(usize::MAX).await.unwrap().unwrap());
+	}
+	settle().await;
+	assert_eq!(read, reply[..read.len()]);
+	Backlog {
+		relay: a,
+		entry,
+		far,
+		issued,
+		near: near.send,
+		back,
+		reply: reply[read.len()..].to_vec(),
+		_held: (client, served, acceptor, presented, recv),
+	}
+}
+
+/// When a tunnel nobody reads is reset, and with what.
+async fn reset(back: &mut RecvStream) -> (Instant, Error) {
+	let err = kio::wait(|waiter| back.poll_reset(waiter)).await;
+	(now(), err)
+}
+
+/// What arrived before the peer left is delivered to however slow a reader, up to its end. What the
+/// peer never finished is reset, and nothing new goes its way.
+#[test]
+fn a_link_its_peer_left_delivers_what_arrived() {
+	sim::run(async {
+		for finished in [true, false] {
+			let mut net = backlog(Duration::from_secs(10), finished).await;
+			net.far.link.close(CloseCode::NO_ERROR, "");
+			assert_eq!(
+				net.near.closed().await.unwrap_err(),
+				Error::Stopped(ResetCode::SESSION_CLOSED),
+				"nobody takes what the dialer sends"
+			);
+			assert!(net.entry.port.poll_idle(&kio::Waiter::noop()).is_pending());
+			assert_eq!(
+				net.relay.dial(&dial("svc")).await.unwrap_err(),
+				Error::Refused(RefuseCode::UNROUTABLE)
+			);
+
+			let (mut read, mut end) = (Vec::new(), None);
+			while end.is_none() {
+				kio::clock::sleep(HOP).await;
+				match net.back.read_chunk(10_000).await {
+					Ok(Some(chunk)) => read.extend_from_slice(&chunk),
+					Ok(None) => end = Some(Ok(())),
+					Err(err) => end = Some(Err(err)),
+				}
+			}
+			match finished {
+				true => assert_eq!((read == net.reply, end), (true, Some(Ok(())))),
+				// A reset overtakes some of what it cut short.
+				false => {
+					assert!(net.reply.starts_with(&read) && read.len() < net.reply.len());
+					assert_eq!(end, Some(Err(Error::Reset(ResetCode::SESSION_CLOSED))));
+				}
+			}
+			net.entry.port.idle().await;
+		}
+	});
+}
+
+/// A reader that stalls has as long as the relay allows, and no longer.
+#[test]
+fn a_stalled_reader_is_cut_at_the_drain_timeout() {
+	sim::run(async {
+		for limit in [Duration::from_secs(3), Duration::ZERO] {
+			let mut net = backlog(limit, true).await;
+			let start = now();
+			net.far.link.close(CloseCode::NO_ERROR, "");
+			let (at, err) = reset(&mut net.back).await;
+			assert_eq!(err, Error::Reset(ResetCode::SESSION_CLOSED));
+			assert_eq!(at.saturating_duration_since(start), limit + HOP);
+			net.entry.port.idle().await;
+		}
+	});
+}
+
+/// Only a clean close by the peer leaves its tunnels any time, and only for as long as they are
+/// allowed.
+#[test]
+fn any_other_close_cuts_at_once() {
+	type Cut = fn(&Backlog);
+	sim::run(async {
+		let cuts: [(Cut, ResetCode); 4] = [
+			(
+				|net| net.entry.link.close(CloseCode::NO_ERROR, ""),
+				ResetCode::SESSION_CLOSED,
+			),
+			(
+				|net| net.far.link.close(CloseCode::GOAWAY_TIMEOUT, ""),
+				ResetCode::SESSION_CLOSED,
+			),
+			(|net| net.far.link.close(CloseCode(0x40), ""), ResetCode::SESSION_CLOSED),
+			(|net| net.issued.grant(Grant::default()), ResetCode::UNAUTHORIZED),
+		];
+		for (at, (cut, code)) in cuts.into_iter().enumerate() {
+			let mut net = backlog(Duration::from_secs(10), true).await;
+			if code == ResetCode::UNAUTHORIZED {
+				net.far.link.close(CloseCode::NO_ERROR, "");
+				settle().await;
+			}
+			let start = now();
+			cut(&net);
+			let (when, err) = reset(&mut net.back).await;
+			assert_eq!(err, Error::Reset(code), "{at}");
+			assert_eq!(when.saturating_duration_since(start), HOP, "{at}");
+		}
+	});
+}
+
+/// A MoQ session on the same link closes it in answer to the peer's close, and whoever ran the
+/// session then lets go of what the peer was granted. Neither cuts the tunnels, even where the
+/// session hears of the close before the link does.
+#[test]
+fn a_session_that_ends_with_its_link_leaves_the_tunnels() {
+	sim::run(async {
+		for late in [false, true] {
+			let mut net = backlog_over(Duration::from_secs(10), true, late).await;
+			let [near, far] = [&net.entry, &net.far].map(|end| end.link.service(Service::Moq).unwrap());
+			let mut group = far.open_uni(0x20).unwrap().open().await.unwrap();
+			group.write(b"group").await.unwrap();
+			let session = near.transport();
+			let mut group = session.accept_uni().await.unwrap();
+			let issued = net.issued;
+			let ending = sim::spawn(async move {
+				// The connection fails its streams first.
+				while group.read_chunk(usize::MAX).await.is_ok() {}
+				session.close(CloseCode::INTERNAL_ERROR.0, "");
+				assert!(session.poll_closed(&kio::Waiter::noop()).is_ready(), "at once");
+				drop(issued);
+			});
+			net.far.link.close(CloseCode::NO_ERROR, "");
+			ending.await.unwrap();
+			// Until the link has heard as well.
+			settle().await;
+			assert!(read_all(&mut net.back).await.unwrap() == net.reply, "{late}");
+		}
+	});
+}
+
+/// Whoever decided on a credential lets go of it once the link closed, which revokes nothing. Taking
+/// it back still does.
+#[test]
+fn letting_go_of_a_closed_links_credential_revokes_nothing() {
+	sim::run(async {
+		for revoked in [false, true] {
+			let mut net = backlog(Duration::from_secs(10), true).await;
+			net.far.link.close(CloseCode::NO_ERROR, "");
+			net.entry.link.closed().await;
+			match revoked {
+				false => drop(net.issued),
+				true => net.issued.revoke(Refusal::new(CloseCode::UNAUTHORIZED, "")),
+			}
+			let read = read_all(&mut net.back).await;
+			match revoked {
+				false => assert!(read.unwrap() == net.reply),
+				true => assert_eq!(read.unwrap_err(), Error::Reset(ResetCode::UNAUTHORIZED)),
+			}
+		}
 	});
 }
 
@@ -348,7 +581,7 @@ fn a_finished_reply_outlives_its_link() {
 		write_all(&mut send, reply.clone().into()).await.unwrap();
 		send.finish().unwrap();
 		settle().await;
-		between.link.close(kixel_net::link::CloseCode::NO_ERROR, "");
+		between.link.close(CloseCode::NO_ERROR, "");
 		settle().await;
 
 		// The dialer has yet to finish its own side, which is lost.
@@ -401,7 +634,7 @@ fn an_idle_link_has_delivered_every_tunnel() {
 		write_all(&mut send, reply.clone().into()).await.unwrap();
 		send.finish().unwrap();
 		far.port.idle().await;
-		far.link.close(kixel_net::link::CloseCode::NO_ERROR, "");
+		far.link.close(CloseCode::NO_ERROR, "");
 		assert_eq!(read_all(&mut back).await.unwrap(), reply);
 
 		// A refusal is delivered as well.
@@ -410,7 +643,7 @@ fn an_idle_link_has_delivered_every_tunnel() {
 		let mut near = a.dial(&dial("svc")).await.unwrap();
 		acceptor.accept().await.refuse(RefuseCode::NO_CAPACITY);
 		far.port.idle().await;
-		far.link.close(kixel_net::link::CloseCode::NO_ERROR, "");
+		far.link.close(CloseCode::NO_ERROR, "");
 		assert_eq!(
 			near.answer.accepted().await.unwrap_err(),
 			Error::Refused(RefuseCode::NO_CAPACITY)
@@ -431,7 +664,7 @@ fn a_closed_link_is_idle() {
 		acceptor.accept().await.refuse(RefuseCode::NO_CAPACITY);
 		kio::clock::sleep(HOP / 2).await;
 		assert!(far.port.poll_idle(&kio::Waiter::noop()).is_pending());
-		far.link.close(kixel_net::link::CloseCode::NO_ERROR, "");
+		far.link.close(CloseCode::NO_ERROR, "");
 		far.port.idle().await;
 	});
 }

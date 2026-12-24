@@ -159,7 +159,7 @@ impl Auth {
 	}
 }
 
-/// What one of the peer's credentials earns it, revoked when this drops.
+/// What one of the peer's credentials earns it, revoked when this drops while the link is up.
 #[derive(Debug)]
 pub struct Issued {
 	state: Handle,
@@ -191,10 +191,7 @@ impl Issued {
 	}
 
 	fn decide(&self, verdict: Verdict) {
-		let mut state = self.state.0.lock();
-		if state.auth.decide(self.id, verdict) {
-			state.revision += 1;
-		}
+		self.state.0.lock().decide(self.id, verdict);
 	}
 }
 
@@ -210,7 +207,13 @@ fn poll_withdrawn(state: &kio::Shared<super::State>, id: u64, waiter: &kio::Wait
 
 impl Drop for Issued {
 	fn drop(&mut self) {
-		self.decide(Verdict::Refused(Refusal::new(CloseCode::UNAUTHORIZED, "revoked")));
+		let mut state = self.state.0.lock();
+		// Whoever decides lets go of it as the link closes, which takes nothing back from what the
+		// peer sent before.
+		if state.closed.is_none() {
+			let refusal = Refusal::new(CloseCode::UNAUTHORIZED, "revoked");
+			state.decide(self.id, Verdict::Refused(refusal));
+		}
 	}
 }
 

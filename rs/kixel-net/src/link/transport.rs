@@ -188,15 +188,15 @@ impl<S: Session> Session for Transport<S> {
 	}
 
 	fn close(&self, code: u32, reason: &str) {
-		self.service.alive.control.close(CloseCode(code), reason);
+		self.service.alive.close(CloseCode(code), reason);
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Self::Error> {
-		// Its driver ends the service with the link, unless it no longer runs. A service off before
-		// then is one the peer does not run.
-		let link = &self.service.alive.control;
-		if (self.service.poll_off(waiter).is_ready() && link.poll_closed(waiter).is_ready())
-			|| self.session().poll_closed(waiter).is_ready()
+		// Its driver ends the service with the link, but may hear of the connection's close later than
+		// this does. A service off before then is one the peer does not run.
+		let alive = &self.service.alive;
+		if (self.service.poll_off(waiter).is_ready() && alive.control.poll_closed(waiter).is_ready())
+			|| alive.poll_gone(waiter).is_ready()
 		{
 			return Poll::Ready(self.ended());
 		}

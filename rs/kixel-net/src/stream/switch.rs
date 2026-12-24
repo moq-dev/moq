@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
 	Identity, NodeId, Path,
-	clock::{Deadlines, Instant},
+	clock::{Deadline, Deadlines, Instant},
 	link::{Attached, ResetCode, Service, Work},
 	route::{
 		Node, NodeName,
@@ -384,6 +384,8 @@ struct Table {
 #[derive(Clone)]
 pub struct Switch {
 	node: Node,
+	/// Moved on by its [`Timers`].
+	clock: Deadlines,
 	table: Arc<Mutex<Table>>,
 }
 
@@ -402,11 +404,11 @@ impl Switch {
 		let node = Node::new(name, node.is_some(), clock.clone());
 		let timers = Timers {
 			node: node.clone(),
-			clock,
+			clock: clock.clone(),
 			armed: None,
 		};
 		let table = Arc::default();
-		(Self { node, table }, timers)
+		(Self { node, clock, table }, timers)
 	}
 
 	/// The router that every link must run [`Service::Stream`] over.
@@ -447,6 +449,13 @@ impl Switch {
 			client: matches!(config.role, Role::Client),
 		};
 		Ok((port, driver::start(self.clone(), link.weak(), exit, config, now)))
+	}
+
+	/// Fires at `at`, by the switch's [`Timers`].
+	pub(super) fn deadline(&self, at: Option<Instant>) -> Deadline {
+		let mut deadline = Deadline::new(&self.clock);
+		deadline.set(at);
+		deadline
 	}
 
 	/// The link is over.
@@ -634,7 +643,8 @@ impl Port {
 	}
 }
 
-/// Fires a [`Switch`]'s timers, by which a claim nothing reaches is let go.
+/// Fires a [`Switch`]'s timers, by which a claim nothing reaches is let go, and the tunnels over a
+/// link its peer left are cut.
 ///
 /// Poll it when woken, and at the instant it last returned.
 #[must_use = "routes go stale unless their timers are polled"]
@@ -662,7 +672,7 @@ impl Timers {
 		while let Poll::Ready(at) = self.node.poll_deadline(self.armed, waiter) {
 			self.armed = at;
 		}
-		self.armed
+		self.armed.into_iter().chain(self.clock.park(waiter)).min()
 	}
 
 	/// Fire them on the runtime's clock, for as long as this is polled.

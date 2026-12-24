@@ -719,6 +719,11 @@ impl<S: Session> Weak<S> {
 		(self.lane.bi.poll_pop(waiter)).map(|stream| stream.ok().map(|(_, (send, recv))| (send, past_type(recv))))
 	}
 
+	/// Whether the peer closed the link cleanly, so what it sent before is still worth reading.
+	pub fn left(&self) -> bool {
+		self.state.read().left()
+	}
+
 	/// Take every claim the router serves through the link, for a service that routes by the
 	/// router alone.
 	pub fn serve(&self, waiter: &kio::Waiter) {

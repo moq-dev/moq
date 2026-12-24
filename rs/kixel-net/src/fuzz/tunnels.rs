@@ -180,6 +180,7 @@ impl Network {
 				let limits = stream::Limits {
 					tunnels: TUNNELS,
 					buffer: BUFFER,
+					..Default::default()
 				};
 				let service = link.service(Service::Stream).expect("attached above");
 				let config = stream::Config::new(role).with_limits(limits);

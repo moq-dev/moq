@@ -2575,7 +2575,7 @@ impl Cluster {
 				publishing.await;
 			}));
 		}
-		let tunnels = match crate::kixel::Tunnels::new(&kixel, origin.node())? {
+		let tunnels = match crate::kixel::Tunnels::new(&kixel, origin.node(), shutdown.clients().drain_timeout)? {
 			Some((tunnels, routing)) => {
 				work.push(Child::new("tunnel routing", routing));
 				Some(tunnels)

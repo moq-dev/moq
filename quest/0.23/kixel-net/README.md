@@ -2,7 +2,7 @@
 
 ## Goal
 
-Complete the `kixel-net` and `kixel-00-wip` transition for `0.23` on top of the [0.22.x additive Rust MVP](/quest/0.22.x/kixel-net/README.md): ship `@kixel/net` (`js/kixel-net`, edge/claims-only mode) and `@moq/net` over `@kixel/net` with full Rust<->JS interop, add `Service::Datagram` forwarding and U2 equal-cost `Service::Stream` load balancing, strip relay routing out of `moq-lite-08-wip` and flip `moq-relay`'s `[kixel]` default to on (with `moq-lite-07` fallback as a one-release migration shim), remove first-party `moq-cluster`, delete `drafts/draft-lcurley-moq-socket.md`, and update `doc/`. Non-goals for this epic: migrating `kixel.ai`'s private trust, daemon, or apps; building warm-copy multicast routing; or adding `kixel-net` bindings to `moq-ffi`.
+Complete the `kixel-net` and `kixel-00-wip` transition for `0.23` on top of the 0.22.x additive Rust MVP: ship `@kixel/net` (`js/kixel-net`, edge/claims-only mode) and `@moq/net` over `@kixel/net` with full Rust<->JS interop, add `Service::Datagram` forwarding and U2 equal-cost `Service::Stream` load balancing, strip relay routing out of `moq-lite-08-wip` and flip `moq-relay`'s `[kixel]` default to on (with `moq-lite-07` fallback as a one-release migration shim), remove first-party `moq-cluster`, delete `drafts/draft-lcurley-moq-socket.md`, and update `doc/`. Non-goals for this epic: migrating `kixel.ai`'s private trust, daemon, or apps; building warm-copy multicast routing; or adding `kixel-net` bindings to `moq-ffi`.
 
 ## Plan
 
@@ -16,11 +16,10 @@ Decided 2026-12-06 (maintainer, `/quest-plan` in [moq-dev/moq#10845](https://git
 - **mDNS follow-up note (2026-12-10, maintainer, `/quest-plan` feature audit):** keep `moq-tokio`'s `mdns` in place for now; consider moving `mdns` to `kixel.ai` when `kixel-net` splits out into its own repo.
 
 Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/moq-dev/moq/issues/12656), with Neon advice):
-- ✅ Split the semver-additive Rust MVP (auth grants across `kixel-net`/`moq-auth`/`@moq/auth`, `kixel-00-wip` wire + draft, `Service::Stream` unicast forwarding with action-stream verdicts and dialer metadata, and opt-in MoQ-over-`kixel-00-wip` behind default-off `[kixel]` config at the transport boundary) into [0.22.x/kixel-net](/quest/0.22.x/kixel-net/README.md), keeping `@kixel/net` JS, `Service::Datagram`, U2 equal-cost stream balancing, `moq-lite-08-wip` + default flip, and `drop-moq-cluster` here in `0.23` (rejected: parking all `kixel-net` wire work in `0.23`).
+- ✅ Split the semver-additive Rust MVP (auth grants across `kixel-net`/`moq-auth`/`@moq/auth`, `kixel-00-wip` wire + draft, `Service::Stream` unicast forwarding with action-stream verdicts and dialer metadata, and opt-in MoQ-over-`kixel-00-wip` behind default-off `[kixel]` config at the transport boundary) into 0.22.x/kixel-net, keeping `@kixel/net` JS, `Service::Datagram`, U2 equal-cost stream balancing, `moq-lite-08-wip` + default flip, and `drop-moq-cluster` here in `0.23` (rejected: parking all `kixel-net` wire work in `0.23`).
 
 ## Related
 
-- [Additive Rust kixel-00-wip MVP for kixel-net](/quest/0.22.x/kixel-net/README.md) - `0.22.x` additive Rust foundation that these `0.23` quests finish and promote to default
 - [Add push-initiated MoQ PUBLISH with LISTEN routing](/quest/0.23/moq-publish.md) - `0.23` MoQ push fan-out primitive (`LISTEN`/`PUBLISH` + `moq-transport` `SUBSCRIBE_TRACKS`) running over `moq-lite-08-wip` and `kixel-00-wip`
 - Routing concept page (`doc/concept/routing.md`) - the shipped route layer that moves under `rs/kixel-net`, and the standing route-layer decisions it keeps
 - [Cache-aware routing](/quest/0.23/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs

@@ -16,7 +16,7 @@ use crate::{
 	clock::Instant,
 	link::ResetCode,
 	transport::{
-		ReceiveWindow,
+		Error as _, ReceiveWindow,
 		poll::{RecvStream, SendStream},
 	},
 };
@@ -114,6 +114,11 @@ impl<R: RecvStream, W: SendStream> Flow<R, W> {
 					Poll::Pending => {
 						self.open(false);
 						let err = ready!(self.recv.poll_reset(waiter));
+						// What arrived before the session closed is still there to read, for as
+						// long as whoever runs the flow lets it.
+						if err.session_error().is_some() {
+							return Poll::Pending;
+						}
 						self.cut(code(&err));
 					}
 				}

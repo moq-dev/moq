@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, task::Poll, time::Duration};
 
 use bytes::Bytes;
 use kio::clock::{now, sim};
@@ -47,6 +47,8 @@ pub struct Side {
 	limits: Limits,
 	cost: u64,
 	bare: bool,
+	moq: bool,
+	late: bool,
 }
 
 impl Side {
@@ -79,6 +81,8 @@ impl Side {
 			limits: Limits::default(),
 			cost: 1,
 			bare: false,
+			moq: false,
+			late: false,
 		}
 	}
 
@@ -115,15 +119,31 @@ impl Side {
 		self
 	}
 
+	/// Run MoQ over the link too, on a node of its own.
+	pub fn moq(mut self) -> Self {
+		self.moq = true;
+		self
+	}
+
+	/// Run the link's own driver later than all it wakes with, as another thread may.
+	pub fn late(mut self) -> Self {
+		self.late = true;
+		self
+	}
+
 	fn config(&self) -> link::Config {
 		// What a client claims and dials enters the network here, and nothing else does.
 		let attach = Attach::new(self.switch.node().clone())
 			.with_root(self.root.clone())
 			.with_local(matches!(self.role, Role::Relay(_)));
-		let config = link::Config::new()
+		let mut config = link::Config::new()
 			.with_grant(self.grant.clone())
 			.with_cost(self.cost)
 			.with_service(Service::Stream, attach);
+		if self.moq {
+			let (switch, _) = Switch::new(self.node, now());
+			config = config.with_service(Service::Moq, Attach::new(switch.node().clone()));
+		}
 		match self.node {
 			Some(node) => config.with_node(node),
 			None => config,
@@ -144,7 +164,10 @@ impl Side {
 	}
 
 	fn run(self, link: Link<Session>, driver: link::Driver<Session>) -> End {
-		sim::spawn(driver.run());
+		match self.late {
+			true => sim::spawn(run_late(driver)),
+			false => sim::spawn(async move { drop(driver.run().await) }),
+		};
 		let config = Config::new(self.role).with_limits(self.limits);
 		let service = link.service(Service::Stream).unwrap();
 		let (port, driver) = self.switch.attach(&service, config, now()).unwrap();
@@ -152,6 +175,25 @@ impl Side {
 			sim::spawn(driver.run());
 		}
 		End { link, port }
+	}
+}
+
+/// Poll `driver` only a moment after whatever wakes it, until the link closes.
+async fn run_late(mut driver: link::Driver<Session>) {
+	loop {
+		let mut woken = false;
+		let ended = kio::wait(|waiter| match std::mem::replace(&mut woken, true) {
+			true => Poll::Ready(false),
+			false => match driver.poll(now(), waiter) {
+				Ok(_) => Poll::Pending,
+				Err(_) => Poll::Ready(true),
+			},
+		});
+		// Its timers are all far longer than this.
+		if let Ok(true) = kio::clock::timeout(HOP, ended).await {
+			return;
+		}
+		kio::clock::sleep(HOP / 10).await;
 	}
 }
 

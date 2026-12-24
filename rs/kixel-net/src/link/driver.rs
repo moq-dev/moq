@@ -134,8 +134,10 @@ impl<S: Session> Driver<S> {
 			(Error::Transport(_), Poll::Ready(why)) => Error::transport(&why),
 			(err, _) => err,
 		};
+		// Before the connection closes, whose own word for it says less. A service may have heard the
+		// peer close it first, which stands.
+		let err = core.state.lock().closed.get_or_insert(err).clone();
 		core.session.close(err.code().0, &core.reason(&err));
-		core.state.lock().closed = Some(err.clone());
 		core.requests.close();
 		core.planes.clear();
 		core.lanes.values().for_each(|lane| lane.end());
