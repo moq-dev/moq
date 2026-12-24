@@ -7,6 +7,8 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
+use str0m::Candidate;
+
 use crate::{Error, Result};
 
 /// An offer's sections the gateway refuses, each answered rejected beside str0m's answer.
@@ -47,9 +49,13 @@ pub struct Offer {
 /// rendition, and readers refuse a catalog with more. An egress accepts at most one of each kind.
 const MAX_SECTIONS: usize = 256;
 
+/// The most distinct ICE candidates a description may carry: RFC 8445 section 6.1.2.5 has an agent
+/// check at most 100 candidate pairs by default, as str0m does, so more could never all be tried.
+const MAX_CANDIDATES: usize = 100;
+
 /// Parse an `application/sdp` body as an offer, setting aside every section that is not
 /// audio or video and any media section `lines` refuses. An offer still left with more than
-/// [`MAX_SECTIONS`] is refused whole.
+/// [`MAX_SECTIONS`], or with more than [`MAX_CANDIDATES`], is refused whole.
 pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 	let sections = body.split('\n').filter(|line| line.starts_with("m=")).count();
 	let (body, refused) = refuse(body, lines)?;
@@ -64,8 +70,20 @@ pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 		)));
 	}
 	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
+	check_candidates((sdp.session.ice_candidates()).chain(sdp.media_lines.iter().flat_map(|m| m.ice_candidates())))?;
 	let password = ice_password(&body).map(str::to_string);
 	Ok(Offer { sdp, refused, password })
+}
+
+/// Refuse a description with more than [`MAX_CANDIDATES`]. One repeated in several sections
+/// counts once, as str0m adds it once.
+pub(crate) fn check_candidates<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Result<()> {
+	if candidates.collect::<HashSet<_>>().len() > MAX_CANDIDATES {
+		return Err(Error::InvalidSdp(format!(
+			"the description has more than {MAX_CANDIDATES} ICE candidates"
+		)));
+	}
+	Ok(())
 }
 
 /// The ICE password `sdp` gives, resolved as str0m resolves it: from the first section
@@ -516,6 +534,30 @@ mod tests {
 		};
 		assert_eq!(offer(256).unwrap().sdp.media_lines.len(), 256);
 		let refused = offer(257).err().unwrap();
+		assert!(matches!(refused, crate::Error::InvalidSdp(_)), "{refused:?}");
+	}
+
+	/// An offer has at most as many candidates as an ICE agent checks pairs, and one repeated in
+	/// each section, as a browser that may not get a BUNDLE writes them, counts once.
+	#[test]
+	fn an_offer_with_101_candidates_is_refused() {
+		let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
+		let mut api = rtc.sdp_api();
+		for _ in 0..2 {
+			api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+		}
+		let (offer, _) = api.apply().unwrap();
+		let offer = offer.to_sdp_string();
+		let parse = |count: u16| {
+			let candidates: String = (0..count)
+				.map(|n| format!("a=candidate:{n} 1 udp 1 1.1.1.1 {} typ host\r\n", 1000 + n))
+				.collect();
+			let offer = offer.replace("a=mid:", &format!("{candidates}a=mid:"));
+			assert_eq!(offer.matches("a=candidate:").count(), 2 * usize::from(count));
+			parse_offer(&offer, super::Lines::Every)
+		};
+		assert_eq!(parse(100).unwrap().sdp.media_lines[1].ice_candidates().count(), 100);
+		let refused = parse(101).err().unwrap();
 		assert!(matches!(refused, crate::Error::InvalidSdp(_)), "{refused:?}");
 	}
 

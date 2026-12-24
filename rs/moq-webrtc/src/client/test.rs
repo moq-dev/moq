@@ -129,6 +129,23 @@ fn mixed_ice_candidates() {
 	);
 }
 
+/// An answer is bounded as an offer is.
+#[test]
+fn an_answer_with_101_candidates_is_refused() {
+	let parse = |count: u16| {
+		let candidates: String = (0..count)
+			.map(|n| format!("a=candidate:{n} 1 udp 1 1.1.1.1 {} typ host\r\n", 1000 + n))
+			.collect();
+		answer(
+			&format!("v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n{candidates}"),
+			&DialPolicy::default(),
+		)
+	};
+	assert_eq!(parse(100).unwrap().session.ice_candidates().count(), 100);
+	let refused = parse(101).err().unwrap();
+	assert!(matches!(refused, Error::InvalidSdp(_)), "{refused:?}");
+}
+
 #[test]
 fn mixed_dns_answers() {
 	let local = "127.0.0.1:0".parse().unwrap();

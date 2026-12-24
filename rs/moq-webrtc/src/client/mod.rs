@@ -241,11 +241,11 @@ fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
 		})
 		.collect();
 	let answer = SdpAnswer::from_sdp_string(&filtered).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-	if refused
-		&& answer.session.ice_candidates().next().is_none()
-		&& answer.media_lines.iter().all(|m| m.ice_candidates().next().is_none())
-	{
+	let candidates =
+		|| (answer.session.ice_candidates()).chain(answer.media_lines.iter().flat_map(|m| m.ice_candidates()));
+	if refused && candidates().next().is_none() {
 		return Err(Error::DialRefused);
 	}
+	crate::sdp::check_candidates(candidates())?;
 	Ok(answer)
 }
