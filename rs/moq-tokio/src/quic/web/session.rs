@@ -900,12 +900,6 @@ impl web::Recv for crate::quic::driver::recv::Stream {
 	fn poll_lease(&mut self, waiter: &Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
 		Self::poll_lease(self, waiter, want)
 	}
-	fn set_priority(&mut self, priority: i64) {
-		Self::set_priority(self, priority);
-	}
-	fn set_window(&mut self, window: u64) {
-		Self::set_window(self, window);
-	}
 }
 
 struct Metrics(crate::quic::driver::connection::Stats);
