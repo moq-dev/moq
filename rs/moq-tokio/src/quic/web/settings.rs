@@ -2,7 +2,6 @@ use futures::try_join;
 use tokio::io::AsyncReadExt;
 
 use super::session::Sorter;
-use moq_net::transport::web;
 
 pub struct Settings {
 	/// Our control stream, held so it stays open until dropped.
@@ -55,7 +54,6 @@ impl Settings {
 			return Err(super::HandshakeError::Unsupported.into());
 		}
 
-		web::Recv::hold(&mut recv);
 		Ok((recv, sorter))
 	}
 	async fn open(

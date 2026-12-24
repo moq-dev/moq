@@ -174,7 +174,6 @@ impl Request {
 		if settings.supports_webtransport() == 0 {
 			return Err(HandshakeError::Unsupported.into());
 		}
-		sort::Recv::hold(&mut peer_control);
 
 		// The CONNECT request rides the client's first bidirectional stream,
 		// which arrives first: QUIC creates lower-numbered streams
@@ -1069,12 +1068,6 @@ impl sort::Recv for driver_recv::Stream {
 	}
 	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
 		Self::poll_lease(self, waiter, want)
-	}
-	fn set_priority(&mut self, priority: i64) {
-		Self::set_priority(self, priority);
-	}
-	fn set_window(&mut self, window: u64) {
-		Self::set_window(self, window);
 	}
 }
 

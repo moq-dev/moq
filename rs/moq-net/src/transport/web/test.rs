@@ -25,8 +25,7 @@ struct Pipe {
 	waiters: kio::WaiterList,
 	/// How many times a lease was asked for.
 	reads: usize,
-	/// The eviction priority and window the reader last set.
-	priority: i64,
+	/// The window the reader last set.
 	window: Option<u64>,
 }
 
@@ -78,7 +77,15 @@ impl Lease for MockLease<'_> {
 	}
 	fn release(self) {
 		self.recv.ended = self.fin && self.chunks.is_empty();
-		self.recv.pipe.borrow_mut().chunks = self.chunks;
+	}
+	fn set_window(&mut self, window: u64) {
+		self.recv.pipe.borrow_mut().window = Some(window);
+	}
+}
+
+impl Drop for MockLease<'_> {
+	fn drop(&mut self) {
+		self.recv.pipe.borrow_mut().chunks = std::mem::take(&mut self.chunks);
 	}
 }
 
@@ -111,12 +118,6 @@ impl Recv for MockRecv {
 			chunks,
 			fin,
 		}))
-	}
-	fn set_priority(&mut self, priority: i64) {
-		self.pipe.borrow_mut().priority = priority;
-	}
-	fn set_window(&mut self, window: u64) {
-		self.pipe.borrow_mut().window = Some(window);
 	}
 }
 
@@ -276,10 +277,10 @@ fn control_keeps_only_streams_holding_credit() {
 		[qpack[0].id, qpack[1].id, partial.id],
 		"the first of each, and what may yet be one"
 	);
-	// Nobody reads them again, so they give way in a stuck window, though after all else.
+	// Nobody reads them to their end, so they give way in a stuck window.
+	assert_eq!(recv.pipe.borrow().window, Some(0));
 	for peer in &qpack {
-		let pipe = peer.pipe.borrow();
-		assert_eq!((pipe.priority, pipe.window), (i64::MAX, Some(0)));
+		assert_eq!(peer.pipe.borrow().window, Some(0));
 	}
 	assert_eq!(partial.pipe.borrow().window, None, "still being read");
 	assert!(kept.iter().all(|id| !conn.dropped.borrow().contains(id)));
