@@ -564,6 +564,37 @@ async fn a_decreasing_stored_group_is_refused() {
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4001));
 }
 
+/// Each group of a moq-cli 0.22.0-0.22.4 publisher ends with a marker at the next one's start, so
+/// two neighbors can't both be served. The live feed refuses the later one and goes on.
+#[tokio::test(start_paused = true)]
+async fn an_overlapping_stored_group_does_not_end_the_track() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	let stored = |start: u64| Entry {
+		sequence: start,
+		end: None,
+		frames: [(0, "a"), (45, "b"), (46, "")]
+			.map(|(pts, payload)| Frame {
+				timestamp: Some(start + pts),
+				payload: Bytes::from_static(payload.as_bytes()),
+			})
+			.into(),
+	};
+	archive.object("video", 0, vec![stored(1000)]).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&broadcast, "video").await;
+	assert_eq!(sequence(&mut reader).await, Some(1000));
+
+	archive.object("video", 0, vec![stored(1046), stored(1092)]).await;
+	archive.object("video", 0, vec![stored(1138)]).await;
+	assert_eq!(sequence(&mut reader).await, Some(1092));
+
+	archive.end("video", End::Finish(At { group: 1185, frame: 0 })).await;
+	archive.complete().await;
+	assert_eq!(sequence(&mut reader).await, None);
+	assert_eq!(reader.finished().await.unwrap(), Position::group(1185));
+}
+
 /// A live group whose head was pruned has no frame 0 to create it from, so it reads as gone.
 #[tokio::test(start_paused = true)]
 async fn a_live_group_with_a_pruned_head_is_dropped() {

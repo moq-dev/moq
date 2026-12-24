@@ -23,6 +23,8 @@ pub(super) struct Live {
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
+	/// The timestamp of the newest frame fed, which the next group must start past.
+	latest: Option<Timestamp>,
 	/// The object holding the newest group fed, which bounds the next hole from below.
 	newest: Option<Arc<Object>>,
 	/// How far it got, which a fill waiting past every stored group watches.
@@ -120,6 +122,7 @@ impl Live {
 			requests,
 			timescale,
 			open: None,
+			latest: None,
 			newest: None,
 			reach: kio::Producer::new(Reach::default()),
 		}
@@ -292,8 +295,15 @@ impl Live {
 					drop()?;
 					open.feed = Feed::Refused;
 				}
+				// As a moq-cli 0.22.0-0.22.4 publisher ends its groups. The track goes on.
+				Feed::Unopened if self.latest.is_some_and(|latest| timestamp <= latest) => {
+					tracing::warn!(sequence, "archived group starts within the one before it, refusing it");
+					drop()?;
+					open.feed = Feed::Refused;
+				}
 				Feed::Unopened => {
 					let group = requests.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+					self.latest = Some(timestamp);
 					open.feed = Feed::Open(group, kio::Producer::new(Progress::Open(0)));
 				}
 				Feed::Open(group, _) if decreases(timestamp, group.latest()) => {
@@ -304,7 +314,8 @@ impl Live {
 					}
 				}
 				Feed::Open(group, _) => {
-					group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?
+					group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?;
+					self.latest = Some(timestamp);
 				}
 			}
 		}
