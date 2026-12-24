@@ -1350,6 +1350,7 @@ dependencies = [
  "kongest",
  "lru-slab",
  "moq-crypto",
+ "moq-net",
  "qlog",
  "rand",
  "rind",

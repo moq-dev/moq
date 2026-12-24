@@ -16101,6 +16101,11 @@ rec {
             features = [ "provider" ];
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            target = { target, features }: false;
+          }
+          {
             name = "qlog";
             packageId = "qlog";
           }

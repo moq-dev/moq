@@ -3747,6 +3747,7 @@ dependencies = [
  "kuic",
  "lru-slab",
  "moq-crypto",
+ "moq-net",
  "proptest",
  "qlog",
  "rand 0.10.5",
