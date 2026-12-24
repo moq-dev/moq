@@ -29,6 +29,12 @@ Run `just test interop --all`, since it changes `moq-ffi`.
 
 Public API: additive in `moq-ffi`, the four wrappers, and the C++ SDK. Wire: none.
 
+## Waiting
+
+- Maintainer: Should bindings resume a group by time instead of by frame index? From 0.23, [metadata times](/quest/0.23/kixel-net/lite-08-and-defaults.md) only say how far a group has got, so a metadata index can name a different payload frame on a transcoded rendition.
+  - Resume by timestamp, and leave `MoqMetaGroup::index()` out (Recommended) - right on every track, with one more method in Rust to mirror
+  - Drop this quest - the saving is only local, and a caller can already skip frames by their timestamps
+
 ## Closes
 
 - [#10540](https://github.com/moq-dev/moq/issues/10540)
