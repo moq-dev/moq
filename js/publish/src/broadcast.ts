@@ -293,7 +293,8 @@ export class Broadcast {
 	 *
 	 * Set the returned rendition's `config` to a {@link Catalog.TextConfig}, then write one cue per
 	 * group into its `track` with `Hang.Container.Legacy.Producer` (each cue is a keyframe, so it opens
-	 * its own group). See the module docs for the cue framing. Stamp cues with `MediaClock.now()` in
+	 * its own group). See the module docs for the cue framing. Call the producer's `cut` with the last
+	 * cue's end before closing the broadcast, which resets a group still open. Stamp cues with `MediaClock.now()` in
 	 * microseconds, the broadcast clock the catalog advertises.
 	 */
 	text(name: string): Rendition<Catalog.TextConfig> {

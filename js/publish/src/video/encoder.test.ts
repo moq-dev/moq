@@ -1917,6 +1917,131 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 	});
 }
 
+// Closing the broadcast ends its tracks before the encoder hears of it, and most hardware encoders
+// still hold a frame then.
+for (const [name, order] of [
+	["the broadcast", ["broadcast"]],
+	["the broadcast, then the encoder,", ["broadcast", "encoder"]],
+	["the encoder, then the broadcast,", ["encoder", "broadcast"]],
+] as const) {
+	for (const codec of ["idle", "holding a frame", "failing", "stuck"] as const) {
+		test(`closing ${name} ends the open group with its codec ${codec}`, async () => {
+			using recording = await installRecording();
+			const broadcast = new Broadcast({
+				origin: new Moq.Origin.Producer(),
+				name: Moq.Path.from("close.hang"),
+				thumbnail: false,
+			});
+			const encoder = new Encoder("video", { enabled: true, capture: recording.capture as never, broadcast });
+			let viewer: Moq.Track.Subscriber | undefined;
+			let held: (() => void) | undefined;
+			let encode: ReturnType<typeof spyOn<RecordingVideoEncoder, "encode">> | undefined;
+			let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
+			try {
+				await settle();
+				viewer = broadcast.out.active
+					.peek()
+					?.track("video")
+					.subscribe({ ranges: [{}] });
+				await settle();
+				await recording.send(0);
+				await recording.send(100);
+				const group = await viewer?.recvGroup();
+				if (!group) throw new Error("expected the open group");
+
+				if (codec !== "idle") {
+					const original = RecordingVideoEncoder.prototype.encode;
+					encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+						this: RecordingVideoEncoder,
+						...args
+					) {
+						held = () => original.apply(this, args);
+					});
+					await recording.send(200);
+				}
+				flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async () => {
+					if (codec === "failing") throw new Error("flush");
+					if (codec === "stuck") await new Promise(() => {});
+					held?.();
+				});
+				expect(group.closed.peek()).toBeUndefined();
+
+				for (const target of order) (target === "broadcast" ? broadcast : encoder).close();
+				await settle();
+
+				if (codec === "stuck") {
+					expect(group.closed.peek()).toBeUndefined();
+					await clock.advance(Container.DELAY_MAX);
+					await settle();
+				}
+				const whole = codec === "idle" || codec === "holding a frame";
+				if (!whole) {
+					expect(group.closed.peek()).toBeInstanceOf(Error);
+					expect(group.end).toBeUndefined();
+					return;
+				}
+				const frames = codec === "idle" ? 2 : 3;
+				for (let i = 0; i < frames; i++) {
+					const frame = await group.readFrame();
+					expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(i * 100_000);
+				}
+				expect(await group.readFrame()).toBeUndefined();
+				expect(group.end).toBe(BigInt(frames * 100_000));
+				expect(await viewer?.recvGroup()).toBeUndefined();
+				expect(await viewer?.finished()).toBeDefined();
+			} finally {
+				viewer?.close();
+				encoder.close();
+				broadcast.close();
+				encode?.mockRestore();
+				flush?.mockRestore();
+				await settle();
+			}
+		});
+	}
+}
+
+test("disabling along with the broadcast ends on the last picture, not a black one", async () => {
+	using recording = await installRecording();
+	const enabled = new Signal(true);
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("stop.hang"),
+		enabled,
+		thumbnail: false,
+	});
+	const encoder = new Encoder("video", { enabled, capture: recording.capture as never, broadcast });
+	let viewer: Moq.Track.Subscriber | undefined;
+	let flush: ReturnType<typeof spyOn<RecordingVideoEncoder, "flush">> | undefined;
+	const encode = spyOn(RecordingVideoEncoder.prototype, "encode");
+	try {
+		await settle();
+		viewer = broadcast.out.active
+			.peek()
+			?.track("video")
+			.subscribe({ ranges: [{}] });
+		await settle();
+		await recording.send(0);
+		await recording.send(100);
+		const group = await viewer?.recvGroup();
+		flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async () => {});
+		encode.mockClear();
+
+		enabled.set(false);
+		await settle();
+		expect(encode).not.toHaveBeenCalled();
+		expect(group?.end).toBe(200_000n);
+		expect(await viewer?.recvGroup()).toBeUndefined();
+	} finally {
+		viewer?.close();
+		encoder.close();
+		broadcast.close();
+		encode.mockRestore();
+		flush?.mockRestore();
+		await settle();
+	}
+});
+
 async function recordKeyframes(
 	info: Moq.Track.InfoInit,
 	run: (ctx: {

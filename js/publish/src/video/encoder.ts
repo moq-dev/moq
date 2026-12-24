@@ -16,6 +16,7 @@ import {
 } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { Slot } from "../publication.ts";
+import type { Rendition } from "../rendition.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
 import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
@@ -425,7 +426,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition.track, broadcast.out.join, effect);
+			this.#encode(rendition, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -457,13 +458,26 @@ export class Encoder {
 	}
 
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
-	#encode(tracks: Getter<Moq.Track.Producer | undefined>, join: Getter<Duration | undefined>, effect: Effect): void {
+	#encode(
+		{ track: tracks, slot: slots }: Rendition<Catalog.VideoConfig>,
+		join: Getter<Duration | undefined>,
+		effect: Effect,
+	): void {
 		const track = effect.get(tracks);
 		if (!track) return;
 		const capture = effect.get(this.in.capture);
 		if (!capture) return;
 
 		const producer = new Container.Legacy.Producer(track, new Container.Legacy.Format("video"));
+		// Set once the track is about to end, settled once the teardown below wrote what the codec held.
+		let closing: PromiseWithResolvers<void> | undefined;
+		const slot = slots.peek();
+		const drain: Slot["drain"] = (ending) => {
+			if (ending !== track) return;
+			closing ??= Promise.withResolvers();
+			return closing.promise;
+		};
+		if (slot) slot.drain = drain;
 		const demand = track.demand();
 		effect.cleanup(() => this.#applied.set(undefined));
 
@@ -712,6 +726,7 @@ export class Encoder {
 			try {
 				const config = configured;
 				if (
+					!closing &&
 					!this.in.enabled.peek() &&
 					config &&
 					lastEncoded !== undefined &&
@@ -745,11 +760,32 @@ export class Encoder {
 					} while (!this.in.enabled.peek());
 				}
 			} finally {
-				if (encoder.state !== "closed") encoder.close();
-				// The broadcast owns this static track across gaps (a disable, or with `onDemand: "all"` a demand
-				// gap). Close the current group, marking the break so a later subscriber resumes on the same
-				// track without the pre-gap group reading as live. A fatal encoder error closes the track instead.
-				if (track.closed.peek() === undefined) producer.discontinuity();
+				if (slot?.drain === drain) slot.drain = undefined;
+				if (closing) {
+					// The track ends behind the frames the codec holds. Not awaited, so a stuck codec holds
+					// up no later encode; the broadcast closes the track once it has waited long enough.
+					void (async (closing) => {
+						let whole = false;
+						if (encoder.state === "configured") {
+							const flushed = encoder.flush().then(
+								() => true,
+								() => false,
+							);
+							whole = (await race([flushed, track.closed])) === true;
+						}
+						if (encoder.state !== "closed") encoder.close();
+						// A failed codec leaves the group open, which closing the track resets.
+						if (whole) producer.cut();
+						closing.resolve();
+					})(closing);
+				} else {
+					if (encoder.state !== "closed") encoder.close();
+					// The broadcast owns this static track across gaps (a disable, or with `onDemand: "all"` a
+					// demand gap). Close the current group, marking the break so a later subscriber resumes on
+					// the same track without the pre-gap group reading as live. A fatal encoder error closes the
+					// track instead.
+					if (track.closed.peek() === undefined) producer.discontinuity();
+				}
 			}
 		});
 	}

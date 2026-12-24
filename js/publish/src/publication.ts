@@ -1,7 +1,9 @@
+import { sleep } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
+import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
-import { type Getter, Signal } from "@moq/signals";
+import { type Getter, race, Signal } from "@moq/signals";
 import type { Kind, Rendition } from "./rendition.ts";
 
 /**
@@ -21,6 +23,13 @@ export class Slot<Config = unknown> {
 
 	/** The replaced track its producer still encodes, and ends itself once its subscribers move on. */
 	outgoing?: Moq.Track.Producer;
+
+	/**
+	 * End the open group of `track` whole, since it is about to end for good. Set by the producer
+	 * writing it. While its codec still holds frames of that group, returns a promise settled once they
+	 * are written and the group ended, or the codec failed and left it open.
+	 */
+	drain?: (track: Moq.Track.Producer) => Promise<void> | undefined;
 
 	/** Retire an unlisted replacement superseded by another config or owner. */
 	discard(): void {
@@ -192,17 +201,28 @@ export class Publication {
 		}
 	}
 
-	/** End every track. */
+	/** End every track, after the frames its codec still holds. */
 	close(): void {
 		for (const { slot, track } of this.#entries.values()) {
 			slot.prepare = undefined;
 			slot.discard();
-			slot.outgoing?.finish();
-			slot.outgoing?.close();
-			track?.finish();
+			for (const ending of new Set([slot.outgoing, track])) if (ending) void end(slot, ending);
 		}
-		for (const { track } of this.#entries.values()) track?.close();
 	}
+}
+
+// End `track`, whose open group its producer ends whole first. Closing the track resets a group left
+// open, which is what one missing frames must read as.
+async function end(slot: Slot, track: Moq.Track.Producer): Promise<void> {
+	const drained = slot.drain?.(track);
+	if (drained !== undefined) {
+		// No player waits longer than this for a frame, so neither does the end behind a stuck codec.
+		const timeout = new AbortController();
+		await race([drained, sleep(Container.DELAY_MAX, { signal: timeout.signal, ref: false }).catch(() => {})]);
+		timeout.abort();
+	}
+	track.finish();
+	track.close();
 }
 
 /**
