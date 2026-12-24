@@ -311,17 +311,22 @@ impl TrackState {
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
-	/// its upstream reported, and that group too once it is held whole. The newest group may
-	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
+	/// its upstream reported, and that group too once it was held whole, even if the cache let
+	/// it go since: a read that counted on fills for it may be what expired it. The newest group
+	/// may still be growing, which only a feed delivers, and a key past it may yet be produced.
 	pub(super) fn reached_end(&self) -> Option<u64> {
 		let c = &self.data;
 		let newest = (c.max_key)
 			.max(c.newest_produced)
 			.max(self.cache.largest().map(|largest| largest.group))
 			.max(c.upstream.object_edge.map(|((group, _), _)| group))?;
-		let whole = (self.covering_group(newest, 0))
-			.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
+		let whole = c.eviction.departed_whole == Some(newest) || self.whole_group(newest);
 		Some(newest.saturating_add(whole.into()))
+	}
+
+	/// Whether the cache holds group `key` from its first frame through its end.
+	fn whole_group(&self, key: u64) -> bool {
+		(self.covering_group(key, 0)).is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished())
 	}
 
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
@@ -489,6 +494,10 @@ impl TrackState {
 	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
 	/// judged it cached to judge again: a reader holding it reads on.
 	fn let_go(&mut self, key: u64) -> Slot {
+		if self.whole_group(key) {
+			let departed = &mut self.data.eviction.departed_whole;
+			*departed = (*departed).max(Some(key));
+		}
 		let slot = self.take_slot(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
@@ -4800,6 +4809,7 @@ impl TrackState {
 		// Nor does anything it let go of bound this track's groups or edge.
 		self.data.eviction.departed.clear();
 		self.data.eviction.departed_edge = None;
+		self.data.eviction.departed_whole = None;
 		Err(err)
 	}
 
